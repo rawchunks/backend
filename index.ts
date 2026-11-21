@@ -14,6 +14,8 @@ import { scribeRouter } from './scribe/router.js';
 import { scribeQueue } from './scribe/service.js';
 import { vibeRouter } from './agents/vibe/router.js';
 import { strudelRouter } from './agents/composer/router.js';
+import { directorRouter } from './agents/director/router.js';
+import { stopAllGenieSessions } from './agents/director/service.js';
 import voiceRoutes from './voice/index.js';
 import { voiceService } from './voice/service.js';
 import { runMigrations } from './databases/migrate.js';
@@ -158,6 +160,8 @@ async function main() {
   await app.register(vibeRouter, { prefix: '/vibe' });
   await app.register(strudelRouter, { prefix: '/api/strudel' });
   await app.register(strudelRouter, { prefix: '/strudel' });
+  await app.register(directorRouter, { prefix: '/api/director' });
+  await app.register(directorRouter, { prefix: '/director' });
   await app.register(scribeRouter, { prefix: '/api/lyrics' });
   await app.register(scribeRouter, { prefix: '/lyrics' });
   await app.register(voiceRoutes, { prefix: '/api/voices' });
@@ -211,7 +215,7 @@ async function main() {
     return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
   });
 
-  app.addHook('onClose', async () => { await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
+  app.addHook('onClose', async () => { await stopAllGenieSessions(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
   const shutdown = () => {
     void app.close().catch(error => {
       app.log.error(error, 'Failed to drain API connections');

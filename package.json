@@ -17,6 +17,7 @@
     "@fastify/multipart": "^10.1.9",
     "@fastify/swagger": "^9.9.5",
     "@fastify/swagger-ui": "^6.1.4",
+    "@google/genai": "^3.6.1",
     "@neondatabase/serverless": "^1.2.1",
     "@strudel/core": "1.2.6",
     "@strudel/mini": "1.2.6",
