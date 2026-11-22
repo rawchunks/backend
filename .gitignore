@@ -11,3 +11,4 @@ results
 *.DS_Store
 tests/reports
 .pytest_cache
+.venv/
