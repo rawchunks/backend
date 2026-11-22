@@ -462,7 +462,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     try {
       const { id } = request.params as { id: string };
       const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
-      if (playbackContext.startsWith('mypage')) {
+      if (playbackContext.startsWith('profile')) {
         const existing = await getSongById(id);
         if (!existing) return reply.status(404).send({ error: 'Song not found' });
         return reply.send({ id: existing.id, plays: existing.plays ?? 0, last_played_at: existing.last_played_at, skipped: true });
@@ -537,7 +537,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const listenedSeconds = (request.body as any)?.listenedSeconds;
       if (typeof listenedSeconds !== 'number' || !Number.isFinite(listenedSeconds) || listenedSeconds < 0 || ((request.body as any)?.terminal !== undefined && typeof (request.body as any)?.terminal !== 'boolean')) throw new RequestError('Invalid playback checkpoint', 400);
       const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
-      const isPrivateWorkspacePlayback = playbackContext.startsWith('mypage');
+      const isPrivateWorkspacePlayback = playbackContext.startsWith('profile');
       const viewerAddresses = resolveViewerAddresses(request);
       const viewer =
         (request.headers['x-user-address'] as string | undefined) ||
@@ -547,7 +547,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const intentId = String((request.body as any)?.paymentIntentId || '');
       if (request.headers['x-credit-source'] || intentId.startsWith('crd:')) {
         if (listenedSeconds >= 10 && id && !isPrivateWorkspacePlayback) {
-          await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : (viewer || intentId)).catch(() => {});
+          await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : (viewer || intentId)).catch(() => { });
         }
         const { checkpointCredits } = await import('../credits/billing.js');
         const creditCheckpoint = await checkpointCredits(request);
@@ -584,7 +584,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       });
 
       if (listenedSeconds >= 10 && !isPrivateWorkspacePlayback) {
-        await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : (viewer || paymentIntentId)).catch(() => {});
+        await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : (viewer || paymentIntentId)).catch(() => { });
       }
 
       for (const [name, value] of Object.entries(result.headers || {})) reply.header(name, value);
@@ -665,7 +665,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
           streamedMs: 0n,
           txHash: source.tx_hash?.[mode] || null,
           payer: creator,
-        }).catch(() => {});
+        }).catch(() => { });
       }
       return reply.status(201).send(await projectOne(song));
     } catch (error) { return failure(request, reply, error, 'Could not create remix'); }
