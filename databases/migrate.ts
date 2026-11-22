@@ -313,8 +313,8 @@ export async function runMigrations() {
       task TEXT NOT NULL,
       prompt TEXT,
       lyrics TEXT,
-      repainting_start REAL,
-      repainting_end REAL,
+      editing_start REAL,
+      editing_end REAL,
       url TEXT NOT NULL,
       waveform_url TEXT,
       is_active BOOLEAN DEFAULT FALSE NOT NULL,
@@ -399,9 +399,8 @@ export async function runMigrations() {
   await songSql`
     UPDATE voices voice SET status = CASE WHEN nullif(trim(voice.sample_url), '') IS NOT NULL THEN 'saved' ELSE 'error' END,
       error = CASE WHEN nullif(trim(voice.sample_url), '') IS NULL THEN coalesce(voice.error, 'Legacy voice has no saved sample') ELSE NULL END
-    WHERE voice.status = 'ready' AND (
-      NOT EXISTS (SELECT 1 FROM voice_adapters a WHERE a.training_group = voice.training_group AND a.model = 'acestep-v15-xl-turbo' AND a.status = 'ready' AND nullif(trim(a.artifact_url), '') IS NOT NULL AND a.artifact_digest ~ '^[a-f0-9]{64}$')
-      OR NOT EXISTS (SELECT 1 FROM voice_adapters a WHERE a.training_group = voice.training_group AND a.model = 'acestep-v15-xl-sft' AND a.status = 'ready' AND nullif(trim(a.artifact_url), '') IS NOT NULL AND a.artifact_digest ~ '^[a-f0-9]{64}$')
+    WHERE voice.status = 'ready' AND NOT EXISTS (
+      SELECT 1 FROM voice_adapters a WHERE a.training_group = voice.training_group AND a.model = 'acestep-v15-xl-sft' AND a.status = 'ready' AND nullif(trim(a.artifact_url), '') IS NOT NULL AND a.artifact_digest ~ '^[a-f0-9]{64}$'
     );
   `;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS voice_adapters_identity_idx ON voice_adapters (training_group, model, checkpoint_fingerprint, settings_digest);`;
@@ -479,7 +478,7 @@ export async function runMigrations() {
         ALTER TABLE stems ADD CONSTRAINT stems_mixer_check CHECK (volume >= 0 AND volume < 'Infinity'::real AND pan BETWEEN -1 AND 1);
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'takes_values_check' AND conrelid = 'takes'::regclass) THEN
-        ALTER TABLE takes ADD CONSTRAINT takes_values_check CHECK (take_number > 0 AND (repainting_start IS NULL OR (repainting_start >= 0 AND repainting_start < 'Infinity'::real)) AND (repainting_end IS NULL OR (repainting_end >= 0 AND repainting_end < 'Infinity'::real)) AND (repainting_start IS NULL OR repainting_end IS NULL OR repainting_end >= repainting_start));
+        ALTER TABLE takes ADD CONSTRAINT takes_values_check CHECK (take_number > 0 AND (editing_start IS NULL OR (editing_start >= 0 AND editing_start < 'Infinity'::real)) AND (editing_end IS NULL OR (editing_end >= 0 AND editing_end < 'Infinity'::real)) AND (editing_start IS NULL OR editing_end IS NULL OR editing_end >= editing_start));
       END IF;
     END $$;
   `;
