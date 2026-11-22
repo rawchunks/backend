@@ -88,7 +88,8 @@ export class VoiceService {
       const resolved = object(parameters.resolved) ? parameters.resolved : {};
       const timeSignature = submitted.timeSignature ?? resolved.timesignature ?? resolved.time_signature;
       const instrumental = submitted.instrumental ?? resolved.is_instrumental;
-      return { ...(text(timeSignature) ? { timesignature: timeSignature } : {}), ...(typeof instrumental === 'boolean' ? { is_instrumental: instrumental } : {}), ...(source ? { source_take_id: source.id } : {}), ...(text(source?.prompt) ? { caption: source.prompt } : {}), ...(typeof settings.lyrics === 'string' ? { lyrics: settings.lyrics, raw_lyrics: settings.lyrics } : {}), ...(Number.isFinite(settings.bpm) ? { bpm: settings.bpm } : {}), ...(text(settings.keyScale) ? { keyscale: settings.keyScale } : {}), ...(text(settings.vocalLanguage) ? { language: settings.vocalLanguage } : {}) };
+      const alignment = readStoredAlignment(takes);
+      return { ...(text(timeSignature) ? { timesignature: timeSignature } : {}), ...(typeof instrumental === 'boolean' ? { is_instrumental: instrumental } : {}), ...(source ? { source_take_id: source.id } : {}), ...(text(source?.prompt) ? { caption: source.prompt } : {}), ...(typeof settings.lyrics === 'string' ? { lyrics: settings.lyrics, raw_lyrics: settings.lyrics } : {}), ...(alignment ? { lyrics_alignment: alignment } : {}), ...(Number.isFinite(settings.bpm) ? { bpm: settings.bpm } : {}), ...(text(settings.keyScale) ? { keyscale: settings.keyScale } : {}), ...(text(settings.vocalLanguage) ? { language: settings.vocalLanguage } : {}) };
     }, ...dependencies };
   }
   private async serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -191,7 +192,7 @@ export class VoiceService {
   }
   async getVoice(id: string) { const voice = await this.d.store.getVoiceById(id); return voice ? this.serialize(voice) : null; }
   async resolveVoice(id: string, model: string, mode: VoiceMode, strength: number, creator?: string): Promise<ResolvedVoice> {
-    if (!Object.values(VOICE_MODELS).includes(model as any)) throw new VoiceInputError('Unsupported voice model');
+    if (!SUPPORTED_VOICE_RUNTIME_MODELS.has(model)) throw new VoiceInputError('Unsupported voice model');
     if (mode !== 'reference' && mode !== 'trained') throw new VoiceInputError('voiceMode must be reference or trained');
     if (!Number.isFinite(strength) || strength < 0 || strength > 1) throw new VoiceInputError('Voice strength must be between zero and one');
     const original = await this.d.store.getVoiceById(id); const voice = await this.d.store.getCanonicalVoice(id);
@@ -200,8 +201,10 @@ export class VoiceService {
       const ok = await checkUserOrPair(validateVoiceCreator(creator), voice.creator).then(() => true, () => false);
       if (!ok) throw new RequestError('Account does not own this voice', 403);
     }
-    const base = { voiceId: id, canonicalId: voice.id, trainingGroup: voice.training_group, mode, provenance: { voice_id: id, canonical_voice_id: voice.id, training_group: voice.training_group, sample_hash: voice.hash, voice_mode: mode, voice_strength: strength } };
-    if (mode === 'reference') {
+    const useReferenceFallback = mode === 'reference' || model === 'acestep-v15-xl-turbo';
+    const effectiveMode: VoiceMode = useReferenceFallback ? 'reference' : 'trained';
+    const base = { voiceId: id, canonicalId: voice.id, trainingGroup: voice.training_group, mode: effectiveMode, provenance: { voice_id: id, canonical_voice_id: voice.id, training_group: voice.training_group, sample_hash: voice.hash, voice_mode: effectiveMode, voice_strength: strength } };
+    if (useReferenceFallback) {
       if (!text(voice.sample_url)) throw new RequestError('Voice reference is not ready', 409);
       return { ...base, sampleUrl: voice.sample_url };
     }
