@@ -742,6 +742,57 @@ export class Service {
     return ctx.result;
   }
 
+  private inFlightAutoStems = new Map<string, Promise<void>>();
+
+  ensureSongStems(songId: string): void {
+    if (process.env.VITEST || !songId) return;
+    void this.awaitSongStems(songId);
+  }
+
+  async awaitSongStems(songId: string, signal?: AbortSignal): Promise<void> {
+    if (process.env.VITEST || !songId) return;
+    let pending = this.inFlightAutoStems.get(songId);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const existing = await listStemsBySong(songId).catch(() => []);
+          const hasSeparated = existing.some(
+            (s) => s && typeof s.name === 'string' && s.name.toLowerCase() !== 'master' && Boolean(s.url),
+          );
+          if (hasSeparated) return;
+          const song = await getSongById(songId);
+          if (!song?.url || !song.creator) return;
+          const init = await this.separateStems({ songId, stemType: 'all', userAddress: song.creator });
+          if (init?.status === 'ready' || !init?.taskId) return;
+          for (let attempt = 0; attempt < 45; attempt++) {
+            await new Promise((r) => setTimeout(r, 2000));
+            const res = await this.finalizeEditResult({
+              taskId: init.taskId,
+              songId,
+              userAddress: song.creator,
+              task: 'extract',
+            }).catch(() => null);
+            if (!res || res.status === 'ready' || res.status === 'error') break;
+          }
+        } catch {
+          // Non-blocking background stem separation
+        } finally {
+          this.inFlightAutoStems.delete(songId);
+        }
+      })();
+      this.inFlightAutoStems.set(songId, pending);
+    }
+    if (!signal) {
+      await pending;
+      return;
+    }
+    if (signal.aborted) return;
+    await Promise.race([
+      pending,
+      new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true })),
+    ]);
+  }
+
   async switchActiveTake(songId: string, stemId: string | null, takeId: string, userAddress?: string, action: 'base' | 'merge' = 'base', merge?: Merge) {
     return withJobLock(`song:${songId}`, async assertLease => {
       if (action === 'merge' && merge) return this.mergeCandidates(songId, merge, userAddress, assertLease);
@@ -750,8 +801,8 @@ export class Service {
       let take = (await listTakesBySong(songId)).find(take => take.id === takeId);
       if (!take) throw failure('Take not found in this song', 404);
       const isLayerTake = take.task === 'lego' || take.provenance?.target === 'layer';
-      const isFullSongCover = take.task === 'cover' && !take.provenance?.region;
-      if (stemId !== null && stemId !== take.stem_id && !isLayerTake && !isFullSongCover) throw failure('Take does not belong to the selected stem', 409);
+      const isFullSongRemix = take.task === 'remix' && !take.provenance?.region;
+      if (stemId !== null && stemId !== take.stem_id && !isLayerTake && !isFullSongRemix) throw failure('Take does not belong to the selected stem', 409);
       if (take.is_active) return { success: true, activeTakeId: takeId, take, versionState: 'merged' };
       const stems = await listStemsBySong(songId);
       const takes = await listTakesBySong(songId);
@@ -782,8 +833,8 @@ export class Service {
         is_solo: existingLayerStem?.is_solo ?? false,
       } : undefined;
       const masterStem = stems.find(stem => stem.name.toLowerCase() === 'master' || stem.id.startsWith('stem-master') || stem.id.startsWith('stm-master'));
-      const targetStemId = layer?.id ?? (isFullSongCover ? (masterStem?.id ?? take.stem_id ?? null) : take.stem_id);
-      const master = !layer && (isFullSongCover || take.provenance?.target === 'master' || !targetStemId || targetStemId.startsWith('stem-master') || targetStemId.startsWith('stm-master') || stems.some(stem => stem.id === targetStemId && stem.name.toLowerCase() === 'master'));
+      const targetStemId = layer?.id ?? (isFullSongRemix ? (masterStem?.id ?? take.stem_id ?? null) : take.stem_id);
+      const master = !layer && (isFullSongRemix || take.provenance?.target === 'master' || !targetStemId || targetStemId.startsWith('stem-master') || targetStemId.startsWith('stm-master') || stems.some(stem => stem.id === targetStemId && stem.name.toLowerCase() === 'master'));
       if (layer) {
         take = {
           ...take,
@@ -803,7 +854,7 @@ export class Service {
             mergedInto: layer.id,
           },
         };
-      } else if (isFullSongCover) {
+      } else if (isFullSongRemix) {
         take = {
           ...take,
           provenance: {
@@ -828,9 +879,9 @@ export class Service {
         ? takes
             .filter(item => item.id !== takeId && !item.is_active && (item.task === 'lego' || item.provenance?.target === 'layer') && (item.provenance?.layerName || (item.provenance?.parameters as any)?.trackName || 'instrument').toLowerCase() === layerName)
             .map(item => item.id)
-        : isFullSongCover
+        : isFullSongRemix
           ? takes
-              .filter(item => item.id !== takeId && !item.is_active && item.task === 'cover' && !item.provenance?.region)
+              .filter(item => item.id !== takeId && !item.is_active && item.task === 'remix' && !item.provenance?.region)
               .map(item => item.id)
           : undefined;
       const mergedTake = { ...finalTake, is_active: true, stem_id: targetStemId };
