@@ -691,7 +691,8 @@ export function requireSessionPayment(
       if (!network) {
         return reply.status(400).send({ error: 'x-network-id header is required for payment challenge' });
       }
-      const payHeader = buildPaymentRequiredHeader(config.amountWei, network, request.url, config.payTo);
+      const cachedAsset = facilitatorChainsCache?.chains.find((c) => c.network === network)?.asset;
+      const payHeader = buildPaymentRequiredHeader(config.amountWei, network, request.url, config.payTo, cachedAsset);
       return reply.status(402)
         .header('PAYMENT-REQUIRED', payHeader)
         .header('access-control-expose-headers', 'PAYMENT-REQUIRED, x-session-budget-limit, x-session-budget-used, x-session-budget-remaining')
