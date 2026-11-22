@@ -151,8 +151,10 @@ export function deriveDeterministicSessionId(
     throw new Error(`Missing user identifier for ${provider}`);
   }
   const secret = getProviderSecret(provider);
+  // Immutable cryptographic KDF domain separator for Thirdweb Enclave sessionIds.
+  // Changing this string derives different wallets and locks existing OAuth users out.
   return createHmac('sha256', secret)
-    .update(`oauth:${provider}:${normalizedId}`)
+    .update(`rawchunks:oauth:${provider}:${normalizedId}`)
     .digest('hex');
 }
 
