@@ -5,13 +5,15 @@ import { getSongById } from '../databases/songs.js';
 import { listTakesBySong } from '../databases/takes.js';
 import { listCommitsBySong } from '../databases/commits.js';
 import { sourceSettings } from '../editing/service.js';
+import { readStoredAlignment } from '../scribe/service.js';
 import { client } from '../generation/client.js';
 import { withJobLock, publishVoice } from '../broker/valkey.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './format.js';
 import { RequestError, checkUserOrPair, getWalletPair } from '../databases/users.js';
 
-export const VOICE_MODELS = { turbo: 'acestep-v15-xl-turbo', sft: 'acestep-v15-xl-sft' } as const;
+export const VOICE_MODELS = { sft: 'acestep-v15-xl-sft' } as const;
+const SUPPORTED_VOICE_RUNTIME_MODELS = new Set<string>(['acestep-v15-xl-sft', 'acestep-v15-xl-turbo']);
 export type VoiceMode = 'reference' | 'trained';
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
 function stable(value: any): string {
@@ -24,7 +26,7 @@ const text = (value: unknown): value is string => typeof value === 'string' && !
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const digest = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function trainingMetadata(metadata: Record<string, unknown>): Record<string, unknown> {
-  const keys = ['caption', 'lyrics', 'raw_lyrics', 'bpm', 'keyscale', 'language', 'timesignature', 'is_instrumental'];
+  const keys = ['caption', 'lyrics', 'raw_lyrics', 'lyrics_alignment', 'bpm', 'keyscale', 'language', 'timesignature', 'is_instrumental'];
   return Object.fromEntries(keys.filter(key => metadata[key] !== undefined && metadata[key] !== null).map(key => [key, metadata[key]]));
 }
 class ArtifactError extends Error {}
@@ -32,7 +34,7 @@ class ArtifactError extends Error {}
 export interface TrainingModel { model: string; checkpoint_fingerprint: string; training_config: Record<string, unknown>; }
 export interface TrainingItem {
   task_id: string; status: string; stage?: string; step?: number; total_steps?: number; loss?: number; error?: string;
-  artifact?: { files: Array<{ filename: string; digest: string; content_type?: string }>; manifest: string; digest: string; checkpoint_fingerprint: string; metrics?: Record<string, unknown> };
+  artifact?: { files: Array<{ filename: string; digest: string; content_type?: string; r2_key?: string; r2_url?: string }>; manifest: string; digest: string; checkpoint_fingerprint: string; metrics?: Record<string, unknown> };
 }
 interface TrainingWorker {
   trainingOptions(): Promise<{ models: TrainingModel[] }>;
