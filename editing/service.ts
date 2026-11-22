@@ -586,7 +586,7 @@ export class Service {
     return { taskId: response.task_id, status: response.status, songId: params.songId, stemId: params.stemId, task: params.task };
   }
 
-  async finalizeEditResult(params: { taskId: string; songId: string; stemId?: string; userAddress: string; task: Edit['task']; prompt?: string; repaintingStart?: number; repaintingEnd?: number }): Promise<any> {
+  async finalizeEditResult(params: { taskId: string; songId: string; stemId?: string; userAddress: string; task: Edit['task']; prompt?: string; editStart?: number; editEnd?: number }): Promise<any> {
     const initial = await getTaskContext<Context>(params.taskId);
     if (!initial || initial.kind !== 'edit') throw failure('Unknown edit task', 404);
     if (initial.workerTaskId) return this.finalizeEditResult({ ...params, taskId: initial.workerTaskId });
@@ -642,23 +642,33 @@ export class Service {
       if (!ctx.audioUrl) {
         if (ctx.provenance?.region) {
           const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(rawUrl)]);
-          let baseBuffer = source.buffer;
-          if (ctx.params.task === 'lego') {
-            baseBuffer = silentWave(await decodeWave(source.buffer));
-          } else if (ctx.params.task === 'extend') {
-            const decodedSource = await decodeWave(source.buffer);
-            const srcDur = readWave(decodedSource).duration;
-            const insertPt = ctx.provenance.region.start;
-            const extEnd = ctx.provenance.region.end;
-            const extLen = extEnd - insertPt;
-            if (insertPt > 0 && insertPt < srcDur - 0.05 && extLen > 0) {
-              const prefix = padWave(sliceWave(decodedSource, { start: 0, end: insertPt }), srcDur + extLen);
-              baseBuffer = await composeEdit(prefix, decodedSource, { start: extEnd, end: srcDur + extLen }, insertPt);
+          const decodedSource = await decodeWave(source.buffer);
+          const srcDur = readWave(decodedSource).duration;
+          const decodedGen = await decodeWave(generated.buffer);
+          const genDur = readWave(decodedGen).duration;
+          const isMidSongExtend = ctx.params.task === 'extend' && ctx.provenance.region.start > 0 && ctx.provenance.region.start < srcDur - 0.05;
+          const workerAlreadySplicedEdit = ctx.params.task === 'edit' && Math.abs(genDur - srcDur) <= 0.15;
+          const workerAlreadySplicedEndExtend = ctx.params.task === 'extend' && !isMidSongExtend && Math.abs(genDur - ctx.provenance.region.end) <= 0.25;
+          if (workerAlreadySplicedEdit || workerAlreadySplicedEndExtend) {
+            ctx.provenance.outputDuration = genDur;
+            ctx.audioUrl = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, decodedGen));
+          } else {
+            let baseBuffer = source.buffer;
+            if (ctx.params.task === 'lego') {
+              baseBuffer = silentWave(decodedSource);
+            } else if (ctx.params.task === 'extend') {
+              const insertPt = ctx.provenance.region.start;
+              const extEnd = ctx.provenance.region.end;
+              const extLen = extEnd - insertPt;
+              if (insertPt > 0 && insertPt < srcDur - 0.05 && extLen > 0) {
+                const prefix = padWave(sliceWave(decodedSource, { start: 0, end: insertPt }), srcDur + extLen);
+                baseBuffer = await composeEdit(prefix, decodedSource, { start: extEnd, end: srcDur + extLen }, insertPt);
+              }
             }
+            const composed = await composeEdit(baseBuffer, generated.buffer, ctx.provenance.region);
+            ctx.provenance.outputDuration = readWave(composed).duration;
+            ctx.audioUrl = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, composed));
           }
-          const composed = await composeEdit(baseBuffer, generated.buffer, ctx.provenance.region);
-          ctx.provenance.outputDuration = readWave(composed).duration;
-          ctx.audioUrl = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, composed));
         } else ctx.audioUrl = await guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}.wav`, rawUrl));
         await save();
       }
@@ -669,7 +679,7 @@ export class Service {
         ctx.take = takes.find((take) => take.id === `take-${id}`);
         if (!ctx.take) {
           ctx.nextTake ??= nextTake(takes); await save();
-          ctx.take = await guarded(assertLease, () => createTake({ id: `take-${id}`, song_id: params.songId, stem_id: stemId, take_number: ctx.nextTake, model: ctx.model, task: ctx.params.task, prompt: ctx.params.prompt || null, lyrics: ctx.params.lyrics ?? null, repainting_start: ctx.params.repaintingStart ?? null, repainting_end: ctx.params.repaintingEnd ?? null, url: audioUrl, waveform_url: null, is_active: false, seed: ctx.params.seed ?? null, provenance: ctx.provenance ?? null }));
+          ctx.take = await guarded(assertLease, () => createTake({ id: `take-${id}`, song_id: params.songId, stem_id: stemId, take_number: ctx.nextTake, model: ctx.model, task: ctx.params.task, prompt: ctx.params.prompt || null, lyrics: ctx.params.lyrics ?? null, editing_start: ctx.params.editStart ?? null, editing_end: ctx.params.editEnd ?? null, url: audioUrl, waveform_url: null, is_active: false, seed: ctx.params.seed ?? null, provenance: ctx.provenance ?? null }));
         }
         await save();
       }
@@ -725,7 +735,11 @@ export class Service {
       await scribeQueue.enqueue(ctx.params.songId, { priority: 'urgent', force: true }).catch(() => {});
     }
     ctx.result = { status: 'ready', progress: 100, stems: ctx.extracted };
-    await setTaskContext(taskId, ctx, { terminal: true }); return ctx.result;
+    await setTaskContext(taskId, ctx, { terminal: true });
+    for (const fn of stemsListeners) {
+      try { fn(ctx.params.songId); } catch { }
+    }
+    return ctx.result;
   }
 
   async switchActiveTake(songId: string, stemId: string | null, takeId: string, userAddress?: string, action: 'base' | 'merge' = 'base', merge?: Merge) {
