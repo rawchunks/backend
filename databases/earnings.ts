@@ -215,11 +215,26 @@ function atomicsToUsd(atomics: bigint): number {
   return Number(atomics) / 1_000_000;
 }
 
-export function classifyNetwork(network?: string | null): {
+export function classifyNetwork(
+  network?: string | null,
+  chain?: FacilitatorChain,
+): {
   family: 'base' | 'tempo' | 'solana' | 'other';
   label: string;
 } {
   if (!network) return { family: 'other', label: 'Unassigned' };
+  if (chain) {
+    const nameLower = chain.name.toLowerCase();
+    const family: 'base' | 'tempo' | 'solana' | 'other' =
+      chain.namespace === 'solana'
+        ? 'solana'
+        : nameLower.startsWith('base')
+          ? 'base'
+          : nameLower.startsWith('tempo')
+            ? 'tempo'
+            : 'other';
+    return { family, label: chain.name };
+  }
   const lower = network.toLowerCase();
   if (lower.startsWith('solana:')) {
     return {
@@ -229,9 +244,7 @@ export function classifyNetwork(network?: string | null): {
   }
   if (lower === 'eip155:84532') return { family: 'base', label: 'Base Sepolia' };
   if (lower === 'eip155:8453') return { family: 'base', label: 'Base' };
-  if (lower === 'eip155:42431' || lower === 'eip155:4217') {
-    return { family: 'tempo', label: lower === 'eip155:42431' ? 'Tempo Testnet' : 'Tempo' };
-  }
+  if (lower === 'eip155:42431') return { family: 'tempo', label: 'Tempo Moderato' };
   return { family: 'other', label: network };
 }
 
@@ -798,7 +811,7 @@ export async function getCreatorEarnings(
         const network = song[mode] || null;
         const chainSongId = song.chain_song_id?.[mode] || null;
         const modeTxHash = song.tx_hash?.[mode] || null;
-        const { family, label } = classifyNetwork(network);
+        const { family, label } = classifyNetwork(network, network ? chains.get(network) : undefined);
         let onChain: OnChainSongState | null = null;
 
         if (chainSongId && network) {
@@ -999,7 +1012,7 @@ export async function getCreatorEarnings(
 
       const net = row.network || songItem.network;
       if (!net || !activeSet.has(net)) continue;
-      const { family, label } = classifyNetwork(net);
+      const { family, label } = classifyNetwork(net, chains.get(net));
       let evStreamedMs = Number(toBigIntSafe(row.streamed_ms));
       if (row.kind === 'stream' && evStreamedMs <= 0 && songItem.streamPriceUsd > 0) {
         evStreamedMs = Math.round((atomicsToUsd(grossAtomics) * 60000) / songItem.streamPriceUsd);
