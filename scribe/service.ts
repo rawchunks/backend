@@ -1021,19 +1021,26 @@ function publicCacheKey(songId: string): string {
 }
 
 type LyricsUpdatedListener = (songId: string) => Promise<void> | void;
-const lyricsUpdatedListeners = new Set<LyricsUpdatedListener>();
+let lyricsUpdatedListeners: Set<LyricsUpdatedListener> | undefined;
+
+function getLyricsUpdatedListeners(): Set<LyricsUpdatedListener> {
+  lyricsUpdatedListeners ??= new Set<LyricsUpdatedListener>();
+  return lyricsUpdatedListeners;
+}
 
 export function onLyricsUpdated(listener: LyricsUpdatedListener): () => void {
-  lyricsUpdatedListeners.add(listener);
+  const set = getLyricsUpdatedListeners();
+  set.add(listener);
   return () => {
-    lyricsUpdatedListeners.delete(listener);
+    set.delete(listener);
   };
 }
 
 async function notifyLyricsUpdated(songId: string): Promise<void> {
-  if (lyricsUpdatedListeners.size === 0) return;
+  const set = getLyricsUpdatedListeners();
+  if (set.size === 0) return;
   await Promise.allSettled(
-    Array.from(lyricsUpdatedListeners, (listener) => Promise.resolve(listener(songId)))
+    Array.from(set, (listener) => Promise.resolve(listener(songId)))
   );
 }
 
