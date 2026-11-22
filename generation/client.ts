@@ -11,8 +11,8 @@ const ACESTEP_API_KEY = process.env.ACESTEP_API_KEY || '';
 
 export interface Release {
   model?: 'acestep-v15-turbo' | 'acestep-v15-xl-turbo' | 'acestep-v15-xl-sft' | 'acestep-v15-xl-base' | string;
-  task?: 'text2music' | 'repaint' | 'lego' | 'complete' | 'cover' | 'extract';
-  task_type?: 'text2music' | 'repaint' | 'lego' | 'complete' | 'cover' | 'extract';
+  task?: 'text2music' | 'repaint' | 'lego' | 'complete' | 'cover' | 'cover-nofsq' | 'extract';
+  task_type?: 'text2music' | 'repaint' | 'lego' | 'complete' | 'cover' | 'cover-nofsq' | 'extract';
   instruction?: string;
   thinking?: boolean;
   prompt?: string;
@@ -21,8 +21,18 @@ export interface Release {
   sample_mode?: boolean;
   sample_query?: string;
   use_format?: boolean;
+  use_cot_metas?: boolean;
   use_cot_caption?: boolean;
   use_cot_language?: boolean;
+  use_adg?: boolean;
+  dcw_enabled?: boolean;
+  cfg_interval_start?: number;
+  cfg_interval_end?: number;
+  sampler_mode?: 'euler' | 'heun';
+  enable_normalization?: boolean;
+  lm_cfg_scale?: number;
+  lm_temperature?: number;
+  lm_top_p?: number;
   use_random_seed?: boolean;
   vocal_language?: string;
   bpm?: number;
@@ -43,7 +53,6 @@ export interface Release {
   repaint_wav_crossfade_sec?: number;
   reference_audio_path?: string;
   audio_cover_strength?: number;
-  cover_noise_strength?: number;
   track_name?: string;
   track_classes?: string[];
   global_caption?: string;
@@ -66,7 +75,7 @@ export interface TrainingOptions {
   models: Array<{ model: string; checkpoint_fingerprint: string; training_config: Record<string, unknown> }>;
 }
 export interface TrainingArtifact {
-  files: Array<{ filename: string; digest: string; content_type?: string }>;
+  files: Array<{ filename: string; digest: string; content_type?: string; r2_key?: string; r2_url?: string }>;
   manifest: string;
   digest: string;
   checkpoint_fingerprint: string;
@@ -284,7 +293,7 @@ export class Client {
     return out;
   }
 
-  async separate(payload: { src_audio_path: string; stem_type?: string; wait?: boolean }, options: { idempotencyKey?: string } = {}): Promise<{
+  async separate(payload: { src_audio_path: string; stem_type?: string; model?: 'htdemucs' | 'bs_roformer'; wait?: boolean }, options: { idempotencyKey?: string } = {}): Promise<{
     task_id: string;
     status: string;
     stems: { vocals?: string; drums?: string; bass?: string; other?: string; instrumental?: string };
@@ -306,6 +315,17 @@ export class Client {
       if (!record(item)) continue;
       const id = item.task_id ?? item.id ?? key;
       if (typeof id !== 'string' || !id) continue;
+      // The worker returns an empty status=0 sentinel for expired/unknown task IDs.
+      const isEmptyUnknownSentinel =
+        item.status === 0 &&
+        (item.result === '[]' || (Array.isArray(item.result) && item.result.length === 0)) &&
+        !item.stems &&
+        !item.audio_urls &&
+        !item.audio_paths &&
+        !item.error &&
+        item.stage === undefined &&
+        item.progress === undefined;
+      if (isEmptyUnknownSentinel) continue;
       let status = state(item.status);
       let parsed: unknown = item.result;
       if (typeof parsed === 'string') {
