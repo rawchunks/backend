@@ -9,14 +9,21 @@ import { createStem, updateStemMixer, listStemsBySong } from '../databases/stems
 import { createCommit, listCommitsBySong } from '../databases/commits.js';
 import { persistAudioToR2, readAudio, uploadToR2 } from '../storage/r2.js';
 import { composeEdit, decodeWave, mixWaves, readWave, sliceWave, padWave, silentWave, getInMemoryPeaks } from './audio.js';
-import { scribeQueue } from '../scribe/service.js';
+import { scribeQueue, readStoredAlignment } from '../scribe/service.js';
+import { COMPLETE_PRESETS, partitionSongTags } from '../options.js';
+
+const stemsListeners = new Set<(songId: string) => void>();
+export function onStemsUpdated(fn: (songId: string) => void): () => void {
+  stemsListeners.add(fn);
+  return () => { stemsListeners.delete(fn); };
+}
 
 export interface Edit {
   songId: string;
   stemId?: string;
   sourceTakeId?: string;
   userAddress: string;
-  task: 'repaint' | 'lego' | 'complete' | 'extend' | 'cover' | 'extract';
+  task: 'edit' | 'lego' | 'complete' | 'extend' | 'remix' | 'extract';
   prompt?: string;
   lyrics?: string;
   seed?: number;
@@ -24,19 +31,19 @@ export interface Edit {
   keyScale?: string;
   timeSignature?: string;
   vocalLanguage?: string;
-  repaintingStart?: number;
-  repaintingEnd?: number;
-  repaintMode?: 'conservative' | 'balanced' | 'aggressive';
-  repaintStrength?: number;
-  repaintLatentCrossfadeFrames?: number;
-  repaintWavCrossfadeSec?: number;
+  editStart?: number;
+  editEnd?: number;
+  editMode?: 'conservative' | 'balanced' | 'aggressive';
+  editStrength?: number;
+  editLatentCrossfadeFrames?: number;
+  editCrossfadeSec?: number;
   globalCaption?: string;
   trackName?: string;
   trackClasses?: string[];
   legoContextTrackIds?: string[];
   audioDuration?: number;
-  coverStrength?: number;
-  coverNoiseStrength?: number;
+  remixStrength?: number;
+  remixMode?: 'style' | 'preserve';
   srcAudioUrl?: string;
   modelQuality?: 'turbo' | 'sft' | 'base';
   modelVariant?: 'turbo' | 'sft' | 'base';
@@ -72,19 +79,74 @@ interface Context {
   result?: any;
 }
 
-const taskSchema = z.enum(['repaint', 'lego', 'complete', 'extend', 'cover', 'extract']);
+const taskSchema = z.enum(['edit', 'lego', 'complete', 'extend', 'remix', 'extract']);
 const modelSchema = z.enum(['turbo', 'sft', 'base']);
 const editSchema = z.object({
   songId: z.string().min(1), stemId: z.string().optional(), sourceTakeId: z.string().optional(), userAddress: z.string().min(1), task: taskSchema,
   prompt: z.string().optional(), lyrics: z.string().optional(), srcAudioUrl: z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/i.test(value) || /^https?:\/\//i.test(value)).optional(),
   seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), bpm: z.number().finite().min(30).max(300).optional(), keyScale: z.string().optional(), timeSignature: z.string().optional(), vocalLanguage: z.string().optional(),
   modelQuality: modelSchema.optional(), modelVariant: modelSchema.optional(),
-  repaintingStart: z.number().finite().min(0).optional(), repaintingEnd: z.number().finite().min(0).optional(),
-  repaintMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(), repaintStrength: z.number().finite().min(0).max(1).optional(),
-  repaintLatentCrossfadeFrames: z.number().finite().int().min(0).optional(), repaintWavCrossfadeSec: z.number().finite().min(0).optional(),
-  audioDuration: z.number().finite().min(5).optional(), coverStrength: z.number().finite().min(0).max(1).optional(), coverNoiseStrength: z.number().finite().min(0).max(1).optional(),
+  editStart: z.number().finite().min(0).optional(), editEnd: z.number().finite().min(0).optional(),
+  editMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(), editStrength: z.number().finite().min(0).max(1).optional(),
+  editLatentCrossfadeFrames: z.number().finite().int().min(0).optional(), editCrossfadeSec: z.number().finite().min(0).optional(),
+  audioDuration: z.number().finite().min(5).optional(), remixStrength: z.number().finite().min(0).max(1).optional(), remixMode: z.enum(['style', 'preserve']).optional(),
   globalCaption: z.string().optional(), trackName: z.string().optional(), trackClasses: z.array(z.string()).optional(), legoContextTrackIds: z.array(z.string()).optional(),
 });
+
+function buildSongStyleDNA(parts: Array<string | undefined | null>, maxChars = 420): string {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const part of parts) {
+    if (typeof part !== 'string') continue;
+    for (const piece of part.split(',')) {
+      const trimmed = piece.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      tokens.push(trimmed);
+    }
+  }
+  const joined = tokens.join(', ');
+  return joined.length <= maxChars ? joined : joined.slice(0, maxChars).replace(/,\s*[^,]*$/, '').trim();
+}
+
+function mergeStylePrompt(userPrompt: string, songStyleDNA: string, maxChars = 480): string {
+  const cleanUser = userPrompt.trim();
+  const cleanDNA = songStyleDNA.trim();
+  if (!cleanUser) return cleanDNA;
+  if (!cleanDNA) return cleanUser;
+  if (cleanUser.toLowerCase().includes(cleanDNA.toLowerCase())) return cleanUser;
+  const combined = `${cleanUser}. Style: ${cleanDNA}`;
+  return combined.length <= maxChars ? combined : combined.slice(0, maxChars).replace(/,\s*[^,]*$/, '').trim();
+}
+
+function sliceWindowLyrics(takes: any[], fullLyrics: string, startSec: number, endSec: number, fullDuration: number): string {
+  if (fullDuration <= 240 || !fullLyrics.trim() || fullLyrics.trim() === '[Instrumental]') return fullLyrics;
+  const alignment = readStoredAlignment(takes);
+  if (!alignment?.lines?.length) return fullLyrics;
+  const padSec = 45.0;
+  let winStart = Math.max(0, startSec - padSec);
+  let winEnd = Math.min(fullDuration, endSec + padSec);
+  if (winEnd - winStart > 240.0) {
+    const center = 0.5 * (startSec + endSec);
+    winStart = Math.max(0, Math.min(startSec, center - 120.0));
+    winEnd = Math.min(fullDuration, winStart + 240.0);
+  }
+  const selected: string[] = [];
+  for (let i = 0; i < alignment.lines.length; i++) {
+    const line = alignment.lines[i];
+    if (line.isTag) continue;
+    if (typeof line.start === 'number' && typeof line.end === 'number' && line.end >= winStart && line.start <= winEnd) {
+      if (i > 0 && alignment.lines[i - 1]?.isTag) {
+        const tag = alignment.lines[i - 1].text.trim();
+        if (tag && selected[selected.length - 1] !== tag) selected.push(tag);
+      }
+      if (line.text.trim()) selected.push(line.text.trim());
+    }
+  }
+  return selected.length ? selected.join('\n') : fullLyrics;
+}
 
 function failure(message: string, statusCode = 400): Error {
   return Object.assign(new Error(message), { statusCode });
