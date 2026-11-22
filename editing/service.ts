@@ -208,7 +208,7 @@ export class Service {
       const url = await guarded(assertLease, () => uploadToR2('versions', `sections/${id}.wav`, section, 'audio/wav'));
       const take = await guarded(assertLease, () => createTake({
         id, song_id: song.id, stem_id: stem?.id ?? null, take_number: nextTake(takes), model: 'slice', task: 'extract', url, is_active: false,
-        repainting_start: region.start, repainting_end: region.end,
+        editing_start: region.start, editing_end: region.end,
         provenance: { taskId: id, sourceUrl, sourceTakeId: sourceTake?.id ?? null, sourceDuration: readWave(source).duration, outputDuration: readWave(section).duration, audioOffset: 0, target: !stem || stem.name.toLowerCase() === 'master' ? 'master' : 'stem', targetStemId: stem?.id ?? null, region, parameters: params },
       }));
       return { success: true, take };
@@ -285,10 +285,10 @@ export class Service {
     if (params.task === 'extract' && (!rawExtractTrack || rawExtractTrack === 'all' || rawExtractTrack === 'other' || rawExtractTrack === 'instrumental')) {
       return this.separateStems({ songId: params.songId, stemType: rawExtractTrack || (params as any).stemType || 'all', srcAudioUrl: params.srcAudioUrl, userAddress: params.userAddress });
     }
-    if (params.task === 'repaint' && (params.repaintingStart === undefined || params.repaintingEnd === undefined || params.repaintingEnd <= params.repaintingStart)) throw failure('Repainting start and end bounds must define a positive interval');
+    if (params.task === 'edit' && (params.editStart === undefined || params.editEnd === undefined || params.editEnd <= params.editStart)) throw failure('Edit start and end bounds must define a positive interval');
     if (params.task === 'extend' && params.audioDuration === undefined) throw failure('Target audio duration is required for extension');
     if (params.task === 'lego' && !params.trackName?.trim()) throw failure('Select the instrument track to generate');
-    if (params.task === 'cover' && params.coverStrength === undefined) throw failure('Cover strength is required');
+    if (params.task === 'remix' && params.remixStrength === undefined) throw failure('Remix strength is required');
     const song = await getSongById(params.songId);
     if (!song) throw failure(`Song ${params.songId} not found`, 404);
     const stems = await listStemsBySong(params.songId);
@@ -323,9 +323,19 @@ export class Service {
     if ((!inherited.lyrics || inherited.lyrics.trim().toLowerCase() === '[instrumental]') && anyTakeWithLyrics?.lyrics) {
       inherited.lyrics = anyTakeWithLyrics.lyrics;
     }
-    const songTagsStr = Array.isArray(song.tags) && song.tags.length ? song.tags.join(', ') : '';
-    const basePrompt = inherited.prompt || songTagsStr || '';
-    const combinedGlobalCaption = [inherited.prompt, songTagsStr].filter(Boolean).join(', ') || basePrompt;
+    const partitioned = partitionSongTags({
+      genres: Array.isArray((song as any).genres) ? (song as any).genres : undefined,
+      production: Array.isArray((song as any).production) ? (song as any).production : undefined,
+      mood: Array.isArray((song as any).mood) ? (song as any).mood : undefined,
+      vocal: Array.isArray((song as any).vocal) ? (song as any).vocal : undefined,
+      tags: Array.isArray(song.tags) ? song.tags : undefined,
+    });
+    const songStyleDNA = buildSongStyleDNA([
+      params.globalCaption,
+      inherited.prompt,
+      ...partitioned.allConditioningTags,
+      ...(Array.isArray(song.tags) ? song.tags : []),
+    ]);
     const VALID_TRACK_NAMES = new Set([
       'vocals', 'backing_vocals', 'drums', 'bass', 'guitar', 'keyboard',
       'percussion', 'strings', 'synth', 'fx', 'brass', 'woodwinds',
@@ -373,18 +383,20 @@ export class Service {
     const inheritedCleanLyrics = typeof inherited.lyrics === 'string' && inherited.lyrics.trim().toLowerCase() !== '[instrumental]'
       ? inherited.lyrics.trim()
       : '';
-    const resolvedLyrics = params.task === 'lego'
-      ? (isVocalLayer ? (params.lyrics?.trim() || inheritedCleanLyrics || '') : '[Instrumental]')
-      : (params.lyrics !== undefined ? params.lyrics.trim() : (inherited.lyrics ?? ''));
+    const resolvedLyrics = params.task === 'extract'
+      ? ''
+      : params.task === 'lego'
+        ? (isVocalLayer ? (params.lyrics?.trim() || inheritedCleanLyrics || '') : '[Instrumental]')
+        : (params.lyrics !== undefined ? params.lyrics.trim() : (inherited.lyrics ?? ''));
     const resolvedVocalLanguage = (params.vocalLanguage || inherited.vocalLanguage || 'en').toLowerCase();
     const userPrompt = params.prompt?.trim() || '';
-    const effectivePrompt = params.task === 'lego'
-      ? (userPrompt
-          ? (combinedGlobalCaption && !userPrompt.toLowerCase().includes(combinedGlobalCaption.toLowerCase())
-              ? `${userPrompt} (${combinedGlobalCaption})`
-              : userPrompt)
-          : (combinedGlobalCaption ? `${normalizedTrack.replace('_', ' ')} (${combinedGlobalCaption})` : normalizedTrack.replace('_', ' ')))
-      : (userPrompt || basePrompt);
+    const effectivePrompt = params.task === 'extract'
+      ? ''
+      : params.task === 'remix'
+        ? (userPrompt || songStyleDNA)
+        : params.task === 'lego'
+          ? mergeStylePrompt(userPrompt || normalizedTrack.replace('_', ' '), songStyleDNA)
+          : mergeStylePrompt(userPrompt, songStyleDNA);
     params = {
       ...params,
       lyrics: resolvedLyrics,
@@ -392,52 +404,105 @@ export class Service {
       keyScale: params.keyScale ?? inherited.keyScale,
       timeSignature: params.timeSignature ?? inherited.timeSignature,
       vocalLanguage: resolvedVocalLanguage,
-      globalCaption: params.globalCaption?.trim() || combinedGlobalCaption || undefined,
+      globalCaption: songStyleDNA || undefined,
       prompt: effectivePrompt,
     };
-    if (params.task === 'repaint' || params.task === 'extend') {
+    if (params.task === 'edit') {
       params = {
         ...params,
-        repaintMode: params.repaintMode ?? 'balanced',
-        repaintStrength: params.repaintStrength ?? 0.5,
+        editMode: params.editMode ?? 'balanced',
+        editStrength: params.editStrength ?? 0.5,
+      };
+    } else if (params.task === 'extend') {
+      params = {
+        ...params,
+        editMode: params.editMode ?? 'balanced',
+        editStrength: params.editStrength ?? 0.35,
       };
     }
-    const quality = params.modelQuality ?? params.modelVariant ?? 'base';
-    if ((params.task === 'lego' || params.task === 'complete' || params.task === 'extract') && quality !== 'base') throw failure(`${params.task} requires the XL Base model`);
+    const isBaseOnlyTask = params.task === 'lego' || params.task === 'complete' || params.task === 'extract';
+    const quality = params.modelQuality ?? params.modelVariant ?? (isBaseOnlyTask ? 'base' : 'sft');
+    if (isBaseOnlyTask && quality !== 'base') throw failure(`${params.task} requires the XL Base model`);
     const model = `acestep-v15-xl-${quality}`;
-    const workerTask = params.task === 'extend' ? 'repaint' : params.task;
+    const workerTask: Release['task_type'] =
+      params.task === 'edit' || params.task === 'extend'
+        ? 'repaint'
+        : params.task === 'remix'
+          ? (params.remixMode === 'preserve' ? 'cover-nofsq' : 'cover')
+          : params.task;
+    const guidanceScale = quality === 'turbo'
+      ? 1.0
+      : params.task === 'edit' || params.task === 'extend' || params.task === 'extract'
+        ? 6.0
+        : params.task === 'lego' || params.task === 'remix'
+          ? 6.5
+          : 7.0;
     const payload: Release = {
       model, task: workerTask, task_type: workerTask, src_audio_path: srcAudio,
       prompt: params.prompt ?? '', lyrics: params.lyrics ?? '',
       thinking: false,
       sample_mode: false,
       inference_steps: quality === 'turbo' ? 8 : 50,
-      guidance_scale: quality === 'turbo' ? 1.0 : 7.0,
+      guidance_scale: guidanceScale,
       shift: refinementShift(model),
+      use_adg: quality === 'base' && (params.task === 'lego' || params.task === 'extract' || params.task === 'complete' || params.task === 'remix'),
+      dcw_enabled: quality === 'turbo',
+      cfg_interval_start: 0.0,
+      cfg_interval_end: quality === 'turbo' ? 1.0 : (params.task === 'edit' || params.task === 'extend' ? 0.95 : 1.0),
+      sampler_mode: (quality !== 'turbo' && (params.task === 'edit' || params.task === 'extend')) ? 'heun' : 'euler',
+      enable_normalization: params.task === 'remix',
       batch_size: 1, audio_format: 'wav',
       use_format: false, use_cot_caption: false, use_cot_language: false,
       seed: params.seed, use_random_seed: params.seed === undefined,
       bpm: params.bpm, key_scale: params.keyScale, time_signature: params.timeSignature, vocal_language: params.vocalLanguage,
     };
     let sourceDuration = currentTake?.provenance?.outputDuration ?? song.duration ?? null;
-    if (params.task === 'extend' || params.task === 'repaint') {
+    if (params.task === 'extend' || params.task === 'edit') {
+      let workerStart = params.editStart;
+      let workerEnd = params.editEnd;
       if (params.task === 'extend' || !sourceDuration || sourceDuration <= 0) {
         const source = await decodeWave((await readAudio(srcAudio)).buffer);
         sourceDuration = readWave(source).duration;
         if (params.task === 'extend') {
           if (params.audioDuration! <= sourceDuration) throw failure('Extension duration must be greater than the source duration');
           const extLength = params.audioDuration! - sourceDuration;
-          const insertPoint = (params.repaintingEnd !== undefined && params.repaintingEnd > 0 && params.repaintingEnd < sourceDuration - 0.05)
-            ? params.repaintingEnd
+          const insertPoint = (params.editEnd !== undefined && params.editEnd > 0 && params.editEnd < sourceDuration - 0.05)
+            ? params.editEnd
             : sourceDuration;
           const targetDuration = insertPoint + extLength;
           const prefixWave = insertPoint < sourceDuration - 0.05 ? sliceWave(source, { start: 0, end: insertPoint }) : source;
-          params = { ...params, repaintingStart: insertPoint, repaintingEnd: targetDuration };
-          payload.src_audio_path = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, padWave(prefixWave, Math.ceil(targetDuration)));
+          const prefixUrl = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, prefixWave);
+          const paddedUrl = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, padWave(prefixWave, Math.ceil(targetDuration)));
+          const beatSec = params.bpm && params.bpm >= 40 ? 60 / params.bpm : 0.5;
+          const snappedOverlap = Math.max(0.5, Math.min(1.5, Math.round(1.0 / beatSec) * beatSec));
+          const pickupOverlap = insertPoint > 2.0 ? Math.min(snappedOverlap, insertPoint * 0.25) : 0;
+          params = { ...params, editStart: insertPoint, editEnd: targetDuration };
+          workerStart = Math.max(0, Number((insertPoint - pickupOverlap).toFixed(3)));
+          workerEnd = targetDuration;
+          payload.src_audio_path = paddedUrl;
+          payload.reference_audio_path = prefixUrl;
           payload.audio_duration = targetDuration;
         }
       }
-      Object.assign(payload, { chunk_mask_mode: 'explicit', repainting_start: params.repaintingStart, repainting_end: params.repaintingEnd, repaint_mode: params.repaintMode, repaint_strength: params.repaintStrength, repaint_latent_crossfade_frames: params.repaintLatentCrossfadeFrames, repaint_wav_crossfade_sec: params.repaintWavCrossfadeSec });
+      if (params.task === 'edit') {
+        const refAudio = master?.url || song.url || srcAudio;
+        if (refAudio) payload.reference_audio_path = refAudio;
+        if (sourceDuration && sourceDuration > 240 && params.editStart !== undefined && params.editEnd !== undefined) {
+          payload.lyrics = sliceWindowLyrics(allTakes, payload.lyrics ?? '', params.editStart, params.editEnd, sourceDuration);
+        }
+      }
+      const crossfadeSec = params.editCrossfadeSec !== undefined && params.editCrossfadeSec > 0
+        ? Math.max(0.015, Math.min(0.50, params.editCrossfadeSec))
+        : params.editCrossfadeSec;
+      Object.assign(payload, {
+        chunk_mask_mode: 'explicit',
+        repainting_start: workerStart,
+        repainting_end: workerEnd,
+        repaint_mode: params.editMode,
+        repaint_strength: params.editStrength,
+        repaint_latent_crossfade_frames: params.editLatentCrossfadeFrames,
+        repaint_wav_crossfade_sec: crossfadeSec,
+      });
     }
     if (params.task === 'lego') {
       const nonMasterStems = stems.filter(stem => stem.name.toLowerCase() !== 'master' && stem.url);
@@ -455,46 +520,58 @@ export class Service {
         const mixedBacking = await mixWaves(stemBuffers);
         payload.src_audio_path = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, mixedBacking);
       }
-      const refAudio = master?.url || song.url || srcAudio;
-      if (refAudio) payload.reference_audio_path = refAudio;
       if (params.trackName) payload.track_name = params.trackName;
       if (params.trackClasses) payload.track_classes = params.trackClasses;
       if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
-      if (params.repaintingStart !== undefined && params.repaintingEnd !== undefined && params.repaintingEnd > params.repaintingStart) {
+      const canonicalLegoInstruction = `Generate the ${normalizedTrack.toUpperCase()} track based on the audio context:`;
+      if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
         Object.assign(payload, {
           chunk_mask_mode: 'explicit',
-          repainting_start: params.repaintingStart,
-          repainting_end: params.repaintingEnd,
-          instruction: `Generate a segment of the ${normalizedTrack.toUpperCase()} track based on the audio context:`,
+          repainting_start: params.editStart,
+          repainting_end: params.editEnd,
+          instruction: canonicalLegoInstruction,
         });
       } else {
         Object.assign(payload, {
           chunk_mask_mode: 'auto',
-          instruction: `Generate the ${normalizedTrack.toUpperCase()} track based on the audio context:`,
+          instruction: canonicalLegoInstruction,
         });
       }
     }
     if (params.task === 'extract' && params.trackName) {
       payload.track_name = params.trackName;
+      payload.prompt = '';
+      payload.lyrics = '';
       payload.instruction = `Extract the ${normalizedTrack.toUpperCase()} track from the audio:`;
+      if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
+        Object.assign(payload, {
+          chunk_mask_mode: 'explicit',
+          repainting_start: params.editStart,
+          repainting_end: params.editEnd,
+        });
+      }
     }
-    if (params.globalCaption) payload.global_caption = params.globalCaption;
+    if (params.globalCaption && params.task !== 'extract') payload.global_caption = params.globalCaption;
     if (params.task === 'complete') {
       if (params.audioDuration !== undefined && sourceDuration && params.audioDuration < sourceDuration) {
         throw failure('Completion duration cannot shorten the source duration');
       }
-      if (params.trackClasses) payload.track_classes = params.trackClasses;
+      const trackClasses = params.trackClasses?.length ? params.trackClasses : [...COMPLETE_PRESETS[0].trackClasses];
+      params = { ...params, trackClasses };
+      payload.track_classes = trackClasses;
       if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
     }
-    if (params.task === 'cover') Object.assign(payload, { reference_audio_path: srcAudio, audio_cover_strength: params.coverStrength, cover_noise_strength: params.coverNoiseStrength });
+    if (params.task === 'remix') {
+      Object.assign(payload, { audio_cover_strength: params.remixStrength });
+    }
     const intentId = `edit-${randomUUID()}`;
     const ctx: Context = { kind: 'edit', params: { ...params }, model, dispatch: payload };
     ctx.provenance = {
       taskId: intentId, sourceUrl: srcAudio, sourceTakeId: sourceTake?.id ?? null,
       sourceDuration, target: params.task === 'lego' ? 'layer' : params.stemId && params.stemId !== master?.id ? 'stem' : 'master',
       targetStemId, ...(params.task === 'lego' ? { layerName: params.trackName ?? params.prompt ?? 'instrument' } : {}),
-      region: params.repaintingStart !== undefined && params.repaintingEnd !== undefined ? { start: params.repaintingStart, end: params.repaintingEnd } : null,
-      outputDuration: params.task === 'extend' ? params.audioDuration! : sourceDuration, parameters: { ...params, submitted, resolved: { prompt: payload.prompt, lyrics: payload.lyrics, bpm: payload.bpm, keyScale: payload.key_scale, timeSignature: payload.time_signature, vocalLanguage: payload.vocal_language, seed: payload.seed, shift: payload.shift } },
+      region: params.editStart !== undefined && params.editEnd !== undefined ? { start: params.editStart, end: params.editEnd } : null,
+      outputDuration: params.task === 'extend' ? params.audioDuration! : sourceDuration, parameters: { ...params, submitted, resolved: { prompt: payload.prompt, lyrics: payload.lyrics, bpm: payload.bpm, keyScale: payload.key_scale, timeSignature: payload.time_signature, vocalLanguage: payload.vocal_language, seed: payload.seed, shift: payload.shift, samplerMode: payload.sampler_mode, remixMode: params.remixMode } },
     };
     await setTaskContext(intentId, ctx);
     const response = await client.releaseTask(payload, { idempotencyKey: intentId });
