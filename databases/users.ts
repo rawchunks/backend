@@ -322,7 +322,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
       await songSql`
         INSERT INTO takes (
           id, song_id, stem_id, take_number, model, task, prompt, lyrics,
-          repainting_start, repainting_end, url, waveform_url, is_active, seed, provenance
+          editing_start, editing_end, url, waveform_url, is_active, seed, provenance
         ) VALUES (
           ${newTakeId},
           ${newSongId},
@@ -332,8 +332,8 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
           ${take.task},
           ${take.prompt ?? null},
           ${take.lyrics ?? null},
-          ${take.repainting_start != null ? Number(take.repainting_start) : null},
-          ${take.repainting_end != null ? Number(take.repainting_end) : null},
+          ${take.editing_start != null ? Number(take.editing_start) : null},
+          ${take.editing_end != null ? Number(take.editing_end) : null},
           ${take.url},
           ${take.waveform_url ?? null},
           ${Boolean(take.is_active)},
