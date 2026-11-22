@@ -5,7 +5,7 @@ import { client, refinementShift, type Release, type AudioMeta } from './client.
 import { createSong, finalizeSong, getSongById, countUntitledSongsByCreator } from '../databases/songs.js';
 import { addSongToAlbum } from '../databases/albums.js';
 import { resolveVoice } from '../voice/service.js';
-import { persistAudioToR2 } from '../storage/r2.js';
+import { isInFlightAudio, persistAudioToR2 } from '../storage/r2.js';
 import { scribeQueue } from '../scribe/service.js';
 import { partitionSongTags } from '../options.js';
 
@@ -33,6 +33,10 @@ export interface Generate {
   mood?: string[];
   vocal?: string[];
   timeSignature?: '2' | '3' | '4' | '6';
+  thinking?: boolean;
+  useAdg?: boolean;
+  lmCfgScale?: number;
+  lmTemperature?: number;
   licenses?: number;
   stream_price?: number;
   license_price?: number;
@@ -92,11 +96,15 @@ export class Service {
     const conditioningPrompt = buildConditioningPrompt(promptText, partitioned.allConditioningTags);
     const lyrics = params.instrumental ? '[Instrumental]' : params.lyrics?.trim() ? params.lyrics : '';
     const sampleMode = !params.instrumental && !lyrics;
+    const thinking = params.thinking ?? true;
+    const useCotMetas = params.bpm === undefined || !params.keyScale || params.audioDuration === undefined;
     const payload: Release = {
       model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics,
       instrumental: !!params.instrumental, sample_mode: sampleMode, sample_query: sampleMode ? conditioningPrompt : undefined,
       vocal_language: params.vocalLanguage, bpm: params.bpm, key_scale: params.keyScale, seed: params.seed,
-      use_format: false, use_cot_caption: false, use_cot_language: false, use_random_seed: params.seed === undefined,
+      thinking, use_format: false, use_cot_metas: useCotMetas, use_cot_caption: false, use_cot_language: false,
+      use_adg: params.useAdg ?? false, lm_cfg_scale: params.lmCfgScale ?? 2.0, lm_temperature: params.lmTemperature ?? 0.85, lm_top_p: 0.9,
+      use_random_seed: params.seed === undefined,
       batch_size: 1, inference_steps: steps, guidance_scale: sft ? 7.0 : 1.0, shift: refinementShift(model), audio_format: 'wav',
       ...(params.audioDuration === undefined ? {} : { audio_duration: params.audioDuration }),
       ...(params.timeSignature === undefined ? {} : { time_signature: params.timeSignature }),
@@ -106,7 +114,7 @@ export class Service {
       if (!params.voiceMode) throw failure('Choose reference audio or a prepared saved voice');
       const strength = params.voiceCoverStrength ?? 0.7;
       const voice = await resolveVoice(params.voiceId, model, params.voiceMode, strength, params.creatorAddress);
-      if (params.voiceMode === 'trained') {
+      if (voice.artifactUrl && voice.artifactDigest) {
         payload.lora_manifest_url = voice.artifactUrl;
         payload.lora_manifest_digest = voice.artifactDigest;
         payload.lora_alpha = strength;
@@ -120,36 +128,41 @@ export class Service {
       payload.audio_cover_strength = params.voiceCoverStrength ?? 0.65;
     }
     const songId = `sng-${randomUUID()}`;
-    const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
-    const ctx: Context = { kind: 'generate', songId, prompt: promptText, lyrics, model, creator, submitted: params, voice: voiceProvenance };
-    let songTitle = params.title?.trim();
-    if (!songTitle) {
-      const untitledCount = await countUntitledSongsByCreator(creator);
-      songTitle = `Untitled #${untitledCount + 1}`;
-    }
-    const song = await createSong({
-      id: songId, title: songTitle,
-      version: 1, source: null, creator, url: '', licenses: params.licenses ?? 0, stream_price: params.stream_price ?? 0.02, license_price: params.license_price ?? 25,
-      duration: params.audioDuration,
-      tags: partitioned.genres,
-      genres: partitioned.genres,
-      production: partitioned.production,
-      mood: partitioned.mood,
-      vocal: partitioned.vocal,
-      image: params.image || '',
-      album_id: params.albumId || null,
-    });
-    if (params.albumId) {
-      await addSongToAlbum(params.albumId, songId);
-    }
     const taskId = `gen-${randomUUID()}`;
-    ctx.dispatch = payload;
-    await setTaskContext(taskId, ctx);
+    const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
+    const ctx: Context = { kind: 'generate', songId, prompt: promptText, lyrics, model, creator, submitted: params, voice: voiceProvenance, dispatch: payload };
+    const createSongFlow = async () => {
+      let songTitle = params.title?.trim();
+      if (!songTitle) {
+        const untitledCount = await countUntitledSongsByCreator(creator);
+        songTitle = `Untitled #${untitledCount + 1}`;
+      }
+      const created = await createSong({
+        id: songId, title: songTitle,
+        version: 1, source: null, creator, url: '', licenses: params.licenses ?? 0, stream_price: params.stream_price ?? 0.02, license_price: params.license_price ?? 25,
+        duration: params.audioDuration,
+        tags: partitioned.genres,
+        genres: partitioned.genres,
+        production: partitioned.production,
+        mood: partitioned.mood,
+        vocal: partitioned.vocal,
+        image: params.image || '',
+        album_id: params.albumId || null,
+      });
+      if (params.albumId) {
+        await addSongToAlbum(params.albumId, songId);
+      }
+      return created;
+    };
+    const [song] = await Promise.all([
+      createSongFlow(),
+      setTaskContext(taskId, ctx),
+    ]);
     const response = await client.releaseTask(payload, { idempotencyKey: taskId });
     if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
     if (response.task_id === taskId) {
       ctx.dispatched = true;
-      await setTaskContext(taskId, ctx);
+      void setTaskContext(taskId, ctx).catch(() => {});
     } else {
       await withJobLock(`task:${response.task_id}`, async (assertLease) => {
         const existing = await getTaskContext<Context>(response.task_id);
@@ -236,7 +249,7 @@ export class Service {
       const versions = audioUrls.map((url, index) => ({
         id: `take-${identity}-${index + 1}`, song_id: songId, stem_id: master.id, take_number: index + 1,
         model: ctx.model, task: 'text2music', prompt: ctx.prompt || null, lyrics: ctx.lyrics || ctx.metas?.[index]?.lyrics || null,
-        repainting_start: null, repainting_end: null, url, waveform_url: null, is_active: index === 0, seed: ctx.submitted?.seed ?? ctx.metas?.[index]?.seed ?? null,
+        editing_start: null, editing_end: null, url, waveform_url: null, is_active: index === 0, seed: ctx.submitted?.seed ?? ctx.metas?.[index]?.seed ?? null,
         provenance: {
           taskId, sourceUrl: url, sourceTakeId: null, sourceDuration: ctx.durations?.[index] ?? null, target: 'master' as const, targetStemId: master.id, region: null, outputDuration: ctx.durations?.[index] ?? null,
           parameters: {
@@ -254,10 +267,16 @@ export class Service {
         throw err;
       }
       if (!isInstrumental && audioUrls[0]) {
-        await scribeQueue.enqueue(songId, { priority: 'urgent' }).catch(() => {});
+        void scribeQueue.enqueue(songId, { priority: 'urgent' }).catch(() => {});
       }
+      const apiBaseUrl = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
+      const playableUrls = audioUrls.map((url, index) =>
+        apiBaseUrl && typeof isInFlightAudio === 'function' && isInFlightAudio(url)
+          ? `${apiBaseUrl}/api/generation/audio/${identity}/${index + 1}.wav`
+          : url,
+      );
       const completedResult = {
-        status: 'ready' as const, progress: 100, primaryUrl: audioUrls[0], audioUrls: ctx.audioUrls, songAId: songId,
+        status: 'ready' as const, progress: 100, primaryUrl: audioUrls[0], audioUrls: playableUrls, songAId: songId,
         ...(urls.length > 1 ? { songBId: `${songId}-var2` } : {}), duration: ctx.durations?.[0], durations: ctx.durations, metas: ctx.metas,
       };
       ctx.result = completedResult;

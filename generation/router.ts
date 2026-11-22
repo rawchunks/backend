@@ -6,7 +6,7 @@ import { generateSchema } from './schema.js';
 import { generationService } from './service.js';
 import { acestepClient } from './client.js';
 import { randomUUID } from 'node:crypto';
-import { uploadToR2 } from '../storage/r2.js';
+import { getR2Url, resolveInFlightAudio, uploadToR2 } from '../storage/r2.js';
 
 const coverSchema = z.object({
   prompt: z.string().min(1),
@@ -146,6 +146,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
       },
       terminal: result => ['ready', 'error'].includes(result.status),
       subscribe: (message, error) => subscribeTask(taskId, message, error),
+      intervalMs: 3000,
       event: (value, send, update) => {
         const event = JSON.parse(value);
         if (['succeeded', 'failed'].includes(event.status)) {
@@ -210,5 +211,39 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
         error: err.message || 'Cover generation failed',
       });
     }
+  });
+
+  fastify.get('/audio/:identity/:file', async (request, reply) => {
+    const { identity, file } = request.params as { identity: string; file: string };
+    if (!/^[0-9a-f]{64}$/i.test(identity) || !/^\d+\.wav$/i.test(file)) {
+      return reply.status(400).send({ error: 'Invalid generated audio identifier' });
+    }
+    const destination = getR2Url('songs', `generated/${identity}/${file}`);
+    const inFlight = await resolveInFlightAudio(destination);
+    if (!inFlight) {
+      reply.header('Cache-Control', 'public, max-age=3600');
+      return reply.redirect(destination, 302);
+    }
+    const { buffer, contentType } = inFlight;
+    const total = buffer.byteLength;
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Content-Type', contentType || 'audio/wav');
+    const range = typeof request.headers.range === 'string' ? request.headers.range : '';
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+    if (match) {
+      const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= total) {
+        reply.header('Content-Range', `bytes */${total}`);
+        return reply.status(416).send();
+      }
+      const slice = buffer.subarray(start, end + 1);
+      reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
+      reply.header('Content-Length', slice.byteLength);
+      return reply.status(206).send(slice);
+    }
+    reply.header('Content-Length', total);
+    return reply.status(200).send(buffer);
   });
 };

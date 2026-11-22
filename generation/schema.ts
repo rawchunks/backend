@@ -11,6 +11,10 @@ export const generateSchema = z.object({
   genres: z.array(z.string()).optional(), production: z.array(z.string()).optional(), mood: z.array(z.string()).optional(), vocal: z.array(z.string()).optional(),
   timeSignature: z.enum(['2', '3', '4', '6']).optional(),
   voiceMode: z.enum(['reference', 'trained']).optional(),
+  thinking: z.boolean().optional(),
+  useAdg: z.boolean().optional(),
+  lmCfgScale: z.number().finite().min(1).max(5).optional(),
+  lmTemperature: z.number().finite().min(0.1).max(2).optional(),
 }).superRefine((value, context) => {
   const promptTrimmed = (value.prompt ?? '').trim();
   if (promptTrimmed.length > 0 && promptTrimmed.length < 3) {
