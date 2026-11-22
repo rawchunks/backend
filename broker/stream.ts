@@ -12,6 +12,8 @@ export function stateStreams(app: FastifyInstance) {
     intervalMs?: number;
   }) => {
     const stream = new Readable({ read() {} }); streams.add(stream);
+    request.raw.socket?.setTimeout?.(0);
+    reply.raw.socket?.setTimeout?.(0);
     let closed = false, ended = false, running = false, dirty = false;
     let stop: (() => Promise<void>) | undefined;
     const send = (value: unknown) => { if (!closed && !ended) stream.push(JSON.stringify(value) + '\n'); };

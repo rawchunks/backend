@@ -9,7 +9,7 @@ const uri = process.env.VALKEY_URI || process.env.VALKEY_REQUESTS_SERVICE_URI ||
     ? `rediss://default:${encodeURIComponent(process.env.VALKEY_REQUESTS_PASSWORD || '')}@${process.env.VALKEY_REQUESTS_HOST}:24348`
     : 'redis://127.0.0.1:6379');
 export const valkey = new Redis(uri, {
-  maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000,
+  maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000, keepAlive: 30000,
   retryStrategy: times => Math.min(times * 100, 3000),
   tls: uri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
 });
@@ -25,7 +25,7 @@ const wipsUri = !isTestValkey
 const wipsReplicaUri = !isTestValkey ? (process.env.VALKEY_WIPS_REPLICA_URI || wipsUri) : uri;
 export const valkeyWips = wipsUri !== uri
   ? new Redis(wipsUri, {
-    maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000,
+    maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000, keepAlive: 30000,
     retryStrategy: times => Math.min(times * 100, 3000),
     tls: wipsUri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
   })
@@ -35,7 +35,7 @@ if (valkeyWips !== valkey) {
 }
 export const valkeyWipsReader = wipsReplicaUri !== wipsUri
   ? new Redis(wipsReplicaUri, {
-    maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000,
+    maxRetriesPerRequest: 3, connectTimeout: 10000, commandTimeout: 10000, keepAlive: 30000,
     retryStrategy: times => Math.min(times * 100, 3000),
     tls: wipsReplicaUri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
   })
@@ -52,7 +52,7 @@ const cacheUri = !isTestValkey
   : uri;
 export const valkeyCache = cacheUri !== uri
   ? new Redis(cacheUri, {
-    maxRetriesPerRequest: 2, connectTimeout: 5000, commandTimeout: 3000,
+    maxRetriesPerRequest: 2, connectTimeout: 5000, commandTimeout: 3000, keepAlive: 30000,
     retryStrategy: times => Math.min(times * 100, 3000),
     tls: cacheUri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
   })
@@ -463,7 +463,7 @@ export async function finishScribe(songId: string): Promise<void> {
   assertId(songId);
   await valkey
     .eval(finishScribeScript, 2, SCRIBE_SET_KEY, `scribe:force:${songId}`, songId)
-    .catch(() => {});
+    .catch(() => { });
 }
 
 export async function isScribePending(songId: string): Promise<boolean> {
