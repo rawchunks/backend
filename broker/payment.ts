@@ -79,7 +79,7 @@ export interface SessionPaymentConfig {
 }
 
 export const PRICING = {
-  vibe: { amountWei: '30000', priceUsd: 0.03, action: 'vibe' },
+  vibe: { amountWei: '50000', priceUsd: 0.05, action: 'vibe' },
 } as const satisfies Record<string, SessionPaymentConfig>;
 
 export type SessionPaymentResolver = (
@@ -183,7 +183,8 @@ export function buildPaymentRequiredHeader(
   amountWei: string,
   network: string,
   resource: string,
-  payTo?: string
+  payTo?: string,
+  asset = 'USDC',
 ): string {
   const destination = payTo || getPlatformTreasury(network);
   const payload = {
@@ -193,7 +194,7 @@ export function buildPaymentRequiredHeader(
         scheme: 'exact',
         network,
         amount: amountWei,
-        asset: 'USDC',
+        asset,
         payTo: destination,
       },
     ],
