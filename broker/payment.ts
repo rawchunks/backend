@@ -617,7 +617,14 @@ export async function recoverPayments() {
         await lease.save(id, state);
         if (state.closed && state.obligations.every(item => item.receipt?.status === 'confirmed')) await valkey.srem(recoverySet, id);
       });
-    } catch (error) { console.warn('[Payment] Recovery will retry:', error instanceof PaymentError ? error.statusCode : 'unavailable'); }
+    } catch (error) {
+      if (error instanceof PaymentError && (error.statusCode === 404 || error.statusCode === 410)) {
+        await valkey.srem(recoverySet, id).catch(() => { });
+        console.warn('[Payment] Evicted missing session from recovery:', id, error.statusCode);
+      } else {
+        console.warn('[Payment] Recovery will retry:', error instanceof PaymentError ? error.statusCode : 'unavailable');
+      }
+    }
   }
 }
 
