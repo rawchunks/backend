@@ -186,7 +186,7 @@ function sourceLocation(sourceUrl: string): { url: URL; workerOrigin: string } {
   return { url, workerOrigin: workerOrigins.has(url.origin) ? url.origin : worker.origin };
 }
 
-const inFlightStemBuffers = new Map<string, { buffer: Buffer; contentType: string; uploadPromise: Promise<string> }>();
+const inFlightStemBuffers = new Map<string, { buffer: Buffer; contentType: string; uploadPromise: Promise<string>; uploading?: boolean }>();
 const inFlightAudioReads = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
 
 function hasValkeyConfig(): boolean {
@@ -209,6 +209,30 @@ export async function waitForInFlightAudio(url: string): Promise<void> {
   if (local) {
     await local.uploadPromise.catch(() => {});
   }
+}
+
+export function isInFlightAudio(url: string): boolean {
+  if (typeof url !== 'string' || !url) return false;
+  return Boolean(inFlightStemBuffers.get(url)?.uploading);
+}
+
+export async function resolveInFlightAudio(destination: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+  if (typeof destination !== 'string' || !destination) return null;
+  const local = inFlightStemBuffers.get(destination);
+  if (local?.uploading) {
+    return { buffer: local.buffer, contentType: local.contentType };
+  }
+  if (!hasValkeyConfig()) return null;
+  try {
+    const { valkeyWips } = await import('../broker/valkey.js');
+    const workerSource = await valkeyWips.get(`r2:inflight:${destination}`);
+    if (workerSource && workerSource !== destination) {
+      return await readAudio(workerSource, 'audio/wav');
+    }
+  } catch {
+    // Fall through to permanent R2 redirect
+  }
+  return null;
 }
 
 export async function readAudio(sourceUrl: string, fallbackContentType = 'audio/wav'): Promise<{ buffer: Buffer; contentType: string }> {
@@ -296,36 +320,53 @@ export async function persistAudioToR2(bucket: R2Bucket, key: string, sourceUrl:
   const cleanKey = objectKey(key);
   if (owned?.bucket === bucket && owned.key === cleanKey) return destination;
   const { buffer, contentType } = await readAudio(sourceUrl, fallbackContentType);
-  if (!process.env.VITEST && bucket === 'versions' && cleanKey.startsWith('stems/') && /^audio\//i.test(contentType)) {
-    try {
-      const peaks = extractWavBipolarPeaks(buffer, 512);
-      setInMemoryPeaks(destination, peaks);
-      if (hasValkeyConfig()) {
-        void import('../broker/valkey.js')
-          .then(({ setCachedPeaks, valkeyWips }) => Promise.all([
-            setCachedPeaks(`${destination}|512`, peaks),
-            valkeyWips.set(`r2:inflight:${destination}`, sourceUrl, 'EX', 120),
-          ]))
-          .catch(() => {});
-      }
-    } catch {
-      // Non-WAV or synthetic payloads skip in-memory peak precomputation
+  const backgroundUpload =
+    !process.env.VITEST &&
+    /^audio\//i.test(contentType) &&
+    ((bucket === 'versions' && cleanKey.startsWith('stems/')) ||
+      (bucket === 'songs' && cleanKey.startsWith('generated/')));
+  if (backgroundUpload) {
+    if (hasValkeyConfig()) {
+      void import('../broker/valkey.js')
+        .then(({ valkeyWips }) => valkeyWips.set(`r2:inflight:${destination}`, sourceUrl, 'EX', 180))
+        .catch(() => {});
     }
+    setImmediate(() => {
+      try {
+        const peaks = extractWavBipolarPeaks(buffer, 512);
+        setInMemoryPeaks(destination, peaks);
+        if (hasValkeyConfig()) {
+          void import('../broker/valkey.js')
+            .then(({ setCachedPeaks }) => setCachedPeaks(`${destination}|512`, peaks))
+            .catch(() => {});
+        }
+      } catch {
+        // Non-WAV or synthetic payloads skip in-memory peak precomputation
+      }
+    });
     while (inFlightStemBuffers.size >= 16) {
       const oldest = inFlightStemBuffers.keys().next().value;
       if (oldest !== undefined) inFlightStemBuffers.delete(oldest);
     }
+    const entry: { buffer: Buffer; contentType: string; uploadPromise: Promise<string>; uploading?: boolean } = {
+      buffer,
+      contentType,
+      uploadPromise: Promise.resolve(destination),
+      uploading: true,
+    };
     const uploadPromise = uploadToR2(bucket, key, buffer, contentType).finally(() => {
+      entry.uploading = false;
       if (hasValkeyConfig()) {
         void import('../broker/valkey.js')
           .then(({ valkeyWips }) => valkeyWips.del(`r2:inflight:${destination}`))
           .catch(() => {});
       }
     });
-    inFlightStemBuffers.set(destination, { buffer, contentType, uploadPromise });
+    entry.uploadPromise = uploadPromise;
+    inFlightStemBuffers.set(destination, entry);
     setTimeout(() => inFlightStemBuffers.delete(destination), 120_000).unref?.();
     void uploadPromise.catch((err) => {
-      console.error(`[r2] Background stem upload failed for ${destination}:`, err);
+      console.error(`[r2] Background audio upload failed for ${destination}:`, err);
     });
     return destination;
   }
