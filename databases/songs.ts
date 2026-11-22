@@ -169,7 +169,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
   if (partitioned.genres.length > 0) {
     void ensureGenreCovers(partitioned.genres).catch(() => { });
   }
-  await invalidateMarketSongCache();
+  void invalidateMarketSongCache().catch(() => { });
   return created;
 }
 
@@ -215,8 +215,8 @@ export async function copySong(id: string): Promise<Song> {
     where ${inserted}
   `));
   for (const take of versions) statements.push(songDb.execute(sql`
-    insert into takes (id, song_id, stem_id, take_number, model, task, prompt, lyrics, repainting_start, repainting_end, url, waveform_url, is_active, seed, provenance)
-    select ${mapping[take.id]}, ${next}, ${take.stem_id ? mapping[take.stem_id] : null}, ${take.take_number}, ${take.model}, ${take.task}, ${take.prompt}, ${take.lyrics}, ${take.repainting_start}, ${take.repainting_end}, ${take.url}, ${take.waveform_url}, ${take.is_active}, ${take.seed}, ${take.provenance ? JSON.stringify(replace(take.provenance)) : null}::jsonb
+    insert into takes (id, song_id, stem_id, take_number, model, task, prompt, lyrics, editing_start, editing_end, url, waveform_url, is_active, seed, provenance)
+    select ${mapping[take.id]}, ${next}, ${take.stem_id ? mapping[take.stem_id] : null}, ${take.take_number}, ${take.model}, ${take.task}, ${take.prompt}, ${take.lyrics}, ${take.editing_start}, ${take.editing_end}, ${take.url}, ${take.waveform_url}, ${take.is_active}, ${take.seed}, ${take.provenance ? JSON.stringify(replace(take.provenance)) : null}::jsonb
     where ${inserted}
   `));
   if (history.length) statements.push(songDb.execute(sql`
@@ -446,7 +446,7 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     updated &&
     (updates.public === true || Boolean(updates.chain_song_id) || Boolean(updates.tx_hash))
   ) {
-    void enqueueScribe(id, { priority: 'urgent' }).catch(() => {});
+    void enqueueScribe(id, { priority: 'urgent' }).catch(() => { });
   }
   await Promise.all([cacheDel(`songs:id:${id}`), invalidateMarketSongCache()]);
   return updated;
@@ -882,7 +882,7 @@ export async function incrementSongPlay(id: string, viewerKey?: string | string[
         for (const addr of linked) {
           if (creatorAddresses.has(addr.startsWith('0x') ? addr.toLowerCase() : addr)) return song;
         }
-      } catch {}
+      } catch { }
     }
 
     const dedupSubject = rawViewers[0].startsWith('0x') ? rawViewers[0].toLowerCase() : rawViewers[0];
@@ -978,9 +978,9 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
     where ${pending} on conflict (id) do nothing
   `));
   for (const take of [...versions].reverse()) statements.push(songDb.execute(sql`
-    insert into takes (id, song_id, stem_id, take_number, model, task, prompt, lyrics, repainting_start, repainting_end, url, waveform_url, is_active, seed, provenance)
+    insert into takes (id, song_id, stem_id, take_number, model, task, prompt, lyrics, editing_start, editing_end, url, waveform_url, is_active, seed, provenance)
     select ${take.id}, ${songId}, ${master.id}, ${take.take_number ?? 1}, ${take.model}, ${take.task}, ${take.prompt ?? null}, ${take.lyrics ?? null},
-      ${take.repainting_start ?? null}, ${take.repainting_end ?? null}, ${take.url}, ${take.waveform_url ?? null}, ${take.is_active ?? false}, ${take.seed ?? null}, ${take.provenance ? JSON.stringify(take.provenance) : null}::jsonb
+      ${take.editing_start ?? null}, ${take.editing_end ?? null}, ${take.url}, ${take.waveform_url ?? null}, ${take.is_active ?? false}, ${take.seed ?? null}, ${take.provenance ? JSON.stringify(take.provenance) : null}::jsonb
     where ${pending} on conflict (id) do nothing
   `));
   await songDb.batch(statements as [any, ...any[]]);
