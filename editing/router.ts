@@ -23,35 +23,33 @@ const baseSchema = {
   keyScale: z.string().optional(),
   timeSignature: z.string().optional(),
   vocalLanguage: z.string().optional(),
+  globalCaption: z.string().optional(),
 };
 
-const repaintSchema = z.object({
+const editSectionSchema = z.object({
   ...baseSchema,
   prompt: z.string().optional(),
   lyrics: z.string().optional(),
   start: z.number().finite().min(0),
   end: z.number().finite().min(0),
-  repaintMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
-  repaint_mode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
-  repaintStrength: z.number().finite().min(0).max(1).optional(),
-  repaint_strength: z.number().finite().min(0).max(1).optional(),
-  repaintLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
-  repaintWavCrossfadeSec: z.number().finite().min(0).optional(),
-}).refine((p) => p.end > p.start, { message: 'Repaint end must be greater than start' });
+  editMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
+  editStrength: z.number().finite().min(0).max(1).optional(),
+  editLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
+  editCrossfadeSec: z.number().finite().min(0).optional(),
+}).refine((p) => p.end > p.start, { message: 'Edit end must be greater than start' });
 
 const layerSchema = z.object({
   ...baseSchema,
   prompt: z.string().min(1),
   lyrics: z.string().optional(),
-  globalCaption: z.string().optional(),
   trackName: z.string().optional(),
   trackClasses: z.array(z.string()).optional(),
   audioDuration: z.number().finite().min(5).optional(),
   legoContextTrackIds: z.array(z.string()).optional(),
   start: z.number().finite().min(0).optional(),
   end: z.number().finite().min(0).optional(),
-  repaintingStart: z.number().finite().min(0).optional(),
-  repaintingEnd: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
 });
 
 const commitSchema = z.object({
@@ -69,24 +67,24 @@ const extendSchema = z.object({
   audioDuration: z.number().finite().min(5),
   start: z.number().finite().min(0).optional(),
   end: z.number().finite().min(0).optional(),
-  repaintingStart: z.number().finite().min(0).optional(),
-  repaintingEnd: z.number().finite().min(0).optional(),
-  repaintMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
-  repaintStrength: z.number().finite().min(0).max(1).optional(),
-  repaintLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
-  repaintWavCrossfadeSec: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
+  editMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
+  editStrength: z.number().finite().min(0).max(1).optional(),
+  editLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
+  editCrossfadeSec: z.number().finite().min(0).optional(),
 });
 
 const remixSchema = z.object({
   ...baseSchema,
   prompt: z.string().min(1),
   lyrics: z.string().optional(),
-  coverStrength: z.number().finite().min(0).max(1).optional(),
-  coverNoiseStrength: z.number().finite().min(0).max(1).optional(),
+  remixStrength: z.number().finite().min(0).max(1).optional(),
+  remixMode: z.enum(['style', 'preserve']).optional(),
   start: z.number().finite().min(0).optional(),
   end: z.number().finite().min(0).optional(),
-  repaintingStart: z.number().finite().min(0).optional(),
-  repaintingEnd: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
 });
 
 const separateSchema = z.object({
@@ -96,21 +94,20 @@ const separateSchema = z.object({
 
 const applySchema = z.object({
   ...baseSchema,
-  task: z.enum(['repaint', 'lego', 'complete', 'extend', 'cover', 'extract']),
+  task: z.enum(['edit', 'lego', 'complete', 'extend', 'remix', 'extract']),
   prompt: z.string().optional(),
   lyrics: z.string().optional(),
   start: z.number().finite().min(0).optional(),
   end: z.number().finite().min(0).optional(),
-  repaintingStart: z.number().finite().min(0).optional(),
-  repaintingEnd: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
   audioDuration: z.number().finite().min(5).optional(),
-  coverStrength: z.number().finite().min(0).max(1).optional(),
-  coverNoiseStrength: z.number().finite().min(0).max(1).optional(),
-  repaintMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
-  repaintStrength: z.number().finite().min(0).max(1).optional(),
-  repaintLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
-  repaintWavCrossfadeSec: z.number().finite().min(0).optional(),
-  globalCaption: z.string().optional(),
+  remixStrength: z.number().finite().min(0).max(1).optional(),
+  remixMode: z.enum(['style', 'preserve']).optional(),
+  editMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
+  editStrength: z.number().finite().min(0).max(1).optional(),
+  editLatentCrossfadeFrames: z.number().finite().int().min(0).optional(),
+  editCrossfadeSec: z.number().finite().min(0).optional(),
   trackName: z.string().optional(),
   trackClasses: z.array(z.string()).optional(),
   legoContextTrackIds: z.array(z.string()).optional(),
@@ -123,7 +120,7 @@ import { requireSessionPayment } from '../broker/payment.js';
 const PAID_EDIT_ACTIONS: Record<string, string> = {
   '/extract': 'edit-extract',
   '/slice': 'edit-extract',
-  '/repaint': 'edit-repaint',
+  '/edit': 'edit-section',
   '/layer': 'edit-layer',
   '/extend': 'edit-extend',
   '/remix': 'edit-remix',
@@ -216,11 +213,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     stemType: z.string().optional(),
     prompt: z.string().optional(),
     lyrics: z.string().optional(),
-    globalCaption: z.string().optional(),
     start: z.number().finite().min(0).optional(),
     end: z.number().finite().min(0).optional(),
-    repaintingStart: z.number().finite().min(0).optional(),
-    repaintingEnd: z.number().finite().min(0).optional(),
+    editStart: z.number().finite().min(0).optional(),
+    editEnd: z.number().finite().min(0).optional(),
   });
   fastify.post('/slice', async (request, reply) => {
     try {
@@ -238,8 +234,8 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
           task: 'extract',
           trackName: (p.trackName || p.stemType || 'vocals').trim(),
           modelQuality: 'base',
-          repaintingStart: p.repaintingStart ?? p.start,
-          repaintingEnd: p.repaintingEnd ?? p.end,
+          editStart: p.editStart ?? p.start,
+          editEnd: p.editEnd ?? p.end,
         });
         return reply.status(202).send(res);
       }
@@ -247,9 +243,9 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       return reply.code(201).send(await service.extractSection({ ...params, userAddress: readUser(request) }));
     } catch (error: any) { return reply.code(error instanceof z.ZodError ? 400 : error.statusCode ?? 400).send({ error: error.message }); }
   });
-  fastify.post('/repaint', async (request, reply) => {
+  fastify.post('/edit', async (request, reply) => {
     try {
-      const p = repaintSchema.parse(request.body);
+      const p = editSectionSchema.parse(request.body);
       const res = await service.dispatchEditTask({
         modelQuality: p.modelQuality,
         modelVariant: p.modelVariant,
@@ -257,26 +253,27 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         stemId: p.stemId,
         sourceTakeId: p.sourceTakeId,
         userAddress: p.userAddress,
-        task: 'repaint',
+        task: 'edit',
         prompt: p.prompt,
         lyrics: p.lyrics,
+        globalCaption: p.globalCaption,
         seed: p.seed,
         bpm: p.bpm,
         keyScale: p.keyScale,
         timeSignature: p.timeSignature,
         vocalLanguage: p.vocalLanguage,
-        repaintingStart: p.start,
-        repaintingEnd: p.end,
-        repaintMode: p.repaintMode || p.repaint_mode,
-        repaintStrength: p.repaintStrength ?? p.repaint_strength,
-        repaintLatentCrossfadeFrames: p.repaintLatentCrossfadeFrames,
-        repaintWavCrossfadeSec: p.repaintWavCrossfadeSec,
+        editStart: p.start,
+        editEnd: p.end,
+        editMode: p.editMode,
+        editStrength: p.editStrength,
+        editLatentCrossfadeFrames: p.editLatentCrossfadeFrames,
+        editCrossfadeSec: p.editCrossfadeSec,
         srcAudioUrl: p.srcAudioUrl,
       });
       return reply.status(202).send(res);
     } catch (err: any) {
       request.log.error(err);
-      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Repaint failed to initiate' });
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Edit failed to initiate' });
     }
   });
 
@@ -303,8 +300,8 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         trackClasses: p.trackClasses,
         audioDuration: p.audioDuration,
         legoContextTrackIds: p.legoContextTrackIds,
-        repaintingStart: p.repaintingStart ?? p.start,
-        repaintingEnd: p.repaintingEnd ?? p.end,
+        editStart: p.editStart ?? p.start,
+        editEnd: p.editEnd ?? p.end,
         srcAudioUrl: p.srcAudioUrl,
       });
       return reply.status(202).send(res);
@@ -475,18 +472,19 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         task: 'extend',
         prompt: p.prompt,
         lyrics: p.lyrics,
+        globalCaption: p.globalCaption,
         seed: p.seed,
         bpm: p.bpm,
         keyScale: p.keyScale,
         timeSignature: p.timeSignature,
         vocalLanguage: p.vocalLanguage,
         audioDuration: p.audioDuration,
-        repaintingStart: p.repaintingStart ?? p.start,
-        repaintingEnd: p.repaintingEnd ?? p.end,
-        repaintMode: p.repaintMode,
-        repaintStrength: p.repaintStrength,
-        repaintLatentCrossfadeFrames: p.repaintLatentCrossfadeFrames,
-        repaintWavCrossfadeSec: p.repaintWavCrossfadeSec,
+        editStart: p.editStart ?? p.start,
+        editEnd: p.editEnd ?? p.end,
+        editMode: p.editMode,
+        editStrength: p.editStrength,
+        editLatentCrossfadeFrames: p.editLatentCrossfadeFrames,
+        editCrossfadeSec: p.editCrossfadeSec,
         srcAudioUrl: p.srcAudioUrl,
       });
       return reply.status(202).send(res);
@@ -506,18 +504,19 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         stemId: p.stemId,
         sourceTakeId: p.sourceTakeId,
         userAddress: p.userAddress,
-        task: 'cover',
+        task: 'remix',
         prompt: p.prompt,
         lyrics: p.lyrics,
+        globalCaption: p.globalCaption,
         seed: p.seed,
         bpm: p.bpm,
         keyScale: p.keyScale,
         timeSignature: p.timeSignature,
         vocalLanguage: p.vocalLanguage,
-        coverStrength: p.coverStrength,
-        coverNoiseStrength: p.coverNoiseStrength,
-        repaintingStart: p.repaintingStart ?? p.start,
-        repaintingEnd: p.repaintingEnd ?? p.end,
+        remixStrength: p.remixStrength,
+        remixMode: p.remixMode,
+        editStart: p.editStart ?? p.start,
+        editEnd: p.editEnd ?? p.end,
         srcAudioUrl: p.srcAudioUrl,
       });
       return reply.status(202).send(res);
@@ -549,8 +548,8 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const parsed = applySchema.parse(request.body);
       const result = await service.dispatchEditTask({
         ...parsed,
-        repaintingStart: parsed.repaintingStart ?? parsed.start,
-        repaintingEnd: parsed.repaintingEnd ?? parsed.end,
+        editStart: parsed.editStart ?? parsed.start,
+        editEnd: parsed.editEnd ?? parsed.end,
       });
       return reply.status(202).send(result);
     } catch (err: any) {
@@ -562,14 +561,14 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   const boundQueryNumber = z.string().regex(/^\d+(?:\.\d+)?$/).transform(Number).pipe(z.number().finite().min(0)).optional();
   const statusQuerySchema = z.object({
     songId: z.string().min(1), stemId: z.string().optional(), userAddress: z.string().min(10),
-    task: z.enum(['repaint', 'lego', 'complete', 'extend', 'cover', 'extract']), prompt: z.string().optional(),
-    repaintingStart: boundQueryNumber, repaintingEnd: boundQueryNumber,
-  }).refine((p) => p.repaintingStart === undefined || p.repaintingEnd === undefined || p.repaintingEnd > p.repaintingStart);
+    task: z.enum(['edit', 'lego', 'complete', 'extend', 'remix', 'extract']), prompt: z.string().optional(),
+    editStart: boundQueryNumber, editEnd: boundQueryNumber,
+  }).refine((p) => p.editStart === undefined || p.editEnd === undefined || p.editEnd > p.editStart);
 
   fastify.get('/status/:taskId', async (request, reply) => {
     try {
       const { taskId } = z.object({ taskId: z.string().min(1) }).parse(request.params);
-      const { songId, stemId, userAddress, task, prompt, repaintingStart, repaintingEnd } = statusQuerySchema.parse(request.query);
+      const { songId, stemId, userAddress, task, prompt, editStart, editEnd } = statusQuerySchema.parse(request.query);
 
       const result = await service.finalizeEditResult({
         taskId,
@@ -578,8 +577,8 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         userAddress,
         task,
         prompt,
-        repaintingStart,
-        repaintingEnd,
+        editStart,
+        editEnd,
       });
       return reply.send(result);
     } catch (err: any) {
@@ -615,8 +614,8 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
             userAddress: queryParams.userAddress,
             task: queryParams.task,
             prompt: queryParams.prompt,
-            repaintingStart: queryParams.repaintingStart,
-            repaintingEnd: queryParams.repaintingEnd,
+            editStart: queryParams.editStart,
+            editEnd: queryParams.editEnd,
           });
         } finally {
           clearFinalizingTimer();
@@ -624,6 +623,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       },
       terminal: (result: any) => ['ready', 'error'].includes(result?.status),
       subscribe: (message, error) => subscribeTask(taskId, message, error),
+      intervalMs: 3000,
       event: (value, send, update) => {
         const event = JSON.parse(value);
         if (['succeeded', 'failed'].includes(event.status)) {

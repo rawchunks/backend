@@ -1,6 +1,6 @@
 # Editing
 
-Edit existing audio with Rework, Layer, Extract, Separate, Extend and Restyle. Each operation produces a candidate you can preview before choosing what to keep.
+Edit existing audio with Edit, Layer, Extract, Separate, Extend and Remix. Each operation produces a candidate you can preview before choosing what to keep.
 
 The API also supports uploaded source and arrangement audio, take activation, saved timeline snapshots and edit history. Your own player or editor controls how users hear and arrange the returned audio.
 

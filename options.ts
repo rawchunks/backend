@@ -21,11 +21,11 @@ const modes = {
   base: { id: 'base', label: 'Flexible' },
 };
 const tasks = {
-  repaint: { id: 'repaint', label: 'Rework', description: 'Change a selected section.' },
+  edit: { id: 'edit', label: 'Edit', description: 'Change a selected section.' },
   lego: { id: 'lego', label: 'Layer', description: 'Add an instrument alongside the source.' },
   extend: { id: 'extend', label: 'Extend', description: 'Continue the song beyond its ending.' },
   complete: { id: 'complete', label: 'Accompany', description: 'Create accompaniment for the source.' },
-  cover: { id: 'cover', label: 'Restyle', description: 'Rework the song in a different style.' },
+  remix: { id: 'remix', label: 'Remix', description: 'Remix the song in a different style.' },
   extract: { id: 'extract', label: 'Extract', description: 'Extract the recording into tracks.' },
 };
 const number = (label: string, min: number, max: number, extra: Record<string, unknown> = {}) => ({ label, type: 'number', min, max, ...extra });
@@ -45,19 +45,24 @@ export const TRACK_OPTIONS = [
   { id: 'woodwinds', label: 'Woodwinds' },
 ];
 
-export const REWORK_PRESETS = [
+export const EDIT_PRESETS = [
   { id: 'subtle', mode: 'conservative' as const, strength: 0, label: 'Subtle (0%)', shortLabel: 'Subtle', desc: 'Preserves original melody, timing & structure closely' },
   { id: 'light', mode: 'balanced' as const, strength: 0.25, label: 'Light (25%)', shortLabel: 'Light', desc: 'Gentle timbral & phrasing variation while locking groove' },
   { id: 'balanced', mode: 'balanced' as const, strength: 0.5, label: 'Balanced (50%)', shortLabel: 'Balanced', desc: 'Blends original musical phrasing with fresh AI variation' },
-  { id: 'strong', mode: 'balanced' as const, strength: 0.75, label: 'Strong (75%)', shortLabel: 'Strong', desc: 'Major creative rework with loose structural anchoring' },
+  { id: 'strong', mode: 'balanced' as const, strength: 0.75, label: 'Strong (75%)', shortLabel: 'Strong', desc: 'Major creative edit with loose structural anchoring' },
   { id: 'bold', mode: 'aggressive' as const, strength: 1.0, label: 'Bold (100%)', shortLabel: 'Bold', desc: 'Reimagines the selected region freely from your prompt' },
 ];
 
-export const COVER_PRESETS = [
-  { id: '0.35', value: 0.35, strength: 0.35, noise: 0.05, label: 'Subtle (35%)', shortLabel: 'Subtle', desc: 'Light timbral restyling while keeping original groove' },
-  { id: '0.65', value: 0.65, strength: 0.65, noise: 0.2, label: 'Balanced (65%)', shortLabel: 'Balanced', desc: 'Balanced style & timbre transformation' },
-  { id: '0.85', value: 0.85, strength: 0.85, noise: 0.35, label: 'Bold (85%)', shortLabel: 'Bold', desc: 'Deep genre & instrumentation transformation' },
-  { id: '1', value: 1.0, strength: 1.0, noise: 0.45, label: 'Full Cover (100%)', shortLabel: 'Full Cover', desc: 'Complete musical reinterpretation' },
+export const REMIX_MODES = [
+  { id: 'style', label: 'Style Transfer', desc: 'Rebuilds arrangement in a new genre from the song skeleton' },
+  { id: 'preserve', label: 'Preserve Voice', desc: 'Keeps original vocal timbre & texture while remixing instruments' },
+] as const;
+
+export const REMIX_PRESETS = [
+  { id: '0.85', value: 0.85, strength: 0.85, label: 'Subtle (85%)', shortLabel: 'Subtle', desc: 'Preserves melody, rhythm & structure closely' },
+  { id: '0.65', value: 0.65, strength: 0.65, label: 'Balanced (65%)', shortLabel: 'Balanced', desc: 'Keeps core melody while shifting style & instruments' },
+  { id: '0.4', value: 0.4, strength: 0.4, label: 'Bold (40%)', shortLabel: 'Bold', desc: 'Deep genre & instrumentation transformation' },
+  { id: '0.25', value: 0.25, strength: 0.25, label: 'Full Remix (25%)', shortLabel: 'Full Remix', desc: 'Complete stylistic reinterpretation from loose skeleton' },
 ];
 
 export const COMPLETE_PRESETS = [
@@ -688,11 +693,20 @@ export const SCULPT_MODES = [
 export function musicOptions(source: Record<string, any>) {
   if (!Array.isArray(source.models) || !Array.isArray(source.languages) || !Array.isArray(source.keys)) throw new Error('Invalid music options');
   const available = source.models.filter((model: any) => typeof model?.name === 'string' && /^acestep-v15-xl-(turbo|sft|base)$/.test(model.name) && Array.isArray(model.supported_task_types));
-  const supported = (task: string) => available.filter((model: any) => model.supported_task_types.includes(task)).map((model: any) => model.name.split('-').at(-1) as keyof typeof modes);
+  const MODE_ORDER: Record<string, number> = { sft: 0, turbo: 1, base: 2 };
+  const supported = (task: string) =>
+    available
+      .filter((model: any) => model.supported_task_types.includes(task))
+      .map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)
+      .sort((a: string, b: string) => (MODE_ORDER[a] ?? 99) - (MODE_ORDER[b] ?? 99));
   const generation = supported('text2music').filter((id: string) => id !== 'base');
   if (!generation.length || source.languages.some((language: unknown) => typeof language !== 'string') || source.keys.some((key: unknown) => typeof key !== 'string')) throw new Error('Music options are unavailable');
   const languages = new Intl.DisplayNames(['en'], { type: 'language' });
-  const taskModes = Object.fromEntries(Object.keys(tasks).map(task => [task, task === 'extract' ? supported('extract') : supported(task === 'extend' ? 'repaint' : task)]));
+  const workerTaskFor = (task: string) => (task === 'edit' || task === 'extend' ? 'repaint' : task === 'remix' ? 'cover' : task);
+  const taskModes = Object.fromEntries(Object.keys(tasks).map(task => [task, supported(workerTaskFor(task))]));
+  const orderedEditModes = Array.from(new Set(available.map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)))
+    .sort((a, b) => (MODE_ORDER[a] ?? 99) - (MODE_ORDER[b] ?? 99))
+    .map(id => modes[id]);
   return {
     generation: {
       modes: Object.values(modes).filter(mode => generation.some(id => id === mode.id)).map(mode => ({ id: mode.id, label: mode.id === 'turbo' ? 'FAST' : 'STUDIO MASTER' })),
@@ -719,22 +733,23 @@ export function musicOptions(source: Record<string, any>) {
       },
     },
     editing: {
-      modes: available.map((model: any) => modes[model.name.split('-').at(-1) as keyof typeof modes]),
+      modes: orderedEditModes,
       tasks: Object.values(tasks).filter(task => task.id === 'extract' || taskModes[task.id].length).map(task => ({ ...task, modes: taskModes[task.id] })),
-      repaintModes: [{ id: 'conservative', label: 'Conservative' }, { id: 'balanced', label: 'Balanced' }, { id: 'aggressive', label: 'Aggressive' }],
+      editModes: [{ id: 'conservative', label: 'Conservative' }, { id: 'balanced', label: 'Balanced' }, { id: 'aggressive', label: 'Aggressive' }],
       stems: ['all', 'vocals', 'drums', 'bass', 'other', 'instrumental'].map(id => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
       tracks: TRACK_OPTIONS,
-      reworkPresets: REWORK_PRESETS,
-      coverPresets: COVER_PRESETS,
+      editPresets: EDIT_PRESETS,
+      remixPresets: REMIX_PRESETS,
+      remixModes: REMIX_MODES,
       completePresets: COMPLETE_PRESETS,
       promptTags: PROMPT_TAGS,
       sculptModes: SCULPT_MODES,
       duration: { min: 5, max: 300 },
       parameters: {
-        coverStrength: number('Source resemblance', 0, 1, { step: 0.05, tasks: ['cover'] }),
-        coverNoiseStrength: number('Source detail', 0, 1, { step: 0.05, tasks: ['cover'] }),
-        repaintWavCrossfadeSec: number('Transition length (seconds)', 0, 10, { step: 0.01, tasks: ['repaint', 'extend'] }),
-        globalCaption: { label: 'Song description', type: 'text', tasks: ['lego'] },
+        remixStrength: number('Source preservation', 0.05, 1, { step: 0.05, tasks: ['remix'] }),
+        remixMode: { label: 'Remix mode', type: 'select', tasks: ['remix'], options: REMIX_MODES },
+        editCrossfadeSec: number('Transition length (seconds)', 0.02, 0.50, { step: 0.01, tasks: ['edit', 'extend'] }),
+        globalCaption: { label: 'Song description', type: 'text', tasks: ['edit', 'extend', 'lego', 'complete'] },
         trackName: {
           label: 'Instrument',
           type: 'select',
