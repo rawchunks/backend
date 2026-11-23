@@ -280,7 +280,16 @@ export class VoiceService {
     if (declarations.size !== 3 || allowed.some(name => !declarations.has(name)) || artifact.files.some(file => !allowed.includes(file.filename) || !digest(file.digest))) throw new ArtifactError('Adapter artifact has invalid file declarations');
     const bytes = new Map<string, Buffer>();
     for (const file of artifact.files) {
-      const body = await this.d.worker.trainingArtifact(adapter.task_id, file.filename);
+      let body: Buffer;
+      if (text(file.r2_url)) {
+        try {
+          body = (await this.d.read(file.r2_url)).buffer;
+        } catch {
+          body = await this.d.worker.trainingArtifact(adapter.task_id, file.filename);
+        }
+      } else {
+        body = await this.d.worker.trainingArtifact(adapter.task_id, file.filename);
+      }
       if (!Buffer.isBuffer(body) || !body.length || hash(body) !== file.digest) throw new ArtifactError(`Adapter checksum mismatch: ${file.filename}`);
       bytes.set(file.filename, body);
     }
