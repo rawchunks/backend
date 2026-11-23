@@ -541,6 +541,48 @@ export async function deleteWip(songId: string): Promise<boolean> {
   return removed > 0;
 }
 
+export class CancelledError extends Error {
+  constructor(message = 'Operation cancelled') {
+    super(message);
+    this.name = 'CancelledError';
+  }
+}
+
+export function isAbortError(err: unknown): boolean {
+  if (!err) return false;
+  if (err instanceof CancelledError) return true;
+  const name = String((err as any)?.name || '');
+  const msg = String((err as any)?.message || '');
+  return (
+    name === 'AbortError' ||
+    name === 'CancelledError' ||
+    msg === 'Operation cancelled' ||
+    msg === 'Render cancelled'
+  );
+}
+
+export function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(new CancelledError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new CancelledError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 function videoWipKey(songId: string): string {
   return `video:wip:${songId}`;
 }
