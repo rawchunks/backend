@@ -315,12 +315,15 @@ export class VoiceService {
       const assertLease = async () => { await lease(); await adapterLease(); };
       try {
         const result = (await this.d.worker.queryTraining([adapter.task_id])).results[adapter.task_id];
-        if (!result || (result.status === 'pending' && !adapter.metrics.dispatched)) {
+        const dispatched = Boolean(adapter.metrics.dispatched);
+        if (!result || (result.status === 'pending' && !dispatched)) {
           if (!this.d.preparationEnabled()) return;
+          const attempts = Number(adapter.metrics.dispatch_attempts ?? 0);
+          if (dispatched && attempts >= 3) throw new ArtifactError('Voice training task expired before completing');
           const config = adapter.settings.training_config; if (!object(config)) throw new ArtifactError('Adapter receipt is missing its training settings');
           const started = await this.d.worker.train({ model: adapter.model, source_audio_url: text(adapter.settings.source_audio_url) ? adapter.settings.source_audio_url : voice.sample_url!, sample_metadata: object(adapter.settings.sample_metadata) ? adapter.settings.sample_metadata : voice.metadata, training_config: config, checkpoint_fingerprint: adapter.checkpoint_fingerprint }, { idempotencyKey: adapter.task_id });
           if (started.task_id !== adapter.task_id) throw new ArtifactError('Training admission task identifier mismatch');
-          await assertLease(); await this.d.store.updateVoiceAdapter(adapter.id, { metrics: { ...adapter.metrics, dispatched: true, stage: 'queued' }, error: null });
+          await assertLease(); await this.d.store.updateVoiceAdapter(adapter.id, { metrics: { ...adapter.metrics, dispatched: true, dispatch_attempts: attempts + 1, stage: 'queued' }, error: null });
           return;
         }
         await assertLease();
