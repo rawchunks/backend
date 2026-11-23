@@ -214,14 +214,37 @@ export class VoiceService {
   }
   private async extract(voice: Voice, lease: () => Promise<void>) {
     if (!voice.task_id || !text(voice.metadata.source_url)) throw new ArtifactError('Extraction receipt has no source or task identifier');
-    let result = (await this.d.worker.queryResult([voice.task_id])).results[voice.task_id];
-    if (!result || (result.status === 'pending' && !voice.metadata.extraction_dispatched)) {
-      const receipt = await this.d.worker.separate({ src_audio_path: voice.metadata.source_url, stem_type: 'vocals' }, { idempotencyKey: voice.task_id });
-      if (receipt.task_id !== voice.task_id) throw new ArtifactError('Extraction admission task identifier mismatch');
-      await lease(); await this.d.store.updateVoice(voice.id, { metadata: { ...voice.metadata, extraction_dispatched: true }, error: null }); return;
+    const result = (await this.d.worker.queryResult([voice.task_id], 'acestep-v15-xl-base')).results[voice.task_id];
+    const dispatched = Boolean(voice.metadata.extraction_dispatched);
+    if (!result || (result.status === 'pending' && !dispatched)) {
+      const attempts = Number(voice.metadata.extraction_attempts ?? 0);
+      if (dispatched && attempts >= 3) {
+        throw new ArtifactError('Vocal separation expired before completing');
+      }
+      const nextAttempt = dispatched ? attempts + 1 : Math.max(1, attempts);
+      const baseTaskId = voice.task_id.replace(/-r\d+$/, '');
+      const activeTaskId = dispatched ? `${baseTaskId}-r${nextAttempt}` : voice.task_id;
+      const receipt = await this.d.worker.separate(
+        { src_audio_path: voice.metadata.source_url, stem_type: 'vocals', model: 'bs_roformer' },
+        { idempotencyKey: activeTaskId },
+      );
+      if (receipt.task_id !== activeTaskId) throw new ArtifactError('Extraction admission task identifier mismatch');
+      await lease();
+      await this.d.store.updateVoice(voice.id, {
+        ...(activeTaskId !== voice.task_id ? { task_id: activeTaskId } : {}),
+        metadata: { ...voice.metadata, extraction_dispatched: true, extraction_attempts: nextAttempt, separator: 'bs_roformer' },
+        error: null,
+      });
+      return;
     }
     if (result.status === 'error') throw new ArtifactError(result.error || 'Vocal separation failed');
-    if (result.status !== 'ready') return;
+    if (result.status !== 'ready') {
+      if (voice.error) {
+        await lease();
+        await this.d.store.updateVoice(voice.id, { error: null });
+      }
+      return;
+    }
     const vocal = result.stems?.vocals;
     if (!text(vocal) || vocal === voice.metadata.source_url) throw new ArtifactError('Vocal separation did not return an isolated vocal');
     const audio = await this.d.read(vocal); const sampleHash = hash(audio.buffer); const group = trainingGroup(voice.creator, sampleHash);
@@ -229,7 +252,7 @@ export class VoiceService {
       const existing = await this.d.store.findVoiceByHash(voice.creator, sampleHash);
       const sampleUrl = existing?.sample_url || await this.d.upload('versions', `vocals/${voice.id}.wav`, audio.buffer, audio.contentType);
       await lease(); await groupLease();
-      await this.d.store.consolidateVoiceSample(voice.id, { hash: sampleHash, sample_url: sampleUrl, training_group: group, metadata: { ...voice.metadata, isolated_vocals: true, byte_length: audio.buffer.length } });
+      await this.d.store.consolidateVoiceSample(voice.id, { hash: sampleHash, sample_url: sampleUrl, training_group: group, metadata: { ...voice.metadata, isolated_vocals: true, separator: 'bs_roformer', byte_length: audio.buffer.length } });
     });
   }
   private async prepare(voice: Voice, lease: () => Promise<void>) {
