@@ -159,3 +159,33 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
         "hits": hits,
         "segments": segments,
     }
+
+
+def main() -> None:
+    for line in sys.stdin:
+        raw = line.strip()
+        if not raw:
+            continue
+        req_id = None
+        try:
+            payload = json.loads(raw)
+            req_id = payload.get("id")
+            result = analyze_file(
+                path=str(payload["path"]),
+                hint_bpm=payload.get("bpm"),
+                meter=int(payload.get("meter") or 4),
+            )
+            sys.stdout.write(json.dumps({"id": req_id, "ok": True, "result": result}) + "\n")
+            sys.stdout.flush()
+        except Exception as exc:
+            sys.stdout.write(json.dumps({
+                "id": req_id,
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "trace": traceback.format_exc(limit=3),
+            }) + "\n")
+            sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
