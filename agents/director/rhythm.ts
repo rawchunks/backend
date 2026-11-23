@@ -177,3 +177,106 @@ export async function analyzeRhythm(
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+/**
+ * Snap a timestamp to the nearest bar boundary (within tolerance) or beat boundary.
+ */
+export function snapToGrid(t: number, bars: Bar[], beats: Beat[], durationSec: number): number {
+  if (t <= 0.15) return 0;
+  if (durationSec - t <= 0.15) return round3(durationSec);
+
+  let bestBar = -1;
+  let bestBarDist = Infinity;
+  for (const b of bars) {
+    const d = Math.abs(b.startSec - t);
+    if (d < bestBarDist) {
+      bestBarDist = d;
+      bestBar = b.startSec;
+    }
+  }
+  if (bestBar >= 0 && bestBarDist <= 0.65) return round3(bestBar);
+
+  let bestBeat = t;
+  let bestBeatDist = Infinity;
+  for (const bt of beats) {
+    const d = Math.abs(bt.t - t);
+    if (d < bestBeatDist) {
+      bestBeatDist = d;
+      bestBeat = bt.t;
+    }
+  }
+  return round3(clamp(bestBeat, 0, durationSec));
+}
+
+export function findPrimaryHit(startSec: number, endSec: number, hits: Hit[], segments: number[] = []): number | null {
+  const margin = Math.min(0.25, (endSec - startSec) * 0.15);
+  const insideSegment = segments.find((t) => t >= startSec + margin && t <= endSec - margin);
+  if (insideSegment !== undefined) return insideSegment;
+
+  const insideHits = hits.filter((h) => h.t >= startSec + margin && h.t <= endSec - margin);
+  if (insideHits.length === 0) return null;
+  let best = insideHits[0];
+  for (const h of insideHits) {
+    if (h.strength > best.strength) best = h;
+  }
+  return best.t;
+}
+
+/**
+ * Snap a desired render duration to LTX-2.5's exact causal temporal grid (`8k + 1` frames @ 24fps):
+ * 73f (3.042s), 97f (4.042s), 121f (5.042s), ..., 361f (15.042s).
+ */
+export function framesForDuration(sec: number): number {
+  const raw = Math.ceil(Math.max(3.0, sec) * FPS);
+  const k = Math.max(9, Math.min(45, Math.ceil((raw - 1) / 8)));
+  return 8 * k + 1;
+}
+
+export function computeRenderSec(
+  slotDurSec: number,
+  opts: { lipSync?: boolean; hasEndFrame?: boolean } = {}
+): number {
+  const desired = opts.lipSync ? slotDurSec + 0.5 : slotDurSec + 0.25;
+  const frames = framesForDuration(clamp(desired, 3.0, 15.0));
+  return round3(frames / FPS);
+}
+
+/**
+ * Extract exact shot-local millisecond + 24fps frame vocal cues from Scribe v3 word alignment.
+ */
+export function extractShotVocals(startSec: number, endSec: number, lyrics: Lyric[]): Vocal[] {
+  const shotStartMs = Math.round(startSec * 1000);
+  const shotEndMs = Math.round(endSec * 1000);
+  const slotDurMs = Math.max(100, shotEndMs - shotStartMs);
+  const out: Vocal[] = [];
+
+  for (const line of lyrics) {
+    if (line.endSec < startSec - 0.04 || line.startSec > endSec + 0.04) continue;
+    const words = Array.isArray(line.words) && line.words.length > 0
+      ? line.words
+      : [{ text: line.text, start: line.startSec, end: line.endSec }];
+
+    for (const w of words) {
+      const text = String(w.text || '').trim();
+      if (!text) continue;
+      const wStartMs = Math.round(w.start * 1000);
+      const wEndMs = Math.max(wStartMs + 40, Math.round(w.end * 1000));
+      if (wEndMs <= shotStartMs - 40 || wStartMs >= shotEndMs + 40) continue;
+
+      const localStartMs = clamp(wStartMs - shotStartMs, 0, slotDurMs - 40);
+      const localEndMs = clamp(wEndMs - shotStartMs, localStartMs + 40, slotDurMs);
+      out.push({
+        text,
+        songStartMs: wStartMs,
+        songEndMs: wEndMs,
+        localStartMs,
+        localEndMs,
+        startFrame: Math.round((localStartMs / 1000) * FPS),
+        endFrame: Math.max(Math.round((localStartMs / 1000) * FPS) + 1, Math.round((localEndMs / 1000) * FPS)),
+      });
+    }
+  }
+
+  out.sort((a, b) => a.localStartMs - b.localStartMs);
+  return out;
+}
