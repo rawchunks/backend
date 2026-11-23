@@ -429,30 +429,6 @@ export function selectTake(shot: Shot, takeId: string): boolean {
   return true;
 }
 
-export const VIDEO_CHUNK_TTL_SECONDS = 1800; // 30 minutes safety TTL on live intercepted video binary chunks
-export const GENIE_SESSION_TTL_SECONDS = 180;
-
-export interface VideoWipState {
-  songId: string;
-  runId: string;
-  updatedAt: number;
-  guidance?: string;
-  board?: unknown;
-  plan?: unknown;
-  previewUrl?: string | null;
-  previewKey?: string | null;
-  durationSec?: number;
-  actsCount?: number;
-}
-
-export interface GenieSessionRecord {
-  interactionId: string;
-  songId: string;
-  owner: string;
-  stopToken: string;
-  createdAt: number;
-}
-
 function assertId(id: string): void {
   if (typeof id !== 'string' || !id.trim() || id.length > 256) {
     throw new Error('Invalid identifier');
@@ -583,126 +559,278 @@ export function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
-function videoWipKey(songId: string): string {
-  return `video:wip:${songId}`;
+interface RegisteredJob {
+  songId: string;
+  jobId: string;
+  startedAt: number;
+  ac: AbortController;
 }
 
-function videoChunkKey(songId: string, runId: string, actIndex: number): string {
-  return `video:chunks:${songId}:${runId}:${actIndex}`;
+const songControllers = new Map<string, Set<RegisteredJob>>();
+const eventListeners = new Map<string, Set<(event: Record<string, unknown>) => void>>();
+const CANCEL_CHANNEL = 'video:cancel:ch';
+
+function jobEventChannel(songId: string): string {
+  return `video:events:${songId}`;
 }
 
-function genieSessionKey(interactionId: string): string {
-  return `genie:session:${interactionId}`;
-}
+let directorSub: ReturnType<typeof valkey.duplicate> | null = null;
 
-export async function getVideoWipState(songId: string): Promise<VideoWipState | null> {
-  assertId(songId);
-  const key = videoWipKey(songId);
-  const raw = await valkeyWipsReader.get(key).catch(() => valkeyWips.get(key));
-  if (!raw) return null;
+function ensureDirectorSubscriber(): ReturnType<typeof valkey.duplicate> | null {
+  if (process.env.VITEST) return null;
+  if (directorSub) return directorSub;
   try {
-    const parsed = JSON.parse(raw) as VideoWipState;
-    if (!parsed || typeof parsed !== 'object' || parsed.songId !== songId) return null;
-    valkeyWips.expire(key, WIP_TTL_SECONDS).catch(() => {});
-    return parsed;
+    // Keep offline queue enabled so commands issued during initial TLS handshake flush cleanly once ready
+    const sub = valkey.duplicate();
+    sub.on('error', () => {});
+    sub.on('ready', () => {
+      void sub.subscribe(CANCEL_CHANNEL).catch(() => {});
+      for (const ch of eventListeners.keys()) {
+        void sub.subscribe(ch).catch(() => {});
+      }
+    });
+    sub.on('message', (channel, message) => {
+      if (channel === CANCEL_CHANNEL && message) {
+        let songId = message;
+        let jobId: string | undefined;
+        let ts = Date.now();
+        if (message.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(message) as { songId?: string; jobId?: string; ts?: number };
+            if (parsed.songId) songId = parsed.songId;
+            if (parsed.jobId) jobId = parsed.jobId;
+            if (typeof parsed.ts === 'number') ts = parsed.ts;
+          } catch {
+            // ignore
+          }
+        }
+        const bucket = songControllers.get(songId);
+        if (!bucket) return;
+        for (const entry of [...bucket]) {
+          if (jobId && entry.jobId !== jobId) continue;
+          if (!jobId && entry.startedAt > ts) continue;
+          try {
+            if (!entry.ac.signal.aborted) entry.ac.abort(new CancelledError());
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      const listeners = eventListeners.get(channel);
+      if (!listeners || listeners.size === 0) return;
+      try {
+        const parsed = JSON.parse(message) as Record<string, unknown>;
+        for (const fn of [...listeners]) {
+          try {
+            fn(parsed);
+          } catch {
+            // isolate observer failures
+          }
+        }
+      } catch {
+        // ignore malformed event
+      }
+    });
+    void sub.subscribe(CANCEL_CHANNEL).catch(() => {});
+    directorSub = sub;
+    return sub;
   } catch {
     return null;
   }
 }
 
-export async function setVideoWipState(
+export async function publishJobEvent(songId: string, event: Record<string, unknown>): Promise<void> {
+  if (process.env.VITEST) return;
+  try {
+    await valkey.publish(jobEventChannel(songId), JSON.stringify(event));
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function subscribeJobEvents(
   songId: string,
-  state: Omit<VideoWipState, 'songId' | 'updatedAt'>
-): Promise<VideoWipState> {
-  assertId(songId);
-  const payload: VideoWipState = {
-    ...state,
-    songId,
-    updatedAt: Date.now(),
+  onEvent: (event: Record<string, unknown>) => void
+): Promise<() => void> {
+  const channel = jobEventChannel(songId);
+  let bucket = eventListeners.get(channel);
+  const isFirst = !bucket;
+  if (!bucket) {
+    bucket = new Set();
+    eventListeners.set(channel, bucket);
+  }
+  bucket.add(onEvent);
+
+  const sub = ensureDirectorSubscriber();
+  if (sub && isFirst) {
+    await sub.subscribe(channel).catch(() => {});
+  }
+
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    const cur = eventListeners.get(channel);
+    if (cur) {
+      cur.delete(onEvent);
+      if (cur.size === 0) {
+        eventListeners.delete(channel);
+        void directorSub?.unsubscribe(channel).catch(() => {});
+      }
+    }
   };
-  await valkeyWips.set(videoWipKey(songId), JSON.stringify(payload), 'EX', WIP_TTL_SECONDS);
-  return payload;
 }
 
-export async function deleteVideoWipState(songId: string): Promise<boolean> {
-  assertId(songId);
-  const removed = await valkeyWips.del(videoWipKey(songId));
-  return removed > 0;
-}
-
-/**
- * Buffers an intercepted live Genie 4 video chunk in `valkeyWips` under a short safety TTL
- * so server-side stitching reads directly from Valkey without re-uploading from the browser.
- */
-export async function appendVideoChunk(
+export function createJobSignal(
   songId: string,
-  runId: string,
-  actIndex: number,
-  chunk: Buffer
-): Promise<number> {
-  assertId(songId);
-  assertId(runId);
-  if (!Buffer.isBuffer(chunk) || chunk.length === 0) return 0;
-  const key = videoChunkKey(songId, runId, actIndex);
-  const count = await valkeyWips.rpush(key, chunk);
-  await valkeyWips.expire(key, VIDEO_CHUNK_TTL_SECONDS).catch(() => {});
-  return count;
-}
-
-export async function readVideoActBuffer(
-  songId: string,
-  runId: string,
-  actIndex: number
-): Promise<Buffer | null> {
-  assertId(songId);
-  assertId(runId);
-  const key = videoChunkKey(songId, runId, actIndex);
-  const chunks = await valkeyWips.lrangeBuffer(key, 0, -1);
-  if (!chunks || chunks.length === 0) return null;
-  return Buffer.concat(chunks);
-}
-
-export async function clearVideoChunks(
-  songId: string,
-  runId: string,
-  actCount: number
-): Promise<void> {
-  assertId(songId);
-  assertId(runId);
-  const keys: string[] = [];
-  const total = Math.max(1, Math.min(12, Math.ceil(actCount)));
-  for (let i = 0; i < total; i++) {
-    keys.push(videoChunkKey(songId, runId, i));
+  jobId = `job-${Date.now().toString(36)}`
+): { signal: AbortSignal; startedAt: number; jobId: string; checkCancelled: () => Promise<boolean>; dispose: () => void } {
+  ensureDirectorSubscriber();
+  const ac = new AbortController();
+  const startedAt = Date.now();
+  const entry: RegisteredJob = { songId, jobId, startedAt, ac };
+  let set = songControllers.get(songId);
+  if (!set) {
+    set = new Set();
+    songControllers.set(songId, set);
   }
-  await valkeyWips.del(...keys).catch(() => {});
+  set.add(entry);
+
+  // Safety-net Valkey poll in addition to instant Pub/Sub cancel broadcast
+  let checking = false;
+  const timer = setInterval(() => {
+    if (ac.signal.aborted || checking) return;
+    checking = true;
+    void isCancelled(songId, jobId, startedAt)
+      .then((cancelled) => {
+        if (cancelled && !ac.signal.aborted) {
+          ac.abort(new CancelledError());
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        checking = false;
+      });
+  }, 500);
+  timer.unref?.();
+
+  return {
+    signal: ac.signal,
+    startedAt,
+    jobId,
+    checkCancelled: async () => ac.signal.aborted || (await isCancelled(songId, jobId, startedAt)),
+    dispose: () => {
+      clearInterval(timer);
+      const bucket = songControllers.get(songId);
+      if (bucket) {
+        bucket.delete(entry);
+        if (bucket.size === 0) songControllers.delete(songId);
+      }
+    },
+  };
 }
 
-export async function setGenieSession(record: GenieSessionRecord): Promise<void> {
-  assertId(record.interactionId);
-  await valkeyWips.set(
-    genieSessionKey(record.interactionId),
-    JSON.stringify(record),
-    'EX',
-    GENIE_SESSION_TTL_SECONDS
-  );
+export async function abortJob(songId: string, jobId: string): Promise<void> {
+  assertId(songId);
+  assertId(jobId);
+  const bucket = songControllers.get(songId);
+  if (bucket) {
+    for (const entry of [...bucket]) {
+      if (entry.jobId !== jobId) continue;
+      try {
+        if (!entry.ac.signal.aborted) entry.ac.abort(new CancelledError());
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (process.env.VITEST) return;
+  await valkey.set(cancelJobKey(songId, jobId), '1', 'EX', CANCEL_TTL_SECONDS).catch(() => {});
+  await valkey.publish(CANCEL_CHANNEL, JSON.stringify({ songId, jobId, ts: Date.now() })).catch(() => {});
 }
 
-export async function getGenieSession(interactionId: string): Promise<GenieSessionRecord | null> {
-  assertId(interactionId);
-  const key = genieSessionKey(interactionId);
-  const raw = await valkeyWipsReader.get(key).catch(() => valkeyWips.get(key));
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as GenieSessionRecord;
-    if (!parsed || typeof parsed !== 'object' || parsed.interactionId !== interactionId) return null;
-    return parsed;
-  } catch {
-    return null;
+export async function abortSongJobs(songId: string): Promise<void> {
+  assertId(songId);
+  const ts = Date.now();
+  const bucket = songControllers.get(songId);
+  if (bucket) {
+    for (const entry of [...bucket]) {
+      if (entry.startedAt > ts) continue;
+      try {
+        if (!entry.ac.signal.aborted) entry.ac.abort(new CancelledError());
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (process.env.VITEST) return;
+  await requestCancel(songId, ts);
+  await valkey.publish(CANCEL_CHANNEL, JSON.stringify({ songId, ts })).catch(() => {});
+}
+
+export function abortAllDirectorJobs(): void {
+  for (const bucket of songControllers.values()) {
+    for (const entry of [...bucket]) {
+      try {
+        if (!entry.ac.signal.aborted) entry.ac.abort(new CancelledError());
+      } catch {
+        // ignore
+      }
+    }
+  }
+  songControllers.clear();
+  eventListeners.clear();
+  if (directorSub) {
+    void directorSub.quit().catch(() => {});
+    directorSub = null;
   }
 }
 
-export async function deleteGenieSession(interactionId: string): Promise<boolean> {
-  assertId(interactionId);
-  const removed = await valkeyWips.del(genieSessionKey(interactionId));
-  return removed > 0;
+export function restoredStage(wip: Wip): Stage {
+  if (wip.previewUrl) return 'ready';
+  if (wip.plan && allShots(wip.plan).some((s) => Boolean(s.prompt))) return 'review';
+  return 'idle';
+}
+
+export async function requestCancel(songId: string, ts = Date.now()): Promise<void> {
+  assertId(songId);
+  if (process.env.VITEST) return;
+  await valkey.set(cancelSongKey(songId), String(ts), 'EX', CANCEL_TTL_SECONDS).catch(() => {});
+}
+
+export async function clearCancel(songId: string): Promise<void> {
+  assertId(songId);
+  if (process.env.VITEST) return;
+  await valkey.del(cancelSongKey(songId)).catch(() => {});
+}
+
+export async function isCancelled(songId: string, jobId?: string, startedAt?: number): Promise<boolean> {
+  assertId(songId);
+  if (process.env.VITEST) return false;
+  if (jobId) {
+    const jobFlag = await valkey.get(cancelJobKey(songId, jobId)).catch(() => null);
+    if (jobFlag) return true;
+  }
+  const songFlag = await valkey.get(cancelSongKey(songId)).catch(() => null);
+  if (!songFlag) return false;
+  if (typeof startedAt === 'number') {
+    const cancelTs = Number(songFlag);
+    return Number.isFinite(cancelTs) && cancelTs >= startedAt;
+  }
+  return true;
+}
+
+export function allShots(plan: Plan | null): Shot[] {
+  if (!plan) return [];
+  return plan.sections.flatMap((section) => section.shots);
+}
+
+export function findShot(plan: Plan | null, shotId: string): { section: Section; shot: Shot } | null {
+  if (!plan) return null;
+  for (const section of plan.sections) {
+    const shot = section.shots.find((item) => item.id === shotId);
+    if (shot) return { section, shot };
+  }
+  return null;
 }
