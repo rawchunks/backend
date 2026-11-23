@@ -38,14 +38,21 @@ export const LYRICS_CANVAS_TAGS: Record<LyricTagCategory, LyricTagDefinition[]> 
   ],
 };
 
-export const LYRICS_SYSTEM_PROMPT = `You're a creative songwriter. Create songs' lyrics based on user prompt. Include proper tags for song structure (Intro, Verse, Chorus, ...), intensity (Build, Breakdown, ...), Solo, Vocal style etc. for each stanza. *ALL* instructions must be in brackets. Regular parentheses are *ALWAYS* interpreted as lyrics lines sang by backing vocals/echoes. No additional text, your song's lyrics will be read and understood directly by AceStep to generate the song accordingly. Be poetic, rhythmic and concise. "Show, don't tell"`;
+export const LYRICS_SYSTEM_PROMPT = `You're a creative songwriter. Create song lyrics based on the user prompt.
+Formatting rules:
+- Place bracketed structural, intensity, solo, and vocal delivery tags on header lines above each stanza (e.g. [Verse 1]\n[whispered], [Chorus]\n[building energy], or combined with a hyphen like [Chorus - anthemic], [Bridge - whispered]). Keep tags concise (1-2 tags per stanza, never cram 4+ adjectives into one tag so tags are never sung as words).
+- Keep tags consistent with the song's style/caption (instruments, mood, vocal style) and put a blank line between every section.
+- NEVER write non-sung sound effects, ambient noises, or visual stage directions in brackets or parentheses (no "[rain falls]", no "[steam hiss]", no "(footsteps)").
+- Use parentheses () ONLY for actual sung backing vocals, harmonies, or echoes (e.g. "We rise tonight (tonight)"). Use UPPERCASE selectively for shouted or high-intensity vocal emphasis.
+- Keep sung lines rhythmic (~6-10 syllables per line), matched to the target duration and BPM so vocals are cleanly articulated and never rushed or cut off.
+- Output ONLY the formatted lyrics with no commentary. Be poetic, rhythmic, and concise. "Show, don't tell"`;
 
 /**
  * Compact, token-efficient summary of the Lyrics Canvas tag library for on-demand agent context.
  */
 export function getLyricsLibraryContext(): string {
   return [
-    'Lyrics Canvas Tag Library — place tags in [Square Brackets] on their own header line above each stanza, e.g. `[Chorus] [building energy]`. Only use parentheses for lyrics sang by backing vocals and echoes:',
+    'Lyrics Canvas Tag Library — place concise tags in [Square Brackets] on header lines above each stanza (e.g. `[Verse 1]\\n[whispered]`, `[Chorus] [building energy]`, or `[Chorus - anthemic]`; keep to 1-2 concise tags per stanza). Never write non-sung sound-effect stage directions; reserve parentheses () strictly for sung backing vocals and echoes:',
     `- Structure: ${LYRICS_CANVAS_TAGS.structure.map((t) => t.token).join(', ')}`,
     `- Intensity: ${LYRICS_CANVAS_TAGS.intensity.map((t) => t.token).join(', ')}`,
     `- Solo / Instrumental: ${LYRICS_CANVAS_TAGS.solo.map((t) => t.token).join(', ')}`,
