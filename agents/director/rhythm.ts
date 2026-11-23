@@ -280,3 +280,292 @@ export function extractShotVocals(startSec: number, endSec: number, lyrics: Lyri
   out.sort((a, b) => a.localStartMs - b.localStartMs);
   return out;
 }
+
+export interface RawDirectorShot {
+  startSec: number;
+  endSec: number;
+  prompt: string;
+  camera?: string;
+  motion?: string;
+  lipSync?: boolean;
+  vocalCue?: string;
+  vocalLines?: Array<{ startMs: number; endMs: number; text: string }>;
+  continuity?: Continuity;
+  audioTrack?: Track;
+  mode?: Mode;
+  transition?: Transition;
+  accent?: Accent;
+  startFramePrompt?: string;
+  endFramePrompt?: string;
+  assetIds?: string[];
+}
+
+const VALID_MODES = new Set<Mode>(['image', 'refs', 'text']);
+const VALID_TRANSITIONS = new Set<Transition>(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']);
+const VALID_ACCENTS = new Set<Accent>(['none', 'pulse', 'ramp', 'strobe']);
+const VALID_CONTINUITIES = new Set<Continuity>(['continue', 'cut']);
+const VALID_TRACKS = new Set<Track>(['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none']);
+
+export function parseVocalLines(startSec: number, endSec: number, raw: unknown): Vocal[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const shotStartMs = Math.round(startSec * 1000);
+  const slotDurMs = Math.max(100, Math.round((endSec - startSec) * 1000));
+  const out: Vocal[] = [];
+
+  for (const item of raw) {
+    const text = String((item as any)?.text || '').trim();
+    const sRaw = Number((item as any)?.startMs);
+    const eRaw = Number((item as any)?.endMs);
+    if (!text || !Number.isFinite(sRaw) || !Number.isFinite(eRaw)) continue;
+
+    // Accept either shot-local ms (0..slotDurMs) or song-absolute ms (shotStartMs..shotEndMs)
+    const isAbs = sRaw >= shotStartMs - 100 && shotStartMs > 200;
+    const localStartMs = clamp(Math.round(isAbs ? sRaw - shotStartMs : sRaw), 0, slotDurMs - 40);
+    const localEndMs = clamp(Math.round(isAbs ? eRaw - shotStartMs : eRaw), localStartMs + 40, slotDurMs);
+
+    out.push({
+      text,
+      songStartMs: shotStartMs + localStartMs,
+      songEndMs: shotStartMs + localEndMs,
+      localStartMs,
+      localEndMs,
+      startFrame: Math.round((localStartMs / 1000) * FPS),
+      endFrame: Math.max(Math.round((localStartMs / 1000) * FPS) + 1, Math.round((localEndMs / 1000) * FPS)),
+    });
+  }
+
+  out.sort((a, b) => a.localStartMs - b.localStartMs);
+  return out;
+}
+
+/**
+ * Pure physical invariant validator for Director-authored section shots.
+ * Enforces ZERO creative duration/tempo/pacing targets — only contiguous section coverage,
+ * LTX-2.5 single-clip physical limits (1.0s..14.5s, <=14.0s lip-sync),
+ * valid asset references, and vocal alignment consistency.
+ */
+export function validateSectionShots(opts: {
+  section: Structure;
+  rawShots: RawDirectorShot[];
+  rhythm: Rhythm;
+  validAssetIds: Set<string>;
+  quality: Quality;
+  startShotIndex: number;
+}): { ok: true; shots: Shot[] } | { ok: false; errors: string[] } {
+  const { section, rawShots, rhythm, validAssetIds, quality, startShotIndex } = opts;
+  const errors: string[] = [];
+
+  if (!Array.isArray(rawShots) || rawShots.length === 0) {
+    return {
+      ok: false,
+      errors: [
+        `shots must be a non-empty array tiling ${section.startSec.toFixed(3)}s..${section.endSec.toFixed(3)}s`,
+      ],
+    };
+  }
+
+  const secStart = round3(section.startSec);
+  const secEnd = round3(section.endSec);
+  const secDur = Math.max(0.4, round3(secEnd - secStart));
+  const minShotDur = Math.min(1.0, secDur);
+  const BOUNDARY_TOL = 0.15;
+
+  const normalizedSpans: Array<{ startSec: number; endSec: number; raw: RawDirectorShot }> = [];
+  for (let i = 0; i < rawShots.length; i++) {
+    const item = rawShots[i];
+    const num = i + 1;
+    const s = Number(item?.startSec);
+    const e = Number(item?.endSec);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) {
+      errors.push(`Shot ${num} must provide finite numeric startSec and endSec.`);
+      continue;
+    }
+    if (e <= s) {
+      errors.push(`Shot ${num} endSec (${e}) must be greater than startSec (${s}).`);
+      continue;
+    }
+    normalizedSpans.push({ startSec: round3(s), endSec: round3(e), raw: item });
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  // Check first boundary
+  if (Math.abs(normalizedSpans[0].startSec - secStart) > BOUNDARY_TOL) {
+    errors.push(
+      `Shot 1 starts at ${normalizedSpans[0].startSec}s, but section "${section.id}" starts at ${secStart}s.`
+    );
+  } else {
+    normalizedSpans[0].startSec = secStart;
+  }
+
+  // Check last boundary
+  const lastSpan = normalizedSpans[normalizedSpans.length - 1];
+  if (Math.abs(lastSpan.endSec - secEnd) > BOUNDARY_TOL) {
+    errors.push(
+      `Shot ${normalizedSpans.length} ends at ${lastSpan.endSec}s, but section "${section.id}" ends at ${secEnd}s.`
+    );
+  } else {
+    lastSpan.endSec = secEnd;
+  }
+
+  // Check adjacency contiguity
+  for (let i = 1; i < normalizedSpans.length; i++) {
+    const prev = normalizedSpans[i - 1];
+    const cur = normalizedSpans[i];
+    const gap = cur.startSec - prev.endSec;
+    if (Math.abs(gap) > BOUNDARY_TOL) {
+      errors.push(
+        `Gap or overlap of ${round3(gap)}s between shot ${i} endSec (${prev.endSec}s) and shot ${i + 1} startSec (${cur.startSec}s); shots must tile contiguously.`
+      );
+    } else {
+      cur.startSec = prev.endSec;
+    }
+  }
+
+  const shots: Shot[] = [];
+  for (let i = 0; i < normalizedSpans.length; i++) {
+    const { startSec: s, endSec: e, raw } = normalizedSpans[i];
+    const num = i + 1;
+    const dur = round3(e - s);
+    const hasEndFrame = typeof raw.endFramePrompt === 'string' && raw.endFramePrompt.trim().length > 0;
+    const isLipSync = Boolean(raw.lipSync);
+    const maxAllowed = isLipSync || hasEndFrame ? 10.0 : 12.0;
+
+    if (dur < minShotDur - 0.05) {
+      errors.push(
+        `Shot ${num} (${s}s..${e}s) duration ${dur.toFixed(2)}s is below the ${minShotDur.toFixed(1)}s minimum.`
+      );
+    }
+    if (dur > maxAllowed + 0.05) {
+      errors.push(
+        `Shot ${num} (${s}s..${e}s) duration ${dur.toFixed(2)}s exceeds the ${maxAllowed}s single-clip limit${hasEndFrame ? ' (for start+end frame interpolation)' : isLipSync ? ' (with lip-sync lead-in)' : ''}; split it into multiple shots.`
+      );
+    }
+
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : '';
+    if (!prompt) {
+      errors.push(`Shot ${num} requires a non-empty visual prompt.`);
+    } else {
+      const limits = getDirectorLimits();
+      const wordCount = prompt.split(' ').filter((w) => w.trim().length > 0).length;
+      if (wordCount > limits.prompt.hardMaxWords) {
+        errors.push(
+          `Shot ${num} prompt is too verbose (${wordCount} words > ${limits.prompt.hardMaxWords} max). Rewrite as ${limits.prompt.minSentences}-${limits.prompt.maxSentences} short, clear present-tense sentences (${limits.prompt.targetMinWords}-${limits.prompt.targetMaxWords} words).`
+        );
+      }
+      const lowPrompt = prompt.toLowerCase();
+      const forbiddenLabels = ['camera:', 'lighting:', 'visual style:', 'audio:', 'style:'];
+      const hitLabel = forbiddenLabels.find((lbl) => lowPrompt.includes(lbl));
+      if (hitLabel) {
+        errors.push(
+          `Shot ${num} prompt contains forbidden label "${hitLabel}". Weave framing, lighting, and movement naturally into plain present-tense sentences.`
+        );
+      }
+    }
+
+    const mode: Mode = raw.mode ?? 'image';
+    if (!VALID_MODES.has(mode)) {
+      errors.push(`Shot ${num} has invalid mode "${String(raw.mode)}" (allowed: image, refs, text).`);
+    }
+
+    const transition: Transition = raw.transition ?? 'cut';
+    if (!VALID_TRANSITIONS.has(transition)) {
+      errors.push(
+        `Shot ${num} has invalid transition "${String(raw.transition)}" (allowed: cut, flash, whip, punch, dissolve, fade).`
+      );
+    }
+
+    const accent: Accent = raw.accent ?? 'none';
+    if (!VALID_ACCENTS.has(accent)) {
+      errors.push(`Shot ${num} has invalid accent "${String(raw.accent)}" (allowed: none, pulse, ramp, strobe).`);
+    }
+
+    const rawAssetIds = Array.isArray(raw.assetIds) ? raw.assetIds.map((id) => String(id).trim()).filter(Boolean) : [];
+    const unknownAssets = rawAssetIds.filter((id) => !validAssetIds.has(id));
+    if (unknownAssets.length > 0) {
+      errors.push(
+        `Shot ${num} references unknown assetIds [${unknownAssets.join(', ')}]. Valid assetIds: [${Array.from(validAssetIds).join(', ')}].`
+      );
+    }
+    if (rawAssetIds.length > MAX_ASSETS) {
+      errors.push(`Shot ${num} attaches ${rawAssetIds.length} assetIds, exceeding max ${MAX_ASSETS}.`);
+    }
+
+    const prevAssetKey = i > 0 ? [...shots[i - 1].assetIds].sort().join(',') : '';
+    const curAssetKey = [...rawAssetIds].sort().join(',');
+    const assetsChanged = i > 0 && prevAssetKey !== curAssetKey;
+
+    const continuity: Continuity =
+      i === 0 || assetsChanged
+        ? 'cut'
+        : raw.continuity && VALID_CONTINUITIES.has(raw.continuity)
+          ? raw.continuity
+          : 'continue';
+
+    let audioTrack: Track = isLipSync ? 'vocals' : 'mix';
+    if (raw.audioTrack !== undefined) {
+      const normalized = String(raw.audioTrack).trim().toLowerCase() as Track;
+      if (!VALID_TRACKS.has(normalized)) {
+        errors.push(
+          `Shot ${num} has invalid audioTrack "${String(raw.audioTrack)}" (allowed: vocals, drums, bass, other, guitar, piano, instrumental, mix, none).`
+        );
+      } else {
+        audioTrack = isLipSync ? 'vocals' : normalized;
+      }
+    }
+
+    const extractedVocals = extractShotVocals(s, e, section.lyrics);
+    const directorVocals = isLipSync ? parseVocalLines(s, e, raw.vocalLines) : [];
+    const vocals = directorVocals.length > 0 ? directorVocals : extractedVocals;
+    if (isLipSync && vocals.length === 0) {
+      errors.push(
+        `Shot ${num} (${s}s..${e}s) sets lipSync: true, but no sung/spoken vocals occur in that window (set lipSync: false or provide exact vocalLines matching the lyrics timeline).`
+      );
+    }
+
+    const idx = startShotIndex + i;
+    const startFrameIdx = Math.round(s * FPS);
+    const endFrameIdx = Math.max(startFrameIdx + 10, Math.round(e * FPS));
+
+    shots.push({
+      id: `shot-${String(idx + 1).padStart(2, '0')}`,
+      sectionId: section.id,
+      index: idx,
+      startSec: s,
+      endSec: e,
+      startFrameIdx,
+      endFrameIdx,
+      renderSec: computeRenderSec(dur, { lipSync: isLipSync && continuity !== 'continue', hasEndFrame }),
+      primaryHitSec: findPrimaryHit(s, e, rhythm.hits, rhythm.segments),
+      prompt,
+      camera: typeof raw.camera === 'string' ? raw.camera.trim() : '',
+      motion: typeof raw.motion === 'string' ? raw.motion.trim() : '',
+      vocals,
+      lipSync: isLipSync,
+      vocalCue: typeof raw.vocalCue === 'string' && raw.vocalCue.trim() ? raw.vocalCue.trim() : undefined,
+      continuity,
+      audioTrack,
+      mode,
+      transition,
+      accent,
+      startFramePrompt:
+        typeof raw.startFramePrompt === 'string' && raw.startFramePrompt.trim()
+          ? raw.startFramePrompt.trim()
+          : undefined,
+      endFramePrompt: hasEndFrame ? raw.endFramePrompt!.trim() : undefined,
+      assetIds: rawAssetIds,
+      status: 'draft',
+      resolution: quality,
+      editTurns: 0,
+      qa: null,
+      error: null,
+    });
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+  return { ok: true, shots };
+}
