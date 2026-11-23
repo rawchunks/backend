@@ -459,6 +459,88 @@ function assertId(id: string): void {
   }
 }
 
+function wipKey(songId: string): string {
+  return `video:wip:${songId}`;
+}
+
+function cancelSongKey(songId: string): string {
+  return `video:cancel:song:${songId}`;
+}
+
+function cancelJobKey(songId: string, jobId: string): string {
+  return `video:cancel:job:${songId}:${jobId}`;
+}
+
+function embedsKey(songId: string): string {
+  return `video:embeds:${songId}`;
+}
+
+export const EMBED_CACHE_TTL_SECONDS = 1500;
+
+export async function getCachedPromptEmbeds(songId: string): Promise<Record<string, string>> {
+  assertId(songId);
+  if (process.env.VITEST) return {};
+  try {
+    const map = await valkey.hgetall(embedsKey(songId));
+    return map && typeof map === 'object' ? map : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function mergeCachedPromptEmbeds(songId: string, entries: Record<string, string>): Promise<void> {
+  assertId(songId);
+  if (process.env.VITEST) return;
+  const keys = Object.keys(entries);
+  if (keys.length === 0) return;
+  try {
+    const k = embedsKey(songId);
+    await valkey.hset(k, entries);
+    await valkey.expire(k, EMBED_CACHE_TTL_SECONDS);
+  } catch {
+    // Non-fatal
+  }
+}
+
+export async function getWip(songId: string, opts: { consistent?: boolean } = {}): Promise<Wip | null> {
+  assertId(songId);
+  const key = wipKey(songId);
+  const raw = opts.consistent
+    ? await valkeyWips.get(key)
+    : await valkeyWipsReader.get(key).catch(() => valkeyWips.get(key));
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Wip;
+    if (!parsed || typeof parsed !== 'object' || parsed.songId !== songId || typeof parsed.stage !== 'string') {
+      return null;
+    }
+    parsed.rev = Number.isFinite(parsed.rev) ? parsed.rev : 0;
+    parsed.jobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
+    valkeyWips.expire(key, WIP_TTL_SECONDS).catch(() => {});
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveWip(wip: Wip): Promise<Wip> {
+  assertId(wip.songId);
+  const next: Wip = {
+    ...wip,
+    rev: (Number.isFinite(wip.rev) ? wip.rev : 0) + 1,
+    jobs: Array.isArray(wip.jobs) ? wip.jobs : [],
+    updatedAt: Date.now(),
+  };
+  await valkeyWips.set(wipKey(wip.songId), JSON.stringify(next), 'EX', WIP_TTL_SECONDS);
+  return next;
+}
+
+export async function deleteWip(songId: string): Promise<boolean> {
+  assertId(songId);
+  const removed = await valkeyWips.del(wipKey(songId));
+  return removed > 0;
+}
+
 function videoWipKey(songId: string): string {
   return `video:wip:${songId}`;
 }
