@@ -300,6 +300,135 @@ export interface Wip {
   error?: string | null;
 }
 
+const TRANSITIONS: Record<Stage, readonly Stage[]> = {
+  idle: ['idle', 'planning', 'review', 'error'],
+  planning: ['review', 'ready', 'idle', 'error'],
+  review: ['planning', 'review', 'rendering', 'assembling', 'idle', 'error'],
+  rendering: ['rendering', 'assembling', 'review', 'ready', 'error'],
+  assembling: ['ready', 'review', 'error'],
+  ready: ['planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
+  saved: ['planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
+  error: ['idle', 'planning', 'review', 'rendering', 'assembling'],
+};
+
+export function canTransition(from: Stage, to: Stage): boolean {
+  return TRANSITIONS[from].includes(to);
+}
+
+export function assertTransition(from: Stage, to: Stage): void {
+  if (!canTransition(from, to)) {
+    throw new Error(`Invalid stage transition: ${from} -> ${to}`);
+  }
+}
+
+export function createIdleWip(songId: string, quality: Quality = '720p'): Wip {
+  return {
+    songId,
+    rev: 0,
+    stage: 'idle',
+    quality,
+    updatedAt: Date.now(),
+    plan: null,
+    messages: [],
+    previewUrl: null,
+    previewKey: null,
+    previewRev: 0,
+    masterResolution: null,
+    edl: null,
+    assemblyStale: false,
+    jobs: [],
+    error: null,
+  };
+}
+
+const MAX_TERMINAL_JOBS = 6;
+
+export function upsertJob(wip: Wip, job: Job): void {
+  const existing = Array.isArray(wip.jobs) ? wip.jobs : [];
+  const next = existing.filter((j) => j.id !== job.id);
+  next.unshift({ ...job, updatedAt: Date.now() });
+  const running = next.filter((j) => j.status === 'running');
+  const terminal = next
+    .filter((j) => j.status !== 'running')
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, MAX_TERMINAL_JOBS);
+  wip.jobs = [...running, ...terminal];
+  wip.stage = deriveStage(wip);
+}
+
+export function deriveStage(wip: Wip): Stage {
+  const running = (Array.isArray(wip.jobs) ? wip.jobs : []).filter((j) => j.status === 'running');
+  if (running.some((j) => j.type === 'plan')) return 'planning';
+  if (running.some((j) => j.type === 'assemble')) return 'assembling';
+  if (running.some((j) => j.type === 'render' || j.type === 'edit')) return 'rendering';
+  if (wip.stage === 'saved' && !wip.assemblyStale) return 'saved';
+  return restoredStage(wip);
+}
+
+/**
+ * Append a newly rendered take to `shot.takes` (preserving up to MAX_TAKES = 3)
+ * and activate it without destroying prior takes unless evicted past MAX_TAKES.
+ * Returns any evicted R2 keys that may safely be deleted.
+ */
+export function pushTake(shot: Shot, take: Take): string[] {
+  const list: Take[] = Array.isArray(shot.takes) ? [...shot.takes] : [];
+  // Preserve pre-existing clip as Take 1 if takes array wasn't initialized yet
+  if (list.length === 0 && shot.clipUrl && shot.clipKey && shot.clipKey !== take.key) {
+    list.push({
+      id: `take-${shot.clipKey.slice(-12, -4) || 'init'}`,
+      url: shot.clipUrl,
+      key: shot.clipKey,
+      resolution: shot.resolution,
+      seed: shot.seed,
+      trimInSec: shot.trimInSec,
+      syncOffsetMs: shot.syncOffsetMs,
+      motionPeakSec: shot.motionPeakSec,
+      durationSec: shot.qa?.durationSec,
+      qa: shot.qa ?? null,
+      createdAt: Date.now() - 1000,
+    });
+  }
+
+  list.push(take);
+  const evictedKeys: string[] = [];
+  while (list.length > MAX_TAKES) {
+    const removed = list.shift();
+    if (removed?.key && removed.key !== take.key) {
+      evictedKeys.push(removed.key);
+    }
+  }
+
+  shot.takes = list;
+  shot.activeTakeId = take.id;
+  shot.clipUrl = take.url;
+  shot.clipKey = take.key;
+  shot.resolution = take.resolution;
+  shot.seed = take.seed;
+  if (take.trimInSec !== undefined) shot.trimInSec = take.trimInSec;
+  if (take.syncOffsetMs !== undefined) shot.syncOffsetMs = take.syncOffsetMs;
+  if (take.motionPeakSec !== undefined) shot.motionPeakSec = take.motionPeakSec;
+  shot.qa = take.qa ?? null;
+  return evictedKeys;
+}
+
+export function selectTake(shot: Shot, takeId: string): boolean {
+  const takes = Array.isArray(shot.takes) ? shot.takes : [];
+  const found = takes.find((t) => t.id === takeId);
+  if (!found) return false;
+  shot.activeTakeId = found.id;
+  shot.clipUrl = found.url;
+  shot.clipKey = found.key;
+  shot.resolution = found.resolution;
+  shot.seed = found.seed;
+  shot.trimInSec = found.trimInSec;
+  shot.syncOffsetMs = found.syncOffsetMs;
+  shot.motionPeakSec = found.motionPeakSec;
+  shot.qa = found.qa ?? null;
+  shot.status = 'ready';
+  shot.error = null;
+  return true;
+}
+
 export const VIDEO_CHUNK_TTL_SECONDS = 1800; // 30 minutes safety TTL on live intercepted video binary chunks
 export const GENIE_SESSION_TTL_SECONDS = 180;
 
