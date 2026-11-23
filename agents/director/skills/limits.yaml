@@ -1,0 +1,25 @@
+# LTX-2.5 Director Physical & Prompting Constraints (Single Source of Truth)
+prompt:
+  min_words: 35
+  target_min_words: 40
+  target_max_words: 75
+  hard_max_words: 105
+  min_sentences: 3
+  max_sentences: 5
+  max_words_per_sentence: 18
+
+shot:
+  preferred_min_sec: 3.0
+  preferred_max_sec: 5.5
+  min_sec: 1.0
+  max_sec: 12.0
+  max_lip_sync_sec: 10.0
+  max_end_frame_sec: 10.0
+  fps: 24
+
+references:
+  max_active_slots: 4
+  max_active_characters: 2
+  require_character_on_all_shots: true
+  require_world_on_all_shots: true
+  slot_order: character, prop, style, world
