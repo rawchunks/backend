@@ -777,6 +777,140 @@ export function buildSections(
   return { sections, tags: allTags };
 }
 
+function buildSynthesizedRhythm(durationSec: number, bpm = 120, meter = 4): Rhythm {
+  const safeDur = Math.max(5, Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 120);
+  const safeBpm = Math.max(45, Math.min(240, Number.isFinite(bpm) && bpm > 0 ? Math.round(bpm) : 120));
+  const safeMeter = Math.max(2, Math.min(7, Number.isFinite(meter) && meter >= 2 ? Math.round(meter) : 4));
+  const beatPeriod = 60 / safeBpm;
+  const barPeriod = beatPeriod * safeMeter;
+  const beats: Beat[] = [];
+  const bars: Bar[] = [];
+  let beatIdx = 0;
+  for (let t = 0; t < safeDur; t += beatPeriod) {
+    const bar = Math.floor(beatIdx / safeMeter);
+    const beatInBar = beatIdx % safeMeter;
+    beats.push({
+      index: beatIdx,
+      bar,
+      beatInBar,
+      t: Math.round(t * 1000) / 1000,
+      strength: beatInBar === 0 ? 0.9 : 0.6,
+    });
+    beatIdx++;
+  }
+  const barCount = Math.max(1, Math.ceil(safeDur / barPeriod));
+  for (let b = 0; b < barCount; b++) {
+    const startSec = Math.round(b * barPeriod * 1000) / 1000;
+    const endSec = Math.round(Math.min(safeDur, (b + 1) * barPeriod) * 1000) / 1000;
+    bars.push({
+      index: b,
+      startSec,
+      endSec,
+      energy: 0.65,
+      centroidHz: 1500,
+      bandwidthHz: 1500,
+      flatness: 0.05,
+      chroma: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    });
+  }
+  return {
+    bpm: safeBpm,
+    pulseBpm: safeBpm >= 155 ? Math.round(safeBpm / 2) : safeBpm,
+    meter: safeMeter,
+    durationSec: safeDur,
+    beats,
+    bars,
+    hits: [],
+    segments: [0],
+  };
+}
+
+/**
+ * Fast non-blocking hydration path for `GET /video/wip/:songId`:
+ * - Returns cached full DSP `Score` in < 5ms when available (refreshing stems if newly isolated).
+ * - If cold, returns a metadata-synthesized `Score` immediately (< 15ms, zero 40MB WAV download wait)
+ *   and kicks off full background DSP analysis + Demucs stem separation behind the hood.
+ */
+export async function analyzeSongFast(songId: string): Promise<{ song: Song; score: Score } | null> {
+  const song = await getSongById(songId);
+  if (!song) return null;
+
+  const cached = await readCachedScore(songId);
+  if (cached) {
+    if (!cached.stems || Object.keys(cached.stems).length === 0) {
+      const stemMap = await loadSongStems(songId);
+      if (Object.keys(stemMap).length > 0) {
+        cached.stems = stemMap;
+        cached.vocalStemUrl = stemMap.vocals ?? null;
+        void writeCachedScore(songId, cached);
+      } else {
+        editingService.ensureSongStems(songId);
+      }
+    }
+    return { song, score: cached };
+  }
+
+  const [takes, stemMap] = await Promise.all([
+    listTakesBySong(songId),
+    loadSongStems(songId),
+  ]);
+  if (Object.keys(stemMap).length === 0) {
+    editingService.ensureSongStems(songId);
+  }
+  const vocalStemUrl = stemMap.vocals ?? null;
+  const activeTake =
+    takes.find((t) => t.is_active && t.stem_id === null) ??
+    takes.find((t) => t.is_active) ??
+    takes[0];
+  const settings = activeTake ? sourceSettings(activeTake, takes, []) : {};
+  const alignment = readStoredAlignment(takes);
+  const rawLyrics =
+    (typeof settings.lyrics === 'string' && settings.lyrics) ||
+    takes.find((t) => typeof t.lyrics === 'string' && t.lyrics.trim().length > 0)?.lyrics ||
+    '';
+  const meter = parseMeter(settings.timeSignature);
+  const cachedRhythm = song.url ? await readCachedRhythm(songId, song.url) : null;
+  const rhythm =
+    cachedRhythm ??
+    buildSynthesizedRhythm(
+      Number(song.duration) > 0 ? Number(song.duration) : 120,
+      settings.bpm ? Number(settings.bpm) : 120,
+      meter
+    );
+  const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
+  const quickScore: Score = {
+    songId: song.id,
+    title: song.title || 'Untitled',
+    prompt: typeof settings.prompt === 'string' ? settings.prompt : '',
+    genres: Array.isArray(song.genres) ? song.genres : [],
+    mood: Array.isArray(song.mood) ? song.mood : [],
+    production: Array.isArray(song.production) ? song.production : [],
+    vocal: Array.isArray(song.vocal) ? song.vocal : [],
+    bpm: rhythm.bpm,
+    pulseBpm: rhythm.pulseBpm,
+    meter: rhythm.meter,
+    keyScale: settings.keyScale || '',
+    vocalLanguage: settings.vocalLanguage || '',
+    durationSec: rhythm.durationSec,
+    beats: rhythm.beats,
+    bars: rhythm.bars,
+    hits: rhythm.hits,
+    segments: rhythm.segments,
+    sections,
+    tags,
+    vocalStemUrl,
+    stems: Object.keys(stemMap).length > 0 ? stemMap : undefined,
+  };
+
+  if (cachedRhythm) {
+    void writeCachedScore(songId, quickScore);
+  } else {
+    precomputeSongAnalysis(songId);
+  }
+
+  return { song, score: quickScore };
+}
+
 function parseBeatsPerBar(timeSignature: string): number {
   const num = Number.parseInt(String(timeSignature || '4').split('/')[0] || '4', 10);
   if (num === 2 || num === 3 || num === 4 || num === 6) return num;
