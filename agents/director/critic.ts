@@ -321,3 +321,153 @@ export async function auditClipMotion(mp4Buffer: Buffer, signal?: AbortSignal): 
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+async function downscaleClipForCritic(mp4Buffer: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  if (mp4Buffer.length <= 1_800_000) return mp4Buffer;
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qaclip-'));
+  const inPath = join(dir, 'in.mp4');
+  const outPath = join(dir, 'low.mp4');
+  try {
+    await writeFile(inPath, mp4Buffer);
+    await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-i',
+        inPath,
+        '-vf',
+        'scale=640:360:force_original_aspect_ratio=decrease,fps=12',
+        '-c:v',
+        'libx264',
+        '-preset',
+        'ultrafast',
+        '-crf',
+        '25',
+        '-an',
+        outPath,
+      ],
+      20_000,
+      signal
+    );
+    return await readFile(outPath);
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+    return mp4Buffer;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export async function extractInspectionStills(
+  mp4Buffer: Buffer,
+  durationSec: number,
+  signal?: AbortSignal
+): Promise<Array<{ label: string; jpeg: Buffer }>> {
+  if (!Number.isFinite(durationSec) || durationSec < 0.4) return [];
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qastills-'));
+  const inPath = join(dir, 'in.mp4');
+  const points = [
+    { frac: 0.2, label: 'early (20%)' },
+    { frac: 0.5, label: 'middle (50%)' },
+    { frac: 0.8, label: 'late (80%)' },
+  ];
+  try {
+    await writeFile(inPath, mp4Buffer);
+    const results: Array<{ label: string; jpeg: Buffer }> = [];
+    for (let i = 0; i < points.length; i++) {
+      if (signal?.aborted) throw new CancelledError();
+      const ts = Math.max(0.05, Math.min(Math.max(0.1, durationSec - 0.08), durationSec * points[i].frac));
+      const outPath = join(dir, `still_${i}.jpg`);
+      try {
+        await runProcess(
+          'ffmpeg',
+          [
+            '-nostdin',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-y',
+            '-ss',
+            ts.toFixed(3),
+            '-i',
+            inPath,
+            '-frames:v',
+            '1',
+            '-vf',
+            'scale=min(960\\,iw):-2',
+            '-q:v',
+            '2',
+            outPath,
+          ],
+          15_000,
+          signal
+        );
+        const jpeg = await readFile(outPath);
+        if (jpeg.length > 512) {
+          results.push({ label: points[i].label, jpeg });
+        }
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+      }
+    }
+    return results;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function extractSongAudioSlice(opts: {
+  songAudioUrl?: string | null;
+  masterWavBuffer?: Buffer | null;
+  startSec: number;
+  endSec: number;
+  signal?: AbortSignal;
+}): Promise<Buffer | null> {
+  if (!opts.masterWavBuffer && !opts.songAudioUrl) return null;
+  try {
+    const wav = opts.masterWavBuffer
+      ? opts.masterWavBuffer
+      : await decodeWave((await readAudio(opts.songAudioUrl!)).buffer);
+    const wavDur = readWave(wav).duration;
+    const safeStart = Math.max(0, Math.min(Math.max(0, wavDur - 0.1), opts.startSec));
+    const safeEnd = Math.min(wavDur, Math.max(safeStart + 0.1, opts.endSec));
+    if (safeEnd - safeStart < 0.05) return null;
+    const clipped = sliceWave(wav, { start: safeStart, end: safeEnd });
+    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-aslice-'));
+    const inPath = join(dir, 'slice.wav');
+    const outPath = join(dir, 'slice.mp3');
+    try {
+      await writeFile(inPath, clipped);
+      await runProcess(
+        'ffmpeg',
+        [
+          '-nostdin',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-y',
+          '-i',
+          inPath,
+          '-ac',
+          '1',
+          '-ar',
+          '24000',
+          '-b:a',
+          '64k',
+          outPath,
+        ],
+        20_000,
+        opts.signal
+      );
+      return await readFile(outPath);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  } catch {
+    return null;
+  }
+}
