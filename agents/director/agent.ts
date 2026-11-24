@@ -344,3 +344,160 @@ interface StreamedResult {
   text: string;
   calls: StreamedCall[];
 }
+
+function scoreToRhythm(score: Score): Rhythm {
+  return {
+    bpm: score.bpm,
+    pulseBpm: score.pulseBpm,
+    meter: score.meter,
+    durationSec: score.durationSec,
+    beats: score.beats,
+    bars: score.bars,
+    hits: score.hits,
+    segments: score.segments ?? [],
+  };
+}
+
+/**
+ * Create an empty Plan shell derived purely from objective Score sections (ZERO pre-sliced shots).
+ * The Director Agent autonomously authors every section's shots, cut timestamps, and pacing.
+ */
+export function createEmptyPlan(score: Score, existingAssets: Plan['bible']['assets'] = []): Plan {
+  return {
+    bible: {
+      concept: '',
+      look: '',
+      palette: '',
+      lens: '',
+      lighting: '',
+      motif: '',
+      assets: existingAssets.slice(0, MAX_ASSETS),
+    },
+    sections: score.sections.map((s) => ({
+      id: s.id,
+      label: s.label,
+      tags: s.tags,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      energy: s.energy,
+      notes: '',
+      shots: [],
+    })),
+  };
+}
+
+function reindexPlanShots(plan: Plan, reassignIds = false): void {
+  let idx = 0;
+  for (const sec of plan.sections) {
+    for (const sh of sec.shots) {
+      sh.index = idx;
+      sh.sectionId = sec.id;
+      if (reassignIds) {
+        sh.id = `shot-${String(idx + 1).padStart(2, '0')}`;
+      }
+      idx += 1;
+    }
+  }
+}
+
+/**
+ * Stream an Interactions API call with `stream: true` and `thinking_summaries: 'auto'`,
+ * forwarding live thought summaries, handling protocol `ErrorEvent` frames explicitly,
+ * and assembling function_call arguments and text output.
+ */
+export async function streamInteraction(
+  payload: Record<string, unknown>,
+  onThought?: (text: string) => void,
+  signal?: AbortSignal
+): Promise<StreamedResult> {
+  if (signal?.aborted) throw new CancelledError();
+  const client = createClient();
+  const stream = (await withAbort(
+    (client.interactions.create as any)(
+      {
+        ...payload,
+        stream: true,
+      },
+      signal ? { signal } : undefined
+    ),
+    signal
+  )) as AsyncIterable<any>;
+
+  let interactionId: string | undefined;
+  let outputText = '';
+  const stepMeta = new Map<number, { type: string; id: string; name: string; rawArgs: string; parsedArgs?: Record<string, any> }>();
+  const calls: StreamedCall[] = [];
+
+  const iterator = stream[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      if (signal?.aborted) throw new CancelledError();
+      const next = await withAbort(iterator.next(), signal);
+      if (next.done) break;
+      const event = next.value;
+      const evType = event?.event_type;
+      if (evType === 'error') {
+        const msg = event?.error?.message || event?.error?.code || 'Director stream failed';
+        throw new Error(String(msg));
+      } else if (evType === 'interaction.created' && event?.interaction?.id) {
+        interactionId = String(event.interaction.id);
+      } else if (evType === 'interaction.completed' && event?.interaction?.id) {
+        interactionId = String(event.interaction.id);
+      } else if (evType === 'step.start') {
+        const idx = Number(event?.index ?? 0);
+        const step = event?.step ?? {};
+        const type = String(step.type || '');
+        const hasPresetArgs = step.arguments && typeof step.arguments === 'object' && Object.keys(step.arguments).length > 0;
+        stepMeta.set(idx, {
+          type,
+          id: String(step.id || randomUUID()),
+          name: String(step.name || ''),
+          rawArgs: '',
+          parsedArgs: hasPresetArgs ? step.arguments : undefined,
+        });
+      } else if (evType === 'step.delta') {
+        const idx = Number(event?.index ?? 0);
+        const delta = event?.delta ?? {};
+        const meta = stepMeta.get(idx);
+
+        if (delta.type === 'thought_summary') {
+          const txt = typeof delta.content?.text === 'string'
+            ? delta.content.text
+            : typeof delta.text === 'string'
+              ? delta.text
+              : '';
+          if (txt && onThought) onThought(txt);
+        } else if (delta.type === 'text' && typeof delta.text === 'string') {
+          outputText += delta.text;
+        } else if (delta.type === 'arguments_delta' && meta) {
+          if (typeof delta.arguments === 'string') {
+            meta.rawArgs += delta.arguments;
+          } else if (delta.arguments && typeof delta.arguments === 'object') {
+            meta.parsedArgs = delta.arguments;
+          }
+        }
+      } else if (evType === 'step.stop') {
+        const idx = Number(event?.index ?? 0);
+        const meta = stepMeta.get(idx);
+        if (meta && meta.type === 'function_call' && meta.name) {
+          let args: Record<string, any> = meta.parsedArgs ?? {};
+          if (meta.rawArgs.trim()) {
+            try {
+              const parsed = JSON.parse(meta.rawArgs);
+              if (parsed && typeof parsed === 'object') args = parsed;
+            } catch {
+              // Keep parsedArgs if partial JSON
+            }
+          }
+          calls.push({ id: meta.id, name: meta.name, arguments: args });
+        }
+      }
+    }
+  } finally {
+    if (signal?.aborted) {
+      void iterator.return?.().catch(() => { });
+    }
+  }
+
+  return { id: interactionId, text: outputText.trim(), calls };
+}
