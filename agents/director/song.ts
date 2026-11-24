@@ -117,6 +117,23 @@ export async function invalidateAnalysis(songId: string): Promise<void> {
   }
 }
 
+export function precomputeSongAnalysis(songId: string): void {
+  if (process.env.VITEST || !songId) return;
+  void analyzeSong(songId, { useCache: false }).catch(() => {});
+}
+
+onLyricsUpdated((songId) => {
+  void invalidateAnalysis(songId).then(() => {
+    precomputeSongAnalysis(songId);
+  });
+});
+
+onStemsUpdated((songId) => {
+  void invalidateAnalysis(songId).then(() => {
+    precomputeSongAnalysis(songId);
+  });
+});
+
 export interface Peaks {
   mins: number[];
   maxs: number[];
