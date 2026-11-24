@@ -912,3 +912,166 @@ function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: strin
     sections: sectionsSummary,
   });
 }
+
+async function runPool<T>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) throw new CancelledError();
+        const idx = cursor++;
+        if (idx >= items.length) return;
+        await fn(items[idx], idx);
+      }
+    })
+  );
+}
+
+/**
+ * Parallel Nano Banana 2.1 storyboard sketcher for any list of target shots.
+ * Uses strictly `shot.assetIds` bound on the shot (100% deterministic with LTX render envelope).
+ */
+export async function sketchShotsBatch(opts: {
+  wip: Wip;
+  shots: Shot[];
+  emit: (event: AgentEvent) => void;
+  persist: () => Promise<void>;
+  onShotSketched?: (shot: Shot) => Promise<Wip | void>;
+  signal?: AbortSignal;
+}): Promise<{ sketched: number; failed: number }> {
+  const { wip, shots, emit, persist, onShotSketched, signal } = opts;
+  if (!wip.plan || shots.length === 0) return { sketched: 0, failed: 0 };
+  const plan = wip.plan;
+
+  let doneCount = 0;
+  let sketched = 0;
+  let failed = 0;
+
+  await runPool(
+    shots,
+    SKETCH_CONCURRENCY,
+    async (shot) => {
+      if (signal?.aborted) throw new CancelledError();
+      const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
+      if (!promptBase) {
+        doneCount += 1;
+        return;
+      }
+
+      const refs = plan.bible.assets
+        .filter((a) => shot.assetIds.includes(a.id))
+        .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
+
+      // Open-mouth mid-phrase framing for lip-sync shots so I2V/A2V never begins from sealed lips
+      const lipSyncPoseCue = shot.lipSync
+        ? ' Frame the vocalist mid-phrase with lips slightly parted in natural live singing expression and clear unobstructed face visibility.'
+        : '';
+
+      let frame: Awaited<ReturnType<typeof generateFrame>> | null = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (signal?.aborted) throw new CancelledError();
+        try {
+          frame = await generateFrame({
+            songId: wip.songId,
+            prompt: `${promptBase}.${lipSyncPoseCue} ${plan.bible.look} ${plan.bible.palette}`.trim(),
+            references: refs,
+            imageSize: '1K',
+            thinking: refs.length > 0 ? 'medium' : 'minimal',
+            folder: 'frames',
+            signal,
+          });
+          break;
+        } catch (err) {
+          if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+          }
+        }
+      }
+
+      if (!frame) {
+        failed += 1;
+        doneCount += 1;
+        return;
+      }
+
+      if (signal?.aborted) throw new CancelledError();
+      frame.assetIds = [...shot.assetIds].sort();
+      frame.promptHash = promptHash16(promptBase);
+      shot.startFrame = frame;
+      shot.startFramePrompt = promptBase;
+      sketched += 1;
+      doneCount += 1;
+      const latestWip = onShotSketched ? (await onShotSketched(shot)) ?? wip : (await persist(), wip);
+      emit({
+        type: 'sketch',
+        shotId: shot.id,
+        sectionId: shot.sectionId,
+        url: frame.url,
+        doneCount,
+        totalCount: shots.length,
+        wip: latestWip,
+      });
+    },
+    signal
+  );
+
+  return { sketched, failed };
+}
+
+/**
+ * Replace a shared reference sheet in-place via Nano Banana 2.1 and clear stale sketches derived from it.
+ */
+async function replaceSharedReferenceInPlace(opts: {
+  wip: Wip;
+  assetId: string;
+  prompt: string;
+  signal?: AbortSignal;
+}): Promise<{ ok: true; assetId: string; label: string; url: string; invalidatedShots: number } | { ok: false; error: string }> {
+  const { wip, assetId, prompt, signal } = opts;
+  if (!wip.plan) return { ok: false, error: 'No active plan' };
+  const existing = wip.plan.bible.assets.find((a) => a.id === assetId);
+  if (!existing) {
+    return {
+      ok: false,
+      error: `Unknown assetId "${assetId}". Valid assets: [${wip.plan.bible.assets.map((a) => a.id).join(', ')}]`,
+    };
+  }
+  const cleanPrompt = prompt.trim();
+  if (!cleanPrompt) return { ok: false, error: 'Prompt is required to replace reference' };
+
+  const edited = await generateFrame({
+    songId: wip.songId,
+    prompt: `${cleanPrompt}. ${wip.plan.bible.look} ${wip.plan.bible.palette}`.trim(),
+    imageSize: '1K',
+    thinking: 'medium',
+    folder: 'assets',
+    signal,
+  });
+
+  if (existing.key) {
+    void deleteFromR2('versions', existing.key).catch(() => { });
+  }
+  existing.url = edited.url;
+  existing.key = edited.key;
+  existing.prompt = cleanPrompt;
+  existing.interactionId = edited.interactionId;
+  existing.source = 'generated';
+
+  let invalidatedShots = 0;
+  for (const sh of allShots(wip.plan)) {
+    if (sh.assetIds.includes(assetId) && sh.status !== 'ready' && sh.startFrame) {
+      if (sh.startFrame.key) void deleteFromR2('versions', sh.startFrame.key).catch(() => { });
+      sh.startFrame = null;
+      invalidatedShots += 1;
+    }
+  }
+
+  return { ok: true, assetId: existing.id, label: existing.label, url: existing.url, invalidatedShots };
+}
