@@ -1075,3 +1075,326 @@ async function replaceSharedReferenceInPlace(opts: {
 
   return { ok: true, assetId: existing.id, label: existing.label, url: existing.url, invalidatedShots };
 }
+
+/**
+ * 1-turn Director QA repair when Gate A/B critic flags a rendered take (frozen, artifacted, weak lip-sync, etc.).
+ */
+export async function reflectAndRepairTake(opts: {
+  wip: Wip;
+  shot: Shot;
+  review: Review;
+  emit: (event: AgentEvent) => void;
+  persist: () => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  const { wip, shot, review, emit, persist, signal } = opts;
+  if (signal?.aborted || !wip.plan) return false;
+
+  const stepId = `qa-repair-${shot.id}`;
+  emit({
+    type: 'step',
+    stepId,
+    status: 'running',
+    label: `Refining ${shot.id.toUpperCase()}`,
+    detail: review.notes || (review.frozen ? 'Static frames detected' : 'Adjusting take'),
+  });
+
+  try {
+    const res = await streamInteraction(
+      {
+        model: DIRECTOR_MODEL,
+        system_instruction: TAKE_REPAIR_INSTRUCTION,
+        tools: TAKE_REPAIR_TOOLS,
+        input: JSON.stringify({
+          shot: {
+            shotId: shot.id,
+            prompt: shot.prompt,
+            camera: shot.camera,
+            motion: shot.motion,
+            mode: shot.mode,
+            lipSync: shot.lipSync,
+            vocalCue: shot.vocalCue,
+            assetIds: shot.assetIds,
+            hasStartFrame: Boolean(shot.startFrame?.url),
+          },
+          availableAssetIds: wip.plan.bible.assets.map((a) => ({ id: a.id, label: a.label, role: a.role })),
+          review,
+        }),
+        generation_config: {
+          thinking_level: 'low',
+          tool_choice: { allowed_tools: { mode: 'any', tools: ['reframe_shot'] } },
+        },
+      },
+      undefined,
+      signal
+    );
+
+    const call = res.calls.find((c) => c.name === 'reframe_shot');
+    if (!call) return false;
+
+    const validAssetIds = new Set(wip.plan.bible.assets.map((a) => a.id));
+    // Preserve artist/director-bound assetIds immutably across automatic QA retries
+    const safeArgs = { ...(call.arguments ?? {}) };
+    delete safeArgs.assetIds;
+    applyShotFields(shot, safeArgs, validAssetIds);
+    await persist();
+    emit({ type: 'wip', wip });
+    emit({
+      type: 'step',
+      stepId,
+      status: 'done',
+      label: `Refined ${shot.id.toUpperCase()}`,
+      detail: 'Re-rendering take',
+    });
+    return true;
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+    emit({ type: 'step', stepId, status: 'error', label: `Refine skipped for ${shot.id.toUpperCase()}` });
+    return false;
+  }
+}
+
+async function executeTool(
+  name: string,
+  args: Record<string, any>,
+  wip: Wip,
+  score: Score,
+  songAudioUrl?: string | null,
+  signal?: AbortSignal
+): Promise<{ result: Record<string, unknown>; isError?: boolean; presented?: string; statusLabel?: string }> {
+  if (signal?.aborted) throw new CancelledError();
+  if (!wip.plan) {
+    wip.plan = createEmptyPlan(score);
+  }
+  const plan = wip.plan;
+  const rhythm = scoreToRhythm(score);
+
+  if (name === 'set_bible') {
+    plan.bible = {
+      ...plan.bible,
+      concept: String(args.concept || plan.bible.concept).trim(),
+      look: String(args.look || plan.bible.look).trim(),
+      palette: String(args.palette || plan.bible.palette).trim(),
+      lens: String(args.lens || plan.bible.lens).trim(),
+      lighting: String(args.lighting || plan.bible.lighting).trim(),
+      motif: String(args.motif || plan.bible.motif).trim(),
+    };
+    return { statusLabel: 'Updated visual world', result: { ok: true } };
+  }
+
+  if (name === 'set_section') {
+    const secIdx = plan.sections.findIndex((s) => s.id === args.sectionId);
+    if (secIdx < 0) {
+      return {
+        isError: true,
+        result: {
+          ok: false,
+          error: `Unknown sectionId "${args.sectionId}". Valid sectionIds: [${plan.sections.map((s) => s.id).join(', ')}]`,
+        },
+      };
+    }
+    const sec = plan.sections[secIdx];
+    const scoreSec = score.sections.find((s) => s.id === sec.id);
+    if (!scoreSec) return { isError: true, result: { ok: false, error: `Score section missing: ${sec.id}` } };
+
+    const validAssetIds = new Set(plan.bible.assets.map((a) => a.id));
+    const startIdx = plan.sections.slice(0, secIdx).reduce((acc, s) => acc + s.shots.length, 0);
+    const validated = validateSectionShots({
+      section: scoreSec,
+      rawShots: (Array.isArray(args.shots) ? args.shots : []) as RawDirectorShot[],
+      rhythm,
+      validAssetIds,
+      quality: wip.quality,
+      startShotIndex: startIdx,
+    });
+
+    if (!validated.ok) {
+      return {
+        isError: true,
+        result: { ok: false, errors: validated.errors },
+      };
+    }
+
+    // Preserve existing keyframes/clips only when shot spans & prompts match unchanged slots
+    const prevBySpan = new Map(sec.shots.map((sh) => [`${sh.startSec}:${sh.endSec}`, sh]));
+    for (const nextShot of validated.shots) {
+      const prev = prevBySpan.get(`${nextShot.startSec}:${nextShot.endSec}`);
+      if (prev) {
+        nextShot.id = prev.id;
+        if (prev.startFramePrompt === nextShot.startFramePrompt) nextShot.startFrame = prev.startFrame ?? null;
+        if (prev.endFramePrompt === nextShot.endFramePrompt) nextShot.endFrame = prev.endFrame ?? null;
+        if (prev.prompt === nextShot.prompt && prev.lipSync === nextShot.lipSync && prev.clipUrl) {
+          nextShot.clipUrl = prev.clipUrl;
+          nextShot.clipKey = prev.clipKey;
+          nextShot.seed = prev.seed;
+          nextShot.status = prev.status;
+          nextShot.qa = prev.qa;
+          nextShot.trimInSec = prev.trimInSec;
+          nextShot.syncOffsetMs = prev.syncOffsetMs;
+          nextShot.motionPeakSec = prev.motionPeakSec;
+        }
+      }
+    }
+
+    if (typeof args.notes === 'string' && args.notes.trim()) {
+      sec.notes = args.notes.trim();
+    }
+    sec.shots = validated.shots;
+    reindexPlanShots(plan, true);
+    enforceShotRefs(plan);
+
+    return {
+      statusLabel: `Updated ${sec.label} (${sec.shots.length} shots)`,
+      result: {
+        ok: true,
+        sectionId: sec.id,
+        shotCount: sec.shots.length,
+        shots: sec.shots.map((sh) => ({ shotId: sh.id, startSec: sh.startSec, endSec: sh.endSec })),
+      },
+    };
+  }
+
+  if (name === 'update_shot') {
+    const hit = findShot(plan, String(args.shotId || ''));
+    if (!hit) return { isError: true, result: { ok: false, error: `Unknown shotId: ${args.shotId}` } };
+    const validAssetIds = new Set(plan.bible.assets.map((a) => a.id));
+    applyShotFields(hit.shot, args, validAssetIds);
+    return { statusLabel: `Updated ${hit.shot.id.toUpperCase()}`, result: { ok: true, shotId: hit.shot.id } };
+  }
+
+  if (name === 'make_frame') {
+    const target = String(args.target || '');
+    const prompt = String(args.prompt || '').trim();
+    if (!prompt) return { isError: true, result: { ok: false, error: 'Prompt is required' } };
+
+    if (target === 'asset') {
+      if (typeof args.assetId === 'string' && args.assetId.trim()) {
+        const rep = await replaceSharedReferenceInPlace({
+          wip,
+          assetId: args.assetId.trim(),
+          prompt,
+          signal,
+        });
+        if (!rep.ok) return { isError: true, result: rep };
+        return {
+          statusLabel: `Replaced reference ${rep.label}`,
+          result: rep,
+        };
+      }
+
+      if (plan.bible.assets.length >= MAX_ASSETS) {
+        return { isError: true, result: { ok: false, error: `Reference limit reached (max ${MAX_ASSETS}); pass assetId to replace an existing reference.` } };
+      }
+      const role =
+        args.role === 'character' || args.role === 'world' || args.role === 'style' || args.role === 'prop'
+          ? args.role
+          : 'character';
+      const asset = await generateAsset({
+        songId: wip.songId,
+        label: String(args.label || 'Reference'),
+        role,
+        prompt: `${prompt}. ${plan.bible.look}`.trim(),
+        signal,
+      });
+      plan.bible.assets.push(asset);
+      return { statusLabel: `Generated reference ${asset.label}`, result: { ok: true, assetId: asset.id, url: asset.url } };
+    }
+
+    const hit = findShot(plan, String(args.shotId || ''));
+    if (!hit) return { isError: true, result: { ok: false, error: `Unknown shotId: ${args.shotId}` } };
+
+    const refs = plan.bible.assets
+      .filter((a) => hit.shot.assetIds.includes(a.id))
+      .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
+
+    const frame = await generateFrame({
+      songId: wip.songId,
+      prompt: `${prompt}. ${plan.bible.look}`.trim(),
+      references: refs,
+      imageSize: '1K',
+      thinking: refs.length > 0 ? 'medium' : 'minimal',
+      signal,
+    });
+    frame.assetIds = [...hit.shot.assetIds].sort();
+    frame.promptHash = promptHash16(prompt);
+
+    if (target === 'end') {
+      hit.shot.endFrame = frame;
+      hit.shot.endFramePrompt = prompt;
+    } else {
+      hit.shot.startFrame = frame;
+      hit.shot.startFramePrompt = prompt;
+    }
+    hit.shot.renderSec = computeRenderSec(Math.max(0.4, hit.shot.endSec - hit.shot.startSec), {
+      lipSync: Boolean(hit.shot.lipSync),
+      hasEndFrame: Boolean(hit.shot.endFrame?.url || hit.shot.endFramePrompt),
+    });
+    return {
+      statusLabel: `Sketched ${hit.shot.id.toUpperCase()}`,
+      result: { ok: true, shotId: hit.shot.id, target, url: frame.url },
+    };
+  }
+
+  if (name === 'edit_clip') {
+    const hit = findShot(plan, String(args.shotId || ''));
+    if (!hit) return { isError: true, result: { ok: false, error: `Unknown shotId: ${args.shotId}` } };
+    const instruction = String(args.instruction || '').trim();
+    if (!instruction) return { isError: true, result: { ok: false, error: 'Edit instruction is required' } };
+
+    const refUrls = [
+      ...(hit.shot.startFrame?.url ? [hit.shot.startFrame.url] : []),
+      ...plan.bible.assets.filter((a) => hit.shot.assetIds.includes(a.id)).map((a) => a.url),
+    ];
+
+    const editKindRaw = String(args.editKind || 'restyle');
+    const editKind: EditKind =
+      editKindRaw === 'clean_plate' ||
+        editKindRaw === 'day_to_night' ||
+        editKindRaw === 'refine' ||
+        editKindRaw === 'retake' ||
+        editKindRaw === 'inpaint'
+        ? editKindRaw
+        : 'restyle';
+
+    const res = await editShotClip({
+      songId: wip.songId,
+      shot: hit.shot,
+      instruction,
+      quality: wip.quality,
+      bibleLook: `${plan.bible.look} ${plan.bible.palette}`.trim(),
+      assets: plan.bible.assets,
+      editKind,
+      startTime: typeof args.startTime === 'number' ? args.startTime : undefined,
+      endTime: typeof args.endTime === 'number' ? args.endTime : undefined,
+      songAudioUrl,
+      vocalStemUrl: score.vocalStemUrl,
+      stems: score.stems,
+      bpm: score.bpm,
+      referenceUrls: refUrls,
+      signal,
+    });
+    const evicted = pushTake(hit.shot, res.take);
+    for (const key of evicted) {
+      void deleteFromR2('versions', key).catch(() => { });
+    }
+    hit.shot.editTurns += 1;
+    hit.shot.status = 'ready';
+    hit.shot.error = null;
+    if (wip.previewUrl) {
+      wip.assemblyStale = true;
+    }
+    return {
+      statusLabel: `Edited clip ${hit.shot.id.toUpperCase()}`,
+      result: { ok: true, shotId: hit.shot.id, clipUrl: res.clipUrl, passed: res.review.passed },
+    };
+  }
+
+  if (name === 'present') {
+    return {
+      result: { ok: true },
+      presented: String(args.summary || 'Storyboard updated.').trim(),
+    };
+  }
+
+  return { isError: true, result: { ok: false, error: `Unknown tool: ${name}` } };
+}
