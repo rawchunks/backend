@@ -501,3 +501,169 @@ export async function streamInteraction(
 
   return { id: interactionId, text: outputText.trim(), calls };
 }
+
+async function buildInlineImageBlock(url: string): Promise<Record<string, unknown> | null> {
+  try {
+    const { buffer, mimeType } = await readAssetBuffer(url);
+    return {
+      type: 'image',
+      mime_type: mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg',
+      resolution: 'low',
+      data: buffer.toString('base64'),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function validMode(v: unknown, fallback: Mode): Mode {
+  return v === 'image' || v === 'refs' || v === 'text' ? v : fallback;
+}
+
+function validTransition(v: unknown, fallback: Transition): Transition {
+  return v === 'cut' || v === 'flash' || v === 'whip' || v === 'punch' || v === 'dissolve' || v === 'fade'
+    ? v
+    : fallback;
+}
+
+function validAccent(v: unknown, fallback: Accent): Accent {
+  return v === 'none' || v === 'pulse' || v === 'ramp' || v === 'strobe' ? v : fallback;
+}
+
+function validContinuity(v: unknown, fallback: Continuity): Continuity {
+  return v === 'continue' || v === 'cut' ? v : fallback;
+}
+
+const TRACK_SET = new Set<Track>(['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none']);
+
+function validTrack(v: unknown, fallback: Track): Track {
+  const s = typeof v === 'string' ? (v.trim().toLowerCase() as Track) : fallback;
+  return TRACK_SET.has(s) ? s : fallback;
+}
+
+function promptHash16(text: string): string {
+  return createHash('sha256').update(text.trim()).digest('hex').slice(0, 16);
+}
+
+/**
+ * Post-plan deterministic reference propagation:
+ * - Prunes any assetId whose reference sheet generation failed.
+ * - Unconditionally ensures EVERY non-text shot carries:
+ *   1. The recurring lead `character` asset (even when distant, wide, silhouetted, or sharing frame with props/world),
+ *   2. The active section's matching `world` location asset (matching section location or primary world asset),
+ *   3. Any global `style` asset when slot headroom allows (respecting LTX MSR max 4 active slots).
+ * - Orders slots deterministically: characters -> props -> style -> world.
+ */
+export function enforceShotRefs(plan: Plan): void {
+  const byId = new Map(plan.bible.assets.map((a) => [a.id, a]));
+  const worldAssets = plan.bible.assets.filter((a) => a.role === 'world');
+  const charAssets = plan.bible.assets.filter((a) => a.role === 'character');
+  const styleAssets = plan.bible.assets.filter((a) => a.role === 'style');
+  const leadCharAsset = charAssets[0] ?? null;
+  const maxActiveSlots = Math.min(MAX_ASSETS, 4);
+
+  for (const sec of plan.sections) {
+    const secLoc = (sec.location || '').toLowerCase();
+    const matchedWorld =
+      (secLoc ? worldAssets.find((w) => secLoc.includes(w.label.toLowerCase())) : undefined) ??
+      worldAssets[0];
+
+    for (const sh of sec.shots) {
+      const seen = new Set<string>();
+      const validIds: string[] = [];
+      for (const id of sh.assetIds) {
+        if (!seen.has(id) && byId.has(id)) {
+          seen.add(id);
+          validIds.push(id);
+        }
+      }
+      if (sh.mode === 'text') {
+        sh.assetIds = validIds;
+        continue;
+      }
+
+      const hasChar = validIds.some((id) => byId.get(id)?.role === 'character');
+      if (!hasChar && leadCharAsset) {
+        if (validIds.length >= maxActiveSlots) {
+          // Make room by dropping the lowest-priority non-world duplicate/style if full
+          const dropIdx = validIds.findIndex((id) => byId.get(id)?.role === 'style');
+          if (dropIdx >= 0) validIds.splice(dropIdx, 1);
+          else validIds.pop();
+        }
+        validIds.unshift(leadCharAsset.id);
+      }
+
+      const hasWorld = validIds.some((id) => byId.get(id)?.role === 'world');
+      if (!hasWorld && matchedWorld) {
+        if (validIds.length >= maxActiveSlots) {
+          const dropIdx = validIds.findIndex((id) => byId.get(id)?.role === 'style');
+          if (dropIdx >= 0) validIds.splice(dropIdx, 1);
+          else validIds.pop();
+        }
+        validIds.push(matchedWorld.id);
+      }
+
+      for (const st of styleAssets) {
+        if (validIds.length >= maxActiveSlots) break;
+        if (!validIds.includes(st.id)) validIds.push(st.id);
+      }
+
+      // Canonical MSR slot ordering: character -> prop -> style -> world
+      const roleRank: Record<Asset['role'], number> = { character: 0, prop: 1, style: 2, world: 3 };
+      validIds.sort((a, b) => (roleRank[byId.get(a)!.role] ?? 9) - (roleRank[byId.get(b)!.role] ?? 9));
+      sh.assetIds = validIds.slice(0, maxActiveSlots);
+    }
+  }
+}
+
+function applyShotFields(
+  target: Shot,
+  item: Record<string, any>,
+  validAssetIds: Set<string>
+): void {
+  if (!Array.isArray(target.vocals)) target.vocals = [];
+  const promptChanged = typeof item.prompt === 'string' && item.prompt.trim() !== target.prompt;
+  const prevLipSync = Boolean(target.lipSync);
+  if (typeof item.prompt === 'string' && item.prompt.trim()) target.prompt = item.prompt.trim();
+  if (typeof item.camera === 'string') target.camera = item.camera.trim();
+  if (typeof item.motion === 'string') target.motion = item.motion.trim();
+  if (typeof item.lipSync === 'boolean') {
+    target.lipSync = item.lipSync && (target.vocals.length > 0 || (Array.isArray(item.vocalLines) && item.vocalLines.length > 0));
+  }
+  if (typeof item.vocalCue === 'string') {
+    target.vocalCue = item.vocalCue.trim() || undefined;
+  }
+  if (item.continuity !== undefined) {
+    target.continuity = validContinuity(item.continuity, target.continuity ?? 'continue');
+  }
+  if (item.audioTrack !== undefined) {
+    target.audioTrack = target.lipSync ? 'vocals' : validTrack(item.audioTrack, target.audioTrack ?? 'mix');
+  } else if (target.lipSync) {
+    target.audioTrack = 'vocals';
+  }
+  if (target.lipSync && Array.isArray(item.vocalLines) && item.vocalLines.length > 0) {
+    const parsed = parseVocalLines(target.startSec, target.endSec, item.vocalLines);
+    if (parsed.length > 0) target.vocals = parsed;
+  }
+  if (item.mode) target.mode = validMode(item.mode, target.mode);
+  if (item.transition) target.transition = validTransition(item.transition, target.transition);
+  if (item.accent) target.accent = validAccent(item.accent, target.accent);
+  if (typeof item.startFramePrompt === 'string' && item.startFramePrompt.trim()) {
+    target.startFramePrompt = item.startFramePrompt.trim();
+  } else if (promptChanged && target.prompt) {
+    target.startFramePrompt = target.prompt;
+  }
+  if (typeof item.endFramePrompt === 'string' && item.endFramePrompt.trim()) {
+    target.endFramePrompt = item.endFramePrompt.trim();
+  }
+  if (Array.isArray(item.assetIds)) {
+    target.assetIds = item.assetIds.filter((id: string) => validAssetIds.has(id)).slice(0, MAX_ASSETS);
+  }
+  target.renderSec = computeRenderSec(Math.max(0.4, target.endSec - target.startSec), {
+    lipSync: Boolean(target.lipSync) && target.continuity !== 'continue',
+    hasEndFrame: Boolean(target.endFrame?.url || target.endFramePrompt),
+  });
+  if ((promptChanged || Boolean(target.lipSync) !== prevLipSync) && target.status === 'ready') {
+    target.status = 'draft';
+  }
+}
