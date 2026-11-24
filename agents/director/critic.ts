@@ -1,0 +1,203 @@
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decodeWave, readWave, sliceWave } from '../../editing/audio.js';
+import { readAudio } from '../../storage/r2.js';
+import { probeVideoStream, runProcess } from './assemble.js';
+import { createClient, readAssetBuffer } from './frames.js';
+import { CancelledError, FPS, isAbortError, withAbort, type Quality, type Review, type Shot } from './state.js';
+
+export const DECISION_MODEL = 'gemini-decision-1';
+
+const PROBE_W = 64;
+const PROBE_H = 36;
+const PROBE_FRAME_BYTES = PROBE_W * PROBE_H;
+const FREEZE_STRIDE_FRAMES = Math.round(FPS * 0.5);
+const FROZEN_STRIDE_MEAN_THRESHOLD = 0.0012;
+const FROZEN_STRIDE_PAIR_EPSILON = 0.001;
+const FROZEN_STRIDE_RATIO_THRESHOLD = 0.94;
+const VOCAL_ENV_SR = 16000;
+const VOCAL_ENV_HOP_MS = 10;
+const VOCAL_ENV_HOP_SAMPLES = Math.round((VOCAL_ENV_SR * VOCAL_ENV_HOP_MS) / 1000);
+const MAX_VOCAL_LAG_SEC = 0.45;
+
+function rmsEnvelope(pcm: Float32Array, hopSamples = VOCAL_ENV_HOP_SAMPLES): Float32Array {
+  const frames = Math.floor(pcm.length / hopSamples);
+  const env = new Float32Array(Math.max(0, frames));
+  for (let f = 0; f < frames; f++) {
+    const base = f * hopSamples;
+    let sum = 0;
+    for (let i = 0; i < hopSamples; i++) {
+      const s = pcm[base + i];
+      sum += s * s;
+    }
+    env[f] = Math.sqrt(sum / hopSamples);
+  }
+  return env;
+}
+
+/**
+ * Pure normalized cross-correlation over lags [-maxLagSec, +maxLagSec].
+ * Positive lagSec means `candEnv` occurs LATER than `refEnv` (so trim further in by +lagSec).
+ */
+export function computeCrossCorrelationLag(
+  refEnv: Float32Array,
+  candEnv: Float32Array,
+  hopSec = VOCAL_ENV_HOP_MS / 1000,
+  maxLagSec = MAX_VOCAL_LAG_SEC
+): { lagSec: number; correlation: number } {
+  const n = Math.min(refEnv.length, candEnv.length);
+  if (n < 12) return { lagSec: 0, correlation: 0 };
+
+  const maxLag = Math.min(Math.floor(n / 3), Math.round(maxLagSec / hopSec));
+  let bestLag = 0;
+  let bestCorr = -1;
+
+  for (let lag = -maxLag; lag <= maxLag; lag++) {
+    const start = Math.max(0, -lag);
+    const end = Math.min(refEnv.length, candEnv.length - lag);
+    const len = end - start;
+    if (len < 10) continue;
+
+    let meanR = 0;
+    let meanC = 0;
+    for (let i = start; i < end; i++) {
+      meanR += refEnv[i];
+      meanC += candEnv[i + lag];
+    }
+    meanR /= len;
+    meanC /= len;
+
+    let num = 0;
+    let denR = 0;
+    let denC = 0;
+    for (let i = start; i < end; i++) {
+      const dr = refEnv[i] - meanR;
+      const dc = candEnv[i + lag] - meanC;
+      num += dr * dc;
+      denR += dr * dr;
+      denC += dc * dc;
+    }
+    const denom = Math.sqrt(denR * denC);
+    const corr = denom > 1e-8 ? num / denom : 0;
+    if (corr > bestCorr) {
+      bestCorr = corr;
+      bestLag = lag;
+    }
+  }
+
+  return {
+    lagSec: Math.round(bestLag * hopSec * 1000) / 1000,
+    correlation: Math.round(Math.max(0, bestCorr) * 1000) / 1000,
+  };
+}
+
+async function extractBandpassPcm(inputPath: string, signal?: AbortSignal): Promise<Float32Array | null> {
+  try {
+    const { stdout } = await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        inputPath,
+        '-vn',
+        '-ac',
+        '1',
+        '-ar',
+        String(VOCAL_ENV_SR),
+        '-af',
+        'highpass=f=300,lowpass=f=3400',
+        '-f',
+        'f32le',
+        'pipe:1',
+      ],
+      20_000,
+      signal
+    );
+    if (stdout.length < VOCAL_ENV_HOP_SAMPLES * 4 * 8) return null;
+    const count = Math.floor(stdout.length / 4);
+    const arr = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      arr[i] = stdout.readFloatLE(i * 4);
+    }
+    return arr;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Deterministic vocal-band (300-3400 Hz) cross-correlation between Omni's native generated
+ * audio stream and the real master song audio slice to lock trimInSec to the exact millisecond.
+ */
+export async function alignVocalEnvelope(opts: {
+  mp4Buffer: Buffer;
+  songAudioUrl?: string | null;
+  masterWavBuffer?: Buffer | null;
+  shotStartSec: number;
+  shotEndSec: number;
+  leadInSec: number;
+  clipDurationSec: number;
+  signal?: AbortSignal;
+}): Promise<{ alignedTrimSec: number; syncOffsetMs: number; correlation: number }> {
+  const slotDurSec = Math.max(0.5, opts.shotEndSec - opts.shotStartSec);
+  const maxSlack = Math.max(0, opts.clipDurationSec - slotDurSec);
+  const baseTrim = Math.max(0, Math.min(maxSlack, opts.leadInSec));
+
+  if (!opts.masterWavBuffer && !opts.songAudioUrl) {
+    return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-vsync-'));
+  const mp4Path = join(dir, 'clip.mp4');
+  const wavPath = join(dir, 'song.wav');
+  try {
+    await writeFile(mp4Path, opts.mp4Buffer);
+    const candPcm = await extractBandpassPcm(mp4Path, opts.signal);
+    if (!candPcm) {
+      return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+    }
+    const candEnv = rmsEnvelope(candPcm);
+
+    const wav = opts.masterWavBuffer
+      ? opts.masterWavBuffer
+      : await decodeWave((await readAudio(opts.songAudioUrl!)).buffer);
+    const wavDur = readWave(wav).duration;
+    const desiredStart = opts.shotStartSec - opts.leadInSec;
+    const actualStart = Math.max(0, Math.min(Math.max(0, wavDur - 0.1), desiredStart));
+    const missingPreSec = Math.max(0, -desiredStart);
+    const sliceEnd = Math.min(wavDur, Math.max(actualStart + 0.1, opts.shotEndSec + 0.5));
+    if (sliceEnd - actualStart < 0.05) {
+      return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+    }
+    const sliced = sliceWave(wav, { start: actualStart, end: sliceEnd });
+    await writeFile(wavPath, sliced);
+
+    const refRawPcm = await extractBandpassPcm(wavPath, opts.signal);
+    if (!refRawPcm) {
+      return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+    }
+    const refRawEnv = rmsEnvelope(refRawPcm);
+    const padFrames = Math.round(missingPreSec / (VOCAL_ENV_HOP_MS / 1000));
+    const refEnv = new Float32Array(padFrames + refRawEnv.length);
+    refEnv.set(refRawEnv, padFrames);
+
+    const { lagSec, correlation } = computeCrossCorrelationLag(refEnv, candEnv);
+    if (correlation < 0.25) {
+      return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation };
+    }
+    const alignedTrimSec = Math.round(Math.max(0, Math.min(maxSlack, baseTrim + lagSec)) * 1000) / 1000;
+    return {
+      alignedTrimSec,
+      syncOffsetMs: Math.round(lagSec * 1000),
+      correlation,
+    };
+  } catch {
+    return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
