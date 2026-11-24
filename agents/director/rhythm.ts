@@ -569,3 +569,118 @@ export function validateSectionShots(opts: {
   }
   return { ok: true, shots };
 }
+
+/**
+ * Single source of truth for partitioning section shots into parallel render groups:
+ * - When `groupByStanza` is true (full-song / multi-stanza renders): keeps each stanza intact
+ *   for chronological `POST /generate-stanza` streaming with deduplicated `ref_images_b64`,
+ *   splitting ONLY very long stanzas (`> maxStanzaSize`, default 5) near the midpoint at an
+ *   independent `cut` or explicit `startFrame` boundary so no single GPU holds a long tail.
+ * - When `groupByStanza` is false (single-stanza render): splits at independent shot boundaries
+ *   (`cut`, explicit `startFrame`, or `text`) so all active GPUs finish that stanza in parallel
+ *   while keeping unsketched consecutive `continue` chains together for 17f velocity carry.
+ */
+export function partitionParallelChunks(
+  shots: Shot[],
+  opts: { groupByStanza?: boolean; maxStanzaSize?: number } = {}
+): Shot[][] {
+  if (shots.length === 0) return [];
+  if (opts.groupByStanza) {
+    const maxLen = Math.max(2, opts.maxStanzaSize ?? 5);
+    if (shots.length <= maxLen) return [shots];
+    const chunks: Shot[][] = [];
+    let start = 0;
+    while (start < shots.length) {
+      const remaining = shots.length - start;
+      if (remaining <= maxLen) {
+        chunks.push(shots.slice(start));
+        break;
+      }
+      // Split as evenly as possible while preferring a `cut` or explicit `startFrame` boundary
+      const ideal = Math.ceil(remaining / Math.ceil(remaining / maxLen));
+      let splitAt = start + Math.min(maxLen, ideal);
+      let bestDist = Infinity;
+      for (let k = start + 2; k <= Math.min(shots.length - 1, start + maxLen); k++) {
+        const sh = shots[k];
+        const canBreak = sh.continuity === 'cut' || sh.mode === 'text' || Boolean(sh.startFrame?.url);
+        if (canBreak) {
+          const dist = Math.abs(k - (start + ideal));
+          if (dist < bestDist) {
+            bestDist = dist;
+            splitAt = k;
+          }
+        }
+      }
+      chunks.push(shots.slice(start, splitAt));
+      start = splitAt;
+    }
+    return chunks;
+  }
+
+  const chunks: Shot[][] = [];
+  let cur: Shot[] = [];
+  for (let i = 0; i < shots.length; i++) {
+    const sh = shots[i];
+    const hasExplicitFrame = sh.mode !== 'text' && Boolean(sh.startFrame?.url);
+    const isIndependent = i > 0 && (sh.continuity === 'cut' || hasExplicitFrame || sh.mode === 'text');
+    const hitHardCap = cur.length >= 10 && shots.length - i >= 2;
+    if (cur.length > 0 && (isIndependent || hitHardCap)) {
+      chunks.push(cur);
+      cur = [];
+    }
+    cur.push(sh);
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+export interface Guide {
+  asset: Asset;
+  strength: number;
+}
+
+const GUIDE_ROLE_RANK: Record<Asset['role'], number> = {
+  character: 0,
+  prop: 1,
+  style: 2,
+  world: 3,
+};
+
+/**
+ * Deterministic LTX-2.5 multi-reference guide resolver:
+ * Maps STRICTLY `shot.assetIds` in MSR V2 canonical slot order:
+ * Characters -> Props -> Style (`pic1..picK`), then Location/World (`background` last), max 4,
+ * with zero hidden fallback injection — guaranteeing 100% parity between what the artist sees
+ * attached to the shot and the exact visual guide envelope sent to LTX-2.5.
+ */
+export function resolveShotGuides(shot: Shot, assets: Asset[]): Guide[] {
+  if (!Array.isArray(shot.assetIds) || shot.assetIds.length === 0 || assets.length === 0) {
+    return [];
+  }
+  const byId = new Map(assets.map((a) => [a.id, a]));
+  const seen = new Set<string>();
+  const matched: Asset[] = [];
+  for (const id of shot.assetIds) {
+    if (seen.has(id)) continue;
+    const found = byId.get(id);
+    if (found?.url) {
+      seen.add(id);
+      matched.push(found);
+    }
+  }
+  matched.sort((a, b) => GUIDE_ROLE_RANK[a.role] - GUIDE_ROLE_RANK[b.role]);
+
+  let sawLeadChar = false;
+  let sawWorld = false;
+  return matched.slice(0, 4).map((asset) => {
+    if (asset.role === 'character' && !sawLeadChar) {
+      sawLeadChar = true;
+      return { asset, strength: 0.72 };
+    }
+    if (asset.role === 'world' && !sawWorld) {
+      sawWorld = true;
+      return { asset, strength: 0.6 };
+    }
+    return { asset, strength: 0.55 };
+  });
+}
