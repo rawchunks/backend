@@ -1,0 +1,346 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { deleteFromR2 } from '../../storage/r2.js';
+import {
+  computeRenderSec,
+  extractShotVocals,
+  parseVocalLines,
+  partitionParallelChunks,
+  validateSectionShots,
+  type RawDirectorShot,
+  type Rhythm,
+} from './rhythm.js';
+import {
+  editShotClip,
+  formatUserError,
+  desiredBurstForPlan,
+  warmVideoFleet,
+} from './clips.js';
+import { createClient, generateAsset, generateFrame, readAssetBuffer } from './frames.js';
+import { getRepairSkills, getRevisionSkills, getSectionSkills, getWorldSkills } from './skills.js';
+import {
+  allShots,
+  CancelledError,
+  findShot,
+  isAbortError,
+  MAX_ASSETS,
+  pushTake,
+  saveWip,
+  withAbort,
+  type Accent,
+  type Asset,
+  type Continuity,
+  type EditKind,
+  type Mode,
+  type Plan,
+  type Review,
+  type Score,
+  type Section,
+  type Shot,
+  type Track,
+  type Transition,
+  type Wip,
+} from './state.js';
+
+export const DIRECTOR_MODEL = 'gemini-4-hydrogen';
+const MAX_REACT_TURNS = 6;
+const MAX_VALIDATION_TURNS = 3;
+const SECTION_CONCURRENCY = 6;
+const SKETCH_CONCURRENCY = 10;
+
+const WORLD_SYSTEM_INSTRUCTION = `You are a film director and visual architect collaborating with the artist inside Rawchunks.
+
+Study the song's musical analysis (BPM, pulse BPM, meter, key, structural segments, per-section energy, songwriter [bracketed] tags, and lyrics).
+Derive an original, cohesive visual world organically from the music, lyrics, tags, and any artist direction.
+- Narrative & location progression: For songs longer than 90 seconds, design 3 to 4 distinct physical locations or lighting chapters across the sections (at least 2 for shorter songs) so the film evolves visually instead of staying trapped in one room. Assign every section ID an explicit \`location\` and non-overlapping visual \`arc\`.
+- Character identity lock: Give every recurring character concrete, repeatable physical traits (age, facial structure, skin texture, hairstyle/color, distinctive tattoos or scars, exact wardrobe fabric and color) so every shot holds identity seamlessly across cuts.
+- Clean single-view references: Every entry in \`references\` MUST describe ONE clean 16:9 cinematic single-view composition (a crisp front-3/4 hero portrait for a character, or a clean establishing plate for a location, or one hero prop) — NEVER multi-panel turnaround sheets, split screens, or collage grids.
+Call \`set_world\` with the visual bible, the shared reference images this video needs (0 to 6 characters, locations, props, or styles), and the assigned location + arc for every section ID in the score.
+
+${getWorldSkills()}`;
+
+const SECTION_SYSTEM_INSTRUCTION = `You are a film director authoring the shot list for ONE musical section inside Rawchunks.
+
+Study this section's musical analysis (per-bar RMS energy, spectral centroid Hz, bandwidth Hz, flatness, 12-bin chroma, beat grid, structural segments, onset hits, [bracketed] tags, word-timed lyrics, and the full song location map).
+You have full creative authority over shot count, cut timing, shot durations, camera grammar, physical motion, transitions, accents, continuity, audio stem sync, and references — tiling the section continuously from startSec to endSec within the single-clip physical limits (prefer crisp 3.0s to 5.5s shots for peak anatomy and physics stability; reserve >6.0s for slow vocal holds; hard max 10.0s with lipSync/endFrame, 12.0s otherwise).
+
+Write every shot \`prompt\` in 3 to 5 short, crisp present-tense declarative sentences (40 to 75 words total, under 18 words per sentence, one clean paragraph):
+- Open immediately with shot scale, visible subject, and concrete physical action — never use colon labels like "Camera:" or "Visual style:" and avoid long compound sentences.
+- For sketched shots, focus on forward motion, exact hand-object contact, expression change, and restrained camera move instead of re-describing static room details already in Frame 0.
+- Use ONE coherent, physically motivated lighting setup per shot and state explicit five-finger grip, contact, and solid weight whenever hands appear.
+- Describe ONLY what is physically visible inside the frame — never mention off-screen people, off-camera listeners, or off-frame lights, and use positive phrasing instead of negative words ("no", "don't", "without").
+- Attach ALL matching \`assetIds\` — ALWAYS including the recurring lead character AND the section's location/world reference on every shot and sketch (even when the character is distant, wide, silhouetted, or off-center), plus any visible prop or style reference (max 4 active slots).
+
+Continuity & stanza transitions:
+- Shot 1 of the section always opens from its storyboard sketch (\`continuity: "cut"\`).
+- Subsequent shots inside the same section should set \`continuity: "continue"\` ONLY when continuing fluidly in an unbroken single take with the SAME subject(s) and SAME location from the previous shot's trailing motion; use \`continuity: "cut"\` for any camera angle switch, new subject/character, cutaway, or setting change (which opens from a fresh reference-locked keyframe).
+- On the FINAL shot of this section (when \`nextSection\` exists), choreograph the closing camera motion or subject movement so it naturally bridges toward \`nextSection.location\` and \`nextSection.arc\`, because its final frame will land directly onto the opening keyframe of \`nextSection\`.
+
+Performance & stem-locked motion (\`lipSync\` and \`audioTrack\`):
+- When a character visibly sings or speaks on camera, set \`lipSync: true\`, \`audioTrack: "vocals"\`, frame their face and mouth clearly with active singing articulation, include the exact words in prose, and provide exact millisecond \`vocalLines\`.
+- For instrument-focused shots (drummer, guitarist, bassist, pianist/keys), set \`lipSync: false\` and pick the exact matching \`audioTrack\` (\`"drums"\`, \`"guitar"\`, \`"bass"\`, \`"piano"\`, or \`"other"\`) so physical performance locks to that isolated instrument stem.
+- For wide band, crowd, dance, or full-energy performance shots, set \`audioTrack: "mix"\`.
+- For pure silent atmospheric cutaways or symbolic B-roll, set \`audioTrack: "none"\`.
+
+Call \`set_section\` with your shot list.
+
+${getSectionSkills()}`;
+
+const REVISION_SYSTEM_INSTRUCTION = `You are a film director collaborating with the artist inside Rawchunks.
+
+You receive the musical score, current storyboard (visual bible, isolated sections, shots, references, render statuses, and any errors), and the artist's request.
+- Modify ONLY the requested scope and keep every other section and shot untouched.
+- You may author new shot counts and cut timestamps inside any section via \`set_section\`, update a single shot via \`update_shot\`, create or replace references/keyframes via \`make_frame\`, or edit rendered clips via \`edit_clip\` (defaulting to \`restyle\` for visual/object/lighting changes so subject and scene references stay locked).
+- Write shot prompts in 3 to 5 short, crisp present-tense sentences (40 to 75 words, under 18 words per sentence, no colon labels, no off-screen nouns, no negative words, explicit five-finger hand-object contact, character + location assetIds always attached).
+- If you want a character to visibly sing or speak on camera in a shot, set lipSync: true, audioTrack: "vocals", frame their face and mouth clearly with active singing articulation, and provide exact millisecond startMs/endMs and words from that shot's vocal timeline.
+- Use the provided tools, then call \`present\` with a crisp plain-language summary (no markdown asterisks, no technical jargon).
+
+${getRevisionSkills()}`;
+
+const TAKE_REPAIR_INSTRUCTION = `You are a film director reviewing a rendered video take that failed quality verification.
+
+Inspect the structured quality metrics (including anatomyIntact and physicsPlausible) and notes alongside the shot's current direction, then call \`reframe_shot\` once with targeted adjustments: shorten to 3-5 crisp declarative sentences (40-75 words), simplify rapid hand/finger motion into steady solid grips, stabilize camera speed, clarify gravity and spatial separation, or adjust framing scale/vocalCue. Attached reference assets (\`assetIds\`) are locked by the artist and preserved automatically — do not drop or alter them.
+
+${getRepairSkills()}`;
+
+const WORLD_TOOLS = [
+  {
+    type: 'function',
+    name: 'set_world',
+    description: 'Define the music video visual bible, recurring shared reference sheets (0 to 6), and per-section creative arc.',
+    parameters: {
+      type: 'object',
+      properties: {
+        concept: { type: 'string', description: 'Concise unifying concept or narrative arc for the video.' },
+        look: { type: 'string', description: 'Film stock, medium, texture, or rendering style across every shot.' },
+        palette: { type: 'string', description: 'Color palette and tonal contrast.' },
+        lens: { type: 'string', description: 'Camera language and framing grammar.' },
+        lighting: { type: 'string', description: 'Lighting philosophy and atmosphere.' },
+        motif: { type: 'string', description: 'Recurring visual subjects, spaces, or symbolic motifs.' },
+        references: {
+          type: 'array',
+          description: 'Shared recurring characters, locations, props, or styles to generate as clean single-view 16:9 cinematic hero images (0 to 6 total including any user uploads; never turnaround grids or split-screens).',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: 'Short name (1-3 words, e.g. Lead Singer, Rooftop Stage).' },
+              role: { type: 'string', enum: ['character', 'world', 'style', 'prop'] },
+              prompt: { type: 'string', description: 'Detailed visual description for generating ONE clean single-view 16:9 hero portrait, establishing location plate, or hero prop.' },
+            },
+            required: ['label', 'role', 'prompt'],
+          },
+        },
+        sectionArcs: {
+          type: 'array',
+          description: 'Assigned physical location/lighting chapter and concise directorial arc for every section ID from the score.',
+          items: {
+            type: 'object',
+            properties: {
+              sectionId: { type: 'string' },
+              location: { type: 'string', description: 'Specific setting and lighting chapter for this section (vary locations across sections).' },
+              arc: { type: 'string' },
+            },
+            required: ['sectionId', 'location', 'arc'],
+          },
+        },
+      },
+      required: ['concept', 'look', 'palette', 'lens', 'lighting', 'motif', 'references', 'sectionArcs'],
+    },
+  },
+];
+
+const VOCAL_LINES_SCHEMA = {
+  type: 'array',
+  description: 'Only when lipSync is true: exact shot-local millisecond startMs/endMs and exact sung/spoken words from this shot vocal timeline.',
+  items: {
+    type: 'object',
+    properties: {
+      startMs: { type: 'number' },
+      endMs: { type: 'number' },
+      text: { type: 'string' },
+    },
+    required: ['startMs', 'endMs', 'text'],
+  },
+};
+
+const SET_SECTION_TOOL = {
+  type: 'function',
+  name: 'set_section',
+  description: 'Author or replace the complete contiguous shot list (with Director-chosen cut timestamps) for ONE isolated musical section.',
+  parameters: {
+    type: 'object',
+    properties: {
+      sectionId: { type: 'string' },
+      notes: { type: 'string', description: 'Concise directorial note for this section.' },
+      shots: {
+        type: 'array',
+        description: 'Contiguous chronological shots tiling section.startSec to section.endSec within physical single-clip limits.',
+        items: {
+          type: 'object',
+          properties: {
+            startSec: { type: 'number', description: 'Shot start timestamp in song seconds.' },
+            endSec: { type: 'number', description: 'Shot end timestamp in song seconds.' },
+            prompt: { type: 'string', description: '3 to 5 short, clear present-tense declarative sentences (40-75 words total, under 18 words per sentence, single physical action beat, explicit five-finger hand-object contact, single coherent lighting logic, zero colon labels, zero off-screen nouns, zero negative words).' },
+            camera: { type: 'string', description: 'Camera angle, framing, and movement destination.' },
+            motion: { type: 'string', description: 'Physical movement unfolding across the shot.' },
+            lipSync: { type: 'boolean', description: 'True only if a character visibly sings or speaks on camera in this shot.' },
+            vocalCue: { type: 'string', description: 'Vocal performance delivery cue when lipSync is true.' },
+            vocalLines: VOCAL_LINES_SCHEMA,
+            continuity: { type: 'string', enum: ['continue', 'cut'], description: 'Use continue to chain fluidly from the prior shot inside this section; use cut for shot 1 or an intentional angle/location switch.' },
+            audioTrack: { type: 'string', enum: ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none'], description: 'Audio stem driving physical performance: vocals for lipSync, drums/guitar/bass/piano/other for instrument focus, mix for full band/crowd, none for silent B-roll.' },
+            mode: { type: 'string', enum: ['image', 'refs', 'text'] },
+            transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+            accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
+            startFramePrompt: { type: 'string', description: 'Detailed still-frame prompt for the shot opening sketch.' },
+            endFramePrompt: { type: 'string', description: 'Optional closing still-frame prompt (caps clip at 10s).' },
+            assetIds: { type: 'array', items: { type: 'string' }, description: 'Reference IDs used in this shot.' },
+          },
+          required: ['startSec', 'endSec', 'prompt', 'camera', 'motion', 'lipSync', 'continuity', 'audioTrack', 'mode', 'transition', 'accent', 'startFramePrompt'],
+        },
+      },
+    },
+    required: ['sectionId', 'notes', 'shots'],
+  },
+};
+
+const DIRECTOR_TOOLS = [
+  {
+    type: 'function',
+    name: 'set_bible',
+    description: 'Update the visual bible (concept, look, palette, lens, lighting, motif).',
+    parameters: {
+      type: 'object',
+      properties: {
+        concept: { type: 'string' },
+        look: { type: 'string' },
+        palette: { type: 'string' },
+        lens: { type: 'string' },
+        lighting: { type: 'string' },
+        motif: { type: 'string' },
+      },
+      required: ['concept', 'look', 'palette', 'lens', 'lighting', 'motif'],
+    },
+  },
+  SET_SECTION_TOOL,
+  {
+    type: 'function',
+    name: 'update_shot',
+    description: 'Surgically update ONE isolated shot without affecting any other shot.',
+    parameters: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string' },
+        prompt: { type: 'string' },
+        camera: { type: 'string' },
+        motion: { type: 'string' },
+        lipSync: { type: 'boolean' },
+        vocalCue: { type: 'string' },
+        vocalLines: VOCAL_LINES_SCHEMA,
+        continuity: { type: 'string', enum: ['continue', 'cut'] },
+        audioTrack: { type: 'string', enum: ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none'] },
+        mode: { type: 'string', enum: ['image', 'refs', 'text'] },
+        transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+        accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
+        startFramePrompt: { type: 'string' },
+        endFramePrompt: { type: 'string' },
+        assetIds: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['shotId'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'make_frame',
+    description: 'Generate a storyboard keyframe (start/end) for a shot, or create/replace a shared reference sheet asset.',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', enum: ['start', 'end', 'asset'] },
+        shotId: { type: 'string' },
+        assetId: { type: 'string', description: 'When target is asset: pass an existing assetId to replace that reference in-place.' },
+        label: { type: 'string' },
+        role: { type: 'string', enum: ['character', 'world', 'style', 'prop'] },
+        prompt: { type: 'string' },
+      },
+      required: ['target', 'prompt'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'edit_clip',
+    description: 'Perform a targeted visual edit on ONE already-rendered shot video (default restyle for reference-locked visual/wardrobe/prop/lighting edits, day_to_night, clean_plate object removal, refine detail pass, or partial temporal retake).',
+    parameters: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string' },
+        instruction: { type: 'string' },
+        editKind: { type: 'string', enum: ['restyle', 'day_to_night', 'clean_plate', 'refine', 'retake'] },
+        startTime: { type: 'number', description: 'Optional start seconds inside the clip for a partial temporal retake.' },
+        endTime: { type: 'number', description: 'Optional end seconds inside the clip for a partial temporal retake.' },
+      },
+      required: ['shotId', 'instruction'],
+    },
+  },
+  {
+    type: 'function',
+    name: 'present',
+    description: 'Finish this revision turn and summarize changes clearly for the artist.',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: { type: 'string', description: 'Short plain-text summary (no markdown symbols or jargon).' },
+      },
+      required: ['summary'],
+    },
+  },
+];
+
+const TAKE_REPAIR_TOOLS = [
+  {
+    type: 'function',
+    name: 'reframe_shot',
+    description: 'Revise the shot direction, framing, mode, lipSync flag, or opening sketch (attached reference assetIds are locked and preserved automatically).',
+    parameters: {
+      type: 'object',
+      properties: {
+        shotId: { type: 'string' },
+        prompt: { type: 'string' },
+        camera: { type: 'string' },
+        motion: { type: 'string' },
+        lipSync: { type: 'boolean' },
+        vocalCue: { type: 'string' },
+        mode: { type: 'string', enum: ['image', 'refs', 'text'] },
+        startFramePrompt: { type: 'string' },
+      },
+      required: ['shotId'],
+    },
+  },
+];
+
+export interface AgentEvent {
+  type: 'step' | 'thought' | 'section' | 'sketch' | 'wip' | 'done' | 'error';
+  stepId?: string;
+  status?: 'running' | 'done' | 'error';
+  label?: string;
+  detail?: string;
+  text?: string;
+  sectionId?: string;
+  shotId?: string;
+  url?: string;
+  doneCount?: number;
+  totalCount?: number;
+  wip?: Wip;
+  summary?: string;
+  message?: string;
+}
+
+interface StreamedCall {
+  id: string;
+  name: string;
+  arguments: Record<string, any>;
+}
+
+interface StreamedResult {
+  id?: string;
+  text: string;
+  calls: StreamedCall[];
+}
