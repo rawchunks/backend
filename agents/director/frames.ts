@@ -227,3 +227,34 @@ export async function generateFrame(opts: GenerateFrameOptions): Promise<Frame> 
     source: 'generated',
   };
 }
+
+export async function generateAsset(opts: {
+  songId: string;
+  label: string;
+  role: Asset['role'];
+  prompt: string;
+  references?: Array<{ url: string; label?: string }>;
+  previousInteractionId?: string;
+  signal?: AbortSignal;
+}): Promise<Asset> {
+  const frame = await generateFrame({
+    songId: opts.songId,
+    prompt: opts.prompt,
+    references: opts.references,
+    imageSize: '1K',
+    thinking: 'medium',
+    previousInteractionId: opts.previousInteractionId,
+    folder: 'assets',
+    signal: opts.signal,
+  });
+  return {
+    id: `asset-${randomUUID().slice(0, 8)}`,
+    label: opts.label.trim() || 'Reference',
+    role: opts.role,
+    url: frame.url,
+    key: frame.key,
+    prompt: frame.prompt,
+    interactionId: frame.interactionId,
+    source: 'generated',
+  };
+}
