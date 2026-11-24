@@ -1,13 +1,13 @@
-
-import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';import { getSongById } from '../../databases/songs.js';
+import { getSongById } from '../../databases/songs.js';
 import { listStemsBySong } from '../../databases/stems.js';
-import { listTakesBySong } from '../../databases/takes.js';
 import type { Song } from '../../databases/schema/songs.js';
 import type { AlignedLine, AlignedWord, LyricsAlignment } from '../../databases/schema/takes.js';
+import { listTakesBySong } from '../../databases/takes.js';
+import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';
+import { valkeyWips, valkeyWipsReader, WIP_TTL_SECONDS } from '../../broker/valkey.js';
+import { decodeWave } from '../../editing/audio.js';
 import { onStemsUpdated, service as editingService, sourceSettings } from '../../editing/service.js';
 import { onLyricsUpdated, parseLyrics, processSongLyrics, readStoredAlignment } from '../../scribe/service.js';
-import { decodeWave } from '../../editing/audio.js';
-import { valkeyWips, valkeyWipsReader, WIP_TTL_SECONDS } from '../../broker/valkey.js';
 import { readAudio } from '../../storage/r2.js';
 import { analyzeRhythm, snapToGrid, type Rhythm } from './rhythm.js';
 import type { Bar, Beat, Cue, Lyric, Score, Structure } from './state.js';
@@ -228,198 +228,6 @@ interface AnchoredEntry {
   startSec: number | null;
   endSec: number | null;
   words?: Array<{ text: string; start: number; end: number }>;
-}
-
-export interface Peaks {
-  mins: number[];
-  maxs: number[];
-  duration: number;
-}
-
-export interface Line {
-  text: string;
-  startSec: number | null;
-  endSec: number | null;
-}
-
-export interface Section extends Segment {
-  energyDelta: number;
-  controlTags: string[];
-  lines: Line[];
-}
-
-export interface Moment {
-  sec: number;
-  kind: 'peak' | 'valley' | 'surge';
-  energy: number;
-  delta: number;
-}
-
-export interface Analysis {
-  song: Song;
-  title: string;
-  durationSec: number;
-  bpm: number;
-  timeSignature: string;
-  beatsPerBar: number;
-  barSec: number;
-  keyScale: string;
-  stylePrompt: string;
-  genres: string[];
-  production: string[];
-  mood: string[];
-  vocal: string[];
-  stems: string[];
-  lyrics: string;
-  /** Pure sung vocal alignment from ElevenLabs Scribe v3 (strictly zero [bracketed] notes). */
-  alignment: LyricsAlignment | null;
-  lyricsStatus: 'cached' | 'transcribing' | 'none';
-  peaks: Peaks | null;
-  energy: Window[];
-  moments: Moment[];
-  /** Stanza-by-stanza blueprint combining [bracketed] controlling tags + Scribe v3 vocals + energy arc. */
-  sections: Section[];
-  slots: Slot[];
-}
-
-export interface Options {
-  includePeaks?: boolean;
-  awaitScribe?: boolean;
-  useCache?: boolean;
-}
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-/**
- * Extracts all individual [bracketed] controlling tags from a header or stanza line
- * using pure character scanning (zero regex).
- */
-export function parseBracketTags(raw: string): string[] {
-  return extractBracketTags(raw);
-}
-
-function isBracketOnlyLine(text: string): boolean {
-  const parsed = parseLyrics(text);
-  return parsed.entries.length > 0 && parsed.entries.every((e) => e.isTagOnly);
-}
-
-async function resolvePeaks(audioUrl: string): Promise<Peaks | null> {
-  if (!audioUrl) return null;
-  const cacheKey = `${audioUrl}|512`;
-  const mem = getInMemoryPeaks(cacheKey) ?? getInMemoryPeaks(audioUrl);
-  if (mem) return mem;
-
-  const cached = (await getCachedPeaks(cacheKey).catch(() => null)) ?? (await getCachedPeaks(audioUrl).catch(() => null));
-  if (cached) {
-    setInMemoryPeaks(cacheKey, cached);
-    setInMemoryPeaks(audioUrl, cached);
-    return cached;
-  }
-
-  try {
-    const loaded = await readAudio(audioUrl);
-    const wav = await decodeWave(loaded.buffer);
-    const computed = extractWavBipolarPeaks(wav, 512);
-    setInMemoryPeaks(cacheKey, computed);
-    setInMemoryPeaks(audioUrl, computed);
-    void setCachedPeaks(cacheKey, computed).catch(() => { });
-    void setCachedPeaks(audioUrl, computed).catch(() => { });
-    return computed;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Computes bar-aligned (or ~2s) normalized waveform energy profile and dynamic transitions
- * directly from the song's 512-bin bipolar peaks.
- */
-export function buildEnergyProfile(peaks: Peaks | null, durationSec: number, barSec: number): {
-  energy: Window[];
-  moments: Moment[];
-} {
-  if (!peaks || !peaks.maxs.length || !peaks.mins.length) {
-    return { energy: [], moments: [] };
-  }
-
-  const total = peaks.duration > 0 ? peaks.duration : durationSec;
-  if (total <= 0) return { energy: [], moments: [] };
-
-  const bins = Math.min(peaks.mins.length, peaks.maxs.length);
-  const amplitudes = new Array<number>(bins);
-  let maxAmp = 1e-6;
-  for (let i = 0; i < bins; i++) {
-    const amp = Math.max(Math.abs(peaks.mins[i] || 0), Math.abs(peaks.maxs[i] || 0));
-    amplitudes[i] = amp;
-    if (amp > maxAmp) maxAmp = amp;
-  }
-
-  const stepSec = Math.max(1.5, Math.min(4.0, Number.isFinite(barSec) && barSec > 0 ? barSec : 2.0));
-  const count = Math.max(1, Math.ceil(total / stepSec));
-  const rawWindows: Array<{ startSec: number; endSec: number; energy: number }> = [];
-
-  for (let w = 0; w < count; w++) {
-    const startSec = round2(w * stepSec);
-    const endSec = round2(Math.min(total, (w + 1) * stepSec));
-    const bStart = Math.floor((startSec / total) * bins);
-    const bEnd = Math.max(bStart + 1, Math.min(bins, Math.ceil((endSec / total) * bins)));
-    let sumSq = 0;
-    for (let b = bStart; b < bEnd; b++) {
-      const norm = amplitudes[b] / maxAmp;
-      sumSq += norm * norm;
-    }
-    const rms = Math.sqrt(sumSq / Math.max(1, bEnd - bStart));
-    rawWindows.push({ startSec, endSec, energy: round2(Math.min(1, rms)) });
-  }
-
-  const energy: Window[] = rawWindows.map((win, idx) => {
-    const prev = idx > 0 ? rawWindows[idx - 1].energy : win.energy;
-    return { ...win, slope: round2(win.energy - prev) };
-  });
-
-  const moments: Moment[] = [];
-  for (let i = 1; i < energy.length - 1; i++) {
-    const prev = energy[i - 1].energy;
-    const cur = energy[i].energy;
-    const next = energy[i + 1].energy;
-    const mid = round2((energy[i].startSec + energy[i].endSec) / 2);
-
-    if (cur - prev >= 0.22 && cur >= 0.55) {
-      moments.push({ sec: energy[i].startSec, kind: 'surge', energy: cur, delta: round2(cur - prev) });
-    } else if (cur >= prev && cur >= next && cur >= 0.72) {
-      moments.push({ sec: mid, kind: 'peak', energy: cur, delta: round2(cur - prev) });
-    } else if (cur <= prev && cur <= next && cur <= 0.35) {
-      moments.push({ sec: mid, kind: 'valley', energy: cur, delta: round2(cur - prev) });
-    }
-  }
-
-  // Keep highest-salience dynamic moments spaced >= 4s apart
-  const filtered: Moment[] = [];
-  for (const m of moments) {
-    const last = filtered[filtered.length - 1];
-    if (!last || m.sec - last.sec >= 4.0) {
-      filtered.push(m);
-    } else if (Math.abs(m.delta) > Math.abs(last.delta)) {
-      filtered[filtered.length - 1] = m;
-    }
-  }
-
-  return { energy, moments: filtered };
-}
-
-function meanEnergyInRange(energy: readonly Window[], startSec: number, endSec: number): number {
-  if (!energy.length) return 0.5;
-  let sum = 0;
-  let count = 0;
-  for (const w of energy) {
-    if (w.endSec >= startSec && w.startSec <= endSec) {
-      sum += w.energy;
-      count++;
-    }
-  }
-  return count > 0 ? round2(sum / count) : 0.5;
 }
 
 /**
@@ -911,233 +719,181 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
   return { song, score: quickScore };
 }
 
-function parseBeatsPerBar(timeSignature: string): number {
-  const num = Number.parseInt(String(timeSignature || '4').split('/')[0] || '4', 10);
-  if (num === 2 || num === 3 || num === 4 || num === 6) return num;
-  return 4;
-}
-
-const inFlightFullAnalysis = new Map<string, Promise<Analysis | null>>();
-
 /**
- * Loads complete structured song telemetry for the Director Agent & per-song stage:
- * - Musical DNA (BPM, meter, barSec, key, style prompt, genres/mood/production/vocal, stems)
- * - 512-bin waveform peaks + energy curve & surges/peaks/valleys
- * - Real ElevenLabs `scribe_v3` vocal alignment (strictly clean sung lyrics)
- * - Per-stanza controlling [bracketed] effect directives (for the Director Agent ONLY)
- * - Pre-partitioned Genie 4 Act rollover slots
+ * Guarantees that all background song preparation (Demucs stem isolation,
+ * Scribe vocal-stem word-level timestamp alignment, and full WAV DSP Rhythm)
+ * has completed before the Director agent starts planning or rendering.
  */
-export async function analyzeSong(songId: string, options: Options = {}): Promise<Analysis | null> {
-  const { includePeaks = true, awaitScribe = false, useCache = true } = options;
-  const cacheKey = `director:analysis:${songId}`;
-
-  if (useCache && includePeaks && awaitScribe) {
-    const hit = await cacheGet<Analysis>(cacheKey, 60_000);
-    if (hit && hit.song?.id === songId) return hit;
-
-    const existingFlight = inFlightFullAnalysis.get(songId);
-    if (existingFlight) return existingFlight;
-
-    const work = runAnalyzeSong(songId, { includePeaks, awaitScribe, useCache, cacheKey }).finally(() => {
-      if (inFlightFullAnalysis.get(songId) === work) {
-        inFlightFullAnalysis.delete(songId);
-      }
-    });
-    inFlightFullAnalysis.set(songId, work);
-    return work;
-  }
-
-  return runAnalyzeSong(songId, { includePeaks, awaitScribe, useCache, cacheKey });
-}
-
-async function runAnalyzeSong(
+export async function awaitDirectorSongContext(
   songId: string,
-  opts: { includePeaks: boolean; awaitScribe: boolean; useCache: boolean; cacheKey: string }
-): Promise<Analysis | null> {
-  const { includePeaks, awaitScribe, useCache, cacheKey } = opts;
-
-  const [song, takes, stems, commits] = await Promise.all([
-    getSongById(songId),
-    listTakesBySong(songId).catch(() => []),
-    listStemsBySong(songId).catch(() => []),
-    listCommitsBySong(songId).catch(() => []),
-  ]);
+  signal?: AbortSignal,
+  onSyncState?: (status: 'running' | 'done') => void
+): Promise<{ song: Song; score: Score } | null> {
+  const song = await getSongById(songId);
   if (!song) return null;
 
-  const baseTake =
-    takes.find((t) => t.is_active && t.stem_id === null) ||
-    takes.find((t) => t.task === 'text2music') ||
-    takes.find((t) => t.is_active) ||
+  const [initialStems, cachedRhythm] = await Promise.all([
+    loadSongStems(songId),
+    song.url ? readCachedRhythm(songId, song.url) : Promise.resolve(null),
+  ]);
+  const hasStems = Object.keys(initialStems).length > 0;
+  let notifiedWait = false;
+
+  if (!hasStems || !cachedRhythm) {
+    notifiedWait = true;
+    onSyncState?.('running');
+  }
+
+  if (!hasStems) {
+    await editingService.awaitSongStems(songId, signal);
+  }
+  if (signal?.aborted) return null;
+
+  // Ensure Scribe word-level timestamps are aligned (and upgraded to the isolated vocal stem if vocal)
+  const takes = await listTakesBySong(songId);
+  const existingAlignment = readStoredAlignment(takes);
+  const activeTake =
+    takes.find((t) => t.is_active && t.stem_id === null) ??
+    takes.find((t) => t.is_active) ??
     takes[0];
-
-  const inherited = baseTake ? sourceSettings(baseTake, takes, commits) : {};
-  const lyrics: string = String(inherited.lyrics || baseTake?.lyrics || '');
-
-  // Extract raw script alignment (which preserves [bracketed] stanza tags for the Director Agent)
-  const scriptAlignment = readStoredAlignment(takes);
-
-  // Resolve clean sung lyrics alignment (strictly zero [bracketed] notes for public listeners)
-  let publicAlignment: LyricsAlignment | null = null;
-  let lyricsStatus: 'cached' | 'transcribing' | 'none' = 'none';
-  if (awaitScribe) {
-    const aligned = await ensurePublicLyrics(songId, inherited.vocalLanguage).catch(() => null);
-    publicAlignment = aligned;
-    lyricsStatus = publicAlignment ? 'cached' : 'none';
-  } else {
-    const status = await getPublicLyrics(songId, inherited.vocalLanguage).catch(() => ({
-      alignment: null,
-      status: 'none' as const,
-    }));
-    publicAlignment = status.alignment;
-    lyricsStatus = status.status;
+  const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
+  const alignmentSource = rawParams.lyricsAlignmentSource;
+  const isInstrumental =
+    rawParams.lyricsStatus === 'instrumental' ||
+    activeTake?.lyrics === '[Instrumental]' ||
+    Boolean(rawParams.submitted?.instrumental);
+  if (!isInstrumental && (!existingAlignment || alignmentSource !== 'vocals')) {
+    if (!notifiedWait) {
+      notifiedWait = true;
+      onSyncState?.('running');
+    }
+    await processSongLyrics(songId).catch(() => null);
   }
+  if (signal?.aborted) return null;
 
-  const peaks = includePeaks
-    ? await resolvePeaks(song.url)
-    : (song.url ? (getInMemoryPeaks(`${song.url}|512`) ?? getInMemoryPeaks(song.url) ?? null) : null);
-
-  const durationSec = round2(
-    (typeof song.duration === 'number' && song.duration > 0 ? song.duration : 0) ||
-      (peaks?.duration && peaks.duration > 0 ? peaks.duration : 0) ||
-      120
-  );
-
-  const bpm =
-    typeof inherited.bpm === 'number' && Number.isFinite(inherited.bpm) && inherited.bpm >= 30 && inherited.bpm <= 260
-      ? Math.round(inherited.bpm)
-      : 120;
-  const timeSignature =
-    typeof inherited.timeSignature === 'string' && inherited.timeSignature.trim()
-      ? inherited.timeSignature.trim()
-      : '4/4';
-  const beatsPerBar = parseBeatsPerBar(timeSignature);
-  const barSec = round2((60 / bpm) * beatsPerBar);
-  const keyScale =
-    typeof inherited.keyScale === 'string' && inherited.keyScale.trim()
-      ? inherited.keyScale.trim()
-      : 'Unknown';
-
-  const { energy, moments } = buildEnergyProfile(peaks, durationSec, barSec);
-  const sections = buildSections(scriptAlignment, lyrics, durationSec, energy, publicAlignment);
-  const slots = partitionActs(durationSec, sections, energy);
-
-  const genres = Array.isArray(song.genres) && song.genres.length > 0 ? song.genres : Array.isArray(song.tags) ? song.tags : [];
-  const production = Array.isArray(song.production) ? song.production : [];
-  const mood = Array.isArray(song.mood) ? song.mood : [];
-  const vocal = Array.isArray(song.vocal) ? song.vocal : [];
-  const stemNames = stems.map((s) => s.name).filter((n) => n && n.toLowerCase() !== 'master');
-
-  const analysis: Analysis = {
-    song,
-    title: song.title,
-    durationSec,
-    bpm,
-    timeSignature,
-    beatsPerBar,
-    barSec,
-    keyScale,
-    stylePrompt: String(inherited.prompt || baseTake?.prompt || ''),
-    genres,
-    production,
-    mood,
-    vocal,
-    stems: stemNames,
-    lyrics,
-    alignment: publicAlignment,
-    lyricsStatus,
-    peaks,
-    energy,
-    moments,
-    sections,
-    slots,
-  };
-
-  if (useCache && includePeaks && awaitScribe) {
-    await cacheSet(cacheKey, analysis, 900, 60_000);
+  const analyzed = await analyzeSong(songId, { useCache: !notifiedWait });
+  if (notifiedWait) {
+    onSyncState?.('done');
   }
-
-  return analysis;
+  return analyzed;
 }
 
 /**
- * Formats streamlined, high-signal song telemetry for the Director Agent (`gemini-4-hydrogen`):
- * separates SONG DNA, STANZA-BY-STANZA EVOLUTION (with explicit per-stanza [bracketed]
- * musical/effect directives), REAL-TIME SCRIBE_V3 VOCALS, WAVEFORM PEAKS, and ACT ROLLOVER SLOTS.
+ * Analyze a song using ONLY its master audio WAV, metadata, raw [bracketed] tags,
+ * and Scribe sung lyrics (zero commits, zero stems, zero mixer FX).
  */
-export function formatAnalysisContext(a: Analysis): string {
-  const paceFeel =
-    a.bpm >= 145
-      ? 'VERY FAST / URGENT'
-      : a.bpm >= 118
-        ? 'DRIVING / UPBEAT'
-        : a.bpm >= 92
-          ? 'STEADY / GROOVE'
-          : 'SLOW / HYPNOTIC';
+export async function analyzeSong(
+  songId: string,
+  options: { useCache?: boolean } = {}
+): Promise<{ song: Song; score: Score } | null> {
+  const useCache = options.useCache !== false;
+  const song = await getSongById(songId);
+  if (!song) return null;
 
-  const lines: string[] = [
-    '=== SONG DNA ===',
-    `TITLE: "${a.title}" (${a.song.id})`,
-    `TEMPO & METER: ${a.bpm} BPM (${paceFeel}) | ${a.timeSignature} (1 bar = ${a.barSec}s) | KEY: ${a.keyScale} | DURATION: ${a.durationSec}s`,
-    a.genres.length ? `GENRES: ${a.genres.join(', ')}` : '',
-    a.mood.length ? `MOOD: ${a.mood.join(', ')}` : '',
-    a.production.length ? `PRODUCTION TEXTURE: ${a.production.join(', ')}` : '',
-    a.vocal.length ? `VOCAL CHARACTER: ${a.vocal.join(', ')}` : '',
-    a.stylePrompt ? `SONIC STYLE PROMPT: ${a.stylePrompt}` : '',
-    a.stems.length ? `ISOLATED STEMS: ${a.stems.join(', ')}` : '',
-    '',
-    `=== REQUIRED GENIE 4 MUSICAL SCENE TIMELINE (${a.slots.length} scene${a.slots.length === 1 ? '' : 's'}, 14-24s each) ===`,
-    ...a.slots.map((s) =>
-      s.cutSec !== null
-        ? `- Scene ${s.index}: ${s.startSec}s -> ${s.endSec}s (${s.durationSec}s) | cut=${s.cutSec}s`
-        : `- Scene ${s.index}: ${s.startSec}s -> ${s.endSec}s (${s.durationSec}s) | FINAL SCENE`
-    ),
-  ];
-
-  if (a.sections.length > 0) {
-    lines.push(
-      '',
-      '=== STANZA-BY-STANZA EVOLUTION (CONTROLLING [BRACKETED] EFFECT TAGS + REAL SCRIBE_V3 SUNG LYRICS) ===',
-      'IMPORTANT: Every [Bracketed] directive below is a MUSICAL / PRODUCTION / PERFORMANCE EFFECT (NEVER spoken lyrics). You MUST translate these per-stanza directives and the literal lyrical imagery into time-aligned Genie 4 visual steering cues and camera moves!'
-    );
-    for (const sec of a.sections) {
-      const deltaTag =
-        sec.energyDelta >= 0.16
-          ? ` (+${sec.energyDelta.toFixed(2)} SURGE)`
-          : sec.energyDelta <= -0.16
-            ? ` (${sec.energyDelta.toFixed(2)} DROP)`
-            : '';
-      lines.push(
-        `\nSTANZA [${sec.label}] ${sec.startSec.toFixed(1)}s–${sec.endSec.toFixed(1)}s | Energy=${sec.energy.toFixed(2)}${deltaTag}`
-      );
-      if (sec.controlTags.length > 0) {
-        lines.push(`  EFFECT DIRECTIVES (translate visually): ${sec.controlTags.map((t) => `[${t}]`).join(' ')}`);
-      }
-      if (sec.lines.length > 0) {
-        for (const l of sec.lines) {
-          const ts =
-            l.startSec !== null && l.endSec !== null
-              ? `${l.startSec.toFixed(1)}s–${l.endSec.toFixed(1)}s`
-              : l.startSec !== null
-                ? `${l.startSec.toFixed(1)}s`
-                : '';
-          lines.push(`  ${ts ? `[${ts}] ` : ''}"${l.text}"`);
+  if (useCache) {
+    const cached = await readCachedScore(songId);
+    if (cached && cached.songId === songId && cached.bars?.length > 0) {
+      if (!cached.stems || Object.keys(cached.stems).length === 0) {
+        const stemMap = await loadSongStems(songId);
+        if (Object.keys(stemMap).length > 0) {
+          cached.stems = stemMap;
+          cached.vocalStemUrl = stemMap.vocals ?? null;
+          void writeCachedScore(songId, cached);
         }
-      } else {
-        lines.push('  (Instrumental passage — drive visuals purely from effect directives, BPM, and energy curve)');
       }
-    }
-  } else if (a.lyrics.trim()) {
-    lines.push('', '=== RAW LYRICS & EFFECT TAGS ===', a.lyrics.trim());
-  }
-
-  if (a.moments.length > 0) {
-    lines.push('', '=== 512-BIN WAVEFORM DYNAMIC MOMENTS (EXACT TRANSIENT ANCHORS) ===');
-    for (const m of a.moments) {
-      lines.push(
-        `- ${m.sec.toFixed(1)}s: ${m.kind.toUpperCase()} (energy=${m.energy.toFixed(2)}, delta=${m.delta >= 0 ? '+' : ''}${m.delta.toFixed(2)})`
-      );
+      return { song, score: cached };
     }
   }
 
-  return lines.filter((line) => line !== undefined).join('\n');
+  const pending = inFlight.get(songId);
+  if (pending) return pending;
+
+  const task = (async (): Promise<{ song: Song; score: Score } | null> => {
+    const [takes, stemMap] = await Promise.all([
+      listTakesBySong(songId),
+      loadSongStems(songId),
+    ]);
+    const vocalStemUrl = stemMap.vocals ?? null;
+    const activeTake =
+      takes.find((t) => t.is_active && t.stem_id === null) ??
+      takes.find((t) => t.is_active) ??
+      takes[0];
+    const settings = activeTake ? sourceSettings(activeTake, takes, []) : {};
+
+    const alignment = readStoredAlignment(takes);
+    const rawLyrics =
+      (typeof settings.lyrics === 'string' && settings.lyrics) ||
+      takes.find((t) => typeof t.lyrics === 'string' && t.lyrics.trim().length > 0)?.lyrics ||
+      '';
+
+    const audioSource = song.url;
+    if (!audioSource) {
+      throw new Error('Song audio is unavailable');
+    }
+
+    const meter = parseMeter(settings.timeSignature);
+    let rhythm = await readCachedRhythm(songId, audioSource);
+    if (!rhythm) {
+      const { buffer } = await readAudio(audioSource);
+      const wav = await decodeWave(buffer);
+      rhythm = await analyzeRhythm(wav, {
+        bpm: settings.bpm ? Number(settings.bpm) : undefined,
+        meter,
+      });
+      await writeCachedRhythm(songId, audioSource, rhythm);
+    }
+
+    const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
+
+    const score: Score = {
+      songId: song.id,
+      title: song.title || 'Untitled',
+      prompt: typeof settings.prompt === 'string' ? settings.prompt : '',
+      genres: Array.isArray(song.genres) ? song.genres : [],
+      mood: Array.isArray(song.mood) ? song.mood : [],
+      production: Array.isArray(song.production) ? song.production : [],
+      vocal: Array.isArray(song.vocal) ? song.vocal : [],
+      bpm: rhythm.bpm,
+      pulseBpm: rhythm.pulseBpm,
+      meter: rhythm.meter,
+      keyScale: settings.keyScale || '',
+      vocalLanguage: settings.vocalLanguage || '',
+      durationSec: rhythm.durationSec,
+      beats: rhythm.beats,
+      bars: rhythm.bars,
+      hits: rhythm.hits,
+      segments: rhythm.segments,
+      sections,
+      tags,
+      vocalStemUrl,
+      stems: Object.keys(stemMap).length > 0 ? stemMap : undefined,
+    };
+
+    await writeCachedScore(songId, score);
+    return { song, score };
+  })();
+
+  inFlight.set(songId, task);
+  try {
+    return await task;
+  } finally {
+    inFlight.delete(songId);
+  }
+}
+
+/**
+ * Read persisted song stems directly from Song DB / Song R2 (`listStemsBySong`).
+ * Stem separation is an independent Editor/Song process — Director strictly consumes existing song stems.
+ */
+export async function loadSongStems(songId: string): Promise<Record<string, string>> {
+  const rows = await listStemsBySong(songId).catch(() => []);
+  const out: Record<string, string> = {};
+  for (const s of rows) {
+    const name = String(s.name || '').trim().toLowerCase();
+    if (!name || name === 'master') continue;
+    if (typeof s.url === 'string' && s.url.trim().length > 0) {
+      out[name] = s.url.trim();
+    }
+  }
+  return out;
 }
