@@ -201,3 +201,123 @@ export async function alignVocalEnvelope(opts: {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+export interface MotionAudit {
+  durationSec: number;
+  frames: number;
+  frozen: boolean;
+  motionMean: number;
+  motionPeakSec: number;
+}
+
+/**
+ * Pure deterministic two-scale freeze & kinetic-peak analyzer over 64x36 8-bit grayscale frames:
+ * - 1-frame deltas locate the sharpest visual kinetic peak (`motionPeakSec`) for beat alignment.
+ * - 0.5s-stride (12-frame) deltas separate genuine dead-frozen clips (`strideMean < 0.0012` or >94% identical)
+ *   from atmospheric slow-pan / gentle-drift 24fps cinema (which legitimately has small 41.6ms single-frame diffs).
+ */
+export function evaluateMotionFrames(
+  rawGray: Buffer,
+  durationSec: number
+): MotionAudit {
+  const totalFrames = Math.floor(rawGray.length / PROBE_FRAME_BYTES);
+  if (totalFrames < 2) {
+    return {
+      durationSec,
+      frames: totalFrames,
+      frozen: true,
+      motionMean: 0,
+      motionPeakSec: 0,
+    };
+  }
+
+  let sum1 = 0;
+  let peakVal = -1;
+  let peakIdx = 0;
+
+  for (let f = 1; f < totalFrames; f++) {
+    const prevOff = (f - 1) * PROBE_FRAME_BYTES;
+    const curOff = f * PROBE_FRAME_BYTES;
+    let diff = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      diff += Math.abs(rawGray[curOff + p] - rawGray[prevOff + p]);
+    }
+    const norm = diff / (PROBE_FRAME_BYTES * 255);
+    sum1 += norm;
+
+    // Ignore the very first 2 frames (codec I-frame settle) when locating kinetic peak
+    if (f >= 3 && norm > peakVal) {
+      peakVal = norm;
+      peakIdx = f;
+    }
+  }
+
+  const stride = Math.min(FREEZE_STRIDE_FRAMES, totalFrames - 1);
+  let strideSum = 0;
+  let strideStaticPairs = 0;
+  const strideCount = Math.max(1, totalFrames - stride);
+
+  for (let f = stride; f < totalFrames; f++) {
+    const prevOff = (f - stride) * PROBE_FRAME_BYTES;
+    const curOff = f * PROBE_FRAME_BYTES;
+    let diff = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      diff += Math.abs(rawGray[curOff + p] - rawGray[prevOff + p]);
+    }
+    const norm = diff / (PROBE_FRAME_BYTES * 255);
+    strideSum += norm;
+    if (norm < FROZEN_STRIDE_PAIR_EPSILON) strideStaticPairs += 1;
+  }
+
+  const motionMean = sum1 / Math.max(1, totalFrames - 1);
+  const strideMean = strideSum / strideCount;
+  const strideStaticRatio = strideStaticPairs / strideCount;
+  const frozen = strideMean < FROZEN_STRIDE_MEAN_THRESHOLD || strideStaticRatio > FROZEN_STRIDE_RATIO_THRESHOLD;
+  const motionPeakSec = Math.round((peakIdx / FPS) * 1000) / 1000;
+
+  return {
+    durationSec,
+    frames: totalFrames,
+    frozen,
+    motionMean: Math.round(motionMean * 10000) / 10000,
+    motionPeakSec,
+  };
+}
+
+/**
+ * Gate A (Deterministic Programmatic Probe, $0, <200ms):
+ * 1. Verifies exact video stream duration (`ffprobe -select_streams v:0`)
+ * 2. Downscales to 64x36 8-bit luma frames and runs two-scale freeze & kinetic-peak audit.
+ */
+export async function auditClipMotion(mp4Buffer: Buffer, signal?: AbortSignal): Promise<MotionAudit> {
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qa-'));
+  const filePath = join(dir, 'shot.mp4');
+  try {
+    await writeFile(filePath, mp4Buffer);
+    const probe = await probeVideoStream(filePath, signal);
+
+    const { stdout } = await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        filePath,
+        '-an',
+        '-vf',
+        `fps=${FPS},scale=${PROBE_W}:${PROBE_H},format=gray`,
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ],
+      30_000,
+      signal
+    );
+
+    return evaluateMotionFrames(stdout, probe.durationSec);
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
