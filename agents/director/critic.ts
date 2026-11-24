@@ -471,3 +471,277 @@ async function extractSongAudioSlice(opts: {
     return null;
   }
 }
+
+export interface GateAResult {
+  gateA: MotionAudit;
+  vocalSync: { alignedTrimSec: number; syncOffsetMs: number; correlation: number } | null;
+  review: Review;
+}
+
+/**
+ * Fast synchronous Gate A (<180ms, $0):
+ * Verifies valid stream duration, detects dead-frozen frames, and aligns vocal envelope for lipSync shots.
+ */
+export async function evaluateGateA(opts: {
+  mp4Buffer: Buffer;
+  shot: Shot;
+  songAudioUrl?: string | null;
+  masterWavBuffer?: Buffer | null;
+  leadInSec?: number;
+  signal?: AbortSignal;
+}): Promise<GateAResult> {
+  const gateA = await auditClipMotion(opts.mp4Buffer, opts.signal);
+
+  let vocalSync: { alignedTrimSec: number; syncOffsetMs: number; correlation: number } | null = null;
+  if (opts.shot.chainedFromPrev) {
+    // Frame 0 of a velocity-carried shot joins the previous shot's exact cut frame and audio sample.
+    vocalSync = { alignedTrimSec: 0, syncOffsetMs: 0, correlation: 1 };
+  } else if (opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl)) {
+    vocalSync = await alignVocalEnvelope({
+      mp4Buffer: opts.mp4Buffer,
+      songAudioUrl: opts.songAudioUrl,
+      masterWavBuffer: opts.masterWavBuffer,
+      shotStartSec: opts.shot.startSec,
+      shotEndSec: opts.shot.endSec,
+      leadInSec: opts.leadInSec ?? 0,
+      clipDurationSec: gateA.durationSec,
+      signal: opts.signal,
+    });
+  }
+
+  const failed = gateA.frozen || gateA.durationSec < 1.5;
+  const review: Review = {
+    passed: !failed,
+    frozen: gateA.frozen,
+    motionMean: gateA.motionMean,
+    motionPeakSec: gateA.motionPeakSec,
+    durationSec: gateA.durationSec,
+    alignedTrimSec: vocalSync?.alignedTrimSec,
+    syncOffsetMs: vocalSync?.syncOffsetMs,
+    score: failed ? 0.05 : 0.85,
+    notes: failed ? (gateA.frozen ? 'Static or frozen frames detected' : 'Clip shorter than minimum duration') : undefined,
+  };
+  return { gateA, vocalSync, review };
+}
+
+/**
+ * Gate B (Strictly Least-Privilege Blind Multimodal Critic via `gemini-decision-1`):
+ * Skipped on 544p Draft previews for speed/cost; runs on downscaled proxy clips for 720p/1080p renders.
+ * Accepts optional precomputed `precomputedGateA` so callers can deliver clips immediately after Gate A
+ * and run Gate B asynchronously without re-running FFmpeg motion/vocal probes.
+ */
+export async function evaluateClip(opts: {
+  mp4Buffer: Buffer;
+  shot: Shot;
+  quality?: Quality;
+  songAudioUrl?: string | null;
+  masterWavBuffer?: Buffer | null;
+  referenceUrls?: string[];
+  leadInSec?: number;
+  precomputedGateA?: GateAResult;
+  signal?: AbortSignal;
+}): Promise<Review> {
+  const { gateA, vocalSync, review: gateAReview } = opts.precomputedGateA ?? (await evaluateGateA(opts));
+
+  // Fast fail on true dead-freeze or corrupt stream
+  if (!gateAReview.passed) {
+    return gateAReview;
+  }
+
+  // Draft tier (544p): skip multimodal Gate-B critic so artists review rough cuts fast & cheaply
+  if (opts.quality === '544p') {
+    return gateAReview;
+  }
+
+  try {
+    const client = createClient();
+    const input: Array<Record<string, unknown>> = [];
+    const [criticMp4, inspectionStills] = await Promise.all([
+      downscaleClipForCritic(opts.mp4Buffer, opts.signal),
+      extractInspectionStills(opts.mp4Buffer, gateA.durationSec, opts.signal),
+    ]);
+
+    const refUrls = (opts.referenceUrls ?? []).slice(0, 3);
+    for (let i = 0; i < refUrls.length; i++) {
+      try {
+        const { buffer, mimeType } = await readAssetBuffer(refUrls[i]);
+        input.push({ type: 'text', text: `Reference image ${i + 1}:\n` });
+        input.push({
+          type: 'image',
+          mime_type: mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg',
+          resolution: 'low',
+          data: buffer.toString('base64'),
+        });
+      } catch {
+        // Skip unreadable ref
+      }
+    }
+
+    if (opts.masterWavBuffer || opts.songAudioUrl) {
+      const audioSlice = await extractSongAudioSlice({
+        songAudioUrl: opts.songAudioUrl,
+        masterWavBuffer: opts.masterWavBuffer,
+        startSec: opts.shot.startSec,
+        endSec: opts.shot.endSec,
+        signal: opts.signal,
+      });
+      if (audioSlice) {
+        input.push({ type: 'text', text: '\nAccompanying musical phrase:\n' });
+        input.push({
+          type: 'audio',
+          mime_type: 'audio/mp3',
+          data: audioSlice.toString('base64'),
+        });
+      }
+    }
+
+    input.push({ type: 'text', text: '\nCandidate generated video clip:\n' });
+    input.push({
+      type: 'video',
+      mime_type: 'video/mp4',
+      resolution: 'low',
+      data: criticMp4.toString('base64'),
+    });
+
+    for (let i = 0; i < inspectionStills.length; i++) {
+      const st = inspectionStills[i];
+      input.push({ type: 'text', text: `\nHigh-resolution inspection still ${i + 1} (${st.label}) for hand, finger, face, and contact audit:\n` });
+      input.push({
+        type: 'image',
+        mime_type: 'image/jpeg',
+        resolution: 'medium',
+        data: st.jpeg.toString('base64'),
+      });
+    }
+
+    input.push({
+      type: 'text',
+      text: `\nIntended shot direction: ${opts.shot.prompt}${opts.shot.camera ? ` | Camera: ${opts.shot.camera}` : ''}${opts.shot.motion ? ` | Motion: ${opts.shot.motion}` : ''}\n`,
+    });
+
+    const questions: Record<string, unknown> = {
+      has_motion: {
+        type: 'noul',
+        instructions: 'Does the candidate video exhibit clear, genuine subject or camera motion across the clip rather than remaining frozen or barely shifting?',
+      },
+      follows_direction: {
+        type: 'noul',
+        instructions: 'Does the candidate video faithfully depict the intended shot direction, subject, and atmosphere?',
+      },
+      artifact_free: {
+        type: 'noul',
+        instructions: 'Is the candidate video free from severe visual collapse, heavy flicker glitches, temporal warping, or garbled unintended text?',
+      },
+      anatomy_intact: {
+        type: 'noul',
+        instructions:
+          'Inspect all visible hands, fingers, wrists, limbs, and faces across the video and high-resolution stills. Are hands, finger counts, joints, and facial features anatomically coherent and natural without fused or extra fingers, impossible bends, extra limbs, or melting faces?',
+      },
+      physics_plausible: {
+        type: 'noul',
+        instructions:
+          'Do body weight, gravity, cloth, object grips, and spatial permanence behave naturally without objects teleporting, merging through solid surfaces, floating impossibly, or limbs passing through bodies?',
+      },
+      energy_fit: {
+        type: 'score',
+        instructions: 'How well do the visual motion intensity and pacing of the video fit the accompanying musical phrase?',
+        criteria: [
+          'Complete mismatch between visual energy and music',
+          'Weak alignment with musical intensity',
+          'Acceptable alignment',
+          'Strong visual energy match to the music',
+          'Tight, expressive match to the musical rhythm and intensity',
+        ],
+      },
+    };
+
+    if (refUrls.length > 0) {
+      questions.matches_references = {
+        type: 'noul',
+        instructions: 'Do the primary subject identity, palette, and environment stay consistent with the provided reference image(s)?',
+      };
+    }
+
+    if (opts.shot.lipSync) {
+      questions.lip_sync = {
+        type: 'noul',
+        instructions:
+          'When comparing the singing/speaking character mouth movements in the video against the accompanying vocal phrase, do the lip openings, phrasing pauses, and mouth articulation align convincingly with the sung words?',
+      };
+    }
+
+    const res: any = await withAbort(
+      (client.decisions.create as any)({
+        model: DECISION_MODEL,
+        input,
+        questions,
+      }),
+      opts.signal
+    );
+
+    const answers = res?.answers ?? {};
+    const hasMotion = typeof answers.has_motion?.noul === 'number' ? answers.has_motion.noul : 0.8;
+    const followsDirection = typeof answers.follows_direction?.noul === 'number' ? answers.follows_direction.noul : 0.8;
+    const artifactFree = typeof answers.artifact_free?.noul === 'number' ? answers.artifact_free.noul : 0.8;
+    const anatomyIntact = typeof answers.anatomy_intact?.noul === 'number' ? answers.anatomy_intact.noul : 0.8;
+    const physicsPlausible = typeof answers.physics_plausible?.noul === 'number' ? answers.physics_plausible.noul : 0.8;
+    const matchesReferences =
+      typeof answers.matches_references?.noul === 'number' ? answers.matches_references.noul : undefined;
+    const lipSyncScore = typeof answers.lip_sync?.noul === 'number' ? answers.lip_sync.noul : undefined;
+    const energyFit = typeof answers.energy_fit?.score === 'number' ? answers.energy_fit.score / 4 : 0.7;
+
+    const hardFail =
+      (hasMotion < 0.35 && (answers.has_motion?.confidence ?? 0) >= 0.7) ||
+      (artifactFree < 0.30 && (answers.artifact_free?.confidence ?? 0) >= 0.7) ||
+      (anatomyIntact < 0.45 && (answers.anatomy_intact?.confidence ?? 0) >= 0.7) ||
+      (physicsPlausible < 0.40 && (answers.physics_plausible?.confidence ?? 0) >= 0.7) ||
+      (followsDirection < 0.25 && (answers.follows_direction?.confidence ?? 0) >= 0.75) ||
+      (lipSyncScore !== undefined && lipSyncScore < 0.45 && (answers.lip_sync?.confidence ?? 0) >= 0.7);
+
+    const reasons: string[] = [];
+    if (hasMotion < 0.45) reasons.push('Low visual motion');
+    if (followsDirection < 0.45) reasons.push('Weak match to direction');
+    if (artifactFree < 0.45) reasons.push('Visual artifacts detected');
+    if (anatomyIntact < 0.55) reasons.push('Deformed hands, limbs, or facial anatomy detected');
+    if (physicsPlausible < 0.50) reasons.push('Unnatural physics, object merging, or gravity violation detected');
+    if (matchesReferences !== undefined && matchesReferences < 0.45) reasons.push('Reference drift');
+    if (lipSyncScore !== undefined && lipSyncScore < 0.55) reasons.push('Weak vocal lip-sync alignment');
+
+    const scoreParts = [hasMotion, followsDirection, artifactFree, anatomyIntact, physicsPlausible, energyFit];
+    if (matchesReferences !== undefined) scoreParts.push(matchesReferences);
+    if (lipSyncScore !== undefined) scoreParts.push(lipSyncScore);
+    const compositeScore = Math.round((scoreParts.reduce((s, v) => s + v, 0) / scoreParts.length) * 1000) / 1000;
+
+    return {
+      passed: !hardFail,
+      frozen: false,
+      motionMean: gateA.motionMean,
+      motionPeakSec: gateA.motionPeakSec,
+      durationSec: gateA.durationSec,
+      hasMotion: Math.round(hasMotion * 1000) / 1000,
+      followsDirection: Math.round(followsDirection * 1000) / 1000,
+      matchesReferences: matchesReferences !== undefined ? Math.round(matchesReferences * 1000) / 1000 : undefined,
+      artifactFree: Math.round(artifactFree * 1000) / 1000,
+      anatomyIntact: Math.round(anatomyIntact * 1000) / 1000,
+      physicsPlausible: Math.round(physicsPlausible * 1000) / 1000,
+      energyFit: Math.round(energyFit * 1000) / 1000,
+      lipSyncScore: lipSyncScore !== undefined ? Math.round(lipSyncScore * 1000) / 1000 : undefined,
+      alignedTrimSec: vocalSync?.alignedTrimSec,
+      syncOffsetMs: vocalSync?.syncOffsetMs,
+      score: compositeScore,
+      notes: reasons.length > 0 ? reasons.join('; ') : undefined,
+    };
+  } catch (err) {
+    if (isAbortError(err) || opts.signal?.aborted) throw new CancelledError();
+    // If Decisions API is transiently unavailable, Gate A deterministic verification still governs
+    return {
+      passed: true,
+      frozen: false,
+      motionMean: gateA.motionMean,
+      motionPeakSec: gateA.motionPeakSec,
+      durationSec: gateA.durationSec,
+      alignedTrimSec: vocalSync?.alignedTrimSec,
+      syncOffsetMs: vocalSync?.syncOffsetMs,
+    };
+  }
+}
