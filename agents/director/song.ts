@@ -1,29 +1,121 @@
-import { cacheGet, cacheSet } from '../../databases/cache.js';
-import { getSongById } from '../../databases/songs.js';
+
+import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';import { getSongById } from '../../databases/songs.js';
 import { listStemsBySong } from '../../databases/stems.js';
 import { listTakesBySong } from '../../databases/takes.js';
-import { listCommitsBySong } from '../../databases/commits.js';
 import type { Song } from '../../databases/schema/songs.js';
-import type { LyricsAlignment } from '../../databases/schema/takes.js';
-import { sourceSettings } from '../../editing/service.js';
-import {
-  ensurePublicLyrics,
-  extractBracketTags,
-  getPublicLyrics,
-  parseLyrics,
-  readStoredAlignment,
-  stripBracketedText,
-  toPublicAlignment,
-} from '../../scribe/service.js';
-import {
-  decodeWave,
-  extractWavBipolarPeaks,
-  getInMemoryPeaks,
-  setInMemoryPeaks,
-} from '../../editing/audio.js';
-import { getCachedPeaks, setCachedPeaks } from '../../broker/valkey.js';
+import type { AlignedLine, AlignedWord, LyricsAlignment } from '../../databases/schema/takes.js';
+import { onStemsUpdated, service as editingService, sourceSettings } from '../../editing/service.js';
+import { onLyricsUpdated, parseLyrics, processSongLyrics, readStoredAlignment } from '../../scribe/service.js';
+import { decodeWave } from '../../editing/audio.js';
+import { valkeyWips, valkeyWipsReader, WIP_TTL_SECONDS } from '../../broker/valkey.js';
 import { readAudio } from '../../storage/r2.js';
-import { partitionActs, type Segment, type Slot, type Window } from './timing.js';
+import { analyzeRhythm, snapToGrid, type Rhythm } from './rhythm.js';
+import type { Bar, Beat, Cue, Lyric, Score, Structure } from './state.js';
+
+const ANALYSIS_CACHE_TTL_SEC = 24 * 60 * 60;
+const inFlight = new Map<string, Promise<{ song: Song; score: Score } | null>>();
+
+function cacheKey(songId: string): string {
+  return `director:analysis:${songId}`;
+}
+
+function durableScoreKey(songId: string): string {
+  return `video:score:${songId}`;
+}
+
+function durableRhythmKey(songId: string): string {
+  return `video:rhythm:${songId}`;
+}
+
+interface CachedRhythmRecord {
+  audioUrl: string;
+  rhythm: Rhythm;
+}
+
+function isValidLibrosaBars(bars: unknown): bars is Bar[] {
+  if (!Array.isArray(bars) || bars.length === 0) return false;
+  const first = bars[0] as Bar | undefined;
+  return (
+    Boolean(first) &&
+    typeof first?.centroidHz === 'number' &&
+    typeof first?.bandwidthHz === 'number' &&
+    typeof first?.flatness === 'number' &&
+    Array.isArray(first?.chroma) &&
+    first.chroma.length === 12
+  );
+}
+
+function isValidLibrosaScore(score: unknown, songId: string): score is Score {
+  if (!score || typeof score !== 'object') return false;
+  const parsed = score as Score;
+  return (
+    parsed.songId === songId &&
+    Array.isArray(parsed.segments) &&
+    isValidLibrosaBars(parsed.bars)
+  );
+}
+
+function isValidLibrosaRhythm(rhythm: unknown): rhythm is Rhythm {
+  if (!rhythm || typeof rhythm !== 'object') return false;
+  const parsed = rhythm as Rhythm;
+  return Array.isArray(parsed.segments) && isValidLibrosaBars(parsed.bars);
+}
+
+async function readCachedScore(songId: string): Promise<Score | null> {
+  const mem = await cacheGet<Score>(cacheKey(songId));
+  if (isValidLibrosaScore(mem, songId)) return mem;
+  if (process.env.VITEST) return null;
+  try {
+    const raw = await valkeyWipsReader.get(durableScoreKey(songId)).catch(() => valkeyWips.get(durableScoreKey(songId)));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Score;
+    if (isValidLibrosaScore(parsed, songId)) {
+      await cacheSet(cacheKey(songId), parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function writeCachedScore(songId: string, score: Score): Promise<void> {
+  await cacheSet(cacheKey(songId), score, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+  if (process.env.VITEST) return;
+  await valkeyWips.set(durableScoreKey(songId), JSON.stringify(score), 'EX', WIP_TTL_SECONDS).catch(() => {});
+}
+
+async function readCachedRhythm(songId: string, audioUrl: string): Promise<Rhythm | null> {
+  const mem = await cacheGet<CachedRhythmRecord>(durableRhythmKey(songId));
+  if (mem && mem.audioUrl === audioUrl && isValidLibrosaRhythm(mem.rhythm)) return mem.rhythm;
+  if (process.env.VITEST) return null;
+  try {
+    const raw = await valkeyWipsReader.get(durableRhythmKey(songId)).catch(() => valkeyWips.get(durableRhythmKey(songId)));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedRhythmRecord;
+    if (parsed && parsed.audioUrl === audioUrl && isValidLibrosaRhythm(parsed.rhythm)) {
+      await cacheSet(durableRhythmKey(songId), parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+      return parsed.rhythm;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function writeCachedRhythm(songId: string, audioUrl: string, rhythm: Rhythm): Promise<void> {
+  const record: CachedRhythmRecord = { audioUrl, rhythm };
+  await cacheSet(durableRhythmKey(songId), record, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+  if (process.env.VITEST) return;
+  await valkeyWips.set(durableRhythmKey(songId), JSON.stringify(record), 'EX', WIP_TTL_SECONDS).catch(() => {});
+}
+
+export async function invalidateAnalysis(songId: string): Promise<void> {
+  await cacheDel(cacheKey(songId)).catch(() => {});
+  if (!process.env.VITEST) {
+    await valkeyWips.del(durableScoreKey(songId)).catch(() => {});
+  }
+}
 
 export interface Peaks {
   mins: number[];
