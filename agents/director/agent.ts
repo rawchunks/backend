@@ -1398,3 +1398,644 @@ async function executeTool(
 
   return { isError: true, result: { ok: false, error: `Unknown tool: ${name}` } };
 }
+
+export interface RunDirectorOptions {
+  wip: Wip;
+  score: Score;
+  songAudioUrl?: string | null;
+  instruction?: string;
+  sectionId?: string;
+  shotId?: string;
+  emit: (event: AgentEvent) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Genuine 3-Stage Autonomous Agent Harness for fresh storyboards:
+ * 1. World Director bounded ReAct loop (`set_world`, structured Librosa score + inline base64 refs, zero audio uploads)
+ * 2. Parallel Autonomous Section Directors (`SECTION_CONCURRENCY = 6`, each receives Librosa bars/beats/segments/hits/tags/Scribe ms lyrics, authors its OWN shot counts & cut timestamps inside a bounded physical-validation loop) + concurrent Reference Sheet painting
+ * 3. Parallel Opening Sketches per section using ONLY Director-bound `assetIds`
+ */
+async function runFreshParallelPlan(opts: {
+  wip: Wip;
+  score: Score;
+  userMsgText: string;
+  emit: (event: AgentEvent) => void;
+  persist: () => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const { wip, score, userMsgText, emit, persist, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+  const plan = wip.plan!;
+  const rhythm = scoreToRhythm(score);
+
+  // Stage 1: Visual World, Cast specs, and per-section arcs (bounded ReAct validation loop!)
+  emit({
+    type: 'step',
+    stepId: 'world',
+    status: 'running',
+    label: 'Designing visual world & cast',
+    detail: `${score.bpm} BPM · ${score.sections.length} sections`,
+  });
+
+  const worldInput: Array<Record<string, unknown>> = [];
+  const uploadedAssets = plan.bible.assets.filter((a) => a.source === 'uploaded').slice(0, MAX_ASSETS);
+  for (const a of uploadedAssets) {
+    const imgBlock = await buildInlineImageBlock(a.url);
+    if (imgBlock) {
+      worldInput.push({ type: 'text', text: `User-uploaded reference (${a.id}, "${a.label}", role=${a.role}):\n` });
+      worldInput.push(imgBlock);
+    }
+  }
+  worldInput.push({
+    type: 'text',
+    text: `SONG OVERVIEW:\n${serializeWorldOverview(score, plan.bible.assets)}\n\nARTIST DIRECTION:\n${userMsgText}\n\nCall set_world now.`,
+  });
+
+  let worldArgs: Record<string, any> | null = null;
+  let worldPrevId: string | undefined;
+  let worldNextInput: unknown = worldInput;
+  const maxNewRefs = Math.max(0, MAX_ASSETS - plan.bible.assets.length);
+  const expectedSectionIds = score.sections.map((s) => s.id);
+
+  for (let turn = 0; turn < MAX_VALIDATION_TURNS; turn++) {
+    if (signal?.aborted) throw new CancelledError();
+    const payload: Record<string, unknown> = {
+      model: DIRECTOR_MODEL,
+      system_instruction: WORLD_SYSTEM_INSTRUCTION,
+      tools: WORLD_TOOLS,
+      input: worldNextInput,
+      generation_config: {
+        thinking_level: 'low',
+        thinking_summaries: 'auto',
+        tool_choice: { allowed_tools: { mode: 'any', tools: ['set_world'] } },
+      },
+    };
+    if (worldPrevId) payload.previous_interaction_id = worldPrevId;
+
+    const worldRes = await streamInteraction(
+      payload,
+      (thought) => emit({ type: 'thought', text: thought }),
+      signal
+    );
+    if (signal?.aborted) throw new CancelledError();
+    if (worldRes.id) worldPrevId = worldRes.id;
+
+    const worldCall = worldRes.calls.find((c) => c.name === 'set_world');
+    if (!worldCall) {
+      worldNextInput = 'Call set_world with complete visual bible, references, and sectionArcs for every section ID.';
+      continue;
+    }
+
+    const cand = worldCall.arguments ?? {};
+    const errors: string[] = [];
+    for (const field of ['concept', 'look', 'palette', 'lens', 'lighting', 'motif'] as const) {
+      if (typeof cand[field] !== 'string' || !cand[field].trim()) {
+        errors.push(`Missing non-empty visual bible field "${field}".`);
+      }
+    }
+    const rawRefs = Array.isArray(cand.references) ? cand.references : [];
+    if (rawRefs.length > maxNewRefs) {
+      errors.push(`Provided ${rawRefs.length} new references, exceeding available slots (${maxNewRefs}).`);
+    }
+    const rawArcs = Array.isArray(cand.sectionArcs) ? cand.sectionArcs : [];
+    const seenArcIds = new Set(rawArcs.map((a: any) => String(a?.sectionId || '')));
+    const missingArcIds = expectedSectionIds.filter((id) => !seenArcIds.has(id));
+    if (missingArcIds.length > 0) {
+      errors.push(`Missing sectionArcs for: [${missingArcIds.join(', ')}].`);
+    }
+
+    if (errors.length === 0) {
+      worldArgs = cand;
+      break;
+    }
+
+    worldNextInput = [
+      {
+        type: 'function_result',
+        name: 'set_world',
+        call_id: worldCall.id,
+        is_error: true,
+        result: [{ type: 'text', text: JSON.stringify({ ok: false, errors }) }],
+      },
+    ];
+  }
+
+  if (!worldArgs) {
+    throw new Error('Director did not return a complete visual world specification');
+  }
+
+  plan.bible = {
+    ...plan.bible,
+    concept: String(worldArgs.concept).trim(),
+    look: String(worldArgs.look).trim(),
+    palette: String(worldArgs.palette).trim(),
+    lens: String(worldArgs.lens).trim(),
+    lighting: String(worldArgs.lighting).trim(),
+    motif: String(worldArgs.motif).trim(),
+  };
+
+  const arcMap = new Map<string, { arc: string; location?: string }>();
+  for (const item of worldArgs.sectionArcs) {
+    if (item?.sectionId && item?.arc) {
+      arcMap.set(String(item.sectionId), {
+        arc: String(item.arc).trim(),
+        location: typeof item.location === 'string' && item.location.trim() ? item.location.trim() : undefined,
+      });
+    }
+  }
+  for (const sec of plan.sections) {
+    const entry = arcMap.get(sec.id);
+    if (entry) {
+      sec.notes = entry.arc;
+      if (entry.location) sec.location = entry.location;
+    }
+  }
+
+  const rawRefSpecs = Array.isArray(worldArgs.references) ? worldArgs.references.slice(0, maxNewRefs) : [];
+  const plannedNewRefs = rawRefSpecs
+    .filter((r: any) => r?.label && r?.prompt)
+    .map((r: any) => ({
+      id: `asset-${randomUUID().slice(0, 8)}`,
+      label: String(r.label).trim(),
+      role: (r.role === 'character' || r.role === 'world' || r.role === 'style' || r.role === 'prop' ? r.role : 'character') as
+        | 'character'
+        | 'world'
+        | 'style'
+        | 'prop',
+      prompt: String(r.prompt).trim(),
+    }));
+
+  const allPlannedRefMeta = [
+    ...plan.bible.assets.map((a) => ({ id: a.id, label: a.label, role: a.role, description: a.prompt || '' })),
+    ...plannedNewRefs.map((r) => ({ id: r.id, label: r.label, role: r.role, description: r.prompt })),
+  ];
+  const validPlannedIds = new Set(allPlannedRefMeta.map((r) => r.id));
+
+  await persist();
+  warmVideoFleet(wip.songId, desiredBurstForPlan(plan, Math.max(6, plan.sections.length)));
+  emit({ type: 'wip', wip });
+  emit({
+    type: 'step',
+    stepId: 'world',
+    status: 'done',
+    label: 'Visual world created',
+    detail: plan.bible.concept.slice(0, 88),
+  });
+
+  // Stage 2 (PARALLEL): Autonomous Section Direction (Librosa score + physical validation) + Reference Sheets
+  emit({
+    type: 'step',
+    stepId: 'sections',
+    status: 'running',
+    label: `Directing ${plan.sections.length} sections`,
+    detail: `0 / ${plan.sections.length} complete`,
+  });
+
+  if (plannedNewRefs.length > 0) {
+    emit({
+      type: 'step',
+      stepId: 'refs',
+      status: 'running',
+      label: `Painting ${plannedNewRefs.length} reference sheets`,
+      detail: plannedNewRefs.map((r) => r.label).join(' · '),
+    });
+  }
+
+  let sectionsDone = 0;
+  let refsDone = 0;
+
+  const sectionsPromise = runPool(
+    plan.sections,
+    SECTION_CONCURRENCY,
+    async (sec, secIdx) => {
+      if (signal?.aborted) throw new CancelledError();
+      const scoreSec = score.sections.find((s) => s.id === sec.id);
+      if (!scoreSec) throw new Error(`Missing score section ${sec.id}`);
+
+      const secContext = serializeSingleSectionContext(score, plan, secIdx, allPlannedRefMeta);
+      const initialInput = `SECTION CONTEXT:\n${secContext}\n\nARTIST DIRECTION:\n${userMsgText}\n\nAuthor your complete contiguous shot list for ${sec.id} (${sec.startSec}s..${sec.endSec}s) and call set_section.`;
+
+      let secPrevId: string | undefined;
+      let secNextInput: unknown = initialInput;
+      let acceptedShots: Shot[] | null = null;
+      let acceptedNotes = sec.notes;
+      let lastErrors: string[] = [];
+
+      for (let turn = 0; turn < MAX_VALIDATION_TURNS; turn++) {
+        if (signal?.aborted) throw new CancelledError();
+        const payload: Record<string, unknown> = {
+          model: DIRECTOR_MODEL,
+          system_instruction: SECTION_SYSTEM_INSTRUCTION,
+          tools: [SET_SECTION_TOOL],
+          input: secNextInput,
+          generation_config: {
+            thinking_level: 'low',
+            tool_choice: { allowed_tools: { mode: 'any', tools: ['set_section'] } },
+          },
+        };
+        if (secPrevId) payload.previous_interaction_id = secPrevId;
+
+        const secRes = await streamInteraction(payload, undefined, signal);
+        if (signal?.aborted) throw new CancelledError();
+        if (secRes.id) secPrevId = secRes.id;
+
+        const call = secRes.calls.find((c) => c.name === 'set_section');
+        if (!call) {
+          secNextInput = `Call set_section for ${sec.id} with shots tiling ${sec.startSec}s..${sec.endSec}s.`;
+          continue;
+        }
+
+        const args = call.arguments ?? {};
+        const validated = validateSectionShots({
+          section: scoreSec,
+          rawShots: (Array.isArray(args.shots) ? args.shots : []) as RawDirectorShot[],
+          rhythm,
+          validAssetIds: validPlannedIds,
+          quality: wip.quality,
+          startShotIndex: secIdx * 100,
+        });
+
+        if (validated.ok) {
+          acceptedShots = validated.shots;
+          if (typeof args.notes === 'string' && args.notes.trim()) {
+            acceptedNotes = args.notes.trim();
+          }
+          break;
+        }
+
+        lastErrors = validated.errors;
+        secNextInput = [
+          {
+            type: 'function_result',
+            name: 'set_section',
+            call_id: call.id,
+            is_error: true,
+            result: [{ type: 'text', text: JSON.stringify({ ok: false, errors: validated.errors }) }],
+          },
+        ];
+      }
+
+      if (!acceptedShots) {
+        throw new Error(`Section ${sec.label} failed physical validation: ${lastErrors.join(' ')}`);
+      }
+
+      sec.notes = acceptedNotes;
+      sec.shots = acceptedShots;
+      reindexPlanShots(plan, true);
+
+      sectionsDone += 1;
+      await persist();
+      emit({
+        type: 'section',
+        sectionId: sec.id,
+        label: sec.label,
+        doneCount: sectionsDone,
+        totalCount: plan.sections.length,
+        wip,
+      });
+      emit({
+        type: 'step',
+        stepId: 'sections',
+        status: sectionsDone === plan.sections.length ? 'done' : 'running',
+        label: sectionsDone === plan.sections.length ? `Directed all ${plan.sections.length} sections` : `Directing ${plan.sections.length} sections`,
+        detail: `${sectionsDone} / ${plan.sections.length} complete`,
+      });
+    },
+    signal
+  );
+
+  const refsPromise = runPool(
+    plannedNewRefs,
+    4,
+    async (spec) => {
+      if (signal?.aborted) throw new CancelledError();
+      try {
+        const generated = await generateAsset({
+          songId: wip.songId,
+          label: spec.label,
+          role: spec.role,
+          prompt: `${spec.prompt}. ${plan.bible.look} ${plan.bible.palette}`.trim(),
+          signal,
+        });
+        if (signal?.aborted) throw new CancelledError();
+        generated.id = spec.id;
+        plan.bible.assets.push(generated);
+        refsDone += 1;
+        await persist();
+        emit({
+          type: 'sketch',
+          label: generated.label,
+          url: generated.url,
+          doneCount: refsDone,
+          totalCount: plannedNewRefs.length,
+          wip,
+        });
+      } catch (err) {
+        if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+        refsDone += 1;
+      }
+    },
+    signal
+  );
+
+  await Promise.all([sectionsPromise, refsPromise]);
+  if (signal?.aborted) throw new CancelledError();
+
+  reindexPlanShots(plan, true);
+
+  if (plannedNewRefs.length > 0) {
+    emit({
+      type: 'step',
+      stepId: 'refs',
+      status: 'done',
+      label: `Painted ${plan.bible.assets.length} reference sheets`,
+      detail: plan.bible.assets.map((a) => a.label).join(' · '),
+    });
+  }
+
+  // Prune any assetIds whose reference generation failed, and visibly attach matching world/lead refs
+  // directly onto shots missing them so the storyboard UI and LTX envelope stay 100% deterministic.
+  enforceShotRefs(plan);
+
+  // Align parallel chunk openings with shared `partitionParallelChunks` so Stage 3 paints
+  // EVERY chunk opening + cut shot upfront (zero blocking sketch waterfall when user clicks Render!).
+  const leadShotSet = new Set<string>();
+  const leadShots: Shot[] = [];
+  for (const sec of plan.sections) {
+    const chunks = partitionParallelChunks(sec.shots);
+    for (const chunk of chunks) {
+      const opener = chunk[0];
+      if (opener) {
+        if (opener.continuity !== 'cut') {
+          opener.continuity = 'cut';
+          opener.renderSec = computeRenderSec(Math.max(0.4, opener.endSec - opener.startSec), {
+            lipSync: Boolean(opener.lipSync),
+            hasEndFrame: Boolean(opener.endFrame?.url || opener.endFramePrompt),
+          });
+        }
+        if (opener.mode !== 'text' && !opener.startFrame?.url && !leadShotSet.has(opener.id)) {
+          leadShotSet.add(opener.id);
+          leadShots.push(opener);
+        }
+      }
+      for (const sh of chunk) {
+        if (sh.continuity === 'cut' && sh.mode !== 'text' && !sh.startFrame?.url && !leadShotSet.has(sh.id)) {
+          leadShotSet.add(sh.id);
+          leadShots.push(sh);
+        }
+      }
+    }
+  }
+
+  // Refresh fleet warm demand with the exact chunk count of the finalized plan
+  warmVideoFleet(wip.songId, desiredBurstForPlan(plan));
+
+  await persist();
+  emit({ type: 'wip', wip });
+
+  // Stage 3 (PARALLEL): Paint opening storyboard sketch F0 for every parallel chunk & cut shot
+  if (leadShots.length > 0) {
+    emit({
+      type: 'step',
+      stepId: 'sketches',
+      status: 'running',
+      label: `Sketching opening frames (0 / ${leadShots.length})`,
+    });
+
+    const sketchRes = await sketchShotsBatch({
+      wip,
+      shots: leadShots,
+      persist,
+      signal,
+      emit: (ev) => {
+        emit(ev);
+        if (ev.type === 'sketch' && ev.doneCount && ev.totalCount) {
+          emit({
+            type: 'step',
+            stepId: 'sketches',
+            status: ev.doneCount >= ev.totalCount ? 'done' : 'running',
+            label:
+              ev.doneCount >= ev.totalCount
+                ? `Sketched ${ev.doneCount} opening frames`
+                : `Sketching opening frames (${ev.doneCount} / ${ev.totalCount})`,
+          });
+        }
+      },
+    });
+
+    emit({
+      type: 'step',
+      stepId: 'sketches',
+      status: 'done',
+      label: `Sketched ${sketchRes.sketched} opening frames`,
+    });
+  }
+
+  const finalShots = allShots(plan);
+  const lipSyncCount = finalShots.filter((sh) => sh.lipSync).length;
+  const parts = [
+    `Ready with ${plan.sections.length} sections, ${finalShots.length} shots, ${plan.bible.assets.length} reference sheets, and ${leadShots.length} opening sketches.`,
+  ];
+  if (lipSyncCount > 0) {
+    parts.push(`${lipSyncCount} vocal shots are set for millisecond lip-sync.`);
+  }
+  return parts.join(' ');
+}
+
+/**
+ * Run a Director planning or conversational revision turn on `gemini-4-hydrogen`.
+ */
+export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
+  const { wip, score, songAudioUrl, instruction, sectionId, shotId, emit, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+
+  const isFresh = !wip.plan || wip.plan.sections.length === 0 || wip.plan.sections.every((s) => s.shots.length === 0 || s.shots.every((sh) => !sh.prompt));
+  if (!wip.plan || wip.plan.sections.length === 0 || isFresh) {
+    wip.plan = createEmptyPlan(score, wip.plan?.bible.assets ?? []);
+  } else {
+    for (const sec of wip.plan.sections) {
+      const scoreSec = score.sections.find((s) => s.id === sec.id);
+      const secLyrics = scoreSec?.lyrics ?? [];
+      for (const sh of sec.shots) {
+        if (!Array.isArray(sh.vocals)) {
+          sh.vocals = extractShotVocals(sh.startSec, sh.endSec, secLyrics);
+        }
+        if (typeof sh.lipSync !== 'boolean') {
+          sh.lipSync = false;
+        }
+      }
+    }
+  }
+
+  const userMsgText =
+    instruction?.trim() ||
+    (sectionId
+      ? `Re-direct section ${sectionId} with fresh visual direction locked to its music and tags.`
+      : shotId
+        ? `Re-direct shot ${shotId} with stronger visual action aligned to its musical moment.`
+        : 'Create a complete visual world and storyboard across every section of this song.');
+
+  wip.messages.push({
+    id: `msg-${randomUUID().slice(0, 8)}`,
+    role: 'user',
+    text: userMsgText,
+    createdAt: Date.now(),
+  });
+  wip.stage = 'planning';
+  wip.error = null;
+
+  let saveChain = Promise.resolve();
+  const persist = () => {
+    saveChain = saveChain.then(async () => {
+      if (signal?.aborted) {
+        throw new CancelledError();
+      }
+      await saveWip(wip);
+    });
+    return saveChain;
+  };
+
+  await persist();
+  emit({ type: 'wip', wip });
+
+  let finalSummary = '';
+
+  if (isFresh && !sectionId && !shotId) {
+    finalSummary = await runFreshParallelPlan({
+      wip,
+      score,
+      userMsgText,
+      emit,
+      persist,
+      signal,
+    });
+  } else {
+    emit({
+      type: 'step',
+      stepId: 'revise',
+      status: 'running',
+      label: shotId ? `Revising ${shotId.toUpperCase()}` : sectionId ? 'Revising section' : 'Updating storyboard',
+    });
+
+    const contextJson = serializeScoreContext(score, wip.plan!, sectionId, shotId);
+    const scopeDirective = sectionId
+      ? `Scope: Focus ONLY on section "${sectionId}" (do not modify other sections).`
+      : shotId
+        ? `Scope: Focus ONLY on shot "${shotId}" (do not modify other shots).`
+        : 'Scope: Apply the artist request cleanly with targeted tool calls, then call present.';
+
+    let prevId: string | undefined;
+    const recentHistory = wip.messages
+      .slice(-6, -1)
+      .map((m) => `${m.role === 'user' ? 'ARTIST' : 'DIRECTOR'}: ${m.text}`)
+      .join('\n');
+
+    const textPrompt = [
+      `CURRENT STORYBOARD:\n${contextJson}`,
+      recentHistory ? `RECENT CONVERSATION:\n${recentHistory}` : '',
+      scopeDirective,
+      `ARTIST DIRECTION:\n${userMsgText}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    let nextInput: unknown = textPrompt;
+
+    for (let turn = 0; turn < MAX_REACT_TURNS; turn++) {
+      if (signal?.aborted) throw new CancelledError();
+      const reqPayload: Record<string, unknown> = {
+        model: DIRECTOR_MODEL,
+        system_instruction: REVISION_SYSTEM_INSTRUCTION,
+        tools: DIRECTOR_TOOLS,
+        input: nextInput,
+        generation_config: {
+          thinking_level: 'low',
+          thinking_summaries: 'auto',
+          tool_choice: turn === MAX_REACT_TURNS - 1 ? { allowed_tools: { mode: 'any', tools: ['present'] } } : 'auto',
+        },
+      };
+      if (prevId) reqPayload.previous_interaction_id = prevId;
+
+      const res = await streamInteraction(
+        reqPayload,
+        (thought) => emit({ type: 'thought', text: thought }),
+        signal
+      );
+
+      if (signal?.aborted) throw new CancelledError();
+
+      if (res.id) {
+        prevId = res.id;
+      }
+
+      if (res.calls.length === 0) {
+        finalSummary = res.text || finalSummary || 'Storyboard updated.';
+        break;
+      }
+
+      const toolResults: Array<Record<string, unknown>> = [];
+      let presentedText: string | undefined;
+
+      for (const call of res.calls) {
+        if (signal?.aborted) throw new CancelledError();
+        const stepKey = `tool-${turn}-${call.id.slice(0, 6)}`;
+        if (call.name !== 'present') {
+          emit({ type: 'step', stepId: stepKey, status: 'running', label: `Applying ${call.name.replaceAll('_', ' ')}` });
+        }
+        try {
+          const exec = await executeTool(call.name, call.arguments, wip, score, songAudioUrl, signal);
+          if (exec.presented) presentedText = exec.presented;
+          if (exec.statusLabel) {
+            emit({ type: 'step', stepId: stepKey, status: 'done', label: exec.statusLabel });
+          } else if (exec.isError) {
+            emit({ type: 'step', stepId: stepKey, status: 'error', label: `Retrying ${call.name.replaceAll('_', ' ')}` });
+          }
+          toolResults.push({
+            type: 'function_result',
+            name: call.name,
+            call_id: call.id,
+            ...(exec.isError ? { is_error: true } : {}),
+            result: [{ type: 'text', text: JSON.stringify(exec.result) }],
+          });
+        } catch (err: any) {
+          if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+          emit({ type: 'step', stepId: stepKey, status: 'error', label: formatUserError(err, 'Action could not be completed') });
+          toolResults.push({
+            type: 'function_result',
+            name: call.name,
+            call_id: call.id,
+            is_error: true,
+            result: [{ type: 'text', text: JSON.stringify({ ok: false, error: err?.message || 'Tool failed' }) }],
+          });
+        }
+      }
+
+      await persist();
+      emit({ type: 'wip', wip });
+
+      if (presentedText) {
+        finalSummary = presentedText;
+        break;
+      }
+      nextInput = toolResults;
+    }
+
+    emit({ type: 'step', stepId: 'revise', status: 'done', label: 'Revision applied' });
+  }
+
+  if (signal?.aborted) throw new CancelledError();
+  const hasPreview = Boolean(wip.previewUrl);
+  wip.stage = hasPreview ? 'ready' : 'review';
+  const cleanSummary = (finalSummary || 'Storyboard ready for review.').replaceAll('**', '').replaceAll('`', '');
+  wip.messages.push({
+    id: `msg-${randomUUID().slice(0, 8)}`,
+    role: 'director',
+    text: cleanSummary,
+    createdAt: Date.now(),
+  });
+  await persist();
+  emit({ type: 'wip', wip });
+  emit({ type: 'done', summary: cleanSummary, wip });
+  return wip;
+}
