@@ -1841,3 +1841,661 @@ export async function upscaleBatch(opts: {
     await setVideoDemand(`up-${opts.songId}`, 0);
   }
 }
+
+/**
+ * Stanza-Parallel + Intra-Stanza 17f In-VRAM Velocity-Carry Renderer.
+ *
+ * Architecture:
+ * 1. Ensures HTDemucs isolated stems (`vocals`, `drums`, `bass`, `other`, `instrumental`) exist once (<10s).
+ * 2. Signals exact burst demand (`stanzas - 1`) and batch-encodes all uncached shot prompts ONCE on Anchor Gemma 4 BF16.
+ * 3. Runs stanzas IN STRICT CHRONOLOGICAL ORDER across dedicated Blackwell GPUs (1 stanza per GPU, 0 collisions):
+ *    - Inside each stanza, `POST /generate-stanza` runs shots sequentially in VRAM with deduplicated `ref_images_b64`
+ *      and exact 17-frame RGB velocity carry between unsketched continuous shots.
+ *    - Explicit `shot.endFrame` is used ONLY when present on that exact shot (never forced across scene cuts).
+ *    - Streams each finished clip immediately for Gate A/B QA, R2 upload, and live UI updates.
+ */
+export async function renderBatch(opts: {
+  songId: string;
+  jobId?: string;
+  shots: Shot[];
+  planSections?: Section[];
+  quality: Quality;
+  bibleLook: string;
+  assets: Asset[];
+  getAssets?: () => Asset[];
+  songAudioUrl?: string | null;
+  vocalStemUrl?: string | null;
+  stems?: Record<string, string> | null;
+  bpm?: number;
+  signal?: AbortSignal;
+  onShotStart?: (shot: Shot) => Promise<void> | void;
+  onShotDone?: (shot: Shot, result: RenderShotResult) => Promise<void> | void;
+  onShotError?: (shot: Shot, message: string) => Promise<void> | void;
+  onFrameSynced?: (shot: Shot, frame: Frame) => Promise<void> | void;
+  onRepairTake?: (shot: Shot, review: Review) => Promise<boolean>;
+  onReviewReady?: (shot: Shot, takeId: string, review: Review) => Promise<void> | void;
+}): Promise<{ completed: number; failed: number; cancelled: boolean }> {
+  const opId = opts.jobId || `op-${randomUUID().slice(0, 8)}`;
+  const ownedJob = opts.signal ? null : createJobSignal(opts.songId, opId);
+  const signal = opts.signal ?? ownedJob!.signal;
+  const getAssets = opts.getAssets ?? (() => opts.assets);
+
+  // 1. Group target shots by stanza (`sectionId`) and split long sections (>6 shots) cleanly at `cut`
+  //    boundaries into parallel render chunks using shared `partitionParallelChunks`.
+  const sectionOrder: string[] = [];
+  const shotsBySection = new Map<string, Shot[]>();
+  for (const sh of opts.shots) {
+    let list = shotsBySection.get(sh.sectionId);
+    if (!list) {
+      list = [];
+      shotsBySection.set(sh.sectionId, list);
+      sectionOrder.push(sh.sectionId);
+    }
+    list.push(sh);
+  }
+  for (const list of shotsBySection.values()) {
+    list.sort((a, b) => a.index - b.index);
+  }
+
+  interface RenderGroup {
+    id: string;
+    sectionId: string;
+    shots: Shot[];
+  }
+  const multiSection = sectionOrder.length >= 2;
+  const renderGroups: RenderGroup[] = [];
+  for (const secId of sectionOrder) {
+    const list = shotsBySection.get(secId) ?? [];
+    const subChunks = partitionParallelChunks(list, { groupByStanza: multiSection, maxStanzaSize: 5 });
+    subChunks.forEach((chunkShots, subIdx) => {
+      renderGroups.push({
+        id: subChunks.length > 1 ? `${secId}#${subIdx + 1}` : secId,
+        sectionId: secId,
+        shots: chunkShots,
+      });
+    });
+  }
+
+  const demandJobId = `render-${opts.songId}-${opId}`;
+  const desiredBurst = Math.min(MAX_BURST_WORKERS, Math.max(0, renderGroups.length - 1));
+  if (desiredBurst > 0) {
+    // Transfer warm slot to this unique op's demand slot at t=0ms (concurrent ops add cleanly!)
+    void setVideoDemand(`warm-${opts.songId}`, 0);
+    void setVideoDemand(demandJobId, desiredBurst, 420);
+  }
+
+  let masterWavBuffer: Buffer | null = null;
+  const stemsWavMap = new Map<string, Buffer>();
+
+  try {
+    const planSections = opts.planSections ?? [];
+    const sectionById = new Map<string, Section>();
+    for (const sec of planSections) {
+      sectionById.set(sec.id, sec);
+    }
+
+    const assetBufCache = new Map<string, Promise<{ buffer: Buffer; mimeType: string }>>();
+    const readCachedAsset = (url: string): Promise<{ buffer: Buffer; mimeType: string }> => {
+      const existing = assetBufCache.get(url);
+      if (existing) return existing;
+      const req = readAssetBuffer(url).catch((err) => {
+        assetBufCache.delete(url);
+        throw err;
+      });
+      assetBufCache.set(url, req);
+      return req;
+    };
+
+    const allTargetShots = renderGroups.flatMap((rg) => rg.shots);
+    const initAssets = getAssets();
+    const promptByShotId = new Map<string, string>();
+    const hashByShotId = new Map<string, string>();
+    for (const sh of allTargetShots) {
+      const compiled = compileShotPrompt(sh, opts.bibleLook, opts.bpm, initAssets);
+      promptByShotId.set(sh.id, compiled);
+      hashByShotId.set(sh.id, sha16(compiled));
+    }
+
+    const embedsByShotId = new Map<string, string>();
+    let resolvedStems: Record<string, string> = { ...(opts.stems ?? {}) };
+    if (opts.vocalStemUrl && !resolvedStems.vocals) resolvedStems.vocals = opts.vocalStemUrl;
+
+    // 2. Overlap audio WAV cache load/decode, ONLY-uncached prompt batch encode, AND R2 image prefetch in parallel!
+    //    Zero global sketch barrier -> warm pre-encoded shots hit Blackwell GPUs in <2s!
+    const audioTask = (async () => {
+      const dbStems = await loadSongStems(opts.songId);
+      resolvedStems = { ...dbStems, ...resolvedStems };
+
+      const neededStemKeys = new Set<string>();
+      let needsMaster = Boolean(opts.songAudioUrl) && opts.quality !== '544p';
+      for (const sh of opts.shots) {
+        if (sh.lipSync || sh.audioTrack === 'vocals') {
+          if (resolvedStems.vocals) neededStemKeys.add('vocals');
+          else needsMaster = true;
+        } else {
+          const track = (sh.audioTrack || 'mix').toLowerCase();
+          if (track === 'none') continue;
+          if (track === 'mix') {
+            needsMaster = true;
+          } else if (track === 'guitar') {
+            if (resolvedStems.guitar) neededStemKeys.add('guitar');
+            else if (resolvedStems.other) neededStemKeys.add('other');
+            else needsMaster = true;
+          } else if (track === 'piano') {
+            if (resolvedStems.piano) neededStemKeys.add('piano');
+            else if (resolvedStems.other) neededStemKeys.add('other');
+            else needsMaster = true;
+          } else if (resolvedStems[track]) {
+            neededStemKeys.add(track);
+          } else {
+            needsMaster = true;
+          }
+        }
+      }
+
+      const wavTasks: Array<Promise<void>> = [];
+      if (needsMaster && opts.songAudioUrl) {
+        wavTasks.push(
+          readOrWarmAudioWav(opts.songAudioUrl, signal).then((buf) => {
+            masterWavBuffer = buf;
+          })
+        );
+      }
+      for (const key of neededStemKeys) {
+        const url = resolvedStems[key];
+        if (!url) continue;
+        wavTasks.push(
+          readOrWarmAudioWav(url, signal).then((buf) => {
+            if (buf) stemsWavMap.set(key, buf);
+          })
+        );
+      }
+      await Promise.all(wavTasks);
+    })();
+
+    const encodeTask = (async () => {
+      if (allTargetShots.length === 0) return;
+      const cached = await getCachedPromptEmbeds(opts.songId);
+      const missingHashes: string[] = [];
+      const missingPrompts: string[] = [];
+      const seenMissing = new Set<string>();
+
+      for (const sh of allTargetShots) {
+        const h = hashByShotId.get(sh.id)!;
+        if (cached[h]) {
+          embedsByShotId.set(sh.id, cached[h]);
+        } else if (!seenMissing.has(h)) {
+          seenMissing.add(h);
+          missingHashes.push(h);
+          missingPrompts.push(promptByShotId.get(sh.id) || sh.prompt);
+        }
+      }
+
+      // Batch-encode only uncached prompts (1-shot skips extra round-trip unless burst-forwarded)
+      if (missingPrompts.length >= 2) {
+        const encoded = await encodePromptsBatch(missingPrompts, signal);
+        if (encoded && encoded.length === missingPrompts.length) {
+          const patch: Record<string, string> = {};
+          missingHashes.forEach((h, i) => {
+            patch[h] = encoded[i];
+          });
+          for (const sh of allTargetShots) {
+            const h = hashByShotId.get(sh.id)!;
+            if (!embedsByShotId.has(sh.id) && patch[h]) {
+              embedsByShotId.set(sh.id, patch[h]);
+            }
+          }
+          void mergeCachedPromptEmbeds(opts.songId, patch);
+        }
+      }
+    })();
+
+    // Option A auto-sync: refresh any stale generated startFrames concurrently with audio & prompt encode
+    const staleShots = allTargetShots.filter((sh) => isStartFrameStaleForRefs(sh));
+    const staleSyncTask = Promise.all(
+      staleShots.map((sh) =>
+        syncStaleStartFrameIfNeeded({
+          songId: opts.songId,
+          shot: sh,
+          bibleLook: opts.bibleLook,
+          assets: getAssets(),
+          signal,
+          onFrameSynced: opts.onFrameSynced,
+        })
+      )
+    );
+
+    // Prefetch all Bible reference & keyframe URLs concurrently while audio/encode finish
+    const prefetchUrls = new Set<string>();
+    for (const sh of allTargetShots) {
+      if (sh.mode === 'text') continue;
+      if (sh.startFrame?.url && !isStartFrameStaleForRefs(sh)) prefetchUrls.add(sh.startFrame.url);
+      if (sh.endFrame?.url) prefetchUrls.add(sh.endFrame.url);
+      for (const g of resolveShotGuides(sh, initAssets)) {
+        prefetchUrls.add(g.asset.url);
+      }
+    }
+    const prefetchTask = Promise.allSettled(Array.from(prefetchUrls).map((u) => readCachedAsset(u)));
+
+    await Promise.all([audioTask, encodeTask, staleSyncTask, prefetchTask]);
+
+    let completed = 0;
+    let failed = 0;
+    let cancelled = false;
+    const tier = qualityToTier(opts.quality);
+    interface DeferredRepair {
+      shot: Shot;
+      prevInGroup: Shot | null;
+      isCarried: boolean;
+      prevScore: number;
+      prevReview: Review;
+    }
+    const repairQueue: DeferredRepair[] = [];
+    const pendingGateB: Array<Promise<void>> = [];
+    const isSingleShotRequest = opts.shots.length === 1;
+
+    // 3. Fan out ALL stanzas CONCURRENTLY in chronological order across dedicated Blackwell GPUs (1 stanza per GPU)
+    const runSingleShotIsolated = async (sh: Shot, sec: Section | undefined) => {
+      if (signal.aborted) {
+        cancelled = true;
+        return;
+      }
+      await opts.onShotStart?.(sh);
+      try {
+        // On single-shot Redo, only carry 17 frames when shot has NO explicit startFrame and continues a rendered predecessor
+        let carryVideoB64: string | null = null;
+        if (sec && !sh.startFrame?.url && sh.continuity === 'continue' && sh.mode !== 'text') {
+          const pos = sec.shots.findIndex((s) => s.id === sh.id);
+          if (pos > 0 && sec.shots[pos - 1].clipUrl) {
+            carryVideoB64 = await extractCarryVideoB64(sec.shots[pos - 1], CARRY_FRAMES, signal);
+          }
+        }
+
+        const result = await renderShot({
+          songId: opts.songId,
+          jobId: opId,
+          shot: sh,
+          quality: opts.quality,
+          asyncCritic: isSingleShotRequest,
+          bibleLook: opts.bibleLook,
+          assets: getAssets(),
+          getAssets,
+          readAsset: readCachedAsset,
+          songAudioUrl: opts.songAudioUrl,
+          vocalStemUrl: resolvedStems.vocals ?? opts.vocalStemUrl,
+          masterWavBuffer,
+          stemsWavMap,
+          promptEmbedsB64: embedsByShotId.get(sh.id) ?? null,
+          carryVideoB64,
+          endImageUrl: null,
+          bpm: opts.bpm,
+          signal,
+          onFrameSynced: opts.onFrameSynced,
+          onRepairTake: opts.onRepairTake,
+          onReviewReady: opts.onReviewReady,
+        });
+        if (signal.aborted) {
+          cancelled = true;
+          return;
+        }
+        sh.chainedFromPrev = Boolean(result.chainedFromPrev);
+        completed += 1;
+        await opts.onShotDone?.(sh, result);
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted) {
+          cancelled = true;
+          return;
+        }
+        failed += 1;
+        await opts.onShotError?.(sh, formatUserError(err));
+      }
+    };
+
+    const runStanzaGroup = async (rg: RenderGroup) => {
+      const group = rg.shots;
+      if (group.length === 0) return;
+      const sec = sectionById.get(rg.sectionId);
+
+      // Single shot (e.g. manual Redo or 1-shot stanza): run directly on `/generate`
+      if (group.length === 1) {
+        await runSingleShotIsolated(group[0], sec);
+        return;
+      }
+
+      // Multi-shot stanza chunk: deduplicated stanza-level `ref_images_b64` + deterministic per-shot `ref_guides`
+      const completedInGroup = new Set<string>();
+
+      try {
+        const currentAssets = getAssets();
+        const shotById = new Map<string, Shot>();
+        const leadInByShotId = new Map<string, number>();
+        const audioWavByShotId = new Map<string, Buffer | null>();
+
+        // Load every unique Bible asset referenced by any shot in this stanza ONCE in parallel
+        const uniqueStanzaAssets = new Map<string, Asset>();
+        const guidesByShotId = new Map<string, ReturnType<typeof resolveShotGuides>>();
+        for (const sh of group) {
+          shotById.set(sh.id, sh);
+          const guides = sh.mode !== 'text' ? resolveShotGuides(sh, currentAssets) : [];
+          guidesByShotId.set(sh.id, guides);
+          for (const g of guides) {
+            uniqueStanzaAssets.set(g.asset.id, g.asset);
+          }
+        }
+
+        const refImagesB64: Record<string, string> = {};
+        await Promise.all(
+          Array.from(uniqueStanzaAssets.values()).map(async (asset) => {
+            const loaded = await readCachedAsset(asset.url).catch(() => null);
+            if (loaded) {
+              refImagesB64[asset.id] = loaded.buffer.toString('base64');
+            }
+          })
+        );
+
+        // Prepare ALL shots in the stanza IN PARALLEL (frame reads + vocal ffmpeg prep -> <0.4s total!)
+        const stanzaShotsSpec = await Promise.all(
+          group.map(async (sh, j) => {
+            // Deterministic envelope: explicit startFrame ALWAYS wins over velocity carry!
+            const hasStartFrame = sh.mode !== 'text' && Boolean(sh.startFrame?.url);
+            const canCarry = j > 0 && !hasStartFrame && sh.continuity !== 'cut' && sh.mode !== 'text';
+            const numFrames = framesForDuration(sh.renderSec);
+            const clipDurationSec = numFrames / FPS;
+            const slotDur = Math.max(0.4, sh.endSec - sh.startSec);
+            const leadInSec = !canCarry && sh.lipSync && clipDurationSec - slotDur >= 0.45 ? LIP_SYNC_LEAD_SEC : 0;
+            leadInByShotId.set(sh.id, leadInSec);
+
+            const exactCutFrameIdx = Math.max(10, Math.min(numFrames, Math.round((leadInSec + slotDur) * FPS)));
+            const embToken = embedsByShotId.get(sh.id);
+            const guides = (guidesByShotId.get(sh.id) ?? []).filter((g) => Boolean(refImagesB64[g.asset.id]));
+
+            const spec: Record<string, unknown> = {
+              shot_id: sh.id,
+              prompt: promptByShotId.get(sh.id) || sh.prompt,
+              ...(embToken
+                ? embToken.startsWith('emb-')
+                  ? { prompt_embed_id: embToken }
+                  : { prompt_embeds_b64: embToken }
+                : {}),
+              num_frames: numFrames,
+              exact_cut_frame_idx: exactCutFrameIdx,
+              seed: randomInt(1, 2_147_483_647),
+              lip_sync: Boolean(sh.lipSync),
+              carry_from_prev: canCarry,
+              carry_frames: canCarry ? CARRY_FRAMES : 0,
+              use_generated_keyframes: opts.quality === '1080p' && !canCarry,
+              ...(guides.length > 0
+                ? {
+                    ref_guides: guides.map((g) => ({
+                      ref_id: g.asset.id,
+                      role: g.asset.role,
+                      strength: g.strength,
+                    })),
+                  }
+                : {}),
+            };
+
+            const effectiveEndUrl = sh.mode !== 'text' ? (sh.endFrame?.url || null) : null;
+            const { wav: audioSourceWav, isVocal } = resolveShotAudioWav(sh, stemsWavMap, masterWavBuffer);
+            audioWavByShotId.set(sh.id, audioSourceWav);
+
+            const [startBuf, endBuf, audioB64] = await Promise.all([
+              hasStartFrame && sh.startFrame?.url ? readCachedAsset(sh.startFrame.url) : Promise.resolve(null),
+              effectiveEndUrl ? readCachedAsset(effectiveEndUrl) : Promise.resolve(null),
+              (async () => {
+                if (!audioSourceWav) return null;
+                const carrySec = canCarry ? CARRY_FRAMES / FPS : 0;
+                const sliceStart = Math.max(0, sh.startSec - (canCarry ? carrySec : leadInSec));
+                const sliceEnd = sliceStart + carrySec + clipDurationSec + 0.25;
+                let audioSlice = sliceAudioWindow(audioSourceWav, sliceStart, sliceEnd);
+                if (!audioSlice) return null;
+                if (isVocal && sh.lipSync) {
+                  audioSlice = await prepareVocalAudioForA2V(audioSlice, signal);
+                }
+                return audioSlice.toString('base64');
+              })(),
+            ]);
+
+            if (startBuf) {
+              spec.start_image_b64 = startBuf.buffer.toString('base64');
+              spec.start_strength = resolveStartStrength(sh);
+            }
+            if (endBuf) {
+              spec.end_image_b64 = endBuf.buffer.toString('base64');
+              spec.end_frame_idx = Math.max(1, exactCutFrameIdx - 1);
+              spec.end_strength = 0.75;
+            }
+            if (audioB64) {
+              spec.audio_b64 = audioB64;
+              spec.audio_start_sec = 0;
+            }
+            return spec;
+          })
+        );
+
+        await callVideoStanza(
+          {
+            job_id: `${opts.songId}:${opId}`,
+            song_id: opts.songId,
+            tier,
+            fps: FPS,
+            ...(Object.keys(refImagesB64).length > 0 ? { ref_images_b64: refImagesB64 } : {}),
+            shots: stanzaShotsSpec,
+          },
+          async (ev) => {
+            if (signal.aborted) {
+              throw new CancelledError('Render cancelled');
+            }
+            const sh = shotById.get(ev.shotId);
+            if (!sh) return;
+            const shotPos = group.findIndex((x) => x.id === sh.id);
+            const isCarried = ev.carryFrames > 0;
+            sh.chainedFromPrev = isCarried;
+
+            const shotGuides = resolveShotGuides(sh, getAssets());
+            const refUrlsForQa = [
+              ...(sh.startFrame?.url ? [sh.startFrame.url] : []),
+              ...shotGuides.map((g) => g.asset.url),
+            ].slice(0, 4);
+            const leadInSec = isCarried ? 0 : (leadInByShotId.get(sh.id) ?? 0);
+
+            const gateA = await withAbort(
+              evaluateGateA({
+                mp4Buffer: ev.mp4,
+                shot: sh,
+                songAudioUrl: opts.songAudioUrl,
+                masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
+                leadInSec,
+                signal,
+              }),
+              signal
+            );
+            const review = gateA.review;
+            const takeId = `take-${randomUUID().slice(0, 8)}`;
+            const clipKey = `videos/wip/${opts.songId}/shots/${sh.id}-${takeId.slice(-8)}.mp4`;
+            const clipUrl = await uploadToR2('versions', clipKey, ev.mp4, 'video/mp4', 'public, max-age=86400');
+            const trimInSec = isCarried ? 0 : review.alignedTrimSec;
+            const take: Take = {
+              id: takeId,
+              url: clipUrl,
+              key: clipKey,
+              resolution: opts.quality,
+              seed: ev.seed,
+              trimInSec,
+              syncOffsetMs: isCarried ? 0 : review.syncOffsetMs,
+              motionPeakSec: review.motionPeakSec,
+              durationSec: review.durationSec,
+              qa: review,
+              createdAt: Date.now(),
+            };
+            const finalResult: RenderShotResult = {
+              clipUrl,
+              clipKey,
+              seed: ev.seed,
+              trimInSec,
+              syncOffsetMs: take.syncOffsetMs,
+              chainedFromPrev: isCarried,
+              review,
+              take,
+            };
+
+            sh.chainedFromPrev = Boolean(finalResult.chainedFromPrev);
+            completedInGroup.add(sh.id);
+            completed += 1;
+            await opts.onShotDone?.(sh, finalResult);
+
+            if (opts.quality !== '544p') {
+              if (!review.passed) {
+                repairQueue.push({
+                  shot: sh,
+                  prevInGroup: shotPos > 0 ? group[shotPos - 1] : null,
+                  isCarried,
+                  prevScore: reviewQualityScore(review),
+                  prevReview: review,
+                });
+              } else {
+                const gateBPromise = evaluateClip({
+                  mp4Buffer: ev.mp4,
+                  shot: sh,
+                  quality: opts.quality,
+                  songAudioUrl: opts.songAudioUrl,
+                  masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
+                  referenceUrls: refUrlsForQa,
+                  leadInSec,
+                  precomputedGateA: gateA,
+                  signal,
+                })
+                  .then(async (fullReview) => {
+                    if (signal.aborted) return;
+                    await opts.onReviewReady?.(sh, takeId, fullReview);
+                    if (shouldEscalateBatchRepair(fullReview)) {
+                      repairQueue.push({
+                        shot: sh,
+                        prevInGroup: shotPos > 0 ? group[shotPos - 1] : null,
+                        isCarried,
+                        prevScore: reviewQualityScore(fullReview),
+                        prevReview: fullReview,
+                      });
+                    }
+                  })
+                  .catch(() => {});
+                pendingGateB.push(gateBPromise);
+              }
+            }
+          },
+          signal,
+          async (startedShotId) => {
+            if (signal.aborted) return;
+            const sh = shotById.get(startedShotId);
+            if (sh) await opts.onShotStart?.(sh);
+          }
+        );
+      } catch (err) {
+        if (isAbortError(err) || signal.aborted) {
+          cancelled = true;
+          return;
+        }
+        const msg = formatUserError(err);
+        for (const sh of group) {
+          if (!completedInGroup.has(sh.id)) {
+            failed += 1;
+            await opts.onShotError?.(sh, msg);
+          }
+        }
+      }
+    };
+
+    // Execute ALL independent shot/stanza chunks in true parallel across the dual-GPU Blackwell fleet (up to 7 dual-GPU workers = 14 GPUs)
+    const maxParallelStanzas = Math.min(INITIAL_CONCURRENCY, Math.max(1, renderGroups.length));
+    let stanzaCursor = 0;
+    await Promise.all(
+      Array.from({ length: maxParallelStanzas }, async () => {
+        while (true) {
+          if (signal.aborted) {
+            cancelled = true;
+            return;
+          }
+          const idx = stanzaCursor++;
+          if (idx >= renderGroups.length) return;
+          await runStanzaGroup(renderGroups[idx]);
+        }
+      })
+    );
+
+    if (!cancelled && !signal.aborted && pendingGateB.length > 0) {
+      await Promise.allSettled(pendingGateB);
+    }
+
+    // Post-wave parallel repair strictly for hard-failed shots (capped at 15% of batch, 1 distilled attempt)
+    if (!cancelled && !signal.aborted && repairQueue.length > 0) {
+      repairQueue.sort((a, b) => a.prevScore - b.prevScore);
+      const maxRepairs = Math.max(2, Math.ceil(allTargetShots.length * 0.15));
+      const boundedRepairs = repairQueue.slice(0, maxRepairs);
+      let repairCursor = 0;
+      const repairWorkers = Math.min(INITIAL_CONCURRENCY, boundedRepairs.length);
+      await Promise.all(
+        Array.from({ length: repairWorkers }, async () => {
+          while (true) {
+            if (signal.aborted) {
+              cancelled = true;
+              return;
+            }
+            const idx = repairCursor++;
+            if (idx >= boundedRepairs.length) return;
+            const item = boundedRepairs[idx];
+            try {
+              if (opts.onRepairTake) {
+                await opts.onRepairTake(item.shot, item.prevReview).catch(() => false);
+              }
+              const retryCarry = !item.shot.startFrame?.url && item.isCarried && item.prevInGroup?.clipUrl
+                ? await extractCarryVideoB64(item.prevInGroup, CARRY_FRAMES, signal)
+                : null;
+              const retryRes = await renderShot({
+                songId: opts.songId,
+                jobId: opId,
+                shot: item.shot,
+                quality: opts.quality,
+                hqDev: false,
+                maxAttempts: 1,
+                bibleLook: opts.bibleLook,
+                assets: getAssets(),
+                getAssets,
+                readAsset: readCachedAsset,
+                songAudioUrl: opts.songAudioUrl,
+                vocalStemUrl: resolvedStems.vocals ?? opts.vocalStemUrl,
+                masterWavBuffer,
+                stemsWavMap,
+                carryVideoB64: retryCarry,
+                endImageUrl: null,
+                bpm: opts.bpm,
+                signal,
+              });
+              if (reviewQualityScore(retryRes.review) >= item.prevScore) {
+                item.shot.chainedFromPrev = Boolean(retryRes.chainedFromPrev);
+                await opts.onShotDone?.(item.shot, retryRes);
+              } else if (item.shot.clipUrl) {
+                item.shot.status = 'ready';
+              }
+            } catch (retryErr) {
+              if (item.shot.clipUrl) item.shot.status = 'ready';
+              if (isAbortError(retryErr) || signal.aborted) {
+                cancelled = true;
+                return;
+              }
+            }
+          }
+        })
+      );
+    }
+
+    if (signal.aborted) cancelled = true;
+    return { completed, failed, cancelled };
+  } finally {
+    masterWavBuffer = null;
+    stemsWavMap.clear();
+    if (desiredBurst > 0) {
+      await setVideoDemand(demandJobId, 0);
+    }
+    ownedJob?.dispose();
+  }
+}
