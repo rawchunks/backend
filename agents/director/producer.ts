@@ -498,3 +498,272 @@ export async function sampleClipFrames(
     await rm(dir, { recursive: true, force: true }).catch(() => { });
   }
 }
+
+const PRODUCER_SYSTEM_INSTRUCTION = `You are a post-production film producer mounting rendered clips to a music track at 24fps.
+
+You receive the musical score (BPM, sections, structural segments, strongest hits), Visual Bible, every shot's exact slot duration, measured clip duration, mean brightness (meanLuma 0..1), lip-sync status, user-locked approved flags, and sampled frames from the actual rendered clips.
+
+Your job is to inspect the real footage and commit a tight, rhythmic, visually cohesive 24fps Edit Decision List via \`commit_edl\`:
+- Cover EVERY shot ID in exact order.
+- Never alter creative settings (transition, accent, trimInSec, speedFactor) on shots with approved: true.
+- Never apply trimInSec > 0, speedFactor != 1.0, or incoming crossfade overlap (transitionFrames > 0) to shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
+- Never apply speedFactor != 1.0 or incoming crossfade overlap (transitionFrames > 0) to shots with lipSync: true; keep their alignedTrimSec + syncNudgeMs exact.
+- For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so motion fills the slot smoothly instead of freezing on the final frame.
+- Use \`trimInSec\` within available slack to land strong visual movement (` + '`motionPeakSec`' + `) cleanly onto musical drops/hits (` + '`primaryHitSec`' + `).
+- Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
+- Use subtle \`grade\` adjustments (\`brightness\` in [-0.12, 0.12], \`contrast\` in [0.88, 1.15], \`saturation\` in [0.85, 1.20]) ONLY when adjacent shots show jarring exposure or saturation jumps (compare \`meanLuma\` and the sampled frames) so the mounted cut reads as one cohesive film.
+- Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.`;
+
+const PRODUCER_TOOLS = [
+  {
+    type: 'function',
+    name: 'commit_edl',
+    description: 'Commit the complete 24fps Edit Decision List for every shot in timeline order.',
+    parameters: {
+      type: 'object',
+      properties: {
+        summary: {
+          type: 'string',
+          description: 'Concise 1-2 sentence plain-language summary of the producerial choices made.',
+        },
+        cuts: {
+          type: 'array',
+          description: 'One cut entry per shot in exact timeline order.',
+          items: {
+            type: 'object',
+            properties: {
+              shotId: { type: 'string' },
+              trimInSec: { type: 'number', description: 'In-point offset in seconds inside the rendered clip (>= 0).' },
+              speedFactor: { type: 'number', description: 'Playback speed factor in [0.90, 1.12]; 1.0 for normal/lipSync.' },
+              transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+              transitionFrames: { type: 'integer', description: 'Integer 24fps overlap frames (0 for cut/punch/lipSync/first shot).' },
+              accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
+              grade: {
+                type: 'object',
+                properties: {
+                  brightness: { type: 'number' },
+                  contrast: { type: 'number' },
+                  saturation: { type: 'number' },
+                },
+              },
+              note: { type: 'string', description: 'Optional brief producerial reason.' },
+            },
+            required: ['shotId', 'trimInSec', 'speedFactor', 'transition', 'transitionFrames', 'accent'],
+          },
+        },
+      },
+      required: ['summary', 'cuts'],
+    },
+  },
+];
+
+export interface PlanEdlOptions {
+  wip: Wip;
+  score: Score;
+  instruction?: string;
+  useProducer?: boolean;
+  emit: (event: AgentEvent) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Dedicated Producer sub-agent: inspects rendered clips and produces a validated 24fps EDL.
+ */
+export async function planEdl(opts: PlanEdlOptions): Promise<{
+  edl: Edl;
+  clipDurations: Map<string, number>;
+}> {
+  const { wip, score, instruction, useProducer = true, emit, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+  if (!wip.plan) throw new Error('Cannot plan edits without a storyboard');
+
+  const shots = allShots(wip.plan);
+  const renderedCount = shots.filter((s) => Boolean(s.clipUrl)).length;
+  if (renderedCount === 0) {
+    throw new Error('Render at least one clip before assembling');
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'producer-sample',
+    status: 'running',
+    label: `Reviewing ${renderedCount} rendered clip${renderedCount === 1 ? '' : 's'}`,
+  });
+
+  const samples = await sampleClipFrames(shots, signal);
+  const clipDurations = new Map<string, number>();
+  for (const sm of samples) {
+    clipDurations.set(sm.shotId, sm.durationSec);
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'producer-sample',
+    status: 'done',
+    label: `Reviewed ${renderedCount} clip${renderedCount === 1 ? '' : 's'}`,
+  });
+
+  if (!useProducer) {
+    const edl = buildDefaultEdl(shots, clipDurations, wip.edl?.rev ?? 0);
+    return { edl, clipDurations };
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'producer-edl',
+    status: 'running',
+    label: 'Locking 24fps Edit Decision List',
+  });
+
+  const sampleById = new Map(samples.map((s) => [s.shotId, s]));
+  const inputBlocks: Array<Record<string, unknown>> = [];
+
+  for (const sm of samples) {
+    if (sm.startJpeg || sm.midJpeg) {
+      inputBlocks.push({
+        type: 'text',
+        text: `${sm.shotId} (clip=${sm.durationSec}s, slot=${sm.slotDurSec}s, meanLuma=${sm.meanLuma}):`,
+      });
+      if (sm.startJpeg) {
+        inputBlocks.push({
+          type: 'image',
+          mime_type: 'image/jpeg',
+          resolution: 'low',
+          data: sm.startJpeg.toString('base64'),
+        });
+      }
+      if (sm.midJpeg) {
+        inputBlocks.push({
+          type: 'image',
+          mime_type: 'image/jpeg',
+          resolution: 'low',
+          data: sm.midJpeg.toString('base64'),
+        });
+      }
+    }
+  }
+
+  const contextPayload = {
+    artistInstruction: instruction?.trim() || undefined,
+    song: {
+      title: score.title,
+      bpm: score.bpm,
+      meter: `${score.meter}/4`,
+      durationSec: score.durationSec,
+      segments: (score.segments ?? []).slice(0, 24),
+    },
+    visualBible: {
+      look: wip.plan.bible.look,
+      palette: wip.plan.bible.palette,
+      lighting: wip.plan.bible.lighting,
+    },
+    sections: wip.plan.sections.map((sec) => ({
+      id: sec.id,
+      label: sec.label,
+      startSec: sec.startSec,
+      endSec: sec.endSec,
+      energy: sec.energy,
+    })),
+    shots: shots.map((sh) => {
+      const sm = sampleById.get(sh.id);
+      const slotFrames = Math.max(10, sh.endFrameIdx - sh.startFrameIdx);
+      return {
+        shotId: sh.id,
+        sectionId: sh.sectionId,
+        index: sh.index,
+        rendered: Boolean(sh.clipUrl),
+        approved: Boolean(sh.approved),
+        startSec: sh.startSec,
+        endSec: sh.endSec,
+        slotFrames,
+        slotDurSec: round3(slotFrames / FPS),
+        clipDurSec: sm?.durationSec ?? sh.renderSec,
+        meanLuma: sm?.meanLuma ?? 0.5,
+        primaryHitSec: sh.primaryHitSec,
+        motionPeakSec: sh.motionPeakSec,
+        lipSync: Boolean(sh.lipSync),
+        chainedFromPrev: Boolean(sh.chainedFromPrev),
+        alignedTrimSec: sh.trimInSec ?? sh.qa?.alignedTrimSec,
+        syncNudgeMs: sh.syncNudgeMs ?? 0,
+        currentTransition: sh.transition,
+        currentAccent: sh.accent,
+      };
+    }),
+  };
+
+  inputBlocks.push({
+    type: 'text',
+    text: JSON.stringify(contextPayload),
+  });
+
+  let prevId: string | undefined;
+  let nextInput: unknown = inputBlocks;
+  let committed: Edl | null = null;
+
+  for (let turn = 0; turn < 2; turn++) {
+    if (signal?.aborted) throw new CancelledError();
+    const payload: Record<string, unknown> = {
+      model: PRODUCER_MODEL,
+      system_instruction: PRODUCER_SYSTEM_INSTRUCTION,
+      tools: PRODUCER_TOOLS,
+      input: nextInput,
+      generation_config: {
+        thinking_level: 'low',
+        thinking_summaries: 'auto',
+        tool_choice: { allowed_tools: { mode: 'any', tools: ['commit_edl'] } },
+      },
+    };
+    if (prevId) payload.previous_interaction_id = prevId;
+
+    const res = await streamInteraction(
+      payload,
+      (thought) => emit({ type: 'thought', text: thought }),
+      signal
+    );
+    if (signal?.aborted) throw new CancelledError();
+    if (res.id) prevId = res.id;
+
+    const call = res.calls.find((c) => c.name === 'commit_edl');
+    if (!call) {
+      nextInput = [{ type: 'text', text: 'Call commit_edl with one validated cut entry for every shot in order.' }];
+      continue;
+    }
+
+    const args = call.arguments ?? {};
+    const checked = validateEdl({
+      rawCuts: args.cuts,
+      shots,
+      clipDurations,
+      existingEdlRev: wip.edl?.rev ?? 0,
+      summary: typeof args.summary === 'string' ? args.summary : undefined,
+    });
+
+    if (checked.ok) {
+      committed = checked.edl;
+      break;
+    }
+
+    nextInput = [
+      {
+        type: 'function_result',
+        name: call.name,
+        call_id: call.id,
+        is_error: true,
+        result: [{ type: 'text', text: JSON.stringify({ ok: false, errors: checked.errors.slice(0, 12) }) }],
+      },
+    ];
+  }
+
+  if (!committed) {
+    throw new Error('Producer could not lock a valid cut list. Please retry.');
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'producer-edl',
+    status: 'done',
+    label: `Edit Decision List ready (${committed.cuts.length} cuts)`,
+  });
+
+  return { edl: committed, clipDurations };
+}
