@@ -662,3 +662,183 @@ export function compileShotPrompt(shot: Shot, bibleLook: string, bpm?: number, a
   });
   return compiled.length > 2600 ? compiled.slice(0, 2600).trimEnd() : compiled;
 }
+
+/**
+ * Non-blocking post-storyboard pre-warm:
+ * 1. Pre-encodes all shot prompts on Anchor into content-addressed EmbedCache (0ms wait at Render click).
+ * 2. Pre-decodes master + existing persisted Song DB / Song R2 stems into tmpfs WAV cache.
+ * 3. Refreshes exact burst GPU warm demand.
+ */
+export function prewarmRenderAssets(opts: {
+  songId: string;
+  plan: Plan;
+  songAudioUrl?: string | null;
+  vocalStemUrl?: string | null;
+  stems?: Record<string, string> | null;
+  bpm?: number;
+}): void {
+  if (process.env.VITEST) return;
+  const shots = allShots(opts.plan);
+  if (shots.length === 0) return;
+  const bibleLook = `${opts.plan.bible.look} ${opts.plan.bible.palette}`.trim();
+
+  warmVideoFleet(opts.songId, desiredBurstForPlan(opts.plan));
+
+  // 1. Pre-encode all unique compiled prompts into Anchor EmbedCache + Valkey map
+  void (async () => {
+    try {
+      const existing = await getCachedPromptEmbeds(opts.songId);
+      const missingHashes: string[] = [];
+      const missingPrompts: string[] = [];
+      const seen = new Set<string>();
+      for (const sh of shots) {
+        const compiled = compileShotPrompt(sh, bibleLook, opts.bpm, opts.plan.bible.assets);
+        const h = sha16(compiled);
+        if (existing[h] || seen.has(h)) continue;
+        seen.add(h);
+        missingHashes.push(h);
+        missingPrompts.push(compiled);
+      }
+      if (missingPrompts.length > 0) {
+        const embedIds = await encodePromptsBatch(missingPrompts);
+        if (embedIds && embedIds.length === missingPrompts.length) {
+          const patch: Record<string, string> = {};
+          missingHashes.forEach((h, i) => {
+            patch[h] = embedIds[i];
+          });
+          await mergeCachedPromptEmbeds(opts.songId, patch);
+        }
+      }
+    } catch {
+      // Non-fatal background pre-warm
+    }
+  })();
+
+  // 2. Pre-warm master + existing persisted Song DB / Song R2 stems into tmpfs WAV cache
+  void (async () => {
+    try {
+      const dbStems = await loadSongStems(opts.songId);
+      const resolvedStems: Record<string, string> = { ...dbStems, ...(opts.stems ?? {}) };
+      if (opts.vocalStemUrl && !resolvedStems.vocals) resolvedStems.vocals = opts.vocalStemUrl;
+      const urls = new Set<string>();
+      if (opts.songAudioUrl) urls.add(opts.songAudioUrl);
+      for (const sh of shots) {
+        if (sh.lipSync || sh.audioTrack === 'vocals') {
+          if (resolvedStems.vocals) urls.add(resolvedStems.vocals);
+        } else {
+          const track = (sh.audioTrack || 'mix').toLowerCase();
+          if (track === 'guitar' && (resolvedStems.guitar || resolvedStems.other)) {
+            urls.add(resolvedStems.guitar || resolvedStems.other);
+          } else if (track === 'piano' && (resolvedStems.piano || resolvedStems.other)) {
+            urls.add(resolvedStems.piano || resolvedStems.other);
+          } else if (resolvedStems[track]) {
+            urls.add(resolvedStems[track]);
+          }
+        }
+      }
+      await Promise.allSettled(Array.from(urls).map((u) => readOrWarmAudioWav(u)));
+    } catch {
+      // Non-fatal background pre-warm
+    }
+  })();
+}
+
+/**
+ * Non-blocking single-shot prompt pre-encode triggered when the artist edits a shot prompt/camera/motion.
+ */
+export function prewarmShotPrompt(opts: {
+  songId: string;
+  shot: Shot;
+  bibleLook: string;
+  bpm?: number;
+  assets?: Asset[];
+}): void {
+  if (process.env.VITEST) return;
+  void (async () => {
+    try {
+      const compiled = compileShotPrompt(opts.shot, opts.bibleLook, opts.bpm, opts.assets ?? []);
+      const h = sha16(compiled);
+      const embedIds = await encodePromptsBatch([compiled]);
+      if (embedIds?.[0]) {
+        await mergeCachedPromptEmbeds(opts.songId, { [h]: embedIds[0] });
+      }
+    } catch {
+      // Non-fatal
+    }
+  })();
+}
+
+/**
+ * Resolve which decoded WAV buffer drives a shot's Audio-to-Video performance conditioning:
+ * - `lipSync: true` or `audioTrack: 'vocals'` -> dry isolated `vocals` stem
+ * - Instrument focus (`drums`, `bass`, `guitar`, `piano`, `other`, `instrumental`) -> matching isolated stem
+ * - Full band / crowd / performance (`mix`) -> master song mix (`refine_audio=False`)
+ * - Silent atmospheric B-roll (`none`) -> `null` (pure visual I2V)
+ */
+export function resolveShotAudioWav(
+  shot: Shot,
+  stemsWav: Map<string, Buffer>,
+  masterWav: Buffer | null
+): { wav: Buffer | null; isVocal: boolean } {
+  if (shot.lipSync) {
+    return { wav: stemsWav.get('vocals') ?? masterWav, isVocal: true };
+  }
+  const track = (shot.audioTrack || 'mix').toLowerCase();
+  if (track === 'none') {
+    return { wav: null, isVocal: false };
+  }
+  if (track === 'vocals') {
+    return { wav: stemsWav.get('vocals') ?? masterWav, isVocal: true };
+  }
+  if (track === 'guitar') {
+    return { wav: stemsWav.get('guitar') ?? stemsWav.get('other') ?? masterWav, isVocal: false };
+  }
+  if (track === 'piano') {
+    return { wav: stemsWav.get('piano') ?? stemsWav.get('other') ?? masterWav, isVocal: false };
+  }
+  if (track === 'drums' || track === 'bass' || track === 'other' || track === 'instrumental') {
+    return { wav: stemsWav.get(track) ?? masterWav, isVocal: false };
+  }
+  return { wav: masterWav, isVocal: false };
+}
+
+/**
+ * Lightweight FFmpeg dry-vocal conditioning (HPF 80 Hz + dynamic normalization + 2.5 kHz presence)
+ * used ONLY on the A2V vocal guide slice (final assembly always muxes untouched master WAV).
+ */
+export async function prepareVocalAudioForA2V(wavSlice: Buffer, signal?: AbortSignal): Promise<Buffer> {
+  if (process.env.VITEST) return wavSlice;
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-vprep-'));
+  const inPath = join(dir, 'in.wav');
+  const outPath = join(dir, 'out.wav');
+  try {
+    await writeFile(inPath, wavSlice);
+    await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-i',
+        inPath,
+        '-af',
+        'highpass=f=80,dynaudnorm=f=150:g=15,equalizer=f=2500:t=q:w=1.2:g=2.5',
+        '-ar',
+        '48000',
+        '-ac',
+        '1',
+        outPath,
+      ],
+      20_000,
+      signal
+    );
+    return await readFile(outPath);
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw new CancelledError('Render cancelled');
+    return wavSlice;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
