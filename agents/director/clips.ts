@@ -446,3 +446,219 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
+
+function ensureSentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  const last = trimmed[trimmed.length - 1];
+  return last === '.' || last === '!' || last === '?' ? trimmed : `${trimmed}.`;
+}
+
+function countWords(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function summarizeAssetVisualCue(asset: Asset): string {
+  const raw = (asset.prompt || '').trim();
+  if (!raw) return '';
+  let clause = raw.split(/[.!?\n]/)[0]?.trim() || raw;
+  const lower = clause.toLowerCase();
+  for (const prefix of [
+    'clean single-view 16:9 cinematic hero portrait of ',
+    'clean single-view 16:9 cinematic establishing plate of ',
+    'clean single-view 16:9 hero portrait of ',
+    'clean single-view 16:9 establishing plate of ',
+    'single-view 16:9 cinematic hero portrait of ',
+    'single-view 16:9 cinematic establishing plate of ',
+    'cinematic hero portrait of ',
+    'cinematic establishing plate of ',
+  ]) {
+    if (lower.startsWith(prefix)) {
+      clause = clause.slice(prefix.length).trim();
+      break;
+    }
+  }
+  const words = clause.split(/\s+/).filter(Boolean).slice(0, 14);
+  if (words.length < 3) return '';
+  const summary = words.join(' ').replace(/[,:;]+$/, '').trim();
+  if (!summary || summary.toLowerCase() === asset.label.trim().toLowerCase()) return '';
+  return ensureSentence(summary.charAt(0).toUpperCase() + summary.slice(1));
+}
+
+function summarizeAssetTag(asset: Asset): string {
+  const label = asset.label.trim();
+  if (label) return label;
+  const rawDesc = (asset.prompt || '').trim();
+  const firstClause = rawDesc.split(/[.!?\n]/)[0]?.trim() || rawDesc;
+  return firstClause.length > 48 ? firstClause.slice(0, 48).trimEnd() : firstClause;
+}
+
+function resolveStartStrength(_shot: Shot): number {
+  // Consistent Stage-1 & Stage-2 I2V start-frame anchor (zero Stage-1 -> Stage-2 pop)
+  return 0.85;
+}
+
+/**
+ * Option A deterministic staleness check:
+ * Returns true iff the shot has an AI-generated startFrame whose recorded `assetIds`
+ * no longer match the shot's current `assetIds`. Never flags user-uploaded keyframes.
+ */
+export function isStartFrameStaleForRefs(shot: Shot): boolean {
+  if (shot.mode === 'text' || !shot.startFrame?.url) return false;
+  if (shot.startFrame.source === 'uploaded') return false;
+  if (!Array.isArray(shot.startFrame.assetIds)) return false;
+  const frameIds = [...shot.startFrame.assetIds].sort();
+  const shotIds = [...(shot.assetIds ?? [])].sort();
+  if (frameIds.length !== shotIds.length) return true;
+  for (let i = 0; i < frameIds.length; i++) {
+    if (frameIds[i] !== shotIds[i]) return true;
+  }
+  return false;
+}
+
+/**
+ * Option A Auto-Sync:
+ * When the artist toggles references on a shot with a generated opening sketch and clicks
+ * Render directly, refresh `shot.startFrame` via Nano Banana 2.1 (~2-3s) using the current
+ * sketch + all labeled attached refs so Frame 0 and LTX-2.5 agree 100%.
+ * Strictly preserves `source === 'uploaded'` frames untouched.
+ */
+export async function syncStaleStartFrameIfNeeded(opts: {
+  songId: string;
+  shot: Shot;
+  bibleLook: string;
+  assets: Asset[];
+  signal?: AbortSignal;
+  onFrameSynced?: (shot: Shot, frame: Frame) => Promise<void> | void;
+}): Promise<boolean> {
+  const { songId, shot, bibleLook, assets, signal, onFrameSynced } = opts;
+  if (!isStartFrameStaleForRefs(shot) || !shot.startFrame?.url) return false;
+
+  const guides = resolveShotGuides(shot, assets);
+  const refs = [
+    { url: shot.startFrame.url, label: 'Current shot opening frame to update' },
+    ...guides.map((g) => ({
+      url: g.asset.url,
+      label: g.asset.label,
+      role: g.asset.role,
+      description: g.asset.prompt,
+    })),
+  ];
+
+  const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
+  const lipSyncCue = shot.lipSync
+    ? ' Keep the vocalist framed mid-phrase with lips slightly parted in natural singing expression.'
+    : '';
+  const syncPrompt =
+    `Update the opening shot frame so it incorporates all labeled reference subjects, props, and location continuity while preserving the shot composition and clean five-finger hand anatomy. ${promptBase}.${lipSyncCue} ${bibleLook}`.trim();
+
+  const updated = await generateFrame({
+    songId,
+    prompt: syncPrompt,
+    references: refs,
+    imageSize: '1K',
+    thinking: 'medium',
+    folder: 'frames',
+    signal,
+  });
+
+  updated.assetIds = [...shot.assetIds].sort();
+  updated.promptHash = sha16(promptBase);
+  shot.startFrame = updated;
+  await onFrameSynced?.(shot, updated);
+  return true;
+}
+
+/**
+ * Compile a concise, present-tense Gemma 4 cinematography prompt tuned for LTX-2.5 + LiconStudio MSR V2.
+ * - When `useMsrSlots` is true with attached visual assets (in `resolveShotGuides` order: subjects/props first,
+ *   `world` last), prepends exact slot-indexed role bindings (`Image 1: ... Image N: Scene, ...`) so MSR V2
+ *   binds every subject deterministically without drift or cloning.
+ * - Avoids duplicating `motion`/`camera`/`bibleLook` when `shot.prompt` is already a full Director paragraph.
+ */
+export function buildShotPrompt(
+  shot: Shot,
+  bibleLook: string,
+  opts: {
+    clipDurationSec?: number;
+    leadInSec?: number;
+    bpm?: number;
+    attachedAssets?: Asset[];
+    useMsrSlots?: boolean;
+  } = {}
+): string {
+  const parts: string[] = [];
+  const attached = (opts.attachedAssets ?? []).filter((a) => Boolean(a.url));
+  const main = (shot.prompt || '').trim();
+  const mainLow = main.toLowerCase();
+
+  if (opts.useMsrSlots && attached.length > 0) {
+    const slotHeaders = attached.slice(0, 4).map((asset, idx) => {
+      const slotNum = idx + 1;
+      const summary = summarizeAssetTag(asset);
+      const cue = summarizeAssetVisualCue(asset);
+      const header = asset.role === 'world' ? `Image ${slotNum}: Scene, ${summary}.` : `Image ${slotNum}: ${summary}.`;
+      return cue ? `${header} ${cue}` : header;
+    });
+    parts.push(slotHeaders.join(' '));
+  }
+
+  if (main) parts.push(ensureSentence(main));
+
+  const mainWordCount = countWords(main);
+  const isCompactPrompt = mainWordCount < 30;
+
+  const motion = (shot.motion || '').trim();
+  if (motion && isCompactPrompt && !mainLow.includes(motion.toLowerCase().slice(0, 24))) {
+    parts.push(ensureSentence(motion));
+  }
+
+  const camera = (shot.camera || '').trim();
+  if (camera && isCompactPrompt && !mainLow.includes(camera.toLowerCase().slice(0, 20))) {
+    parts.push(ensureSentence(`Captured with ${camera}`));
+  }
+
+  const look = (bibleLook || '').trim();
+  if (look && mainWordCount < 45 && !mainLow.includes(look.toLowerCase().slice(0, 20))) {
+    parts.push(ensureSentence(`Rendered in ${look}`));
+  }
+
+  if (!opts.useMsrSlots && attached.length > 0) {
+    const missingRefs = attached.filter((a) => a.label.trim() && !mainLow.includes(a.label.trim().toLowerCase()));
+    if (missingRefs.length > 0) {
+      parts.push(ensureSentence(`Featuring ${missingRefs.map((a) => a.label.trim()).join(', ')}`));
+    }
+  }
+
+  if (shot.lipSync && Array.isArray(shot.vocals) && shot.vocals.length > 0) {
+    const lyrics = shot.vocals.map((v) => v.text).join(' ').trim();
+    const cue = shot.vocalCue?.trim() || 'natural singing articulation';
+    const tempo = opts.bpm && Number.isFinite(opts.bpm) ? ` at ${Math.round(opts.bpm)} BPM` : '';
+    parts.push(
+      `The singer clearly articulates "${lyrics}"${tempo} (${cue}), lips locked to the accompanying vocal audio.`
+    );
+  }
+
+  return parts.join(' ').trim();
+}
+
+export function compileShotPrompt(shot: Shot, bibleLook: string, bpm?: number, assets: Asset[] = []): string {
+  const numFrames = framesForDuration(shot.renderSec);
+  const clipDurationSec = numFrames / FPS;
+  const slotDur = Math.max(0.4, shot.endSec - shot.startSec);
+  const hasStartFrame = shot.mode !== 'text' && Boolean(shot.startFrame?.url);
+  const canCarry = !hasStartFrame && shot.continuity === 'continue' && shot.mode !== 'text';
+  const leadInSec = !canCarry && shot.lipSync && clipDurationSec - slotDur >= 0.45 ? LIP_SYNC_LEAD_SEC : 0;
+  const guides = shot.mode !== 'text' ? resolveShotGuides(shot, assets) : [];
+  const attachedAssets = guides.map((g) => g.asset);
+  const compiled = buildShotPrompt(shot, bibleLook, {
+    clipDurationSec,
+    leadInSec,
+    bpm,
+    attachedAssets,
+    // Unified LiconStudio MSR V2 slot binding on BOTH sketched AND unsketched shots!
+    useMsrSlots: attachedAssets.length > 0,
+  });
+  return compiled.length > 2600 ? compiled.slice(0, 2600).trimEnd() : compiled;
+}
