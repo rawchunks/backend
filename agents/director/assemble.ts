@@ -388,3 +388,190 @@ function buildEffectFilters(opts: {
 
   return filters;
 }
+
+export async function downloadClipToDisk(
+  clipUrl: string,
+  clipKey: string | null | undefined,
+  outPath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) throw new CancelledError();
+  if (clipKey) {
+    const res = await readFromR2('versions', clipKey);
+    await writeFile(outPath, res.buffer);
+    return;
+  }
+  const parsed = parseR2Url(clipUrl);
+  if (parsed) {
+    const res = await readFromR2(parsed.bucket, parsed.key);
+    await writeFile(outPath, res.buffer);
+    return;
+  }
+  const resp = await fetch(clipUrl, { signal });
+  if (!resp.ok) throw new Error(`Failed to fetch shot clip (${resp.status})`);
+  await writeFile(outPath, Buffer.from(await resp.arrayBuffer()));
+}
+
+async function downloadMasterAudio(
+  songAudioUrl: string,
+  dir: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (!songAudioUrl) return null;
+  if (signal?.aborted) throw new CancelledError();
+  try {
+    const { buffer, contentType } = await readAudio(songAudioUrl);
+    if (!buffer.length) return null;
+    const ext = contentType.includes('mpeg') || contentType.includes('mp3') ? 'mp3' : 'wav';
+    const audioPath = join(dir, `master.${ext}`);
+    await writeFile(audioPath, buffer);
+    return audioPath;
+  } catch {
+    return null;
+  }
+}
+
+interface Segment {
+  path: string;
+  frames: number;
+  inTx: XfadeSpec | null;
+}
+
+/**
+ * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic.
+ * When `audioPath` is provided (final pass), muxes master song audio (AAC 192k)
+ * and emits `-g 24` fast-scrubbing H.264 with `+faststart`.
+ */
+async function joinSegments(opts: {
+  segments: Segment[];
+  outPath: string;
+  dir: string;
+  h264Args: string[];
+  audioPath?: string | null;
+  isFinal: boolean;
+  signal?: AbortSignal;
+}): Promise<{ path: string; frames: number; inTx: XfadeSpec | null }> {
+  const { segments, outPath, dir, h264Args, audioPath, isFinal, signal } = opts;
+  if (segments.length === 0) {
+    throw new Error('Cannot join empty segment list');
+  }
+
+  const hasXfade = segments.slice(1).some((seg) => seg.inTx !== null);
+  const copyVideoArgs = ['-c:v', 'copy', ...(isFinal ? ['-movflags', '+faststart'] : [])];
+  const encodeVideoArgs = [...h264Args, ...(isFinal ? ['-movflags', '+faststart'] : [])];
+
+  const audioMuxArgs = (audioIdx: number) =>
+    audioPath
+      ? ['-map', `${audioIdx}:a:0`, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-shortest']
+      : ['-an'];
+
+  if (segments.length === 1) {
+    const inputs = ['-i', segments[0].path, ...(audioPath ? ['-i', audioPath] : [])];
+    await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        ...inputs,
+        '-map',
+        '0:v:0',
+        ...audioMuxArgs(1),
+        ...copyVideoArgs,
+        outPath,
+      ],
+      300_000,
+      signal
+    );
+    return { path: outPath, frames: segments[0].frames, inTx: segments[0].inTx };
+  }
+
+  if (!hasXfade) {
+    const listPath = join(dir, `concat_${randomUUID().slice(0, 6)}.txt`);
+    const lines = segments.map((s) => `file '${s.path.replace(/'/g, "'\\''")}'`).join('\n');
+    await writeFile(listPath, lines, 'utf8');
+    const totalFrames = segments.reduce((sum, s) => sum + s.frames, 0);
+    const inputs = ['-f', 'concat', '-safe', '0', '-i', listPath, ...(audioPath ? ['-i', audioPath] : [])];
+    await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        ...inputs,
+        '-map',
+        '0:v:0',
+        ...audioMuxArgs(1),
+        ...copyVideoArgs,
+        outPath,
+      ],
+      300_000,
+      signal
+    );
+    await rm(listPath, { force: true }).catch(() => {});
+    return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
+  }
+
+  // Exact integer 24fps frame arithmetic for xfade + concat inside this chunk
+  const inputs: string[] = [];
+  const chains: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    inputs.push('-i', segments[i].path);
+    chains.push(`[${i}:v]settb=AVTB,fps=${FPS},format=yuv420p[v${i}]`);
+  }
+  const audioIdx = segments.length;
+  if (audioPath) {
+    inputs.push('-i', audioPath);
+  }
+
+  let curLabel = 'v0';
+  let curFrames = segments[0].frames;
+
+  for (let i = 1; i < segments.length; i++) {
+    const seg = segments[i];
+    const nextLabel = i === segments.length - 1 ? 'vout' : `vx${i}`;
+    if (seg.inTx) {
+      const safeFrames = Math.max(2, Math.min(seg.inTx.frames, Math.floor(curFrames * 0.25), Math.floor(seg.frames * 0.25)));
+      const offsetFrames = Math.max(1, curFrames - safeFrames);
+      const durSec = safeFrames / FPS;
+      const offsetSec = offsetFrames / FPS;
+      chains.push(
+        `[${curLabel}][v${i}]xfade=transition=${seg.inTx.name}:duration=${durSec.toFixed(6)}:offset=${offsetSec.toFixed(6)},settb=AVTB,fps=${FPS},format=yuv420p[${nextLabel}]`
+      );
+      curFrames = offsetFrames + seg.frames;
+    } else {
+      chains.push(
+        `[${curLabel}][v${i}]concat=n=2:v=1:a=0,settb=AVTB,fps=${FPS},format=yuv420p[${nextLabel}]`
+      );
+      curFrames += seg.frames;
+    }
+    curLabel = nextLabel;
+  }
+
+  await runProcess(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-y',
+      ...inputs,
+      '-filter_complex',
+      chains.join(';'),
+      '-map',
+      `[${curLabel}]`,
+      ...audioMuxArgs(audioIdx),
+      ...encodeVideoArgs,
+      outPath,
+    ],
+    300_000,
+    signal
+  );
+
+  return { path: outPath, frames: curFrames, inTx: segments[0].inTx };
+}
