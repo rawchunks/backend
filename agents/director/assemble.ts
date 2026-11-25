@@ -575,3 +575,335 @@ async function joinSegments(opts: {
 
   return { path: outPath, frames: curFrames, inTx: segments[0].inTx };
 }
+
+export interface AssembleOptions {
+  edl?: Edl | null;
+  songAudioUrl?: string | null;
+  outputResolution?: Resolution;
+  upscaledClips?: Map<string, Buffer>;
+  onProgress?: (done: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * EDL-Driven Beat-Locked FFmpeg Master Assembler.
+ * - Executes Editor EDL (`trimInSec`, `speedFactor`, real `Zoom Punch`, real `Energy Ramp`, subtle `Grade`, integer 24fps `transitionFrames`)
+ * - Uses chunked pairwise `xfade` (chunks of 8) to prevent memory spikes on long tracks
+ * - Encodes streaming-grade VBV H.264 (`-g 48`, `+faststart`, guaranteed <= 220 MB)
+ * - Muxes master song audio (`AAC 192k`) into the exported MP4
+ */
+export async function assemblePreview(
+  wip: Wip,
+  score: Score,
+  opts: AssembleOptions = {}
+): Promise<{ previewUrl: string; previewKey: string; durationSec: number; shotsAssembled: number }> {
+  const { edl, songAudioUrl, upscaledClips, onProgress, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+  if (!wip.plan) {
+    throw new Error('Cannot assemble without a plan');
+  }
+
+  const allPlanShots = wip.plan.sections.flatMap((s) => s.shots);
+  const readyCount = allPlanShots.filter((s) => Boolean(s.clipUrl)).length;
+  if (readyCount === 0) {
+    throw new Error('No rendered shots are available to assemble');
+  }
+
+  const cutByShotId = new Map<string, Cut>();
+  if (edl?.cuts) {
+    for (const cut of edl.cuts) cutByShotId.set(cut.shotId, cut);
+  }
+
+  const exactFramesList = allPlanShots.map((s) => Math.max(10, s.endFrameIdx - s.startFrameIdx));
+  const totalDurationSec = exactFramesList.reduce((sum, f) => sum + f, 0) / FPS;
+  const incomingTxList: Array<XfadeSpec | null> = allPlanShots.map((shot, i) => {
+    if (i === 0 || shot.lipSync || shot.chainedFromPrev) return null;
+    const cut = cutByShotId.get(shot.id);
+    const tx = cut?.transition ?? shot.transition;
+    return xfadeSpec(tx, cut?.transitionFrames, exactFramesList[i - 1], exactFramesList[i]);
+  });
+
+  const targetResolution: Resolution = opts.outputResolution ?? wip.quality;
+  const { width, height } = dimensionsForResolution(targetResolution);
+  const h264Args = buildUniformH264Args(targetResolution, totalDurationSec);
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-asm-'));
+
+  try {
+    const audioPromise = songAudioUrl ? downloadMasterAudio(songAudioUrl, dir, signal) : Promise.resolve(null);
+    const segments: Segment[] = new Array(allPlanShots.length);
+    let cursor = 0;
+    let normalizedCount = 0;
+
+    const normalizeOne = async (i: number) => {
+      if (signal?.aborted) throw new CancelledError();
+      const shot = allPlanShots[i];
+      const cut = cutByShotId.get(shot.id);
+      const segPath = join(dir, `seg_${i}.mp4`);
+      const exactFrames = exactFramesList[i];
+      const outOverlapFrames = i + 1 < allPlanShots.length ? (incomingTxList[i + 1]?.frames ?? 0) : 0;
+      const neededFrames = exactFrames + outOverlapFrames;
+      const neededDurSec = neededFrames / FPS;
+
+      const effectiveTx: Transition = shot.chainedFromPrev ? 'cut' : (cut?.transition ?? shot.transition);
+      const effectiveAccent: Accent = cut?.accent ?? shot.accent;
+      const effectiveSpeed = shot.lipSync || shot.chainedFromPrev
+        ? 1.0
+        : Math.max(0.9, Math.min(1.12, cut?.speedFactor ?? 1.0));
+
+      const upscaledBuf = upscaledClips?.get(shot.id);
+      if (upscaledBuf || shot.clipUrl) {
+        const rawPath = join(dir, `raw_${i}.mp4`);
+        if (upscaledBuf) {
+          await writeFile(rawPath, upscaledBuf);
+        } else {
+          await downloadClipToDisk(shot.clipUrl!, shot.clipKey, rawPath, signal);
+        }
+        try {
+          const probe = await probeVideoStream(rawPath, signal);
+          const neededSourceSec = neededDurSec * effectiveSpeed;
+          const trimIn = shot.chainedFromPrev
+            ? 0
+            : cut && Number.isFinite(cut.trimInSec)
+              ? Math.max(0, Math.min(Math.max(0, probe.durationSec - 0.25), cut.trimInSec))
+              : computeTrimInSec({
+                  clipDurationSec: probe.durationSec,
+                  targetDurationSec: neededSourceSec,
+                  shotStartSec: shot.startSec,
+                  primaryHitSec: shot.primaryHitSec,
+                  motionPeakSec: shot.motionPeakSec,
+                  lipSync: shot.lipSync,
+                  chainedFromPrev: shot.chainedFromPrev,
+                  alignedTrimSec:
+                    (shot.trimInSec ?? shot.qa?.alignedTrimSec ?? 0) +
+                    (shot.lipSync ? (shot.syncNudgeMs ?? 0) / 1000 : 0),
+                });
+          shot.trimInSec = Math.round(trimIn * 1000) / 1000;
+
+          const availableOutSec = Math.max(0, probe.durationSec - trimIn) / effectiveSpeed;
+          const padNeeded = Math.max(0, neededDurSec - availableOutSec + 0.15);
+
+          const vfParts = [
+            `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+            `crop=${width}:${height}`,
+            'setsar=1',
+            ...(Math.abs(effectiveSpeed - 1.0) >= 0.005 ? [`setpts=PTS/${effectiveSpeed.toFixed(4)}`] : []),
+            `fps=${FPS}`,
+            ...(padNeeded > 0.04 ? [`tpad=stop_mode=clone:stop_duration=${padNeeded.toFixed(3)}`] : []),
+            'setpts=PTS-STARTPTS',
+            ...buildEffectFilters({
+              shot,
+              transition: effectiveTx,
+              accent: effectiveAccent,
+              grade: cut?.grade,
+              targetDurationSec: neededDurSec,
+              width,
+              height,
+              hits: score.hits,
+              segments: score.segments ?? [],
+            }),
+            'format=yuv420p',
+            'settb=AVTB',
+            'setpts=PTS-STARTPTS',
+          ];
+
+          await runProcess(
+            'ffmpeg',
+            [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-y',
+              '-ss',
+              trimIn.toFixed(3),
+              '-i',
+              rawPath,
+              '-an',
+              '-vf',
+              vfParts.join(','),
+              '-frames:v',
+              String(neededFrames),
+              ...h264Args,
+              segPath,
+            ],
+            120_000,
+            signal
+          );
+        } finally {
+          await rm(rawPath, { force: true }).catch(() => {});
+        }
+      } else if (shot.startFrame?.url) {
+        const stillPath = join(dir, `still_${i}.jpg`);
+        await downloadClipToDisk(shot.startFrame.url, shot.startFrame.key, stillPath, signal);
+        try {
+          const vf = [
+            `scale=${width}:${height}:force_original_aspect_ratio=increase`,
+            `crop=${width}:${height}`,
+            'setsar=1',
+            `fps=${FPS}`,
+            'format=yuv420p',
+            'settb=AVTB',
+            'setpts=PTS-STARTPTS',
+          ].join(',');
+          await runProcess(
+            'ffmpeg',
+            [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-y',
+              '-loop',
+              '1',
+              '-i',
+              stillPath,
+              '-an',
+              '-vf',
+              vf,
+              '-frames:v',
+              String(neededFrames),
+              ...h264Args,
+              segPath,
+            ],
+            60_000,
+            signal
+          );
+        } finally {
+          await rm(stillPath, { force: true }).catch(() => {});
+        }
+      } else {
+        await runProcess(
+          'ffmpeg',
+          [
+            '-nostdin',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-y',
+            '-f',
+            'lavfi',
+            '-i',
+            `color=c=black:s=${width}x${height}:r=${FPS}`,
+            '-an',
+            '-frames:v',
+            String(neededFrames),
+            ...h264Args,
+            segPath,
+          ],
+          60_000,
+          signal
+        );
+      }
+
+      segments[i] = { path: segPath, frames: neededFrames, inTx: incomingTxList[i] };
+      normalizedCount += 1;
+      onProgress?.(normalizedCount, allPlanShots.length);
+    };
+
+    const workers = Math.min(NORMALIZE_CONCURRENCY, allPlanShots.length);
+    await Promise.all(
+      Array.from({ length: workers }, async () => {
+        while (true) {
+          if (signal?.aborted) throw new CancelledError();
+          const idx = cursor++;
+          if (idx >= allPlanShots.length) return;
+          await normalizeOne(idx);
+        }
+      })
+    );
+
+    const masterAudioPath = await audioPromise;
+    const outPath = join(dir, 'final.mp4');
+
+    // Partition into minimal xfade-connected runs so cut-only segments NEVER re-encode,
+    // then run xfade runs in parallel and finish with a single ~1.5s `-f concat -c:v copy` mux!
+    const runs: Segment[][] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (runs.length > 0 && seg.inTx !== null) {
+        runs[runs.length - 1].push(seg);
+      } else {
+        runs.push([seg]);
+      }
+    }
+
+    const reduceXfadeRun = async (run: Segment[], runIdx: number): Promise<Segment> => {
+      if (run.length === 1) {
+        return { ...run[0], inTx: null };
+      }
+      let cur = run;
+      let pass = 0;
+      while (cur.length > 1) {
+        const next: Segment[] = [];
+        for (let start = 0; start < cur.length; start += XFADE_CHUNK_SIZE) {
+          const group = cur.slice(start, start + XFADE_CHUNK_SIZE);
+          if (group.length === 1) {
+            next.push(group[0]);
+            continue;
+          }
+          const chunkPath = join(dir, `xfade_${runIdx}_${pass}_${start}.mp4`);
+          const joined = await joinSegments({
+            segments: group,
+            outPath: chunkPath,
+            dir,
+            h264Args,
+            audioPath: null,
+            isFinal: false,
+            signal,
+          });
+          next.push(joined);
+          for (const old of group) {
+            await rm(old.path, { force: true }).catch(() => {});
+          }
+        }
+        cur = next;
+        pass += 1;
+      }
+      return { ...cur[0], inTx: null };
+    };
+
+    const finalSegments: Segment[] = new Array(runs.length);
+    let runCursor = 0;
+    const xfadeWorkers = Math.min(3, runs.length);
+    await Promise.all(
+      Array.from({ length: xfadeWorkers }, async () => {
+        while (true) {
+          if (signal?.aborted) throw new CancelledError();
+          const rIdx = runCursor++;
+          if (rIdx >= runs.length) return;
+          finalSegments[rIdx] = await reduceXfadeRun(runs[rIdx], rIdx);
+        }
+      })
+    );
+
+    await joinSegments({
+      segments: finalSegments,
+      outPath,
+      dir,
+      h264Args,
+      audioPath: masterAudioPath,
+      isFinal: true,
+      signal,
+    });
+
+    if (signal?.aborted) throw new CancelledError();
+    const finalProbe = await probeVideoStream(outPath, signal);
+    const mp4 = await readFile(outPath);
+    const rev = (wip.previewRev || 0) + 1;
+    const previewKey = `videos/wip/${wip.songId}/preview-${rev}-${randomUUID().slice(0, 8)}.mp4`;
+    const previewUrl = await uploadToR2('versions', previewKey, mp4, 'video/mp4', 'public, max-age=86400');
+
+    if (wip.previewKey && wip.previewKey !== previewKey) {
+      void deleteFromR2('versions', wip.previewKey).catch(() => {});
+    }
+
+    return {
+      previewUrl,
+      previewKey,
+      durationSec: finalProbe.durationSec,
+      shotsAssembled: readyCount,
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
