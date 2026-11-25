@@ -1150,3 +1150,343 @@ async function callVideoStanza(
   }
   throw lastErr;
 }
+
+export interface RenderShotOptions {
+  songId: string;
+  jobId?: string;
+  shot: Shot;
+  quality: Quality;
+  hqDev?: boolean;
+  maxAttempts?: number;
+  asyncCritic?: boolean;
+  bibleLook: string;
+  assets: Asset[];
+  getAssets?: () => Asset[];
+  readAsset?: (url: string) => Promise<{ buffer: Buffer; mimeType: string }>;
+  songAudioUrl?: string | null;
+  vocalStemUrl?: string | null;
+  masterWavBuffer?: Buffer | null;
+  stemsWavMap?: Map<string, Buffer>;
+  promptEmbedsB64?: string | null;
+  carryVideoB64?: string | null;
+  endImageUrl?: string | null;
+  bpm?: number;
+  signal?: AbortSignal;
+  onRateLimit?: () => void;
+  onVideoReady?: () => void;
+  onFrameSynced?: (shot: Shot, frame: Frame) => Promise<void> | void;
+  onRepairTake?: (shot: Shot, review: Review) => Promise<boolean>;
+  onReviewReady?: (shot: Shot, takeId: string, review: Review) => Promise<void> | void;
+}
+
+export interface RenderShotResult {
+  clipUrl: string;
+  clipKey: string;
+  seed?: number;
+  trimInSec?: number;
+  syncOffsetMs?: number;
+  chainedFromPrev?: boolean;
+  review: Review;
+  take: Take;
+}
+
+/**
+ * Render ONE isolated shot on self-hosted LTX-2.5 Blackwell GKE worker.
+ * Deterministic visual envelope:
+ * - Unified LiconStudio MSR V2 multi-reference grounding (`ref_guides`) on BOTH sketched & unsketched shots
+ * - Explicit `startFrame` ALWAYS wins over velocity carry; otherwise 17f carry if `continue`
+ * - Explicit `endFrame` (or closing FLF2V bridge `F0[S+1]`) at exact cut frame
+ * - Multi-stem A2V conditioning (`vocals` prepped for lipSync, matching instrument stem or mix otherwise)
+ * - Fast synchronous Gate A (<180ms); optional non-blocking background Gate B for low-latency single-shot redos
+ */
+export async function renderShot(opts: RenderShotOptions): Promise<RenderShotResult> {
+  const {
+    songId,
+    shot,
+    quality,
+    asyncCritic = false,
+    bibleLook,
+    songAudioUrl,
+    masterWavBuffer = null,
+    stemsWavMap = new Map<string, Buffer>(),
+    promptEmbedsB64,
+    carryVideoB64,
+    endImageUrl,
+    bpm,
+    signal,
+    onRateLimit,
+    onVideoReady,
+    onFrameSynced,
+    onRepairTake,
+    onReviewReady,
+  } = opts;
+  const loadAsset = opts.readAsset ?? readAssetBuffer;
+  const maxAttempts = opts.maxAttempts ?? (quality === '544p' ? 1 : 2);
+  const tier = qualityToTier(quality);
+
+  // Option A auto-sync: refresh stale generated startFrame when shot.assetIds changed before direct Render
+  if (isStartFrameStaleForRefs(shot)) {
+    const initialAssets = opts.getAssets ? opts.getAssets() : opts.assets;
+    await syncStaleStartFrameIfNeeded({
+      songId,
+      shot,
+      bibleLook,
+      assets: initialAssets,
+      signal,
+      onFrameSynced,
+    });
+  }
+
+  let bestResult: {
+    mp4: Buffer;
+    seed?: number;
+    review: Review;
+    score: number;
+    chained: boolean;
+    evalShot: Shot;
+    audioSourceWav: Buffer | null;
+    refUrlsForQa: string[];
+    leadInSec: number;
+    gateA?: Awaited<ReturnType<typeof evaluateGateA>>;
+  } | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new CancelledError('Render cancelled');
+    }
+
+    const currentAssets = opts.getAssets ? opts.getAssets() : opts.assets;
+    const guides = shot.mode !== 'text' ? resolveShotGuides(shot, currentAssets) : [];
+    const attachedAssets = guides.map((g) => g.asset);
+    const refUrlsForQa = [
+      ...(shot.startFrame?.url ? [shot.startFrame.url] : []),
+      ...guides.map((g) => g.asset.url),
+    ].slice(0, 4);
+
+    // Deterministic envelope: an explicit startFrame ALWAYS takes priority over carry!
+    const hasStartFrame = shot.mode !== 'text' && Boolean(shot.startFrame?.url);
+    const isCarried = !hasStartFrame && Boolean(carryVideoB64);
+    const numFrames = framesForDuration(shot.renderSec);
+    const clipDurationSec = numFrames / FPS;
+    const slotDur = Math.max(0.4, shot.endSec - shot.startSec);
+    const leadInSec = !isCarried && shot.lipSync && clipDurationSec - slotDur >= 0.45 ? LIP_SYNC_LEAD_SEC : 0;
+    const exactCutFrameIdx = Math.max(10, Math.min(numFrames, Math.round((leadInSec + slotDur) * FPS)));
+    const seed = randomInt(1, 2_147_483_647);
+
+    const compiledPrompt = buildShotPrompt(shot, bibleLook, {
+      clipDurationSec,
+      leadInSec,
+      bpm,
+      attachedAssets,
+      useMsrSlots: attachedAssets.length > 0,
+    });
+    const requestId = `${songId}:${opts.jobId || 'shot'}:${shot.id}:a${attempt}-${randomUUID().slice(0, 6)}`;
+    const body: Record<string, unknown> = {
+      request_id: requestId,
+      job_id: opts.jobId ? `${songId}:${opts.jobId}` : songId,
+      song_id: songId,
+      prompt: compiledPrompt.length > 2600 ? compiledPrompt.slice(0, 2600).trimEnd() : compiledPrompt,
+      ...(promptEmbedsB64 && attempt === 0
+        ? promptEmbedsB64.startsWith('emb-')
+          ? { prompt_embed_id: promptEmbedsB64 }
+          : { prompt_embeds_b64: promptEmbedsB64 }
+        : {}),
+      tier,
+      num_frames: numFrames,
+      fps: FPS,
+      seed,
+      lip_sync: Boolean(shot.lipSync),
+      hq_dev: Boolean(opts.hqDev),
+      use_generated_keyframes: quality === '1080p' && !isCarried,
+    };
+
+    const effectiveEndUrl = shot.mode !== 'text' ? (shot.endFrame?.url || endImageUrl || null) : null;
+
+    // Load startFrame, endFrame, and all deterministic shot ref_guides in parallel
+    const [startBuf, endBuf, loadedGuides] = await Promise.all([
+      hasStartFrame && shot.startFrame?.url ? loadAsset(shot.startFrame.url) : Promise.resolve(null),
+      effectiveEndUrl ? loadAsset(effectiveEndUrl) : Promise.resolve(null),
+      Promise.all(
+        guides.map(async (g) => {
+          const buf = await loadAsset(g.asset.url);
+          return {
+            image_b64: buf.buffer.toString('base64'),
+            role: g.asset.role,
+            strength: g.strength,
+          };
+        })
+      ),
+    ]);
+
+    if (loadedGuides.length > 0) {
+      body.ref_guides = loadedGuides;
+    }
+
+    if (startBuf) {
+      body.start_image_b64 = startBuf.buffer.toString('base64');
+      body.start_strength = resolveStartStrength(shot);
+    } else if (isCarried) {
+      body.carry_video_b64 = carryVideoB64;
+      body.carry_frames = CARRY_FRAMES;
+    }
+
+    if (endBuf) {
+      body.end_image_b64 = endBuf.buffer.toString('base64');
+      body.end_frame_idx = Math.max(1, exactCutFrameIdx - 1);
+      body.end_strength = 0.75;
+    }
+
+    const { wav: audioSourceWav, isVocal } = resolveShotAudioWav(shot, stemsWavMap, masterWavBuffer);
+    if (audioSourceWav) {
+      const carrySec = isCarried ? CARRY_FRAMES / FPS : 0;
+      const sliceStart = Math.max(0, shot.startSec - (isCarried ? carrySec : leadInSec));
+      const sliceEnd = sliceStart + carrySec + clipDurationSec + 0.25;
+      let audioSlice = sliceAudioWindow(audioSourceWav, sliceStart, sliceEnd);
+      if (audioSlice) {
+        if (isVocal && shot.lipSync) {
+          audioSlice = await prepareVocalAudioForA2V(audioSlice, signal);
+        }
+        body.audio_b64 = audioSlice.toString('base64');
+        body.audio_start_sec = 0;
+      }
+    }
+
+    const rendered = await callVideoWorker('/generate', body, signal, onRateLimit);
+    if (signal?.aborted) {
+      throw new CancelledError('Render cancelled');
+    }
+
+    if (attempt + 1 >= maxAttempts) {
+      onVideoReady?.();
+    }
+
+    const evalShot: Shot = isCarried ? { ...shot, chainedFromPrev: true } : shot;
+    if (asyncCritic) {
+      const gateA = await withAbort(
+        evaluateGateA({
+          mp4Buffer: rendered.mp4,
+          shot: evalShot,
+          songAudioUrl,
+          masterWavBuffer: audioSourceWav ?? masterWavBuffer,
+          leadInSec: isCarried ? 0 : leadInSec,
+          signal,
+        }),
+        signal
+      );
+      const score = reviewQualityScore(gateA.review);
+      if (!bestResult || score >= bestResult.score) {
+        bestResult = {
+          mp4: rendered.mp4,
+          seed: rendered.seed ?? seed,
+          review: gateA.review,
+          score,
+          chained: isCarried,
+          evalShot,
+          audioSourceWav,
+          refUrlsForQa,
+          leadInSec: isCarried ? 0 : leadInSec,
+          gateA,
+        };
+      }
+      if (gateA.review.passed || attempt + 1 >= maxAttempts) {
+        onVideoReady?.();
+        break;
+      }
+      continue;
+    }
+
+    const review = await withAbort(
+      evaluateClip({
+        mp4Buffer: rendered.mp4,
+        shot: evalShot,
+        quality,
+        songAudioUrl,
+        masterWavBuffer: audioSourceWav ?? masterWavBuffer,
+        referenceUrls: refUrlsForQa,
+        leadInSec: isCarried ? 0 : leadInSec,
+        signal,
+      }),
+      signal
+    );
+
+    const score = reviewQualityScore(review);
+    if (!bestResult || score >= bestResult.score) {
+      bestResult = {
+        mp4: rendered.mp4,
+        seed: rendered.seed ?? seed,
+        review,
+        score,
+        chained: isCarried,
+        evalShot,
+        audioSourceWav,
+        refUrlsForQa,
+        leadInSec: isCarried ? 0 : leadInSec,
+      };
+    }
+
+    const needsBestOfTwo = attempt + 1 < maxAttempts && shouldEscalateShotRetry(review);
+    if (!needsBestOfTwo) {
+      onVideoReady?.();
+      break;
+    }
+
+    if (!review.passed && onRepairTake) {
+      await onRepairTake(shot, review).catch(() => false);
+    }
+  }
+
+  if (signal?.aborted) {
+    throw new CancelledError('Render cancelled');
+  }
+  if (!bestResult) {
+    throw new Error('Shot render produced no output');
+  }
+
+  const takeId = `take-${randomUUID().slice(0, 8)}`;
+  const clipKey = `videos/wip/${songId}/shots/${shot.id}-${takeId.slice(-8)}.mp4`;
+  const clipUrl = await uploadToR2('versions', clipKey, bestResult.mp4, 'video/mp4', 'public, max-age=86400');
+
+  const trimInSec = bestResult.chained ? 0 : bestResult.review.alignedTrimSec;
+  const take: Take = {
+    id: takeId,
+    url: clipUrl,
+    key: clipKey,
+    resolution: quality,
+    seed: bestResult.seed,
+    trimInSec,
+    syncOffsetMs: bestResult.chained ? 0 : bestResult.review.syncOffsetMs,
+    motionPeakSec: bestResult.review.motionPeakSec,
+    durationSec: bestResult.review.durationSec,
+    qa: bestResult.review,
+    createdAt: Date.now(),
+  };
+
+  // Non-blocking background Gate B on single-shot redos: clip plays immediately after Gate A (~11-14s),
+  // while multimodal anatomy/physics/reference scorecard populates asynchronously when ready.
+  if (asyncCritic && quality !== '544p' && bestResult.review.passed && onReviewReady) {
+    const captured = bestResult;
+    void evaluateClip({
+      mp4Buffer: captured.mp4,
+      shot: captured.evalShot,
+      quality,
+      songAudioUrl,
+      masterWavBuffer: captured.audioSourceWav ?? masterWavBuffer,
+      referenceUrls: captured.refUrlsForQa,
+      leadInSec: captured.leadInSec,
+      precomputedGateA: captured.gateA,
+    })
+      .then((fullReview) => onReviewReady(shot, takeId, fullReview))
+      .catch(() => {});
+  }
+
+  return {
+    clipUrl,
+    clipKey,
+    seed: bestResult.seed,
+    trimInSec,
+    syncOffsetMs: take.syncOffsetMs,
+    chainedFromPrev: bestResult.chained,
+    review: bestResult.review,
+    take,
+  };
+}
