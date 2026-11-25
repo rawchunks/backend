@@ -323,3 +323,178 @@ export function buildDefaultEdl(
     cuts,
   };
 }
+
+/**
+ * Sample start + mid 320x180 JPEG frames, exact duration, and mean luma for each rendered clip.
+ */
+export async function sampleClipFrames(
+  shots: Shot[],
+  signal?: AbortSignal
+): Promise<Sample[]> {
+  if (signal?.aborted) throw new CancelledError();
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-ed-'));
+  const results: Sample[] = new Array(shots.length);
+  let cursor = 0;
+
+  // Choose at most MAX_VISUAL_SAMPLES evenly spaced rendered shots for JPEG extraction
+  const renderedIndices = shots
+    .map((s, idx) => (s.clipUrl ? idx : -1))
+    .filter((idx) => idx >= 0);
+  const visualSet = new Set<number>();
+  if (renderedIndices.length <= MAX_VISUAL_SAMPLES) {
+    for (const idx of renderedIndices) visualSet.add(idx);
+  } else {
+    for (let k = 0; k < MAX_VISUAL_SAMPLES; k++) {
+      const pos = Math.round((k * (renderedIndices.length - 1)) / (MAX_VISUAL_SAMPLES - 1));
+      visualSet.add(renderedIndices[pos]);
+    }
+  }
+
+  try {
+    const worker = async () => {
+      while (true) {
+        if (signal?.aborted) throw new CancelledError();
+        const i = cursor++;
+        if (i >= shots.length) return;
+        const shot = shots[i];
+        const slotDurSec = Math.max(10, shot.endFrameIdx - shot.startFrameIdx) / FPS;
+
+        if (!shot.clipUrl) {
+          results[i] = {
+            shotId: shot.id,
+            durationSec: slotDurSec,
+            slotDurSec: round3(slotDurSec),
+            meanLuma: 0.5,
+          };
+          continue;
+        }
+
+        const rawPath = join(dir, `clip_${i}.mp4`);
+        const startJpgPath = join(dir, `s_${i}.jpg`);
+        const midJpgPath = join(dir, `m_${i}.jpg`);
+
+        try {
+          await downloadClipToDisk(shot.clipUrl, shot.clipKey, rawPath, signal);
+          const probe = await probeVideoStream(rawPath, signal);
+          const dur = probe.durationSec > 0 ? probe.durationSec : shot.qa?.durationSec ?? slotDurSec;
+
+          // Fast single-frame luma measure at midpoint (64x36 gray)
+          let meanLuma = 0.5;
+          try {
+            const { stdout: grayBuf } = await runProcess(
+              'ffmpeg',
+              [
+                '-nostdin',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-ss',
+                (dur * 0.5).toFixed(3),
+                '-i',
+                rawPath,
+                '-frames:v',
+                '1',
+                '-vf',
+                'scale=64:36,format=gray',
+                '-f',
+                'rawvideo',
+                'pipe:1',
+              ],
+              15_000,
+              signal
+            );
+            if (grayBuf.length > 0) {
+              let sum = 0;
+              for (let p = 0; p < grayBuf.length; p++) sum += grayBuf[p];
+              meanLuma = round3(sum / (grayBuf.length * 255));
+            }
+          } catch {
+            // keep neutral 0.5 luma if probe frame fails
+          }
+
+          let startJpeg: Buffer | undefined;
+          let midJpeg: Buffer | undefined;
+          if (visualSet.has(i)) {
+            const tStart = Math.min(0.25, dur * 0.15);
+            const tMid = Math.max(tStart + 0.1, dur * 0.5);
+            await Promise.all([
+              runProcess(
+                'ffmpeg',
+                [
+                  '-nostdin',
+                  '-hide_banner',
+                  '-loglevel',
+                  'error',
+                  '-y',
+                  '-ss',
+                  tStart.toFixed(3),
+                  '-i',
+                  rawPath,
+                  '-frames:v',
+                  '1',
+                  '-vf',
+                  'scale=320:180:force_original_aspect_ratio=decrease',
+                  '-q:v',
+                  '6',
+                  startJpgPath,
+                ],
+                15_000,
+                signal
+              )
+                .then(async () => {
+                  startJpeg = await readFile(startJpgPath);
+                })
+                .catch(() => { }),
+              runProcess(
+                'ffmpeg',
+                [
+                  '-nostdin',
+                  '-hide_banner',
+                  '-loglevel',
+                  'error',
+                  '-y',
+                  '-ss',
+                  tMid.toFixed(3),
+                  '-i',
+                  rawPath,
+                  '-frames:v',
+                  '1',
+                  '-vf',
+                  'scale=320:180:force_original_aspect_ratio=decrease',
+                  '-q:v',
+                  '6',
+                  midJpgPath,
+                ],
+                15_000,
+                signal
+              )
+                .then(async () => {
+                  midJpeg = await readFile(midJpgPath);
+                })
+                .catch(() => { }),
+            ]);
+          }
+
+          results[i] = {
+            shotId: shot.id,
+            durationSec: round3(dur),
+            slotDurSec: round3(slotDurSec),
+            meanLuma,
+            startJpeg,
+            midJpeg,
+          };
+        } finally {
+          await rm(rawPath, { force: true }).catch(() => { });
+          await rm(startJpgPath, { force: true }).catch(() => { });
+          await rm(midJpgPath, { force: true }).catch(() => { });
+        }
+      }
+    };
+
+    const workers = Math.min(SAMPLE_CONCURRENCY, Math.max(1, shots.length));
+    await Promise.all(Array.from({ length: workers }, () => worker()));
+    return results;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => { });
+  }
+}
