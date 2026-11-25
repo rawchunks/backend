@@ -317,3 +317,132 @@ export async function encodePromptsBatch(prompts: string[], signal?: AbortSignal
   }
   return null;
 }
+
+export function shouldEscalateShotRetry(review: Review): boolean {
+  if (!review.passed || review.frozen || review.durationSec < 1.5) return true;
+  if (typeof review.anatomyIntact === 'number' && review.anatomyIntact < 0.55) return true;
+  if (typeof review.physicsPlausible === 'number' && review.physicsPlausible < 0.55) return true;
+  if (typeof review.matchesReferences === 'number' && review.matchesReferences < 0.5) return true;
+  return false;
+}
+
+/** Strict hard-defect gate for automatic post-wave batch repair (prevents subjective Vision Critic retry storms). */
+export function shouldEscalateBatchRepair(review: Review): boolean {
+  if (review.frozen || review.durationSec < 1.5) return true;
+  if (typeof review.anatomyIntact === 'number' && review.anatomyIntact < 0.35) return true;
+  if (typeof review.physicsPlausible === 'number' && review.physicsPlausible < 0.35) return true;
+  if (!review.passed && reviewQualityScore(review) < 0.4) return true;
+  return false;
+}
+
+export function reviewQualityScore(review: Review): number {
+  if (typeof review.score === 'number' && Number.isFinite(review.score)) {
+    return review.score;
+  }
+  if (review.frozen || review.durationSec < 1.5) return 0.05;
+  const parts = [
+    review.hasMotion,
+    review.followsDirection,
+    review.artifactFree,
+    review.anatomyIntact,
+    review.physicsPlausible,
+    review.energyFit,
+    review.matchesReferences,
+    review.lipSyncScore,
+  ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+  if (parts.length > 0) {
+    return parts.reduce((sum, v) => sum + v, 0) / parts.length;
+  }
+  return review.passed ? 0.85 : 0.2;
+}
+
+export async function stopDirectorWorkers(): Promise<void> {
+  abortAllDirectorJobs();
+}
+
+export interface ApiErrorMeta {
+  status: number;
+  code: string;
+  message: string;
+}
+
+export function extractApiErrorMeta(err: unknown): ApiErrorMeta {
+  const anyErr = err as any;
+  const status = Number(anyErr?.status || anyErr?.statusCode || 0);
+  const code = typeof anyErr?.code === 'string' ? anyErr.code.trim() : '';
+  const message = String(anyErr?.message || err || 'Video generation failed').trim();
+  return { status, code, message };
+}
+
+function hasInternalLeak(text: string): boolean {
+  const low = text.toLowerCase();
+  return (
+    low.includes('http://') ||
+    low.includes('https://') ||
+    low.includes('run.app') ||
+    low.includes('googleapis') ||
+    low.includes('traceback') ||
+    low.includes('](') ||
+    low.startsWith('400 ') ||
+    low.startsWith('429 ') ||
+    low.startsWith('500 ') ||
+    low.startsWith('503 ')
+  );
+}
+
+/**
+ * Map runtime errors to clean, plain-language artist copy.
+ * Never exposes HTTP status codes, internal URLs, or stack traces.
+ */
+export function formatUserError(
+  err: unknown,
+  fallback = 'Could not render this shot. Adjust the direction or references and retry.'
+): string {
+  const meta = extractApiErrorMeta(err);
+  if (meta.status === 429) {
+    return 'Render queue is busy right now. Please retry in a moment.';
+  }
+  if (meta.status === 500 || meta.status === 502 || meta.status === 503 || meta.status === 504) {
+    return 'Temporary rendering hiccup. Please retry this shot.';
+  }
+  const low = meta.message.toLowerCase();
+  if (low.includes('econnreset') || low.includes('etimedout') || low.includes('fetch failed') || low.includes('timed out')) {
+    return 'Temporary connection hiccup while rendering. Please retry.';
+  }
+  if (meta.status === 0 && !meta.code && meta.message.length > 0 && meta.message.length <= 180 && !hasInternalLeak(meta.message)) {
+    return meta.message;
+  }
+  return fallback;
+}
+
+export function sanitizeDirectorReason(reason: string | undefined, err: unknown): string {
+  const clean = (reason || '').trim();
+  if (clean.length > 0 && clean.length <= 200 && !hasInternalLeak(clean)) {
+    return clean;
+  }
+  return formatUserError(err);
+}
+
+function isTransientError(err: unknown): boolean {
+  const { status, message } = extractApiErrorMeta(err);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const low = message.toLowerCase();
+  return low.includes('econnreset') || low.includes('etimedout') || low.includes('fetch failed') || low.includes('timed out');
+}
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CancelledError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CancelledError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
