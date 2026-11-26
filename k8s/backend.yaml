@@ -15,9 +15,11 @@ spec:
       labels:
         app: api
     spec:
+      nodeSelector:
+        role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:082b632c707df9ae7f5dfc3cd98d8c9f31fc0e27eb768a41ea869748e8254d11
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:4fd3b8b41fe0610581cffd4a91ace43061c55dc0509332411bd8ea0945f2f064
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -38,6 +40,8 @@ spec:
               value: "http://acestep-sft-service:8001"
             - name: ACESTEP_BASE_API_URL
               value: "http://acestep-base-service:8001"
+            - name: VIDEO_API_URL
+              value: "http://10.128.0.97"
             - name: ACESTEP_TRAINING_URL
               valueFrom:
                 secretKeyRef:
@@ -208,8 +212,8 @@ spec:
               cpu: 250m
               memory: 512Mi
             limits:
-              cpu: "2"
-              memory: 2Gi
+              cpu: "8"
+              memory: 4Gi
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -264,6 +268,7 @@ metadata:
     app: api
   annotations:
     cloud.google.com/neg: '{"ingress":true}'
+    cloud.google.com/backend-config: '{"default":"api-backendconfig"}'
 spec:
   type: LoadBalancer
   selector:
