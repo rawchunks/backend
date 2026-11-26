@@ -892,3 +892,388 @@ class BurstScaler:
             except Exception as exc:
                 logger.warning("burst-scaler sync failed: %s", exc)
                 self._last_replicas = None
+
+
+burst_scaler = BurstScaler()
+
+
+def _forward_headers(authorization: str | None) -> dict[str, str]:
+    headers = {"Content-Type": "application/json", "X-Internal-Direct": "1"}
+    if authorization:
+        headers["Authorization"] = authorization
+    return headers
+
+
+def _fanout_burst_cancel(
+    payload: dict[str, Any],
+    authorization: str | None = None,
+    target_ip: str | None = None,
+) -> None:
+    if WORKER_ROLE != "all":
+        return
+    ips = [target_ip] if target_ip else fleet_dispatcher.discover_burst_ips()
+    if not ips:
+        return
+    headers = _forward_headers(authorization or (f"Bearer {API_KEY}" if API_KEY else None))
+
+    def _hit(ip: str) -> None:
+        try:
+            with httpx.Client(timeout=httpx.Timeout(connect=1.5, read=2.5, write=2.0, pool=2.0)) as cli:
+                cli.post(f"http://{ip}:{BURST_PORT}/cancel", json=payload, headers=headers)
+        except Exception:
+            pass
+
+    for ip in ips:
+        threading.Thread(target=_hit, args=(ip,), daemon=True).start()
+
+
+class Engine:
+    """Blackwell multi-GPU (`MGPUController` SP2+) & single-GPU (`SingleGpuRunner`) orchestrator:
+    - Single-copy GPU-resident Distilled LTX-2.5 22B backbone (`nvfp4` 18.7 GB / `fp8` / `bf16`) with
+      clean & LoRA weights pinned in CPU host RAM (~52+ GB free VRAM on Anchor, ~78+ GB free on Burst).
+    - Permanently GPU-resident Gemma 4 12B + EmbeddingsProcessor on Anchor (`~40ms` `/encode`, zero PCIe thrash,
+      eliminates the double-load VRAM leak that previously trapped 51+ GB of CUDA allocator segments).
+    - Startup Distilled + CudaGraph + DiffVAE `COMBINED_COMPILE` + PyTorch 2.13 Mega-Cache warmup BEFORE `/ready=200`.
+    """
+
+    def __init__(self) -> None:
+        self.init_lock = threading.Lock()
+        self.render_lock = threading.Lock()
+        self.encode_lock = threading.Lock()
+        self.gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        self.encode_device = (
+            torch.device("cuda", self.gpu_count - 1) if self.gpu_count >= 1 else torch.device("cpu")
+        )
+        self.dtype = torch.bfloat16
+        self.te_registry: ModelRegistry | None = None
+        self.prompt_encoder: PromptEncoder | None = None
+        self._gpu_text_encoder: Any = None
+        self._gpu_embeddings_processor: Any = None
+        self.mgpu: MGPUController | None = None
+        self.single_runner: SingleGpuRunner | None = None
+        self._vae_queue: Any = None
+        self.neg_embeds_b64: str | None = None
+        self.base_loaded = False
+        self.warmed = False
+        self.load_ms: int | None = None
+
+    def _ensure_lora(self, lora_key: str) -> Path:
+        rel = LORA_RELS.get(lora_key)
+        dest = LORAS.get(lora_key)
+        if not rel or not dest:
+            raise RuntimeError(f"Unknown IC-LoRA '{lora_key}'")
+        return gcs_fetcher.ensure_file(rel, dest)
+
+    def _fetch_anchor_negative_embed(self) -> str | None:
+        if not ANCHOR_INTERNAL_URL:
+            return None
+        headers = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+        for attempt in range(5):
+            try:
+                resp = httpx.get(f"{ANCHOR_INTERNAL_URL}/negative-embed", headers=headers, timeout=5.0)
+                if resp.status_code == 200:
+                    val = resp.json().get("neg_prompt_embeds_b64")
+                    if isinstance(val, str) and val:
+                        return val
+            except Exception as exc:
+                logger.warning("burst negative-embed fetch attempt %d failed: %s", attempt + 1, exc)
+            time.sleep(0.5)
+        return None
+
+    def _bg_prefetch_secondary(self) -> None:
+        try:
+            gcs_fetcher.ensure_file(REL_CONV_VAE, CONV_VAE_PATH)
+            logger.info("background secondary weights ready (conv_vae)")
+        except Exception:
+            logger.warning("background secondary weight prefetch failed", exc_info=True)
+
+    def _ensure_base_loaded(self) -> None:
+        if self.base_loaded:
+            return
+        with self.init_lock:
+            if self.base_loaded:
+                return
+            t0 = time.monotonic()
+
+            # Phase 1: Parallel GCS gRPC downloads of required weights (~23.7 GB on burst NVFP4, +24.5 GB Gemma on Anchor)
+            primary_rel = REL_TRANSFORMER_DISTILLED_NVFP4 if LTX_PRECISION == "nvfp4" else REL_TRANSFORMER_DISTILLED
+            primary_dst = DISTILLED_NVFP4_PATH if LTX_PRECISION == "nvfp4" else DISTILLED_TRANSFORMER_PATH
+            required_files: list[tuple[str, Path]] = [
+                (REL_DIFF_VAE, DIFF_VAE_PATH),
+                (REL_AUDIO_VAE, AUDIO_VAE_PATH),
+                (REL_SPATIAL_UPSAMPLER, SPATIAL_UPSAMPLER_PATH),
+                (REL_DURATION_HEAD, DURATION_HEAD_PATH),
+                (primary_rel, primary_dst),
+                (LORA_RELS["msr"], LORAS["msr"]),
+            ]
+            if WORKER_ROLE == "all":
+                required_files.append((REL_TEXT_ENCODER, TEXT_ENCODER_PATH))
+
+            with ThreadPoolExecutor(max_workers=min(7, len(required_files) + 1)) as pool:
+                futs = [pool.submit(gcs_fetcher.ensure_file, rel, dst) for rel, dst in required_files]
+                mc_fut = (
+                    pool.submit(gcs_fetcher.ensure_file, MEGACACHE_REL, MEGACACHE_LOCAL_PATH)
+                    if MEGACACHE_REL
+                    else None
+                )
+                for fut in as_completed(futs):
+                    fut.result()
+                if mc_fut is not None:
+                    try:
+                        mc_fut.result()
+                        os.environ["LTX_MEGACACHE_PATH"] = str(MEGACACHE_LOCAL_PATH)
+                    except Exception as exc:
+                        logger.info("optional sm_120 megacache not fetched (%s): %s", MEGACACHE_REL, exc)
+
+            split_msr_visual_safetensors(LORAS["msr"], MSR_VISUAL_PATH)
+
+            # Phase 2 (Anchor ONLY): Load Gemma 4 12B + EmbeddingsProcessor ONCE permanently GPU-resident (~26 GB VRAM)
+            # Zero double-load leak, zero PCIe reload thrashing -> ~40ms /encode latency!
+            if WORKER_ROLE == "all":
+                t_te = time.monotonic()
+                self.te_registry = ModelRegistry(
+                    cache_models=True,
+                    cache_metadata=True,
+                    placement_policy=RetentionPolicy(clean=NO_RETENTION, active=NO_RETENTION, lora=NO_RETENTION),
+                )
+                paths = ModelPaths.from_split(
+                    transformer_path=str(primary_dst),
+                    text_encoder_path=str(TEXT_ENCODER_PATH),
+                    video_vae_path=str(DIFF_VAE_PATH),
+                    audio_vae_path=str(AUDIO_VAE_PATH),
+                    duration_head_path=str(DURATION_HEAD_PATH) if DURATION_HEAD_PATH.exists() else None,
+                )
+                self.prompt_encoder = PromptEncoder(
+                    paths,
+                    self.dtype,
+                    self.encode_device,
+                    registry=self.te_registry,
+                    offload_mode=OffloadMode.NONE,
+                    alloc_trim_strategy=AllocatorTrimStrategy.DEFER,
+                )
+                self._gpu_text_encoder = self.prompt_encoder._build_text_encoder()
+                self._gpu_embeddings_processor = self.prompt_encoder._build_embeddings_processor()
+                _punch_safetensors_weights(
+                    TEXT_ENCODER_PATH,
+                    keep_key=lambda k: (
+                        k == "tokenizer_json"
+                        or k.startswith("hf_asset__")
+                        or k.startswith("text_embedding_projection.")
+                        or k.startswith("model.diffusion_model.")
+                    ),
+                )
+                with torch.inference_mode():
+                    raw_neg = self._gpu_text_encoder.encode([DEFAULT_NEGATIVE_PROMPT])
+                    neg_ctx = self._gpu_embeddings_processor.process_hidden_states(*raw_neg[0])
+                    self.neg_embeds_b64 = _encode_embeds_b64(neg_ctx.video_encoding, neg_ctx.audio_encoding)
+                    del raw_neg, neg_ctx
+                _release_cuda_cache()
+                free_b, total_b = torch.cuda.mem_get_info(self.encode_device)
+                logger.info(
+                    "gemma4 GPU-resident + DEFAULT_NEGATIVE_PROMPT ready in %.2fs (vram=%.2f/%.2f GB)",
+                    time.monotonic() - t_te,
+                    (total_b - free_b) / 1e9,
+                    total_b / 1e9,
+                )
+            else:
+                self.neg_embeds_b64 = self._fetch_anchor_negative_embed()
+
+            # Phase 3: Launch GPU-resident Distilled Blackwell inference fleet (2+ GPUs -> SP, 1 GPU -> SingleGpuRunner)
+            setup_kwargs: dict[str, Any] = {
+                "models_dir": str(MODELS_DIR),
+                "dev_path": str(DEV_TRANSFORMER_PATH),
+                "distilled_path": str(DISTILLED_TRANSFORMER_PATH),
+                "distilled_nvfp4_path": str(DISTILLED_NVFP4_PATH),
+                "diff_vae_path": str(DIFF_VAE_PATH),
+                "conv_vae_path": str(CONV_VAE_PATH),
+                "audio_vae_path": str(AUDIO_VAE_PATH),
+                "spatial_upsampler_path": str(SPATIAL_UPSAMPLER_PATH),
+                "duration_head_path": str(DURATION_HEAD_PATH),
+                "lora_paths": {k: str(v) for k, v in LORAS.items()},
+                "msr_visual_path": str(MSR_VISUAL_PATH),
+                "msr_raw_path": str(LORAS["msr"]),
+                "precision": LTX_PRECISION,
+                "compile_backend": COMPILE_BACKEND,
+                "use_cudagraph": USE_CUDAGRAPH,
+                "diffvae_mode": DIFFVAE_MODE_RAW,
+                "cancel_flag_path": CANCEL_FLAG_PATH,
+                "neg_embeds_b64": self.neg_embeds_b64,
+            }
+
+            if self.gpu_count >= 2:
+                spawn_ctx = torch.multiprocessing.get_context("spawn")
+                self._vae_queue = spawn_ctx.SimpleQueue()
+                setup_kwargs["vae_queue"] = self._vae_queue
+                self.mgpu = MGPUController(LtxSpRunner, num_gpus=self.gpu_count, cpu_threads_per_rank=8)
+                self.mgpu.start(timeout=timedelta(seconds=300), **setup_kwargs)
+            else:
+                self.single_runner = SingleGpuRunner(**setup_kwargs)
+
+            self.base_loaded = True
+            self.warmed = True
+            self.load_ms = int((time.monotonic() - t0) * 1000)
+            logger.info(
+                "LTX-2.5 worker[%s] READY in %.2fs (gpus=%d, mode=%s, precision=%s, backend=%s, cudagraph=%s, diffvae=%s)",
+                WORKER_ROLE,
+                self.load_ms / 1000.0,
+                self.gpu_count,
+                f"sp{self.gpu_count}" if self.gpu_count >= 2 else "single",
+                LTX_PRECISION,
+                COMPILE_BACKEND,
+                USE_CUDAGRAPH,
+                DIFFVAE_MODE_RAW,
+            )
+            threading.Thread(target=self._bg_prefetch_secondary, name="ltx-secondary-fetch", daemon=True).start()
+
+    @torch.inference_mode()
+    def encode_prompts(self, prompts: list[str]) -> list[str]:
+        self._ensure_base_loaded()
+        if self._gpu_text_encoder is None or self._gpu_embeddings_processor is None:
+            raise HTTPException(status_code=400, detail="POST /encode is only available on WORKER_ROLE=all")
+        if not prompts:
+            return []
+
+        def _run_resident() -> list[str]:
+            results: list[str] = []
+            for start in range(0, len(prompts), ENCODE_MICRO_BATCH):
+                batch = prompts[start : start + ENCODE_MICRO_BATCH]
+                raw_outputs = self._gpu_text_encoder.encode(batch)
+                for hs, mask in raw_outputs:
+                    item = self._gpu_embeddings_processor.process_hidden_states(hs, mask)
+                    results.append(_encode_embeds_b64(item.video_encoding, item.audio_encoding))
+                    del item
+                del raw_outputs
+            return results
+
+        # Gemma 4 is already GPU-resident (~26 GB); serialize with render_lock on 1-GPU so peak DiffVAE
+        # activations never contend with Gemma 4 attention buffers.
+        with self.encode_lock:
+            if self.gpu_count <= 1:
+                with self.render_lock:
+                    return _run_resident()
+            return _run_resident()
+
+    def ensure_job_weights(
+        self,
+        *,
+        needs_hq_dev: bool = False,
+        needs_conv_vae: bool = False,
+        lora_key: str | None = None,
+    ) -> None:
+        if needs_conv_vae:
+            gcs_fetcher.ensure_file(REL_CONV_VAE, CONV_VAE_PATH)
+        if needs_hq_dev:
+            gcs_fetcher.ensure_file(REL_TRANSFORMER_DEV, DEV_TRANSFORMER_PATH)
+            self._ensure_lora("distilled")
+        if lora_key:
+            self._ensure_lora(lora_key)
+
+    def run_stream_job(
+        self,
+        *,
+        kind: str,
+        job: dict[str, Any],
+        request_id: str,
+        job_id: str | None,
+        song_id: str | None,
+        cancel_event: threading.Event,
+    ) -> Iterator[dict[str, Any]]:
+        self._ensure_base_loaded()
+        with self.render_lock:
+            if not cancellation_registry.set_active_local(request_id, job_id, song_id, cancel_event):
+                raise HTTPException(status_code=499, detail="Render cancelled")
+            try:
+                if self.mgpu is not None:
+                    stream = self.mgpu.stream(kind=kind, job=job)
+                    try:
+                        for item in stream:
+                            if item is not None:
+                                yield item
+                    except SymmetricRunnerError as exc:
+                        if "cancelled" in str(exc).lower():
+                            logger.info("mgpu job cancelled cleanly: req=%s", request_id)
+                            raise HTTPException(status_code=499, detail="Render cancelled") from exc
+                        raise
+                    finally:
+                        stream.drain()
+                else:
+                    assert self.single_runner is not None
+                    try:
+                        for item in self.single_runner.stream(kind=kind, job=job):
+                            yield item
+                    except GenerationCancelledError as exc:
+                        logger.info("single-gpu job cancelled cleanly: req=%s", request_id)
+                        raise HTTPException(status_code=499, detail="Render cancelled") from exc
+            finally:
+                cancellation_registry.clear_active_local(request_id)
+
+    def warm(self, hold_ms: int = 0) -> dict[str, object]:
+        t0 = time.monotonic()
+        self._ensure_base_loaded()
+        if hold_ms > 0:
+            time.sleep(min(30.0, hold_ms / 1000.0))
+        return {
+            "ok": True,
+            "role": WORKER_ROLE,
+            "warmed": self.warmed,
+            "gpus": self.gpu_count,
+            "mode": f"sp{self.gpu_count}" if self.gpu_count >= 2 else "single",
+            "compile_backend": COMPILE_BACKEND,
+            "cudagraph": USE_CUDAGRAPH,
+            "diffvae": DIFFVAE_MODE_RAW,
+            "load_ms": self.load_ms,
+            "elapsed_ms": int((time.monotonic() - t0) * 1000),
+        }
+
+    def shutdown(self) -> None:
+        if self.mgpu is not None:
+            try:
+                self.mgpu.shutdown()
+            except Exception:
+                pass
+        cancel_flag.close()
+
+
+engine = Engine()
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        if not draining_event.is_set():
+            draining_event.set()
+            logger.info("SIGTERM received on worker[%s] -> /ready=503 draining active shot", WORKER_ROLE)
+
+    try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        def _chained_sigterm(signum: int, frame: Any) -> None:
+            _on_sigterm(signum, frame)
+            if callable(prev_sigterm):
+                prev_sigterm(signum, frame)
+        signal.signal(signal.SIGTERM, _chained_sigterm)
+    except Exception:
+        pass
+
+    def _bg_preload() -> None:
+        try:
+            engine.warm()
+        except Exception:
+            logger.exception("background preload failed")
+
+    def _bg_scaler() -> None:
+        while True:
+            time.sleep(10.0)
+            try:
+                fleet_dispatcher.reap_stale_burst_ips()
+                desired, _ = demand_tracker.snapshot()
+                burst_scaler.sync(desired, fleet_dispatcher.burst_in_flight())
+            except Exception:
+                logger.exception("burst scaler tick failed")
+
+    threading.Thread(target=_bg_preload, name="ltx-preload", daemon=True).start()
+    if burst_scaler.enabled():
+        threading.Thread(target=_bg_scaler, name="burst-scaler", daemon=True).start()
+    try:
+        yield
+    finally:
+        engine.shutdown()
