@@ -1277,3 +1277,285 @@ async def _lifespan(_app: FastAPI):
         yield
     finally:
         engine.shutdown()
+
+
+app = FastAPI(title="Rawchunks LTX-2.5 Blackwell Video Worker", lifespan=_lifespan)
+
+
+def _materialize_input(tmp: Path, name: str, url: str | None, b64: str | None) -> Path | None:
+    if b64:
+        p = tmp / name
+        p.write_bytes(base64.b64decode(b64))
+        return p
+    if url:
+        p = tmp / name
+        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            p.write_bytes(resp.content)
+        return p
+    return None
+
+
+def _pad_audio_to_duration(src: Path, dest: Path, target_sec: float) -> Path:
+    pad_dur = f"{target_sec + 0.25:.3f}"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-af",
+            f"apad=whole_dur={pad_dur}",
+            "-t",
+            pad_dur,
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(dest),
+        ],
+        check=True,
+        timeout=30,
+    )
+    return dest
+
+
+def _prepare_mask_video(src: Path, dest: Path, width: int, height: int, num_frames: int, fps: float) -> Path:
+    suffix = src.suffix.lower()
+    is_image = suffix in {".png", ".jpg", ".jpeg", ".webp"}
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if is_image:
+        cmd += ["-loop", "1", "-framerate", str(fps), "-i", str(src)]
+    else:
+        cmd += ["-i", str(src)]
+    cmd += [
+        "-vf",
+        f"scale={width}:{height}:flags=bilinear,format=gray,format=yuv420p",
+        "-frames:v",
+        str(num_frames),
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "12",
+        "-an",
+        str(dest),
+    ]
+    subprocess.run(cmd, check=True, timeout=30)
+    return dest
+
+
+def _prepare_source_video(src: Path, dest: Path, width: int, height: int, num_frames: int, fps: float) -> Path:
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(src),
+            "-vf",
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps={fps},format=yuv420p",
+            "-frames:v",
+            str(num_frames),
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p4",
+            "-rc",
+            "vbr",
+            "-cq",
+            "14",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            str(dest),
+        ],
+        check=True,
+        timeout=60,
+    )
+    return dest
+
+
+def _resolve_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | None:
+    if embeds_b64:
+        return embeds_b64
+    cached = embed_cache.get(embed_id)
+    if cached:
+        return cached
+    if prompt:
+        return embed_cache.get(embed_cache.key_for_prompt(prompt))
+    return None
+
+
+def _ensure_prompt_embed_b64(
+    embeds_b64: str | None, embed_id: str | None, prompt: str | None
+) -> str:
+    resolved = _resolve_embed_b64(embeds_b64, embed_id, prompt)
+    if resolved:
+        return resolved
+    if not prompt or not prompt.strip():
+        raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
+    if WORKER_ROLE != "all":
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
+    enc = engine.encode_prompts([prompt])[0]
+    embed_cache.put_keyed([(embed_cache.key_for_prompt(prompt), enc)])
+    return enc
+
+
+def _materialize_ref_guides(
+    tmp: Path,
+    prefix: str,
+    guides: Sequence[RefGuide],
+    shared_refs: dict[str, Path] | None = None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for idx, g in enumerate(guides[:4]):
+        p: Path | None = None
+        if g.ref_id and shared_refs and g.ref_id in shared_refs:
+            p = shared_refs[g.ref_id]
+        else:
+            p = _materialize_input(tmp, f"{prefix}_ref_{idx}.jpg", g.image_url, g.image_b64)
+        if p is not None:
+            out.append({"path": str(p), "strength": float(g.strength), "role": g.role})
+    return out
+
+
+class DemandRequest(BaseModel):
+    job_id: str = Field(..., min_length=1, max_length=128)
+    desired: int = Field(0, ge=0, le=32)
+    ttl_sec: float = Field(240.0, ge=15.0, le=900.0)
+
+
+class CancelRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+    all: bool = False
+
+
+class EncodeRequest(BaseModel):
+    prompts: list[str] = Field(..., min_length=1, max_length=96)
+    inline: bool = False
+
+
+class RefGuide(BaseModel):
+    ref_id: str | None = Field(default=None, max_length=64)
+    image_url: str | None = None
+    image_b64: str | None = None
+    role: Literal["character", "world", "style", "prop"] | None = None
+    strength: float = Field(0.65, ge=0.1, le=1.0)
+
+
+class GenerateRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+    prompt: str | None = Field(default=None, max_length=6000)
+    prompt_embed_id: str | None = None
+    prompt_embeds_b64: str | None = None
+    neg_prompt_embeds_b64: str | None = None
+    tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    sampler: Literal["euler_ancestral", "ge_euler", "res_2s"] | None = None
+    num_steps: int | None = Field(default=None, ge=6, le=32)
+    hq_dev: bool = False
+    lip_sync: bool = False
+    num_frames: int = Field(121, ge=49, le=361)
+    fps: float = Field(24.0, ge=24.0, le=50.0)
+    seed: int | None = None
+    start_image_url: str | None = None
+    start_image_b64: str | None = None
+    start_strength: float = Field(0.85, ge=0.1, le=1.0)
+    end_image_url: str | None = None
+    end_image_b64: str | None = None
+    end_frame_idx: int | None = None
+    end_strength: float = Field(0.75, ge=0.1, le=1.0)
+    ref_guides: list[RefGuide] = Field(default_factory=list, max_length=4)
+    carry_video_b64: str | None = None
+    carry_frames: int = Field(17, ge=0, le=33)
+    audio_url: str | None = None
+    audio_b64: str | None = None
+    audio_start_sec: float = 0.0
+    use_generated_keyframes: bool = False
+
+
+class StanzaShotSpec(BaseModel):
+    shot_id: str = Field(..., min_length=1, max_length=64)
+    prompt: str | None = Field(default=None, max_length=6000)
+    prompt_embed_id: str | None = None
+    prompt_embeds_b64: str | None = None
+    num_frames: int = Field(121, ge=49, le=361)
+    exact_cut_frame_idx: int | None = None
+    seed: int | None = None
+    sampler: Literal["euler_ancestral", "ge_euler", "res_2s"] | None = None
+    num_steps: int | None = Field(default=None, ge=6, le=32)
+    hq_dev: bool = False
+    lip_sync: bool = False
+    carry_from_prev: bool = False
+    carry_frames: int = Field(17, ge=0, le=33)
+    start_image_url: str | None = None
+    start_image_b64: str | None = None
+    start_strength: float = Field(0.85, ge=0.1, le=1.0)
+    end_image_url: str | None = None
+    end_image_b64: str | None = None
+    end_frame_idx: int | None = None
+    end_strength: float = Field(0.75, ge=0.1, le=1.0)
+    ref_guides: list[RefGuide] = Field(default_factory=list, max_length=4)
+    audio_url: str | None = None
+    audio_b64: str | None = None
+    audio_start_sec: float = 0.0
+    use_generated_keyframes: bool = False
+
+
+class StanzaRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+    tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    fps: float = Field(24.0, ge=24.0, le=50.0)
+    neg_prompt_embeds_b64: str | None = None
+    ref_images_b64: dict[str, str] = Field(default_factory=dict)
+    shots: list[StanzaShotSpec] = Field(..., min_length=1, max_length=24)
+
+
+class EditRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+    edit_kind: Literal["retake", "inpaint", "clean_plate", "day_to_night", "refine"] = "retake"
+    video_url: str
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    prompt_embeds_b64: str | None = None
+    tier: Literal["draft", "standard", "hd"] = "standard"
+    seed: int | None = None
+    start_time: float | None = None
+    end_time: float | None = None
+    regenerate_audio: bool = False
+    mask_url: str | None = None
+    mask_b64: str | None = None
+    audio_url: str | None = None
+    audio_b64: str | None = None
+    conditioning_strength: float = Field(1.0, ge=0.0, le=1.0)
+
+
+class UpscaleRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+    video_url: str
+    prompt: str | None = Field(default=None, max_length=3000)
+    prompt_embed_id: str | None = None
+    prompt_embeds_b64: str | None = None
+    target: Literal["1080p", "4k"] = "1080p"
+    seed: int | None = None
