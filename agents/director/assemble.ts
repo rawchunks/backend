@@ -907,3 +907,72 @@ export async function assemblePreview(
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
+
+/**
+ * Promote an approved preview MP4 from R2 `versions` to immutable R2 `songs`
+ * and persist `songs.video` in Neon Postgres.
+ */
+export async function commitPreviewToSong(wip: Wip): Promise<{ video: string }> {
+  if (!wip.previewKey || !wip.previewUrl) {
+    throw new Error('No preview video is ready to save');
+  }
+  const song = await getSongById(wip.songId);
+  if (!song) {
+    throw new Error('Song not found');
+  }
+
+  const { buffer } = await readFromR2('versions', wip.previewKey);
+  const destKey = `videos/${wip.songId}/${randomUUID()}.mp4`;
+  const video = await uploadToR2(
+    'songs',
+    destKey,
+    buffer,
+    'video/mp4',
+    'public, max-age=31536000, immutable'
+  );
+
+  const previous = song.video ? parseR2Url(song.video) : null;
+  await updateSong(wip.songId, { video });
+  await invalidateMarketSongCache().catch(() => {});
+
+  if (previous && previous.bucket === 'songs' && previous.key !== destKey) {
+    void deleteFromR2('songs', previous.key).catch(() => {});
+  }
+
+  return { video };
+}
+
+export async function removeSavedVideo(songId: string): Promise<void> {
+  const song = await getSongById(songId);
+  if (!song) throw new Error('Song not found');
+  const existing = song.video ? parseR2Url(song.video) : null;
+  await updateSong(songId, { video: null });
+  await invalidateMarketSongCache().catch(() => {});
+  if (existing && existing.bucket === 'songs') {
+    void deleteFromR2('songs', existing.key).catch(() => {});
+  }
+}
+
+export async function cleanupWipObjects(wip: Wip | null): Promise<void> {
+  if (!wip) return;
+  const keys = new Set<string>();
+  if (wip.previewKey) keys.add(wip.previewKey);
+  if (wip.plan) {
+    for (const a of wip.plan.bible.assets) {
+      if (a.key) keys.add(a.key);
+    }
+    for (const sec of wip.plan.sections) {
+      for (const sh of sec.shots) {
+        if (sh.startFrame?.key) keys.add(sh.startFrame.key);
+        if (sh.endFrame?.key) keys.add(sh.endFrame.key);
+        if (sh.clipKey) keys.add(sh.clipKey);
+        if (Array.isArray(sh.takes)) {
+          for (const tk of sh.takes) {
+            if (tk.key) keys.add(tk.key);
+          }
+        }
+      }
+    }
+  }
+  await Promise.allSettled(Array.from(keys).map((k) => deleteFromR2('versions', k)));
+}
