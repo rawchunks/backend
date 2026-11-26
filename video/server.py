@@ -418,3 +418,143 @@ class _GcsFetcher:
                 (total_size / 1e6) / elapsed,
             )
             return dest
+
+
+gcs_fetcher = _GcsFetcher()
+
+
+def _check_auth(authorization: str | None) -> None:
+    if not API_KEY:
+        return
+    expected = f"Bearer {API_KEY}"
+    if not authorization or not hmac.compare_digest(authorization.strip(), expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def _encode_embeds_b64(video_encoding: torch.Tensor, audio_encoding: torch.Tensor) -> str:
+    raw = safetensors_save(
+        {
+            "video_encoding": video_encoding.detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
+            "audio_encoding": audio_encoding.detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
+        }
+    )
+    return base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
+
+
+def _validate_fps(fps: float) -> float:
+    rounded = float(round(fps))
+    if rounded not in ALLOWED_FPS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported fps={fps}; allowed values are {sorted(ALLOWED_FPS)}.",
+        )
+    return rounded
+
+
+class CancellationRegistry:
+    """Thread-safe cooperative cancellation hub coordinating queued waiters, active local GPU ranks
+    via `/dev/shm` mmap flag, and Anchor -> Burst VPC cancel fan-out (<1s GPU release)."""
+
+    def __init__(self, flag: _CancelFlag) -> None:
+        self._lock = threading.Lock()
+        self._flag = flag
+        self._entries: dict[str, tuple[str | None, str | None, threading.Event]] = {}
+        self._active_meta: tuple[str, str | None, str | None] | None = None
+
+    def register(
+        self,
+        request_id: str,
+        job_id: str | None = None,
+        song_id: str | None = None,
+    ) -> threading.Event:
+        ev = threading.Event()
+        with self._lock:
+            self._entries[request_id] = (job_id, song_id, ev)
+        return ev
+
+    def unregister(self, request_id: str) -> None:
+        with self._lock:
+            self._entries.pop(request_id, None)
+
+    def set_active_local(
+        self,
+        request_id: str,
+        job_id: str | None,
+        song_id: str | None,
+        ev: threading.Event,
+    ) -> bool:
+        """Bind the currently executing local GPU job to the shared mmap flag; returns False if already cancelled."""
+        with self._lock:
+            if ev.is_set():
+                return False
+            self._flag.clear()
+            self._active_meta = (request_id, job_id, song_id)
+            return True
+
+    def clear_active_local(self, request_id: str) -> None:
+        with self._lock:
+            if self._active_meta and self._active_meta[0] == request_id:
+                self._active_meta = None
+                self._flag.clear()
+
+    @staticmethod
+    def _matches(
+        entry_req: str,
+        entry_job: str | None,
+        entry_song: str | None,
+        *,
+        request_id: str | None,
+        job_id: str | None,
+        song_id: str | None,
+        all_jobs: bool,
+    ) -> bool:
+        if all_jobs:
+            return True
+        if request_id and entry_req == request_id:
+            return True
+        if job_id and entry_job and (entry_job == job_id or entry_job.startswith(job_id + ":")):
+            return True
+        if song_id and (
+            entry_song == song_id
+            or (entry_job and (entry_job == song_id or entry_job.startswith(song_id + ":")))
+            or entry_req.startswith(song_id + ":")
+        ):
+            return True
+        return False
+
+    def cancel(
+        self,
+        *,
+        request_id: str | None = None,
+        job_id: str | None = None,
+        song_id: str | None = None,
+        all_jobs: bool = False,
+    ) -> int:
+        matched = 0
+        with self._lock:
+            for req_id, (j_id, s_id, ev) in list(self._entries.items()):
+                if self._matches(
+                    req_id,
+                    j_id,
+                    s_id,
+                    request_id=request_id,
+                    job_id=job_id,
+                    song_id=song_id,
+                    all_jobs=all_jobs,
+                ):
+                    ev.set()
+                    matched += 1
+            if self._active_meta is not None:
+                a_req, a_job, a_song = self._active_meta
+                if self._matches(
+                    a_req,
+                    a_job,
+                    a_song,
+                    request_id=request_id,
+                    job_id=job_id,
+                    song_id=song_id,
+                    all_jobs=all_jobs,
+                ):
+                    self._flag.set()
+                    matched = max(matched, 1)
+        return matched
