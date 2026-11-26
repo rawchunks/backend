@@ -2129,3 +2129,262 @@ async def generate_stanza(
             cancellation_registry.unregister(req_id)
 
     return StreamingResponse(_async_stream(), media_type="application/x-ndjson")
+
+
+def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threading.Event) -> Response:
+    engine._ensure_base_loaded()
+    t0 = time.monotonic()
+    seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
+    width, height = TIER_DIMENSIONS[req.tier]
+    engine.ensure_job_weights(
+        needs_conv_vae=(req.tier == "draft"),
+        lora_key=None if req.edit_kind == "retake" else req.edit_kind,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ltx-edit-") as td:
+        tmp = Path(td)
+        src_raw = _materialize_input(tmp, "source.mp4", req.video_url, None)
+        if not src_raw:
+            raise HTTPException(status_code=400, detail="Missing source video")
+
+        meta = get_videostream_metadata(str(src_raw))
+        fps = float(meta.fps or 24.0)
+        if round(fps) not in ALLOWED_FPS:
+            fps = 24.0
+        num_frames = snap_frames_to_grid(max(49, min(361, int(meta.frames or 121))))
+        clip_sec = num_frames / fps
+        out_path = tmp / "edited.mp4"
+        prompt_emb = _ensure_prompt_embed_b64(req.prompt_embeds_b64, None, req.prompt)
+
+        job_spec: dict[str, Any] = {
+            "edit_kind": req.edit_kind,
+            "tier": req.tier,
+            "num_frames": num_frames,
+            "fps": fps,
+            "seed": seed,
+            "prompt": req.prompt,
+            "prompt_embeds_b64": prompt_emb,
+            "src_raw": str(src_raw),
+            "out_path": str(out_path),
+            "regenerate_audio": req.regenerate_audio,
+            "conditioning_strength": req.conditioning_strength,
+        }
+
+        if req.edit_kind == "retake":
+            grid_step = 8.0 / fps
+            min_context = min(1.0, max(grid_step * 2, clip_sec * 0.25))
+            st = max(0.0, float(req.start_time if req.start_time is not None else min_context))
+            et = float(req.end_time if req.end_time is not None else clip_sec)
+            if st < min_context and et > clip_sec - min_context:
+                st = min_context
+            st = round(st / grid_step) * grid_step
+            et = round(max(st + grid_step * 2, min(clip_sec, et)) / grid_step) * grid_step
+            et = min(clip_sec, max(st + grid_step, et))
+            job_spec["start_time"] = st
+            job_spec["end_time"] = et
+        else:
+            norm_src = _prepare_source_video(src_raw, tmp / "norm.mp4", width, height, num_frames, fps)
+            job_spec["norm_src"] = str(norm_src)
+            raw_audio = _materialize_input(tmp, "audio.bin", req.audio_url, req.audio_b64)
+            audio_path: Path | None = None
+            if raw_audio is not None:
+                audio_path = _pad_audio_to_duration(raw_audio, tmp / "audio_padded.wav", clip_sec)
+            else:
+                audio_probe = subprocess.run(
+                    ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(norm_src)],
+                    capture_output=True,
+                    text=True,
+                )
+                if "audio" in audio_probe.stdout:
+                    audio_path = _pad_audio_to_duration(norm_src, tmp / "src_audio.wav", clip_sec)
+            job_spec["audio_path"] = str(audio_path) if audio_path else None
+
+            if req.edit_kind == "inpaint":
+                mask_src = _materialize_input(tmp, "mask.png", req.mask_url, req.mask_b64)
+                if not mask_src:
+                    raise HTTPException(status_code=400, detail="Inpaint edit requires mask_url or mask_b64")
+                mask_mp4 = _prepare_mask_video(mask_src, tmp / "mask.mp4", width // 2, height // 2, num_frames, fps)
+                job_spec["mask_mp4"] = str(mask_mp4)
+
+        for _ in engine.run_stream_job(
+            kind="edit",
+            job=job_spec,
+            request_id=request_id,
+            job_id=req.job_id,
+            song_id=req.song_id,
+            cancel_event=cancel_event,
+        ):
+            pass
+
+        mp4 = out_path.read_bytes()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info("edit kind=%s tier=%s elapsed=%dms bytes=%d", req.edit_kind, req.tier, elapsed_ms, len(mp4))
+        return Response(
+            content=mp4,
+            media_type="video/mp4",
+            headers={
+                "X-Render-Ms": str(elapsed_ms),
+                "X-Seed": str(seed),
+                "X-Frames": str(num_frames),
+                "X-Resolution": f"{width}x{height}",
+            },
+        )
+
+
+@app.post("/edit")
+async def edit_clip(
+    request: Request,
+    req: EditRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> Response:
+    _check_auth(authorization)
+    req_id = req.request_id or f"edit-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req.job_id, req.song_id)
+    done_ev = asyncio.Event()
+    assigned_burst_ip: list[str | None] = [None]
+    watcher = asyncio.create_task(_watch_disconnect(request, req_id, done_ev, assigned_burst_ip, authorization))
+
+    def _run_sync() -> Response:
+        if WORKER_ROLE == "all" and BURST_HEADLESS_HOST and x_internal_direct != "1":
+            # Interactive single-shot redos hit warm Anchor first, overflowing to Burst when Anchor is busy.
+            target, ip = fleet_dispatcher.acquire(prefer_burst=False, cancel_event=cancel_ev)
+            try:
+                if target == "burst" and ip:
+                    assigned_burst_ip[0] = ip
+                    payload = req.model_dump()
+                    payload["request_id"] = req_id
+                    payload["prompt_embeds_b64"] = _ensure_prompt_embed_b64(req.prompt_embeds_b64, None, req.prompt)
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)) as cli:
+                        resp = cli.post(
+                            f"http://{ip}:{BURST_PORT}/edit",
+                            json=payload,
+                            headers=_forward_headers(authorization),
+                        )
+                    if resp.status_code >= 400:
+                        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+                    return Response(
+                        content=resp.content,
+                        media_type="video/mp4",
+                        headers={
+                            k: v
+                            for k, v in resp.headers.items()
+                            if k.lower() in {"x-render-ms", "x-seed", "x-frames", "x-resolution"}
+                        },
+                    )
+                return _execute_edit_local(req, req_id, cancel_ev)
+            finally:
+                fleet_dispatcher.release(target, ip)
+        return _execute_edit_local(req, req_id, cancel_ev)
+
+    try:
+        return await asyncio.to_thread(_run_sync)
+    finally:
+        done_ev.set()
+        watcher.cancel()
+        cancellation_registry.unregister(req_id)
+
+
+def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: threading.Event) -> Response:
+    engine._ensure_base_loaded()
+    t0 = time.monotonic()
+    seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
+    is_4k = req.target == "4k"
+    width, height = (3840, 2160) if is_4k else (1920, 1080)
+
+    with tempfile.TemporaryDirectory(prefix="ltx-up-") as td:
+        tmp = Path(td)
+        src_raw = _materialize_input(tmp, "source.mp4", req.video_url, None)
+        if not src_raw:
+            raise HTTPException(status_code=400, detail="Missing source video")
+
+        meta = get_videostream_metadata(str(src_raw))
+        fps = float(meta.fps or 24.0)
+        if round(fps) not in ALLOWED_FPS:
+            fps = 24.0
+        out_path = tmp / "upscaled.mp4"
+        done_ev: dict[str, Any] = {}
+
+        for ev in engine.run_stream_job(
+            kind="upscale",
+            job={
+                "target": req.target,
+                "fps": fps,
+                "seed": seed,
+                "src_path": str(src_raw),
+                "out_path": str(out_path),
+            },
+            request_id=request_id,
+            job_id=req.job_id,
+            song_id=req.song_id,
+            cancel_event=cancel_event,
+        ):
+            if ev.get("type") == "done":
+                done_ev = ev
+
+        mp4 = out_path.read_bytes()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        total_frames = int(done_ev.get("frames") or meta.frames or 0)
+        logger.info("upscale[sr] target=%s %dx%d frames=%d elapsed=%dms bytes=%d", req.target, width, height, total_frames, elapsed_ms, len(mp4))
+        return Response(
+            content=mp4,
+            media_type="video/mp4",
+            headers={
+                "X-Render-Ms": str(elapsed_ms),
+                "X-Seed": str(seed),
+                "X-Frames": str(total_frames),
+                "X-Resolution": f"{width}x{height}",
+            },
+        )
+
+
+@app.post("/upscale")
+async def upscale_clip(
+    request: Request,
+    req: UpscaleRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> Response:
+    _check_auth(authorization)
+    req_id = req.request_id or f"up-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req.job_id, req.song_id)
+    done_ev = asyncio.Event()
+    assigned_burst_ip: list[str | None] = [None]
+    watcher = asyncio.create_task(_watch_disconnect(request, req_id, done_ev, assigned_burst_ip, authorization))
+
+    def _run_sync() -> Response:
+        if WORKER_ROLE == "all" and BURST_HEADLESS_HOST and x_internal_direct != "1":
+            target, ip = fleet_dispatcher.acquire(prefer_burst=True, cancel_event=cancel_ev)
+            try:
+                if target == "burst" and ip:
+                    assigned_burst_ip[0] = ip
+                    payload = req.model_dump()
+                    payload["request_id"] = req_id
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=900.0, write=60.0, pool=10.0)) as cli:
+                        resp = cli.post(
+                            f"http://{ip}:{BURST_PORT}/upscale",
+                            json=payload,
+                            headers=_forward_headers(authorization),
+                        )
+                    if resp.status_code >= 400:
+                        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+                    return Response(
+                        content=resp.content,
+                        media_type="video/mp4",
+                        headers={
+                            k: v
+                            for k, v in resp.headers.items()
+                            if k.lower() in {"x-render-ms", "x-seed", "x-frames", "x-resolution"}
+                        },
+                    )
+                return _execute_upscale_local(req, req_id, cancel_ev)
+            finally:
+                fleet_dispatcher.release(target, ip)
+        return _execute_upscale_local(req, req_id, cancel_ev)
+
+    try:
+        return await asyncio.to_thread(_run_sync)
+    finally:
+        done_ev.set()
+        watcher.cancel()
+        cancellation_registry.unregister(req_id)
