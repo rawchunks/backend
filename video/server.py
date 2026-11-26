@@ -1697,3 +1697,435 @@ def encode_batch(req: EncodeRequest, authorization: str | None = Header(default=
     if req.inline:
         out["embeds"] = [embed_cache.get(eid) for eid in embed_ids]
     return out
+
+
+def _execute_generate_local(
+    req: GenerateRequest,
+    request_id: str,
+    cancel_event: threading.Event,
+) -> Response:
+    engine._ensure_base_loaded()
+    t0 = time.monotonic()
+    fps = _validate_fps(req.fps)
+    seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
+    width, height = TIER_DIMENSIONS[req.tier]
+    num_frames = snap_frames_to_grid(req.num_frames)
+
+    engine.ensure_job_weights(
+        needs_hq_dev=req.hq_dev,
+        needs_conv_vae=(req.tier == "draft"),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ltx-gen-") as td:
+        tmp = Path(td)
+        start_img = _materialize_input(tmp, "start.jpg", req.start_image_url, req.start_image_b64)
+        end_img = _materialize_input(tmp, "end.jpg", req.end_image_url, req.end_image_b64)
+        ref_guides = _materialize_ref_guides(tmp, "gen", req.ref_guides)
+        raw_audio = _materialize_input(tmp, "audio.bin", req.audio_url, req.audio_b64)
+        carry_mp4 = _materialize_input(tmp, "carry.mp4", None, req.carry_video_b64) if (req.carry_video_b64 and start_img is None) else None
+
+        carry_frames = req.carry_frames if carry_mp4 is not None else 0
+        total_frames = snap_frames_to_grid(carry_frames + num_frames)
+        clip_sec = total_frames / fps
+
+        audio_path: Path | None = None
+        if raw_audio is not None:
+            audio_path = _pad_audio_to_duration(raw_audio, tmp / "audio_padded.wav", clip_sec)
+
+        prompt_emb = _ensure_prompt_embed_b64(req.prompt_embeds_b64, req.prompt_embed_id, req.prompt)
+        out_path = tmp / "out.mp4"
+        job_spec = {
+            "tier": req.tier,
+            "fps": fps,
+            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or engine.neg_embeds_b64,
+            "shots": [
+                {
+                    "shot_id": request_id,
+                    "seed": seed,
+                    "num_frames": num_frames,
+                    "sampler": req.sampler,
+                    "num_steps": req.num_steps,
+                    "hq_dev": req.hq_dev,
+                    "lip_sync": req.lip_sync,
+                    "prompt_embeds_b64": prompt_emb,
+                    "start_img": str(start_img) if start_img else None,
+                    "start_strength": req.start_strength,
+                    "end_img": str(end_img) if end_img else None,
+                    "end_frame_idx": req.end_frame_idx,
+                    "end_strength": req.end_strength,
+                    "ref_guides": ref_guides,
+                    "carry_mp4": str(carry_mp4) if carry_mp4 else None,
+                    "carry_frames": req.carry_frames,
+                    "audio_path": str(audio_path) if audio_path else None,
+                    "audio_start_sec": req.audio_start_sec,
+                    "use_generated_keyframes": req.use_generated_keyframes,
+                    "out_path": str(out_path),
+                }
+            ],
+        }
+
+        shot_ev: dict[str, Any] | None = None
+        for ev in engine.run_stream_job(
+            kind="stanza",
+            job=job_spec,
+            request_id=request_id,
+            job_id=req.job_id,
+            song_id=req.song_id,
+            cancel_event=cancel_event,
+        ):
+            if ev.get("type") == "shot":
+                shot_ev = ev
+
+        if not out_path.exists():
+            raise HTTPException(status_code=500, detail="Render completed without output file")
+        mp4 = out_path.read_bytes()
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.info(
+            "generate[%s] tier=%s sampler=%s steps=%s %dx%d frames=%d start=%s refs=%d lip=%s elapsed=%dms gpu_ms=%s bytes=%d",
+            WORKER_ROLE,
+            req.tier,
+            req.sampler or DEFAULT_SAMPLER,
+            req.num_steps or "auto",
+            width,
+            height,
+            num_frames,
+            bool(start_img),
+            len(ref_guides),
+            req.lip_sync,
+            elapsed_ms,
+            shot_ev.get("render_ms") if shot_ev else None,
+            len(mp4),
+        )
+        return Response(
+            content=mp4,
+            media_type="video/mp4",
+            headers={
+                "X-Render-Ms": str(elapsed_ms),
+                "X-Seed": str(seed),
+                "X-Frames": str(num_frames),
+                "X-Resolution": f"{width}x{height}",
+            },
+        )
+
+
+async def _watch_disconnect(
+    request: Request,
+    request_id: str,
+    done_ev: asyncio.Event,
+    assigned_burst_ip: list[str | None],
+    authorization: str | None,
+) -> None:
+    while not done_ev.is_set():
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=0.25)
+            return
+        except asyncio.TimeoutError:
+            pass
+        try:
+            if await request.is_disconnected():
+                logger.info("client disconnected -> cancelling req=%s burst_ip=%s", request_id, assigned_burst_ip[0])
+                cancellation_registry.cancel(request_id=request_id)
+                if assigned_burst_ip[0]:
+                    _fanout_burst_cancel({"request_id": request_id}, authorization, target_ip=assigned_burst_ip[0])
+                return
+        except Exception:
+            return
+
+
+@app.post("/generate")
+async def generate(
+    request: Request,
+    req: GenerateRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> Response:
+    _check_auth(authorization)
+    req_id = req.request_id or f"req-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req.job_id, req.song_id)
+    done_ev = asyncio.Event()
+    assigned_burst_ip: list[str | None] = [None]
+    watcher = asyncio.create_task(_watch_disconnect(request, req_id, done_ev, assigned_burst_ip, authorization))
+
+    def _run_sync() -> Response:
+        if WORKER_ROLE == "all" and BURST_HEADLESS_HOST and x_internal_direct != "1":
+            # Interactive single-shot redos hit warm Anchor first, overflowing to Burst when Anchor is busy.
+            target, ip = fleet_dispatcher.acquire(prefer_burst=False, cancel_event=cancel_ev)
+            try:
+                if target == "burst" and ip:
+                    assigned_burst_ip[0] = ip
+                    payload = req.model_dump()
+                    payload["request_id"] = req_id
+                    payload["prompt_embeds_b64"] = _ensure_prompt_embed_b64(
+                        payload.get("prompt_embeds_b64"), payload.get("prompt_embed_id"), payload.get("prompt")
+                    )
+                    payload["prompt_embed_id"] = None
+                    if not payload.get("neg_prompt_embeds_b64") and engine.neg_embeds_b64:
+                        payload["neg_prompt_embeds_b64"] = engine.neg_embeds_b64
+                    if cancel_ev.is_set():
+                        raise HTTPException(status_code=499, detail="Render cancelled")
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+                        resp = cli.post(
+                            f"http://{ip}:{BURST_PORT}/generate",
+                            json=payload,
+                            headers=_forward_headers(authorization),
+                        )
+                    if resp.status_code >= 400:
+                        raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+                    return Response(
+                        content=resp.content,
+                        media_type="video/mp4",
+                        headers={
+                            k: v
+                            for k, v in resp.headers.items()
+                            if k.lower() in {"x-render-ms", "x-seed", "x-frames", "x-resolution"}
+                        },
+                    )
+                return _execute_generate_local(req, req_id, cancel_ev)
+            finally:
+                fleet_dispatcher.release(target, ip)
+        return _execute_generate_local(req, req_id, cancel_ev)
+
+    try:
+        return await asyncio.to_thread(_run_sync)
+    finally:
+        done_ev.set()
+        watcher.cancel()
+        cancellation_registry.unregister(req_id)
+
+
+def _execute_stanza_local_stream(
+    req: StanzaRequest,
+    request_id: str,
+    cancel_event: threading.Event,
+) -> Iterator[bytes]:
+    engine._ensure_base_loaded()
+    fps = _validate_fps(req.fps)
+    width, height = TIER_DIMENSIONS[req.tier]
+    engine.ensure_job_weights(
+        needs_hq_dev=any(sh.hq_dev for sh in req.shots),
+        needs_conv_vae=(req.tier == "draft"),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="ltx-stanza-") as td:
+        tmp = Path(td)
+        shared_refs: dict[str, Path] = {}
+        for ref_id, b64 in req.ref_images_b64.items():
+            safe_name = hashlib.sha256(ref_id.encode("utf-8")).hexdigest()[:12]
+            p = _materialize_input(tmp, f"shared_{safe_name}.jpg", None, b64)
+            if p is not None:
+                shared_refs[ref_id] = p
+
+        shot_specs: list[dict[str, Any]] = []
+        for idx, sh in enumerate(req.shots):
+            if cancel_event.is_set():
+                yield (json.dumps({"type": "cancelled"}) + "\n").encode("utf-8")
+                return
+            seed = sh.seed if sh.seed is not None else random.randint(1, 2_147_483_647)
+            num_frames = snap_frames_to_grid(sh.num_frames)
+            start_img = _materialize_input(tmp, f"start_{idx}.jpg", sh.start_image_url, sh.start_image_b64)
+            end_img = _materialize_input(tmp, f"end_{idx}.jpg", sh.end_image_url, sh.end_image_b64)
+            ref_guides = _materialize_ref_guides(tmp, f"s{idx}", sh.ref_guides, shared_refs)
+            raw_audio = _materialize_input(tmp, f"audio_{idx}.bin", sh.audio_url, sh.audio_b64)
+
+            carry_est = sh.carry_frames if (sh.carry_from_prev and start_img is None and idx > 0) else 0
+            total_est = snap_frames_to_grid(carry_est + num_frames)
+            audio_path = (
+                _pad_audio_to_duration(raw_audio, tmp / f"audio_pad_{idx}.wav", total_est / fps)
+                if raw_audio is not None
+                else None
+            )
+            prompt_emb = _ensure_prompt_embed_b64(sh.prompt_embeds_b64, sh.prompt_embed_id, sh.prompt)
+            shot_specs.append(
+                {
+                    "shot_id": sh.shot_id,
+                    "seed": seed,
+                    "num_frames": num_frames,
+                    "exact_cut_frame_idx": sh.exact_cut_frame_idx,
+                    "sampler": sh.sampler,
+                    "num_steps": sh.num_steps,
+                    "hq_dev": sh.hq_dev,
+                    "lip_sync": sh.lip_sync,
+                    "prompt_embeds_b64": prompt_emb,
+                    "carry_from_prev": sh.carry_from_prev,
+                    "carry_frames": sh.carry_frames,
+                    "start_img": str(start_img) if start_img else None,
+                    "start_strength": sh.start_strength,
+                    "end_img": str(end_img) if end_img else None,
+                    "end_frame_idx": sh.end_frame_idx,
+                    "end_strength": sh.end_strength,
+                    "ref_guides": ref_guides,
+                    "audio_path": str(audio_path) if audio_path else None,
+                    "audio_start_sec": sh.audio_start_sec,
+                    "use_generated_keyframes": sh.use_generated_keyframes,
+                    "out_path": str(tmp / f"shot_{idx}.mp4"),
+                }
+            )
+
+        job_spec = {
+            "tier": req.tier,
+            "fps": fps,
+            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or engine.neg_embeds_b64,
+            "shared_refs": {k: str(v) for k, v in shared_refs.items()},
+            "shots": shot_specs,
+        }
+        try:
+            for ev in engine.run_stream_job(
+                kind="stanza",
+                job=job_spec,
+                request_id=request_id,
+                job_id=req.job_id,
+                song_id=req.song_id,
+                cancel_event=cancel_event,
+            ):
+                et = ev.get("type")
+                if et == "started":
+                    yield (json.dumps({"type": "started", "shot_id": ev["shot_id"], "worker": WORKER_ROLE}) + "\n").encode("utf-8")
+                elif et == "shot":
+                    mp4_bytes = Path(ev["out_path"]).read_bytes()
+                    logger.info(
+                        "stanza[%s] shot=%s %dx%d frames=%d carry=%d elapsed=%dms bytes=%d",
+                        WORKER_ROLE,
+                        ev["shot_id"],
+                        width,
+                        height,
+                        ev["frames"],
+                        ev["carry_frames"],
+                        ev["render_ms"],
+                        len(mp4_bytes),
+                    )
+                    out_ev = {
+                        "type": "shot",
+                        "shot_id": ev["shot_id"],
+                        "seed": ev["seed"],
+                        "frames": ev["frames"],
+                        "carry_frames": ev["carry_frames"],
+                        "render_ms": ev["render_ms"],
+                        "mp4_b64": base64.b64encode(mp4_bytes).decode("ascii"),
+                    }
+                    yield (json.dumps(out_ev) + "\n").encode("utf-8")
+                elif et == "done":
+                    yield (json.dumps({"type": "done", "count": ev["count"]}) + "\n").encode("utf-8")
+        except HTTPException as exc:
+            if exc.status_code == 499:
+                yield (json.dumps({"type": "cancelled"}) + "\n").encode("utf-8")
+                return
+            yield (json.dumps({"type": "error", "message": str(exc.detail)[:300]}) + "\n").encode("utf-8")
+        except Exception as exc:
+            logger.exception("stanza[%s] failed", WORKER_ROLE)
+            yield (json.dumps({"type": "error", "message": str(exc)[:300]}) + "\n").encode("utf-8")
+
+
+@app.post("/generate-stanza")
+async def generate_stanza(
+    request: Request,
+    req: StanzaRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> StreamingResponse:
+    _check_auth(authorization)
+    req_id = req.request_id or f"stanza-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req.job_id, req.song_id)
+    client_gone_ev = threading.Event()
+    out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
+    assigned_burst_ip: list[str | None] = [None]
+
+    def _enqueue(item: bytes | None) -> bool:
+        while not client_gone_ev.is_set():
+            try:
+                out_q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                if client_gone_ev.is_set() or (item is not None and cancel_ev.is_set()):
+                    return False
+        return False
+
+    def _producer() -> None:
+        target: Literal["burst", "anchor"] | None = None
+        ip: str | None = None
+        try:
+            if WORKER_ROLE == "all" and BURST_HEADLESS_HOST and x_internal_direct != "1":
+                if not _enqueue((json.dumps({"type": "queued", "job_id": req.job_id}) + "\n").encode("utf-8")):
+                    return
+                target, ip = fleet_dispatcher.acquire(prefer_burst=True, cancel_event=cancel_ev)
+                if target == "burst" and ip:
+                    assigned_burst_ip[0] = ip
+                    payload = req.model_dump()
+                    payload["request_id"] = req_id
+                    missing_idx: list[int] = []
+                    for i, s in enumerate(payload["shots"]):
+                        cached_emb = _resolve_embed_b64(
+                            s.get("prompt_embeds_b64"), s.get("prompt_embed_id"), s.get("prompt")
+                        )
+                        if cached_emb:
+                            s["prompt_embeds_b64"] = cached_emb
+                        elif s.get("prompt"):
+                            missing_idx.append(i)
+                        s["prompt_embed_id"] = None
+                    if missing_idx:
+                        miss_prompts = [payload["shots"][i]["prompt"] for i in missing_idx]
+                        encoded = engine.encode_prompts(miss_prompts)
+                        embed_cache.put_keyed(
+                            [(embed_cache.key_for_prompt(p), emb) for p, emb in zip(miss_prompts, encoded, strict=True)]
+                        )
+                        for i, emb in zip(missing_idx, encoded, strict=True):
+                            payload["shots"][i]["prompt_embeds_b64"] = emb
+                    if not payload.get("neg_prompt_embeds_b64") and engine.neg_embeds_b64:
+                        payload["neg_prompt_embeds_b64"] = engine.neg_embeds_b64
+                    if cancel_ev.is_set() or client_gone_ev.is_set():
+                        _enqueue((json.dumps({"type": "cancelled"}) + "\n").encode("utf-8"))
+                        return
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=120.0, pool=10.0)) as cli:
+                        with cli.stream(
+                            "POST",
+                            f"http://{ip}:{BURST_PORT}/generate-stanza",
+                            json=payload,
+                            headers=_forward_headers(authorization),
+                        ) as resp:
+                            if resp.status_code >= 400:
+                                body = resp.read().decode("utf-8", errors="ignore")[:300]
+                                _enqueue((json.dumps({"type": "error", "message": body}) + "\n").encode("utf-8"))
+                                return
+                            for chunk in resp.iter_bytes():
+                                if client_gone_ev.is_set():
+                                    return
+                                if chunk and not _enqueue(chunk):
+                                    return
+                    return
+
+            for chunk in _execute_stanza_local_stream(req, req_id, cancel_ev):
+                if client_gone_ev.is_set() or not _enqueue(chunk):
+                    return
+        except HTTPException as exc:
+            if exc.status_code == 499:
+                _enqueue((json.dumps({"type": "cancelled"}) + "\n").encode("utf-8"))
+            else:
+                _enqueue((json.dumps({"type": "error", "message": str(exc.detail)[:300]}) + "\n").encode("utf-8"))
+        except Exception as exc:
+            logger.exception("stanza producer failed target=%s ip=%s", target, ip)
+            _enqueue((json.dumps({"type": "error", "message": str(exc)[:300]}) + "\n").encode("utf-8"))
+        finally:
+            if target is not None:
+                fleet_dispatcher.release(target, ip)
+            _enqueue(None)
+
+    threading.Thread(target=_producer, daemon=True).start()
+
+    async def _async_stream():
+        done_ev = asyncio.Event()
+        watcher = asyncio.create_task(_watch_disconnect(request, req_id, done_ev, assigned_burst_ip, authorization))
+        try:
+            while True:
+                item = await asyncio.to_thread(out_q.get)
+                if item is None:
+                    break
+                yield item
+        finally:
+            client_gone_ev.set()
+            done_ev.set()
+            watcher.cancel()
+            cancellation_registry.cancel(request_id=req_id)
+            if assigned_burst_ip[0]:
+                _fanout_burst_cancel({"request_id": req_id}, authorization, target_ip=assigned_burst_ip[0])
+            cancellation_registry.unregister(req_id)
+
+    return StreamingResponse(_async_stream(), media_type="application/x-ndjson")
