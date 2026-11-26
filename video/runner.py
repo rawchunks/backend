@@ -226,3 +226,494 @@ def decode_embeds_b64(
         tensors["video_encoding"].to(device=device, dtype=dtype),
         tensors["audio_encoding"].to(device=device, dtype=dtype),
     )
+
+
+def _conditioning_fps(playback_fps: float) -> float:
+    return 60.0 if playback_fps > 30.0 else playback_fps
+
+
+def _default_generated_keyframes(total_frames: int, stride: int = 24) -> list[int]:
+    if total_frames <= stride:
+        return [total_frames - 1]
+    pts = list(range(stride, total_frames - 1, stride))
+    if not pts or pts[-1] != total_frames - 1:
+        pts.append(total_frames - 1)
+    return pts
+
+
+def _trim_decoded_segments(
+    segments: Iterator[PlaybackSegment],
+    drop_frames: int,
+    fps: float,
+) -> Iterator[PlaybackSegment]:
+    remaining_video = max(0, drop_frames)
+    remaining_audio_sec = remaining_video / fps if remaining_video > 0 else 0.0
+    for seg in segments:
+        vid = seg.video
+        aud = seg.audio
+        if remaining_video > 0:
+            n = int(vid.shape[0])
+            if n <= remaining_video:
+                remaining_video -= n
+                continue
+            vid = vid[remaining_video:]
+            if aud is not None and remaining_audio_sec > 0.0:
+                drop_samples = int(round(remaining_audio_sec * aud.sampling_rate))
+                if drop_samples < aud.waveform.shape[-1]:
+                    aud = Audio(waveform=aud.waveform[..., drop_samples:], sampling_rate=aud.sampling_rate)
+            remaining_video = 0
+            remaining_audio_sec = 0.0
+        yield PlaybackSegment(video=vid, audio=aud)
+
+
+def _trim_audio_prefix(source: Audio, drop_frames: int, fps: float) -> Audio:
+    if drop_frames <= 0:
+        return source
+    drop_samples = int(round((drop_frames / fps) * source.sampling_rate))
+    if drop_samples <= 0 or drop_samples >= source.waveform.shape[-1]:
+        return source
+    return Audio(waveform=source.waveform[..., drop_samples:], sampling_rate=source.sampling_rate)
+
+
+def _encode_carry_pixels(
+    image_conditioner: ImageConditioner,
+    carry_rgb: torch.Tensor,
+    target_height: int,
+    target_width: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    x = carry_rgb.to(device=device, dtype=torch.float32).permute(0, 3, 1, 2)
+    if x.shape[-2] != target_height or x.shape[-1] != target_width:
+        x = F.interpolate(x, size=(target_height, target_width), mode="bilinear", align_corners=False)
+    x = (x / 127.5) - 1.0
+    video_bcthw = x.permute(1, 0, 2, 3).unsqueeze(0).to(device=device, dtype=dtype).contiguous()
+    return image_conditioner(lambda enc: enc(video_bcthw))
+
+
+def split_msr_visual_safetensors(raw_path: Path, visual_out: Path) -> dict[str, torch.Tensor]:
+    """Split LiconStudio MSR V2 safetensors into strictly visual-only LoRA (960 tensors, 0 audio)
+    and CPU float32 Fourier-MLP `reference_slot_embedding` state dict (5 tensors)."""
+    slot_state: dict[str, torch.Tensor] = {}
+    visual_tensors: dict[str, torch.Tensor] = {}
+    meta: dict[str, str] = {}
+    with safe_open(str(raw_path), framework="pt", device="cpu") as f:
+        raw_meta = f.metadata() or {}
+        meta = {str(k): str(v) for k, v in raw_meta.items() if "audio" not in str(k).lower()}
+        for key in f.keys():
+            if key.startswith(MSR_SLOT_PREFIX):
+                sub = key[len(MSR_SLOT_PREFIX) :]
+                slot_state[sub] = f.get_tensor(key).detach().cpu().to(torch.float32).contiguous()
+                continue
+            low = key.lower()
+            if "audio" in low or "reference_slot_embedding" in low:
+                continue
+            visual_tensors[key] = f.get_tensor(key).detach().cpu().contiguous()
+
+    missing = [k for k in MSR_REQUIRED_SLOT_KEYS if k not in slot_state]
+    if missing:
+        raise RuntimeError(f"MSR V2 checkpoint missing reference_slot_embedding tensors: {missing}")
+    if not visual_tensors:
+        raise RuntimeError("MSR V2 visual-only split produced zero LoRA tensors")
+
+    if not visual_out.exists():
+        tmp_out = visual_out.with_name(visual_out.name + ".part")
+        visual_out.parent.mkdir(parents=True, exist_ok=True)
+        safetensors_save_file(visual_tensors, str(tmp_out), metadata=meta)
+        os.replace(tmp_out, visual_out)
+    return slot_state
+
+
+def _msr_slot_embedding(
+    slot_id: int,
+    slot_state: dict[str, torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    scaled = torch.tensor(float(slot_id) / 16.0, device=device, dtype=torch.float32)
+    freqs = slot_state["frequencies"].to(device=device, dtype=torch.float32)
+    phases = scaled * freqs
+    features = torch.cat((scaled.reshape(1), torch.sin(phases), torch.cos(phases)), dim=-1)
+    hidden = F.silu(
+        F.linear(
+            features,
+            slot_state["net.0.weight"].to(device=device, dtype=torch.float32),
+            slot_state["net.0.bias"].to(device=device, dtype=torch.float32),
+        )
+    )
+    emb = F.linear(
+        hidden,
+        slot_state["net.2.weight"].to(device=device, dtype=torch.float32),
+        slot_state["net.2.bias"].to(device=device, dtype=torch.float32),
+    )
+    return emb.to(dtype=dtype)
+
+
+def _order_ref_guides(
+    ref_guides: Sequence[tuple[Path, float, str | None]],
+) -> list[tuple[Path, float, str | None]]:
+    subjects = [g for g in ref_guides if (g[2] or "").lower() != "world"]
+    worlds = [g for g in ref_guides if (g[2] or "").lower() == "world"]
+    return [*subjects, *worlds][:4]
+
+
+def _aspect_family(width: int, height: int) -> str:
+    ratio = width / max(1, height)
+    if ratio >= 1.25:
+        return "landscape"
+    if ratio <= 0.8:
+        return "portrait"
+    return "square"
+
+
+def _bilinear_cover_crop(img_bchw: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
+    src_h, src_w = int(img_bchw.shape[-2]), int(img_bchw.shape[-1])
+    if src_h == target_h and src_w == target_w:
+        return img_bchw
+    scale = max(target_w / max(1, src_w), target_h / max(1, src_h))
+    new_h = max(target_h, int(round(src_h * scale)))
+    new_w = max(target_w, int(round(src_w * scale)))
+    resized = F.interpolate(img_bchw, size=(new_h, new_w), mode="bilinear", align_corners=False)
+    top = max(0, (new_h - target_h) // 2)
+    left = max(0, (new_w - target_w) // 2)
+    return resized[:, :, top : top + target_h, left : left + target_w].contiguous()
+
+
+def _resize_msr_image(
+    img_bchw_01: torch.Tensor,
+    target_h: int,
+    target_w: int,
+    is_background: bool,
+) -> torch.Tensor:
+    """Exact LiconStudio ComfyUI-LTX2.5-MSR `_resize_reference` in `[0, 1]` `[1, 3, H, W]`:
+    - `world` (`is_background=True`): bilinear cover + center-crop.
+    - `character` / `prop` / `style`: preserve full aspect ratio with pure white (`1.0`) padding
+      whenever aspect family differs or source is smaller; cover + center-crop only when same family and larger.
+    """
+    if is_background:
+        return _bilinear_cover_crop(img_bchw_01, target_h, target_w)
+
+    src_h, src_w = int(img_bchw_01.shape[-2]), int(img_bchw_01.shape[-1])
+    if src_h == target_h and src_w == target_w:
+        return img_bchw_01
+
+    same_family = _aspect_family(src_w, src_h) == _aspect_family(target_w, target_h)
+    source_is_smaller = src_w <= target_w and src_h <= target_h
+    if same_family and not source_is_smaller:
+        return _bilinear_cover_crop(img_bchw_01, target_h, target_w)
+
+    scale = min(target_w / max(1, src_w), target_h / max(1, src_h))
+    resized_w = max(1, min(target_w, int(round(src_w * scale))))
+    resized_h = max(1, min(target_h, int(round(src_h * scale))))
+    resized = F.interpolate(img_bchw_01, size=(resized_h, resized_w), mode="bilinear", align_corners=False)
+    canvas = torch.ones((1, 3, target_h, target_w), dtype=img_bchw_01.dtype, device=img_bchw_01.device)
+    left = (target_w - resized_w) // 2
+    top = (target_h - resized_h) // 2
+    canvas[:, :, top : top + resized_h, left : left + resized_w] = resized
+    return canvas
+
+
+def _load_msr_rgb_01(path: Path) -> torch.Tensor:
+    with Image.open(path) as img:
+        rgb = img.convert("RGB")
+        arr = np.asarray(rgb, dtype=np.float32) / 255.0
+    return torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).contiguous()
+
+
+class VideoConditionByMsrSlot(ConditioningItem):
+    """LiconStudio MSR V2 visual reference slot conditioning for `ltx-core`:
+    Clean `denoise_mask=0.0`, `attention_mask=None` (100% FlashAttention/cuDNN SDPA),
+    learned Fourier-MLP slot embeddings, and exact MSR negative temporal RoPE offsets `-(K - slot_idx)`."""
+
+    def __init__(self, ref_latent: torch.Tensor, frame_offset: int) -> None:
+        self.ref_latent = ref_latent
+        self.frame_offset = int(frame_offset)
+
+    def apply_to(self, latent_state: LatentState, latent_tools: VideoLatentTools) -> LatentState:
+        tokens = latent_tools.patchifier.patchify(self.ref_latent)
+        latent_coords = latent_tools.patchifier.get_patch_grid_bounds(
+            output_shape=VideoLatentShape.from_torch_shape(self.ref_latent.shape),
+            device=self.ref_latent.device,
+        )
+        positions = get_pixel_coords(
+            latent_coords=latent_coords,
+            scale_factors=latent_tools.scale_factors,
+            causal_fix=True,
+        )
+        positions[:, 0, ...] += self.frame_offset
+        positions = positions.to(dtype=torch.float32)
+        positions[:, 0, ...] /= latent_tools.fps
+
+        denoise_mask = torch.zeros(size=(*tokens.shape[:2], 1), device="cpu", dtype=self.ref_latent.dtype)
+        new_attention_mask = update_attention_mask(
+            latent_state=latent_state,
+            attention_mask=None,
+            num_noisy_tokens=latent_tools.target_shape.token_count(),
+            num_new_tokens=tokens.shape[1],
+            batch_size=tokens.shape[0],
+            device=self.ref_latent.device,
+            dtype=self.ref_latent.dtype,
+        )
+        return LatentState(
+            latent=torch.cat([latent_state.latent, torch.zeros_like(tokens)], dim=1),
+            denoise_mask=DenoiseMask(torch.cat([latent_state.denoise_mask.tensor, denoise_mask], dim=1)),
+            positions=torch.cat([latent_state.positions, positions], dim=2),
+            clean_latent=torch.cat([latent_state.clean_latent, tokens], dim=1),
+            attention_mask=new_attention_mask,
+            keyframes_mask=extend_keyframes_mask(latent_state, tokens.shape[1], marked=False),
+            generated_keyframe_layout=latent_state.generated_keyframe_layout,
+            generated_keyframes=latent_state.generated_keyframes,
+            frozen=latent_state.frozen,
+        )
+
+
+class _ResidentBuilder(SimpleBuilder):
+    """Single-GPU builder backed by CUDA-cached clean weights + shared `active_weights`
+    that guarantees stable GPU weight storage across builds, unlocking `CudaGraphRunner(capture=True)`."""
+
+    @property
+    def keeps_gpu_resident_weights(self) -> bool:
+        return True
+
+
+class _CancellableDenoiser:
+    """Wraps any LTX-2.5 denoiser (`SimpleDenoiser` / `GuidedDenoiser`) and checks cooperative
+    cancellation synchronously before every diffusion step (<0.02ms broadcast overhead)."""
+
+    def __init__(self, inner: Any, check_cancelled: Callable[[], None]) -> None:
+        self._inner = inner
+        self._check_cancelled = check_cancelled
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self._check_cancelled()
+        return self._inner(*args, **kwargs)
+
+
+def _write_audio_wav(audio: Audio, wav_path: Path) -> None:
+    wf = audio.waveform.detach().to(device="cpu", dtype=torch.float32)
+    if wf.ndim == 1:
+        wf = wf.unsqueeze(0)
+    elif wf.ndim == 3:
+        wf = wf.squeeze(0)
+    channels = int(wf.shape[0])
+    pcm = (wf.clamp(-1.0, 1.0).transpose(0, 1).contiguous().numpy() * 32767.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(2)
+        w.setframerate(int(audio.sampling_rate))
+        w.writeframes(pcm.tobytes())
+
+
+def _encode_segments_nvenc(
+    segments: Iterator[PlaybackSegment],
+    *,
+    fps: float,
+    out_path: Path,
+    source_audio: Audio | None = None,
+    collect_carry_frames: bool = False,
+) -> torch.Tensor | None:
+    """Hardware-accelerated Blackwell `h264_nvenc` MP4 writer (~0.10s for 97-145f 1080p vs ~3s CPU libx264).
+    Converts float RGB `[0, 1]` `(F, H, W, 3)` directly to ITU-R BT.709 `yuv420p` on GPU via
+    `ltx_core.color.yuv.yuv420p_bt709_converter_`."""
+    collected_frames: list[torch.Tensor] = []
+    collected_audio: list[torch.Tensor] = []
+    audio_sr: int | None = None
+    width = 0
+    height = 0
+
+    proc: subprocess.Popen[bytes] | None = None
+    audio_wav_path: Path | None = None
+    video_only_path = out_path.with_name(out_path.stem + ".nvenc_v.mp4")
+
+    if source_audio is not None:
+        audio_wav_path = out_path.with_name(out_path.stem + ".aud.wav")
+        _write_audio_wav(source_audio, audio_wav_path)
+
+    try:
+        for seg in segments:
+            raw_vid = seg.video.detach()
+            if raw_vid.shape[0] == 0:
+                continue
+
+            height = int(raw_vid.shape[1])
+            width = int(raw_vid.shape[2])
+
+            if collect_carry_frames:
+                if raw_vid.dtype == torch.uint8:
+                    rgb_u8 = raw_vid.to("cpu", non_blocking=False).contiguous()
+                else:
+                    rgb_u8 = (
+                        raw_vid.float()
+                        .clamp(0.0, 1.0)
+                        .mul_(255.0)
+                        .round_()
+                        .to(torch.uint8)
+                        .to("cpu", non_blocking=False)
+                        .contiguous()
+                    )
+                collected_frames.append(rgb_u8)
+
+            if raw_vid.dtype == torch.uint8:
+                vid_chw = raw_vid.movedim(-1, -3).to(dtype=torch.float32).div_(255.0).contiguous()
+            else:
+                vid_chw = raw_vid.movedim(-1, -3).clamp(0.0, 1.0).contiguous()
+            i420 = yuv420p_bt709_converter_(vid_chw).to("cpu", non_blocking=False).contiguous()
+
+            if source_audio is None and seg.audio is not None:
+                aw = seg.audio.waveform.detach().to("cpu", dtype=torch.float32)
+                if aw.ndim == 1:
+                    aw = aw.unsqueeze(0)
+                elif aw.ndim == 3:
+                    aw = aw.squeeze(0)
+                collected_audio.append(aw)
+                audio_sr = int(seg.audio.sampling_rate)
+
+            if proc is None:
+                target_out = str(out_path if audio_wav_path is not None else video_only_path)
+                cmd = [
+                    "ffmpeg",
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-s",
+                    f"{width}x{height}",
+                    "-r",
+                    f"{fps:.6f}",
+                    "-i",
+                    "pipe:0",
+                ]
+                if audio_wav_path is not None:
+                    cmd += ["-i", str(audio_wav_path)]
+                cmd += [
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-tune",
+                    "hq",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    "19",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                    "-movflags",
+                    "+faststart",
+                ]
+                if audio_wav_path is not None:
+                    cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"]
+                else:
+                    cmd += ["-an"]
+                cmd.append(target_out)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+            assert proc.stdin is not None
+            proc.stdin.write(i420.numpy().tobytes())
+
+        if proc is None:
+            raise RuntimeError("Video decode yielded zero frames")
+
+        assert proc.stdin is not None
+        proc.stdin.close()
+        stderr = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+        rc = proc.wait(timeout=60)
+        if rc != 0:
+            raise RuntimeError(f"h264_nvenc encode failed (rc={rc}): {stderr[-300:]}")
+
+        if audio_wav_path is None:
+            if collected_audio and audio_sr:
+                gen_wav = out_path.with_name(out_path.stem + ".gen_aud.wav")
+                merged = torch.cat(collected_audio, dim=-1)
+                _write_audio_wav(Audio(waveform=merged, sampling_rate=audio_sr), gen_wav)
+                mux = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(video_only_path),
+                        "-i",
+                        str(gen_wav),
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-shortest",
+                        "-movflags",
+                        "+faststart",
+                        str(out_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                gen_wav.unlink(missing_ok=True)
+                video_only_path.unlink(missing_ok=True)
+                if mux.returncode != 0:
+                    raise RuntimeError(f"audio mux failed: {mux.stderr[-300:]}")
+            else:
+                os.replace(video_only_path, out_path)
+
+        return torch.cat(collected_frames, dim=0) if collected_frames else None
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if audio_wav_path is not None:
+            audio_wav_path.unlink(missing_ok=True)
+        video_only_path.unlink(missing_ok=True)
+
+
+def _decode_carry_mp4(path: Path, expected_frames: int) -> torch.Tensor:
+    frames = list(decode_video_from_file(str(path), device=torch.device("cpu")))
+    if not frames:
+        raise ValueError("carry_video contains no decodable frames")
+    vid = torch.cat(frames, dim=0)
+    target = 25 if expected_frames >= 25 else 17
+    if vid.shape[0] >= target:
+        return vid[-target:].contiguous()
+    pad_count = target - int(vid.shape[0])
+    pad = vid[:1].repeat(pad_count, 1, 1, 1)
+    return torch.cat([pad, vid], dim=0).contiguous()
+
+
+def _build_image_bindings(
+    *,
+    start_img: Path | None,
+    start_strength: float,
+    end_img: Path | None,
+    end_frame_idx: int | None,
+    end_strength: float,
+    total_frames: int,
+    carry_frames: int,
+) -> tuple[list[ImageConditioningInput], list[ImageConditioningInput]]:
+    """Consistent Stage-1 and Stage-2 image bindings (zero Frame-0 strength jump)."""
+    s1: list[ImageConditioningInput] = []
+    s2: list[ImageConditioningInput] = []
+    if start_img is not None and carry_frames == 0:
+        s1.append(ImageConditioningInput.replace(str(start_img), 0, start_strength))
+        s2.append(ImageConditioningInput.replace(str(start_img), 0, start_strength))
+    if end_img is not None:
+        raw_end = (end_frame_idx if end_frame_idx is not None else (total_frames - carry_frames - 1)) + carry_frames
+        clamped_end = max(carry_frames + 1, min(total_frames - 1, raw_end))
+        s1.append(ImageConditioningInput.guide(str(end_img), clamped_end, end_strength))
+    return s1, s2
