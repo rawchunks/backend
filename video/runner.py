@@ -2233,3 +2233,93 @@ class _LtxWorkerCore:
             "frames": total_frames,
             "seed": seed,
         }
+
+
+class LtxSpRunner(MGPURunner):
+    """Multi-GPU Sequence-Parallel Blackwell runner spawned by `MGPUController` (1 rank per GPU)."""
+
+    _core: _LtxWorkerCore
+
+    @torch.inference_mode()
+    def setup(
+        self,
+        *,
+        models_dir: str,
+        dev_path: str,
+        distilled_path: str,
+        distilled_nvfp4_path: str,
+        diff_vae_path: str,
+        conv_vae_path: str,
+        audio_vae_path: str,
+        spatial_upsampler_path: str,
+        duration_head_path: str,
+        lora_paths: dict[str, str],
+        msr_visual_path: str,
+        msr_raw_path: str,
+        precision: str,
+        compile_backend: str,
+        use_cudagraph: bool,
+        diffvae_mode: str,
+        cancel_flag_path: str,
+        neg_embeds_b64: str | None,
+        vae_queue: Any,
+    ) -> None:
+        self._core = _LtxWorkerCore(
+            device=get_device(),
+            models_dir=models_dir,
+            dev_path=dev_path,
+            distilled_path=distilled_path,
+            distilled_nvfp4_path=distilled_nvfp4_path,
+            diff_vae_path=diff_vae_path,
+            conv_vae_path=conv_vae_path,
+            audio_vae_path=audio_vae_path,
+            spatial_upsampler_path=spatial_upsampler_path,
+            duration_head_path=duration_head_path,
+            lora_paths=lora_paths,
+            msr_visual_path=msr_visual_path,
+            msr_raw_path=msr_raw_path,
+            precision=precision,
+            compile_backend=compile_backend,
+            use_cudagraph=use_cudagraph,
+            diffvae_mode=diffvae_mode,
+            cancel_flag_path=cancel_flag_path,
+            neg_embeds_b64=neg_embeds_b64,
+            transformer_group=self.groups.transformer_group,
+            vae_group=self.groups.vae_group,
+            vae_queue=vae_queue,
+        )
+
+    @torch.inference_mode()
+    def __call__(self, *, kind: str, job: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
+        if kind == "stanza":
+            gen = self._core.execute_stanza_job(job)
+        elif kind == "edit":
+            gen = self._core.execute_edit_job(job)
+        elif kind == "upscale":
+            gen = self._core.execute_upscale_job(job)
+        else:
+            raise RunnerError(f"Unknown job kind: {kind}")
+
+        yielded = False
+        for item in gen:
+            yielded = True
+            yield item
+        if not yielded:
+            yield None
+
+
+class SingleGpuRunner:
+    """Single-GPU resident Blackwell runner using the exact same `_LtxWorkerCore` as `LtxSpRunner`."""
+
+    def __init__(self, **setup_kwargs: Any) -> None:
+        setup_kwargs.pop("vae_queue", None)
+        self._core = _LtxWorkerCore(device=get_device(), **setup_kwargs)
+
+    def stream(self, *, kind: str, job: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        if kind == "stanza":
+            return self._core.execute_stanza_job(job)
+        if kind == "edit":
+            return self._core.execute_edit_job(job)
+        if kind == "upscale":
+            return self._core.execute_upscale_job(job)
+        raise ValueError(f"Unknown job kind: {kind}")
