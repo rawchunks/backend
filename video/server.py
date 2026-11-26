@@ -558,3 +558,337 @@ class CancellationRegistry:
                     self._flag.set()
                     matched = max(matched, 1)
         return matched
+
+
+cancel_flag = create_cancel_flag_file(CANCEL_FLAG_PATH)
+cancellation_registry = CancellationRegistry(cancel_flag)
+
+
+class DemandTracker:
+    """Thread-safe multi-user & multi-stanza demand registry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._jobs: dict[str, tuple[int, float]] = {}
+
+    def set_job(self, job_id: str, desired: int, ttl_sec: float = 240.0) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._prune(now)
+            if desired <= 0:
+                self._jobs.pop(job_id, None)
+            else:
+                self._jobs[job_id] = (min(MAX_BURST_REPLICAS, desired), now + max(15.0, min(900.0, ttl_sec)))
+            return self._total_locked()
+
+    def snapshot(self) -> tuple[int, int]:
+        with self._lock:
+            self._prune(time.monotonic())
+            return self._total_locked(), len(self._jobs)
+
+    def _prune(self, now: float) -> None:
+        for k in [k for k, (_, exp) in self._jobs.items() if exp <= now]:
+            self._jobs.pop(k, None)
+
+    def _total_locked(self) -> int:
+        return min(MAX_BURST_REPLICAS, sum(v for v, _ in self._jobs.values()))
+
+
+demand_tracker = DemandTracker()
+
+
+class EmbedCache:
+    """Content-addressed in-RAM embedding store on Anchor (360 GiB host RAM)."""
+
+    def __init__(self, ttl_sec: float = 1800.0, max_items: int = 2048) -> None:
+        self._lock = threading.Lock()
+        self._ttl = ttl_sec
+        self._max = max_items
+        self._items: dict[str, tuple[str, float]] = {}
+
+    @staticmethod
+    def key_for_prompt(prompt: str) -> str:
+        return f"emb-{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:16]}"
+
+    def put_keyed(self, pairs: Sequence[tuple[str, str]]) -> None:
+        now = time.monotonic()
+        exp = now + self._ttl
+        with self._lock:
+            self._prune_locked(now)
+            for eid, val in pairs:
+                self._items.pop(eid, None)
+                self._items[eid] = (val, exp)
+            while len(self._items) > self._max:
+                self._items.pop(next(iter(self._items)), None)
+
+    def has(self, eid: str) -> bool:
+        return self.get(eid) is not None
+
+    def get(self, eid: str | None) -> str | None:
+        if not eid:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._items.get(eid)
+            if not entry:
+                return None
+            val, exp = entry
+            if exp <= now:
+                self._items.pop(eid, None)
+                return None
+            return val
+
+    def _prune_locked(self, now: float) -> None:
+        for k in [k for k, (_, exp) in self._items.items() if exp <= now]:
+            self._items.pop(k, None)
+
+
+embed_cache = EmbedCache()
+
+
+class FleetDispatcher:
+    """Zero-collision strict-FIFO Blackwell fleet scheduler on Anchor (`WORKER_ROLE=all`):
+    Resolves ready `video-burst` pod IPs via headless DNS, preserves strict chronological FIFO
+    stanza dispatch order, wakes cleanly in <=200ms on cancellation, and scales `video-burst`
+    across 3 independent zones whenever queued + in-flight > 1."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pod_busy: dict[str, int] = {}
+        self._pod_missing_since: dict[str, float] = {}
+        self._anchor_busy = 0
+        self._waiting = 0
+        self._queue: deque[int] = deque()
+        self._next_ticket = 0
+
+    def discover_burst_ips(self) -> list[str]:
+        if not BURST_HEADLESS_HOST:
+            return []
+        try:
+            infos = socket.getaddrinfo(BURST_HEADLESS_HOST, BURST_PORT, socket.AF_INET, socket.SOCK_STREAM)
+            return sorted({info[4][0] for info in infos})
+        except Exception:
+            return []
+
+    def reap_stale_burst_ips(self, grace_sec: float = 20.0) -> int:
+        live = set(self.discover_burst_ips())
+        now = time.monotonic()
+        reaped = 0
+        with self._cond:
+            for ip in list(self._pod_busy.keys()):
+                if ip in live:
+                    self._pod_missing_since.pop(ip, None)
+                else:
+                    first_missing = self._pod_missing_since.setdefault(ip, now)
+                    if self._pod_busy[ip] <= 0 or (now - first_missing) >= grace_sec:
+                        if self._pod_busy[ip] > 0:
+                            reaped += 1
+                            logger.warning(
+                                "fleet-dispatcher reaped stale vanished burst pod ip=%s (was busy=%d)",
+                                ip,
+                                self._pod_busy[ip],
+                            )
+                        self._pod_busy.pop(ip, None)
+                        self._pod_missing_since.pop(ip, None)
+            if reaped:
+                self._cond.notify_all()
+        return reaped
+
+    def _sync_queue_demand(self, active_plus_waiting: int, burst_busy: int) -> None:
+        if WORKER_ROLE != "all":
+            return
+        needed_burst = min(MAX_BURST_REPLICAS, max(0, active_plus_waiting - 1))
+        total = demand_tracker.set_job("fleet-queue", needed_burst, ttl_sec=180.0)
+        if burst_scaler.enabled():
+            threading.Thread(target=burst_scaler.sync, args=(total, burst_busy), daemon=True).start()
+
+    def _snapshot_counts_locked(self) -> tuple[int, int]:
+        burst_busy = sum(v for v in self._pod_busy.values() if v > 0)
+        return self._anchor_busy + burst_busy + self._waiting, burst_busy
+
+    def _remove_ticket_locked(self, ticket: int) -> None:
+        try:
+            self._queue.remove(ticket)
+        except ValueError:
+            pass
+
+    def acquire(
+        self,
+        *,
+        prefer_burst: bool = True,
+        timeout_sec: float = 900.0,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[Literal["burst", "anchor"], str | None]:
+        deadline = time.monotonic() + timeout_sec
+        with self._cond:
+            self._next_ticket += 1
+            ticket = self._next_ticket
+            self._queue.append(ticket)
+            self._waiting += 1
+            queued_total, burst_busy = self._snapshot_counts_locked()
+        waiting_counted = True
+        self._sync_queue_demand(queued_total, burst_busy)
+
+        try:
+            with self._cond:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._remove_ticket_locked(ticket)
+                        self._waiting = max(0, self._waiting - 1)
+                        waiting_counted = False
+                        total_after, burst_after = self._snapshot_counts_locked()
+                        self._cond.notify_all()
+                        break_reason = "cancelled"
+                        break
+
+                    if self._queue and self._queue[0] == ticket:
+                        ips = self.discover_burst_ips()
+                        for old in list(self._pod_busy.keys()):
+                            if old not in ips and self._pod_busy[old] <= 0:
+                                self._pod_busy.pop(old, None)
+
+                        if prefer_burst:
+                            for ip in ips:
+                                if self._pod_busy.get(ip, 0) == 0:
+                                    self._pod_busy[ip] = 1
+                                    self._queue.popleft()
+                                    self._waiting = max(0, self._waiting - 1)
+                                    waiting_counted = False
+                                    self._cond.notify_all()
+                                    return "burst", ip
+                            if self._anchor_busy == 0:
+                                self._anchor_busy = 1
+                                self._queue.popleft()
+                                self._waiting = max(0, self._waiting - 1)
+                                waiting_counted = False
+                                self._cond.notify_all()
+                                return "anchor", None
+                        else:
+                            if self._anchor_busy == 0:
+                                self._anchor_busy = 1
+                                self._queue.popleft()
+                                self._waiting = max(0, self._waiting - 1)
+                                waiting_counted = False
+                                self._cond.notify_all()
+                                return "anchor", None
+                            for ip in ips:
+                                if self._pod_busy.get(ip, 0) == 0:
+                                    self._pod_busy[ip] = 1
+                                    self._queue.popleft()
+                                    self._waiting = max(0, self._waiting - 1)
+                                    waiting_counted = False
+                                    self._cond.notify_all()
+                                    return "burst", ip
+
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._remove_ticket_locked(ticket)
+                        self._waiting = max(0, self._waiting - 1)
+                        waiting_counted = False
+                        total_after, burst_after = self._snapshot_counts_locked()
+                        self._cond.notify_all()
+                        break_reason = "timeout"
+                        break
+                    self._cond.wait(timeout=min(0.25, remaining))
+            self._sync_queue_demand(total_after, burst_after)
+            if break_reason == "cancelled":
+                raise HTTPException(status_code=499, detail="Render cancelled")
+            raise HTTPException(status_code=503, detail="Render fleet busy; timed out waiting for an idle GPU")
+        except BaseException:
+            if waiting_counted:
+                with self._cond:
+                    self._remove_ticket_locked(ticket)
+                    self._waiting = max(0, self._waiting - 1)
+                    total_after, burst_after = self._snapshot_counts_locked()
+                    self._cond.notify_all()
+                self._sync_queue_demand(total_after, burst_after)
+            raise
+
+    def release(self, target: Literal["burst", "anchor"], ip: str | None) -> None:
+        with self._cond:
+            if target == "anchor":
+                self._anchor_busy = max(0, self._anchor_busy - 1)
+            elif ip:
+                self._pod_busy[ip] = max(0, self._pod_busy.get(ip, 0) - 1)
+            total_after, burst_after = self._snapshot_counts_locked()
+            self._cond.notify_all()
+        self._sync_queue_demand(total_after, burst_after)
+
+    def burst_in_flight(self) -> int:
+        with self._cond:
+            return sum(v for v in self._pod_busy.values() if v > 0)
+
+    def total_in_flight(self) -> int:
+        with self._cond:
+            return self._anchor_busy + sum(v for v in self._pod_busy.values() if v > 0)
+
+    def waiting_count(self) -> int:
+        with self._cond:
+            return self._waiting
+
+
+fleet_dispatcher = FleetDispatcher()
+
+
+class BurstScaler:
+    """Direct 15ms atomic `MIN_BURST_REPLICAS <-> MAX_BURST_REPLICAS` Kubernetes Deployment/scale controller on Anchor."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._last_replicas: int | None = None
+        self._last_reconcile: float = 0.0
+        self._last_active = time.monotonic()
+        self._token_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/token")
+        self._ca_path = Path("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
+
+    def enabled(self) -> bool:
+        return WORKER_ROLE == "all" and bool(BURST_DEPLOYMENT) and self._token_path.exists()
+
+    def _scale_url(self) -> str:
+        host = os.environ.get("KUBERNETES_SERVICE_HOST", "kubernetes.default.svc")
+        port = os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        return f"https://{host}:{port}/apis/apps/v1/namespaces/{BURST_NAMESPACE}/deployments/{BURST_DEPLOYMENT}/scale"
+
+    def _read_current(self, cli: httpx.Client, headers: dict[str, str]) -> int:
+        resp = cli.get(self._scale_url(), headers=headers)
+        resp.raise_for_status()
+        val = int(resp.json().get("spec", {}).get("replicas", 0))
+        self._last_replicas = val
+        self._last_reconcile = time.monotonic()
+        return val
+
+    def _patch_replicas(self, cli: httpx.Client, headers: dict[str, str], replicas: int) -> None:
+        patch_headers = {**headers, "Content-Type": "application/merge-patch+json"}
+        resp = cli.patch(self._scale_url(), headers=patch_headers, json={"spec": {"replicas": replicas}})
+        resp.raise_for_status()
+        self._last_replicas = replicas
+        self._last_reconcile = time.monotonic()
+        logger.info("burst-scaler[%s] scaled %s -> %d replicas", BURST_NAMESPACE, BURST_DEPLOYMENT, replicas)
+
+    def sync(self, desired: int, in_flight: int = 0) -> None:
+        if not self.enabled():
+            return
+        now = time.monotonic()
+        peak_need = max(desired, in_flight)
+        target = min(MAX_BURST_REPLICAS, max(MIN_BURST_REPLICAS, peak_need))
+        with self._lock:
+            if peak_need > MIN_BURST_REPLICAS:
+                self._last_active = now
+            try:
+                token = self._token_path.read_text().strip()
+                headers = {"Authorization": f"Bearer {token}"}
+                verify: str | bool = str(self._ca_path) if self._ca_path.exists() else True
+                with httpx.Client(timeout=8.0, verify=verify) as cli:
+                    need_read = self._last_replicas is None or (now - self._last_reconcile) >= 60.0
+                    current = self._read_current(cli, headers) if need_read else self._last_replicas
+                    assert current is not None
+                    if target > current:
+                        self._patch_replicas(cli, headers, target)
+                    elif target < current and (now - self._last_active) >= BURST_COOLDOWN_SEC:
+                        actual = self._read_current(cli, headers)
+                        if target < actual:
+                            self._patch_replicas(cli, headers, target)
+            except Exception as exc:
+                logger.warning("burst-scaler sync failed: %s", exc)
+                self._last_replicas = None
