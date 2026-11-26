@@ -1,43 +1,47 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: acestep-xl-15-turbo
+  name: acestep-xl-15
   namespace: rawchunks
   labels:
-    app: acestep-xl-15-turbo
+    app: acestep-xl-15
     tier: generation
 spec:
   replicas: 1
-  progressDeadlineSeconds: 1200
+  progressDeadlineSeconds: 1800
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: acestep-xl-15-turbo
+      app: acestep-xl-15
   template:
     metadata:
       labels:
-        app: acestep-xl-15-turbo
+        app: acestep-xl-15
         tier: generation
     spec:
       nodeSelector:
-        cloud.google.com/gke-nodepool: gpu-l4-warm
-        cloud.google.com/gke-accelerator: nvidia-l4
+        role: generation
+        cloud.google.com/gke-accelerator: nvidia-tesla-a100
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists
           effect: NoSchedule
+        - key: role
+          operator: Equal
+          value: generation
+          effect: NoSchedule
       volumes:
         - name: checkpoints
           persistentVolumeClaim:
-            claimName: checkpoints
+            claimName: genweights
         - name: dshm
           emptyDir:
             medium: Memory
             sizeLimit: 16Gi
       containers:
         - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:a8c6b26a465f2f2d8c78359248a2ab1bf2531deb19cace5955b478d01f7da2c5
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:11b7becdc684a54a2d24bc49776b8f95d213a9412d4765c764041ea829aa755f
           imagePullPolicy: IfNotPresent
           command:
             - uv
@@ -73,15 +77,21 @@ spec:
             - name: DEFAULT_DIT_MODEL
               value: acestep-v15-xl-turbo
             - name: DEFAULT_LM_MODEL
-              value: acestep-5Hz-lm-0.6B
+              value: acestep-5Hz-lm-1.7B
             - name: ACESTEP_CONFIG_PATH
               value: acestep-v15-xl-turbo
+            - name: ACESTEP_CONFIG_PATH2
+              value: acestep-v15-xl-sft
+            - name: ACESTEP_CONFIG_PATH3
+              value: acestep-v15-xl-base
+            - name: ACESTEP_VAE_CHECKPOINT
+              value: scragvae
             - name: ACESTEP_NO_INIT
               value: "false"
             - name: HF_ENABLE_PARALLEL_LOADING
               value: "true"
             - name: ACESTEP_LM_MODEL_PATH
-              value: acestep-5Hz-lm-0.6B
+              value: acestep-5Hz-lm-1.7B
             - name: ACESTEP_LM_BACKEND
               value: vllm
             - name: ACESTEP_CONFIG_TURBO
@@ -93,419 +103,23 @@ spec:
             - name: ACESTEP_LM_OFFLOAD_TO_CPU
               value: "false"
             - name: ACESTEP_SAVE_MEMORY
-              value: "false"
+              value: "true"
             - name: ACESTEP_VAE_DECODE_CHUNK_SIZE
-              value: "1536"
+              value: "768"
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: "expandable_segments:True"
             - name: ACESTEP_MPS_DECODE_OFFLOAD
               value: "false"
             - name: ACESTEP_COMPILE_MODEL
               value: "true"
-            - name: ACESTEP_LORA_HOT_CACHE
-              value: "true"
-            - name: ACESTEP_INIT_DEMUCS
-              value: "false"
-            - name: ACESTEP_ON_DEMAND_MODEL_LOAD
-              value: "false"
-            - name: ACESTEP_MAX_EXECUTORS
-              value: "32"
-            - name: ACESTEP_QUEUE_WORKERS
+            - name: TORCHINDUCTOR_FX_GRAPH_CACHE
               value: "1"
-            - name: ACESTEP_API_WORKERS
+            - name: TORCHINDUCTOR_AUTOGRAD_CACHE
               value: "1"
-            - name: ACESTEP_TMPDIR
-              value: /dev/shm/acestep
-            - name: VALKEY_REQUESTS_SERVICE_URI
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: VALKEY_REQUESTS_SERVICE_URI
-            - name: VALKEY_REQUESTS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: VALKEY_REQUESTS_PASSWORD
-            - name: CF_ACCOUNT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_ACCOUNT_ID
-                  optional: true
-            - name: CF_GLOBAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_GLOBAL_TOKEN
-                  optional: true
-            - name: CF_API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_API_TOKEN
-                  optional: true
-            - name: R2_BUCKET_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: R2_BUCKET_NAME
-                  optional: true
-            - name: ACESTEP_ROLE
-              value: generation
-            - name: ACESTEP_QUEUE_NAMESPACE
-              value: rawchunks:worker:turbo
-            - name: ACESTEP_TRAINING_URL
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: ACESTEP_TRAINING_URL
-          volumeMounts:
-            - name: checkpoints
-              mountPath: /checkpoints
-            - name: dshm
-              mountPath: /dev/shm
-          resources:
-            requests:
-              nvidia.com/gpu: 1
-              memory: 20Gi
-              cpu: 4000m
-            limits:
-              nvidia.com/gpu: 1
-              memory: 27Gi
-              cpu: 7500m
-          readinessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            failureThreshold: 3
-            timeoutSeconds: 5
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-          startupProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            failureThreshold: 120
-            timeoutSeconds: 5
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 30
-            failureThreshold: 5
-            timeoutSeconds: 5
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 120
-      securityContext:
-        seccompProfile:
-          type: RuntimeDefault
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: acestep-xl-15-sft
-  namespace: rawchunks
-  labels:
-    app: acestep-xl-15-sft
-    tier: generation
-spec:
-  replicas: 1
-  progressDeadlineSeconds: 1200
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels:
-      app: acestep-xl-15-sft
-  template:
-    metadata:
-      labels:
-        app: acestep-xl-15-sft
-        tier: generation
-    spec:
-      nodeSelector:
-        cloud.google.com/gke-nodepool: gpu-l4-warm
-        cloud.google.com/gke-accelerator: nvidia-l4
-      tolerations:
-        - key: nvidia.com/gpu
-          operator: Exists
-          effect: NoSchedule
-      volumes:
-        - name: checkpoints
-          persistentVolumeClaim:
-            claimName: checkpoints-sft
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 16Gi
-      containers:
-        - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:a8c6b26a465f2f2d8c78359248a2ab1bf2531deb19cace5955b478d01f7da2c5
-          imagePullPolicy: IfNotPresent
-          command:
-            - uv
-            - run
-            - --no-sync
-            - python
-            - -m
-            - acestep.api_server
-            - --host
-            - 0.0.0.0
-            - --port
-            - "8001"
-          ports:
-            - containerPort: 8001
-              name: http
-          env:
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: acestep-secrets
-                  key: HF_TOKEN
-            - name: ACESTEP_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: acestep-secrets
-                  key: ACESTEP_API_KEY
-            - name: CHECKPOINTS_DIR
-              value: /checkpoints
-            - name: HF_HOME
-              value: /checkpoints
-            - name: ACESTEP_CHECKPOINTS_DIR
-              value: /checkpoints
-            - name: DEFAULT_DIT_MODEL
-              value: acestep-v15-xl-sft
-            - name: DEFAULT_LM_MODEL
-              value: acestep-5Hz-lm-0.6B
-            - name: ACESTEP_CONFIG_PATH
-              value: acestep-v15-xl-sft
-            - name: ACESTEP_NO_INIT
-              value: "false"
-            - name: HF_ENABLE_PARALLEL_LOADING
-              value: "true"
-            - name: ACESTEP_LM_MODEL_PATH
-              value: acestep-5Hz-lm-0.6B
-            - name: ACESTEP_LM_BACKEND
-              value: vllm
-            - name: ACESTEP_OFFLOAD_TO_CPU
-              value: "false"
-            - name: ACESTEP_OFFLOAD_DIT_TO_CPU
-              value: "false"
-            - name: ACESTEP_LM_OFFLOAD_TO_CPU
-              value: "false"
-            - name: ACESTEP_SAVE_MEMORY
-              value: "false"
-            - name: ACESTEP_VAE_DECODE_CHUNK_SIZE
-              value: "1536"
-            - name: ACESTEP_MPS_DECODE_OFFLOAD
-              value: "false"
-            - name: ACESTEP_COMPILE_MODEL
-              value: "true"
-            - name: ACESTEP_LORA_HOT_CACHE
-              value: "true"
-            - name: ACESTEP_INIT_DEMUCS
-              value: "false"
-            - name: ACESTEP_ON_DEMAND_MODEL_LOAD
-              value: "false"
-            - name: ACESTEP_MAX_EXECUTORS
-              value: "32"
-            - name: ACESTEP_QUEUE_WORKERS
-              value: "1"
-            - name: ACESTEP_API_WORKERS
-              value: "1"
-            - name: ACESTEP_TMPDIR
-              value: /dev/shm/acestep
-            - name: VALKEY_REQUESTS_SERVICE_URI
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: VALKEY_REQUESTS_SERVICE_URI
-            - name: VALKEY_REQUESTS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: VALKEY_REQUESTS_PASSWORD
-            - name: CF_ACCOUNT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_ACCOUNT_ID
-                  optional: true
-            - name: CF_GLOBAL_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_GLOBAL_TOKEN
-                  optional: true
-            - name: CF_API_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CF_API_TOKEN
-                  optional: true
-            - name: R2_BUCKET_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: R2_BUCKET_NAME
-                  optional: true
-            - name: ACESTEP_ROLE
-              value: generation
-            - name: ACESTEP_QUEUE_NAMESPACE
-              value: rawchunks:worker:sft
-            - name: ACESTEP_TRAINING_URL
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: ACESTEP_TRAINING_URL
-          volumeMounts:
-            - name: checkpoints
-              mountPath: /checkpoints
-            - name: dshm
-              mountPath: /dev/shm
-          resources:
-            requests:
-              nvidia.com/gpu: 1
-              memory: 20Gi
-              cpu: 4000m
-            limits:
-              nvidia.com/gpu: 1
-              memory: 27Gi
-              cpu: 7500m
-          readinessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            failureThreshold: 3
-            timeoutSeconds: 5
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-                - ALL
-          startupProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            failureThreshold: 120
-            timeoutSeconds: 5
-          livenessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 30
-            failureThreshold: 5
-            timeoutSeconds: 5
-      automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 120
-      securityContext:
-        seccompProfile:
-          type: RuntimeDefault
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: acestep-xl-15-base
-  namespace: rawchunks
-  labels:
-    app: acestep-xl-15-base
-    tier: generation
-spec:
-  replicas: 1
-  progressDeadlineSeconds: 1200
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels:
-      app: acestep-xl-15-base
-  template:
-    metadata:
-      labels:
-        app: acestep-xl-15-base
-        tier: generation
-    spec:
-      nodeSelector:
-        cloud.google.com/gke-nodepool: gpu-l4-warm
-        cloud.google.com/gke-accelerator: nvidia-l4
-      tolerations:
-        - key: nvidia.com/gpu
-          operator: Exists
-          effect: NoSchedule
-      volumes:
-        - name: checkpoints
-          persistentVolumeClaim:
-            claimName: checkpoints-base
-        - name: dshm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 16Gi
-      containers:
-        - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:a8c6b26a465f2f2d8c78359248a2ab1bf2531deb19cace5955b478d01f7da2c5
-          imagePullPolicy: IfNotPresent
-          command:
-            - uv
-            - run
-            - --no-sync
-            - python
-            - -m
-            - acestep.api_server
-            - --host
-            - 0.0.0.0
-            - --port
-            - "8001"
-          ports:
-            - containerPort: 8001
-              name: http
-          env:
-            - name: HF_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: acestep-secrets
-                  key: HF_TOKEN
-            - name: ACESTEP_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: acestep-secrets
-                  key: ACESTEP_API_KEY
-            - name: CHECKPOINTS_DIR
-              value: /checkpoints
-            - name: HF_HOME
-              value: /checkpoints
-            - name: ACESTEP_CHECKPOINTS_DIR
-              value: /checkpoints
-            - name: DEFAULT_DIT_MODEL
-              value: acestep-v15-xl-base
-            - name: DEFAULT_LM_MODEL
-              value: acestep-5Hz-lm-0.6B
-            - name: ACESTEP_CONFIG_PATH
-              value: acestep-v15-xl-base
-            - name: ACESTEP_NO_INIT
-              value: "false"
-            - name: HF_ENABLE_PARALLEL_LOADING
-              value: "true"
-            - name: ACESTEP_LM_MODEL_PATH
-              value: acestep-5Hz-lm-0.6B
-            - name: ACESTEP_LM_BACKEND
-              value: vllm
-            - name: ACESTEP_OFFLOAD_TO_CPU
-              value: "false"
-            - name: ACESTEP_OFFLOAD_DIT_TO_CPU
-              value: "false"
-            - name: ACESTEP_LM_OFFLOAD_TO_CPU
-              value: "false"
-            - name: ACESTEP_SAVE_MEMORY
-              value: "false"
-            - name: ACESTEP_VAE_DECODE_CHUNK_SIZE
-              value: "1536"
-            - name: ACESTEP_MPS_DECODE_OFFLOAD
-              value: "false"
-            - name: ACESTEP_COMPILE_MODEL
-              value: "true"
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /checkpoints/.cache/compile/sm_80/inductor
+            - name: TRITON_CACHE_DIR
+              value: /checkpoints/.cache/compile/sm_80/triton
             - name: ACESTEP_LORA_HOT_CACHE
               value: "true"
             - name: ACESTEP_INIT_DEMUCS
@@ -548,16 +162,10 @@ spec:
                   name: backend-secrets
                   key: CF_API_TOKEN
                   optional: true
-            - name: R2_BUCKET_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: R2_BUCKET_NAME
-                  optional: true
             - name: ACESTEP_ROLE
               value: generation
             - name: ACESTEP_QUEUE_NAMESPACE
-              value: rawchunks:worker:base
+              value: worker
             - name: ACESTEP_TRAINING_URL
               valueFrom:
                 secretKeyRef:
@@ -571,12 +179,12 @@ spec:
           resources:
             requests:
               nvidia.com/gpu: 1
-              memory: 20Gi
-              cpu: 4000m
+              memory: 40Gi
+              cpu: 6000m
             limits:
               nvidia.com/gpu: 1
-              memory: 27Gi
-              cpu: 7500m
+              memory: 72Gi
+              cpu: 10000m
           readinessProbe:
             httpGet:
               path: /health
@@ -594,7 +202,7 @@ spec:
               path: /health
               port: http
             periodSeconds: 10
-            failureThreshold: 120
+            failureThreshold: 180
             timeoutSeconds: 5
           livenessProbe:
             httpGet:
@@ -623,7 +231,7 @@ spec:
       targetPort: 8001
       name: http
   selector:
-    app: acestep-xl-15-turbo
+    app: acestep-xl-15
 ---
 apiVersion: v1
 kind: Service
@@ -639,7 +247,7 @@ spec:
       targetPort: 8001
       name: http
   selector:
-    app: acestep-xl-15-turbo
+    app: acestep-xl-15
 ---
 apiVersion: v1
 kind: Service
@@ -655,7 +263,7 @@ spec:
       targetPort: 8001
       name: http
   selector:
-    app: acestep-xl-15-sft
+    app: acestep-xl-15
 ---
 apiVersion: v1
 kind: Service
@@ -671,7 +279,7 @@ spec:
       targetPort: 8001
       name: http
   selector:
-    app: acestep-xl-15-base
+    app: acestep-xl-15
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -681,7 +289,7 @@ metadata:
   labels:
     app: acestep-training
 spec:
-  replicas: 1
+  replicas: 0
   progressDeadlineSeconds: 1200
   strategy:
     type: Recreate
@@ -694,11 +302,15 @@ spec:
         app: acestep-training
     spec:
       nodeSelector:
-        cloud.google.com/gke-nodepool: gpu-l4-warm
-        cloud.google.com/gke-accelerator: nvidia-l4
+        role: training
+        cloud.google.com/gke-accelerator: nvidia-rtx-pro-6000
       tolerations:
         - key: nvidia.com/gpu
           operator: Exists
+          effect: NoSchedule
+        - key: role
+          operator: Equal
+          value: training
           effect: NoSchedule
         - key: cloud.google.com/gke-spot
           operator: Equal
@@ -707,14 +319,14 @@ spec:
       volumes:
         - name: checkpoints
           persistentVolumeClaim:
-            claimName: acestep-checkpoints-pvc
+            claimName: trainweights
         - name: dshm
           emptyDir:
             medium: Memory
             sizeLimit: 16Gi
       containers:
         - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:a8c6b26a465f2f2d8c78359248a2ab1bf2531deb19cace5955b478d01f7da2c5
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:9196042c809796ed3da9b759c23c9def6e8f298749a55e7363528f26580f9d05
           imagePullPolicy: IfNotPresent
           command:
             - uv
@@ -748,25 +360,25 @@ spec:
             - name: ACESTEP_CHECKPOINTS_DIR
               value: /checkpoints
             - name: DEFAULT_DIT_MODEL
-              value: acestep-v15-xl-turbo
+              value: acestep-v15-xl-sft
             - name: DEFAULT_LM_MODEL
-              value: acestep-5Hz-lm-0.6B
+              value: acestep-5Hz-lm-4B
             - name: ACESTEP_CONFIG_PATH
-              value: acestep-v15-xl-turbo
+              value: acestep-v15-xl-sft
             - name: ACESTEP_NO_INIT
               value: "true"
             - name: HF_ENABLE_PARALLEL_LOADING
               value: "true"
             - name: ACESTEP_LM_MODEL_PATH
-              value: acestep-5Hz-lm-0.6B
+              value: acestep-5Hz-lm-4B
             - name: ACESTEP_OFFLOAD_TO_CPU
-              value: "true"
+              value: "false"
             - name: ACESTEP_OFFLOAD_DIT_TO_CPU
               value: "false"
             - name: ACESTEP_LM_OFFLOAD_TO_CPU
-              value: "true"
+              value: "false"
             - name: ACESTEP_SAVE_MEMORY
-              value: "true"
+              value: "false"
             - name: ACESTEP_ON_DEMAND_MODEL_LOAD
               value: "false"
             - name: ACESTEP_QUEUE_WORKERS
@@ -775,6 +387,12 @@ spec:
               value: "1"
             - name: ACESTEP_TMPDIR
               value: /checkpoints/runtime
+            - name: TORCHINDUCTOR_FX_GRAPH_CACHE
+              value: "1"
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /checkpoints/.cache/compile/sm_120/inductor
+            - name: TRITON_CACHE_DIR
+              value: /checkpoints/.cache/compile/sm_120/triton
             - name: VALKEY_REQUESTS_SERVICE_URI
               valueFrom:
                 secretKeyRef:
@@ -803,16 +421,10 @@ spec:
                   name: backend-secrets
                   key: CF_API_TOKEN
                   optional: true
-            - name: R2_BUCKET_NAME
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: R2_BUCKET_NAME
-                  optional: true
             - name: ACESTEP_ROLE
               value: training
             - name: ACESTEP_QUEUE_NAMESPACE
-              value: rawchunks:training
+              value: training
             - name: ACESTEP_TRAINING_ARTIFACT_ROOT
               value: /checkpoints/runtime/training
           volumeMounts:
@@ -823,12 +435,12 @@ spec:
           resources:
             requests:
               nvidia.com/gpu: 1
-              memory: 20Gi
-              cpu: 4000m
+              memory: 36Gi
+              cpu: 8000m
             limits:
               nvidia.com/gpu: 1
-              memory: 27Gi
-              cpu: 7500m
+              memory: 76Gi
+              cpu: 20000m
           readinessProbe:
             httpGet:
               path: /health
@@ -880,13 +492,13 @@ spec:
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
-  name: acestep-turbo-scaler
+  name: acestep-scaler
   namespace: rawchunks
 spec:
   scaleTargetRef:
-    name: acestep-xl-15-turbo
+    name: acestep-xl-15
   minReplicaCount: 1
-  maxReplicaCount: 8
+  maxReplicaCount: 2
   cooldownPeriod: 300
   pollingInterval: 5
   triggers:
@@ -897,54 +509,8 @@ spec:
         username: default
         enableTLS: "true"
         unsafeSsl: "true"
-        listName: rawchunks:worker:turbo:pending
-        listLength: "2"
----
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata:
-  name: acestep-sft-scaler
-  namespace: rawchunks
-spec:
-  scaleTargetRef:
-    name: acestep-xl-15-sft
-  minReplicaCount: 1
-  maxReplicaCount: 4
-  cooldownPeriod: 300
-  pollingInterval: 5
-  triggers:
-    - type: redis
-      metadata:
-        address: requests-rawchunks.b.aivencloud.com:24348
-        passwordFromEnv: VALKEY_REQUESTS_PASSWORD
-        username: default
-        enableTLS: "true"
-        unsafeSsl: "true"
-        listName: rawchunks:worker:sft:pending
-        listLength: "2"
----
-apiVersion: keda.sh/v1alpha1
-kind: ScaledObject
-metadata:
-  name: acestep-base-scaler
-  namespace: rawchunks
-spec:
-  scaleTargetRef:
-    name: acestep-xl-15-base
-  minReplicaCount: 1
-  maxReplicaCount: 4
-  cooldownPeriod: 300
-  pollingInterval: 5
-  triggers:
-    - type: redis
-      metadata:
-        address: requests-rawchunks.b.aivencloud.com:24348
-        passwordFromEnv: VALKEY_REQUESTS_PASSWORD
-        username: default
-        enableTLS: "true"
-        unsafeSsl: "true"
-        listName: rawchunks:worker:base:pending
-        listLength: "2"
+        listName: worker:pending
+        listLength: "3"
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
@@ -954,10 +520,10 @@ metadata:
 spec:
   scaleTargetRef:
     name: acestep-training
-  minReplicaCount: 1
+  minReplicaCount: 0
   maxReplicaCount: 1
   cooldownPeriod: 600
-  pollingInterval: 10
+  pollingInterval: 5
   triggers:
     - type: redis
       metadata:
@@ -966,5 +532,5 @@ spec:
         username: default
         enableTLS: "true"
         unsafeSsl: "true"
-        listName: rawchunks:training:pending
+        listName: training:pending
         listLength: "1"
