@@ -1559,3 +1559,141 @@ class UpscaleRequest(BaseModel):
     prompt_embeds_b64: str | None = None
     target: Literal["1080p", "4k"] = "1080p"
     seed: int | None = None
+
+
+@app.get("/health")
+def health() -> dict[str, object]:
+    desired, jobs = demand_tracker.snapshot()
+    free_gb = 0.0
+    used_gb = 0.0
+    if torch.cuda.is_available():
+        free_b, total_b = torch.cuda.mem_get_info(0)
+        free_gb = round(free_b / 1e9, 2)
+        used_gb = round((total_b - free_b) / 1e9, 2)
+    return {
+        "ok": True,
+        "role": WORKER_ROLE,
+        "draining": draining_event.is_set(),
+        "warmed": engine.warmed,
+        "base_loaded": engine.base_loaded,
+        "load_ms": engine.load_ms,
+        "cuda": torch.cuda.is_available(),
+        "gpus": engine.gpu_count,
+        "mode": f"sp{engine.gpu_count}" if engine.gpu_count >= 2 else "single",
+        "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
+        "vram_used_gb": used_gb,
+        "vram_free_gb": free_gb,
+        "precision": LTX_PRECISION,
+        "compile_backend": COMPILE_BACKEND,
+        "cudagraph": USE_CUDAGRAPH,
+        "diffvae": DIFFVAE_MODE_RAW,
+        "default_sampler": DEFAULT_SAMPLER,
+        "backbone": f"distilled_{LTX_PRECISION}",
+        "gcs_bucket": GCS_BUCKET,
+        "gcs_transport": GCS_TRANSPORT,
+        "burst_ready": len(fleet_dispatcher.discover_burst_ips()),
+        "min_burst": MIN_BURST_REPLICAS,
+        "max_burst": MAX_BURST_REPLICAS,
+        "in_flight": fleet_dispatcher.total_in_flight(),
+        "waiting": fleet_dispatcher.waiting_count(),
+        "demand": desired,
+        "active_jobs": jobs,
+    }
+
+
+@app.get("/ready")
+def ready() -> Response:
+    if draining_event.is_set():
+        return Response(content='{"ready":false,"draining":true}', media_type="application/json", status_code=503)
+    if not engine.base_loaded:
+        return Response(content='{"ready":false}', media_type="application/json", status_code=503)
+    if engine.mgpu is not None and not engine.mgpu.is_alive:
+        return Response(content='{"ready":false}', media_type="application/json", status_code=503)
+    return Response(content='{"ready":true}', media_type="application/json", status_code=200)
+
+
+@app.post("/warm")
+def warm(hold_ms: int = 0, authorization: str | None = Header(default=None)) -> dict[str, object]:
+    _check_auth(authorization)
+    return engine.warm(hold_ms=hold_ms)
+
+
+@app.post("/demand")
+def set_demand(req: DemandRequest, authorization: str | None = Header(default=None)) -> dict[str, object]:
+    _check_auth(authorization)
+    total = demand_tracker.set_job(req.job_id, req.desired, req.ttl_sec)
+    if burst_scaler.enabled():
+        threading.Thread(
+            target=burst_scaler.sync,
+            args=(total, fleet_dispatcher.burst_in_flight()),
+            daemon=True,
+        ).start()
+    return {"ok": True, "desired": total, "burst_ready": len(fleet_dispatcher.discover_burst_ips())}
+
+
+@app.post("/cancel")
+def cancel_jobs(
+    req: CancelRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> dict[str, object]:
+    _check_auth(authorization)
+    matched = cancellation_registry.cancel(
+        request_id=req.request_id,
+        job_id=req.job_id,
+        song_id=req.song_id,
+        all_jobs=req.all,
+    )
+    if WORKER_ROLE == "all" and x_internal_direct != "1":
+        _fanout_burst_cancel(req.model_dump(), authorization)
+    logger.info(
+        "cancel[%s] req=%s job=%s song=%s all=%s matched=%d",
+        WORKER_ROLE,
+        req.request_id,
+        req.job_id,
+        req.song_id,
+        req.all,
+        matched,
+    )
+    return {"ok": True, "matched": matched}
+
+
+@app.get("/metrics/demand")
+def metrics_demand() -> dict[str, object]:
+    desired, jobs = demand_tracker.snapshot()
+    return {"desired": desired, "active_jobs": jobs, "burst_ready": len(fleet_dispatcher.discover_burst_ips())}
+
+
+@app.get("/negative-embed")
+def negative_embed(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    _check_auth(authorization)
+    engine._ensure_base_loaded()
+    return {"neg_prompt_embeds_b64": engine.neg_embeds_b64}
+
+
+@app.post("/encode")
+def encode_batch(req: EncodeRequest, authorization: str | None = Header(default=None)) -> dict[str, object]:
+    _check_auth(authorization)
+    t0 = time.monotonic()
+    embed_ids = [embed_cache.key_for_prompt(p) for p in req.prompts]
+    missing_map: dict[str, str] = {}
+    for eid, p in zip(embed_ids, req.prompts, strict=True):
+        if eid not in missing_map and not embed_cache.has(eid):
+            missing_map[eid] = p
+
+    if missing_map:
+        miss_keys = list(missing_map.keys())
+        miss_prompts = [missing_map[k] for k in miss_keys]
+        encoded = engine.encode_prompts(miss_prompts)
+        embed_cache.put_keyed(list(zip(miss_keys, encoded, strict=True)))
+
+    cached_hits = len(embed_ids) - len(missing_map)
+    out: dict[str, object] = {
+        "embed_ids": embed_ids,
+        "count": len(embed_ids),
+        "cached_hits": cached_hits,
+        "elapsed_ms": int((time.monotonic() - t0) * 1000),
+    }
+    if req.inline:
+        out["embeds"] = [embed_cache.get(eid) for eid in embed_ids]
+    return out
