@@ -1,0 +1,370 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: video
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: video-worker
+  namespace: video
+  annotations:
+    iam.gke.io/gcp-service-account: 619505462454-compute@developer.gserviceaccount.com
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: video-burst-scaler
+  namespace: video
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    resourceNames: ["video-burst"]
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: video-burst-scaler
+  namespace: video
+subjects:
+  - kind: ServiceAccount
+    name: video-worker
+    namespace: video
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: video-burst-scaler
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: video-anchor
+  namespace: video
+  labels:
+    app: video-anchor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: video-anchor
+  template:
+    metadata:
+      labels:
+        app: video-anchor
+    spec:
+      serviceAccountName: video-worker
+      nodeSelector:
+        role: anchor
+      tolerations:
+        - key: gpu-role
+          operator: Equal
+          value: anchor
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 180
+      containers:
+        - name: video
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:b1fb86cea5dc62c333cc590ffcbbe7e5da92a6dfbc5fbc0239d7ac0cf23b9e05
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: WORKER_ROLE
+              value: "all"
+            - name: LTX_PRECISION
+              value: "nvfp4"
+            - name: LTX_COMPILE_BACKEND
+              value: "ltx_kernels_inductor"
+            - name: LTX_CUDAGRAPH
+              value: "1"
+            - name: LTX_DIFFVAE_MODE
+              value: "combined_compile"
+            - name: LTX_DEFAULT_SAMPLER
+              value: "euler_ancestral"
+            - name: LTX_MSR_REF_FRAMES_S1
+              value: "1"
+            - name: LTX_EXPORT_MEGACACHE_PATH
+              value: "/tmp/ltx-2.5-cache/ltx_sm120_megacache.bin"
+            - name: GCS_BUCKET
+              value: "rawchunks-ltx-rapid-b"
+            - name: GCS_PREFIX
+              value: "ltx-2.5"
+            - name: GCS_TRANSPORT
+              value: "grpc"
+            - name: MODELS_DIR
+              value: "/tmp/ltx-2.5"
+            - name: BURST_HEADLESS_HOST
+              value: "video-burst-headless.video.svc.cluster.local"
+            - name: BURST_PORT
+              value: "8080"
+            - name: BURST_DEPLOYMENT
+              value: "video-burst"
+            - name: BURST_NAMESPACE
+              value: "video"
+            - name: BURST_COOLDOWN_SEC
+              value: "180"
+            - name: MIN_BURST_REPLICAS
+              value: "1"
+            - name: MAX_BURST_REPLICAS
+              value: "6"
+            - name: VIDEO_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: video-secrets
+                  key: VIDEO_API_KEY
+          resources:
+            requests:
+              cpu: "24"
+              memory: "110Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "44"
+              memory: "168Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: models-ram
+              mountPath: /tmp/ltx-2.5
+            - name: cache-ram
+              mountPath: /tmp/ltx-2.5-cache
+            - name: dshm
+              mountPath: /dev/shm
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 96
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+      volumes:
+        - name: models-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 115Gi
+        - name: cache-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: video-anchor
+  namespace: video
+  labels:
+    app: video-anchor
+  annotations:
+    networking.gke.io/load-balancer-type: "Internal"
+spec:
+  type: LoadBalancer
+  selector:
+    app: video-anchor
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: video-anchor-internal
+  namespace: video
+  labels:
+    app: video-anchor
+spec:
+  type: ClusterIP
+  selector:
+    app: video-anchor
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: video-burst
+  namespace: video
+  labels:
+    app: video-burst
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: video-burst
+  template:
+    metadata:
+      labels:
+        app: video-burst
+    spec:
+      serviceAccountName: video-worker
+      nodeSelector:
+        role: burst
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: topology.kubernetes.io/zone
+                    operator: In
+                    values:
+                      - us-central1-c
+                      - us-central1-f
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: video-burst
+      tolerations:
+        - key: gpu-role
+          operator: Equal
+          value: burst
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      terminationGracePeriodSeconds: 180
+      containers:
+        - name: video
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:b1fb86cea5dc62c333cc590ffcbbe7e5da92a6dfbc5fbc0239d7ac0cf23b9e05
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: PORT
+              value: "8080"
+            - name: WORKER_ROLE
+              value: "render"
+            - name: LTX_PRECISION
+              value: "nvfp4"
+            - name: LTX_COMPILE_BACKEND
+              value: "ltx_kernels_inductor"
+            - name: LTX_CUDAGRAPH
+              value: "1"
+            - name: LTX_DIFFVAE_MODE
+              value: "combined_compile"
+            - name: LTX_DEFAULT_SAMPLER
+              value: "euler_ancestral"
+            - name: LTX_MSR_REF_FRAMES_S1
+              value: "1"
+            - name: ANCHOR_INTERNAL_URL
+              value: "http://video-anchor-internal:8080"
+            - name: GCS_BUCKET
+              value: "rawchunks-ltx-rapid-b"
+            - name: GCS_PREFIX
+              value: "ltx-2.5"
+            - name: GCS_TRANSPORT
+              value: "grpc"
+            - name: MODELS_DIR
+              value: "/tmp/ltx-2.5"
+            - name: VIDEO_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: video-secrets
+                  key: VIDEO_API_KEY
+          resources:
+            requests:
+              cpu: "20"
+              memory: "100Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "44"
+              memory: "168Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: models-ram
+              mountPath: /tmp/ltx-2.5
+            - name: cache-ram
+              mountPath: /tmp/ltx-2.5-cache
+            - name: dshm
+              mountPath: /dev/shm
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 96
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+      volumes:
+        - name: models-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 105Gi
+        - name: cache-ram
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: video-burst-headless
+  namespace: video
+  labels:
+    app: video-burst
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: video-burst
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
