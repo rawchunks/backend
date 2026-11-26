@@ -1,4 +1,4 @@
-import { getNetworkMode, recoverPayments } from './broker/payment.js';
+import { getFacilitatorChains, getNetworkMode, recoverPayments } from './broker/payment.js';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
@@ -15,7 +15,7 @@ import { scribeQueue } from './scribe/service.js';
 import { vibeRouter } from './agents/vibe/router.js';
 import { strudelRouter } from './agents/composer/router.js';
 import { directorRouter } from './agents/director/router.js';
-import { stopAllGenieSessions } from './agents/director/service.js';
+import { stopDirectorWorkers } from './agents/director/clips.js';
 import voiceRoutes from './voice/index.js';
 import { voiceService } from './voice/service.js';
 import { runMigrations } from './databases/migrate.js';
@@ -35,6 +35,7 @@ const HOST = process.env.HOST || '0.0.0.0';
 
 const app = Fastify({
   bodyLimit: 20 * 1024 * 1024,
+  requestTimeout: 0,
   logger: {
     level: process.env.LOG_LEVEL || 'info',
   },
@@ -44,6 +45,9 @@ let databaseReady = false;
 
 async function main() {
   const mode = getNetworkMode();
+  void getFacilitatorChains().catch((err) => {
+    app.log.warn(err, 'Failed to warm Compose facilitator chain cache at startup');
+  });
   if (process.env.CREDITS_ENABLED === 'true') installCreditBilling(app);
   // Ensure database tables exist
   try {
@@ -160,8 +164,8 @@ async function main() {
   await app.register(vibeRouter, { prefix: '/vibe' });
   await app.register(strudelRouter, { prefix: '/api/strudel' });
   await app.register(strudelRouter, { prefix: '/strudel' });
-  await app.register(directorRouter, { prefix: '/api/director' });
-  await app.register(directorRouter, { prefix: '/director' });
+  await app.register(directorRouter, { prefix: '/api/video' });
+  await app.register(directorRouter, { prefix: '/video' });
   await app.register(scribeRouter, { prefix: '/api/lyrics' });
   await app.register(scribeRouter, { prefix: '/lyrics' });
   await app.register(voiceRoutes, { prefix: '/api/voices' });
@@ -190,7 +194,7 @@ async function main() {
   app.get('/stream/:id', async (req: any, reply: any) => forward(`/api/songs/${encodeURIComponent(req.params.id)}/stream`)(req, reply));
   app.post('/sample', forward('/api/generation/sample'));
   app.post('/format', forward('/api/generation/format'));
-  app.post('/repaint', forward('/api/editing/repaint'));
+  app.post('/edit', forward('/api/editing/edit'));
   app.post('/layer', forward('/api/editing/layer'));
   app.post('/extend', forward('/api/editing/extend'));
   app.post('/remix', forward('/api/editing/remix'));
@@ -215,7 +219,7 @@ async function main() {
     return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
   });
 
-  app.addHook('onClose', async () => { await stopAllGenieSessions(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
+  app.addHook('onClose', async () => { await stopDirectorWorkers(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
   const shutdown = () => {
     void app.close().catch(error => {
       app.log.error(error, 'Failed to drain API connections');

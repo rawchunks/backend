@@ -1,367 +1,2037 @@
-import type { FastifyPluginAsync } from 'fastify';
+import { createHash, randomUUID } from 'node:crypto';
+import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { PassThrough } from 'node:stream';
 import { z } from 'zod';
-import { getVideoWipState } from './state.js';
+import { withJobLock } from '../../broker/valkey.js';
 import { projectSongs } from '../../databases/songs.js';
-import { readSong, readUser, RequestError } from '../../databases/users.js';
-import { analyzeSong } from './song.js';
+import { readSong, RequestError } from '../../databases/users.js';
+import { deleteFromR2 } from '../../storage/r2.js';
 import {
-  appendLiveVideoChunk,
-  commitVideoWip,
-  createGenieSession,
-  discardVideoWip,
-  endGenieSession,
-  finalizeVideoWip,
-  getLibrarySnapshot,
-  removeSongVideo,
-  runDirectorStream,
-  saveSongVideo,
-  translateLiveSteer,
-  type Event,
-} from './service.js';
+  createEmptyPlan,
+  reflectAndRepairTake,
+  runDirectorTurn,
+  sketchShotsBatch,
+  type AgentEvent,
+} from './agent.js';
+import { assemblePreview, cleanupWipObjects, commitPreviewToSong, removeSavedVideo } from './assemble.js';
+import {
+  cancelVideoJobs,
+  desiredBurstForPlan,
+  editShotClip,
+  formatUserError,
+  prewarmRenderAssets,
+  prewarmShotPrompt,
+  renderBatch,
+  resolutionRank,
+  upscaleBatch,
+  warmVideoFleet,
+} from './clips.js';
+import { planEdl } from './producer.js';
+import { generateAsset, generateFrame, normalizeAndStoreUpload } from './frames.js';
+import { computeRenderSec, extractShotVocals, findPrimaryHit, snapToGrid } from './rhythm.js';
+import { analyzeSong, analyzeSongFast, awaitDirectorSongContext } from './song.js';
+import {
+  abortJob,
+  abortSongJobs,
+  allShots,
+  CancelledError,
+  createIdleWip,
+  createJobSignal,
+  deleteWip,
+  deriveStage,
+  findShot,
+  FPS,
+  getWip,
+  isAbortError,
+  MAX_ASSETS,
+  publishJobEvent,
+  pushTake,
+  saveWip,
+  selectTake,
+  subscribeJobEvents,
+  upsertJob,
+  type Asset,
+  type EditKind,
+  type Job,
+  type Quality,
+  type Resolution,
+  type Shot,
+  type Wip,
+} from './state.js';
+
+const HEARTBEAT_MS = 15_000;
+const STALE_JOB_MS = 10 * 60_000;
+
+const qualitySchema = z.enum(['544p', '720p', '1080p']);
+const editKindSchema = z.enum(['restyle', 'retake', 'day_to_night', 'clean_plate', 'refine', 'inpaint']);
+const upscaleSchema = z.enum(['none', '1080p', '4k']);
 
 const planBody = z.object({
   songId: z.string().min(1),
-  guidance: z.string().max(1000).optional(),
+  instruction: z.string().max(1500).optional(),
+  sectionId: z.string().max(64).optional(),
+  shotId: z.string().max(64).optional(),
+  quality: qualitySchema.optional(),
 });
 
-const sessionBody = z.object({
+const songIdBody = z.object({
   songId: z.string().min(1),
 });
 
-const finalizeBody = z.object({
-  runId: z.string().min(1).max(128),
-  actCount: z.number().int().min(1).max(24).default(1),
-  actSpans: z
-    .array(
-      z.object({
-        actIndex: z.number().int().min(0).max(23),
-        startSec: z.number().min(0),
-        endSec: z.number().min(0),
-      })
-    )
-    .max(24)
-    .optional(),
+const cancelBody = z.object({
+  songId: z.string().min(1),
+  jobId: z.string().min(1).max(64).optional(),
 });
 
-const steerBody = z.object({
+const shotPatchBody = z.object({
   songId: z.string().min(1),
-  note: z.string().min(1).max(400),
-  currentSec: z.number().min(0).optional(),
-  concept: z.string().max(500).optional(),
+  shotId: z.string().min(1).max(64),
+  prompt: z.string().max(1200).optional(),
+  camera: z.string().max(300).optional(),
+  motion: z.string().max(300).optional(),
+  lipSync: z.boolean().optional(),
+  vocalCue: z.string().max(400).optional(),
+  continuity: z.enum(['continue', 'cut']).optional(),
+  audioTrack: z.enum(['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none']).optional(),
+  mode: z.enum(['image', 'refs', 'text']).optional(),
+  transition: z.enum(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']).optional(),
+  accent: z.enum(['none', 'pulse', 'ramp', 'strobe']).optional(),
+  startFramePrompt: z.string().max(1200).optional(),
+  endFramePrompt: z.string().max(1200).optional(),
+  assetIds: z.array(z.string().max(64)).max(MAX_ASSETS).optional(),
+  splitAtSec: z.number().positive().optional(),
+  approved: z.boolean().optional(),
+  activeTakeId: z.string().max(64).optional(),
+  trimInSec: z.number().min(0).max(30).optional(),
+  syncNudgeMs: z.number().min(-500).max(500).optional(),
+  mergeWithNext: z.boolean().optional(),
+  delete: z.boolean().optional(),
 });
+
+const sketchBody = z.object({
+  songId: z.string().min(1),
+  sectionId: z.string().max(64).optional(),
+  onlyUnsketched: z.boolean().optional(),
+});
+
+const biblePatchBody = z.object({
+  songId: z.string().min(1),
+  concept: z.string().max(800).optional(),
+  look: z.string().max(800).optional(),
+  palette: z.string().max(500).optional(),
+  lens: z.string().max(500).optional(),
+  lighting: z.string().max(500).optional(),
+  motif: z.string().max(500).optional(),
+  quality: qualitySchema.optional(),
+});
+
+const frameBody = z.object({
+  songId: z.string().min(1),
+  target: z.enum(['start', 'end', 'asset']),
+  shotId: z.string().max(64).optional(),
+  assetId: z.string().max(64).optional(),
+  label: z.string().max(80).optional(),
+  role: z.enum(['character', 'world', 'style', 'prop']).optional(),
+  prompt: z.string().min(1).max(1200),
+  edit: z.boolean().optional(),
+  imageSize: z.enum(['1K', '2K']).optional(),
+});
+
+const renderBody = z.object({
+  songId: z.string().min(1),
+  quality: qualitySchema.optional(),
+  sectionId: z.string().max(64).optional(),
+  shotId: z.string().max(64).optional(),
+  onlyUnrendered: z.boolean().optional(),
+});
+
+const editClipBody = z.object({
+  songId: z.string().min(1),
+  shotId: z.string().min(1).max(64),
+  instruction: z.string().min(1).max(800),
+  quality: qualitySchema.optional(),
+  editKind: editKindSchema.optional(),
+  startTime: z.number().min(0).max(20).optional(),
+  endTime: z.number().min(0).max(20).optional(),
+  maskUrl: z.string().url().optional(),
+  maskB64: z.string().max(15_000_000).optional(),
+});
+
+const assembleBody = z.object({
+  songId: z.string().min(1),
+  useProducer: z.boolean().optional(),
+  instruction: z.string().max(800).optional(),
+  upscale: upscaleSchema.optional(),
+  saveAfter: z.boolean().optional(),
+});
+
+function writeNdjson(stream: PassThrough, event: Record<string, unknown>): void {
+  if (!stream.destroyed && !stream.writableEnded) {
+    stream.write(`${JSON.stringify(event)}\n`);
+  }
+}
+
+function openNdjsonStream(reply: FastifyReply): {
+  stream: PassThrough;
+  send: (event: Record<string, unknown>) => void;
+  close: () => void;
+} {
+  const stream = new PassThrough();
+  reply.header('Content-Type', 'application/x-ndjson; charset=utf-8');
+  reply.header('Cache-Control', 'no-cache, no-transform');
+  reply.header('X-Accel-Buffering', 'no');
+
+  let closed = false;
+  const heartbeat = setInterval(() => {
+    writeNdjson(stream, { type: 'ping' });
+  }, HEARTBEAT_MS);
+  heartbeat.unref?.();
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    if (!stream.destroyed && !stream.writableEnded) {
+      stream.end();
+    }
+  };
+
+  reply.raw.once('close', close);
+
+  return {
+    stream,
+    send: (event) => {
+      if (!closed) writeNdjson(stream, event);
+    },
+    close,
+  };
+}
+
+function createJobRecord(
+  type: Job['type'],
+  label: string,
+  detail?: string,
+  targetIds?: string[]
+): Job {
+  const now = Date.now();
+  return {
+    id: `job-${randomUUID().slice(0, 8)}`,
+    type,
+    status: 'running',
+    label,
+    detail,
+    targetIds,
+    startedAt: now,
+    updatedAt: now,
+  };
+}
+
+function activeFreshJobs(wip: Wip | null | undefined): Job[] {
+  if (!wip || !Array.isArray(wip.jobs)) return [];
+  const now = Date.now();
+  return wip.jobs.filter(
+    (j) => j.status === 'running' && now - (j.updatedAt || j.startedAt || 0) < STALE_JOB_MS
+  );
+}
+
+function collectShotR2Keys(shot: Shot): string[] {
+  const keys = new Set<string>();
+  if (shot.startFrame?.key) keys.add(shot.startFrame.key);
+  if (shot.endFrame?.key) keys.add(shot.endFrame.key);
+  if (shot.clipKey) keys.add(shot.clipKey);
+  if (Array.isArray(shot.takes)) {
+    for (const tk of shot.takes) {
+      if (tk.key) keys.add(tk.key);
+    }
+  }
+  return [...keys];
+}
+
+function reindexPlan(wip: Wip): void {
+  if (!wip.plan) return;
+  let idx = 0;
+  for (const sec of wip.plan.sections) {
+    for (const sh of sec.shots) {
+      sh.index = idx++;
+      sh.sectionId = sec.id;
+    }
+  }
+}
+
+/**
+ * Short-duration state lock (~10ms) so quick metadata edits (`PATCH /shot`, `PATCH /bible`)
+ * never block behind multi-minute background renders and never get clobbered by render saves.
+ */
+async function mutateWip<T>(songId: string, fn: (wip: Wip | null) => Promise<T> | T): Promise<T> {
+  return withJobLock(`video:state:${songId}`, async () => {
+    const cur = await getWip(songId, { consistent: true });
+    return fn(cur);
+  });
+}
 
 export const directorRouter: FastifyPluginAsync = async (fastify) => {
   /**
-   * GET /director/libraries/:name (or /api/director/libraries/:name)
-   * Inspect modular Genie 4 director libraries (`styles`, `genie`, `choreography`, `timing`).
-   */
-  fastify.get<{ Params: { name: string } }>('/libraries/:name', async (request, reply) => {
-    const snapshot = getLibrarySnapshot(request.params.name);
-    if (!snapshot) {
-      return reply
-        .code(404)
-        .send({ error: 'Unknown director library (use styles, genie, choreography, or timing)' });
-    }
-    return reply.send(snapshot);
-  });
-
-  /**
-   * GET /director/wip/:songId (or /api/director/wip/:songId)
-   * Creator-only. Hydrates the full-page `/video/:songId` studio with the song,
-   * any active `valkeyWips` video state (plan, sketchboard, stitched preview MP4),
-   * and full stanza-by-stanza Director analysis (including [bracketed] effect directives).
+   * GET /video/wip/:songId
+   * Read-only hydration: returns song, musical Score, and active Valkey WIP.
+   * Defaults new projects to Standard `720p`.
    */
   fastify.get<{ Params: { songId: string } }>('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = request.params;
       await readSong(request, songId);
 
-      const [wip, analysis] = await Promise.all([
-        getVideoWipState(songId).catch(() => null),
-        analyzeSong(songId, { includePeaks: false, awaitScribe: false, useCache: false }),
+      const [existing, analyzed] = await Promise.all([
+        getWip(songId).catch(() => null),
+        analyzeSongFast(songId),
       ]);
-      if (!analysis) {
+      if (!analyzed) {
         return reply.code(404).send({ error: 'Song not found' });
       }
 
-      // Warm full peaks + Scribe analysis cache in background so immediate POST /plan hits L1 cache (<5ms)
-      void analyzeSong(songId, { includePeaks: true, awaitScribe: true, useCache: true }).catch(() => {});
+      const [projected] = await projectSongs([analyzed.song]);
+      const wip: Wip = existing ?? createIdleWip(songId, '720p');
 
-      const [projected] = await projectSongs([analysis.song]);
-      const { song: _song, peaks: _peaks, ...publicAnalysis } = analysis;
+      if (wip.plan && activeFreshJobs(wip).length === 0) {
+        const unrendered = allShots(wip.plan).filter((sh) => !sh.clipUrl).length;
+        if (unrendered >= 1) {
+          prewarmRenderAssets({
+            songId,
+            plan: wip.plan,
+            songAudioUrl: analyzed.song.url,
+            vocalStemUrl: analyzed.score.vocalStemUrl,
+            stems: analyzed.score.stems,
+            bpm: analyzed.score.bpm,
+          });
+        }
+      }
+
       return reply.send({
         song: projected,
+        score: analyzed.score,
         wip,
-        analysis: { songId: analysis.song.id, ...publicAnalysis },
       });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Failed to load video WIP');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to load video studio state' });
+      request.log.error(err, '[Director] Failed to hydrate WIP');
+      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to load video project' });
     }
   });
 
   /**
-   * POST /director/wip/:songId/chunk?runId=<uuid>&actIndex=<0..n>
-   * Creator-only. Receives live intercepted Genie 4 binary video chunks (from the remote
-   * WebRTC video MediaStreamTrack) and appends them directly into `valkeyWips`.
+   * GET /video/stream/:songId
+   * Live NDJSON re-attachment stream for ALL concurrent background jobs across page reloads & replicas.
+   */
+  fastify.get<{ Params: { songId: string } }>('/stream/:songId', async (request, reply) => {
+    const { songId } = request.params;
+    try {
+      await readSong(request, songId);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(403).send({ error: 'Unauthorized' });
+    }
+
+    const conn = openNdjsonStream(reply);
+    let finished = false;
+    let unsub: (() => void) | null = null;
+    let guardTimer: NodeJS.Timeout | null = null;
+
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      if (guardTimer) {
+        clearInterval(guardTimer);
+        guardTimer = null;
+      }
+      if (unsub) {
+        unsub();
+        unsub = null;
+      }
+      conn.close();
+    };
+
+    // Subscribe BEFORE reading initial WIP snapshot so zero events can drop between GET and SUBSCRIBE
+    unsub = await subscribeJobEvents(songId, (event) => {
+      if (finished) return;
+      conn.send(event);
+      const t = String(event.type || '');
+      if ((t === 'done' || t === 'cancelled' || t === 'error') && event.wip) {
+        if (activeFreshJobs(event.wip as Wip).length === 0) {
+          cleanup();
+        }
+      }
+    });
+
+    const cur = (await getWip(songId, { consistent: true }).catch(() => null)) ?? createIdleWip(songId, '720p');
+    conn.send({ type: 'wip', wip: cur });
+
+    if (activeFreshJobs(cur).length === 0) {
+      conn.send({ type: 'done', wip: cur });
+      cleanup();
+      return reply.send(conn.stream);
+    }
+
+    // Lightweight 5s Valkey state safety check in case a remote replica restarted or missed a terminal publish
+    guardTimer = setInterval(() => {
+      if (finished) return;
+      void getWip(songId, { consistent: true })
+        .then((latest) => {
+          if (finished || !latest) return;
+          if (activeFreshJobs(latest).length === 0) {
+            conn.send({ type: 'wip', wip: latest });
+            conn.send({ type: 'done', wip: latest });
+            cleanup();
+          }
+        })
+        .catch(() => {});
+    }, 5_000);
+    guardTimer.unref?.();
+
+    reply.raw.once('close', cleanup);
+
+    return reply.send(conn.stream);
+  });
+
+  /**
+   * POST /video/plan
+   * Starts or iterates the Director loop (NDJSON stream, detached from socket close).
+   * Fresh storyboards acquire `video:plan:${songId}`; targeted revisions run concurrently with unrelated shots.
+   * Immediately kicks off non-blocking post-plan pre-warming (prompts + audio WAVs + burst GPUs).
+   */
+  fastify.post('/plan', async (request, reply) => {
+    const parsed = planBody.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid planning request' });
+    }
+
+    const { songId, instruction, sectionId, shotId, quality } = parsed.data;
+    try {
+      await readSong(request, songId);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(403).send({ error: 'Unauthorized' });
+    }
+
+    const fastCheck = await analyzeSongFast(songId);
+    if (!fastCheck) {
+      return reply.code(404).send({ error: 'Song not found' });
+    }
+
+    const jobLabel = shotId
+      ? `Revising ${shotId.toUpperCase()}`
+      : sectionId
+        ? 'Revising section'
+        : 'Planning storyboard';
+    const jobRec = createJobRecord('plan', jobLabel, undefined, shotId ? [shotId] : undefined);
+    const conn = openNdjsonStream(reply);
+    const emitBoth = (ev: Record<string, unknown>) => {
+      const tagged = { ...ev, jobId: jobRec.id };
+      conn.send(tagged);
+      void publishJobEvent(songId, tagged);
+    };
+
+    const job = createJobSignal(songId, jobRec.id);
+    const lockKey = shotId ? `video:shot:${songId}:${shotId}` : `video:plan:${songId}`;
+
+    void withJobLock(lockKey, async () => {
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+      const wip = await mutateWip(songId, async (existing) => {
+        const next = existing ?? createIdleWip(songId, quality ?? '720p');
+        if (quality) next.quality = quality;
+        upsertJob(next, jobRec);
+        return saveWip(next);
+      });
+      emitBoth({ type: 'wip', wip });
+
+      // Ensure background stem isolation, Scribe word timestamps & full WAV DSP rhythm are 100% ready before Director plans
+      const analyzed =
+        (await awaitDirectorSongContext(songId, job.signal, (status) => {
+          emitBoth({
+            type: 'step',
+            stepId: 'sync-context',
+            status,
+            label:
+              status === 'running'
+                ? 'Syncing stems, rhythm & lyric timestamps'
+                : 'Synced stems, rhythm & lyric timestamps',
+          });
+        })) ?? fastCheck;
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+
+      // Pre-warm burst Blackwell GPUs immediately while Director plans & sketches
+      warmVideoFleet(songId, Math.min(6, Math.max(3, analyzed.score.sections.length - 1)));
+
+      await runDirectorTurn({
+        wip,
+        score: analyzed.score,
+        songAudioUrl: analyzed.song.url,
+        instruction,
+        sectionId,
+        shotId,
+        signal: job.signal,
+        emit: (ev: AgentEvent) => {
+          if (ev.type === 'done') return;
+          emitBoth(ev as unknown as Record<string, unknown>);
+        },
+      });
+
+      const finalWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? wip;
+        latest.plan = wip.plan;
+        latest.messages = wip.messages;
+        latest.quality = wip.quality;
+        latest.error = null;
+        upsertJob(latest, { ...jobRec, status: 'done' });
+        return saveWip(latest);
+      });
+
+      const summary = wip.messages[wip.messages.length - 1]?.text || 'Storyboard ready.';
+      emitBoth({ type: 'wip', wip: finalWip });
+      emitBoth({ type: 'done', summary, wip: finalWip });
+
+      // Non-blocking background pre-warm: encode all prompts on Anchor + warm master/stems WAV cache + burst GPUs
+      if (finalWip.plan) {
+        prewarmRenderAssets({
+          songId,
+          plan: finalWip.plan,
+          songAudioUrl: analyzed.song.url,
+          vocalStemUrl: analyzed.score.vocalStemUrl,
+          stems: analyzed.score.stems,
+          bpm: analyzed.score.bpm,
+        });
+      }
+    })
+      .catch(async (err: any) => {
+        if (isAbortError(err) || job.signal.aborted) {
+          const cur = await mutateWip(songId, async (latest) => {
+            if (!latest) return null;
+            upsertJob(latest, { ...jobRec, status: 'cancelled' });
+            latest.error = null;
+            return saveWip(latest);
+          }).catch(() => null);
+          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          return;
+        }
+        const message = formatUserError(err, 'Could not update storyboard. Please try again.');
+        const cur = await mutateWip(songId, async (latest) => {
+          if (!latest) return null;
+          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+          latest.error = message;
+          return saveWip(latest);
+        }).catch(() => null);
+        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+      })
+      .finally(() => {
+        job.dispose();
+        conn.close();
+      });
+
+    return reply.send(conn.stream);
+  });
+
+  /**
+   * PATCH /video/bible
+   * Direct edit of visual bible fields or default render quality (fast state lock).
+   */
+  fastify.patch('/bible', async (request, reply) => {
+    try {
+      const parsed = biblePatchBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid bible update' });
+      const { songId } = parsed.data;
+      await readSong(request, songId);
+
+      const wip = await mutateWip(songId, async (existing) => {
+        const cur = existing ?? createIdleWip(songId);
+        if (parsed.data.quality) cur.quality = parsed.data.quality;
+        if (cur.plan) {
+          const b = cur.plan.bible;
+          if (parsed.data.concept !== undefined) b.concept = parsed.data.concept.trim();
+          if (parsed.data.look !== undefined) b.look = parsed.data.look.trim();
+          if (parsed.data.palette !== undefined) b.palette = parsed.data.palette.trim();
+          if (parsed.data.lens !== undefined) b.lens = parsed.data.lens.trim();
+          if (parsed.data.lighting !== undefined) b.lighting = parsed.data.lighting.trim();
+          if (parsed.data.motif !== undefined) b.motif = parsed.data.motif.trim();
+        }
+        return saveWip(cur);
+      });
+
+      return reply.send({ wip });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(500).send({ error: err?.message || 'Failed to update visual bible' });
+    }
+  });
+
+  /**
+   * PATCH /video/shot
+   * Fast non-blocking edit of ONE shot: prompt/camera/motion/mode/transition/accent/assets,
+   * approved lock, take switch, trimInSec, syncNudgeMs, playhead split, mergeWithNext, or delete.
+   */
+  fastify.patch('/shot', async (request, reply) => {
+    try {
+      const parsed = shotPatchBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid shot update' });
+      const { songId, shotId } = parsed.data;
+      await readSong(request, songId);
+
+      const needsScore = Boolean(parsed.data.splitAtSec || parsed.data.mergeWithNext || parsed.data.delete);
+      const analyzed = needsScore ? await analyzeSong(songId, { useCache: true }) : null;
+
+      const keysToDelete: string[] = [];
+
+      const wip = await mutateWip(songId, async (cur) => {
+        if (!cur?.plan) throw new Error('No active storyboard');
+        const hit = findShot(cur.plan, shotId);
+        if (!hit) throw new Error('Shot not found');
+        const { section, shot } = hit;
+        const data = parsed.data;
+
+        // 1. Delete shot cleanly while shifting neighbor so timeline remains contiguous with zero gaps
+        if (data.delete) {
+          const all = allShots(cur.plan);
+          if (all.length <= 1) {
+            throw new Error('Cannot delete the only shot in the storyboard');
+          }
+          const pos = section.shots.findIndex((s) => s.id === shot.id);
+          if (section.shots.length <= 1) {
+            throw new Error('Cannot delete the only shot in this section');
+          }
+          const neighbor = pos > 0 ? section.shots[pos - 1] : section.shots[pos + 1];
+          if (pos > 0) {
+            neighbor.endSec = shot.endSec;
+            neighbor.endFrameIdx = shot.endFrameIdx;
+          } else {
+            neighbor.startSec = shot.startSec;
+            neighbor.startFrameIdx = shot.startFrameIdx;
+          }
+          const scoreSec = analyzed?.score.sections.find((s) => s.id === section.id);
+          if (analyzed) {
+            neighbor.vocals = extractShotVocals(neighbor.startSec, neighbor.endSec, scoreSec?.lyrics ?? []);
+            neighbor.lipSync = Boolean(neighbor.lipSync && neighbor.vocals.length > 0);
+            neighbor.primaryHitSec = findPrimaryHit(
+              neighbor.startSec,
+              neighbor.endSec,
+              analyzed.score.hits,
+              analyzed.score.segments
+            );
+          }
+          neighbor.renderSec = computeRenderSec(Math.max(0.4, neighbor.endSec - neighbor.startSec), {
+            lipSync: neighbor.lipSync,
+            hasEndFrame: Boolean(neighbor.endFrame?.url || neighbor.endFramePrompt),
+          });
+          neighbor.approved = false;
+
+          keysToDelete.push(...collectShotR2Keys(shot));
+          section.shots.splice(pos, 1);
+          reindexPlan(cur);
+          if (cur.previewUrl) cur.assemblyStale = true;
+          return saveWip(cur);
+        }
+
+        // 2. Merge shot with immediately following shot in the same section
+        if (data.mergeWithNext) {
+          const pos = section.shots.findIndex((s) => s.id === shot.id);
+          const next = section.shots[pos + 1];
+          if (!next) {
+            throw new Error('No following shot in this section to merge with');
+          }
+          const combinedDur = next.endSec - shot.startSec;
+          if (combinedDur > 15.0) {
+            throw new Error('Merged shot cannot exceed 15 seconds');
+          }
+          shot.endSec = next.endSec;
+          shot.endFrameIdx = next.endFrameIdx;
+          if (next.prompt && next.prompt !== shot.prompt) {
+            shot.prompt = `${shot.prompt} ${next.prompt}`.trim().slice(0, 1100);
+          }
+          if (next.endFrame) shot.endFrame = next.endFrame;
+          if (next.endFramePrompt) shot.endFramePrompt = next.endFramePrompt;
+          const scoreSec = analyzed?.score.sections.find((s) => s.id === section.id);
+          if (analyzed) {
+            shot.vocals = extractShotVocals(shot.startSec, shot.endSec, scoreSec?.lyrics ?? []);
+            shot.lipSync = Boolean((shot.lipSync || next.lipSync) && shot.vocals.length > 0);
+            shot.primaryHitSec = findPrimaryHit(
+              shot.startSec,
+              shot.endSec,
+              analyzed.score.hits,
+              analyzed.score.segments
+            );
+          }
+          shot.renderSec = computeRenderSec(Math.max(0.4, shot.endSec - shot.startSec), {
+            lipSync: shot.lipSync,
+            hasEndFrame: Boolean(shot.endFrame?.url || shot.endFramePrompt),
+          });
+          shot.approved = false;
+          shot.status = 'draft';
+          shot.clipUrl = null;
+          shot.clipKey = null;
+
+          // Keep next's endFrame if adopted by shot; delete other R2 objects from merged next
+          for (const k of collectShotR2Keys(next)) {
+            if (k !== shot.endFrame?.key) keysToDelete.push(k);
+          }
+          section.shots.splice(pos + 1, 1);
+          reindexPlan(cur);
+          if (cur.previewUrl) cur.assemblyStale = true;
+          return saveWip(cur);
+        }
+
+        // 3. Beat-snapped split at playhead (or explicit timestamp)
+        if (data.splitAtSec !== undefined && analyzed) {
+          let splitT = snapToGrid(
+            data.splitAtSec,
+            analyzed.score.bars,
+            analyzed.score.beats,
+            analyzed.score.durationSec
+          );
+          if (splitT <= shot.startSec + 0.8 || splitT >= shot.endSec - 0.8) {
+            // Fall back to exact requested split timestamp if nearest bar/beat snapped outside bounds
+            splitT = Math.round(data.splitAtSec * FPS) / FPS;
+          }
+          if (splitT <= shot.startSec + 0.8 || splitT >= shot.endSec - 0.8) {
+            throw new Error('Split point must leave at least 0.8s on each side');
+          }
+          const origEnd = shot.endSec;
+          const scoreSec = analyzed.score.sections.find((s) => s.id === section.id);
+          const secLyrics = scoreSec?.lyrics ?? [];
+
+          const secondVocals = extractShotVocals(splitT, origEnd, secLyrics);
+          const secondLipSync = Boolean(shot.lipSync && secondVocals.length > 0);
+          const second: Shot = {
+            ...shot,
+            id: `shot-${randomUUID().slice(0, 6)}`,
+            startSec: splitT,
+            endSec: origEnd,
+            startFrameIdx: Math.round(splitT * FPS),
+            endFrameIdx: Math.round(origEnd * FPS),
+            renderSec: computeRenderSec(origEnd - splitT, {
+              lipSync: secondLipSync,
+              hasEndFrame: Boolean(shot.endFrame?.url || shot.endFramePrompt),
+            }),
+            primaryHitSec: findPrimaryHit(splitT, origEnd, analyzed.score.hits, analyzed.score.segments),
+            vocals: secondVocals,
+            lipSync: secondLipSync,
+            startFrame: null,
+            endFrame: shot.endFrame ?? null,
+            transition: 'cut',
+            status: 'draft',
+            clipUrl: null,
+            clipKey: null,
+            seed: undefined,
+            editTurns: 0,
+            trimInSec: undefined,
+            syncOffsetMs: undefined,
+            syncNudgeMs: 0,
+            motionPeakSec: undefined,
+            qa: null,
+            error: null,
+            approved: false,
+            takes: [],
+            activeTakeId: undefined,
+          };
+
+          shot.endSec = splitT;
+          shot.endFrameIdx = Math.round(splitT * FPS);
+          shot.vocals = extractShotVocals(shot.startSec, shot.endSec, secLyrics);
+          shot.lipSync = Boolean(shot.lipSync && shot.vocals.length > 0);
+          shot.renderSec = computeRenderSec(shot.endSec - shot.startSec, {
+            lipSync: shot.lipSync,
+            hasEndFrame: false,
+          });
+          shot.primaryHitSec = findPrimaryHit(shot.startSec, shot.endSec, analyzed.score.hits, analyzed.score.segments);
+          shot.endFrame = null;
+          shot.approved = false;
+
+          const pos = section.shots.findIndex((s) => s.id === shot.id);
+          section.shots.splice(pos + 1, 0, second);
+          reindexPlan(cur);
+          if (cur.previewUrl) cur.assemblyStale = true;
+          return saveWip(cur);
+        }
+
+        // 4. Switch active take from preserved Take history (up to MAX_TAKES = 3)
+        let assemblyDirty = false;
+        if (data.activeTakeId !== undefined) {
+          const ok = selectTake(shot, data.activeTakeId);
+          if (!ok) throw new Error('Take not found');
+          assemblyDirty = true;
+        }
+
+        if (data.approved !== undefined) shot.approved = data.approved;
+        if (data.trimInSec !== undefined) {
+          shot.trimInSec = Math.round(data.trimInSec * 1000) / 1000;
+          assemblyDirty = true;
+        }
+        if (data.syncNudgeMs !== undefined) {
+          shot.syncNudgeMs = Math.round(data.syncNudgeMs);
+          assemblyDirty = true;
+        }
+        if (data.prompt !== undefined) {
+          shot.prompt = data.prompt.trim();
+          if (data.startFramePrompt === undefined && shot.prompt) {
+            shot.startFramePrompt = shot.prompt;
+          }
+        }
+        if (data.camera !== undefined) shot.camera = data.camera.trim();
+        if (data.motion !== undefined) shot.motion = data.motion.trim();
+        if (data.lipSync !== undefined) {
+          shot.lipSync = data.lipSync && Array.isArray(shot.vocals) && shot.vocals.length > 0;
+        }
+        if (data.vocalCue !== undefined) shot.vocalCue = data.vocalCue.trim() || undefined;
+        if (data.continuity !== undefined) shot.continuity = data.continuity;
+        if (data.audioTrack !== undefined) {
+          shot.audioTrack = shot.lipSync ? 'vocals' : data.audioTrack;
+        }
+        if (data.mode !== undefined) shot.mode = data.mode;
+        if (data.transition !== undefined && data.transition !== shot.transition) {
+          shot.transition = data.transition;
+          assemblyDirty = true;
+        }
+        if (data.accent !== undefined && data.accent !== shot.accent) {
+          shot.accent = data.accent;
+          assemblyDirty = true;
+        }
+        if (data.startFramePrompt !== undefined) shot.startFramePrompt = data.startFramePrompt.trim();
+        if (data.endFramePrompt !== undefined) shot.endFramePrompt = data.endFramePrompt.trim();
+        if (data.assetIds !== undefined) {
+          // Snapshot previous assetIds on pre-existing generated startFrame so Option A detects the exact diff
+          if (shot.startFrame && shot.startFrame.source !== 'uploaded' && !Array.isArray(shot.startFrame.assetIds)) {
+            shot.startFrame.assetIds = [...shot.assetIds].sort();
+          }
+          const allowed = new Set(cur.plan.bible.assets.map((a) => a.id));
+          shot.assetIds = data.assetIds.filter((id) => allowed.has(id)).slice(0, MAX_ASSETS);
+        }
+
+        shot.renderSec = computeRenderSec(Math.max(0.4, shot.endSec - shot.startSec), {
+          lipSync: Boolean(shot.lipSync),
+          hasEndFrame: Boolean(shot.endFrame?.url || shot.endFramePrompt),
+        });
+        if (assemblyDirty && cur.previewUrl) {
+          cur.assemblyStale = true;
+        }
+        return saveWip(cur);
+      });
+
+      if (keysToDelete.length > 0) {
+        void Promise.allSettled(keysToDelete.map((k) => deleteFromR2('versions', k)));
+      }
+
+      // Non-blocking prompt re-encode when text, performance, or attached references changed so Render stays instant
+      const promptChanged =
+        parsed.data.prompt !== undefined ||
+        parsed.data.camera !== undefined ||
+        parsed.data.motion !== undefined ||
+        parsed.data.lipSync !== undefined ||
+        parsed.data.vocalCue !== undefined ||
+        parsed.data.assetIds !== undefined;
+      if (promptChanged && wip.plan) {
+        const updatedHit = findShot(wip.plan, shotId);
+        if (updatedHit) {
+          const bibleLook = `${wip.plan.bible.look} ${wip.plan.bible.palette}`.trim();
+          prewarmShotPrompt({
+            songId,
+            shot: updatedHit.shot,
+            bibleLook,
+            bpm: analyzed?.score.bpm,
+            assets: wip.plan.bible.assets,
+          });
+        }
+      }
+
+      return reply.send({ wip });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: err?.message || 'Failed to update shot' });
+    }
+  });
+
+  /**
+   * POST /video/frame
+   * Generate or conversationally edit a keyframe (start/end) or shared Bible reference sheet.
+   * Zero song-wide lock: asset creation runs fully concurrently; shot keyframes lock ONLY that shot.
+   */
+  fastify.post('/frame', async (request, reply) => {
+    try {
+      const parsed = frameBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid frame request' });
+
+      const { songId, target, shotId, assetId, label, role, prompt, edit, imageSize } = parsed.data;
+      await readSong(request, songId);
+
+      if (target === 'asset') {
+        const snapshot = (await getWip(songId, { consistent: true })) ?? createIdleWip(songId);
+        if (!snapshot.plan) {
+          const analyzed = await analyzeSong(songId, { useCache: true });
+          if (!analyzed) throw new Error('Song not found');
+          snapshot.plan = createEmptyPlan(analyzed.score);
+        }
+
+        if (edit && assetId) {
+          const existing = snapshot.plan.bible.assets.find((a) => a.id === assetId);
+          if (!existing) throw new Error('Reference asset not found');
+          const updated = await generateFrame({
+            songId,
+            prompt,
+            previousInteractionId: existing.interactionId,
+            references: existing.interactionId ? undefined : [{ url: existing.url, label: existing.label }],
+            imageSize: imageSize ?? '1K',
+            thinking: 'medium',
+            folder: 'assets',
+          });
+          const wip = await mutateWip(songId, async (latest) => {
+            const cur = latest ?? snapshot;
+            if (!cur.plan) throw new Error('No active storyboard');
+            const dst = cur.plan.bible.assets.find((a) => a.id === assetId);
+            if (!dst) throw new Error('Reference asset not found');
+            if (dst.key) void deleteFromR2('versions', dst.key).catch(() => { });
+            dst.url = updated.url;
+            dst.key = updated.key;
+            dst.prompt = updated.prompt;
+            dst.interactionId = updated.interactionId;
+            dst.source = 'generated';
+            return saveWip(cur);
+          });
+          return reply.send({ wip });
+        }
+
+        if (snapshot.plan.bible.assets.length >= MAX_ASSETS) {
+          throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
+        }
+        const created = await generateAsset({
+          songId,
+          label: label || 'Reference',
+          role: role || 'character',
+          prompt: `${prompt}. ${snapshot.plan.bible.look}`.trim(),
+        });
+        const wip = await mutateWip(songId, async (latest) => {
+          const cur = latest ?? snapshot;
+          if (!cur.plan) {
+            const analyzed = await analyzeSong(songId, { useCache: true });
+            if (!analyzed) throw new Error('Song not found');
+            cur.plan = createEmptyPlan(analyzed.score);
+          }
+          if (cur.plan.bible.assets.length >= MAX_ASSETS) {
+            void deleteFromR2('versions', created.key).catch(() => { });
+            throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
+          }
+          cur.plan.bible.assets.push(created);
+          return saveWip(cur);
+        });
+        return reply.send({ wip });
+      }
+
+      if (!shotId) throw new Error('shotId is required for shot keyframes');
+
+      const wip = await withJobLock(`video:shot:${songId}:${shotId}`, async () => {
+        const snapshot = await getWip(songId, { consistent: true });
+        if (!snapshot?.plan) throw new Error('No active storyboard');
+        const hit = findShot(snapshot.plan, shotId);
+        if (!hit) throw new Error('Shot not found');
+
+        const existingFrame = target === 'end' ? hit.shot.endFrame : hit.shot.startFrame;
+        const shotRefs = snapshot.plan.bible.assets
+          .filter((a) => hit.shot.assetIds.includes(a.id))
+          .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
+
+        // Always pass the current frame (on edit) OR opening frame (when generating an end frame)
+        // + EVERY attached shot reference explicitly so End Frames preserve exact location & lighting.
+        const references =
+          edit && existingFrame?.url
+            ? [{ url: existingFrame.url, label: 'Current shot frame to edit' }, ...shotRefs]
+            : target === 'end' && hit.shot.startFrame?.url
+              ? [
+                  {
+                    url: hit.shot.startFrame.url,
+                    label: 'Opening frame of this exact shot — preserve same location, lighting, and actors',
+                  },
+                  ...shotRefs,
+                ]
+              : shotRefs;
+        const usePrevChain = Boolean(edit && existingFrame?.interactionId && references.length === 0);
+
+        const nextFrame = await generateFrame({
+          songId,
+          prompt: usePrevChain ? prompt : `${prompt}. ${snapshot.plan.bible.look}`.trim(),
+          previousInteractionId: usePrevChain ? existingFrame!.interactionId : undefined,
+          references: references.length > 0 ? references : undefined,
+          imageSize: imageSize ?? '1K',
+          thinking: references.length > 0 ? 'medium' : 'minimal',
+          folder: 'frames',
+        });
+        nextFrame.assetIds = [...hit.shot.assetIds].sort();
+        nextFrame.promptHash = createHash('sha256').update(prompt.trim()).digest('hex').slice(0, 16);
+
+        return mutateWip(songId, async (latest) => {
+          const cur = latest ?? snapshot;
+          if (!cur.plan) throw new Error('No active storyboard');
+          const curHit = findShot(cur.plan, shotId);
+          if (!curHit) throw new Error('Shot not found');
+          const prev = target === 'end' ? curHit.shot.endFrame : curHit.shot.startFrame;
+          if (prev?.key && prev.key !== nextFrame.key) {
+            void deleteFromR2('versions', prev.key).catch(() => { });
+          }
+          if (target === 'end') {
+            curHit.shot.endFrame = nextFrame;
+            curHit.shot.endFramePrompt = prompt;
+          } else {
+            curHit.shot.startFrame = nextFrame;
+            curHit.shot.startFramePrompt = prompt;
+          }
+          curHit.shot.renderSec = computeRenderSec(Math.max(0.4, curHit.shot.endSec - curHit.shot.startSec), {
+            lipSync: Boolean(curHit.shot.lipSync),
+            hasEndFrame: Boolean(curHit.shot.endFrame?.url || curHit.shot.endFramePrompt),
+          });
+          return saveWip(cur);
+        });
+      });
+
+      return reply.send({ wip });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: formatUserError(err, 'Keyframe generation failed') });
+    }
+  });
+
+  /**
+   * POST /video/upload?songId=...&target=asset|start|end&shotId=...&label=...&role=...
+   * Upload a custom reference image or replace a shot's start/end keyframe.
    */
   fastify.post<{
-    Params: { songId: string };
-    Querystring: { runId?: string; actIndex?: string };
-  }>('/wip/:songId/chunk', async (request, reply) => {
+    Querystring: { songId?: string; target?: string; shotId?: string; label?: string; role?: string };
+  }>('/upload', async (request, reply) => {
     try {
-      const { songId } = request.params;
+      const songId = (request.query.songId || '').trim();
+      if (!songId) return reply.code(400).send({ error: 'songId is required' });
       await readSong(request, songId);
 
       const file = await request.file();
-      if (!file) {
-        return reply.code(400).send({ error: 'Video chunk file is required' });
+      if (!file) return reply.code(400).send({ error: 'Image file is required' });
+      const data = await file.toBuffer();
+      if (!data.length || data.length > 20 * 1024 * 1024) {
+        return reply.code(400).send({ error: 'Image must be between 1 byte and 20 MB' });
       }
 
-      const fieldVal = (name: string): string | undefined => {
-        const raw = (file.fields as any)?.[name];
-        if (!raw) return undefined;
-        return typeof raw.value === 'string' ? raw.value : undefined;
+      const target = request.query.target === 'start' || request.query.target === 'end' ? request.query.target : 'asset';
+      const stored = await normalizeAndStoreUpload(songId, data, target === 'asset' ? 'assets' : 'frames');
+
+      const wip = await mutateWip(songId, async (existing) => {
+        const cur = existing ?? createIdleWip(songId);
+        if (!cur.plan) {
+          const analyzed = await analyzeSong(songId, { useCache: true });
+          if (!analyzed) throw new Error('Song not found');
+          cur.plan = createEmptyPlan(analyzed.score);
+        }
+
+        if (target === 'asset') {
+          if (cur.plan.bible.assets.length >= MAX_ASSETS) {
+            void deleteFromR2('versions', stored.key).catch(() => { });
+            throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
+          }
+          const rawRole = request.query.role;
+          const role: Asset['role'] =
+            rawRole === 'character' || rawRole === 'world' || rawRole === 'style' || rawRole === 'prop'
+              ? rawRole
+              : 'character';
+          const asset: Asset = {
+            id: `asset-${randomUUID().slice(0, 8)}`,
+            label: (request.query.label || file.filename || 'Reference').slice(0, 60),
+            role,
+            url: stored.url,
+            key: stored.key,
+            source: 'uploaded',
+          };
+          cur.plan.bible.assets.push(asset);
+          return saveWip(cur);
+        }
+
+        const shotId = request.query.shotId;
+        if (!shotId) {
+          void deleteFromR2('versions', stored.key).catch(() => { });
+          throw new Error('shotId is required when uploading a keyframe');
+        }
+        const hit = findShot(cur.plan, shotId);
+        if (!hit) {
+          void deleteFromR2('versions', stored.key).catch(() => { });
+          throw new Error('Shot not found');
+        }
+
+        const prev = target === 'end' ? hit.shot.endFrame : hit.shot.startFrame;
+        if (prev?.key) void deleteFromR2('versions', prev.key).catch(() => { });
+
+        const frame = {
+          url: stored.url,
+          key: stored.key,
+          prompt: prev?.prompt || hit.shot.prompt || 'Uploaded keyframe',
+          source: 'uploaded' as const,
+        };
+        if (target === 'end') hit.shot.endFrame = frame;
+        else hit.shot.startFrame = frame;
+        return saveWip(cur);
+      });
+
+      return reply.send({ wip });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: err?.message || 'Upload failed' });
+    }
+  });
+
+  /**
+   * DELETE /video/asset/:songId/:assetId
+   * Remove a shared reference asset and detach it from shots.
+   */
+  fastify.delete<{ Params: { songId: string; assetId: string } }>('/asset/:songId/:assetId', async (request, reply) => {
+    try {
+      const { songId, assetId } = request.params;
+      await readSong(request, songId);
+
+      const wip = await mutateWip(songId, async (cur) => {
+        if (!cur?.plan) throw new Error('No active storyboard');
+        const idx = cur.plan.bible.assets.findIndex((a) => a.id === assetId);
+        if (idx < 0) throw new Error('Reference not found');
+        const [removed] = cur.plan.bible.assets.splice(idx, 1);
+        for (const sh of allShots(cur.plan)) {
+          sh.assetIds = sh.assetIds.filter((id) => id !== assetId);
+        }
+        if (removed.key) void deleteFromR2('versions', removed.key).catch(() => { });
+        return saveWip(cur);
+      });
+
+      return reply.send({ wip });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: err?.message || 'Failed to remove reference' });
+    }
+  });
+
+  /**
+   * POST /video/sketch
+   * Parallel storyboard sketching for one section or all unsketched shots (detached & fully concurrent).
+   */
+  fastify.post('/sketch', async (request, reply) => {
+    const parsed = sketchBody.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid sketch request' });
+    const { songId } = parsed.data;
+
+    try {
+      await readSong(request, songId);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(403).send({ error: 'Unauthorized' });
+    }
+
+    const jobRec = createJobRecord('sketch', 'Sketching storyboard frames');
+    const conn = openNdjsonStream(reply);
+    const emitBoth = (ev: Record<string, unknown>) => {
+      const tagged = { ...ev, jobId: jobRec.id };
+      conn.send(tagged);
+      void publishJobEvent(songId, tagged);
+    };
+
+    const job = createJobSignal(songId, jobRec.id);
+
+    void (async () => {
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+      const cur = await getWip(songId, { consistent: true });
+      if (!cur?.plan) {
+        emitBoth({ type: 'error', message: 'Create a storyboard before sketching', wip: cur ?? undefined });
+        return;
+      }
+
+      const pool = parsed.data.sectionId
+        ? cur.plan.sections.find((s) => s.id === parsed.data.sectionId)?.shots ?? []
+        : allShots(cur.plan);
+      const onlyUnsketched = parsed.data.onlyUnsketched !== false;
+      const targets = onlyUnsketched ? pool.filter((sh) => !sh.startFrame?.url) : pool;
+
+      if (targets.length === 0) {
+        emitBoth({ type: 'done', wip: cur, sketched: 0 });
+        return;
+      }
+
+      jobRec.label = `Sketching ${targets.length} frame${targets.length === 1 ? '' : 's'}`;
+      jobRec.targetIds = targets.map((t) => t.id);
+
+      const startedWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? cur;
+        upsertJob(latest, jobRec);
+        return saveWip(latest);
+      });
+      emitBoth({ type: 'wip', wip: startedWip });
+      warmVideoFleet(songId, desiredBurstForPlan(cur.plan));
+
+      emitBoth({
+        type: 'step',
+        stepId: `sketch-${jobRec.id}`,
+        status: 'running',
+        label: jobRec.label,
+        detail: `0 / ${targets.length}`,
+      });
+
+      let sketchedSoFar = 0;
+      const res = await sketchShotsBatch({
+        wip: cur,
+        shots: targets,
+        persist: async () => {},
+        onShotSketched: async (shot) => {
+          sketchedSoFar += 1;
+          return mutateWip(songId, async (existing) => {
+            const latest = existing ?? cur;
+            const hit = findShot(latest.plan, shot.id);
+            if (hit && shot.startFrame) {
+              hit.shot.startFrame = shot.startFrame;
+              hit.shot.startFramePrompt = shot.startFramePrompt;
+            }
+            upsertJob(latest, { ...jobRec, detail: `${sketchedSoFar} / ${targets.length}` });
+            return saveWip(latest);
+          });
+        },
+        signal: job.signal,
+        emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
+      });
+
+      const finalWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? cur;
+        upsertJob(latest, {
+          ...jobRec,
+          status: 'done',
+          detail: `${res.sketched} sketched`,
+        });
+        return saveWip(latest);
+      });
+
+      emitBoth({
+        type: 'step',
+        stepId: `sketch-${jobRec.id}`,
+        status: 'done',
+        label: `Sketched ${res.sketched} frame${res.sketched === 1 ? '' : 's'}`,
+      });
+      emitBoth({ type: 'done', wip: finalWip, ...res });
+    })()
+      .catch(async (err: any) => {
+        if (isAbortError(err) || job.signal.aborted) {
+          const cur = await mutateWip(songId, async (latest) => {
+            if (!latest) return null;
+            upsertJob(latest, { ...jobRec, status: 'cancelled' });
+            return saveWip(latest);
+          }).catch(() => null);
+          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          return;
+        }
+        const message = formatUserError(err, 'Sketching failed');
+        const cur = await mutateWip(songId, async (latest) => {
+          if (!latest) return null;
+          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+          return saveWip(latest);
+        }).catch(() => null);
+        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+      })
+      .finally(() => {
+        job.dispose();
+        conn.close();
+      });
+
+    return reply.send(conn.stream);
+  });
+
+  /**
+   * POST /video/render
+   * Phase 2 — Clip rendering (full song, section, or isolated shot).
+   * - Zero song-wide lock: independent shots/sections run & queue concurrently across the Blackwell fleet!
+   * - Single-shot Redos acquire ONLY `video:shot:${songId}:${shotId}` so concurrent Redos on other shots run in parallel.
+   * - Atomic `persist()` patches ONLY mutated fields of this job's `targetIds`, never clobbering concurrent sketches/refs/edits.
+   */
+  fastify.post('/render', async (request, reply) => {
+    const parsed = renderBody.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid render request' });
+    const { songId } = parsed.data;
+
+    try {
+      await readSong(request, songId);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(403).send({ error: 'Unauthorized' });
+    }
+
+    const analyzed = await awaitDirectorSongContext(songId);
+    if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+
+    const isSingleShot = Boolean(parsed.data.shotId);
+    const jobRec = createJobRecord(
+      'render',
+      isSingleShot
+        ? `Rendering ${parsed.data.shotId!.toUpperCase()}`
+        : parsed.data.sectionId
+          ? 'Rendering section'
+          : 'Rendering clips'
+    );
+    const conn = openNdjsonStream(reply);
+    const emitBoth = (ev: Record<string, unknown>) => {
+      const tagged = { ...ev, jobId: jobRec.id };
+      conn.send(tagged);
+      void publishJobEvent(songId, tagged);
+    };
+
+    const job = createJobSignal(songId, jobRec.id);
+    const targetIds = new Set<string>();
+
+    const runRenderOp = async () => {
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+      const cur = await getWip(songId, { consistent: true });
+      if (!cur?.plan) {
+        emitBoth({ type: 'error', message: 'Create a storyboard before rendering', wip: cur ?? undefined });
+        return;
+      }
+
+      const quality: Quality = parsed.data.quality ?? cur.quality ?? '720p';
+      cur.quality = quality;
+
+      let targets: Shot[] = [];
+      if (parsed.data.shotId) {
+        const hit = findShot(cur.plan, parsed.data.shotId);
+        if (!hit) {
+          emitBoth({ type: 'error', message: 'Shot not found', wip: cur });
+          return;
+        }
+        targets = [hit.shot];
+      } else if (parsed.data.sectionId) {
+        const sec = cur.plan.sections.find((s) => s.id === parsed.data.sectionId);
+        if (!sec) {
+          emitBoth({ type: 'error', message: 'Section not found', wip: cur });
+          return;
+        }
+        targets = sec.shots;
+      } else {
+        targets = allShots(cur.plan);
+      }
+
+      // Skip locked/approved shots during batch/section renders (explicit single-shot render still runs)
+      let skippedApproved = 0;
+      if (!isSingleShot) {
+        const before = targets.length;
+        targets = targets.filter((s) => !s.approved);
+        skippedApproved = before - targets.length;
+      }
+
+      if (parsed.data.onlyUnrendered) {
+        targets = targets.filter((s) => !s.clipUrl || s.resolution !== quality || s.status !== 'ready');
+      }
+
+      // In batch/section renders, skip shots already queued/rendering in another active concurrent job
+      if (!isSingleShot) {
+        const activeTargetSet = new Set(
+          activeFreshJobs(cur).flatMap((j) => (j.type === 'render' || j.type === 'edit' ? j.targetIds ?? [] : []))
+        );
+        targets = targets.filter((s) => !activeTargetSet.has(s.id));
+      }
+
+      if (targets.length === 0) {
+        emitBoth({ type: 'wip', wip: cur });
+        emitBoth({
+          type: 'done',
+          wip: cur,
+          completed: 0,
+          failed: 0,
+          cancelled: false,
+          skippedApproved,
+        });
+        return;
+      }
+
+      for (const sh of targets) {
+        targetIds.add(sh.id);
+        sh.status = 'queued';
+        sh.error = null;
+        if (isSingleShot) sh.approved = false;
+      }
+
+      const shotLabel = isSingleShot
+        ? `Shot ${String(targets[0].index + 1).padStart(2, '0')}`
+        : `${targets.length} clips`;
+      jobRec.label = `Rendering ${shotLabel} (${quality})`;
+      jobRec.detail = isSingleShot ? 'Queued' : `0 / ${targets.length} ready`;
+      jobRec.targetIds = [...targetIds];
+
+      let completedCount = 0;
+      let saveChain = Promise.resolve();
+      const persist = (mutator?: (latest: Wip) => void): Promise<Wip> => {
+        let latestResult: Wip = cur;
+        saveChain = saveChain.then(async () => {
+          if (job.signal.aborted) {
+            throw new CancelledError();
+          }
+          latestResult = await mutateWip(songId, async (existing) => {
+            const latest = existing ?? cur;
+            latest.quality = cur.quality;
+            if (cur.assemblyStale) latest.assemblyStale = true;
+            upsertJob(latest, jobRec);
+            if (latest.plan && cur.plan) {
+              // Merge ONLY this job's targetIds so concurrent sketches, ref uploads, and other shot renders are NEVER overwritten!
+              for (const sh of allShots(cur.plan)) {
+                if (!targetIds.has(sh.id)) continue;
+                const hit = findShot(latest.plan, sh.id);
+                if (!hit) continue;
+                const dst = hit.shot;
+                dst.status = sh.status;
+                dst.resolution = sh.resolution;
+                dst.clipUrl = sh.clipUrl;
+                dst.clipKey = sh.clipKey;
+                dst.seed = sh.seed;
+                dst.editTurns = sh.editTurns;
+                dst.qa = sh.qa;
+                dst.motionPeakSec = sh.motionPeakSec;
+                dst.syncOffsetMs = sh.syncOffsetMs;
+                dst.takes = sh.takes;
+                dst.activeTakeId = sh.activeTakeId;
+                dst.error = sh.error;
+                dst.chainedFromPrev = sh.chainedFromPrev;
+                if (sh.trimInSec !== undefined) dst.trimInSec = sh.trimInSec;
+                if (isSingleShot) dst.approved = sh.approved;
+              }
+            }
+            if (mutator) mutator(latest);
+            return saveWip(latest);
+          });
+        });
+        return saveChain.then(() => latestResult);
       };
 
-      const runId = (request.query?.runId || fieldVal('runId') || '').trim();
-      const rawAct = request.query?.actIndex ?? fieldVal('actIndex') ?? '0';
-      const actIndex = Number.parseInt(String(rawAct), 10);
+      const startedWip = await persist();
+      emitBoth({ type: 'wip', wip: startedWip });
 
-      if (!runId || runId.length > 128) {
-        return reply.code(400).send({ error: 'Valid runId is required' });
-      }
-      if (!Number.isInteger(actIndex) || actIndex < 0 || actIndex > 23) {
-        return reply.code(400).send({ error: 'actIndex must be an integer between 0 and 23' });
+      const emitEvent = (ev: AgentEvent) => emitBoth(ev as unknown as Record<string, unknown>);
+
+      const summary = await renderBatch({
+        songId,
+        jobId: jobRec.id,
+        shots: targets,
+        planSections: cur.plan.sections,
+        quality,
+        bibleLook: `${cur.plan.bible.look} ${cur.plan.bible.palette}`.trim(),
+        assets: cur.plan.bible.assets,
+        getAssets: () => cur.plan!.bible.assets,
+        songAudioUrl: analyzed.song.url,
+        vocalStemUrl: analyzed.score.vocalStemUrl,
+        stems: analyzed.score.stems,
+        bpm: analyzed.score.bpm,
+        signal: job.signal,
+        onShotStart: async (shot) => {
+          if (job.signal.aborted) return;
+          shot.status = 'rendering';
+          shot.resolution = quality;
+          const secLabel = cur.plan?.sections.find((s) => s.id === shot.sectionId)?.label;
+          const shotTag = `Shot ${String(shot.index + 1).padStart(2, '0')}`;
+          jobRec.detail = isSingleShot
+            ? 'Rendering'
+            : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready · ${shotTag}`;
+          const snap = await persist();
+          emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', wip: snap });
+        },
+        onShotDone: async (shot, res) => {
+          if (job.signal.aborted) return;
+          const evicted = pushTake(shot, res.take);
+          for (const key of evicted) {
+            void deleteFromR2('versions', key).catch(() => { });
+          }
+          shot.chainedFromPrev = Boolean(res.chainedFromPrev);
+          shot.editTurns = 0;
+          shot.status = 'ready';
+          shot.error = null;
+          completedCount += 1;
+          const secLabel = cur.plan?.sections.find((s) => s.id === shot.sectionId)?.label;
+          jobRec.detail = isSingleShot
+            ? 'Ready'
+            : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready`;
+          if (cur.previewUrl) cur.assemblyStale = true;
+          const snap = await persist();
+          emitBoth({ type: 'shot', shotId: shot.id, status: 'ready', wip: snap });
+        },
+        onShotError: async (shot, message) => {
+          if (job.signal.aborted) return;
+          shot.status = 'failed';
+          shot.error = message;
+          const snap = await persist();
+          emitBoth({ type: 'shot', shotId: shot.id, status: 'failed', message, wip: snap });
+        },
+        onFrameSynced: async (shot, frame) => {
+          if (job.signal.aborted) return;
+          shot.startFrame = frame;
+          const snap = await persist((latest) => {
+            const h = findShot(latest.plan, shot.id);
+            if (h) h.shot.startFrame = frame;
+          });
+          emitBoth({
+            type: 'sketch',
+            shotId: shot.id,
+            sectionId: shot.sectionId,
+            url: frame.url,
+            wip: snap,
+          });
+        },
+        onRepairTake: async (shot, review) =>
+          reflectAndRepairTake({
+            wip: cur,
+            shot,
+            review,
+            emit: emitEvent,
+            persist: async () => {
+              await persist((latest) => {
+                const hit = findShot(latest.plan, shot.id);
+                if (!hit) return;
+                hit.shot.prompt = shot.prompt;
+                hit.shot.camera = shot.camera;
+                hit.shot.motion = shot.motion;
+                hit.shot.mode = shot.mode;
+                hit.shot.lipSync = shot.lipSync;
+                hit.shot.vocalCue = shot.vocalCue;
+              });
+            },
+            signal: job.signal,
+          }),
+        onReviewReady: async (shot, takeId, review) => {
+          const updated = await mutateWip(songId, async (latest) => {
+            if (!latest?.plan) return null;
+            const hit = findShot(latest.plan, shot.id);
+            if (!hit) return null;
+            const tk = hit.shot.takes?.find((t) => t.id === takeId);
+            if (tk) tk.qa = review;
+            if (!hit.shot.activeTakeId || hit.shot.activeTakeId === takeId) {
+              hit.shot.qa = review;
+            }
+            return saveWip(latest);
+          }).catch(() => null);
+          if (updated) {
+            void publishJobEvent(songId, { type: 'wip', wip: updated, jobId: jobRec.id });
+          }
+        },
+      });
+
+      const wasCancelled = summary.cancelled || (await job.checkCancelled());
+      if (wasCancelled) {
+        const finalWip = await mutateWip(songId, async (existing) => {
+          const latest = existing ?? cur;
+          for (const sh of allShots(latest.plan)) {
+            if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
+              sh.status = sh.clipUrl ? 'ready' : 'draft';
+            }
+          }
+          upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+          return saveWip(latest);
+        });
+        emitBoth({ type: 'cancelled', wip: finalWip, ...summary, skippedApproved });
+        return;
       }
 
-      const buffer = await file.toBuffer();
-      if (!buffer.byteLength) {
-        return reply.code(400).send({ error: 'Empty video chunk' });
+      const allFailed = summary.failed > 0 && summary.completed === 0;
+      jobRec.status = allFailed ? 'error' : 'done';
+      jobRec.detail = allFailed
+        ? `${summary.failed} failed`
+        : `${summary.completed}/${targets.length} ready`;
+      if (cur.previewUrl && summary.completed > 0) {
+        cur.assemblyStale = true;
       }
+      const finalWip = await persist();
+      emitBoth({ type: 'wip', wip: finalWip });
+      emitBoth({ type: 'done', wip: finalWip, ...summary, skippedApproved });
+    };
 
-      const result = await appendLiveVideoChunk(songId, runId, actIndex, buffer);
-      return reply.code(202).send({ ok: true, runId, actIndex, chunks: result.count });
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video chunk append failed');
-      const status = err?.code === 'FST_REQ_FILE_TOO_LARGE' ? 413 : err?.statusCode || 500;
-      return reply.code(status).send({ error: err?.message || 'Failed to buffer video chunk' });
-    }
+    const runPromise = parsed.data.shotId
+      ? withJobLock(`video:shot:${songId}:${parsed.data.shotId}`, runRenderOp)
+      : runRenderOp();
+
+    void runPromise
+      .catch(async (err: any) => {
+        if (isAbortError(err) || job.signal.aborted) {
+          const cur = await mutateWip(songId, async (latest) => {
+            if (!latest) return null;
+            for (const sh of allShots(latest.plan)) {
+              if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
+                sh.status = sh.clipUrl ? 'ready' : 'draft';
+              }
+            }
+            upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+            return saveWip(latest);
+          }).catch(() => null);
+          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          return;
+        }
+        const message = formatUserError(err, 'Render could not complete. Please retry.');
+        const cur = await mutateWip(songId, async (latest) => {
+          if (!latest) return null;
+          for (const sh of allShots(latest.plan)) {
+            if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
+              sh.status = sh.clipUrl ? 'ready' : 'draft';
+            }
+          }
+          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+          return saveWip(latest);
+        }).catch(() => null);
+        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+      })
+      .finally(() => {
+        job.dispose();
+        conn.close();
+      });
+
+    return reply.send(conn.stream);
   });
 
   /**
-   * POST /director/wip/:songId/finalize
-   * Creator-only. Stitches all buffered live Genie 4 act chunks straight from `valkeyWips`
-   * into a crisp CRF-17 silent preview MP4 in R2 `versions`, and clears raw chunks from `valkeyWips`.
+   * POST /video/edit
+   * Surgical conversational edit on ONE already-rendered shot (per-shot lock only -> 100% concurrent across shots!).
    */
-  fastify.post<{ Params: { songId: string } }>('/wip/:songId/finalize', async (request, reply) => {
+  fastify.post('/edit', async (request, reply) => {
     try {
-      const { songId } = request.params;
+      const parsed = editClipBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid edit request' });
+      const { songId, shotId } = parsed.data;
       await readSong(request, songId);
-      const { runId, actCount, actSpans } = finalizeBody.parse(request.body);
-      const result = await finalizeVideoWip(songId, runId, actCount, actSpans);
-      return reply.code(201).send(result);
+
+      const analyzed = await analyzeSong(songId, { useCache: true });
+      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+
+      const jobRec = createJobRecord('edit', `Editing ${shotId.toUpperCase()}`, 'Rendering', [shotId]);
+
+      const wip = await withJobLock(`video:shot:${songId}:${shotId}`, async () => {
+        const cur = await getWip(songId, { consistent: true });
+        if (!cur?.plan) throw new Error('No active storyboard');
+        const hit = findShot(cur.plan, shotId);
+        if (!hit) throw new Error('Shot not found');
+
+        jobRec.label = `Editing Shot ${String(hit.shot.index + 1).padStart(2, '0')}`;
+        await mutateWip(songId, async (latest) => {
+          if (!latest?.plan) return null;
+          const h = findShot(latest.plan, shotId);
+          if (h) h.shot.status = 'rendering';
+          upsertJob(latest, jobRec);
+          return saveWip(latest);
+        });
+
+        try {
+          const baseRes: Quality =
+            hit.shot.resolution === '544p' || hit.shot.resolution === '720p' || hit.shot.resolution === '1080p'
+              ? hit.shot.resolution
+              : cur.quality ?? '720p';
+          const quality: Quality = parsed.data.quality ?? baseRes;
+          const refUrls = [
+            ...(hit.shot.startFrame?.url ? [hit.shot.startFrame.url] : []),
+            ...cur.plan.bible.assets.filter((a) => hit.shot.assetIds.includes(a.id)).map((a) => a.url),
+          ];
+
+          const res = await editShotClip({
+            songId,
+            shot: hit.shot,
+            instruction: parsed.data.instruction,
+            quality,
+            bibleLook: `${cur.plan.bible.look} ${cur.plan.bible.palette}`.trim(),
+            assets: cur.plan.bible.assets,
+            editKind: (parsed.data.editKind as EditKind | undefined) ?? 'restyle',
+            startTime: parsed.data.startTime,
+            endTime: parsed.data.endTime,
+            maskUrl: parsed.data.maskUrl,
+            maskB64: parsed.data.maskB64,
+            songAudioUrl: analyzed.song.url,
+            vocalStemUrl: analyzed.score.vocalStemUrl,
+            stems: analyzed.score.stems,
+            endImageUrl: null,
+            bpm: analyzed.score.bpm,
+            referenceUrls: refUrls,
+            onReviewReady: async (editedShot, takeId, review) => {
+              const updated = await mutateWip(songId, async (latest) => {
+                if (!latest?.plan) return null;
+                const h = findShot(latest.plan, editedShot.id);
+                if (!h) return null;
+                const tk = h.shot.takes?.find((t) => t.id === takeId);
+                if (tk) tk.qa = review;
+                if (!h.shot.activeTakeId || h.shot.activeTakeId === takeId) {
+                  h.shot.qa = review;
+                }
+                return saveWip(latest);
+              }).catch(() => null);
+              if (updated) {
+                void publishJobEvent(songId, { type: 'wip', wip: updated, jobId: jobRec.id });
+              }
+            },
+          });
+
+          return mutateWip(songId, async (latest) => {
+            const targetWip = latest ?? cur;
+            const targetHit = findShot(targetWip.plan, shotId);
+            if (!targetHit) throw new Error('Shot not found');
+            const evicted = pushTake(targetHit.shot, res.take);
+            for (const key of evicted) {
+              void deleteFromR2('versions', key).catch(() => { });
+            }
+            targetHit.shot.editTurns += 1;
+            targetHit.shot.chainedFromPrev = false;
+            if (hit.shot.startFrame) targetHit.shot.startFrame = hit.shot.startFrame;
+            targetHit.shot.status = 'ready';
+            targetHit.shot.error = null;
+            targetHit.shot.approved = false;
+            if (targetWip.previewUrl) {
+              targetWip.assemblyStale = true;
+            }
+            upsertJob(targetWip, { ...jobRec, status: 'done', detail: 'Ready' });
+            return saveWip(targetWip);
+          });
+        } catch (err) {
+          const message = formatUserError(err, 'Clip edit failed');
+          await mutateWip(songId, async (latest) => {
+            if (!latest?.plan) return null;
+            const h = findShot(latest.plan, shotId);
+            if (h) {
+              h.shot.status = h.shot.clipUrl ? 'ready' : 'failed';
+              h.shot.error = message;
+            }
+            upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+            return saveWip(latest);
+          }).catch(() => {});
+          throw err;
+        }
+      });
+
+      return reply.send({ wip });
     } catch (err: any) {
-      if (err instanceof z.ZodError) return reply.code(400).send({ error: err.message });
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video WIP finalize failed');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to finalize video preview' });
+      return reply.code(400).send({ error: formatUserError(err, 'Clip edit failed') });
     }
   });
 
   /**
-   * POST /director/wip/:songId/save
-   * Creator-only. Promotes the stitched WIP preview MP4 from R2 `versions` into permanent
-   * R2 `songs` bucket, persists `songs.video`, cleans WIP state, and invalidates cache.
+   * POST /video/assemble
+   * Phase 3 — Explicit user-triggered Assembly via Dedicated Producer Sub-Agent (`producer.ts`)
+   * + optional 1080p/4K Master Upscale + EDL-driven chunked FFmpeg mount with synchronized master audio (`AAC 192k`).
+   * Streams NDJSON progress and detaches cleanly from socket disconnect.
    */
-  fastify.post<{ Params: { songId: string } }>('/wip/:songId/save', async (request, reply) => {
+  fastify.post('/assemble', async (request, reply) => {
+    const parsed = assembleBody.safeParse(request.body ?? {});
+    if (!parsed.success) return reply.code(400).send({ error: 'Invalid assembly request' });
+    const { songId } = parsed.data;
+
     try {
-      const { songId } = request.params;
       await readSong(request, songId);
-      const { video, song } = await commitVideoWip(songId);
-      const [projected] = await projectSongs([song]);
-      return reply.code(201).send({ video, song: projected });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video WIP save failed');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to save video' });
+      return reply.code(403).send({ error: 'Unauthorized' });
+    }
+
+    const analyzed = await awaitDirectorSongContext(songId);
+    if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+
+    const jobRec = createJobRecord('assemble', 'Assembling master video', 'Preparing');
+    const conn = openNdjsonStream(reply);
+    const emitBoth = (ev: Record<string, unknown>) => {
+      const tagged = { ...ev, jobId: jobRec.id };
+      conn.send(tagged);
+      void publishJobEvent(songId, tagged);
+    };
+
+    const job = createJobSignal(songId, jobRec.id);
+
+    void withJobLock(`video:assemble:${songId}`, async () => {
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+      const cur = await getWip(songId, { consistent: true });
+      if (!cur?.plan) {
+        emitBoth({ type: 'error', message: 'Create a storyboard before assembling', wip: cur ?? undefined });
+        return;
+      }
+      const readyCount = allShots(cur.plan).filter((s) => Boolean(s.clipUrl)).length;
+      if (readyCount === 0) {
+        emitBoth({ type: 'error', message: 'Render at least one clip before assembling', wip: cur });
+        return;
+      }
+
+      const upscaleTarget = parsed.data.upscale && parsed.data.upscale !== 'none' ? parsed.data.upscale : null;
+      const saveAfter = Boolean(parsed.data.saveAfter);
+
+      jobRec.label = upscaleTarget ? `Upscaling & assembling (${upscaleTarget.toUpperCase()})` : 'Assembling master';
+      jobRec.detail = upscaleTarget ? `Upscaling to ${upscaleTarget.toUpperCase()}` : 'Reviewing clips';
+
+      const startedWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? cur;
+        upsertJob(latest, jobRec);
+        return saveWip(latest);
+      });
+      emitBoth({ type: 'wip', wip: startedWip });
+
+      let upscaledClips: Map<string, Buffer> | undefined;
+      if (upscaleTarget) {
+        const planShots = allShots(cur.plan);
+        const toUpscale = planShots.filter(
+          (s) => Boolean(s.clipUrl) && resolutionRank(s.resolution) < resolutionRank(upscaleTarget)
+        );
+        if (toUpscale.length > 0) {
+          emitBoth({
+            type: 'step',
+            stepId: 'assemble-upscale',
+            status: 'running',
+            label: `Super-resolving ${toUpscale.length} cuts to ${upscaleTarget.toUpperCase()}`,
+            detail: `0 / ${toUpscale.length}`,
+          });
+          // Strictly non-destructive neural super-resolution: NEVER replaces or mutates storyboard shots!
+          const upRes = await upscaleBatch({
+            songId,
+            shots: toUpscale,
+            target: upscaleTarget,
+            signal: job.signal,
+            onShotDone: async (_shot, doneCount, totalCount) => {
+              jobRec.detail = `Super-resolving ${doneCount}/${totalCount} (${upscaleTarget.toUpperCase()})`;
+              emitBoth({
+                type: 'step',
+                stepId: 'assemble-upscale',
+                status: doneCount >= totalCount ? 'done' : 'running',
+                label:
+                  doneCount >= totalCount
+                    ? `Super-resolved ${doneCount} cuts to ${upscaleTarget.toUpperCase()}`
+                    : `Super-resolving cuts to ${upscaleTarget.toUpperCase()}`,
+                detail: `${doneCount} / ${totalCount}`,
+              });
+            },
+          });
+          upscaledClips = upRes.clips;
+        }
+      }
+
+      const { edl } = await planEdl({
+        wip: cur,
+        score: analyzed.score,
+        instruction: parsed.data.instruction,
+        useProducer: parsed.data.useProducer ?? true,
+        emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
+        signal: job.signal,
+      });
+
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+
+      const renderedResolutions = allShots(cur.plan)
+        .filter((s) => Boolean(s.clipUrl))
+        .map((s) => s.resolution);
+      const highestRendered = renderedResolutions.sort((a, b) => resolutionRank(b) - resolutionRank(a))[0];
+      const outputResolution: Resolution = upscaleTarget ?? cur.quality ?? highestRendered ?? '720p';
+      jobRec.detail = `Mounting ${outputResolution.toUpperCase()} master`;
+      const edlWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? cur;
+        latest.edl = edl;
+        upsertJob(latest, jobRec);
+        return saveWip(latest);
+      });
+      emitBoth({ type: 'edl', edl, wip: edlWip });
+
+      emitBoth({
+        type: 'step',
+        stepId: 'assemble-mount',
+        status: 'running',
+        label: `Mounting ${outputResolution.toUpperCase()} master`,
+      });
+
+      const assembled = await assemblePreview(cur, analyzed.score, {
+        edl,
+        songAudioUrl: analyzed.song.url,
+        outputResolution,
+        upscaledClips,
+        onProgress: (done, total) => {
+          emitBoth({
+            type: 'step',
+            stepId: 'assemble-mount',
+            status: 'running',
+            label: `Mounting ${outputResolution.toUpperCase()} master`,
+            detail: `${done} / ${total} cuts`,
+          });
+        },
+        signal: job.signal,
+      });
+
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+
+      let savedVideoUrl: string | undefined;
+      let finalWip = await mutateWip(songId, async (existing) => {
+        const latest = existing ?? cur;
+        latest.edl = edl;
+        latest.previewUrl = assembled.previewUrl;
+        latest.previewKey = assembled.previewKey;
+        latest.previewRev = (latest.previewRev || 0) + 1;
+        latest.masterResolution = outputResolution;
+        latest.durationSec = assembled.durationSec;
+        latest.assemblyStale = false;
+        latest.error = null;
+        upsertJob(latest, { ...jobRec, status: 'done', detail: 'Master ready' });
+        return saveWip(latest);
+      });
+
+      if (saveAfter) {
+        const committed = await commitPreviewToSong(finalWip);
+        savedVideoUrl = committed.video;
+        finalWip = await mutateWip(songId, async (existing) => {
+          const latest = existing ?? finalWip;
+          latest.stage = 'saved';
+          return saveWip(latest);
+        });
+      }
+
+      emitBoth({
+        type: 'step',
+        stepId: 'assemble-mount',
+        status: 'done',
+        label: saveAfter ? 'Master saved to song' : 'Master video ready',
+      });
+      emitBoth({ type: 'wip', wip: finalWip });
+      emitBoth({ type: 'done', wip: finalWip, edl, ...(savedVideoUrl ? { video: savedVideoUrl } : {}) });
+    })
+      .catch(async (err: any) => {
+        if (isAbortError(err) || job.signal.aborted) {
+          const cur = await mutateWip(songId, async (latest) => {
+            if (!latest) return null;
+            upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+            latest.error = null;
+            return saveWip(latest);
+          }).catch(() => null);
+          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          return;
+        }
+        const message = formatUserError(err, 'Assembly could not complete. Please retry.');
+        const cur = await mutateWip(songId, async (latest) => {
+          if (!latest) return null;
+          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+          latest.error = message;
+          return saveWip(latest);
+        }).catch(() => null);
+        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+      })
+      .finally(() => {
+        job.dispose();
+        conn.close();
+      });
+
+    return reply.send(conn.stream);
+  });
+
+  /**
+   * POST /video/cancel
+   * Multi-replica instant cancellation: pass `jobId` to stop ONE operation cleanly without interrupting
+   * concurrent jobs, or omit `jobId` to stop all active operations on the song.
+   */
+  fastify.post('/cancel', async (request, reply) => {
+    try {
+      const parsed = cancelBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'songId is required' });
+      const { songId, jobId } = parsed.data;
+      await readSong(request, songId);
+
+      if (jobId) {
+        await abortJob(songId, jobId);
+        void cancelVideoJobs({ jobId: `${songId}:${jobId}` });
+      } else {
+        await abortSongJobs(songId);
+        void cancelVideoJobs({ songId });
+      }
+
+      const cur = await mutateWip(songId, async (latest) => {
+        if (!latest) return null;
+        const targetShotSet = new Set<string>();
+        const nextJobs = (Array.isArray(latest.jobs) ? latest.jobs : []).map((j) => {
+          if (j.status !== 'running') return j;
+          if (jobId && j.id !== jobId) return j;
+          for (const tid of j.targetIds ?? []) targetShotSet.add(tid);
+          return { ...j, status: 'cancelled' as const, detail: 'Stopped', updatedAt: Date.now() };
+        });
+        latest.jobs = nextJobs;
+        for (const sh of allShots(latest.plan)) {
+          if (sh.status === 'queued' || sh.status === 'rendering') {
+            if (!jobId || targetShotSet.has(sh.id)) {
+              sh.status = sh.clipUrl ? 'ready' : 'draft';
+            }
+          }
+        }
+        latest.stage = deriveStage(latest);
+        latest.error = null;
+        return saveWip(latest);
+      });
+      if (cur) {
+        void publishJobEvent(songId, { type: 'cancelled', ...(jobId ? { jobId } : {}), wip: cur });
+      }
+      return reply.send({ ok: true, wip: cur });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(500).send({ error: err?.message || 'Cancel failed' });
     }
   });
 
   /**
-   * DELETE /director/wip/:songId
-   * Creator-only. Clears temporary WIP video state, chunks, and R2 `versions` preview.
+   * POST /video/save
+   * Explicitly promote approved audio-muxed preview MP4 from R2 `versions` to immutable R2 `songs`.
+   */
+  fastify.post('/save', async (request, reply) => {
+    try {
+      const parsed = songIdBody.safeParse(request.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'songId is required' });
+      const { songId } = parsed.data;
+      await readSong(request, songId);
+
+      const result = await withJobLock(`video:assemble:${songId}`, async () => {
+        const cur = await getWip(songId, { consistent: true });
+        if (!cur) throw new Error('No active video project');
+        const { video } = await commitPreviewToSong(cur);
+        const saved = await mutateWip(songId, async (latest) => {
+          const next = latest ?? cur;
+          next.stage = 'saved';
+          return saveWip(next);
+        });
+        return { video, wip: saved };
+      });
+
+      return reply.send(result);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: err?.message || 'Failed to save video' });
+    }
+  });
+
+  /**
+   * DELETE /video/wip/:songId
+   * Discard active WIP and clean up all R2 `versions` objects cleanly (including all Take history keys).
    */
   fastify.delete<{ Params: { songId: string } }>('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = request.params;
       await readSong(request, songId);
-      const result = await discardVideoWip(songId);
-      return reply.send(result);
+      await abortSongJobs(songId);
+      void cancelVideoJobs({ songId });
+      const existing = await getWip(songId, { consistent: true });
+      await deleteWip(songId);
+      await cleanupWipObjects(existing);
+      return reply.send({ ok: true, wip: createIdleWip(songId, '720p') });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video WIP discard failed');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to discard video WIP' });
+      return reply.code(500).send({ error: err?.message || 'Failed to discard project' });
     }
   });
 
   /**
-   * POST /director/steer (or /api/director/steer)
-   * Creator-only. Translates a live Side-Panel direction note into a Genie 4-compliant
-   * purely visual mid-session steering prompt in < 1s.
+   * DELETE /video/:songId
+   * Remove persisted `songs.video`.
    */
-  fastify.post('/steer', async (request, reply) => {
+  fastify.delete<{ Params: { songId: string } }>('/:songId', async (request, reply) => {
     try {
-      const parsed = steerBody.parse(request.body);
-      await readSong(request, parsed.songId);
-      const steer = await translateLiveSteer(parsed);
-      return reply.send(steer);
-    } catch (err: any) {
-      if (err instanceof z.ZodError) return reply.code(400).send({ error: err.message });
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Live steer translation failed');
-      return reply.code(err?.statusCode || 502).send({ error: err?.message || 'Failed to translate live steering note' });
-    }
-  });
-
-  /**
-   * POST /director/plan (or /api/director/plan)
-   * Creator-only. Streams NDJSON events (`status`, `analysis`, `sketchboard`, `plan`, `done`)
-   * from the Gemini 4 Hydrogen Director Agent.
-   */
-  fastify.post('/plan', async (request, reply) => {
-    let songId: string;
-    let guidance: string | undefined;
-    try {
-      const parsed = planBody.parse(request.body);
-      songId = parsed.songId;
-      guidance = parsed.guidance;
+      const { songId } = request.params;
       await readSong(request, songId);
-    } catch (err: any) {
-      if (err instanceof z.ZodError) return reply.code(400).send({ error: err.message });
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(err?.statusCode || 401).send({ error: err?.message || 'Creator authentication required' });
-    }
-
-    const stream = new PassThrough();
-    const emit = (event: Event) => {
-      if (!stream.destroyed) {
-        stream.write(`${JSON.stringify(event)}\n`);
-      }
-    };
-
-    void (async () => {
-      try {
-        await runDirectorStream({ songId, guidance, emit });
-      } catch (err: any) {
-        request.log.error(err, '[DirectorRouter] Plan stream failed');
-        emit({ type: 'error', message: err?.message || 'Director planning failed' });
-      } finally {
-        if (!stream.destroyed) stream.end();
-      }
-    })();
-
-    return reply
-      .header('Content-Type', 'application/x-ndjson; charset=utf-8')
-      .header('Cache-Control', 'no-cache')
-      .header('X-Accel-Buffering', 'no')
-      .send(stream);
-  });
-
-  /**
-   * POST /director/session (or /api/director/session)
-   * Creator-only. Creates a `models/genie-4` live interaction and returns an
-   * ephemeral single-session `authToken` so `GOOGLE_GENERATIVE_AI_API_KEY` stays server-side.
-   */
-  fastify.post('/session', async (request, reply) => {
-    try {
-      const { songId } = sessionBody.parse(request.body);
-      const { userAddress } = await readSong(request, songId);
-      const session = await createGenieSession(songId, userAddress);
-      return reply.code(201).send(session);
-    } catch (err: any) {
-      if (err instanceof z.ZodError) return reply.code(400).send({ error: err.message });
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Session creation failed');
-      return reply.code(err?.statusCode || 502).send({ error: err?.message || 'Failed to create Genie 4 session' });
-    }
-  });
-
-  /**
-   * POST /director/session/:id/end (or /api/director/session/:id/end)
-   * Terminates an active Genie 4 session cleanly (supports authenticated requests
-   * and `navigator.sendBeacon` tab-close failsafes via `?token=<stopToken>`).
-   */
-  fastify.post<{
-    Params: { id: string };
-    Querystring: { token?: string };
-    Body?: { stopToken?: string };
-  }>('/session/:id/end', async (request, reply) => {
-    try {
-      const { id } = request.params;
-      const stopToken =
-        (typeof request.query?.token === 'string' && request.query.token.trim()) ||
-        (typeof request.body?.stopToken === 'string' && request.body.stopToken.trim()) ||
-        undefined;
-      let owner: string | undefined;
-      if (!stopToken) {
-        owner = readUser(request);
-      }
-      const result = await endGenieSession(id, { owner, stopToken });
-      return reply.send(result);
+      await removeSavedVideo(songId);
+      return reply.send({ ok: true });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to end Genie 4 session' });
-    }
-  });
-
-  /**
-   * POST /director/video/:id (or /api/director/video/:id)
-   * Creator-only. Direct multipart upload -> archival silent MP4 -> R2 `songs` + `songs.video`.
-   */
-  fastify.post<{ Params: { id: string } }>('/video/:id', async (request, reply) => {
-    try {
-      const { id } = request.params;
-      await readSong(request, id);
-
-      const file = await request.file();
-      if (!file) {
-        return reply.code(400).send({ error: 'Video file is required' });
-      }
-      if (file.mimetype && !/^video\//i.test(file.mimetype) && file.mimetype !== 'application/octet-stream') {
-        return reply.code(400).send({ error: `Unsupported video MIME type: ${file.mimetype}` });
-      }
-
-      const buffer = await file.toBuffer();
-      const { video, song } = await saveSongVideo(id, buffer);
-      const [projected] = await projectSongs([song]);
-      return reply.code(201).send({ video, song: projected });
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video save failed');
-      const status = err?.code === 'FST_REQ_FILE_TOO_LARGE' ? 413 : err?.statusCode || 500;
-      return reply.code(status).send({ error: err?.message || 'Failed to persist song video' });
-    }
-  });
-
-  /**
-   * DELETE /director/video/:id (or /api/director/video/:id)
-   * Creator-only. Unlinks `songs.video` and deletes the stored R2 video object.
-   */
-  fastify.delete<{ Params: { id: string } }>('/video/:id', async (request, reply) => {
-    try {
-      const { id } = request.params;
-      await readSong(request, id);
-      const song = await removeSongVideo(id);
-      const [projected] = await projectSongs([song]);
-      return reply.send({ success: true, song: projected });
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      request.log.error(err, '[DirectorRouter] Video removal failed');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to remove song video' });
+      return reply.code(400).send({ error: err?.message || 'Failed to remove saved video' });
     }
   });
 };
