@@ -94,6 +94,8 @@ class GenerateMusicRequest(BaseModel):
     cfg_interval_start: float = 0.0
     cfg_interval_end: float = 1.0
     infer_method: str = "ode"  # "ode" or "sde" - diffusion inference method
+    sampler_mode: Literal["euler", "heun"] = "euler"
+    enable_normalization: Optional[bool] = None
     shift: float = Field(
         default=3.0,
         description="Timestep shift factor (range 1.0~5.0, default 3.0). Only effective for base models, not turbo models.",
@@ -129,6 +131,7 @@ class GenerateMusicRequest(BaseModel):
 
     constrained_decoding: bool = True
     constrained_decoding_debug: bool = False
+    use_cot_metas: Optional[bool] = None
     use_cot_caption: bool = True
     use_cot_language: bool = True
     is_format_caption: bool = False

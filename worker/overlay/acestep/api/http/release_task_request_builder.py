@@ -36,11 +36,15 @@ def build_generate_music_request(
     if track_classes is not None and isinstance(track_classes, str):
         track_classes = [track_classes]
 
+    thinking_flag = parser.bool("thinking")
+    default_dcw_scaler = 0.02 if thinking_flag else 0.05
+    default_dcw_high_scaler = 0.06 if thinking_flag else 0.02
+
     payload = dict(
         prompt=parser.str("prompt"),
         global_caption=parser.str("global_caption"),
         lyrics=parser.str("lyrics"),
-        thinking=parser.bool("thinking"),
+        thinking=thinking_flag,
         analysis_only=parser.bool("analysis_only"),
         full_analysis_only=parser.bool("full_analysis_only"),
         extract_codes_only=parser.bool("extract_codes_only"),
@@ -84,7 +88,12 @@ def build_generate_music_request(
         cfg_interval_start=parser.float("cfg_interval_start", 0.0),
         cfg_interval_end=parser.float("cfg_interval_end", 1.0),
         infer_method=parser.str("infer_method", "ode"),
+        sampler_mode=parser.str("sampler_mode", "euler"),
+        enable_normalization=(None if parser.get("enable_normalization") is None else parser.bool("enable_normalization")),
         shift=parser.float("shift", 3.0),
+        dcw_enabled=(None if parser.get("dcw_enabled") is None else parser.bool("dcw_enabled")),
+        dcw_scaler=parser.float("dcw_scaler", default_dcw_scaler),
+        dcw_high_scaler=parser.float("dcw_high_scaler", default_dcw_high_scaler),
         audio_format=parser.str("audio_format", "mp3"),
         use_tiled_decode=parser.bool("use_tiled_decode", True),
         lm_model_path=parser.str("lm_model_path") or None,
@@ -97,6 +106,7 @@ def build_generate_music_request(
         lm_negative_prompt=parser.str("lm_negative_prompt", "NO USER INPUT"),
         constrained_decoding=parser.bool("constrained_decoding", True),
         constrained_decoding_debug=parser.bool("constrained_decoding_debug"),
+        use_cot_metas=(None if parser.get("use_cot_metas") is None else parser.bool("use_cot_metas")),
         use_cot_caption=parser.bool("use_cot_caption", True),
         use_cot_language=parser.bool("use_cot_language", True),
         is_format_caption=parser.bool("is_format_caption"),

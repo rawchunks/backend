@@ -27,27 +27,35 @@ from acestep.gpu_config import (
 
 def _resolve_repaint_config(
     mode: str = "balanced",
-    strength: float = 0.5,
+    strength: Optional[float] = 0.5,
+    explicit_wav_crossfade_sec: Optional[float] = 0.0,
+    explicit_latent_crossfade_frames: Optional[int] = None,
 ) -> tuple:
     """Convert repaint mode and strength into concrete numeric parameters.
 
     Higher *strength* means more aggressive repainting (less source preservation).
-
-    Args:
-        mode: One of ``"conservative"``, ``"balanced"``, or ``"aggressive"``.
-        strength: 0.0 = conservative (max preservation), 1.0 = aggressive
-            (pure diffusion).  Only effective in balanced mode.
+    Honors positive caller-supplied ``explicit_wav_crossfade_sec`` clamped to a
+    click-safe [0.015s, 0.50s] range so waveform splices never hard-cut at 0.0s.
 
     Returns:
         Tuple of ``(injection_ratio, crossfade_frames, wav_crossfade_sec)``.
     """
-    strength = max(0.0, min(1.0, strength))
+    strength = 0.5 if strength is None else max(0.0, min(1.0, float(strength)))
+    has_explicit_wav = explicit_wav_crossfade_sec is not None and float(explicit_wav_crossfade_sec) > 0.0
+    clamped_explicit_wav = max(0.015, min(0.50, float(explicit_wav_crossfade_sec))) if has_explicit_wav else 0.0
     if mode == "aggressive":
-        return 0.0, 0, 0.0
+        cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else 0
+        wav_cf = clamped_explicit_wav if has_explicit_wav else 0.025
+        return 0.0, max(0, cf_frames), wav_cf
     if mode == "conservative":
-        return 1.0, 25, 0.05
+        cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else 25
+        wav_cf = clamped_explicit_wav if has_explicit_wav else 0.05
+        return 1.0, max(0, cf_frames), wav_cf
     inv = 1.0 - strength
-    return inv, round(25 * inv), 0.05 * inv
+    default_cf = round(25 * inv)
+    cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else default_cf
+    wav_cf = clamped_explicit_wav if has_explicit_wav else max(0.015, 0.05 * inv)
+    return inv, max(0, cf_frames), wav_cf
 
 
 class GenerateMusicMixin:
@@ -454,20 +462,31 @@ class GenerateMusicMixin:
                 full_src_samples = int(processed_src_audio.shape[-1])
                 full_src_duration = full_src_samples / self.sample_rate
                 audio_duration = full_src_duration
+                # Feed the full song as locked read-only context up to 240s so
+                # the 4B XL DiT preserves full musical/vocal continuity and 1:1
+                # alignment with the user's edited lyrics. Only window songs
+                # exceeding 240s, keeping >= 45s context on each side.
                 if (
                     task_type in ("repaint", "lego")
+                    and full_src_duration > 240.0
                     and repainting_start is not None
                     and repainting_end is not None
                 ):
                     req_start = float(repainting_start)
                     req_end = float(repainting_end)
                     if 0.0 <= req_start < req_end <= full_src_duration + 0.05:
-                        pad_sec = float(__import__("os").environ.get("ACESTEP_REPAINT_CONTEXT_PAD_SEC", "8.0"))
+                        pad_sec = max(45.0, float(os.environ.get("ACESTEP_REPAINT_CONTEXT_PAD_SEC", "45.0")))
                         frame_samples = max(1, int(self.sample_rate // 25))
-                        win_start_samples = (int(max(0.0, req_start - pad_sec) * self.sample_rate) // frame_samples) * frame_samples
+                        win_start_sec = max(0.0, req_start - pad_sec)
+                        win_end_sec = min(full_src_duration, req_end + pad_sec)
+                        if (win_end_sec - win_start_sec) > 240.0:
+                            center = 0.5 * (req_start + req_end)
+                            win_start_sec = max(0.0, min(req_start, center - 120.0))
+                            win_end_sec = min(full_src_duration, win_start_sec + 240.0)
+                        win_start_samples = (int(win_start_sec * self.sample_rate) // frame_samples) * frame_samples
                         win_end_samples = min(
                             full_src_samples,
-                            ((int(min(full_src_duration, req_end + pad_sec) * self.sample_rate) + frame_samples - 1) // frame_samples) * frame_samples,
+                            ((int(win_end_sec * self.sample_rate) + frame_samples - 1) // frame_samples) * frame_samples,
                         )
                         if (win_end_samples - win_start_samples) < (full_src_samples - int(4.0 * self.sample_rate)):
                             _windowed_full_src = processed_src_audio
@@ -479,7 +498,7 @@ class GenerateMusicMixin:
                             repainting_start = max(0.0, req_start - win_start_sec)
                             repainting_end = min(audio_duration, req_end - win_start_sec)
                             logger.info(
-                                "[generate_music] Context-windowed {} edit: cropped {:.2f}s track to [{:.2f}s, {:.2f}s] ({:.2f}s window, local region [{:.2f}s, {:.2f}s])",
+                                "[generate_music] Long-track (>240s) context-windowed {} edit: {:.2f}s -> [{:.2f}s, {:.2f}s] ({:.2f}s window, local [{:.2f}s, {:.2f}s])",
                                 task_type,
                                 full_src_duration,
                                 win_start_sec,
@@ -547,7 +566,12 @@ class GenerateMusicMixin:
 
             if task_type == "repaint":
                 injection_ratio, resolved_cf_frames, resolved_wav_cf = (
-                    _resolve_repaint_config(repaint_mode, repaint_strength)
+                    _resolve_repaint_config(
+                        repaint_mode,
+                        repaint_strength,
+                        explicit_wav_crossfade_sec=repaint_wav_crossfade_sec,
+                        explicit_latent_crossfade_frames=repaint_latent_crossfade_frames,
+                    )
                 )
             else:
                 injection_ratio, resolved_cf_frames, resolved_wav_cf = (
@@ -613,7 +637,6 @@ class GenerateMusicMixin:
             repainting_end_batch = service_inputs.get("repainting_end_batch")
             do_wav_splice = (
                 task_type == "repaint"
-                and repaint_mode != "aggressive"
                 and repainting_start_batch is not None
                 and repainting_end_batch is not None
             )
