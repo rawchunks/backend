@@ -772,21 +772,47 @@ def consume_updates(trainer, cancellation: dict, store, task_id):
 def _make_artifact(state, task_id, request, output, metrics, *, adapter_type="lora"):
     filename = "adapter_model.safetensors" if adapter_type == "lora" else "lokr_weights.safetensors"
     names = ("adapter_config.json", filename)
-    files = [{"filename": name, "digest": hashlib.sha256((output/name).read_bytes()).hexdigest(),
-              "content_type": ADAPTER_FILES[name]} for name in names]
+    files = []
+    for name in names:
+        raw = (output / name).read_bytes()
+        entry: dict[str, Any] = {
+            "filename": name,
+            "digest": hashlib.sha256(raw).hexdigest(),
+            "content_type": ADAPTER_FILES[name],
+        }
+        r2_key = f"staging/{task_id}/{name}"
+        r2_url = _upload_r2_staging(r2_key, raw, ADAPTER_FILES[name])
+        if r2_url:
+            entry["r2_key"] = r2_key
+            entry["r2_url"] = r2_url
+        files.append(entry)
+    manifest_files = [
+        {"filename": f["filename"], "digest": f["digest"], "content_type": f["content_type"]}
+        for f in files
+    ]
     manifest = {"schema_version": 1, "task_id": task_id, "model": request["model"],
         "checkpoint_fingerprint": request["checkpoint_fingerprint"], "adapter_type": adapter_type,
-        "training_config": request["training_config"], "files": files, "metrics": metrics}
+        "training_config": request["training_config"], "files": manifest_files, "metrics": metrics}
     _write_json(output/"manifest.json", manifest)
-    digest = hashlib.sha256((output/"manifest.json").read_bytes()).hexdigest()
-    return {"files": files + [{"filename": "manifest.json", "digest": digest, "content_type": "application/json"}],
+    manifest_raw = (output/"manifest.json").read_bytes()
+    digest = hashlib.sha256(manifest_raw).hexdigest()
+    manifest_entry: dict[str, Any] = {
+        "filename": "manifest.json",
+        "digest": digest,
+        "content_type": "application/json",
+    }
+    manifest_r2_key = f"staging/{task_id}/manifest.json"
+    manifest_r2_url = _upload_r2_staging(manifest_r2_key, manifest_raw, "application/json")
+    if manifest_r2_url:
+        manifest_entry["r2_key"] = manifest_r2_key
+        manifest_entry["r2_url"] = manifest_r2_url
+    return {"files": files + [manifest_entry],
         "manifest": "manifest.json", "digest": digest, "checkpoint_fingerprint": request["checkpoint_fingerprint"], "metrics": metrics}
 
 
 def _train_blocking(state, store, task_id, request, tensor_dir: str):
-    from acestep.training_v2.configs import TrainingConfigV2, LoRAConfigV2, LoKRConfigV2
-    from acestep.training_v2.trainer_fixed import FixedLoRATrainer
-    from acestep.training_v2.model_loader import load_decoder_for_training
+    from acestep.training.engine import AdapterLoKRConfig, AdapterLoRAConfig, AdapterTrainer, AdapterTrainingConfig
+    from acestep.training.loader import load_decoder_for_training
     cfg = request["training_config"]
     output_root = _job_root(state, task_id)
     attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=output_root))
@@ -794,19 +820,41 @@ def _train_blocking(state, store, task_id, request, tensor_dir: str):
     trainer = None
     try:
         _check_cancel(store, task_id)
-        variant = "xl_turbo" if request["model"].endswith("turbo") else "xl_sft"
+        variant = "xl_sft"
         model = load_decoder_for_training(state._checkpoint_dir, variant, "cuda", "bf16")
-        config = TrainingConfigV2(dataset_dir=tensor_dir, model_variant=variant, checkpoint_dir=state._checkpoint_dir,
-            device="cuda", precision="bf16", output_dir=str(attempt), learning_rate=cfg["learning_rate"],
-            batch_size=cfg["train_batch_size"], gradient_accumulation_steps=cfg["gradient_accumulation"],
-            max_epochs=cfg["train_epochs"], save_every_n_epochs=cfg["save_every_n_epochs"], seed=cfg["training_seed"],
-            gradient_checkpointing=True, num_workers=0, persistent_workers=False, pin_memory=False,
-            log_every=1, log_heavy_every=50, warmup_steps=0, sample_every_n_epochs=0,
-            timestep_mu=cfg["timestep_mu"], timestep_sigma=cfg["timestep_sigma"], data_proportion=cfg["data_proportion"],
-            adapter_type=request.get("adapter_type", "lora"))
-        adapter = (LoKRConfigV2(**request["lokr_config"]) if config.adapter_type == "lokr" else
-                   LoRAConfigV2(r=cfg["lora_rank"], alpha=cfg["lora_alpha"], dropout=cfg["lora_dropout"]))
-        trainer = FixedLoRATrainer(model, adapter, config)
+        num_tensors = len(list(Path(tensor_dir).glob("*.pt")))
+        grad_accum = max(1, int(cfg["gradient_accumulation"]))
+        batch_size = max(1, int(cfg["train_batch_size"]))
+        steps_per_epoch = max(1, math.ceil(math.ceil(max(1, num_tensors) / batch_size) / grad_accum))
+        target_steps = int(cfg.get("target_steps") or 600)
+        effective_epochs = max(1, math.ceil(target_steps / steps_per_epoch))
+        config = AdapterTrainingConfig(
+            dataset_dir=tensor_dir,
+            model_variant=variant,
+            checkpoint_dir=state._checkpoint_dir,
+            device="cuda",
+            precision="bf16",
+            output_dir=str(attempt),
+            learning_rate=cfg["learning_rate"],
+            batch_size=batch_size,
+            gradient_accumulation_steps=grad_accum,
+            max_epochs=effective_epochs,
+            save_every_n_epochs=cfg["save_every_n_epochs"],
+            seed=cfg["training_seed"],
+            gradient_checkpointing=True,
+            num_workers=0,
+            persistent_workers=False,
+            pin_memory=False,
+            log_every=1,
+            warmup_steps=int(cfg.get("warmup_steps", 48)),
+            timestep_mu=cfg["timestep_mu"],
+            timestep_sigma=cfg["timestep_sigma"],
+            data_proportion=cfg["data_proportion"],
+            adapter_type=request.get("adapter_type", "lora"),
+        )
+        adapter = (AdapterLoKRConfig(**request["lokr_config"]) if config.adapter_type == "lokr" else
+                   AdapterLoRAConfig(r=cfg["lora_rank"], alpha=cfg["lora_alpha"], dropout=cfg["lora_dropout"]))
+        trainer = AdapterTrainer(model, adapter, config)
         steps, loss = consume_updates(trainer, {"should_stop": False}, store, task_id)
         _check_cancel(store, task_id)
         final = attempt / "final"
@@ -815,7 +863,7 @@ def _train_blocking(state, store, task_id, request, tensor_dir: str):
         else:
             norm = validate_lokr(trainer, final)
             _write_json(final/"adapter_config.json", {"adapter_type": "lokr", "lokr_config": request["lokr_config"]})
-        metrics = {"optimizer_steps": steps, "final_loss": loss, "effective_update_norm": norm}
+        metrics = {"optimizer_steps": steps, "final_loss": loss, "effective_update_norm": norm, "num_chunks": num_tensors}
         artifact = _make_artifact(state, task_id, request, final, metrics, adapter_type=config.adapter_type)
         # Only this validated attempt can become the task's served artifact.
         served = output_root / "artifact"
