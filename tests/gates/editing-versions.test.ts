@@ -27,7 +27,7 @@ import { listCommitsBySong } from '../../databases/commits.js';
 import { readWave } from '../../editing/audio.js';
 import { Service } from '../../editing/service.js';
 
-const edit = { songId: f.song.id, userAddress: f.evm, task: 'cover' as const, prompt: 'new style', coverStrength: 0.6 };
+const edit = { songId: f.song.id, userAddress: f.evm, task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
 afterAll(closePostgres);
 beforeEach(async () => {
@@ -47,12 +47,12 @@ async function generateVersion(service = new Service(), params = edit) {
 describe('reviewable edits on the production PostgreSQL persistence path', () => {
   it('commits the rendered working section atomically and leaves other candidates pending', async () => {
     const service = new Service();
-    const first = await service.extractSection({ songId:f.song.id, userAddress:f.evm, start:10, end:20 });
-    const second = await service.extractSection({ songId:f.song.id, userAddress:f.evm, start:10, end:20 });
+    const first = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
+    const second = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
     const rendered = sourceWave();
     rendered.writeInt16LE(1234, 44 + 10 * 8 * 2);
     audio.set('https://fixture.invalid/render.wav', rendered);
-    const composition = { takeIds:[first.take.id], region:{start:10,end:20}, original:true, commitId:null, srcAudioUrl:'https://fixture.invalid/render.wav' };
+    const composition = { takeIds: [first.take.id], region: { start: 10, end: 20 }, original: true, commitId: null, srcAudioUrl: 'https://fixture.invalid/render.wav' };
     const result = await service.switchActiveTake(f.song.id, null, first.take.id, f.evm, 'merge', composition);
     expect(readWave(audio.get(result.take!.url)!).samples.readFloatLE(10 * 8 * 4)).toBeCloseTo(1234 / 32768, 7);
     const takes = await listTakesBySong(f.song.id);
@@ -62,42 +62,42 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     expect((await service.switchActiveTake(f.song.id, null, first.take.id, f.evm, 'merge', composition)).take!.id).toBe(result.take!.id);
     expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
     expect((await listCommitsBySong(f.song.id))[0].timeline_snapshot).toMatchObject({
-      takes: expect.arrayContaining([expect.objectContaining({id:first.take.id})]),
+      takes: expect.arrayContaining([expect.objectContaining({ id: first.take.id })]),
     });
   });
   it('keeps the uncommitted parts of overlapping candidates pending', async () => {
     const service = new Service();
-    const candidate = await service.extractSection({ songId:f.song.id, userAddress:f.evm, start:5, end:25 });
+    const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 5, end: 25 });
     audio.set('https://fixture.invalid/render.wav', sourceWave());
-    const merge = { takeIds:[candidate.take.id], region:{start:10,end:20}, original:false, commitId:null, srcAudioUrl:'https://fixture.invalid/render.wav' };
+    const merge = { takeIds: [candidate.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: 'https://fixture.invalid/render.wav' };
     const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', merge);
     const saved = (await listTakesBySong(f.song.id)).find(t => t.id === candidate.take.id)!;
     expect(saved.provenance?.mergedInto).toBeUndefined();
-    expect(saved.provenance).toMatchObject({ regions:[{start:5,end:10},{start:20,end:25}] });
+    expect(saved.provenance).toMatchObject({ regions: [{ start: 5, end: 10 }, { start: 20, end: 25 }] });
     audio.set('https://fixture.invalid/retry.wav', sourceWave());
-    const retry = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {...merge, srcAudioUrl:'https://fixture.invalid/retry.wav'});
+    const retry = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', { ...merge, srcAudioUrl: 'https://fixture.invalid/retry.wav' });
     expect(retry.take!.id).toBe(result.take!.id);
     expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
   });
   it('does not recreate a consumed worker result on a later status poll', async () => {
     const service = new Service();
-    const params = {...edit,task:'repaint' as const,repaintingStart:10,repaintingEnd:20};
-    const version = await generateVersion(service,params as typeof edit);
-    await service.switchActiveTake(f.song.id,null,version.take.id,f.evm,'merge',{
-      takeIds:[version.take.id],region:{start:10,end:20},original:false,commitId:null,srcAudioUrl:f.song.url,
+    const params = { ...edit, task: 'edit' as const, editStart: 10, editEnd: 20 };
+    const version = await generateVersion(service, params as typeof edit);
+    await service.switchActiveTake(f.song.id, null, version.take.id, f.evm, 'merge', {
+      takeIds: [version.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: f.song.url,
     });
     expect((await listTakesBySong(f.song.id)).some(take => take.id === version.take.id)).toBe(false);
-    expect(await service.finalizeEditResult({...params,taskId:'worker-edit'})).toMatchObject({status:'ready',versionState:'merged',take:null});
+    expect(await service.finalizeEditResult({ ...params, taskId: 'worker-edit' })).toMatchObject({ status: 'ready', versionState: 'merged', take: null });
     expect((await listTakesBySong(f.song.id)).some(take => take.id === version.take.id)).toBe(false);
   });
   it('rolls back candidate deletion when the merged history cannot be saved', async () => {
     const service = new Service();
-    const candidate = await service.extractSection({songId:f.song.id,userAddress:f.evm,start:10,end:20});
+    const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
     await postgres.song.exec(`CREATE FUNCTION reject_section_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'section commit failure'; END $$;
       CREATE TRIGGER reject_section_commit BEFORE INSERT ON commits FOR EACH ROW EXECUTE FUNCTION reject_section_commit();`);
     try {
-      await expect(service.switchActiveTake(f.song.id,null,candidate.take.id,f.evm,'merge',{
-        takeIds:[candidate.take.id],region:{start:10,end:20},original:false,commitId:null,srcAudioUrl:f.song.url,
+      await expect(service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
+        takeIds: [candidate.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: f.song.url,
       })).rejects.toThrow('section commit failure');
       expect((await listTakesBySong(f.song.id)).some(take => take.id === candidate.take.id)).toBe(true);
       expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
@@ -106,35 +106,35 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
   });
   it('commits a moved interval and retains unconsumed source regions', async () => {
     const service = new Service();
-    const candidate = await service.extractSection({songId:f.song.id,userAddress:f.evm,start:5,end:25});
-    audio.set('https://fixture.invalid/render.wav',sourceWave());
-    const result = await service.switchActiveTake(f.song.id,null,candidate.take.id,f.evm,'merge',{
-      takeIds:[candidate.take.id],region:{start:30,end:40},original:false,commitId:null,
-      srcAudioUrl:'https://fixture.invalid/render.wav',placements:[{takeId:candidate.take.id,shift:20}],
+    const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 5, end: 25 });
+    audio.set('https://fixture.invalid/render.wav', sourceWave());
+    const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
+      takeIds: [candidate.take.id], region: { start: 30, end: 40 }, original: false, commitId: null,
+      srcAudioUrl: 'https://fixture.invalid/render.wav', placements: [{ takeId: candidate.take.id, shift: 20 }],
     });
     const saved = (await listTakesBySong(f.song.id)).find(take => take.id === candidate.take.id)!;
-    expect(saved.provenance?.regions).toEqual([{start:5,end:10},{start:20,end:25}]);
-    expect(result.take!.provenance?.parameters).toMatchObject({placements:[{takeId:candidate.take.id,shift:20}]});
+    expect(saved.provenance?.regions).toEqual([{ start: 5, end: 10 }, { start: 20, end: 25 }]);
+    expect(result.take!.provenance?.parameters).toMatchObject({ placements: [{ takeId: candidate.take.id, shift: 20 }] });
   });
   it('rejects a moved candidate before zero without consuming its source', async () => {
     const service = new Service();
-    const candidate = await service.extractSection({songId:f.song.id,userAddress:f.evm,start:5,end:25});
-    await expect(service.switchActiveTake(f.song.id,null,candidate.take.id,f.evm,'merge',{
-      takeIds:[candidate.take.id],region:{start:0,end:10},original:false,commitId:null,
-      srcAudioUrl:f.song.url,placements:[{takeId:candidate.take.id,shift:-10}],
+    const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 5, end: 25 });
+    await expect(service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
+      takeIds: [candidate.take.id], region: { start: 0, end: 10 }, original: false, commitId: null,
+      srcAudioUrl: f.song.url, placements: [{ takeId: candidate.take.id, shift: -10 }],
     })).rejects.toThrow('placement');
     expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
   });
   it('rejects a stale merge without changing the song or candidate', async () => {
     const service = new Service();
-    const result = await service.extractSection({ songId:f.song.id, userAddress:f.evm, start:10, end:20 });
-    await expect(service.switchActiveTake(f.song.id, null, result.take.id, f.evm, 'merge', { takeIds:[result.take.id], region:{start:10,end:20}, original:false, commitId:'stale', srcAudioUrl:f.song.url })).rejects.toMatchObject({statusCode:409});
+    const result = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
+    await expect(service.switchActiveTake(f.song.id, null, result.take.id, f.evm, 'merge', { takeIds: [result.take.id], region: { start: 10, end: 20 }, original: false, commitId: 'stale', srcAudioUrl: f.song.url })).rejects.toMatchObject({ statusCode: 409 });
     expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
     expect((await listTakesBySong(f.song.id)).find(t => t.id === result.take.id)?.provenance?.mergedInto).toBeUndefined();
   });
   it('persists an extracted segment while leaving the source active', async () => {
     const result = await new Service().extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
-    expect(result.take).toMatchObject({ is_active: false, repainting_start: 10, repainting_end: 20, provenance: { audioOffset: 0 } });
+    expect(result.take).toMatchObject({ is_active: false, editing_start: 10, editing_end: 20, provenance: { audioOffset: 0 } });
     expect(readWave(audio.get(result.take.url)!).duration).toBe(10);
     expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
     expect((await listTakesBySong(f.song.id)).find(take => take.is_active)?.id).toBe(f.take.id);
@@ -199,9 +199,9 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     await expect(new Service().switchActiveTake(f.song.id, null, 'missing', f.evm)).rejects.toMatchObject({ statusCode: 404 });
   });
 
-  it('dispatches explicit outpainting bounds for temporal extension', async () => {
+  it('dispatches explicit outpainting bounds with beat-snapped pickup overlap for temporal extension', async () => {
     await new Service().dispatchEditTask({ ...edit, task: 'extend', audioDuration: 150 });
-    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ task_type: 'repaint', repainting_start: 120, repainting_end: 150, chunk_mask_mode: 'explicit', audio_format: 'wav' });
+    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ task_type: 'repaint', repainting_start: 119, repainting_end: 150, chunk_mask_mode: 'explicit', audio_format: 'wav' });
   });
 
   it('rejects missing extension duration instead of inventing thirty seconds', async () => {
@@ -209,15 +209,15 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     expect(worker.releaseTask).not.toHaveBeenCalled();
   });
 
-  it('honors SFT for repaint rather than substituting Base', async () => {
-    await new Service().dispatchEditTask({ ...edit, task: 'repaint', modelQuality: 'sft', repaintingStart: 0, repaintingEnd: 5, repaintMode: 'balanced', repaintStrength: .2 });
-    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ model: 'acestep-v15-xl-sft', task_type: 'repaint', repaint_mode: 'balanced', repaint_strength: .2, chunk_mask_mode: 'explicit' });
+  it('honors SFT for edit rather than substituting Base', async () => {
+    await new Service().dispatchEditTask({ ...edit, task: 'edit', modelQuality: 'sft', editStart: 0, editEnd: 5, editMode: 'balanced', editStrength: .2 });
+    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ model: 'acestep-v15-xl-sft', task_type: 'repaint', repaint_mode: 'balanced', repaint_strength: .2, chunk_mask_mode: 'explicit', sampler_mode: 'heun', enable_normalization: false });
   });
 
   it('preserves the source and exact changed interval in persistent provenance', async () => {
-    const service = new Service(), params = { ...edit, task: 'repaint' as const, repaintingStart: 0, repaintingEnd: 5, repaintMode: 'balanced' as const, repaintStrength: .2 };
+    const service = new Service(), params = { ...edit, task: 'edit' as const, editStart: 0, editEnd: 5, editMode: 'balanced' as const, editStrength: .2 };
     const version = await generateVersion(service, params as typeof edit);
-    expect(version.take).toMatchObject({ repainting_start: 0, repainting_end: 5, provenance: { sourceUrl: f.song.url, sourceTakeId: f.take.id, sourceDuration: 120, region: { start: 0, end: 5 }, parameters: { repaintMode: 'balanced', repaintStrength: .2 } } });
+    expect(version.take).toMatchObject({ editing_start: 0, editing_end: 5, provenance: { sourceUrl: f.song.url, sourceTakeId: f.take.id, sourceDuration: 120, region: { start: 0, end: 5 }, parameters: { editMode: 'balanced', editStrength: .2 } } });
   });
 
   it('merges two pending nonoverlapping regions without losing the first edit', async () => {
@@ -237,7 +237,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
       ['first', 10, 20, 'https://worker.invalid/first.wav'],
       ['second', 30, 40, 'https://worker.invalid/second.wav'],
     ] as const) {
-      const params = { ...edit, task: 'repaint' as const, repaintingStart: start, repaintingEnd: end };
+      const params = { ...edit, task: 'edit' as const, editStart: start, editEnd: end };
       worker.releaseTask.mockResolvedValueOnce({ task_id: taskId, status: 'pending' });
       worker.queryResult.mockResolvedValueOnce({ results: { [taskId]: { status: 'ready', audio_urls: [url] } } });
       await service.dispatchEditTask(params);

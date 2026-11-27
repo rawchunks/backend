@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn() }));
 const scope = vi.hoisted(() => ({ song: { metadata_cid: undefined as string | undefined } }));
 vi.mock('../../editing/service.js', () => ({ service: m }));
-vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => {} }));
+vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => { } }));
 vi.mock('../../databases/client.js', () => ({ songSql: async () => [{ song_id: 's' }] }));
+vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {} }));
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };
@@ -25,26 +26,26 @@ describe('editing API payload fidelity and numerical validation', () => {
     expect(m[handler]).not.toHaveBeenCalled();
   });
   it.each([
-    ['repaint', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'cover' }],
+    ['edit', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'remix' }],
   ])('%s preserves requested modelQuality and modelVariant', async (route, controls) => {
     await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...controls, modelQuality: 'turbo', modelVariant: 'turbo' } });
     expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ modelQuality: 'turbo', modelVariant: 'turbo' }));
   });
-  it.each([[5, 2], [5, 5]])('repaint rejects non-positive interval [%s, %s]', async (start, end) => {
-    expect((await app.inject({ method: 'POST', url: '/api/edit/repaint', payload: { ...base, start, end } })).statusCode).toBe(400);
+  it.each([[5, 2], [5, 5]])('edit rejects non-positive interval [%s, %s]', async (start, end) => {
+    expect((await app.inject({ method: 'POST', url: '/api/edit/edit', payload: { ...base, start, end } })).statusCode).toBe(400);
     expect(m.dispatchEditTask).not.toHaveBeenCalled();
   });
-  it('repaint rejects fractional frame counts', async () => {
-    expect((await app.inject({ method: 'POST', url: '/api/edit/repaint', payload: { ...base, start: 0, end: 5, repaintLatentCrossfadeFrames: .5 } })).statusCode).toBe(400);
+  it('edit rejects fractional frame counts', async () => {
+    expect((await app.inject({ method: 'POST', url: '/api/edit/edit', payload: { ...base, start: 0, end: 5, editLatentCrossfadeFrames: .5 } })).statusCode).toBe(400);
   });
   it.each(['javascript:alert(1)', 'file:///etc/passwd'])('rejects unsupported source URL %s', async srcAudioUrl => {
     expect((await app.inject({ method: 'POST', url: '/api/edit/remix', payload: { ...base, prompt: 'style', srcAudioUrl } })).statusCode).toBe(400);
   });
   it.each([
-    ['task=unknown', 'unknown task'], ['task=cover&repaintingStart=NaN', 'NaN'],
-    ['task=repaint&repaintingStart=-1&repaintingEnd=3', 'negative start'],
-    ['task=repaint&repaintingStart=12garbage&repaintingEnd=20', 'partial numeric parse'],
-    ['task=cover&userAddress=x', 'short address'],
+    ['task=unknown', 'unknown task'], ['task=remix&editStart=NaN', 'NaN'],
+    ['task=edit&editStart=-1&editEnd=3', 'negative start'],
+    ['task=edit&editStart=12garbage&editEnd=20', 'partial numeric parse'],
+    ['task=remix&userAddress=x', 'short address'],
   ])('status rejects %s (%s) before side effects', async (query, _label) => {
     const result = await app.inject(`/api/edit/status/t?songId=s&userAddress=0x1234567890&${query}`);
     expect(result.statusCode).toBe(400); expect(m.finalizeEditResult).not.toHaveBeenCalled();

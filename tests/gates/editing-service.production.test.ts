@@ -11,7 +11,7 @@ vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, re
 import { Service } from '../../editing/service.js';
 function fixtureWave() { const b = Buffer.alloc(44 + 60 * 8 * 2); b.write('RIFF'); b.writeUInt32LE(b.length - 8, 4); b.write('WAVE', 8); b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(8, 24); b.writeUInt32LE(16, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(b.length - 44, 40); return b; }
 let api: Service;
-const base = { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'cover' as const, prompt: 'new style', coverStrength: 0.6 };
+const base = { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
 beforeEach(() => {
   vi.resetAllMocks(); resetContexts(); editContext(); api = new Service(); vi.spyOn(Date, 'now').mockReturnValue(1728000000000);
   m.getSongById.mockResolvedValue({ id: 'song-1', title: 'Song', creator: 'owner', url: 'original.wav', duration: 60 });
@@ -25,18 +25,18 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('edit validation and submitted model fidelity', () => {
-  it.each([[5, 2], [5, 5], [-1, 3], [NaN, 3], [0, Infinity]])('rejects invalid repaint interval [%s, %s] before worker dispatch', async (repaintingStart, repaintingEnd) => {
-    await expect(api.dispatchEditTask({ ...base, task: 'repaint', repaintingStart, repaintingEnd })).rejects.toThrow();
+  it.each([[5, 2], [5, 5], [-1, 3], [NaN, 3], [0, Infinity]])('rejects invalid edit interval [%s, %s] before worker dispatch', async (editStart, editEnd) => {
+    await expect(api.dispatchEditTask({ ...base, task: 'edit', editStart, editEnd })).rejects.toThrow();
     expect(m.releaseTask).not.toHaveBeenCalled();
   });
   it.each([0, -1, Infinity, NaN])('rejects invalid extension duration %s', async (audioDuration) => {
-    await expect(api.dispatchEditTask({ ...base, task: 'complete', audioDuration })).rejects.toThrow();
+    await expect(api.dispatchEditTask({ ...base, task: 'extend', audioDuration })).rejects.toThrow();
   });
   it('rejects an extension that shortens the original song', async () => {
-    await expect(api.dispatchEditTask({ ...base, task: 'complete', audioDuration: 5 })).rejects.toThrow();
+    await expect(api.dispatchEditTask({ ...base, task: 'extend', audioDuration: 5 })).rejects.toThrow();
   });
-  it.each([-1, 2, NaN])('rejects out-of-range cover strength %s', async coverStrength => {
-    await expect(api.dispatchEditTask({ ...base, coverStrength })).rejects.toThrow();
+  it.each([-1, 2, NaN])('rejects out-of-range remix strength %s', async remixStrength => {
+    await expect(api.dispatchEditTask({ ...base, remixStrength })).rejects.toThrow();
   });
   it('rejects conflicting modelQuality and modelVariant instead of silently choosing turbo', async () => {
     await expect(api.dispatchEditTask({ ...base, modelQuality: 'base', modelVariant: 'turbo' })).rejects.toThrow();
@@ -62,10 +62,10 @@ describe('edit validation and submitted model fidelity', () => {
     await api.finalizeEditResult({ ...base, taskId: 'task-1' });
     expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ model: 'acestep-v15-xl-turbo' }));
   });
-  it('preserves a valid zero repaint start in take history', async () => {
-    editContext('task-1', { task: 'repaint', repaintingStart: 0, repaintingEnd: 5 });
-    await api.finalizeEditResult({ ...base, task: 'repaint', taskId: 'task-1', repaintingStart: 0, repaintingEnd: 5 });
-    expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ repainting_start: 0 }));
+  it('preserves a valid zero edit start in take history', async () => {
+    editContext('task-1', { task: 'edit', editStart: 0, editEnd: 5 });
+    await api.finalizeEditResult({ ...base, task: 'edit', taskId: 'task-1', editStart: 0, editEnd: 5 });
+    expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ editing_start: 0 }));
   });
   it('refuses finalization when supplied song differs from the dispatched song', async () => {
     contexts.delete('task-1');
@@ -91,8 +91,8 @@ describe('edit finalization idempotency, atomicity and empty results', () => {
   it('uses submitted metadata when status query fields change', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({ ...base, prompt: 'original', lyrics: 'saved lyrics' });
-    await api.finalizeEditResult({ ...base, taskId: 'task-1', prompt: 'substituted', repaintingStart: 12 });
-    expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'original', lyrics: 'saved lyrics', repainting_start: null }));
+    await api.finalizeEditResult({ ...base, taskId: 'task-1', prompt: 'substituted', editStart: 12 });
+    expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ prompt: 'original', lyrics: 'saved lyrics', editing_start: null }));
   });
   it('rejects an unbound task before worker polling', async () => {
     await expect(api.finalizeEditResult({ ...base, taskId: 'unknown' })).rejects.toMatchObject({ statusCode: 404 });

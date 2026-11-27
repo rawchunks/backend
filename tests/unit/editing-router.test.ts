@@ -6,6 +6,7 @@ vi.mock('../../editing/service.js', () => ({ service: m }));
 vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890' }), readTake: async () => ({}), readUser: () => '0x1234567890', checkUser: () => { } }));
 vi.mock('../../databases/client.js', () => ({ songSql: async () => [{ song_id: 's' }] }));
 vi.mock('../../storage/r2.js', () => ({ uploadToR2: m.uploadToR2 }));
+vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {} }));
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };
@@ -23,20 +24,20 @@ afterEach(async () => { await app.close(); vi.restoreAllMocks(); });
 
 describe('editing Fastify task routes and payload contracts', () => {
   it.each([
-    ['repaint', { start: 0, end: 5 }, 'repaint'], ['layer', { prompt: 'add bass' }, 'lego'],
-    ['extend', { audioDuration: 120 }, 'extend'], ['remix', { prompt: 'new style' }, 'cover'],
-    ['apply', { task: 'cover' }, 'cover'],
+    ['edit', { start: 0, end: 5 }, 'edit'], ['layer', { prompt: 'add bass' }, 'lego'],
+    ['extend', { audioDuration: 120 }, 'extend'], ['remix', { prompt: 'new style' }, 'remix'],
+    ['apply', { task: 'remix' }, 'remix'],
   ])('accepts valid %s and dispatches %s', async (route, extras, task) => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...extras } });
     expect(result.statusCode).toBe(202); expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ ...base, task }));
   });
-  it('maps all supported repaint aliases and honors explicit camel-case zero strength', async () => {
-    await app.inject({ method: 'POST', url: '/api/edit/repaint', payload: { ...base, stemId: 's', start: 0, end: 5, repaintMode: 'aggressive', repaint_mode: 'balanced', repaintStrength: 0, repaint_strength: .8, repaintLatentCrossfadeFrames: 2, repaintWavCrossfadeSec: .1, srcAudioUrl: 'source.wav', lyrics: 'lyrics' } });
-    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ task: 'repaint', repaintingStart: 0, repaintingEnd: 5, repaintMode: 'aggressive', repaintStrength: 0, repaintLatentCrossfadeFrames: 2, repaintWavCrossfadeSec: .1, srcAudioUrl: 'source.wav', lyrics: 'lyrics' }));
+  it('forwards edit controls including explicit zero strength and crossfade', async () => {
+    await app.inject({ method: 'POST', url: '/api/edit/edit', payload: { ...base, stemId: 's', start: 0, end: 5, editMode: 'aggressive', editStrength: 0, editLatentCrossfadeFrames: 2, editCrossfadeSec: .1, srcAudioUrl: 'source.wav', lyrics: 'lyrics' } });
+    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ task: 'edit', editStart: 0, editEnd: 5, editMode: 'aggressive', editStrength: 0, editLatentCrossfadeFrames: 2, editCrossfadeSec: .1, srcAudioUrl: 'source.wav', lyrics: 'lyrics' }));
   });
-  it('uses snake_case repaint aliases when camel-case fields are absent', async () => {
-    await app.inject({ method: 'POST', url: '/api/edit/repaint', payload: { ...base, start: 0, end: 5, repaint_mode: 'conservative', repaint_strength: .2 } });
-    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ repaintMode: 'conservative', repaintStrength: .2 }));
+  it('forwards conservative edit mode and non-zero strength', async () => {
+    await app.inject({ method: 'POST', url: '/api/edit/edit', payload: { ...base, start: 0, end: 5, editMode: 'conservative', editStrength: .2 } });
+    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ editMode: 'conservative', editStrength: .2 }));
   });
   it('passes layer metadata and context tracks to the service', async () => {
     const controls = { prompt: 'add bass', globalCaption: 'mix', trackName: 'bass', trackClasses: ['bass'], audioDuration: 60, legoContextTrackIds: ['drums'], srcAudioUrl: 'src.wav' };
@@ -44,13 +45,13 @@ describe('editing Fastify task routes and payload contracts', () => {
     expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining(controls));
   });
   it('forwards the selected transition length for extension, including zero', async () => {
-    const result = await app.inject({ method: 'POST', url: '/api/edit/extend', payload: { ...base, audioDuration: 120, repaintWavCrossfadeSec: 0 } });
+    const result = await app.inject({ method: 'POST', url: '/api/edit/extend', payload: { ...base, audioDuration: 120, editCrossfadeSec: 0 } });
     expect(result.statusCode).toBe(202);
-    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ repaintWavCrossfadeSec: 0 }));
+    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ editCrossfadeSec: 0 }));
   });
-  it('passes remix noise and zero strength to the service', async () => {
-    await app.inject({ method: 'POST', url: '/api/edit/remix', payload: { ...base, prompt: 'style', coverStrength: 0, coverNoiseStrength: 1 } });
-    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ coverStrength: 0, coverNoiseStrength: 1 }));
+  it('passes remix mode and zero strength to the service', async () => {
+    await app.inject({ method: 'POST', url: '/api/edit/remix', payload: { ...base, prompt: 'style', remixStrength: 0, remixMode: 'preserve' } });
+    expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ remixStrength: 0, remixMode: 'preserve' }));
   });
   it('creates timeline snapshots at the commits route', async () => {
     const payload = { ...base, message: 'checkpoint', timelineSnapshot: { tracks: [] } };
@@ -74,24 +75,24 @@ describe('editing Fastify task routes and payload contracts', () => {
     expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ ...base, task: 'extract', trackName: 'guitar', modelQuality: 'base' }));
   });
   it.each([
-    ['repaint', { start: -1, end: 5 }], ['repaint', { start: 0 }], ['repaint', { start: '0', end: 5 }],
-    ['repaint', { start: 0, end: 5, repaintStrength: 1.1 }], ['repaint', { start: 0, end: 5, repaintMode: 'unsafe' }],
-    ['repaint', { start: 0, end: 5, repaintLatentCrossfadeFrames: -1 }], ['repaint', { start: 0, end: 5, repaintWavCrossfadeSec: -1 }],
+    ['edit', { start: -1, end: 5 }], ['edit', { start: 0 }], ['edit', { start: '0', end: 5 }],
+    ['edit', { start: 0, end: 5, editStrength: 1.1 }], ['edit', { start: 0, end: 5, editMode: 'unsafe' }],
+    ['edit', { start: 0, end: 5, editLatentCrossfadeFrames: -1 }], ['edit', { start: 0, end: 5, editCrossfadeSec: -1 }],
     ['layer', {}], ['layer', { prompt: '' }], ['layer', { prompt: 'bass', trackClasses: [1] }], ['layer', { prompt: 'bass', audioDuration: 4 }],
     ['layer', { prompt: 'bass', legoContextTrackIds: [1] }], ['extend', { audioDuration: 4 }],
-    ['remix', { prompt: '' }], ['remix', { prompt: 'style', coverStrength: -1 }], ['remix', { prompt: 'style', coverNoiseStrength: 1.1 }],
-    ['apply', { task: 'unknown' }], ['apply', { task: 'repaint', repaintingStart: -1 }],
+    ['remix', { prompt: '' }], ['remix', { prompt: 'style', remixStrength: -1 }], ['remix', { prompt: 'style', remixMode: 'invalid' }],
+    ['apply', { task: 'unknown' }], ['apply', { task: 'edit', editStart: -1 }],
     ['commits', { message: '' }], ['commits', { message: 'snapshot', timelineSnapshot: [] }],
   ])('rejects invalid %s controls %j before invoking any service', async (route, controls) => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...controls } });
     expect(result.statusCode).toBe(400); expect(m.dispatchEditTask).not.toHaveBeenCalled(); expect(m.createCommitSnapshot).not.toHaveBeenCalled();
   });
-  it.each(['repaint', 'layer', 'extend', 'remix', 'isolate', 'commits', 'apply'])('%s rejects empty bodies with a client error', async route => {
+  it.each(['edit', 'layer', 'extend', 'remix', 'isolate', 'commits', 'apply'])('%s rejects empty bodies with a client error', async route => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: {} });
     expect(result.statusCode).toBe(400); expect(result.json()).toHaveProperty('error');
   });
   it.each([
-    ['repaint', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'cover' }],
+    ['edit', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'remix' }],
   ])('%s returns caught dispatch failures', async (route, controls) => {
     m.dispatchEditTask.mockRejectedValue(new Error('worker failed'));
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...controls } });
@@ -103,11 +104,11 @@ describe('editing Fastify task routes and payload contracts', () => {
     expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'database failed' });
   });
   it.each([
-    ['repaint', 'dispatchEditTask', { start: 0, end: 5 }, 'Repaint failed to initiate'],
+    ['edit', 'dispatchEditTask', { start: 0, end: 5 }, 'Edit failed to initiate'],
     ['layer', 'dispatchEditTask', { prompt: 'bass' }, 'Layer failed to initiate'],
     ['extend', 'dispatchEditTask', { audioDuration: 120 }, 'Extend failed to initiate'],
     ['remix', 'dispatchEditTask', { prompt: 'style' }, 'Remix failed to initiate'],
-    ['apply', 'dispatchEditTask', { task: 'cover' }, 'Failed to dispatch edit task'],
+    ['apply', 'dispatchEditTask', { task: 'remix' }, 'Failed to dispatch edit task'],
     ['isolate', 'separateStems', {}, 'Isolate failed to initiate'],
     ['commits', 'createCommitSnapshot', { message: 'checkpoint' }, 'Failed to create commit'],
   ])('%s uses a stable fallback for message-less dependency failures', async (route, method, controls, error) => {
@@ -166,23 +167,23 @@ describe('rendered reference upload', () => {
 });
 
 describe('editing Fastify status and track-management routes', () => {
-  it.each(['', '?songId=s', '?songId=s&task=cover', '?userAddress=address&task=cover'])('requires all status query parameters: %s', async query => {
+  it.each(['', '?songId=s', '?songId=s&task=remix', '?userAddress=address&task=remix'])('requires all status query parameters: %s', async query => {
     const result = await app.inject(`/api/edit/status/t${query}`);
     expect(result.statusCode).toBe(400); expect(m.finalizeEditResult).not.toHaveBeenCalled();
   });
-  it('forwards status query values and parses repaint bounds including zero', async () => {
-    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=repaint&stemId=stem&prompt=bass&repaintingStart=0&repaintingEnd=5.5');
+  it('forwards status query values and parses edit bounds including zero', async () => {
+    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=edit&stemId=stem&prompt=bass&editStart=0&editEnd=5.5');
     expect(result.statusCode).toBe(200);
-    expect(m.finalizeEditResult).toHaveBeenCalledWith({ taskId: 't', songId: 's', userAddress: '0x1234567890', task: 'repaint', stemId: 'stem', prompt: 'bass', repaintingStart: 0, repaintingEnd: 5.5 });
+    expect(m.finalizeEditResult).toHaveBeenCalledWith({ taskId: 't', songId: 's', userAddress: '0x1234567890', task: 'edit', stemId: 'stem', prompt: 'bass', editStart: 0, editEnd: 5.5 });
   });
   it('reports finalization failure as 500', async () => {
     m.finalizeEditResult.mockRejectedValue(new Error('persist failed'));
-    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=cover');
+    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=remix');
     expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'persist failed' });
   });
   it('status uses a stable fallback for message-less dependency failures', async () => {
     m.finalizeEditResult.mockRejectedValue({});
-    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=cover');
+    const result = await app.inject('/api/edit/status/t?songId=s&userAddress=0x1234567890&task=remix');
     expect(result.json()).toEqual({ error: 'Failed to check edit status' });
   });
   it.each(['activate', 'takes/activate'])('activates a take through /%s', async route => {
