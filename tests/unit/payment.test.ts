@@ -247,11 +247,11 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
   it('charges $0.02 (20000 wei) for individual editing actions', async () => {
     process.env.NETWORK_MODE = 'testnet';
     const app = fastify();
-    const editPrice = { amountWei: '20000', priceUsd: 0.02, action: 'edit-repaint' };
+    const editPrice = { amountWei: '20000', priceUsd: 0.02, action: 'edit-edit' };
 
-    app.post('/api/editing/repaint', {
+    app.post('/api/editing/edit', {
       preHandler: [requireSessionPayment(editPrice)],
-    }, async () => ({ status: 'repainted' }));
+    }, async () => ({ status: 'edited' }));
 
     const token = createMockJwt({
       sub: '0xEditUser',
@@ -264,7 +264,7 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
 
     const res = await app.inject({
       method: 'POST',
-      url: '/api/editing/repaint',
+      url: '/api/editing/edit',
       headers: { authorization: `Bearer ${token}` },
       payload: { songId: 's1', start: 0, end: 10 },
     });
