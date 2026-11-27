@@ -455,16 +455,148 @@ def decode_audio(source: Path, destination: Path) -> float:
     if len(streams) != 1 or int(streams[0].get("channels", 0)) not in (1, 2):
         raise ValueError("A mono or stereo audio stream is required")
     duration = float(streams[0].get("duration") or data.get("format", {}).get("duration") or 0)
-    if not math.isfinite(duration) or not 0 < duration <= 240:
-        raise ValueError("Audio duration must be positive and at most 240 seconds")
+    if not math.isfinite(duration) or not 0 < duration <= 360:
+        raise ValueError("Audio duration must be positive and at most 360 seconds")
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(source), "-map", "0:a:0",
-        "-vn", "-c:a", "pcm_f32le", str(destination)], check=True, capture_output=True)
+        "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", str(destination)], check=True, capture_output=True)
     import soundfile as sf
     info = sf.info(str(destination))
     actual = info.frames / info.samplerate
     if not math.isfinite(actual) or actual <= 0 or abs(actual-duration) > max(.25, duration*.01):
         raise ValueError("Decoded audio duration differs from the source")
     return actual
+
+
+def _slice_vocal_chunks(
+    source_wav: Path,
+    chunks_dir: Path,
+    duration: float,
+    explicit_metadata: dict[str, Any],
+    task_id: str,
+) -> list[dict[str, Any]]:
+    """Slice isolated vocal audio into 8-16 clean 15-25s -14 LUFS chunks with phrase-aligned lyrics."""
+    import numpy as np
+    import soundfile as sf
+
+    chunks_dir.mkdir(parents=True, exist_ok=True)
+    audio, sr = sf.read(str(source_wav), dtype="float32", always_2d=True)
+    total_frames = audio.shape[0]
+    total_dur = total_frames / float(sr)
+
+    tag_slug = re.sub(r"[^a-z0-9]", "", task_id.lower())[-10:] or "voice"
+    trigger_tag = str(explicit_metadata.get("custom_tag") or f"voice_{tag_slug}").strip()
+    alignment = explicit_metadata.get("lyrics_alignment")
+    base_lyrics = str(explicit_metadata.get("raw_lyrics") or explicit_metadata.get("lyrics") or "").strip()
+
+    segments: list[tuple[float, float, str]] = []
+    if isinstance(alignment, dict) and isinstance(alignment.get("lines"), list):
+        sung_lines = [
+            l for l in alignment["lines"]
+            if isinstance(l, dict)
+            and not l.get("isTag")
+            and isinstance(l.get("start"), (int, float))
+            and isinstance(l.get("end"), (int, float))
+            and float(l["end"]) > float(l["start"])
+            and str(l.get("text", "")).strip()
+        ]
+        if sung_lines:
+            i = 0
+            while i < len(sung_lines):
+                seg_start = max(0.0, float(sung_lines[i]["start"]) - 0.35)
+                seg_end = float(sung_lines[i]["end"])
+                seg_texts = [str(sung_lines[i]["text"]).strip()]
+                j = i + 1
+                while j < len(sung_lines):
+                    cand_end = float(sung_lines[j]["end"])
+                    if (cand_end - seg_start) > 25.0 and (seg_end - seg_start) >= 12.0:
+                        break
+                    seg_end = cand_end
+                    seg_texts.append(str(sung_lines[j]["text"]).strip())
+                    j += 1
+                seg_end = min(total_dur, seg_end + 0.35)
+                if (seg_end - seg_start) >= 4.0:
+                    segments.append((seg_start, seg_end, "\n".join(seg_texts)))
+                i = j
+
+    if len(segments) < 8 and total_dur >= 12.0:
+        target_count = max(8, min(16, int(round(total_dur / 16.0)) or 8))
+        win_len = min(22.0, max(12.0, total_dur * 0.55 if total_dur < 36.0 else 20.0))
+        win_len = min(win_len, total_dur)
+        hop = max(1.0, (total_dur - win_len) / max(1, target_count - 1)) if total_dur > win_len else 0.0
+        fallback_segments: list[tuple[float, float, str]] = []
+        for idx in range(target_count):
+            s = min(max(0.0, idx * hop), max(0.0, total_dur - win_len))
+            e = min(total_dur, s + win_len)
+            chunk_lyrics = base_lyrics
+            if isinstance(alignment, dict) and isinstance(alignment.get("lines"), list):
+                matched = [
+                    str(l.get("text", "")).strip()
+                    for l in alignment["lines"]
+                    if isinstance(l, dict)
+                    and not l.get("isTag")
+                    and isinstance(l.get("start"), (int, float))
+                    and isinstance(l.get("end"), (int, float))
+                    and float(l["end"]) >= s
+                    and float(l["start"]) <= e
+                    and str(l.get("text", "")).strip()
+                ]
+                if matched:
+                    chunk_lyrics = "\n".join(matched)
+            fallback_segments.append((s, e, chunk_lyrics))
+        segments = fallback_segments if len(fallback_segments) > len(segments) else segments
+
+    if not segments:
+        segments = [(0.0, min(total_dur, 240.0), base_lyrics)]
+
+    # Cap at 16 most energetic chunks if very long
+    scored: list[tuple[float, float, float, str]] = []
+    for s, e, txt in segments:
+        s_i = max(0, min(total_frames - 1, int(round(s * sr))))
+        e_i = max(s_i + 1, min(total_frames, int(round(e * sr))))
+        rms = float(np.sqrt(np.mean(np.square(audio[s_i:e_i]))))
+        if rms > 1e-4:
+            scored.append((rms, s, e, txt))
+    if not scored:
+        scored = [(1.0, s, e, txt) for s, e, txt in segments]
+    if len(scored) > 16:
+        scored.sort(key=lambda item: item[0], reverse=True)
+        scored = sorted(scored[:16], key=lambda item: item[1])
+
+    out_samples: list[dict[str, Any]] = []
+    clean_base = {k: v for k, v in explicit_metadata.items() if k not in ("lyrics_alignment", "audio_path", "filename", "duration")}
+    for idx, (_rms, s, e, chunk_lyrics) in enumerate(scored):
+        raw_chunk = chunks_dir / f"raw-{idx:02d}.wav"
+        norm_chunk = chunks_dir / f"chunk-{idx:02d}.wav"
+        s_i = max(0, min(total_frames - 1, int(round(s * sr))))
+        e_i = max(s_i + 1, min(total_frames, int(round(e * sr))))
+        sf.write(str(raw_chunk), audio[s_i:e_i], sr, subtype="FLOAT")
+        subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error", "-y",
+                "-i", str(raw_chunk),
+                "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+                "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
+                str(norm_chunk),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        raw_chunk.unlink(missing_ok=True)
+        info = sf.info(str(norm_chunk))
+        chunk_dur = round(info.frames / float(info.samplerate), 3)
+        sample_entry = {
+            **clean_base,
+            "audio_path": str(norm_chunk),
+            "filename": norm_chunk.name,
+            "duration": chunk_dur,
+            "custom_tag": trigger_tag,
+            "is_instrumental": False,
+        }
+        if chunk_lyrics:
+            sample_entry["lyrics"] = chunk_lyrics
+            sample_entry["raw_lyrics"] = chunk_lyrics
+        out_samples.append(sample_entry)
+    return out_samples
 
 
 async def download_source(url: str, destination: Path):
@@ -521,8 +653,10 @@ def label_samples(state, samples: list[dict], model: str, store, task_id):
     from acestep.llm_inference import LLMHandler
     handler, llm = AceStepHandler(), LLMHandler()
     try:
+        from acestep.training.loader import _is_flash_attention_available
+        use_fa = _is_flash_attention_available("cuda")
         _, ok = handler.initialize_service(project_root=str(Path(__file__).resolve().parents[2]), config_path=model,
-            device="cuda", use_flash_attention=True, compile_model=False, offload_to_cpu=False, offload_dit_to_cpu=True)
+            device="cuda", use_flash_attention=use_fa, compile_model=False, offload_to_cpu=False, offload_dit_to_cpu=True)
         if not ok:
             raise RuntimeError("Exact XL model failed to load for sample labeling")
         # Decoder is unused by audio-code understanding and stays off the GPU.
