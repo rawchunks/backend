@@ -115,9 +115,17 @@ class _JobStore:
     def __init__(self,max_age_seconds=None,*,client=None,namespace=None):
         uri = os.getenv('VALKEY_URL') or os.getenv('VALKEY_REQUESTS_SERVICE_URI')
         if client is None and not uri: raise RuntimeError('VALKEY_URL or VALKEY_REQUESTS_SERVICE_URI is required')
-        self.client = client if client is not None else redis.Redis.from_url(uri,decode_responses=True,socket_connect_timeout=5,socket_timeout=5)
+        self.client = client if client is not None else redis.Redis.from_url(
+            uri,
+            decode_responses=True,
+            socket_connect_timeout=10,
+            socket_timeout=15,
+            socket_keepalive=True,
+            health_check_interval=30,
+            retry_on_timeout=True,
+        )
         self.client.ping()
-        self.namespace = namespace if namespace is not None else os.getenv('ACESTEP_QUEUE_NAMESPACE', 'rawchunks:worker')
+        self.namespace = namespace if namespace is not None else os.getenv('ACESTEP_QUEUE_NAMESPACE', 'worker')
         self._max_age = int(os.getenv('ACESTEP_JOB_RETENTION_SECONDS', '86400')) if max_age_seconds is None else max_age_seconds
         self._lock = Lock(); self._records = {}; self.claims = {}
         self._multi_executor = False
@@ -175,17 +183,16 @@ class _JobStore:
             if cached is not None and cached.status in ('succeeded', 'failed'):
                 return cached
         raw = self.client.hget(self.key('jobs'),identifier)
-        if not raw and self.namespace.startswith('rawchunks:worker'):
-            for suffix in ('turbo', 'sft', 'base'):
-                ns_key = f'rawchunks:worker:{suffix}:jobs'
-                if ns_key != self.key('jobs'):
-                    raw = self.client.hget(ns_key, identifier)
+        if not raw and (self.namespace == 'worker' or self.namespace.startswith('worker:')):
+            for candidate in ('worker:jobs', 'worker:turbo:jobs', 'worker:sft:jobs', 'worker:base:jobs'):
+                if candidate != self.key('jobs'):
+                    raw = self.client.hget(candidate, identifier)
                     if raw: break
         return self.decode(raw) if raw else None
     def _update(self,identifier,changes,missing_ok=False):
         changes['updated_at'] = time.time(); owner,token = self.claims.get(identifier,('',''))
         executor_key = self.key(f'executor:{owner}') if (getattr(self, '_multi_executor', False) and owner) else self.key('executor')
-        shared_event_key = f'rawchunks:worker:events:{identifier}' if self.namespace.startswith('rawchunks:worker') else ''
+        shared_event_key = f'worker:events:{identifier}' if (self.namespace == 'worker' or self.namespace.startswith('worker:')) else ''
         raw = self.client.eval(_UPDATE,2,self.key('jobs'),executor_key,identifier,json.dumps(changes,allow_nan=False),owner,token,json.dumps(changes['result'],allow_nan=False) if changes.get('result') is not None else '',self.key('events:'+identifier),shared_event_key)
         if raw == 'LEASE_LOST':
             from acestep.api.jobs.durable import LeaseLost

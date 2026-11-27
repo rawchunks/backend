@@ -2,21 +2,65 @@
 from __future__ import annotations
 import asyncio
 import os
+import sys
+import time
 from contextlib import suppress
+import redis
+from acestep.api.jobs.durable import LeaseLost
 from acestep.api.jobs.worker_loops import process_queue_item,run_job_store_cleanup_loop
 
+_TRANSIENT_ERRORS = (redis.RedisError, OSError, TimeoutError, ConnectionError)
+
+def _fatal(queue, reason: BaseException):
+    print(f"[Worker Runtime] Fatal lease/queue loss: {type(reason).__name__}: {reason}", file=sys.stderr, flush=True)
+    queue.fatal_lease_loss()
+
 async def _heartbeat(queue):
+    last_ok = time.monotonic()
+    backoff = 0.5
+    interval = queue.lease_ms / 3000.0
+    deadline_window = (queue.lease_ms / 1000.0) * 0.85
     try:
         while True:
-            await asyncio.sleep(queue.lease_ms/3000)
-            await asyncio.to_thread(queue.renew)
+            await asyncio.sleep(interval if backoff == 0.5 else backoff)
+            try:
+                await asyncio.to_thread(queue.renew)
+                last_ok = time.monotonic()
+                backoff = 0.5
+            except LeaseLost as exc:
+                _fatal(queue, exc)
+            except _TRANSIENT_ERRORS as exc:
+                elapsed = time.monotonic() - last_ok
+                print(
+                    f"[Worker Runtime] Transient Valkey heartbeat error ({elapsed:.1f}s/{deadline_window:.1f}s): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if elapsed >= deadline_window:
+                    _fatal(queue, exc)
+                backoff = min(backoff * 2.0, 4.0)
     except asyncio.CancelledError: raise
-    except BaseException: queue.fatal_lease_loss()
+    except BaseException as exc: _fatal(queue, exc)
+
 async def _queue_worker_loop(*,app_state,store,run_one_job,cleanup_job_temp_files):
     queue = app_state.job_queue
+    backoff = 0.5
     try:
         while True:
-            item = await asyncio.to_thread(queue.claim)
+            try:
+                item = await asyncio.to_thread(queue.claim)
+                backoff = 0.5
+            except LeaseLost as exc:
+                _fatal(queue, exc)
+            except _TRANSIENT_ERRORS as exc:
+                print(
+                    f"[Worker Runtime] Transient Valkey claim error, retrying in {backoff:.1f}s: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2.0, 4.0)
+                continue
             if item is None:
                 await asyncio.sleep(.02); continue
             identifier,payload = item
@@ -38,7 +82,7 @@ async def _queue_worker_loop(*,app_state,store,run_one_job,cleanup_job_temp_file
                 await asyncio.shield(processing)
                 raise
     except asyncio.CancelledError: raise
-    except BaseException: queue.fatal_lease_loss()
+    except BaseException as exc: _fatal(queue, exc)
 def start_worker_tasks(*,app_state,store,worker_count,run_one_job,cleanup_job_temp_files,cleanup_interval_seconds):
     if worker_count < 1 or os.getenv('ACESTEP_API_WORKERS','1') != '1':
         raise RuntimeError('Durable GPU scheduling requires one worker and one executor')

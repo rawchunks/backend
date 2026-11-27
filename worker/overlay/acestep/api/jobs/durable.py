@@ -214,11 +214,11 @@ class DurableQueue:
     def full(self): return self.maxsize > 0 and self.qsize() >= self.maxsize
     def _target_namespace(self, kind, payload):
         ns = self.store.namespace
-        if ns.startswith('rawchunks:worker') and kind == 'generate' and isinstance(payload, dict):
+        if ns.startswith('worker:') and kind == 'generate' and isinstance(payload, dict):
             model = str(payload.get('model') or '')
             for suffix in ('sft', 'base', 'turbo'):
                 if model.endswith(f'-{suffix}'):
-                    return f'rawchunks:worker:{suffix}'
+                    return f'worker:{suffix}'
         return ns
     def admit(self, req, *, kind='generate', temp_files=(), job_id=None):
         identifier = job_id or str(uuid4())
