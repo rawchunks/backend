@@ -166,7 +166,7 @@ def cache_audio_file(store, file_path: str | Path, ttl_seconds: int = 900) -> No
         origin = _pod_audio_origin()
         if origin:
             try:
-                client.set(f"rawchunks:worker:audio-owner:{path.name}", f"{origin}|{path}", ex=ttl_seconds)
+                client.set(f"worker:audio-owner:{path.name}", f"{origin}|{path}", ex=ttl_seconds)
             except Exception:
                 pass
 
@@ -177,7 +177,7 @@ def cache_audio_file(store, file_path: str | Path, ttl_seconds: int = 900) -> No
                 import base64
                 raw = path.read_bytes()
                 encoded = base64.b64encode(raw).decode("ascii")
-                client.set(f"rawchunks:worker:audio:{path.name}", encoded, ex=ttl_seconds)
+                client.set(f"worker:audio:{path.name}", encoded, ex=ttl_seconds)
             except Exception:
                 pass
 
@@ -196,14 +196,14 @@ def fetch_cached_audio_bytes(store, target_path: str | Path) -> Optional[bytes]:
     if not name or client is None:
         return None
     try:
-        owner_entry = client.get(f"rawchunks:worker:audio-owner:{name}")
+        owner_entry = client.get(f"worker:audio-owner:{name}")
         if owner_entry and "|" in str(owner_entry):
             owner_origin, owner_path = str(owner_entry).split("|", 1)
             local_origin = _pod_audio_origin()
             if owner_origin and owner_origin != local_origin:
                 import httpx
                 api_key = os.getenv("ACESTEP_API_KEY", "").strip()
-                headers = {"x-rawchunks-peer-hop": "1"}
+                headers = {"x-worker-peer-hop": "1"}
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"
                 resp = httpx.get(
@@ -218,11 +218,149 @@ def fetch_cached_audio_bytes(store, target_path: str | Path) -> Optional[bytes]:
         pass
     try:
         import base64
-        encoded = client.get(f"rawchunks:worker:audio:{name}")
+        encoded = client.get(f"worker:audio:{name}")
         if encoded:
             return base64.b64decode(encoded)
     except Exception:
         pass
+    return None
+
+
+def _handle_queued_training_control(request: Request, path: str, body: bytes):
+    """Serve non-GPU training queue control endpoints from Valkey so scale-to-zero Spot trainers wake via KEDA."""
+    import time
+    from types import SimpleNamespace
+    from fastapi.responses import JSONResponse
+    from acestep.api.http.auth import verify_token_from_request
+
+    state = request.app.state
+    training_store = getattr(state, "training_store", None)
+    training_queue = getattr(state, "training_queue", None)
+    training_ckpts = getattr(state, "training_checkpoints", None)
+    if training_store is None or training_queue is None or not training_ckpts:
+        return None
+
+    try:
+        verify_token_from_request({}, request.headers.get("authorization"))
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    wrap = lambda data: {"data": data, "code": 200, "error": None, "timestamp": int(time.time() * 1000), "extra": None}
+    proxy_state = SimpleNamespace(
+        job_store=training_store,
+        job_queue=training_queue,
+        training_checkpoints=training_ckpts,
+        training_artifact_root=getattr(state, "training_artifact_root", ""),
+    )
+
+    if path == "/v1/training/options" and request.method == "GET":
+        return JSONResponse(wrap(training_options(proxy_state)))
+
+    if path == "/v1/training/query_result" and request.method == "POST":
+        from acestep.api.http.query_result_service import collect_query_results, parse_task_id_list
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        ids = parse_task_id_list(parsed.get("task_id_list", []))
+        return JSONResponse(wrap(collect_query_results(
+            ids, None, training_store,
+            lambda value: 1 if value == "succeeded" else 2 if value == "failed" else 0, "", 3600, lambda: "",
+        )))
+
+    if path == "/v1/training/status" and request.method == "GET":
+        task_id = request.query_params.get("task_id") or training_store.client.get(training_store.key("latest:train"))
+        try:
+            return JSONResponse(wrap(durable_status(proxy_state, task_id)))
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    if path == "/v1/training/stop" and request.method == "POST":
+        parsed = json.loads(body.decode("utf-8")) if body else {}
+        task_id = parsed.get("task_id") or training_store.client.get(training_store.key("latest:train"))
+        try:
+            current = durable_status(proxy_state, task_id)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        training_store.client.hset(training_store.key("cancellations"), task_id, "1")
+        return JSONResponse(wrap({"task_id": task_id, "message": "Cancellation requested", "status": current["status"]}))
+
+    if path in ("/v1/training/start", "/v1/training/start_lokr") and request.method == "POST":
+        adapter_type = "lokr" if path.endswith("_lokr") else "lora"
+        try:
+            parsed = json.loads(body.decode("utf-8")) if body else {}
+            payload = prepare_training_request(proxy_state, parsed, adapter_type=adapter_type)
+            identifier = request.headers.get("Idempotency-Key") or str(uuid4())
+            record, position = training_queue.admit(payload, kind="training", job_id=identifier)
+            training_store.client.set(training_store.key("latest:" + payload.get("operation", "train")), record.job_id)
+            return JSONResponse(wrap({"task_id": record.job_id, "queue_position": max(0, position)}))
+        except QueueFull as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=429)
+        except (ValueError, KeyError) as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    if path.startswith("/v1/training/artifact/") and request.method == "GET":
+        parts = path.removeprefix("/v1/training/artifact/").split("/", 1)
+        if len(parts) == 2 and parts[0] and parts[1]:
+            task_id, filename = parts[0], parts[1]
+            try:
+                current = durable_status(proxy_state, task_id)
+            except HTTPException as exc:
+                return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            artifact_info = (current.get("result") or {}).get("artifact", {})
+            entry = next((f for f in artifact_info.get("files", []) if f.get("filename") == filename), None)
+            if current["status"] != "succeeded" or filename not in ADAPTER_FILES or not entry:
+                return JSONResponse({"detail": "Validated artifact file not found"}, status_code=404)
+            r2_key = entry.get("r2_key") or f"staging/{task_id}/{filename}"
+            raw_bytes = _download_r2_staging(r2_key)
+            if raw_bytes is not None:
+                if hashlib.sha256(raw_bytes).hexdigest() != entry["digest"]:
+                    return JSONResponse({"detail": "Validated artifact checksum mismatch"}, status_code=409)
+                return Response(raw_bytes, status_code=200, media_type=ADAPTER_FILES[filename])
+        return None
+
+    return None
+
+
+def _r2_credentials() -> tuple[str, str]:
+    account = os.getenv("CF_ACCOUNT_ID", "").strip()
+    token = (os.getenv("CF_GLOBAL_TOKEN") or os.getenv("CF_API_TOKEN") or "").strip()
+    return account, token
+
+
+def _upload_r2_staging(key: str, data: bytes, content_type: str) -> Optional[str]:
+    account, token = _r2_credentials()
+    if not account or not token:
+        return None
+    import httpx
+    from urllib.parse import quote
+    encoded_key = "/".join(quote(part, safe="") for part in key.lstrip("/").split("/"))
+    api_url = f"https://api.cloudflare.com/client/v4/accounts/{quote(account, safe='')}/r2/buckets/loras/objects/{encoded_key}"
+    resp = httpx.put(
+        api_url,
+        content=data,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+        timeout=httpx.Timeout(120.0, connect=10.0),
+    )
+    resp.raise_for_status()
+    return f"{R2_LORAS_PUBLIC_BASE}/{encoded_key}"
+
+
+def _download_r2_staging(key: str) -> Optional[bytes]:
+    account, token = _r2_credentials()
+    if not account or not token:
+        return None
+    import httpx
+    from urllib.parse import quote
+    encoded_key = "/".join(quote(part, safe="") for part in key.lstrip("/").split("/"))
+    api_url = f"https://api.cloudflare.com/client/v4/accounts/{quote(account, safe='')}/r2/buckets/loras/objects/{encoded_key}"
+    try:
+        resp = httpx.get(
+            api_url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+    except Exception:
+        return None
     return None
 
 
@@ -237,12 +375,17 @@ def register_role_middleware(app):
             url = os.getenv("ACESTEP_TRAINING_URL", "").rstrip("/")
             if not url:
                 return Response("Training service is not configured", status_code=503)
+            raw_body = await request.body()
+            if path in ("/v1/training/options", "/v1/training/start", "/v1/training/start_lokr", "/v1/training/query_result", "/v1/training/status", "/v1/training/stop") or path.startswith("/v1/training/artifact/"):
+                queued_resp = await asyncio.to_thread(_handle_queued_training_control, request, path, raw_body)
+                if queued_resp is not None:
+                    return queued_resp
             import httpx
             try:
                 async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=10), follow_redirects=False) as client:
                     headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
                     upstream = await client.request(request.method, url + path,
-                        params=request.query_params, content=await request.body(), headers=headers)
+                        params=request.query_params, content=raw_body, headers=headers)
                 outgoing = {k: v for k, v in upstream.headers.items() if k.lower() not in ("content-length", "connection", "transfer-encoding", "content-encoding")}
                 return Response(upstream.content, status_code=upstream.status_code, headers=outgoing)
             except httpx.HTTPError:
@@ -255,7 +398,7 @@ def register_role_middleware(app):
             and path == "/v1/audio"
             and request.method == "GET"
             and response.status_code == 404
-            and request.headers.get("x-rawchunks-peer-hop") != "1"
+            and request.headers.get("x-worker-peer-hop") != "1"
         ):
             target = request.query_params.get("path", "")
             name = Path(target).name
