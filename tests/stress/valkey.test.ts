@@ -88,7 +88,7 @@ describe.skipIf(!enabled)('real isolated Valkey broker integration and stress', 
   });
   it('fences context writes in the same command and keeps the new owner intact', async () => {
     const id = `${prefix}-context`; ids.add(id);
-    const lock = `rawchunks:lock:${id}`;
+    const lock = `lock:${id}`;
     try {
       await broker.withJobLock(id, async lease => {
         await lease.save(id, { value: 1 });
@@ -99,7 +99,7 @@ describe.skipIf(!enabled)('real isolated Valkey broker integration and stress', 
       });
     } catch (error) { expect(String(error)).toContain('lease lost'); }
     expect(await control.get(lock)).toBe('replacement');
-    await control.del(lock, `rawchunks:context:${id}`);
+    await control.del(lock, `context:${id}`);
   });
   it('releases without a separate ownership read and rejects a stale return', async () => {
     const id = `${prefix}-lease`;
@@ -108,20 +108,20 @@ describe.skipIf(!enabled)('real isolated Valkey broker integration and stress', 
     expect(get).not.toHaveBeenCalled();
     get.mockRestore();
     await expect(broker.withJobLock(id, async () => {
-      await control.set(`rawchunks:lock:${id}`, 'replacement');
+      await control.set(`lock:${id}`, 'replacement');
       return 'stale';
     })).rejects.toThrow('lease lost');
-    await control.del(`rawchunks:lock:${id}`);
+    await control.del(`lock:${id}`);
   });
 
   it('delivers completion signals and removes subscriptions on close', async () => {
     const id = `${prefix}-events`;
     const received: string[] = [];
     const stop = await broker.subscribeTask(id, value => received.push(value), () => {});
-    expect(await control.publish(`rawchunks:worker:events:${id}`, 'succeeded')).toBe(1);
+    expect(await control.publish(`worker:events:${id}`, 'succeeded')).toBe(1);
     await vi.waitFor(() => expect(received).toContain('succeeded'));
     await stop();
-    expect(await control.publish(`rawchunks:worker:events:${id}`, 'failed')).toBe(0);
+    expect(await control.publish(`worker:events:${id}`, 'failed')).toBe(0);
   });
 
 });

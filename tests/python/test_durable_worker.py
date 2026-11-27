@@ -1491,3 +1491,114 @@ def test_hot_lora_cache_reuses_loaded_adapter():
         "use:False",
     ]
 
+
+def test_heartbeat_survives_transient_valkey_timeout():
+    import asyncio
+    import redis
+    from acestep.api.jobs.durable import LeaseLost
+    from acestep.api.worker_runtime import _heartbeat
+
+    calls = 0
+    fatal_called = []
+
+    class FlakyQueue:
+        lease_ms = 30000
+        def renew(self):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise redis.exceptions.TimeoutError("transient socket read timeout")
+            if calls == 2:
+                return
+            raise LeaseLost("stolen")
+        def fatal_lease_loss(self):
+            fatal_called.append(True)
+            raise SystemExit(1)
+
+    async def run():
+        q = FlakyQueue()
+        q.lease_ms = 300  # 0.1s heartbeat interval for fast unit test
+        with pytest.raises(SystemExit):
+            await _heartbeat(q)
+
+    asyncio.run(run())
+    assert calls == 3
+    assert fatal_called == [True]
+
+
+def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypatch):
+    from types import SimpleNamespace
+    import torch
+    from acestep.api import startup_model_init
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    captured = []
+    class DummyModel:
+        config = SimpleNamespace(text_hidden_dim=16, is_turbo=True)
+        def parameters(self):
+            return iter([torch.zeros(1, dtype=torch.bfloat16)])
+        def generate_audio(self, **kwargs):
+            captured.append(kwargs)
+            return {}
+
+    slot = SimpleNamespace(
+        model=DummyModel(),
+        silence_latent=torch.zeros((1, 5000, 64), dtype=torch.bfloat16),
+    )
+    startup_model_init._warmup_handler_pipeline(slot)
+    assert len(captured) == 3
+    for call in captured:
+        assert call["text_attention_mask"].dtype is torch.bool
+        assert call["lyric_attention_mask"].dtype is torch.bool
+        assert "attention_mask" not in call
+        bsz = call["src_latents"].shape[0]
+        assert torch.equal(call["refer_audio_order_mask"], torch.arange(bsz, dtype=torch.long))
+    assert any(c["src_latents"].shape[0] == 2 for c in captured)
+    assert any(c["precomputed_lm_hints_25Hz"] is not None for c in captured)
+
+
+def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import torch
+    from acestep.api import startup_model_init
+
+    reset_calls = []
+
+    def fake_llm_init(**kwargs):
+        torch.set_default_device("cpu")
+
+    orig_set_default_device = torch.set_default_device
+
+    def spy_set_default_device(dev):
+        reset_calls.append(dev)
+        return orig_set_default_device(dev)
+
+    monkeypatch.setattr(torch, "set_default_device", spy_set_default_device)
+    monkeypatch.setattr(startup_model_init, "initialize_llm_at_startup", fake_llm_init)
+    monkeypatch.setattr(startup_model_init, "get_checkpoints_dir", lambda: tmp_path)
+    monkeypatch.setenv("ACESTEP_CONFIG_PATH", "")
+    monkeypatch.setenv("ACESTEP_INIT_DEMUCS", "false")
+
+    app = SimpleNamespace(state=SimpleNamespace(gpu_config=SimpleNamespace(gpu_memory_gb=40.0)))
+    try:
+        startup_model_init.do_model_initialization(
+            app=app,
+            handler=None,
+            llm_handler=None,
+            handler2=None,
+            handler3=None,
+            config_path2="",
+            config_path3="",
+            get_project_root=lambda: str(tmp_path),
+            get_model_name=lambda p: p,
+            ensure_model_downloaded=lambda m, d: d,
+            env_bool=lambda k, default=False: default,
+        )
+        assert reset_calls[-2:] == ["cpu", None]
+    finally:
+        orig_set_default_device(None)
+
+
+
