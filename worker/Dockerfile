@@ -5,7 +5,9 @@ COPY source.json /tmp/rawchunks-source.json
 COPY patch.py /tmp/rawchunks-patch.py
 RUN python3 /tmp/rawchunks-patch.py && rm -r /tmp/rawchunks-overlay /tmp/rawchunks-source.json /tmp/rawchunks-patch.py
 
-RUN uv pip install --python /app/ACE-Step-1.5/.venv/bin/python redis==6.4.0
+# Install redis + audio-separator (BS-RoFormer ep.317) while asserting pinned torch/torchaudio CUDA wheels remain intact.
+RUN uv pip install --python /app/ACE-Step-1.5/.venv/bin/python redis==6.4.0 audio-separator==0.48.0 onnxruntime==1.23.2 && \
+    /app/ACE-Step-1.5/.venv/bin/python -c "import torch, torchaudio, audio_separator; from audio_separator.separator import Separator; assert torch.__version__.startswith('2.10.0+cu128'), torch.__version__; print('Verified torch:', torch.__version__, 'audio-separator OK')"
 
 WORKDIR /app/ACE-Step-1.5
 EXPOSE 8001

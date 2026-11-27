@@ -37,6 +37,7 @@ def get_separator():
 class IsolateRequest(BaseModel):
     src_audio_path: str
     stem_type: Optional[Literal['all','vocals','drums','bass','other','instrumental']] = 'all'
+    model: Optional[Literal['htdemucs', 'bs_roformer']] = 'htdemucs'
     wait: bool = True
 
 def _public_url(src):
@@ -162,7 +163,76 @@ def _local_source(src,temp_dir,store=None):
     if candidate.stat().st_size>MAX_AUDIO_BYTES: raise HTTPException(413,'Source audio exceeds 50 MiB')
     return candidate
 
-def _execute(temp_dir,source,job_id,stem_type):
+def _execute_bs_roformer(temp_dir, source, job_id, stem_type):
+    """Run BS-RoFormer ep.317 (12.98 dB vocal SDR) via audio-separator and immediately release VRAM."""
+    import gc
+    import shutil
+    import tempfile
+    import soundfile as sf
+    import torchaudio
+    from audio_separator.separator import Separator
+
+    model_dir = Path(os.getenv('ACESTEP_ROFORMER_DIR', '/checkpoints/roformer'))
+    model_dir.mkdir(parents=True, exist_ok=True)
+    model_file = os.getenv('ACESTEP_ROFORMER_MODEL', 'model_bs_roformer_ep_317_sdr_12.9755.ckpt')
+    single = 'Vocals' if stem_type == 'vocals' else ('Instrumental' if stem_type == 'instrumental' else None)
+    work_dir = Path(tempfile.mkdtemp(prefix=f'roformer-{job_id}-', dir=str(temp_dir)))
+    separator = None
+    stems = {}
+    paths = []
+    try:
+        with _DEMUCS_LOCK:
+            separator = Separator(
+                model_file_dir=str(model_dir),
+                output_dir=str(work_dir),
+                output_format='WAV',
+                output_single_stem=single,
+                sample_rate=48000,
+                use_autocast=torch.cuda.is_available(),
+            )
+            separator.load_model(model_filename=model_file)
+            output_files = separator.separate(str(source))
+        produced = [Path(p) if Path(p).is_absolute() else (work_dir / p) for p in output_files]
+        target_names = ['vocals'] if stem_type == 'vocals' else (['instrumental'] if stem_type == 'instrumental' else ['vocals', 'instrumental'])
+        for name in target_names:
+            match = next((p for p in produced if name in p.name.lower()), produced[0] if len(produced) == 1 else None)
+            if match is None or not match.is_file():
+                raise RuntimeError(f'BS-RoFormer did not produce {name}')
+            data, sr = sf.read(str(match), dtype='float32', always_2d=True)
+            if sr != 48000:
+                wav = torchaudio.functional.resample(torch.from_numpy(data.T), sr, 48000)
+                data = wav.clamp(-1.0, 1.0).numpy().T
+            else:
+                data = data.clip(-1.0, 1.0)
+            out_path = temp_dir / f'{job_id}_{name}.wav'
+            sf.write(str(out_path), data, 48000, subtype='PCM_16')
+            paths.append(str(out_path))
+            stems[name] = '/v1/audio?' + urllib.parse.urlencode({'path': str(out_path)})
+        return {'task_id': job_id, 'status': 'ready', 'stems': stems, 'audio_paths': paths, 'metas': {'caption': ','.join(stems), 'separator': 'bs_roformer'}}
+    except BaseException:
+        for path in paths:
+            try:
+                Path(path).unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        if separator is not None:
+            try:
+                if getattr(separator, 'model_instance', None) is not None:
+                    separator.model_instance = None
+            except Exception:
+                pass
+            del separator
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def _execute(temp_dir,source,job_id,stem_type,model='htdemucs'):
+    if model == 'bs_roformer' and stem_type in ('vocals', 'instrumental'):
+        return _execute_bs_roformer(temp_dir, source, job_id, stem_type)
     import contextlib
     from concurrent.futures import ThreadPoolExecutor
     with _DEMUCS_LOCK:
@@ -270,7 +340,7 @@ async def execute_separation_job(state,store,job_id,req):
                         os.replace(tmp_cache, cache_path)
                     except Exception:
                         pass
-        result = await run_gpu(state,_execute,temp_dir,source,job_id,req.get('stem_type','all'),shared=True)
+        result = await run_gpu(state,_execute,temp_dir,source,job_id,req.get('stem_type','all'),req.get('model','htdemucs'),shared=True)
         if os.environ.get('ACESTEP_CACHE_STEMS_IN_REDIS', '').lower() in ('1', 'true', 'yes'):
             from acestep.api.training import cache_audio_file
             for audio_path in (result.get('audio_paths') or []):
