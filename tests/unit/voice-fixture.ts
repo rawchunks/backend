@@ -22,7 +22,7 @@ export function voiceFixture() {
    updateVoiceAdapter:vi.fn(async(id:string,patch:any)=>{const a={...adapters.get(id),...patch};adapters.set(id,a);return a;}),
   },
   worker:{
-   trainingOptions:vi.fn(async()=>({models:['turbo','sft'].map(kind=>({model:`acestep-v15-xl-${kind}`,checkpoint_fingerprint:sha(kind),training_config:{epochs:1}}))})),
+   trainingOptions:vi.fn(async()=>({models:['sft'].map(kind=>({model:`acestep-v15-xl-${kind}`,checkpoint_fingerprint:sha(kind),training_config:{epochs:1}}))})),
    separate:vi.fn(async(_:any,o:any)=>({task_id:o.idempotencyKey,status:'pending',stems:{}})),queryResult:vi.fn(async()=>({results:{}})),
    train:vi.fn(async(_:any,o:any)=>({task_id:o.idempotencyKey,status:'pending'})),queryTraining:vi.fn(async()=>({results:{}})),trainingArtifact:vi.fn(),
   },

@@ -37,8 +37,8 @@ describe('content aliases retain source recipes', () => {
   const catalog = await service.listVoices(creator);
   expect(new Set(catalog.map(v => v.id))).toEqual(new Set([canonical.id, receipt.id]));
   await service.reconcile();
-  expect(f.adapters.size).toBe(4);
-  expect([...f.adapters.values()].filter(a => a.settings.sample_metadata.lyrics === sourceMetadata.lyrics)).toHaveLength(2);
+  expect(f.adapters.size).toBe(2);
+  expect([...f.adapters.values()].filter(a => a.settings.sample_metadata.lyrics === sourceMetadata.lyrics)).toHaveLength(1);
   expect(f.rows.get(receipt.id).status).toBe('queued');
   expect(f.deps.upload).toHaveBeenCalledOnce();
  });
@@ -46,17 +46,17 @@ describe('content aliases retain source recipes', () => {
   const { canonical, receipt } = await sourceAlias();
   await service.reconcile();
   const variants = [...f.adapters.values()].filter(a => a.settings.sample_metadata.lyrics === sourceMetadata.lyrics);
-  for (const a of variants) f.adapters.set(a.id, { ...a, status: 'ready', artifact_url: `https://r2.test/${a.id}/manifest.json`, artifact_digest: sha(a.id) });
+  const sft = variants.find(a => a.model.endsWith('sft'))!;
+  f.adapters.set(sft.id, { ...sft, status: 'ready', artifact_url: `https://r2.test/${sft.id}/manifest.json`, artifact_digest: sha(sft.id) });
   const resolved = await service.resolveVoice(receipt.id, 'acestep-v15-xl-sft', 'trained', .7, creator);
   expect(resolved.canonicalId).toBe(canonical.id);
-  expect(resolved.adapterId).toBe(variants.find(a => a.model.endsWith('sft'))!.id);
+  expect(resolved.adapterId).toBe(sft.id);
   await expect(service.resolveVoice(canonical.id, 'acestep-v15-xl-sft', 'trained', .7, creator)).rejects.toThrow('not ready');
   await expect(service.resolveVoice(receipt.id, 'acestep-v15-xl-sft', 'trained', .7, `0x${'b'.repeat(40)}`)).rejects.toThrow('own');
-  const turbo = variants.find(a => a.model.endsWith('turbo'))!;
-  f.adapters.set(turbo.id, { ...turbo });
+  f.adapters.set(sft.id, { ...sft });
   f.deps.worker.train.mockRejectedValueOnce(new Error('response lost'));
   await service.reconcile(); await service.reconcile();
-  const calls = f.deps.worker.train.mock.calls.filter(call => call[1].idempotencyKey === turbo.task_id);
+  const calls = f.deps.worker.train.mock.calls.filter(call => call[1].idempotencyKey === sft.task_id);
   expect(calls.length).toBeGreaterThan(0);
   expect(new Set(calls.map(call => call[0].source_audio_url))).toEqual(new Set([canonical.sample_url]));
   expect(calls.every(call => call[0].sample_metadata.lyrics === sourceMetadata.lyrics)).toBe(true);
@@ -70,7 +70,7 @@ describe('content aliases retain source recipes', () => {
   const catalog = await service.listVoices(creator);
   expect(catalog).toHaveLength(2);
   expect(catalog.filter(v => v.metadata.lyrics === sourceMetadata.lyrics)).toHaveLength(1);
-  expect(f.adapters.size).toBe(4);
+  expect(f.adapters.size).toBe(2);
   expect((await service.getVoice('equivalent-source'))?.metadata.lyrics).toBe(sourceMetadata.lyrics);
   expect((await service.resolveVoice('equal-upload', 'acestep-v15-xl-turbo', 'reference', .5, creator)).canonicalId).toBe(canonical.id);
  });
@@ -80,11 +80,11 @@ describe('content aliases retain source recipes', () => {
   for (const adapter of bare) f.adapters.set(adapter.id, { ...adapter, status: 'ready', artifact_url: `https://r2.test/${adapter.id}/manifest.json`, artifact_digest: sha(adapter.id) });
   const source = f.rows.get(receipt.id);
   f.rows.set(receipt.id, { ...source, metadata: { ...source.metadata, adapter_ids: f.rows.get(canonical.id).metadata.adapter_ids } });
-  expect((await service.getVoice(receipt.id))?.availability.turbo.status).toBe('unavailable');
-  await expect(service.resolveVoice(receipt.id, 'acestep-v15-xl-turbo', 'trained', .5, creator)).rejects.toThrow('not ready');
+  expect((await service.getVoice(receipt.id))?.availability.sft.status).toBe('unavailable');
+  await expect(service.resolveVoice(receipt.id, 'acestep-v15-xl-sft', 'trained', .5, creator)).rejects.toThrow('not ready');
   await service.reconcile();
   expect(f.rows.get(receipt.id).metadata.adapter_ids).not.toEqual(f.rows.get(canonical.id).metadata.adapter_ids);
-  expect(f.adapters.size).toBe(4);
+  expect(f.adapters.size).toBe(2);
  });
  it('keeps one bare upload variant when a conditioned source registered the canonical sample first', async () => {
   f.deps.songMetadata = async () => sourceMetadata;
@@ -102,8 +102,8 @@ describe('content aliases retain source recipes', () => {
   expect(f.rows.size).toBe(2);
   expect(f.deps.upload).toHaveBeenCalledOnce();
   await service.reconcile();
-  expect(f.adapters.size).toBe(4);
-  expect([...f.adapters.values()].filter(a => Object.keys(a.settings.sample_metadata).length === 0)).toHaveLength(2);
+  expect(f.adapters.size).toBe(2);
+  expect([...f.adapters.values()].filter(a => Object.keys(a.settings.sample_metadata).length === 0)).toHaveLength(1);
   expect((await service.getVoice(source.id))?.metadata).toMatchObject(sourceMetadata);
   expect(await service.listVoices(creator)).toHaveLength(2);
   expect((await service.resolveVoice(upload.id, 'acestep-v15-xl-turbo', 'reference', .5, creator)).canonicalId).toBe(source.id);

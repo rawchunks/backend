@@ -28,17 +28,17 @@ def training(monkeypatch):
 
 def state(tmp_path):
     return types.SimpleNamespace(training_artifact_root=str(tmp_path), role="training", training_checkpoints={
-        model: {"fingerprint": "a"*64, "timetable": {"timestep_mu": -.4,"timestep_sigma": 1.,"data_proportion": .5}}
-        for model in ("acestep-v15-xl-turbo", "acestep-v15-xl-sft")})
+        "acestep-v15-xl-sft": {"fingerprint": "a"*64, "timetable": {"timestep_mu": -.4,"timestep_sigma": 1.,"data_proportion": .5}}
+    })
 
 
-@pytest.mark.parametrize("model", ["acestep-v15-xl-turbo", "acestep-v15-xl-sft"])
-def test_options_publish_defaults_and_exact_timetable(training, tmp_path, model):
+def test_options_publish_defaults_and_exact_timetable(training, tmp_path):
     options = training.training_options(state(tmp_path))
-    selected = next(item for item in options["models"] if item["model"] == model)
+    assert [item["model"] for item in options["models"]] == ["acestep-v15-xl-sft"]
+    selected = options["models"][0]
     assert selected["checkpoint_fingerprint"] == "a"*64
     config = selected["training_config"]
-    assert (config["lora_rank"], config["lora_alpha"], config["train_epochs"], config["learning_rate"],config["gradient_accumulation"]) == (64,128,10,1e-4,4)
+    assert (config["lora_rank"], config["lora_alpha"], config["train_epochs"], config["learning_rate"], config["gradient_accumulation"]) == (64, 128, 120, 7e-5, 2)
     assert config["gradient_checkpointing"] is True
     assert config["timestep_mu"] == -.4
 
@@ -131,7 +131,7 @@ def test_train_start_idempotency_and_query_artifact_contract(training,tmp_path):
     store.get.return_value=record
     training.register_training_routes(app,lambda:None,lambda data,**_: {"data":data})
     with TestClient(app) as client:
-        response=client.post("/v1/training/start",json={"model":"acestep-v15-xl-turbo","source_audio_url":"https://audio.example/source.wav"},headers={"Idempotency-Key":"same-task"})
+        response=client.post("/v1/training/start",json={"model":"acestep-v15-xl-sft","source_audio_url":"https://audio.example/source.wav"},headers={"Idempotency-Key":"same-task"})
         assert response.status_code == 200
         assert response.json()["data"]["task_id"] == "same-task"
         assert queue.admit.call_args.kwargs["job_id"] == "same-task"
@@ -148,7 +148,7 @@ def test_missing_tensor_input_is_an_explicit_admission_error(training,tmp_path):
     app.state.training_artifact_root=str(tmp_path);app.state.job_queue=Mock();app.state.job_store=Mock()
     training.register_training_routes(app,lambda:None,lambda data,**_: {"data":data})
     with TestClient(app) as client:
-        response=client.post("/v1/training/start",json={"model":"acestep-v15-xl-turbo","tensor_dir":str(tmp_path/"missing")})
+        response=client.post("/v1/training/start",json={"model":"acestep-v15-xl-sft","tensor_dir":str(tmp_path/"missing")})
     assert response.status_code == 400
     assert response.json()["detail"] == "Tensor input directory is unavailable"
     app.state.job_queue.admit.assert_not_called()
@@ -157,7 +157,7 @@ def test_missing_tensor_input_is_an_explicit_admission_error(training,tmp_path):
 def test_artifact_serves_only_exact_validated_files(training,tmp_path):
     output=tmp_path/"job"/"artifact";output.mkdir(parents=True)
     for name in ("adapter_config.json","adapter_model.safetensors"):(output/name).write_bytes(b"data")
-    request={"model":"acestep-v15-xl-turbo","checkpoint_fingerprint":"a"*64,"training_config":{}}
+    request={"model":"acestep-v15-xl-sft","checkpoint_fingerprint":"a"*64,"training_config":{}}
     artifact=training._make_artifact(state(tmp_path),"job",request,output,{"optimizer_steps":1,"final_loss":.1,"effective_update_norm":.5})
     record=types.SimpleNamespace(job_id="job",status="succeeded",stage="succeeded",progress=1,error=None,result={"artifact":artifact})
     app=FastAPI();app.state.training_artifact_root=str(tmp_path);app.state.job_store=Mock();app.state.job_store.get.return_value=record
@@ -223,8 +223,8 @@ def test_decode_audio_preserves_full_file_and_refuses_too_long(training,tmp_path
     assert training.decode_audio(source,destination) == 12
     command=calls[-1]
     assert "-t" not in command and "-af" not in command and "-ar" not in command
-    monkeypatch.setattr(training.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"241"}]})))
-    with pytest.raises(ValueError,match="240"):training.decode_audio(source,destination)
+    monkeypatch.setattr(training.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"361"}]})))
+    with pytest.raises(ValueError,match="360"):training.decode_audio(source,destination)
 
 
 def test_role_startup_reuses_namespace_without_generation_handlers(training,monkeypatch,tmp_path):
@@ -277,12 +277,12 @@ def test_recovered_audio_job_rebuilds_tensors_and_publishes_labeling_stage(train
     monkeypatch.setattr(training,"decode_audio",decode)
     monkeypatch.setattr(training,"label_samples",label)
     monkeypatch.setattr(training,"run_gpu",run)
-    package=types.ModuleType("acestep.training_v2");package.__path__=[]
-    module=types.ModuleType("acestep.training_v2.preprocess");module.preprocess_audio_files=preprocess
-    monkeypatch.setitem(sys.modules,"acestep.training_v2",package)
-    monkeypatch.setitem(sys.modules,"acestep.training_v2.preprocess",module)
+    package=types.ModuleType("acestep.training");package.__path__=[]
+    module=types.ModuleType("acestep.training.preprocess");module.preprocess_audio_files=preprocess
+    monkeypatch.setitem(sys.modules,"acestep.training",package)
+    monkeypatch.setitem(sys.modules,"acestep.training.preprocess",module)
     current._checkpoint_dir="/exact-checkpoints"
-    request={"operation":"preprocess","model":"acestep-v15-xl-turbo","samples":[{"audio_path":str(source),"is_instrumental":False}]}
+    request={"operation":"preprocess","model":"acestep-v15-xl-sft","samples":[{"audio_path":str(source),"is_instrumental":False}]}
     asyncio.run(training.execute_training_job(current,store,"recovered-task",request))
     assert list(tensors.iterdir()) == [tensors/"sample-0.pt"]
     assert (tensors/"sample-0.pt").read_bytes() == b"new-attempt"
@@ -328,13 +328,13 @@ def test_dataset_cancellation_blocks_persistence_builder_and_terminal_success(tr
     writer = Mock(side_effect=write)
     monkeypatch.setattr(training, "_write_json", writer)
     monkeypatch.setattr(training, "run_gpu", gpu)
-    module = types.ModuleType("acestep.training_v2.preprocess")
+    module = types.ModuleType("acestep.training.preprocess")
     module.preprocess_audio_files = preprocess
-    monkeypatch.setitem(sys.modules, "acestep.training_v2.preprocess", module)
+    monkeypatch.setitem(sys.modules, "acestep.training.preprocess", module)
     model = types.ModuleType("acestep.training.dataset_builder")
     model.AudioSample = types.SimpleNamespace(from_dict=lambda item: item)
     monkeypatch.setitem(sys.modules, "acestep.training.dataset_builder", model)
-    request = {"operation": "preprocess" if cancel_at == "preprocess" else "label", "model": "acestep-v15-xl-turbo", "samples": [sample]}
+    request = {"operation": "preprocess" if cancel_at == "preprocess" else "label", "model": "acestep-v15-xl-sft", "samples": [sample]}
     with pytest.raises(RuntimeError, match="cancelled"):
         asyncio.run(training.execute_training_job(runtime, store, "cancel-test", request))
     if cancel_at in ("decode", "label"): writer.assert_not_called()
@@ -354,8 +354,8 @@ def test_cross_pod_audio_cache_and_peer_fetch(training, monkeypatch, tmp_path):
     store = types.SimpleNamespace(client=client)
     monkeypatch.setattr(training, "_pod_audio_origin", lambda: "http://10.56.4.9:8001")
     training.cache_audio_file(store, wav_file)
-    assert kv[f"rawchunks:worker:audio-owner:{wav_file.name}"] == f"http://10.56.4.9:8001|{wav_file}"
-    assert f"rawchunks:worker:audio:{wav_file.name}" in kv
+    assert kv[f"worker:audio-owner:{wav_file.name}"] == f"http://10.56.4.9:8001|{wav_file}"
+    assert f"worker:audio:{wav_file.name}" in kv
 
     # From another pod, peer fetch succeeds first; fallback to Valkey works if peer is same origin
     assert training.fetch_cached_audio_bytes(store, wav_file) == b"RIFF-cross-pod-audio"
@@ -364,5 +364,5 @@ def test_cross_pod_audio_cache_and_peer_fetch(training, monkeypatch, tmp_path):
     large_wav = tmp_path / "large-cross-pod.wav"
     large_wav.write_bytes(b"RIFF" + b"X" * (512 * 1024))
     training.cache_audio_file(store, large_wav)
-    assert kv[f"rawchunks:worker:audio-owner:{large_wav.name}"] == f"http://10.56.4.9:8001|{large_wav}"
+    assert kv[f"worker:audio-owner:{large_wav.name}"] == f"http://10.56.4.9:8001|{large_wav}"
 

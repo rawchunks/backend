@@ -33,7 +33,7 @@ beforeEach(() => {
    updateVoiceAdapter: vi.fn(async (id: string, patch: any) => {const a={...adapters.get(id),...patch};adapters.set(id,a);return a;}),
   },
   worker: {
-   trainingOptions: vi.fn(async () => ({models:['turbo','sft'].map(kind=>({model:`acestep-v15-xl-${kind}`,checkpoint_fingerprint:sha(kind),training_config:{epochs:1}}))})),
+   trainingOptions: vi.fn(async () => ({models:['sft'].map(kind=>({model:`acestep-v15-xl-${kind}`,checkpoint_fingerprint:sha(kind),training_config:{epochs:1}}))})),
    separate: vi.fn(async (_:any,o:any)=>({task_id:o.idempotencyKey,status:'pending',stems:{}})),
    queryResult: vi.fn(async ()=>({results:{}})),
    train: vi.fn(async (_:any,o:any)=>({task_id:o.idempotencyKey,status:'pending'})),
@@ -50,7 +50,7 @@ describe('durable voice coordinator',()=>{
  it('returns a saved reference immediately without waiting for GPU admission',async()=>{
   const result=await service.cloneVoiceFromAudio(audio);
   expect(result.voice.status).toBe('saved');expect(result.voice.hash).toBe(sha(audio.audioBuffer));
-  expect(result.voice.availability.turbo.status).toBe('unavailable');
+  expect(result.voice.availability.sft.status).toBe('unavailable');
   expect(deps.worker.train).not.toHaveBeenCalled();
   expect((await service.resolveVoice(result.voice.id,'acestep-v15-xl-turbo','reference',.5,creator)).sampleUrl).toContain('https://r2.test/');
  });
@@ -67,17 +67,19 @@ describe('durable voice coordinator',()=>{
   expect(r.voice.status).toBe('extracting');expect(r.voice.sample_url).toBeNull();expect(r.voice.task_id).toBeTruthy();expect(deps.worker.separate).not.toHaveBeenCalled();
   await service.reconcile();expect(deps.worker.separate).toHaveBeenCalled();expect(rows.get(r.voice.id).status).toBe('extracting');
  });
- it('persists a named separated vocal and queues exact model adapters',async()=>{
+ it('persists a named separated vocal via BS-RoFormer and queues exact SFT adapter',async()=>{
   const r=await service.cloneVoiceFromSong({songId:'song',creator});
   deps.worker.queryResult.mockImplementation(async()=>({results:{[r.voice.task_id]:{task_id:r.voice.task_id,status:'ready',stems:{vocals:'/api/audio?path=vocals.wav'}}}}));
   await service.reconcile();await service.reconcile();
-  expect(rows.get(r.voice.id).sample_url).toContain('https://r2.test/');expect(adapters.size).toBe(2);
+  expect(rows.get(r.voice.id).sample_url).toContain('https://r2.test/');expect(adapters.size).toBe(1);
+  expect([...adapters.values()][0].model).toBe('acestep-v15-xl-sft');
   expect([...adapters.values()].every(a=>a.task_id && a.settings_digest && a.checkpoint_fingerprint)).toBe(true);
  });
- it('queued adapter never advertises trained readiness or falls back to a reference',async()=>{
+ it('queued SFT adapter never advertises trained readiness while Fast uses zero-shot isolated vocal reference',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
-  await expect(service.resolveVoice(r.voice.id,'acestep-v15-xl-turbo','trained',.7,creator)).rejects.toThrow(/not ready/i);
-  expect((await service.getVoice(r.voice.id)).availability.turbo.status).not.toBe('ready');
+  await expect(service.resolveVoice(r.voice.id,'acestep-v15-xl-sft','trained',.7,creator)).rejects.toThrow(/not ready/i);
+  expect((await service.resolveVoice(r.voice.id,'acestep-v15-xl-turbo','trained',.7,creator)).sampleUrl).toBeTruthy();
+  expect((await service.getVoice(r.voice.id)).availability.sft.status).not.toBe('ready');
  });
  it('retries lost dispatch responses with the persisted task identifier',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
@@ -85,17 +87,17 @@ describe('durable voice coordinator',()=>{
   await service.reconcile();
   await service.reconcile();
   const calls=deps.worker.train.mock.calls;expect(calls.length).toBeGreaterThan(1);
-  expect(new Set(calls.filter((c:any)=>c[0].model==='acestep-v15-xl-turbo').map((c:any)=>c[1].idempotencyKey)).size).toBe(1);
+  expect(new Set(calls.filter((c:any)=>c[0].model==='acestep-v15-xl-sft').map((c:any)=>c[1].idempotencyKey)).size).toBe(1);
   expect(rows.get(r.voice.id).status).not.toBe('error');
  });
  it('worker terminal failure becomes durable error with no fake readiness',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
   deps.worker.queryTraining.mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>[id,{task_id:id,status:'error',error:'optimizer failed'}]))}));
-  await service.reconcile();expect(rows.get(r.voice.id).status).toBe('error');expect((await service.getVoice(r.voice.id)).availability.turbo.status).toBe('error');
+  await service.reconcile();expect(rows.get(r.voice.id).status).toBe('error');expect((await service.getVoice(r.voice.id)).availability.sft.status).toBe('error');
  });
  it('only verified artifact bytes can publish ready',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
-  deps.worker.queryTraining.mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>[id,{task_id:id,status:'ready',artifact:{manifest:'manifest.json',digest:sha('bad'),checkpoint_fingerprint:sha('turbo'),files:[{filename:'manifest.json',digest:sha('bad')}]}}]))}));
+  deps.worker.queryTraining.mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>[id,{task_id:id,status:'ready',artifact:{manifest:'manifest.json',digest:sha('bad'),checkpoint_fingerprint:sha('sft'),files:[{filename:'manifest.json',digest:sha('bad')}]}}]))}));
   deps.worker.trainingArtifact.mockResolvedValue(Buffer.from('corrupt'));
   await service.reconcile();expect([...adapters.values()].every(a=>a.status!=='ready')).toBe(true);
  });
@@ -122,17 +124,17 @@ describe('durable voice coordinator',()=>{
   expect(r.voice.metadata).toMatchObject({lyrics:'[Verse 1]\nWords\n[Chorus]\nMore',source_take_id:'take-exact',bpm:122,keyscale:'C major',language:'en',source_url:'https://r2.test/song.wav'});
  });
 
- it('same-content owners train one checkpoint recipe despite lifecycle and filename differences',async()=>{
+ it('same-content owners train one SFT checkpoint recipe despite lifecycle and filename differences',async()=>{
   await service.cloneVoiceFromAudio(audio);await service.cloneVoiceFromAudio({...audio,creator:`0x${'b'.repeat(40)}`,fileName:'renamed.wav'});
-  await service.reconcile();expect(adapters.size).toBe(2);
+  await service.reconcile();expect(adapters.size).toBe(1);
  });
 
  it('shared adapter retry preserves the originally committed source URL for every owner',async()=>{
   const a=await service.cloneVoiceFromAudio(audio);await service.cloneVoiceFromAudio({...audio,creator:`0x${'b'.repeat(40)}`});
   await service.reconcile();deps.worker.train.mockRejectedValueOnce(new Error('lost admission'));
   await service.reconcile();await service.reconcile();
-  const turbo=deps.worker.train.mock.calls.filter((call:any)=>call[0].model==='acestep-v15-xl-turbo');
-  expect(new Set(turbo.map((call:any)=>call[0].source_audio_url))).toEqual(new Set([a.voice.sample_url]));
+  const sft=deps.worker.train.mock.calls.filter((call:any)=>call[0].model==='acestep-v15-xl-sft');
+  expect(new Set(sft.map((call:any)=>call[0].source_audio_url))).toEqual(new Set([a.voice.sample_url]));
   expect(deps.lock.mock.calls.some((call:any)=>call[0].startsWith('voice-adapter:'))).toBe(true);
  });
 
