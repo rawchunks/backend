@@ -30,7 +30,7 @@ describe('song routes', () => {
     expect(editorId('/market')).toBeNull();
   });
   it('keeps the existing main routes', () => {
-    expect(parseRoute('/my-page')).toBe('mypage');
+    expect(parseRoute('/profile')).toBe('profile');
     expect(parseRoute('/market')).toBe('market');
     expect(parseRoute('/studio')).toBe('studio');
   });

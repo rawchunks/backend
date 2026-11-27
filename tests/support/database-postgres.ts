@@ -47,5 +47,5 @@ export const fixtures = {
   svm: 'So11111111111111111111111111111111111111112',
   song: { id: 'song-a', title: 'Fixture', creator: `0x${'a'.repeat(40)}`, url: 'https://fixture.invalid/audio.wav', duration: 120 },
   stem: { id: 'stem-a', song_id: 'song-a', name: 'vocals', url: 'https://fixture.invalid/vocals.wav' },
-  take: { id: 'take-a', song_id: 'song-a', stem_id: 'stem-a', model: 'fixture-model', task: 'repaint', url: 'https://fixture.invalid/take.wav', is_active: true },
+  take: { id: 'take-a', song_id: 'song-a', stem_id: 'stem-a', model: 'fixture-model', task: 'edit', url: 'https://fixture.invalid/take.wav', is_active: true },
 };

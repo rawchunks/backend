@@ -28,5 +28,5 @@ export function generationContext(taskId = 'task-1', songId = 'song-1', extras =
 }
 
 export function editContext(taskId = 'task-1', params = {}) {
-  contexts.set(taskId, { kind: 'edit', params: { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'cover', prompt: 'new style', ...params }, model: 'acestep-v15-xl-base' });
+  contexts.set(taskId, { kind: 'edit', params: { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'remix', prompt: 'new style', ...params }, model: 'acestep-v15-xl-sft' });
 }

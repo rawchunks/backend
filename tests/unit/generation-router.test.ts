@@ -1,11 +1,11 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn() }));
+const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`) }));
 vi.mock('../../broker/valkey.js', () => ({ subscribeTask: m.subscribeTask }));
 vi.mock('../../generation/service.js', () => ({ generationService: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
 vi.mock('../../generation/client.js', () => ({ acestepClient: { formatInput: m.formatInput, createSample: m.createSample } }));
-vi.mock('../../storage/r2.js', () => ({ uploadToR2: m.uploadToR2 }));
+vi.mock('../../storage/r2.js', () => ({ uploadToR2: m.uploadToR2, resolveInFlightAudio: m.resolveInFlightAudio, getR2Url: m.getR2Url }));
 import { generationRouter } from '../../generation/router.js';
 let app: FastifyInstance;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };
@@ -17,6 +17,8 @@ beforeEach(async () => {
   m.formatInput.mockResolvedValue({ formatted_caption: 'clean', formatted_lyrics: 'words' });
   m.createSample.mockResolvedValue({ caption: 'song', lyrics: 'words' });
   m.uploadToR2.mockResolvedValue('https://songs.test/covers/image');
+  m.resolveInFlightAudio.mockResolvedValue(null);
+  m.getR2Url.mockImplementation((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`);
 });
 afterEach(async () => { await app.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
@@ -199,4 +201,30 @@ it('delivers worker completion received during a status query', async () => {
     { status: 'processing', progress: 40 }, { status: 'ready', primaryUrl: 'audio.wav' },
   ]);
   await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+});
+
+describe('generated audio instant streaming', () => {
+  const identity = 'a'.repeat(64);
+  it('streams in-flight WAV bytes with full Range 206 support', async () => {
+    const wav = Buffer.from('0123456789abcdef');
+    m.resolveInFlightAudio.mockResolvedValue({ buffer: wav, contentType: 'audio/wav' });
+    const full = await app.inject(`/api/audio/${identity}/1.wav`);
+    expect(full.statusCode).toBe(200);
+    expect(full.headers['accept-ranges']).toBe('bytes');
+    expect(full.rawPayload.equals(wav)).toBe(true);
+    const partial = await app.inject({ method: 'GET', url: `/api/audio/${identity}/1.wav`, headers: { range: 'bytes=4-9' } });
+    expect(partial.statusCode).toBe(206);
+    expect(partial.headers['content-range']).toBe('bytes 4-9/16');
+    expect(partial.rawPayload.toString()).toBe('456789');
+  });
+  it('redirects 302 to permanent R2 CDN URL once background upload completes', async () => {
+    m.resolveInFlightAudio.mockResolvedValue(null);
+    const res = await app.inject(`/api/audio/${identity}/1.wav`);
+    expect(res.statusCode).toBe(302);
+    expect(res.headers.location).toBe(`https://r2.test/songs/generated/${identity}/1.wav`);
+  });
+  it('rejects malformed audio identifiers with 400', async () => {
+    expect((await app.inject('/api/audio/not-a-hash/1.wav')).statusCode).toBe(400);
+    expect((await app.inject(`/api/audio/${identity}/evil.mp3`)).statusCode).toBe(400);
+  });
 });
