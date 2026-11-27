@@ -60,10 +60,26 @@ def initialize_lifespan_runtime(
     project_root = get_project_root()
     cache_root = os.path.join(project_root, ".cache", "acestep")
     tmp_root = (os.getenv("ACESTEP_TMPDIR") or os.path.join(cache_root, "tmp")).strip()
-    triton_cache_root = (os.getenv("TRITON_CACHE_DIR") or os.path.join(cache_root, "triton")).strip()
+    checkpoints_root = (os.getenv("ACESTEP_CHECKPOINTS_DIR") or os.getenv("CHECKPOINTS_DIR") or "").strip()
+    persistent_compile_root = None
+    if checkpoints_root and os.path.isdir(checkpoints_root):
+        arch_tag = "cpu"
+        try:
+            import torch
+            if torch.cuda.is_available():
+                major, minor = torch.cuda.get_device_capability(0)
+                arch_tag = f"sm_{major}{minor}_pt{torch.__version__.split('+')[0]}"
+        except Exception:
+            pass
+        persistent_compile_root = os.path.join(checkpoints_root, ".cache", "compile", arch_tag)
+    triton_cache_root = (
+        os.getenv("TRITON_CACHE_DIR")
+        or (os.path.join(persistent_compile_root, "triton") if persistent_compile_root else os.path.join(cache_root, "triton"))
+    ).strip()
     inductor_cache_root = (
-        (os.getenv("TORCHINDUCTOR_CACHE_DIR") or os.path.join(cache_root, "torchinductor")).strip()
-    )
+        os.getenv("TORCHINDUCTOR_CACHE_DIR")
+        or (os.path.join(persistent_compile_root, "inductor") if persistent_compile_root else os.path.join(cache_root, "torchinductor"))
+    ).strip()
 
     for path in [cache_root, tmp_root, triton_cache_root, inductor_cache_root]:
         try:
@@ -80,8 +96,16 @@ def initialize_lifespan_runtime(
         os.environ.setdefault("TEMP", tmp_root)
         os.environ.setdefault("TMP", tmp_root)
 
-    os.environ.setdefault("TRITON_CACHE_DIR", triton_cache_root)
-    os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", inductor_cache_root)
+    os.environ["TRITON_CACHE_DIR"] = triton_cache_root
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache_root
+    os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+    os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+    try:
+        from torch._inductor.runtime import cache_dir_utils
+        if hasattr(cache_dir_utils.cache_dir, "cache_clear"):
+            cache_dir_utils.cache_dir.cache_clear()
+    except Exception:
+        pass
 
     from acestep.api.training import role
     app.state.role = role()

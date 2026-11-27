@@ -189,11 +189,11 @@ sys.stderr = _stderr_proxy
 
 def create_app() -> FastAPI:
     from acestep.api.training import role, register_role_middleware, initialize_training_runtime
-    namespace = os.getenv("ACESTEP_QUEUE_NAMESPACE", "rawchunks:training" if role() == "training" else "rawchunks:worker")
+    namespace = os.getenv("ACESTEP_QUEUE_NAMESPACE", "training" if role() == "training" else "worker")
     valid_namespace = (
-        namespace == "rawchunks:training"
+        namespace == "training"
         if role() == "training"
-        else (namespace == "rawchunks:worker" or namespace.startswith("rawchunks:worker:"))
+        else (namespace == "worker" or namespace.startswith("worker:"))
     )
     if not valid_namespace:
         raise RuntimeError("ACESTEP_QUEUE_NAMESPACE must match the service role")
@@ -249,7 +249,9 @@ def create_app() -> FastAPI:
                 config: Any,
                 **kwargs: Any,
             ) -> Any:
-                if (
+                if getattr(req, "use_cot_metas", None) is not None:
+                    params.use_cot_metas = bool(req.use_cot_metas)
+                elif (
                     not getattr(params, "thinking", False)
                     and not getattr(params, "use_cot_caption", False)
                     and not getattr(params, "use_cot_language", False)
@@ -332,12 +334,22 @@ def create_app() -> FastAPI:
                 env_bool=_env_bool,
             )
             from acestep.api.adapters import checkpoint_fingerprint
+            from acestep.api.jobs.durable import DurableQueue
+            from acestep.api.training import TRAINING_MODELS, load_training_checkpoints
             from pathlib import Path
             app.state.checkpoint_fingerprints = {}
             for model in (app.state._config_path, app.state._config_path2, app.state._config_path3):
                 if model:
                     app.state.checkpoint_fingerprints[model] = await asyncio.to_thread(
                         checkpoint_fingerprint, Path(app.state._checkpoint_dir) / model)
+            if os.getenv("ACESTEP_TRAINING_URL", "").strip() and all(
+                (Path(app.state._checkpoint_dir) / m / "config.json").is_file() for m in TRAINING_MODELS
+            ):
+                app.state.training_checkpoints = await asyncio.to_thread(
+                    load_training_checkpoints, Path(app.state._checkpoint_dir), app.state.checkpoint_fingerprints
+                )
+                app.state.training_store = _JobStore(client=store.client, namespace="training")
+                app.state.training_queue = DurableQueue(app.state.training_store, maxsize=QUEUE_MAXSIZE)
         workers, cleanup_task = start_worker_tasks(
             app_state=app.state,
             store=store,
