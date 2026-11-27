@@ -22,9 +22,10 @@ from pydantic import BaseModel, Field, ConfigDict, model_validator
 from acestep.api.gpu import run_gpu
 from acestep.api.jobs.durable import QueueFull
 
-TRAINING_MODELS = ("acestep-v15-xl-turbo", "acestep-v15-xl-sft")
+TRAINING_MODELS = ("acestep-v15-xl-sft",)
 ADAPTER_FILES = {"manifest.json": "application/json", "adapter_config.json": "application/json",
                  "adapter_model.safetensors": "application/octet-stream", "lokr_weights.safetensors": "application/octet-stream"}
+R2_LORAS_PUBLIC_BASE = "https://pub-1b122472089542a8826ac7f695328c46.r2.dev"
 
 
 class TrainingConfig(BaseModel):
@@ -32,11 +33,13 @@ class TrainingConfig(BaseModel):
     lora_rank: int = Field(64, ge=1, le=256)
     lora_alpha: int = Field(128, ge=1, le=512)
     lora_dropout: float = Field(.1, ge=0, lt=1)
-    learning_rate: float = Field(1e-4, gt=0, le=1)
-    train_epochs: int = Field(10, ge=1, le=10000)
+    learning_rate: float = Field(7e-5, gt=0, le=1)
+    train_epochs: int = Field(120, ge=1, le=10000)
     train_batch_size: int = Field(1, ge=1, le=32)
-    gradient_accumulation: int = Field(4, ge=1, le=1024)
-    save_every_n_epochs: int = Field(5, ge=1)
+    gradient_accumulation: int = Field(2, ge=1, le=1024)
+    warmup_steps: int = Field(48, ge=0, le=5000)
+    target_steps: int = Field(600, ge=1, le=20000)
+    save_every_n_epochs: int = Field(20, ge=1)
     training_seed: int = 42
     gradient_checkpointing: Literal[True] = True
     # These are supplied from the selected checkpoint and checked at admission.
@@ -54,7 +57,7 @@ class TrainingConfig(BaseModel):
 
 class StartTrainingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    model: Literal["acestep-v15-xl-turbo", "acestep-v15-xl-sft"]
+    model: Literal["acestep-v15-xl-sft"]
     source_audio_url: Optional[str] = None
     tensor_dir: Optional[str] = None
     sample_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -94,19 +97,11 @@ def training_options(state) -> dict:
     return {"role": "training", "models": models, "max_audio_duration": 240.0}
 
 
-def initialize_training_runtime(state):
-    """Validate exact phase components without loading generation handlers."""
+def load_training_checkpoints(root: Path, existing_fingerprints: Optional[dict[str, str]] = None) -> dict[str, dict[str, Any]]:
     from acestep.api.adapters import checkpoint_fingerprint
-    from acestep.api.model_download import ensure_model_downloaded
-    import torch
-    if not torch.cuda.is_available():
-        raise RuntimeError("Training role requires a CUDA GPU")
-    root = checkpoint_root()
-    state._checkpoint_dir = str(root)
-    state.training_checkpoints = {}
-    state.checkpoint_fingerprints = {}
+    checkpoints: dict[str, dict[str, Any]] = {}
     for model in TRAINING_MODELS:
-        directory = Path(ensure_model_downloaded(model, str(root)))
+        directory = root / model
         if not (directory / "silence_latent.pt").is_file():
             raise RuntimeError(f"Exact model silence_latent.pt is missing: {model}")
         cfg = json.loads((directory / "config.json").read_text())
@@ -115,9 +110,23 @@ def initialize_training_runtime(state):
         timetable = {key: cfg[key] for key in ("timestep_mu", "timestep_sigma", "data_proportion")}
         if any(not math.isfinite(float(x)) for x in timetable.values()):
             raise RuntimeError(f"Nonfinite checkpoint timetable: {model}")
-        fingerprint = checkpoint_fingerprint(directory)
-        state.training_checkpoints[model] = {"fingerprint": fingerprint, "timetable": timetable}
-        state.checkpoint_fingerprints[model] = fingerprint
+        fingerprint = (existing_fingerprints or {}).get(model) or checkpoint_fingerprint(directory)
+        checkpoints[model] = {"fingerprint": fingerprint, "timetable": timetable}
+    return checkpoints
+
+
+def initialize_training_runtime(state):
+    """Validate exact phase components without loading generation handlers."""
+    from acestep.api.model_download import ensure_model_downloaded
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError("Training role requires a CUDA GPU")
+    root = checkpoint_root()
+    state._checkpoint_dir = str(root)
+    for model in TRAINING_MODELS:
+        ensure_model_downloaded(model, str(root))
+    state.training_checkpoints = load_training_checkpoints(root)
+    state.checkpoint_fingerprints = {m: info["fingerprint"] for m, info in state.training_checkpoints.items()}
     for component in ("vae", "Qwen3-Embedding-0.6B", os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-4B")):
         ensure_model_downloaded(component, str(root))
     from acestep.training.path_safety import set_safe_root
