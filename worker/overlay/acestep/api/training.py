@@ -926,25 +926,34 @@ async def execute_training_job(state, store, task_id, request):
         duration = await asyncio.to_thread(decode_audio, source, decoded)
         explicit = dict(request.get("sample_metadata", {}))
         explicit.setdefault("is_instrumental", False)
-        explicit.update(audio_path=str(decoded), filename=decoded.name, duration=duration)
-        samples = [explicit]
+        samples = await asyncio.to_thread(
+            _slice_vocal_chunks,
+            decoded,
+            root / "chunks",
+            duration,
+            explicit,
+            task_id,
+        )
     if samples is not None:
         if not samples:
             raise RuntimeError("Dataset is empty")
-        normalized = []
-        for index, sample in enumerate(samples):
-            source_path = Path(sample["audio_path"])
-            if not source_path.is_file():
-                raise RuntimeError("Dataset source audio is missing")
-            destination = root / f"sample-{index}.wav"
-            duration = await asyncio.to_thread(decode_audio, source_path, destination)
-            normalized.append({**sample, "audio_path": str(destination), "filename": destination.name, "duration": duration})
-        samples = normalized
+        if not request.get("source_audio_url"):
+            normalized = []
+            for index, sample in enumerate(samples):
+                source_path = Path(sample["audio_path"])
+                if not source_path.is_file():
+                    raise RuntimeError("Dataset source audio is missing")
+                destination = root / f"sample-{index}.wav"
+                duration = await asyncio.to_thread(decode_audio, source_path, destination)
+                normalized.append({**sample, "audio_path": str(destination), "filename": destination.name, "duration": duration})
+            samples = normalized
         _progress(store, task_id, stage="labeling", total_steps=len(samples), progress=.05)
         samples = await run_gpu(state, label_samples, state, samples, request["model"], store, task_id)
         _check_cancel(store, task_id)
         dataset = root / "dataset.json"
-        metadata = request.get("dataset_metadata", {"name": task_id, "all_instrumental": False})
+        metadata = dict(request.get("dataset_metadata", {"name": task_id, "all_instrumental": False}))
+        metadata["genre_ratio"] = 0
+        metadata.setdefault("tag_position", "prepend")
         _write_json(dataset, {"metadata": metadata, "samples": samples})
         _check_cancel(store, task_id)
         if operation == "label":
@@ -959,7 +968,7 @@ async def execute_training_job(state, store, task_id, request):
             _check_cancel(store, task_id)
             store.mark_succeeded(task_id, result)
             return
-        from acestep.training_v2.preprocess import preprocess_audio_files
+        from acestep.training.preprocess import preprocess_audio_files
         tensor_dir = root / "tensors"
         # A recovered attempt rebuilds from its admitted audio instead of
         # treating partial or completed tensor files as a completed phase.
@@ -969,7 +978,7 @@ async def execute_training_job(state, store, task_id, request):
         def preprocess():
             _check_cancel(store, task_id)
             result = preprocess_audio_files(audio_dir=None, output_dir=str(tensor_dir), checkpoint_dir=state._checkpoint_dir,
-                variant="xl_turbo" if request["model"].endswith("turbo") else "xl_sft", max_duration=240,
+                variant="xl_sft", max_duration=240,
                 dataset_json=str(dataset), device="cuda", precision="bf16",
                 cancel_check=lambda: _cancelled(store, task_id),
                 progress_callback=lambda current,total,msg: _progress(store, task_id, stage="preprocessing",
@@ -1025,12 +1034,11 @@ def prepare_training_request(state, body: dict, *, adapter_type="lora"):
     payload = req.model_dump()
     payload.update(training_config=config, checkpoint_fingerprint=info["fingerprint"], adapter_type=adapter_type)
     if adapter_type == "lokr":
-        from acestep.training_v2.configs import LoKRConfigV2
+        from acestep.training.engine import AdapterLoKRConfig
         names = {"lokr_linear_dim": "linear_dim", "lokr_linear_alpha": "linear_alpha", "lokr_factor": "factor",
             "lokr_decompose_both": "decompose_both", "lokr_use_tucker": "use_tucker", "lokr_use_scalar": "use_scalar",
             "lokr_weight_decompose": "weight_decompose"}
-        payload["lokr_config"] = LoKRConfigV2(**{names[k]: v for k,v in lokr.items()}).to_dict()
-        payload["lokr_config"].pop("attention_type", None)
+        payload["lokr_config"] = AdapterLoKRConfig(**{names[k]: v for k,v in lokr.items()}).to_dict()
     return payload
 
 
