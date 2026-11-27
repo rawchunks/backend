@@ -64,10 +64,12 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     const original = await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: '1', tx_hash: 'tx', network: 'network', licenses: 10, license_price: 25 });
     await createStem({ ...f.stem, volume: .7, pan: -.4, is_muted: true, waveform_peaks_url: 'peaks.json' });
     await createTake({ ...f.take, provenance: { taskId: 'task', sourceUrl: f.song.url, sourceTakeId: f.take.id, sourceDuration: 120, target: 'stem', targetStemId: f.stem.id, region: { start: 10, end: 20 }, outputDuration: 120, parameters: {} } });
-    const snapshot = { songId: f.song.id, tracks: [
-      { id: f.stem.id, activeTakeId: f.take.id, clips: [{ id: 'clip', url: f.stem.url, startTime: 4, offset: 3, duration: 8 }], fx: { delay: { wet: .2 } }, mixer: { volume: .7, pan: -.4 } },
-      { id: 'keys', pianoRollNotes: [{ id: 'note', pitch: 60, start: 2, duration: 1 }], sequencerVoices: [{ steps: [1, 0] }], strudelCode: 'sound("bd")' },
-    ], activeTakeId: f.take.id, selection: { start: 10, end: 20 }, selected: { [f.stem.id]: f.take.id } };
+    const snapshot = {
+      songId: f.song.id, tracks: [
+        { id: f.stem.id, activeTakeId: f.take.id, clips: [{ id: 'clip', url: f.stem.url, startTime: 4, offset: 3, duration: 8 }], fx: { delay: { wet: .2 } }, mixer: { volume: .7, pan: -.4 } },
+        { id: 'keys', pianoRollNotes: [{ id: 'note', pitch: 60, start: 2, duration: 1 }], sequencerVoices: [{ steps: [1, 0] }], strudelCode: 'sound("bd")' },
+      ], activeTakeId: f.take.id, selection: { start: 10, end: 20 }, selected: { [f.stem.id]: f.take.id }
+    };
     const date = new Date('2026-01-01');
     await createCommit({ id: 'parent', song_id: f.song.id, user_address: f.evm, message: 'First', timeline_snapshot: snapshot, created_at: date });
     await createCommit({ id: 'child', song_id: f.song.id, user_address: f.evm, parent_commit_id: 'parent', message: 'Second', timeline_snapshot: snapshot, created_at: date });
@@ -211,9 +213,9 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await createSong(f.song); await createStem(f.stem);
     await expect(updateStemMixer(f.stem.id, state).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });
   });
-  it('database rejects inverted repaint intervals', async () => {
+  it('database rejects inverted edit intervals', async () => {
     await createSong(f.song); await createStem(f.stem);
-    await expect(createTake({ ...f.take, repainting_start: 20, repainting_end: 10 }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });
+    await expect(createTake({ ...f.take, editing_start: 20, editing_end: 10 }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });
   });
   it('database rejects a nonexistent commit parent', async () => {
     await createSong(f.song);
@@ -243,7 +245,7 @@ describe('generation transaction', () => {
   const initial: any = { ...f.take, task: 'text2music', url: audio };
   it('commits the master and initial take together and replays without resetting edits', async () => {
     await createSong({ ...f.song, url: '' });
-    initial.provenance = { taskId:'generation', sourceUrl:audio, sourceTakeId:null, sourceDuration:30, target:'master', targetStemId:master.id, region:null, outputDuration:30, parameters:{ submitted:{ bpm:100, lyrics:'[Verse]\n[whispered]\nHello' }, resolved:{ bpm:100 } } };
+    initial.provenance = { taskId: 'generation', sourceUrl: audio, sourceTakeId: null, sourceDuration: 30, target: 'master', targetStemId: master.id, region: null, outputDuration: 30, parameters: { submitted: { bpm: 100, lyrics: '[Verse]\n[whispered]\nHello' }, resolved: { bpm: 100 } } };
     await finalizeSong(f.song.id, [{ ...f.song, url: audio }], master, [initial]);
     expect((await listTakesBySong(f.song.id))[0].provenance).toEqual(initial.provenance);
     expect(await getFullSongProject(f.song.id)).toMatchObject({ song: { url: audio }, stems: [{ url: audio }], takes: [{ url: audio, is_active: true }] });

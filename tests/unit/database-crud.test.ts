@@ -18,7 +18,7 @@ const svm = 'So11111111111111111111111111111111111111112';
 const date = new Date('2026-10-08T12:00:00.000Z');
 const song = { id: 'song-1', title: 'Fixture', creator: evm.toLowerCase(), url: 'https://fixture.invalid/song.wav', version: 1, licenses: 0, stream_price: 0.02, license_price: 25, duration: 120, tags: ['fixture'], created_at: date };
 const stem = { id: 'stem-1', song_id: song.id, name: 'vocals', url: song.url, volume: 1, pan: 0, is_muted: false, is_solo: false, created_at: date };
-const take = { id: 'take-1', song_id: song.id, stem_id: stem.id, take_number: 1, model: 'fixture-model', task: 'repaint', url: song.url, is_active: false, seed: '123', created_at: date };
+const take = { id: 'take-1', song_id: song.id, stem_id: stem.id, take_number: 1, model: 'fixture-model', task: 'edit', url: song.url, is_active: false, seed: '123', created_at: date };
 const voice = { id: 'voice-1', name: 'Fixture', creator: evm.toLowerCase(), url: null, sample_url: song.url, status: 'ready', created_at: date };
 const commit = { id: 'commit-1', song_id: song.id, user_address: evm, message: 'Fixture', timeline_snapshot: { tracks: [stem] }, created_at: date };
 function result(table: any, record: Record<string, unknown>) {

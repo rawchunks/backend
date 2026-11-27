@@ -60,7 +60,7 @@ describe('durable schema constraints and indexes', () => {
   );
   it('songs enforce nonnegative finite prices, durations and license counts', () => expect(getTableConfig(songs).checks.length).toBeGreaterThan(0));
   it('stems enforce valid mixer ranges', () => expect(getTableConfig(stems).checks.length).toBeGreaterThan(0));
-  it('takes enforce valid repaint intervals and positive take numbers', () => expect(getTableConfig(takes).checks.length).toBeGreaterThan(0));
+  it('takes enforce valid edit intervals and positive take numbers', () => expect(getTableConfig(takes).checks.length).toBeGreaterThan(0));
   it('voices restrict status to the supported lifecycle values', () => expect(getTableConfig(voices).checks.length).toBeGreaterThan(0));
   it('takes prevent attaching a stem owned by another song through a composite foreign key', () => {
     expect(getTableConfig(takes).foreignKeys.some((key) => key.reference().columns.map((column) => column.name).sort().join(',') === 'song_id,stem_id')).toBe(true);

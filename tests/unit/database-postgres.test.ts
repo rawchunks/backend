@@ -82,7 +82,7 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     await createSong(f.song); await createStem(f.stem); await createTake(f.take);
     await createTake({ ...f.take, url: 'https://fixture.invalid/new.wav', is_active: false, task: 'other' });
     const rows = await listTakesBySong(f.song.id);
-    expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ url: 'https://fixture.invalid/new.wav', is_active: false, task: 'repaint' });
+    expect(rows).toHaveLength(1); expect(rows[0]).toMatchObject({ url: 'https://fixture.invalid/new.wav', is_active: false, task: 'edit' });
   });
   it('normal sequential activation and take deletion affect persistent rows', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake(f.take);

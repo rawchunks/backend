@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isBase, mounted, preview, segments, source, clips, sourceInterval, pending, retained, masterArrangement, isMasterTargetTake, isFullSongRestyleTake } from '../../../app/src/lib/daw/takes.js';
+import { isBase, mounted, preview, segments, source, clips, sourceInterval, pending, retained, masterArrangement, isMasterTargetTake, isFullSongRemixTake } from '../../../app/src/lib/daw/takes.js';
 
 const take = { id: 'take', stem_id: 'vocals', url: 'vocals.wav', is_active: true };
 const tracks = [{ id: 'master', stemId: 'stem-master', clips: [{ url: 'master.wav' }] }, { id: 'vocals', clips: [{ url: 'vocals.wav' }] }];
@@ -9,7 +9,7 @@ describe('editor versions', () => {
     const candidate = {...take,id:'candidate',is_active:false,provenance:{region:{start:5,end:10}}};
     expect(pending(candidate)).toBe(true);
     expect(pending({...candidate,is_active:true})).toBe(false);
-    expect(pending({...candidate,is_active:true,provenance:undefined,repainting_start:5,repainting_end:10})).toBe(false);
+    expect(pending({...candidate,is_active:true,provenance:undefined,editing_start:5,editing_end:10})).toBe(false);
     expect(pending({...candidate,model:'demucs-htdemucs'})).toBe(false);
     expect(pending({...candidate,task:'text2music',is_active:false})).toBe(false);
     expect(pending({...candidate,provenance:{mergedInto:'master'}})).toBe(false);
@@ -36,10 +36,10 @@ describe('editor versions', () => {
     expect(isBase({ ...take, stem_id: 'unloaded', url: 'master.wav' }, tracks, [take])).toBe(false);
   });
   it('previews a compact extracted segment from its source offset', () => {
-    expect(preview({ ...take, repainting_start: 10, repainting_end: 20, provenance: { audioOffset: 0 } })).toEqual({ start: 0, end: 10, timelineStart: 10 });
+    expect(preview({ ...take, editing_start: 10, editing_end: 20, provenance: { audioOffset: 0 } })).toEqual({ start: 0, end: 10, timelineStart: 10 });
   });
   it('previews a section in a full arrangement at its original interval', () => {
-    expect(preview({ ...take, repainting_start: 10, repainting_end: 20 })).toEqual({ start: 10, end: 20, timelineStart: 10 });
+    expect(preview({ ...take, editing_start: 10, editing_end: 20 })).toEqual({ start: 10, end: 20, timelineStart: 10 });
   });
   it('previews a full version without imposing a section boundary', () => {
     expect(preview(take)).toEqual({ start: 0, end: undefined, timelineStart: 0 });
@@ -62,15 +62,17 @@ describe('editor versions', () => {
   it('resolves a candidate to its recorded source rather than its take ID', () => {
     expect(source({ ...take, id: 'candidate' }, tracks)).toBe('vocals');
     expect(source({ ...take, provenance: { target: 'master' } }, tracks)).toBe('master');
-    expect(source({ ...take, stem_id: 'stm-master-1', task: 'repaint' }, [{ id: 'master', clips: [{ url: 'master.wav' }] }])).toBe('master');
+    expect(source({ ...take, stem_id: 'stm-master-1', task: 'edit' }, [{ id: 'master', clips: [{ url: 'master.wav' }] }])).toBe('master');
     expect(source({ ...take, stem_id: 'missing' }, tracks)).toBeNull();
   });
 
-  it('treats a rework take with a master stem_id as a master section candidate rather than a full-song restyle', () => {
-    const rework = { ...take, id: 'rework', stem_id: 'stm-master-1', task: 'repaint', is_active: false, repainting_start: 4, repainting_end: 8, provenance: { target: 'master' as const, region: { start: 4, end: 8 } } };
-    expect(isMasterTargetTake(rework)).toBe(true);
-    expect(isFullSongRestyleTake(rework)).toBe(false);
-    expect(pending(rework)).toBe(true);
+  it('treats an edit take with a master stem_id as a master section candidate rather than a full-song remix', () => {
+    const sectionEdit = { ...take, id: 'edit-1', stem_id: 'stm-master-1', task: 'edit', is_active: false, editing_start: 4, editing_end: 8, provenance: { target: 'master' as const, region: { start: 4, end: 8 } } };
+    expect(isMasterTargetTake(sectionEdit)).toBe(true);
+    expect(isFullSongRemixTake(sectionEdit)).toBe(false);
+    expect(pending(sectionEdit)).toBe(true);
+    const fullRemix = { ...take, id: 'remix-1', stem_id: 'stm-master-1', task: 'remix', is_active: false, provenance: { target: 'master' as const } };
+    expect(isFullSongRemixTake(fullRemix)).toBe(true);
   });
 
   it('resolves edits of a moved take to the recorded source interval', () => {
@@ -86,7 +88,7 @@ describe('editor versions', () => {
     expect(sourceInterval(take,[moved],{start:25,end:45})).toEqual({start:5,end:25});
   });
   it('clips remaining candidate intervals at the matching audio offsets', () => {
-    const candidate = { ...take, repainting_start: 5, repainting_end: 25, provenance: {
+    const candidate = { ...take, editing_start: 5, editing_end: 25, provenance: {
       audioOffset: 0, regions: [{start:5,end:10}, {start:20,end:25}],
     } };
     expect(clips(candidate, 30).map(({startTime, offset, duration}) => ({startTime, offset, duration}))).toEqual([
