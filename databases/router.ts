@@ -271,6 +271,8 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
   };
 }
 
+const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
+
 export const databaseRouter: FastifyPluginAsync = async app => {
   const requireSongReader = async (request: FastifyRequest, id: string) => {
     const song = await getSongById(id);
@@ -291,6 +293,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   });
   app.get('/users', async (request, reply) => {
     try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const { addresses } = request.query as { addresses?: string };
       if (!addresses || typeof addresses !== 'string') return reply.send([]);
       const rawList = Array.from(new Set(addresses.split(',').map(s => s.trim()).filter(Boolean))).slice(0, 100);
@@ -299,6 +302,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   });
   app.get('/user/:address', async (request, reply) => {
     try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const { address: raw } = request.params as { address: string };
       const isAddr = address.safeParse(raw).success;
       if (isAddr) {
@@ -392,6 +396,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         return reply.send(await projectSongs(rows));
       }
       if (query.paginated === 'true' || query.sort || query.genre || query.search || query.sinceMinutes) {
+        reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
         const result = await queryPublicSongs({
           sort: query.sort,
           limit: query.limit,
@@ -404,12 +409,14 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         const items = await projectSongs(result.items);
         return reply.send(query.paginated === 'true' ? { ...result, items } : items);
       }
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const rows = query.limit === undefined && query.offset === undefined ? await listAllSongs() : await listAllSongs(query.limit, query.offset);
       return reply.send(await projectSongs(rows));
     } catch (error) { return failure(request, reply, error, 'Failed to list songs'); }
   });
   app.get('/songs/new', async (request, reply) => {
     try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const query = listQuery.parse(request.query);
       const result = await queryPublicSongs({
         sort: 'new',
@@ -425,6 +432,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   });
   app.get('/songs/popular', async (request, reply) => {
     try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const query = listQuery.parse(request.query);
       const result = await queryPublicSongs({
         sort: 'popular',
@@ -439,6 +447,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   });
   app.get('/market/folds', async (request, reply) => {
     try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       const { limit, windowMinutes } = request.query as { limit?: string; windowMinutes?: string };
       const foldLimit = limit ? Math.min(Math.max(Number(limit) || 50, 4), 100) : 50;
       const winMin = windowMinutes ? Number(windowMinutes) || 60 : 60;
@@ -448,6 +457,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   });
   app.get('/genres/covers', async (request, reply) => {
     try {
+      reply.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
       const { genres } = request.query as { genres?: string | string[] };
       const rawList = Array.isArray(genres)
         ? genres
@@ -721,6 +731,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         return reply.send(await listAlbumsByCreator(creator));
       }
       if (isPub === 'true') {
+        reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
         return reply.send(await listPublicAlbums());
       }
       return reply.send([]);
@@ -843,6 +854,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       if (creator) {
         return reply.send(await getPlaylistsByCreator(creator));
       }
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       return reply.send(await getPublicPlaylists(limit ? Number(limit) : 50, offset ? Number(offset) : 0));
     } catch (error) {
       return failure(request, reply, error, 'Failed to list playlists');
