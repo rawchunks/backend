@@ -194,8 +194,6 @@ const SYNC_VALKEY_BLOB_BYTES = 12 * 1024 * 1024;
 const inFlightUploads = new Map<string, InFlightUpload>();
 const mediaCache = new Map<string, CachedMedia>();
 let mediaCacheBytes = 0;
-
-const inFlightStemBuffers = new Map<string, { buffer: Buffer; contentType: string; uploadPromise: Promise<string>; uploading?: boolean }>();
 const inFlightAudioReads = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
 
 function cacheMediaEntry(destination: string, buffer: Buffer, contentType: string, ttlMs = 180_000): void {
@@ -606,59 +604,29 @@ export async function persistAudioToR2(bucket: R2Bucket, key: string, sourceUrl:
   const backgroundUpload =
     !process.env.VITEST &&
     /^audio\//i.test(contentType) &&
-    ((bucket === 'versions' && cleanKey.startsWith('stems/')) ||
+    ((bucket === 'versions' && (cleanKey.startsWith('stems/') || cleanKey.startsWith('edits/') || cleanKey.startsWith('sections/'))) ||
       (bucket === 'songs' && cleanKey.startsWith('generated/')));
   if (backgroundUpload) {
-    if (hasValkeyConfig()) {
-      void import('../broker/valkey.js')
-        .then(({ valkeyWips }) => valkeyWips.set(`r2:inflight:${destination}`, sourceUrl, 'EX', 180))
-        .catch(() => {});
-    }
-    setImmediate(() => {
-      try {
-        const peaks = extractWavBipolarPeaks(buffer, 512);
-        setInMemoryPeaks(destination, peaks);
-        if (hasValkeyConfig()) {
-          void import('../broker/valkey.js')
-            .then(({ setCachedPeaks }) => setCachedPeaks(`${destination}|512`, peaks))
-            .catch(() => {});
-        }
-      } catch {
-        // Non-WAV or synthetic payloads skip in-memory peak precomputation
-      }
-    });
-    while (inFlightStemBuffers.size >= 16) {
-      const oldest = inFlightStemBuffers.keys().next().value;
-      if (oldest !== undefined) inFlightStemBuffers.delete(oldest);
-    }
-    const entry: { buffer: Buffer; contentType: string; uploadPromise: Promise<string>; uploading?: boolean } = {
-      buffer,
-      contentType,
-      uploadPromise: Promise.resolve(destination),
-      uploading: true,
-    };
-    const uploadPromise = uploadToR2(bucket, key, buffer, contentType).finally(() => {
-      entry.uploading = false;
-      if (hasValkeyConfig()) {
-        void import('../broker/valkey.js')
-          .then(({ valkeyWips }) => valkeyWips.del(`r2:inflight:${destination}`))
-          .catch(() => {});
-      }
-    });
-    entry.uploadPromise = uploadPromise;
-    inFlightStemBuffers.set(destination, entry);
-    setTimeout(() => inFlightStemBuffers.delete(destination), 120_000).unref?.();
-    void uploadPromise.catch((err) => {
-      console.error(`[r2] Background audio upload failed for ${destination}:`, err);
-    });
-    return destination;
+    return stageToR2(bucket, cleanKey, buffer, contentType, { workerSource: sourceUrl });
   }
-  return uploadToR2(bucket, key, buffer, contentType);
+  return uploadToR2(bucket, cleanKey, buffer, contentType);
 }
 
 export async function readFromR2(bucket: R2Bucket, key: string): Promise<{ buffer: Buffer; contentType: string }> {
   const cleanKey = objectKey(key);
-  const url = useAuthenticatedR2Read() ? apiUrl(bucket, cleanKey) : getR2Url(bucket, cleanKey);
+  const destination = getR2Url(bucket, cleanKey);
+  const inFlight = inFlightUploads.get(destination);
+  if (inFlight) return { buffer: inFlight.buffer, contentType: inFlight.contentType };
+  const cached = readMediaCache(destination);
+  if (cached) return cached;
+  if (!process.env.VITEST) {
+    const blob = await readValkeyBlob(destination);
+    if (blob) {
+      cacheMediaEntry(destination, blob.buffer, blob.contentType, 180_000);
+      return blob;
+    }
+  }
+  const url = useAuthenticatedR2Read() ? apiUrl(bucket, cleanKey) : destination;
   const headers: Record<string, string> = useAuthenticatedR2Read()
     ? { Authorization: `Bearer ${cfToken()}` }
     : {};
@@ -670,6 +638,9 @@ export async function readFromR2(bucket: R2Bucket, key: string): Promise<{ buffe
     const buffer = Buffer.from(await res.arrayBuffer());
     if (!buffer.byteLength || buffer.byteLength > MAX_OBJECT_BYTES) {
       throw new Error('Empty or oversized R2 object');
+    }
+    if (!process.env.VITEST) {
+      cacheMediaEntry(destination, buffer, contentType, 600_000);
     }
     return { buffer, contentType };
   });
