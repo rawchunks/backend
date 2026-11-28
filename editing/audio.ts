@@ -85,6 +85,22 @@ export function silentWave(data: Buffer): Buffer {
   return encodeWave(source, samples);
 }
 
+export function insertGapWave(data: Buffer, atSec: number, gapSec: number): Buffer {
+  const source = readWave(data);
+  if (!Number.isFinite(atSec) || !Number.isFinite(gapSec) || atSec < 0 || atSec > source.duration || gapSec <= 0) {
+    throw new Error('Invalid insertion point or gap duration');
+  }
+  const splitFrame = Math.min(source.frames, Math.round(atSec * source.rate));
+  const gapFrames = Math.max(1, Math.round(gapSec * source.rate));
+  const totalFrames = source.frames + gapFrames;
+  const samples = Buffer.alloc(totalFrames * source.frameBytes, source.format === 1 && source.bits === 8 ? 128 : 0);
+  const splitByte = splitFrame * source.frameBytes;
+  const tailTargetByte = (splitFrame + gapFrames) * source.frameBytes;
+  source.samples.copy(samples, 0, 0, splitByte);
+  source.samples.copy(samples, tailTargetByte, splitByte, source.samples.length);
+  return encodeWave(source, samples);
+}
+
 function readSampleValue(wave: Wave, buf: Buffer, frame: number, channel: number): number {
   const bytesPerSample = wave.bits / 8;
   const offset = (frame * wave.channels + channel) * bytesPerSample;
