@@ -344,3 +344,73 @@ export async function analyzeRhythm(
   }
   return result;
 }
+
+/**
+ * Objective Librosa 1.0.1 musical hook / chorus window detector.
+ */
+export async function analyzeHighlight(
+  audioBuffer: Buffer,
+  options: {
+    targetSec?: number;
+    minSec?: number;
+    maxSec?: number;
+    bpm?: number;
+    meter?: number;
+    lyricsCues?: Cue[];
+    peakBins?: number;
+  } = {},
+): Promise<Highlight> {
+  const normalized = {
+    targetSec: options.targetSec ?? 18,
+    minSec: options.minSec ?? 15,
+    maxSec: options.maxSec ?? 20,
+    ...(options.bpm !== undefined && Number.isFinite(options.bpm) ? { bpm: options.bpm } : {}),
+    meter: options.meter && options.meter >= 2 && options.meter <= 7 ? Math.round(options.meter) : 4,
+    ...(options.lyricsCues?.length ? { lyricsCues: options.lyricsCues } : {}),
+    peakBins: options.peakBins ?? 64,
+  };
+  const key = analysisCacheKey('highlight', audioBuffer, normalized);
+  return cached<Highlight>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if ((process.env.ANALYZE_API_URL || '').trim()) {
+      return callRemote<Highlight>('/highlight', audioBuffer, normalized);
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-highlight-'));
+    const filePath = join(dir, 'audio.wav');
+    try {
+      await writeFile(filePath, audioBuffer);
+      return await localWorker.request<Highlight>({ mode: 'highlight', path: filePath, ...normalized });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}
+
+/**
+ * Snap a timestamp to the nearest bar boundary (within tolerance) or beat boundary.
+ */
+export function snapToGrid(t: number, bars: Bar[], beats: Beat[], durationSec: number): number {
+  if (t <= 0.15) return 0;
+  if (durationSec - t <= 0.15) return round3(durationSec);
+
+  let bestBar = -1;
+  let bestBarDist = Infinity;
+  for (const b of bars) {
+    const d = Math.abs(b.startSec - t);
+    if (d < bestBarDist) {
+      bestBarDist = d;
+      bestBar = b.startSec;
+    }
+  }
+  if (bestBar >= 0 && bestBarDist <= 0.65) return round3(bestBar);
+
+  let bestBeat = t;
+  let bestBeatDist = Infinity;
+  for (const bt of beats) {
+    const d = Math.abs(bt.t - t);
+    if (d < bestBeatDist) {
+      bestBeatDist = d;
+      bestBeat = bt.t;
+    }
+  }
+  return round3(clamp(bestBeat, 0, durationSec));
+}
