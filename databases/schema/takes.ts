@@ -36,6 +36,7 @@ export interface TakeProvenance {
   layerName?: string;
   region: { start: number; end: number } | null;
   outputDuration: number | null;
+  workerSpliced?: boolean;
   audioOffset?: number;
   regions?: { start: number; end: number }[];
   mergedInto?: string;

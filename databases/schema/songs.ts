@@ -6,6 +6,17 @@ export type Modes = {
   mainnet?: string;
 };
 
+export interface Snippet {
+  url: string;
+  video?: string;
+  image?: string;
+  start: number;
+  end: number;
+  duration: number;
+  peaks: number[];
+  source: string;
+}
+
 export const songs = pgTable('songs', {
   id: text('id').primaryKey(),
   title: text('title').notNull(),
@@ -29,6 +40,7 @@ export const songs = pgTable('songs', {
   metadata_cid: text('metadata_cid'), // IPFS Pinata CID for immutable decentralized metadata
   image: text('image'), // Album or song cover art URL / Data URL
   video: text('video'), // Persisted silent background video URL (R2)
+  snippet: jsonb('snippet').$type<Snippet | null>(), // Smart 15-20s public extract metadata (R2 MP3/MP4/JPG + peaks)
   album_id: text('album_id'), // Associated album ID
   public: boolean('public').default(false).notNull(),
   testnet: text('testnet'),
