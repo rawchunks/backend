@@ -4,6 +4,19 @@ import { takes, type Take, type NewTake } from './schema/takes.js';
 import { songs } from './schema/songs.js';
 import { stems, type NewStem } from './schema/stems.js';
 import { commits, type NewCommit } from './schema/commits.js';
+import { enqueueSnippet } from '../broker/valkey.js';
+import { cached, cacheDel } from './cache.js';
+
+const TAKES_L2_TTL = 120;
+const TAKES_L1_TTL_MS = 15_000;
+
+export function takesCacheKey(songId: string): string {
+  return `takes:song:${songId}`;
+}
+
+export async function invalidateTakesCache(songId: string): Promise<void> {
+  await cacheDel(takesCacheKey(songId));
+}
 
 export async function createTake(takeData: NewTake): Promise<Take> {
   const insert = songDb
@@ -31,11 +44,14 @@ export async function createTake(takeData: NewTake): Promise<Take> {
     ]))[3]
     : await insert;
   if (!result[0]) throw new Error('Take ID belongs to another song or stem');
+  await invalidateTakesCache(takeData.song_id);
   return result[0];
 }
 
 export async function listTakesBySong(songId: string): Promise<Take[]> {
-  return await songDb.select().from(takes).where(eq(takes.song_id, songId));
+  return cached(takesCacheKey(songId), TAKES_L2_TTL, TAKES_L1_TTL_MS, () =>
+    songDb.select().from(takes).where(eq(takes.song_id, songId))
+  );
 }
 
 export async function getTakeById(id: string): Promise<Take | null> {
@@ -75,6 +91,10 @@ export async function activateTake(songId: string, stemId: string | null, takeId
     if (merge.master) statements.push(songDb.update(songs).set({ url: sql`(select url from takes where id = ${takeId} and song_id = ${songId})`, ...(merge.duration === undefined ? {} : { duration: merge.duration }) }).where(eq(songs.id, songId)));
     statements.push(songDb.insert(commits).values(merge.commit));
     await songDb.batch(statements as [any, ...any[]]);
+    await cacheDel(takesCacheKey(songId), `stems:song:${songId}`);
+    if (merge.master) {
+      void enqueueSnippet(songId, { priority: 'urgent', force: true }).catch(() => { });
+    }
     return;
   }
   const target = and(eq(takes.song_id, songId), eq(takes.id, takeId), stemId === null ? undefined : eq(takes.stem_id, stemId));
@@ -89,6 +109,7 @@ export async function activateTake(songId: string, stemId: string | null, takeId
     )`)),
     songDb.update(takes).set({ is_active: true }).where(target),
   ]);
+  await invalidateTakesCache(songId);
 }
 
 function takeScope(songId: string, stemId: string | null) {
@@ -97,7 +118,9 @@ function takeScope(songId: string, stemId: string | null) {
 }
 
 export async function deleteTake(id: string, songId?: string, inactiveOnly = false): Promise<boolean> {
-  const result = await songDb.delete(takes).where(and(eq(takes.id, id), songId === undefined ? undefined : eq(takes.song_id, songId), inactiveOnly ? eq(takes.is_active, false) : undefined)).returning({ id: takes.id });
+  const result = await songDb.delete(takes).where(and(eq(takes.id, id), songId === undefined ? undefined : eq(takes.song_id, songId), inactiveOnly ? eq(takes.is_active, false) : undefined)).returning({ id: takes.id, song_id: takes.song_id });
+  const targetSong = songId ?? result[0]?.song_id;
+  if (targetSong) await invalidateTakesCache(targetSong);
   return result.length > 0;
 }
 
@@ -109,5 +132,6 @@ export async function updateTakeLyrics(id: string, songId: string, lyrics: strin
       ...(provenance !== undefined ? { provenance } : {}),
     })
     .where(and(eq(takes.id, id), eq(takes.song_id, songId)));
+  await invalidateTakesCache(songId);
 }
 
