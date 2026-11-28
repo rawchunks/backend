@@ -64,6 +64,8 @@ export interface WalletPair {
   banner?: string | null;
   socials?: SocialLinkRecord[];
   guidesSeen?: string[];
+  isAdmin?: boolean;
+  isWriter?: boolean;
 }
 
 export interface UserConsentRecord {
@@ -164,7 +166,9 @@ function ensureWalletPairsColumns(): Promise<void> {
     walletPairsColumnsEnsured = userSql`
       ALTER TABLE public.wallet_pairs
       ADD COLUMN IF NOT EXISTS banner TEXT,
-      ADD COLUMN IF NOT EXISTS socials JSONB DEFAULT '[]'::jsonb NOT NULL
+      ADD COLUMN IF NOT EXISTS socials JSONB DEFAULT '[]'::jsonb NOT NULL,
+      ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT FALSE NOT NULL,
+      ADD COLUMN IF NOT EXISTS is_writer BOOLEAN DEFAULT FALSE NOT NULL
     `
       .then(() => undefined)
       .catch(() => {
@@ -197,6 +201,8 @@ function pairFromRow(row: any): WalletPair | null {
     guidesSeen: Array.isArray(row.guides_seen)
       ? row.guides_seen.filter((item: unknown): item is string => typeof item === 'string')
       : [],
+    isAdmin: Boolean(row.is_admin),
+    isWriter: Boolean(row.is_writer),
   };
 }
 
@@ -993,4 +999,59 @@ export async function toggleCreatorFollow(
   ]);
 
   return getCreatorFollowStats(canonicalCreator, canonicalFollower);
+}
+
+export async function listRoleMembers(search?: string): Promise<WalletPair[]> {
+  await ensureWalletPairsColumns();
+  const clean = search?.trim();
+  const rows = clean
+    ? await userSql`
+        SELECT * FROM public.wallet_pairs
+        WHERE LOWER(COALESCE(nickname, '')) LIKE ${`%${clean.toLowerCase()}%`}
+           OR LOWER(COALESCE(evm_address, '')) LIKE ${`%${clean.toLowerCase()}%`}
+           OR COALESCE(svm_address, '') LIKE ${`%${clean}%`}
+        ORDER BY is_admin DESC, is_writer DESC, created_at ASC
+        LIMIT 30
+      `
+    : await userSql`
+        SELECT * FROM public.wallet_pairs
+        WHERE is_admin = true OR is_writer = true
+        ORDER BY is_admin DESC, is_writer DESC, LOWER(COALESCE(nickname, '')) ASC
+      `;
+  const out: WalletPair[] = [];
+  for (const row of rows) {
+    const pair = pairFromRow(row);
+    if (pair) out.push(pair);
+  }
+  return out;
+}
+
+export async function setWalletRoles(
+  identifier: string,
+  roles: { isAdmin?: boolean; isWriter?: boolean },
+): Promise<WalletPair> {
+  await ensureWalletPairsColumns();
+  const target = await getWalletPairByAddressOrNickname(identifier);
+  if (!target) {
+    throw new RequestError('Account not found', 404);
+  }
+  const nextAdmin = roles.isAdmin !== undefined ? Boolean(roles.isAdmin) : Boolean(target.isAdmin);
+  const nextWriter = roles.isWriter !== undefined ? Boolean(roles.isWriter) : Boolean(target.isWriter);
+  const rows = target.evmAddress
+    ? await userSql`
+        UPDATE public.wallet_pairs
+        SET is_admin = ${nextAdmin}, is_writer = ${nextWriter}
+        WHERE evm_address = ${target.evmAddress}
+        RETURNING *
+      `
+    : await userSql`
+        UPDATE public.wallet_pairs
+        SET is_admin = ${nextAdmin}, is_writer = ${nextWriter}
+        WHERE svm_address = ${target.svmAddress}
+        RETURNING *
+      `;
+  const updated = pairFromRow(rows[0]);
+  if (!updated) throw new RequestError('Failed to update roles', 500);
+  await cachePair(updated);
+  return updated;
 }

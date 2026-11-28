@@ -21,11 +21,13 @@ export async function runMigrations() {
       bio TEXT,
       banner TEXT,
       socials JSONB DEFAULT '[]'::jsonb NOT NULL,
-      guides_seen JSONB DEFAULT '[]'::jsonb NOT NULL
+      guides_seen JSONB DEFAULT '[]'::jsonb NOT NULL,
+      is_admin BOOLEAN DEFAULT FALSE NOT NULL,
+      is_writer BOOLEAN DEFAULT FALSE NOT NULL
     );
   `;
   await userSql`DROP TABLE IF EXISTS public.users;`;
-  await userSql`ALTER TABLE public.wallet_pairs ADD COLUMN IF NOT EXISTS nickname TEXT, ADD COLUMN IF NOT EXISTS avatar TEXT, ADD COLUMN IF NOT EXISTS bio TEXT, ADD COLUMN IF NOT EXISTS banner TEXT, ADD COLUMN IF NOT EXISTS socials JSONB DEFAULT '[]'::jsonb NOT NULL, ADD COLUMN IF NOT EXISTS guides_seen JSONB DEFAULT '[]'::jsonb NOT NULL;`;
+  await userSql`ALTER TABLE public.wallet_pairs ADD COLUMN IF NOT EXISTS nickname TEXT, ADD COLUMN IF NOT EXISTS avatar TEXT, ADD COLUMN IF NOT EXISTS bio TEXT, ADD COLUMN IF NOT EXISTS banner TEXT, ADD COLUMN IF NOT EXISTS socials JSONB DEFAULT '[]'::jsonb NOT NULL, ADD COLUMN IF NOT EXISTS guides_seen JSONB DEFAULT '[]'::jsonb NOT NULL, ADD COLUMN IF NOT EXISTS is_admin BOOLEAN DEFAULT FALSE NOT NULL, ADD COLUMN IF NOT EXISTS is_writer BOOLEAN DEFAULT FALSE NOT NULL;`;
   await userSql`UPDATE public.wallet_pairs SET svm_address = NULL WHERE svm_address LIKE 'svm_pending_%';`;
   await userSql`
     DO $$ BEGIN
@@ -67,7 +69,31 @@ export async function runMigrations() {
   `;
   await userSql`CREATE INDEX IF NOT EXISTS follows_creator_idx ON follows (creator_address, created_at DESC);`;
   await userSql`CREATE INDEX IF NOT EXISTS follows_follower_idx ON follows (follower_address, created_at DESC);`;
-  console.log('✓ User database schema verified (wallet_pairs, follows).');
+  await userSql`
+    CREATE TABLE IF NOT EXISTS public.blog_posts (
+      id TEXT PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      tldr TEXT DEFAULT '' NOT NULL,
+      body TEXT DEFAULT '' NOT NULL,
+      cover TEXT,
+      cover_alt TEXT,
+      tags JSONB DEFAULT '[]'::jsonb NOT NULL,
+      featured BOOLEAN DEFAULT FALSE NOT NULL,
+      track TEXT,
+      faqs JSONB DEFAULT '[]'::jsonb NOT NULL,
+      canonical TEXT,
+      status TEXT DEFAULT 'draft' NOT NULL CHECK (status IN ('draft', 'published')),
+      author_address TEXT NOT NULL,
+      published_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+    );
+  `;
+  await userSql`CREATE INDEX IF NOT EXISTS blog_posts_status_published_idx ON public.blog_posts (status, published_at DESC NULLS LAST);`;
+  await userSql`CREATE INDEX IF NOT EXISTS blog_posts_author_idx ON public.blog_posts (author_address);`;
+  console.log('✓ User database schema verified (wallet_pairs, follows, blog_posts).');
 
   // 2. Song Database Migrations
   console.log('Migrating Song Database (songs, stems, takes, commits)...');
@@ -110,6 +136,7 @@ export async function runMigrations() {
       metadata_cid TEXT,
       image TEXT,
       video TEXT,
+      snippet JSONB,
       album_id TEXT REFERENCES albums(id) ON DELETE SET NULL,
       public BOOLEAN DEFAULT FALSE NOT NULL,
       testnet TEXT,
@@ -357,6 +384,7 @@ export async function runMigrations() {
   // Repair older installations as well as new CREATE TABLE definitions.
   await songSql`ALTER TABLE songs ALTER COLUMN duration DROP NOT NULL, ALTER COLUMN duration DROP DEFAULT;`;
   await songSql`ALTER TABLE songs ADD COLUMN IF NOT EXISTS video TEXT;`;
+  await songSql`ALTER TABLE songs ADD COLUMN IF NOT EXISTS snippet JSONB;`;
   await songSql`ALTER TABLE voices ADD COLUMN IF NOT EXISTS sample_url TEXT, ADD COLUMN IF NOT EXISTS hash TEXT, ADD COLUMN IF NOT EXISTS source_song_id TEXT, ADD COLUMN IF NOT EXISTS canonical_id TEXT, ADD COLUMN IF NOT EXISTS task_id TEXT, ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb NOT NULL, ADD COLUMN IF NOT EXISTS training_group TEXT, ADD COLUMN IF NOT EXISTS error TEXT;`;
   await songSql`
     DO $$ BEGIN
@@ -428,6 +456,7 @@ export async function runMigrations() {
   await songSql`CREATE INDEX IF NOT EXISTS songs_public_plays_idx ON songs (plays DESC, created_at DESC) WHERE public = true;`;
   await songSql`CREATE INDEX IF NOT EXISTS songs_testnet_public_idx ON songs (testnet, created_at DESC) WHERE public = true AND testnet IS NOT NULL;`;
   await songSql`CREATE INDEX IF NOT EXISTS songs_mainnet_public_idx ON songs (mainnet, created_at DESC) WHERE public = true AND mainnet IS NOT NULL;`;
+  await songSql`CREATE INDEX IF NOT EXISTS songs_snippet_pending_idx ON songs (created_at DESC) WHERE public = true AND url <> '' AND snippet IS NULL;`;
   await songSql`CREATE INDEX IF NOT EXISTS playlists_creator_created_idx ON playlists (creator, created_at DESC);`;
   await songSql`CREATE INDEX IF NOT EXISTS playlists_public_created_idx ON playlists (created_at DESC) WHERE public = true;`;
   await songSql`CREATE INDEX IF NOT EXISTS playlists_public_plays_idx ON playlists (plays DESC, created_at DESC) WHERE public = true;`;
