@@ -1,6 +1,7 @@
 import * as dotenv from 'dotenv';
 import { resolve } from 'path';
 import { isIP } from 'node:net';
+import type { FastifyReply, FastifyRequest } from 'fastify';
 import { extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
 
 dotenv.config({ path: resolve(process.cwd(), '.env') });
@@ -102,27 +103,12 @@ export async function uploadToR2(
   }
   if (lastError) throw lastError;
   const destination = `${bucketDomain(bucket)}/${encodedKey(cleanKey)}`;
-  if (!process.env.VITEST && (bucket === 'versions' || bucket === 'songs') && /^audio\//i.test(contentType)) {
+  if (!process.env.VITEST && (bucket === 'versions' || bucket === 'songs')) {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    try {
-      const peaks = extractWavBipolarPeaks(buf, 512);
-      setInMemoryPeaks(destination, peaks);
-      if (hasValkeyConfig()) {
-        void import('../broker/valkey.js')
-          .then(({ setCachedPeaks }) => setCachedPeaks(`${destination}|512`, peaks))
-          .catch(() => {});
-      }
-    } catch {
-      // Non-WAV or synthetic payloads skip in-memory peak precomputation
+    if (/^audio\//i.test(contentType)) {
+      cacheWavPeaks(destination, buf);
     }
-    if (!inFlightStemBuffers.has(destination)) {
-      while (inFlightStemBuffers.size >= 16) {
-        const oldest = inFlightStemBuffers.keys().next().value;
-        if (oldest !== undefined) inFlightStemBuffers.delete(oldest);
-      }
-      inFlightStemBuffers.set(destination, { buffer: buf, contentType, uploadPromise: Promise.resolve(destination) });
-      setTimeout(() => inFlightStemBuffers.delete(destination), 60_000).unref?.();
-    }
+    cacheMediaEntry(destination, buf, contentType, 180_000);
   }
   return destination;
 }
@@ -186,8 +172,85 @@ function sourceLocation(sourceUrl: string): { url: URL; workerOrigin: string } {
   return { url, workerOrigin: workerOrigins.has(url.origin) ? url.origin : worker.origin };
 }
 
+interface InFlightUpload {
+  buffer: Buffer;
+  contentType: string;
+  uploadPromise: Promise<string>;
+  uploading: boolean;
+}
+
+interface CachedMedia {
+  buffer: Buffer;
+  contentType: string;
+  expiresAt: number;
+}
+
+const MAX_MEDIA_CACHE_BYTES = 256 * 1024 * 1024;
+const MAX_MEDIA_CACHE_ENTRIES = 128;
+const MAX_MEDIA_CACHE_ITEM_BYTES = 48 * 1024 * 1024;
+const MAX_VALKEY_BLOB_BYTES = 48 * 1024 * 1024;
+const SYNC_VALKEY_BLOB_BYTES = 12 * 1024 * 1024;
+
+const inFlightUploads = new Map<string, InFlightUpload>();
+const mediaCache = new Map<string, CachedMedia>();
+let mediaCacheBytes = 0;
+
 const inFlightStemBuffers = new Map<string, { buffer: Buffer; contentType: string; uploadPromise: Promise<string>; uploading?: boolean }>();
 const inFlightAudioReads = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
+
+function cacheMediaEntry(destination: string, buffer: Buffer, contentType: string, ttlMs = 180_000): void {
+  if (process.env.VITEST || !destination || !buffer.byteLength || buffer.byteLength > MAX_MEDIA_CACHE_ITEM_BYTES) return;
+  const existing = mediaCache.get(destination);
+  if (existing) {
+    mediaCacheBytes -= existing.buffer.byteLength;
+    mediaCache.delete(destination);
+  }
+  const now = Date.now();
+  while (
+    mediaCache.size >= MAX_MEDIA_CACHE_ENTRIES ||
+    (mediaCacheBytes + buffer.byteLength > MAX_MEDIA_CACHE_BYTES && mediaCache.size > 0)
+  ) {
+    const oldestKey = mediaCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = mediaCache.get(oldestKey);
+    mediaCache.delete(oldestKey);
+    if (oldest) mediaCacheBytes -= oldest.buffer.byteLength;
+  }
+  mediaCache.set(destination, { buffer, contentType, expiresAt: now + ttlMs });
+  mediaCacheBytes += buffer.byteLength;
+}
+
+function readMediaCache(destination: string): { buffer: Buffer; contentType: string } | null {
+  const entry = mediaCache.get(destination);
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    mediaCache.delete(destination);
+    mediaCacheBytes -= entry.buffer.byteLength;
+    return null;
+  }
+  // Refresh LRU order
+  mediaCache.delete(destination);
+  mediaCache.set(destination, entry);
+  return { buffer: entry.buffer, contentType: entry.contentType };
+}
+
+function cacheWavPeaks(destination: string, buf: Buffer): void {
+  try {
+    const peaks = extractWavBipolarPeaks(buf, 512);
+    setInMemoryPeaks(destination, peaks);
+    setInMemoryPeaks(`${destination}|512`, peaks);
+    if (hasValkeyConfig()) {
+      void import('../broker/valkey.js')
+        .then(({ setCachedPeaks }) => Promise.all([
+          setCachedPeaks(`${destination}|512`, peaks),
+          setCachedPeaks(destination, peaks),
+        ]))
+        .catch(() => {});
+    }
+  } catch {
+    // Non-WAV or synthetic payloads skip peak precomputation
+  }
+}
 
 function hasValkeyConfig(): boolean {
   const uri =
