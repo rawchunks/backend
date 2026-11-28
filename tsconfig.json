@@ -18,6 +18,7 @@
     "databases/**/*",
     "generation/**/*",
     "editing/**/*",
+    "snippets/**/*",
     "index.ts"
   ],
   "exclude": [
