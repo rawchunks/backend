@@ -531,3 +531,32 @@ export async function enqueueSnippet(
   );
   return added === 1;
 }
+
+export async function dequeueSnippet(): Promise<{ songId: string; tier: 'urgent' | 'backfill'; force: boolean } | null> {
+  const popped = (await valkey.eval(
+    dequeueScribeScript,
+    2,
+    SNIPPET_URGENT_KEY,
+    SNIPPET_BACKFILL_KEY
+  )) as [string, 'urgent' | 'backfill'] | null;
+  if (!popped || !Array.isArray(popped) || typeof popped[0] !== 'string') return null;
+  const [songId, tier] = popped;
+  const force = (await valkey.get(`snippet:force:${songId}`).catch(() => null)) === '1';
+  return { songId, tier, force };
+}
+
+export async function finishSnippet(songId: string): Promise<void> {
+  assertId(songId);
+  await valkey
+    .eval(finishScribeScript, 2, SNIPPET_SET_KEY, `snippet:force:${songId}`, songId)
+    .catch(() => { });
+}
+
+export async function isSnippetPending(songId: string): Promise<boolean> {
+  assertId(songId);
+  const [queued, locked] = await Promise.all([
+    valkey.sismember(SNIPPET_SET_KEY, songId).catch(() => 0),
+    valkey.exists(`lock:snippet:${songId}`).catch(() => 0),
+  ]);
+  return queued === 1 || locked === 1;
+}
