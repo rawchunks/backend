@@ -1,4 +1,4 @@
-import { valkeyCache } from '../broker/valkey.js';
+import { valkeyCache, publishCacheInvalidation, subscribeCacheInvalidation } from '../broker/valkey.js';
 
 interface L1Entry<T = unknown> {
   value: T;
@@ -8,9 +8,21 @@ interface L1Entry<T = unknown> {
 const MAX_L1_ENTRIES = 10_000;
 const l1 = new Map<string, L1Entry>();
 const inflight = new Map<string, Promise<unknown>>();
+let evictionSubscribed = false;
 
 function isCacheEnabled(): boolean {
   return !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+}
+
+function ensureEvictionSubscription(): void {
+  if (evictionSubscribed || !isCacheEnabled() || typeof subscribeCacheInvalidation !== 'function') return;
+  evictionSubscribed = true;
+  void subscribeCacheInvalidation(
+    (keys) => l1Del(...keys),
+    () => l1.clear(),
+  ).catch(() => {
+    evictionSubscribed = false;
+  });
 }
 
 export function l1Get<T>(key: string): T | undefined {
@@ -41,6 +53,7 @@ export function l1Del(...keys: string[]): void {
 
 export async function cacheGet<T>(key: string, l1TtlMs = 30_000): Promise<T | undefined> {
   if (!isCacheEnabled()) return undefined;
+  ensureEvictionSubscription();
   const hit = l1Get<T>(key);
   if (hit !== undefined) return hit;
   try {
@@ -90,6 +103,7 @@ export async function cacheSet<T>(
   l1TtlMs = Math.min(l2TtlSeconds * 1000, 60_000),
 ): Promise<void> {
   if (!isCacheEnabled()) return;
+  ensureEvictionSubscription();
   l1Set(key, value, l1TtlMs);
   try {
     await valkeyCache.set(key, JSON.stringify(value), 'EX', Math.max(1, Math.floor(l2TtlSeconds)));
@@ -107,6 +121,11 @@ export async function cacheDel(...keys: string[]): Promise<void> {
     await valkeyCache.del(...valid);
   } catch {
     // Non-fatal L2 delete failure
+  }
+  if (typeof publishCacheInvalidation === 'function') {
+    void publishCacheInvalidation(valid).catch(() => {
+      // Non-fatal cross-pod eviction notice failure
+    });
   }
 }
 
