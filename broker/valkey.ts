@@ -52,7 +52,7 @@ const cacheUri = !isTestValkey
   : uri;
 export const valkeyCache = cacheUri !== uri
   ? new Redis(cacheUri, {
-    maxRetriesPerRequest: 2, connectTimeout: 5000, commandTimeout: 3000, keepAlive: 30000,
+    maxRetriesPerRequest: 2, connectTimeout: 5000, commandTimeout: 5000, keepAlive: 30000,
     retryStrategy: times => Math.min(times * 100, 3000),
     tls: cacheUri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
   })
@@ -348,6 +348,38 @@ export async function subscribeVoice(voiceId: string, message: (value: string) =
 export async function publishVoice(voiceId: string): Promise<void> {
   assertId(voiceId);
   await valkey.publish(`voice:events:${voiceId}`, JSON.stringify({ voice_id: voiceId }));
+}
+const CACHE_EVICT_CHANNEL = 'cache:evict';
+const CACHE_POD_ID = randomUUID();
+export async function subscribeCacheInvalidation(
+  onKeys: (keys: string[]) => void,
+  onReconnect: () => void,
+): Promise<() => Promise<void>> {
+  return subscribeChannel(
+    CACHE_EVICT_CHANNEL,
+    (value) => {
+      if (value === 'reconnected') {
+        onReconnect();
+        return;
+      }
+      try {
+        const parsed = JSON.parse(value) as { pod?: string; keys?: unknown };
+        if (parsed.pod === CACHE_POD_ID || !Array.isArray(parsed.keys)) return;
+        const keys = parsed.keys.filter((k): k is string => typeof k === 'string' && k.length > 0);
+        if (keys.length) onKeys(keys);
+      } catch {
+        // Ignore malformed eviction notices
+      }
+    },
+    () => {
+      // Errors trigger reconnect -> full L1 clear on 'ready'
+    },
+  );
+}
+export async function publishCacheInvalidation(keys: string[]): Promise<void> {
+  const valid = keys.filter((k) => typeof k === 'string' && k.length > 0);
+  if (!valid.length) return;
+  await valkey.publish(CACHE_EVICT_CHANNEL, JSON.stringify({ pod: CACHE_POD_ID, keys: valid }));
 }
 export async function closeSubscriptions(): Promise<void> {
   for (const observers of subscriptions.values()) for (const observer of observers) observer.error(new Error('Server is shutting down'));
