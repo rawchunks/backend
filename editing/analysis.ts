@@ -293,3 +293,54 @@ async function callRemote<T>(endpoint: '/rhythm' | '/highlight', audioBuffer: Bu
   }
   return (await response.json()) as T;
 }
+
+function analysisCacheKey(kind: 'rhythm' | 'highlight', audioBuffer: Buffer, options: Record<string, unknown>): string {
+  const audioHash = createHash('sha256').update(audioBuffer).digest('hex');
+  const optsHash = createHash('sha256').update(JSON.stringify(options)).digest('hex').slice(0, 16);
+  return `analysis:${kind}:${audioHash}:${optsHash}`;
+}
+
+function rhythmUrlCacheKey(canonicalUrl: string): string {
+  return `analysis:rhythm:url:${canonicalUrl}`;
+}
+
+/**
+ * Non-blocking cache-only rhythm lookup (<2 ms) for dispatchEditTask hot path.
+ * Never downloads audio or invokes librosa synchronously.
+ */
+export async function peekCachedRhythm(canonicalUrl: string): Promise<Rhythm | null> {
+  if (!canonicalUrl) return null;
+  const hit = await cacheGet<Rhythm>(rhythmUrlCacheKey(canonicalUrl), ANALYSIS_L1_TTL_MS);
+  return hit ?? null;
+}
+
+/**
+ * Objective Librosa 1.0.1 musical analysis (beats, bars, spectral features, chroma, key, onsets, segments).
+ */
+export async function analyzeRhythm(
+  audioBuffer: Buffer,
+  options: { bpm?: number; meter?: number; cacheUrl?: string } = {},
+): Promise<Rhythm> {
+  const normalized = {
+    ...(options.bpm !== undefined && Number.isFinite(options.bpm) ? { bpm: options.bpm } : {}),
+    meter: options.meter && options.meter >= 2 && options.meter <= 7 ? Math.round(options.meter) : 4,
+  };
+  const key = analysisCacheKey('rhythm', audioBuffer, normalized);
+  const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if ((process.env.ANALYZE_API_URL || '').trim()) {
+      return callRemote<Rhythm>('/rhythm', audioBuffer, normalized);
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-librosa-'));
+    const filePath = join(dir, 'audio.wav');
+    try {
+      await writeFile(filePath, audioBuffer);
+      return await localWorker.request<Rhythm>({ path: filePath, ...normalized });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+  if (options.cacheUrl) {
+    void cacheSet(rhythmUrlCacheKey(options.cacheUrl), result, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS).catch(() => {});
+  }
+  return result;
+}
