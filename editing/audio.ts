@@ -197,6 +197,121 @@ export async function decodeWave(data: Buffer): Promise<Buffer> {
   try { readWave(data); return data; } catch { return transcode(data); }
 }
 
+function measureWaveRmsAndPeak(
+  wave: Wave,
+  region?: { start: number; end: number }
+): { rms: number; peak: number } {
+  if (wave.frames <= 0 || wave.channels <= 0) return { rms: 0, peak: 0 };
+  const startFrame = region
+    ? Math.max(0, Math.min(wave.frames, Math.floor(Math.max(0, region.start) * wave.rate)))
+    : 0;
+  const endFrame = region
+    ? Math.max(startFrame, Math.min(wave.frames, Math.ceil(Math.max(0, region.end) * wave.rate)))
+    : wave.frames;
+  const span = endFrame - startFrame;
+  if (span <= 0) return { rms: 0, peak: 0 };
+  const stride = Math.max(1, Math.floor(span / 48000));
+  const gate = 0.00316; // -50 dBFS noise floor gate so silence does not skew RMS down
+  let sumSq = 0;
+  let activeCount = 0;
+  let peak = 0;
+  for (let frame = startFrame; frame < endFrame; frame += stride) {
+    for (let ch = 0; ch < wave.channels; ch++) {
+      const a = Math.abs(readSampleValue(wave, wave.samples, frame, ch));
+      if (a > peak) peak = a;
+      if (a >= gate) {
+        sumSq += a * a;
+        activeCount++;
+      }
+    }
+  }
+  return {
+    rms: activeCount > 0 ? Math.sqrt(sumSq / activeCount) : 0,
+    peak,
+  };
+}
+
+export interface LoudnessMatchOptions {
+  genRegion?: { start: number; end: number };
+  refRegion?: { start: number; end: number };
+  applyRegion?: { start: number; end: number };
+  rampSec?: number;
+  targetRatio?: number;
+  maxGain?: number;
+  minGain?: number;
+}
+
+/**
+ * Matches noise-gated RMS loudness of a generated WAV buffer against a reference WAV buffer,
+ * applying smooth raised-cosine boundary ramps when scoped to a region and transparent
+ * soft-knee true-peak protection (-1.0 dBFS knee, -0.26 dBFS ceiling).
+ */
+export function matchLoudness(
+  generatedData: Buffer,
+  referenceData: Buffer,
+  options: LoudnessMatchOptions = {}
+): Buffer {
+  const gen = readWave(generatedData);
+  const ref = readWave(referenceData);
+  const genStats = measureWaveRmsAndPeak(gen, options.genRegion);
+  if (genStats.rms <= 0.003) return generatedData;
+
+  let refStats = measureWaveRmsAndPeak(ref, options.refRegion);
+  if (refStats.rms <= 0.003 && options.refRegion) {
+    refStats = measureWaveRmsAndPeak(ref);
+  }
+  if (refStats.rms <= 0.003) return generatedData;
+
+  const targetRatio = options.targetRatio ?? 1.0;
+  const minGain = options.minGain ?? 0.5;
+  const maxGain = options.maxGain ?? 4.0;
+  const rawGain = (refStats.rms * targetRatio) / genStats.rms;
+  const gain = Math.max(minGain, Math.min(maxGain, rawGain));
+  if (Math.abs(gain - 1.0) < 0.03) return generatedData;
+
+  const outSamples = Buffer.from(gen.samples);
+  const startFrame = options.applyRegion
+    ? Math.max(0, Math.min(gen.frames, Math.floor(Math.max(0, options.applyRegion.start) * gen.rate)))
+    : 0;
+  const endFrame = options.applyRegion
+    ? Math.max(startFrame, Math.min(gen.frames, Math.ceil(Math.max(0, options.applyRegion.end) * gen.rate)))
+    : gen.frames;
+  const span = endFrame - startFrame;
+  const rampSec = options.applyRegion ? (options.rampSec ?? 0.025) : 0;
+  const rampFrames =
+    gen.rate >= 1000 && rampSec > 0 && span > 0
+      ? Math.min(Math.round(rampSec * gen.rate), Math.floor(span / 4))
+      : 0;
+  const leftRamp = startFrame > 0 ? rampFrames : 0;
+  const rightRamp = endFrame < gen.frames ? rampFrames : 0;
+
+  const knee = 0.891;    // -1.0 dBFS
+  const ceiling = 0.97;  // -0.26 dBFS
+  const headroom = ceiling - knee;
+
+  for (let frame = startFrame; frame < endFrame; frame++) {
+    let effGain = gain;
+    const fromStart = frame - startFrame;
+    const fromEnd = endFrame - 1 - frame;
+    if (leftRamp > 0 && fromStart < leftRamp) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (fromStart + 1)) / (leftRamp + 1)));
+      effGain = 1 + (gain - 1) * alpha;
+    } else if (rightRamp > 0 && fromEnd < rightRamp) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (fromEnd + 1)) / (rightRamp + 1)));
+      effGain = 1 + (gain - 1) * alpha;
+    }
+    for (let ch = 0; ch < gen.channels; ch++) {
+      let val = readSampleValue(gen, gen.samples, frame, ch) * effGain;
+      const absVal = Math.abs(val);
+      if (absVal > knee) {
+        val = Math.sign(val) * (knee + headroom * Math.tanh((absVal - knee) / headroom));
+      }
+      writeSampleValue(gen, outSamples, frame, ch, val);
+    }
+  }
+  return encodeWave(gen, outSamples);
+}
+
 export async function composeEdit(sourceData: Buffer, generatedData: Buffer, region: { start: number; end: number }, offset = region.start, floating = false): Promise<Buffer> {
   let sourceDataWave = await decodeWave(sourceData), source = readWave(sourceDataWave);
   if (floating && (source.format !== 3 || source.bits !== 32)) {
