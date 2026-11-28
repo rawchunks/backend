@@ -506,3 +506,28 @@ export async function isScribePending(songId: string): Promise<boolean> {
   ]);
   return queued === 1 || locked === 1;
 }
+
+const SNIPPET_URGENT_KEY = 'queue:snippet:urgent';
+const SNIPPET_BACKFILL_KEY = 'queue:snippet:backfill';
+const SNIPPET_SET_KEY = 'queue:snippet:set';
+
+export async function enqueueSnippet(
+  songId: string,
+  options?: { priority?: 'urgent' | 'backfill'; force?: boolean }
+): Promise<boolean> {
+  assertId(songId);
+  const priority = options?.priority ?? 'urgent';
+  const force = options?.force ? '1' : '0';
+  const added = await valkey.eval(
+    enqueueScribeScript,
+    4,
+    SNIPPET_URGENT_KEY,
+    SNIPPET_BACKFILL_KEY,
+    SNIPPET_SET_KEY,
+    `snippet:force:${songId}`,
+    songId,
+    priority,
+    force
+  );
+  return added === 1;
+}
