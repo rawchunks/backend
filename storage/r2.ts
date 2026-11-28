@@ -268,7 +268,7 @@ function useAuthenticatedR2Read(): boolean {
 
 export async function waitForInFlightAudio(url: string): Promise<void> {
   if (typeof url !== 'string' || !url) return;
-  const local = inFlightStemBuffers.get(url);
+  const local = inFlightUploads.get(url);
   if (local) {
     await local.uploadPromise.catch(() => {});
   }
@@ -276,7 +276,74 @@ export async function waitForInFlightAudio(url: string): Promise<void> {
 
 export function isInFlightAudio(url: string): boolean {
   if (typeof url !== 'string' || !url) return false;
-  return Boolean(inFlightStemBuffers.get(url)?.uploading);
+  return Boolean(inFlightUploads.get(url)?.uploading);
+}
+
+export function playableUrl(
+  destination: string,
+  routePrefix: string,
+  inFlight?: ReadonlySet<string>,
+): string {
+  if (typeof destination !== 'string' || !destination) return destination;
+  const apiBaseUrl = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
+  if (!apiBaseUrl || (!isInFlightAudio(destination) && !inFlight?.has(destination))) return destination;
+  const parsed = parseR2Url(destination);
+  if (!parsed) return destination;
+  return `${apiBaseUrl}${routePrefix.replace(/\/+$/, '')}/${encodedKey(parsed.key)}`;
+}
+
+export async function filterInFlightUrls(urls: Iterable<string | null | undefined>): Promise<Set<string>> {
+  const active = new Set<string>();
+  const apiBaseUrl = (process.env.API_BASE_URL || '').trim();
+  if (!apiBaseUrl) return active;
+  const remote: string[] = [];
+  const seen = new Set<string>();
+  for (const url of urls) {
+    if (typeof url !== 'string' || !url || seen.has(url)) continue;
+    seen.add(url);
+    if (isInFlightAudio(url)) {
+      active.add(url);
+    } else if (parseR2Url(url)) {
+      remote.push(url);
+    }
+  }
+  if (remote.length > 0 && hasValkeyConfig()) {
+    try {
+      const { valkeyWips } = await import('../broker/valkey.js');
+      const flags = await valkeyWips.mget(...remote.map((u) => `r2:uploading:${u}`));
+      for (let i = 0; i < remote.length; i++) {
+        if (flags[i]) active.add(remote[i]);
+      }
+    } catch {
+      // Non-fatal cross-replica check
+    }
+  }
+  return active;
+}
+
+async function readValkeyBlob(destination: string): Promise<{ buffer: Buffer; contentType: string } | null> {
+  if (!hasValkeyConfig()) return null;
+  try {
+    const { valkeyCache } = await import('../broker/valkey.js');
+    const blobKey = `r2:blob:${destination}`;
+    const ctKey = `r2:blob:ct:${destination}`;
+    const pendingKey = `r2:blob:pending:${destination}`;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const [buffer, ct] = await Promise.all([
+        valkeyCache.getBuffer(blobKey),
+        valkeyCache.get(ctKey),
+      ]);
+      if (buffer && buffer.byteLength > 0) {
+        return { buffer, contentType: ct || 'application/octet-stream' };
+      }
+      const pending = await valkeyCache.exists(pendingKey);
+      if (!pending) return null;
+      await new Promise((r) => setTimeout(r, 75));
+    }
+  } catch {
+    // Non-fatal L2 blob miss
+  }
+  return null;
 }
 
 export async function resolveInFlightAudio(destination: string): Promise<{ buffer: Buffer; contentType: string } | null> {
