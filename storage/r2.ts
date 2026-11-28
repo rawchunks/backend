@@ -409,14 +409,21 @@ export async function serveMedia(
 }
 
 export async function readAudio(sourceUrl: string, fallbackContentType = 'audio/wav'): Promise<{ buffer: Buffer; contentType: string }> {
-  const inFlight = inFlightStemBuffers.get(sourceUrl);
+  const inFlight = inFlightUploads.get(sourceUrl);
   if (inFlight) return { buffer: inFlight.buffer, contentType: inFlight.contentType };
+  const cached = readMediaCache(sourceUrl);
+  if (cached) return cached;
   const readKey = `${sourceUrl}|${fallbackContentType}`;
   const activeRead = inFlightAudioReads.get(readKey);
   if (activeRead) return activeRead;
   const promise = (async (): Promise<{ buffer: Buffer; contentType: string }> => {
     const owned = parseR2Url(sourceUrl);
     if (owned && hasValkeyConfig()) {
+      const blob = await readValkeyBlob(sourceUrl);
+      if (blob) {
+        cacheMediaEntry(sourceUrl, blob.buffer, blob.contentType, 120_000);
+        return blob;
+      }
       try {
         const { valkeyWips } = await import('../broker/valkey.js');
         const workerSource = await valkeyWips.get(`r2:inflight:${sourceUrl}`);
@@ -468,13 +475,8 @@ export async function readAudio(sourceUrl: string, fallbackContentType = 'audio/
         } else { const chunk = new Uint8Array(await res.arrayBuffer()); size = chunk.byteLength; chunks.push(chunk); }
         if (!size || size > MAX_OBJECT_BYTES) throw new Error('Empty or oversized source audio');
         const fetched = { buffer: Buffer.concat(chunks), contentType };
-        if (!process.env.VITEST && owned && !inFlightStemBuffers.has(sourceUrl)) {
-          while (inFlightStemBuffers.size >= 16) {
-            const oldest = inFlightStemBuffers.keys().next().value;
-            if (oldest !== undefined) inFlightStemBuffers.delete(oldest);
-          }
-          inFlightStemBuffers.set(sourceUrl, { ...fetched, uploadPromise: Promise.resolve(sourceUrl) });
-          setTimeout(() => inFlightStemBuffers.delete(sourceUrl), 60_000).unref?.();
+        if (!process.env.VITEST && owned) {
+          cacheMediaEntry(sourceUrl, fetched.buffer, fetched.contentType, 180_000);
         }
         return fetched;
       });
@@ -485,6 +487,114 @@ export async function readAudio(sourceUrl: string, fallbackContentType = 'audio/
   });
   inFlightAudioReads.set(readKey, promise);
   return promise;
+}
+
+export async function stageToR2(
+  bucket: R2Bucket,
+  key: string,
+  data: Buffer | Uint8Array,
+  contentType = 'audio/wav',
+  options: { cacheControl?: string; workerSource?: string } = {},
+): Promise<string> {
+  const cleanKey = objectKey(key);
+  if (!(data instanceof Uint8Array) || !data.byteLength || data.byteLength > MAX_OBJECT_BYTES) {
+    throw new Error('Invalid or oversized R2 upload body');
+  }
+  if (typeof contentType !== 'string' || !/^[\w!#$&^.+-]+\/[\w!#$&^.+-]+(?:\s*;[^\r\n]*)?$/.test(contentType)) {
+    throw new Error('Invalid upload content type');
+  }
+  if (process.env.VITEST) {
+    return uploadToR2(bucket, cleanKey, data, contentType, options.cacheControl);
+  }
+  const destination = getR2Url(bucket, cleanKey);
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+
+  if (/^audio\//i.test(contentType)) {
+    cacheWavPeaks(destination, buf);
+  }
+
+  const entry: InFlightUpload = {
+    buffer: buf,
+    contentType,
+    uploadPromise: Promise.resolve(destination),
+    uploading: true,
+  };
+  inFlightUploads.set(destination, entry);
+
+  const blobKey = `r2:blob:${destination}`;
+  const ctKey = `r2:blob:ct:${destination}`;
+  const pendingKey = `r2:blob:pending:${destination}`;
+  const inflightKey = `r2:inflight:${destination}`;
+  const uploadingKey = `r2:uploading:${destination}`;
+
+  if (hasValkeyConfig()) {
+    const markUploading = import('../broker/valkey.js')
+      .then(({ valkeyWips }) => valkeyWips.set(uploadingKey, '1', 'EX', 120))
+      .catch(() => {});
+    if (options.workerSource) {
+      await Promise.all([
+        markUploading,
+        import('../broker/valkey.js')
+          .then(({ valkeyWips }) => valkeyWips.set(inflightKey, options.workerSource!, 'EX', 180))
+          .catch(() => {}),
+      ]);
+    } else if (buf.byteLength <= MAX_VALKEY_BLOB_BYTES) {
+      const writeBlob = async () => {
+        const { valkeyCache } = await import('../broker/valkey.js');
+        await valkeyCache
+          .pipeline()
+          .set(blobKey, buf, 'EX', 90)
+          .set(ctKey, contentType, 'EX', 90)
+          .del(pendingKey)
+          .exec();
+      };
+      if (buf.byteLength <= SYNC_VALKEY_BLOB_BYTES) {
+        await Promise.all([markUploading, writeBlob().catch(() => {})]);
+      } else {
+        await Promise.all([
+          markUploading,
+          import('../broker/valkey.js')
+            .then(({ valkeyCache }) => valkeyCache.set(pendingKey, '1', 'EX', 30))
+            .catch(() => {}),
+        ]);
+        void writeBlob()
+          .catch(async () => {
+            await import('../broker/valkey.js')
+              .then(({ valkeyCache }) => valkeyCache.del(pendingKey))
+              .catch(() => {});
+          });
+      }
+    } else {
+      await markUploading;
+    }
+  }
+
+  const uploadPromise = uploadToR2(bucket, cleanKey, buf, contentType, options.cacheControl).finally(() => {
+    entry.uploading = false;
+    cacheMediaEntry(destination, buf, contentType, 180_000);
+    setTimeout(() => {
+      if (inFlightUploads.get(destination) === entry) {
+        inFlightUploads.delete(destination);
+      }
+    }, 120_000).unref?.();
+    if (hasValkeyConfig()) {
+      void import('../broker/valkey.js')
+        .then(({ valkeyWips, valkeyCache }) =>
+          Promise.all([
+            options.workerSource
+              ? valkeyWips.del(inflightKey, uploadingKey)
+              : valkeyWips.del(uploadingKey),
+            valkeyCache.del(blobKey, ctKey, pendingKey),
+          ])
+        )
+        .catch(() => {});
+    }
+  });
+  entry.uploadPromise = uploadPromise;
+  void uploadPromise.catch((err) => {
+    console.error(`[r2] Background media upload failed for ${destination}:`, err);
+  });
+  return destination;
 }
 
 export async function persistAudioToR2(bucket: R2Bucket, key: string, sourceUrl: string, fallbackContentType = 'audio/wav'): Promise<string> {
