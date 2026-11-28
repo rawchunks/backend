@@ -653,12 +653,24 @@ export async function preserveLicensedRemixesBeforeDelete(id: string, licensees?
 }
 
 export async function deleteSong(id: string, licensees?: string[]): Promise<boolean> {
+  const existing = await getSongById(id);
   if (licensees !== undefined) {
     await preserveLicensedRemixesBeforeDelete(id, licensees);
   }
   const result = await songDb.delete(songs).where(eq(songs.id, id)).returning({ id: songs.id });
   if (result.length > 0) {
-    await Promise.all([cacheDel(`songs:id:${id}`), invalidateMarketSongCache()]);
+    if (existing?.snippet) {
+      const assets = [existing.snippet.url, existing.snippet.video, existing.snippet.image].filter(
+        (u): u is string => typeof u === 'string' && u.length > 0,
+      );
+      for (const assetUrl of assets) {
+        const parsed = parseR2Url(assetUrl);
+        if (parsed && parsed.key.startsWith(`snippets/${id}/`)) {
+          void deleteFromR2(parsed.bucket, parsed.key).catch(() => { });
+        }
+      }
+    }
+    await Promise.all([cacheDel(`songs:id:${id}`), cacheDel(`snippet:card:${id}`), invalidateMarketSongCache()]);
   }
   return result.length > 0;
 }
@@ -1013,10 +1025,12 @@ export async function getFullSongProject(id: string): Promise<{
 export async function countUntitledSongsByCreator(creator: string): Promise<number> {
   const addresses = await resolveIdentityAddresses(creator);
   const result = await songDb
-    .select({ count: sql<number>`count(*)::int` })
+    .select({
+      highest: sql<number>`coalesce(max(coalesce((substring(${songs.title} from '^Untitled #([0-9]+)(?: \\(#[0-9]+\\))?$'))::int, 1)), 0)::int`,
+    })
     .from(songs)
-    .where(and(inArray(songs.creator, addresses), sql`${songs.title} ~* '^Untitled( #[0-9]+)?$'`));
-  return result[0]?.count ?? 0;
+    .where(and(inArray(songs.creator, addresses), sql`${songs.title} ~* '^Untitled( #[0-9]+)?( \\(#[0-9]+\\))?$'`));
+  return result[0]?.highest ?? 0;
 }
 
 
@@ -1036,29 +1050,6 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
     songDb.update(songs).set({ url: outputs[0].url, duration: outputs[0].duration })
       .where(and(eq(songs.id, songId), pending)),
   ];
-  for (const output of outputs.slice(1)) {
-    const partitioned = partitionSongTags({
-      genres: output.genres,
-      production: output.production,
-      mood: output.mood,
-      vocal: output.vocal,
-      tags: output.tags,
-    });
-    const isRemix = Boolean(output.is_remix ?? (output.source && output.source !== songId));
-    statements.push(songDb.execute(sql`
-      insert into songs (id, title, version, source, is_remix, creator, url, licenses, stream_price, license_price, duration, tags, genres, production, mood, vocal, image, album_id)
-      select ${output.id}, ${output.title}, ${output.version ?? 1}, ${output.source ?? null}, ${isRemix}, ${output.creator}, ${output.url},
-        ${isRemix ? 0 : output.licenses ?? 0}, ${output.stream_price ?? .02}, ${isRemix ? 0 : output.license_price ?? 25},
-        ${output.duration ?? null},
-        ${JSON.stringify(partitioned.genres)}::jsonb,
-        ${JSON.stringify(partitioned.genres)}::jsonb,
-        ${JSON.stringify(partitioned.production)}::jsonb,
-        ${JSON.stringify(partitioned.mood)}::jsonb,
-        ${JSON.stringify(partitioned.vocal)}::jsonb,
-        ${output.image ?? null}, ${output.album_id ?? null}
-      where ${pending} on conflict (id) do nothing
-    `));
-  }
   statements.push(songDb.execute(sql`
     insert into stems (id, song_id, name, url, waveform_peaks_url, volume, pan, is_muted, is_solo)
     select ${master.id}, ${songId}, ${master.name}, ${master.url}, ${master.waveform_peaks_url ?? null},
@@ -1072,6 +1063,7 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
     where ${pending} on conflict (id) do nothing
   `));
   await songDb.batch(statements as [any, ...any[]]);
+  await cacheDel(`stems:song:${songId}`, `takes:song:${songId}`);
 }
 
 const COMMENTS_CACHE_TTL_SEC = 180;
