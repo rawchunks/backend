@@ -182,3 +182,114 @@ class LibrosaWorker {
     });
   }
 }
+
+const localWorker = new LibrosaWorker();
+
+export function compactWaveForAnalysis(audioBuffer: Buffer): Buffer {
+  // Librosa always decodes at 22,050 Hz mono; downmixing/resampling large PCM WAVs keeps even 600s tracks < 27 MiB (Cloud Run HTTP/1.1 cap is 32 MiB).
+  if (audioBuffer.length < 44 || audioBuffer.toString('ascii', 0, 4) !== 'RIFF' || audioBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+    return audioBuffer;
+  }
+  try {
+    const w = readWave(audioBuffer);
+    const targetRate = Math.min(w.rate, 22050);
+    if (w.channels === 1 && w.bits === 16 && w.format === 1 && w.rate <= targetRate) return audioBuffer;
+    const outFrames = Math.max(1, Math.round((w.frames * targetRate) / w.rate));
+    const pcm = Buffer.alloc(outFrames * 2);
+    const bytesPerSample = w.bits / 8;
+    const scale = w.format === 1 && w.bits > 8 ? 1 / (2 ** (w.bits - 1)) : 1;
+    const readMono = (frame: number): number => {
+      const f = frame < 0 ? 0 : frame >= w.frames ? w.frames - 1 : frame;
+      let sum = 0;
+      const base = f * w.frameBytes;
+      for (let ch = 0; ch < w.channels; ch++) {
+        const off = base + ch * bytesPerSample;
+        if (w.format === 3) {
+          sum += w.bits === 64 ? w.samples.readDoubleLE(off) : w.samples.readFloatLE(off);
+        } else if (w.bits === 8) {
+          sum += (w.samples[off] - 128) / 128;
+        } else {
+          sum += w.samples.readIntLE(off, bytesPerSample) * scale;
+        }
+      }
+      return sum / w.channels;
+    };
+    const ratio = w.rate / targetRate;
+    const halfTaps = 8;
+    const taps = halfTaps * 2 + 1;
+    const phases = 64;
+    const fc = Math.min(0.45, 0.45 / ratio);
+    const kernel = new Float64Array(phases * taps);
+    for (let p = 0; p < phases; p++) {
+      const frac = p / (phases - 1);
+      let sum = 0;
+      const base = p * taps;
+      for (let k = -halfTaps; k <= halfTaps; k++) {
+        const d = k - frac;
+        const u = (k + halfTaps - frac) / (taps - 1);
+        const win = u >= 0 && u <= 1
+          ? 0.42 - 0.5 * Math.cos(2 * Math.PI * u) + 0.08 * Math.cos(4 * Math.PI * u)
+          : 0;
+        const x = 2 * fc * d;
+        const sinc = Math.abs(x) < 1e-8 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+        const weight = sinc * win;
+        kernel[base + k + halfTaps] = weight;
+        sum += weight;
+      }
+      if (sum !== 0) {
+        for (let idx = 0; idx < taps; idx++) kernel[base + idx] /= sum;
+      }
+    }
+    for (let i = 0; i < outFrames; i++) {
+      const pos = i * ratio;
+      const f0 = Math.floor(pos);
+      const frac = pos - f0;
+      const phaseBase = Math.round(frac * (phases - 1)) * taps;
+      let s = 0;
+      for (let k = -halfTaps; k <= halfTaps; k++) {
+        s += readMono(f0 + k) * kernel[phaseBase + k + halfTaps];
+      }
+      const clamped = s < -1 ? -1 : s > 1 ? 1 : s;
+      pcm.writeInt16LE(Math.round(clamped * 32767), i * 2);
+    }
+    const header = Buffer.alloc(44);
+    header.write('RIFF', 0);
+    header.writeUInt32LE(36 + pcm.length, 4);
+    header.write('WAVE', 8);
+    header.write('fmt ', 12);
+    header.writeUInt32LE(16, 16);
+    header.writeUInt16LE(1, 20);
+    header.writeUInt16LE(1, 22);
+    header.writeUInt32LE(targetRate, 24);
+    header.writeUInt32LE(targetRate * 2, 28);
+    header.writeUInt16LE(2, 32);
+    header.writeUInt16LE(16, 34);
+    header.write('data', 36);
+    header.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([header, pcm]);
+  } catch {
+    return audioBuffer;
+  }
+}
+
+async function callRemote<T>(endpoint: '/rhythm' | '/highlight', audioBuffer: Buffer, options: Record<string, unknown>): Promise<T> {
+  const baseUrl = (process.env.ANALYZE_API_URL || '').trim().replace(/\/+$/, '');
+  const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
+  const payload = compactWaveForAnalysis(audioBuffer);
+  const headers: Record<string, string> = {
+    'content-type': 'application/octet-stream',
+    'x-analyze-options': Buffer.from(JSON.stringify(options), 'utf8').toString('base64'),
+  };
+  if (apiKey) headers.authorization = `Bearer ${apiKey}`;
+  const response = await fetch(`${baseUrl}${endpoint}`, {
+    method: 'POST',
+    headers,
+    body: new Uint8Array(payload),
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => response.statusText);
+    throw new Error(`Analyze service ${endpoint} failed (${response.status}): ${detail}`);
+  }
+  return (await response.json()) as T;
+}
