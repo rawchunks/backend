@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { parseR2Url, readFromR2, uploadToR2 } from '../../storage/r2.js';
+import { parseR2Url, readFromR2, stageToR2 } from '../../storage/r2.js';
 import { CancelledError, withAbort, type Asset, type Frame } from './state.js';
 
 export const IMAGE_MODEL = 'gemini-nano-banana-2.1';
@@ -88,7 +88,7 @@ export async function normalizeAndStoreUpload(
     const normalized = await readFile(outPath);
     const id = randomUUID();
     const key = `videos/wip/${songId}/${folder}/${id}.jpg`;
-    const url = await uploadToR2('versions', key, normalized, 'image/jpeg', 'public, max-age=86400');
+    const url = await stageToR2('versions', key, normalized, 'image/jpeg', { cacheControl: 'public, max-age=86400' });
     return { url, key };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -217,7 +217,7 @@ export async function generateFrame(opts: GenerateFrameOptions): Promise<Frame> 
   const id = randomUUID();
   const folder = opts.folder ?? 'frames';
   const key = `videos/wip/${opts.songId}/${folder}/${id}.jpg`;
-  const url = await uploadToR2('versions', key, buf, extracted.mimeType, 'public, max-age=86400');
+  const url = await stageToR2('versions', key, buf, extracted.mimeType, { cacheControl: 'public, max-age=86400' });
 
   return {
     url,

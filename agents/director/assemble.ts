@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache, getSongById, updateSong } from '../../databases/songs.js';
-import { deleteFromR2, parseR2Url, readAudio, readFromR2, uploadToR2 } from '../../storage/r2.js';
+import { deleteFromR2, parseR2Url, readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
 import {
   CancelledError,
   FPS,
@@ -891,7 +891,7 @@ export async function assemblePreview(
     const mp4 = await readFile(outPath);
     const rev = (wip.previewRev || 0) + 1;
     const previewKey = `videos/wip/${wip.songId}/preview-${rev}-${randomUUID().slice(0, 8)}.mp4`;
-    const previewUrl = await uploadToR2('versions', previewKey, mp4, 'video/mp4', 'public, max-age=86400');
+    const previewUrl = await stageToR2('versions', previewKey, mp4, 'video/mp4', { cacheControl: 'public, max-age=86400' });
 
     if (wip.previewKey && wip.previewKey !== previewKey) {
       void deleteFromR2('versions', wip.previewKey).catch(() => {});
