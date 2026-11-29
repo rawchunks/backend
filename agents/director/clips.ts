@@ -2124,7 +2124,7 @@ export async function renderBatch(opts: {
           jobId: opId,
           shot: sh,
           quality: opts.quality,
-          asyncCritic: isSingleShotRequest,
+          asyncCritic: true,
           bibleLook: opts.bibleLook,
           assets: getAssets(),
           getAssets,
@@ -2140,7 +2140,20 @@ export async function renderBatch(opts: {
           signal,
           onFrameSynced: opts.onFrameSynced,
           onRepairTake: opts.onRepairTake,
-          onReviewReady: opts.onReviewReady,
+          onReviewReady: async (reviewedShot, takeId, fullReview) => {
+            await opts.onReviewReady?.(reviewedShot, takeId, fullReview);
+            if (!isSingleShotRequest && shouldEscalateBatchRepair(fullReview)) {
+              const prevPos = sec ? sec.shots.findIndex((s) => s.id === sh.id) : -1;
+              repairQueue.push({
+                shot: sh,
+                prevInGroup: prevPos > 0 && sec ? sec.shots[prevPos - 1] : null,
+                isCarried: Boolean(sh.chainedFromPrev),
+                prevScore: reviewQualityScore(fullReview),
+                prevReview: fullReview,
+              });
+            }
+          },
+          onGateBPromise: !isSingleShotRequest ? (p) => pendingGateB.push(p) : undefined,
         });
         if (signal.aborted) {
           cancelled = true;
@@ -2321,7 +2334,7 @@ export async function renderBatch(opts: {
             const review = gateA.review;
             const takeId = `take-${randomUUID().slice(0, 8)}`;
             const clipKey = `videos/wip/${opts.songId}/shots/${sh.id}-${takeId.slice(-8)}.mp4`;
-            const clipUrl = await uploadToR2('versions', clipKey, ev.mp4, 'video/mp4', 'public, max-age=86400');
+            const clipUrl = await stageToR2('versions', clipKey, ev.mp4, 'video/mp4', { cacheControl: 'public, max-age=86400' });
             const trimInSec = isCarried ? 0 : review.alignedTrimSec;
             const take: Take = {
               id: takeId,
