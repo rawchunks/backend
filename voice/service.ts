@@ -47,7 +47,7 @@ export interface TrainingItem {
 }
 interface TrainingWorker {
   trainingOptions(): Promise<{ models: TrainingModel[] }>;
-  train(payload: { model: string; source_audio_url: string; sample_metadata: Record<string, unknown>; training_config: Record<string, unknown>; checkpoint_fingerprint: string }, options: { idempotencyKey: string }): Promise<{ task_id: string; status?: string }>;
+  train(payload: { model: string; source_audio_url: string; mix_audio_url?: string; sample_metadata: Record<string, unknown>; training_config: Record<string, unknown>; checkpoint_fingerprint: string }, options: { idempotencyKey: string }): Promise<{ task_id: string; status?: string }>;
   queryTraining(taskIds: string[]): Promise<{ results: Record<string, TrainingItem> }>;
   trainingArtifact(taskId: string, filename: string): Promise<Buffer>;
   separate: typeof client.separate;
@@ -69,7 +69,8 @@ export interface CloneFromSongParams { songId: string; name?: string; creator: s
 export interface CloneFromAudioParams { audioBuffer: Buffer; fileName: string; mimeType: string; name?: string; creator: string; }
 export interface ResolvedVoice {
   voiceId: string; canonicalId: string; trainingGroup: string; mode: VoiceMode; sampleUrl?: string;
-  artifactUrl?: string; artifactDigest?: string; checkpointFingerprint?: string; adapterId?: string; provenance: Record<string, unknown>;
+  artifactUrl?: string; artifactDigest?: string; checkpointFingerprint?: string; adapterId?: string;
+  adapterModel?: string; triggerTag?: string; provenance: Record<string, unknown>;
 }
 
 export class VoiceService {
@@ -217,9 +218,37 @@ export class VoiceService {
       if (!text(voice.sample_url)) throw new RequestError('Voice reference is not ready', 409);
       return { ...base, sampleUrl: voice.sample_url };
     }
-    const adapter = this.selectedAdapters(original, await this.d.store.listAdaptersByGroup(voice.training_group)).find(a => a.model === model && a.status === 'ready' && text(a.artifact_url) && digest(a.artifact_digest));
+    const adapterCandidates = this.selectedAdapters(original, await this.d.store.listAdaptersByGroup(voice.training_group))
+      .filter(a => a.status === 'ready' && text(a.artifact_url) && digest(a.artifact_digest));
+    const adapter = adapterCandidates.find(a => a.model === model)
+      ?? (model === 'acestep-v15-xl-base' ? adapterCandidates.find(a => a.model === VOICE_MODELS.sft) : undefined);
     if (!adapter) throw new RequestError(`Trained voice for ${model} is not ready`, 409);
-    return { ...base, artifactUrl: adapter.artifact_url!, artifactDigest: adapter.artifact_digest!, checkpointFingerprint: adapter.checkpoint_fingerprint, adapterId: adapter.id, provenance: { ...base.provenance, adapter_id: adapter.id, model, checkpoint_fingerprint: adapter.checkpoint_fingerprint, settings_digest: adapter.settings_digest, artifact_url: adapter.artifact_url, artifact_digest: adapter.artifact_digest } };
+    const sampleMeta = object(adapter.settings?.sample_metadata) ? adapter.settings.sample_metadata : undefined;
+    const triggerTag = text(adapter.metrics?.trigger_tag)
+      ? adapter.metrics.trigger_tag.trim()
+      : text(sampleMeta?.custom_tag)
+        ? sampleMeta.custom_tag.trim()
+        : undefined;
+    return {
+      ...base,
+      artifactUrl: adapter.artifact_url!,
+      artifactDigest: adapter.artifact_digest!,
+      checkpointFingerprint: adapter.checkpoint_fingerprint,
+      adapterId: adapter.id,
+      adapterModel: adapter.model,
+      ...(triggerTag ? { triggerTag } : {}),
+      provenance: {
+        ...base.provenance,
+        adapter_id: adapter.id,
+        model,
+        adapter_model: adapter.model,
+        checkpoint_fingerprint: adapter.checkpoint_fingerprint,
+        settings_digest: adapter.settings_digest,
+        artifact_url: adapter.artifact_url,
+        artifact_digest: adapter.artifact_digest,
+        ...(triggerTag ? { trigger_tag: triggerTag } : {}),
+      },
+    };
   }
   private async extract(voice: Voice, lease: () => Promise<void>) {
     if (!voice.task_id || !text(voice.metadata.source_url)) throw new ArtifactError('Extraction receipt has no source or task identifier');
@@ -273,7 +302,8 @@ export class VoiceService {
       if (!config || !text(config.checkpoint_fingerprint) || !object(config.training_config)) throw new ArtifactError(`Training options missing ${model}`);
       const recipe = { sample_hash: voice.hash, sample_metadata: trainingMetadata(voice.metadata), training_config: config.training_config };
       const settingsDigest = hash(stable(recipe));
-      const settings = { ...recipe, source_audio_url: voice.sample_url };
+      const mixAudioUrl = text(voice.metadata.source_url) ? voice.metadata.source_url : undefined;
+      const settings = { ...recipe, source_audio_url: voice.sample_url, ...(mixAudioUrl ? { mix_audio_url: mixAudioUrl } : {}) };
       const identity = hash(`${voice.training_group}:${model}:${config.checkpoint_fingerprint}:${settingsDigest}`);
       await lease();
       const adapter = await this.d.store.createVoiceAdapter({ id: `va-${identity}`, training_group: voice.training_group, model, checkpoint_fingerprint: config.checkpoint_fingerprint, settings, settings_digest: settingsDigest, task_id: `voice-train-${identity}`, status: 'queued', metrics: {} });
