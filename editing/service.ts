@@ -1203,7 +1203,12 @@ export class Service {
       getTaskContext<any>(key),
     ]);
     if (fastContext?.done || (fastStems.length && !fastContext)) {
-      return { stems: fastStems, takes: fastTakes, commits: fastCommits };
+      const inFlight = await filterInFlightUrls([...fastStems.map((s) => s.url), ...fastTakes.map((t) => t.url)]);
+      return {
+        stems: fastStems.map((s) => presentItem(s, inFlight)),
+        takes: fastTakes.map((t) => presentItem(t, inFlight)),
+        commits: fastCommits,
+      };
     }
 
     return withJobLock(`song:${songId}`, async (assertLease) => {
@@ -1213,9 +1218,16 @@ export class Service {
         listCommitsBySong(songId),
         getTaskContext<any>(key),
       ]);
-      if (context?.done || (stems.length && !context)) return { stems, takes, commits };
+      if (context?.done || (stems.length && !context)) {
+        const inFlight = await filterInFlightUrls([...stems.map((s) => s.url), ...takes.map((t) => t.url)]);
+        return {
+          stems: stems.map((s) => presentItem(s, inFlight)),
+          takes: takes.map((t) => presentItem(t, inFlight)),
+          commits,
+        };
+      }
       const song = await getSongById(songId);
-      if (!song?.url) return { stems, takes, commits };
+      if (!song?.url) return { stems: stems.map((s) => presentItem(s)), takes: takes.map((t) => presentItem(t)), commits };
       const ctx = context ?? {};
       const save = async () => { await guarded(assertLease, () => setTaskContext(key, ctx)); };
       await save();
@@ -1229,7 +1241,14 @@ export class Service {
         ctx.commit = commits.find((commit) => commit.id === `commit-init-${songId}`) ?? await guarded(assertLease, () => createCommit({ id: `commit-init-${songId}`, song_id: songId, user_address: song.creator, parent_commit_id: commits[0]?.id ?? null, message: `Initial Master Track (${song.title})`, timeline_snapshot: { stems: [ctx.stem], takes: takes.length ? takes : [ctx.take], activeTakeId: ctx.take.id, takesCount: takes.length + 1, timestamp: new Date().toISOString() } })); await save();
       }
       ctx.done = true; await guarded(assertLease, () => setTaskContext(key, ctx, { terminal: true }));
-      return { stems: stems.length ? stems : [ctx.stem], takes: takes.length ? takes : [ctx.take], commits: commits.length ? commits : [ctx.commit] };
+      const finalStems = stems.length ? stems : [ctx.stem];
+      const finalTakes = takes.length ? takes : [ctx.take];
+      const inFlight = await filterInFlightUrls([...finalStems.map((s) => s.url), ...finalTakes.map((t) => t.url)]);
+      return {
+        stems: finalStems.map((s) => presentItem(s, inFlight)),
+        takes: finalTakes.map((t) => presentItem(t, inFlight)),
+        commits: commits.length ? commits : [ctx.commit],
+      };
     });
   }
 }
