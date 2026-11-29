@@ -6,7 +6,7 @@ import { generateSchema } from './schema.js';
 import { generationService } from './service.js';
 import { acestepClient } from './client.js';
 import { randomUUID } from 'node:crypto';
-import { getR2Url, resolveInFlightAudio, uploadToR2 } from '../storage/r2.js';
+import { getR2Url, serveMedia, uploadToR2 } from '../storage/r2.js';
 
 const coverSchema = z.object({
   prompt: z.string().min(1),
@@ -219,31 +219,6 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
       return reply.status(400).send({ error: 'Invalid generated audio identifier' });
     }
     const destination = getR2Url('songs', `generated/${identity}/${file}`);
-    const inFlight = await resolveInFlightAudio(destination);
-    if (!inFlight) {
-      reply.header('Cache-Control', 'public, max-age=3600');
-      return reply.redirect(destination, 302);
-    }
-    const { buffer, contentType } = inFlight;
-    const total = buffer.byteLength;
-    reply.header('Accept-Ranges', 'bytes');
-    reply.header('Cache-Control', 'no-store');
-    reply.header('Content-Type', contentType || 'audio/wav');
-    const range = typeof request.headers.range === 'string' ? request.headers.range : '';
-    const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
-    if (match) {
-      const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
-      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= total) {
-        reply.header('Content-Range', `bytes */${total}`);
-        return reply.status(416).send();
-      }
-      const slice = buffer.subarray(start, end + 1);
-      reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
-      reply.header('Content-Length', slice.byteLength);
-      return reply.status(206).send(slice);
-    }
-    reply.header('Content-Length', total);
-    return reply.status(200).send(buffer);
+    return serveMedia(request, reply, destination, 'audio/wav');
   });
 };
