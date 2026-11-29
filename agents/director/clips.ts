@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promise
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeWave, readWave, sliceWave } from '../../editing/audio.js';
-import { readAudio, uploadToR2 } from '../../storage/r2.js';
+import { readAudio, stageToR2 } from '../../storage/r2.js';
 import { downloadClipToDisk, probeVideoStream, runProcess } from './assemble.js';
 import { evaluateClip, evaluateGateA } from './critic.js';
 import { generateFrame, readAssetBuffer } from './frames.js';
@@ -944,7 +944,7 @@ async function extractClipFrameToR2(
     const jpg = await readFile(outPath);
     if (jpg.length < 512) return null;
     const key = `videos/wip/${songId}/frames/src-${randomUUID().slice(0, 8)}.jpg`;
-    return await uploadToR2('versions', key, jpg, 'image/jpeg', 'public, max-age=3600');
+    return await stageToR2('versions', key, jpg, 'image/jpeg', { cacheControl: 'public, max-age=3600' });
   } catch (err) {
     if (isAbortError(err) || signal?.aborted) throw new CancelledError('Render cancelled');
     return null;
@@ -1090,6 +1090,7 @@ async function callVideoStanza(
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buf = '';
+      const pendingShots: Promise<void>[] = [];
 
       const handleLine = async (line: string) => {
         const trimmed = line.trim();
@@ -1099,7 +1100,7 @@ async function callVideoStanza(
           throw new Error(String(msg.message || 'Stanza worker failed'));
         }
         if (msg.type === 'started' && typeof msg.shot_id === 'string') {
-          await onShotStarted?.(msg.shot_id);
+          void Promise.resolve(onShotStarted?.(msg.shot_id)).catch(() => {});
           return;
         }
         if (msg.type === 'shot' && typeof msg.mp4_b64 === 'string') {
@@ -1108,7 +1109,7 @@ async function callVideoStanza(
           if (mp4.length < 1024) {
             throw new Error(`Empty clip output for ${String(msg.shot_id || 'shot')}`);
           }
-          await onShot({
+          const task = onShot({
             shotId: String(msg.shot_id || ''),
             mp4,
             seed: typeof msg.seed === 'number' ? msg.seed : undefined,
@@ -1116,6 +1117,8 @@ async function callVideoStanza(
             carryFrames: typeof msg.carry_frames === 'number' ? msg.carry_frames : 0,
             renderMs: typeof msg.render_ms === 'number' ? msg.render_ms : undefined,
           });
+          task.catch(() => {});
+          pendingShots.push(task);
         }
       };
 
@@ -1134,6 +1137,9 @@ async function callVideoStanza(
       }
       buf += decoder.decode();
       if (buf.trim()) await handleLine(buf);
+      if (pendingShots.length > 0) {
+        await Promise.all(pendingShots);
+      }
       return;
     } catch (err) {
       if (signal?.aborted) throw new CancelledError('Render cancelled');
