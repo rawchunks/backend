@@ -1044,10 +1044,11 @@ export class Service {
         ? (existingLayerStem?.url ?? null)
         : (take.stem_id ? stems.find(stem => stem.id === take!.stem_id)?.url : song.url);
       if (action === 'merge' && !take.provenance?.region && !isLayerTake) throw failure('Select a segment to merge');
-      if (action === 'merge' && take.provenance?.region && currentUrl) {
+      const alreadyWorkerSplicedExtend = take.task === 'extend' && Boolean(take.provenance?.workerSpliced) && take.provenance?.sourceUrl === currentUrl;
+      if (action === 'merge' && take.provenance?.region && currentUrl && !alreadyWorkerSplicedExtend) {
         const [current, version] = await Promise.all([readAudio(currentUrl), readAudio(take.url)]);
         const composed = await composeEdit(current.buffer, version.buffer, take.provenance.region, take.provenance.audioOffset ?? take.provenance.region.start);
-        const url = await guarded(assertLease, () => uploadToR2('versions', `edits/${identity(songId, takeId)}/merge-${identity(currentUrl, takeId)}.wav`, composed, 'audio/wav'));
+        const url = await guarded(assertLease, () => stageToR2('versions', `edits/${identity(songId, takeId)}/merge-${identity(currentUrl, takeId)}.wav`, composed, 'audio/wav'));
         take = { ...take, url, provenance: { ...take.provenance, outputDuration: readWave(composed).duration, audioOffset: take.provenance.region.start } };
       }
       const layer = isLayerTake ? {
@@ -1126,7 +1127,7 @@ export class Service {
       if (master) {
         void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
       }
-      return { success: true, activeTakeId: takeId, take: mergedTake, commit, versionState: action === 'merge' ? 'merged' : 'active' };
+      return { success: true, activeTakeId: takeId, take: presentItem(mergedTake), commit, versionState: action === 'merge' ? 'merged' : 'active' };
     });
   }
 
