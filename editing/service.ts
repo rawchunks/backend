@@ -266,13 +266,13 @@ export class Service {
       const region = { start: params.start, end: params.end };
       const section = sliceWave(source, region);
       const id = randomUUID();
-      const url = await guarded(assertLease, () => uploadToR2('versions', `sections/${id}.wav`, section, 'audio/wav'));
+      const url = await guarded(assertLease, () => stageToR2('versions', `sections/${id}.wav`, section, 'audio/wav'));
       const take = await guarded(assertLease, () => createTake({
         id, song_id: song.id, stem_id: stem?.id ?? null, take_number: nextTake(takes), model: 'slice', task: 'extract', url, is_active: false,
         editing_start: region.start, editing_end: region.end,
         provenance: { taskId: id, sourceUrl, sourceTakeId: sourceTake?.id ?? null, sourceDuration: readWave(source).duration, outputDuration: readWave(section).duration, audioOffset: 0, target: !stem || stem.name.toLowerCase() === 'master' ? 'master' : 'stem', targetStemId: stem?.id ?? null, region, parameters: params },
       }));
-      return { success: true, take };
+      return { success: true, take: presentItem(take) };
     });
   }
 
@@ -298,7 +298,7 @@ export class Service {
     const requestedStem = (params.stemType || 'all').trim().toLowerCase();
     const song = await getSongById(params.songId);
     if (!song) throw failure(`Song ${params.songId} not found`, 404);
-    const srcAudio = params.srcAudioUrl || song.url;
+    const srcAudio = canonicalAudioUrl(params.srcAudioUrl || song.url);
     if (!srcAudio) throw failure(`No audio source available for song ${params.songId}`);
     const userAddress = params.userAddress || song.creator;
     if (!userAddress) throw failure(`User address or song creator is required to record separation for song ${params.songId}`);
@@ -312,6 +312,7 @@ export class Service {
         modelQuality: 'base',
       });
     }
+    await waitForInFlightAudio(srcAudio);
     const operationId = `sep-${randomUUID()}`;
     const payload = { src_audio_path: srcAudio, stem_type: requestedStem };
     const ctx: Context = { kind: 'edit', params: { songId: params.songId, userAddress, task: 'extract', srcAudioUrl: srcAudio }, model: 'demucs-htdemucs', dispatch: payload, dispatched: true };
@@ -343,7 +344,9 @@ export class Service {
     editSchema.parse(params);
     if (params.modelQuality && params.modelVariant && params.modelQuality !== params.modelVariant) throw failure('Conflicting modelQuality and modelVariant');
     const rawExtractTrack = params.trackName?.trim().toLowerCase();
-    if (params.task === 'extract' && (!rawExtractTrack || rawExtractTrack === 'all' || rawExtractTrack === 'other' || rawExtractTrack === 'instrumental')) {
+    const DEMUCS_EXTRACT_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
+    const hasSubRegion = params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart;
+    if (params.task === 'extract' && (!rawExtractTrack || (!hasSubRegion && DEMUCS_EXTRACT_STEMS.has(rawExtractTrack)))) {
       return this.separateStems({ songId: params.songId, stemType: rawExtractTrack || (params as any).stemType || 'all', srcAudioUrl: params.srcAudioUrl, userAddress: params.userAddress });
     }
     if (params.task === 'edit' && (params.editStart === undefined || params.editEnd === undefined || params.editEnd <= params.editStart)) throw failure('Edit start and end bounds must define a positive interval');
@@ -360,12 +363,13 @@ export class Service {
     const takes = await listTakesBySong(params.songId);
     const commits = await listCommitsBySong(params.songId);
     const currentTake = takes.find(take => take.is_active && take.stem_id === (targetStem?.id ?? null));
-    const srcAudio = params.srcAudioUrl || currentTake?.url || targetStem?.url || song.url;
-    if (!srcAudio) throw failure('Source audio URL is required for editing tasks');
+    const rawSrcAudio = params.srcAudioUrl || currentTake?.url || targetStem?.url || song.url;
+    if (!rawSrcAudio) throw failure('Source audio URL is required for editing tasks');
+    const srcAudio = canonicalAudioUrl(rawSrcAudio);
     const submitted = { ...params };
     const allTakes = [...takes, ...commits.flatMap(commit => (commit.timeline_snapshot as any)?.takes ?? [])];
     const sourceTake = (params.sourceTakeId ? allTakes.find(take => take.id === params.sourceTakeId) : undefined)
-      ?? allTakes.find(take => take.url === srcAudio)
+      ?? allTakes.find(take => take.url === srcAudio || take.url === rawSrcAudio)
       ?? currentTake
       ?? takes.find(take => take.is_active)
       ?? takes[0];
@@ -376,13 +380,34 @@ export class Service {
       : undefined;
     const anyTakeWithLyrics = vocalsTakeWithLyrics
       ?? allTakes.find(take => typeof take.lyrics === 'string' && take.lyrics.trim() && take.lyrics.trim().toLowerCase() !== '[instrumental]');
-    const inherited = {
-      ...sourceSettings(initialGenTake, takes, commits),
-      ...(anyTakeWithLyrics ? sourceSettings(anyTakeWithLyrics, takes, commits) : {}),
-      ...sourceSettings(sourceTake, takes, commits),
+    const rootSettings = sourceSettings(initialGenTake, takes, commits);
+    const activeSettings = sourceSettings(sourceTake, takes, commits);
+    const lyricsSettings = anyTakeWithLyrics ? sourceSettings(anyTakeWithLyrics, takes, commits) : {};
+    const inherited: Record<string, any> = {
+      prompt: rootSettings.prompt ?? (sourceTake?.task !== 'edit' ? activeSettings.prompt : undefined),
+      lyrics: activeSettings.lyrics ?? lyricsSettings.lyrics ?? rootSettings.lyrics,
+      bpm: activeSettings.bpm ?? rootSettings.bpm,
+      keyScale: activeSettings.keyScale ?? rootSettings.keyScale,
+      timeSignature: activeSettings.timeSignature ?? rootSettings.timeSignature,
+      vocalLanguage: activeSettings.vocalLanguage ?? rootSettings.vocalLanguage,
+      voice: activeSettings.voice ?? rootSettings.voice,
     };
     if ((!inherited.lyrics || inherited.lyrics.trim().toLowerCase() === '[instrumental]') && anyTakeWithLyrics?.lyrics) {
       inherited.lyrics = anyTakeWithLyrics.lyrics;
+    }
+    if ((params.bpm === undefined && inherited.bpm === undefined) || (!cleanText(params.keyScale) && !inherited.keyScale)) {
+      const cachedRhythm = await peekCachedRhythm(srcAudio);
+      if (cachedRhythm) {
+        if (inherited.bpm === undefined && Number.isFinite(cachedRhythm.bpm) && cachedRhythm.bpm >= 30 && cachedRhythm.bpm <= 300) {
+          inherited.bpm = Math.round(cachedRhythm.bpm);
+        }
+        if (!inherited.keyScale && cleanText(cachedRhythm.keyScale)) {
+          inherited.keyScale = cleanText(cachedRhythm.keyScale);
+        }
+        if (!inherited.timeSignature && Number.isFinite(cachedRhythm.meter)) {
+          inherited.timeSignature = String(cachedRhythm.meter);
+        }
+      }
     }
     const partitioned = partitionSongTags({
       genres: Array.isArray((song as any).genres) ? (song as any).genres : undefined,
@@ -434,10 +459,11 @@ export class Service {
       effects: 'fx',
     };
     const rawTrack = (params.trackName || '').replace(/[\[\]()]/g, '').trim().toLowerCase();
-    const normalizedTrack = VALID_TRACK_NAMES.has(rawTrack)
-      ? rawTrack
-      : (TRACK_ALIASES[rawTrack] || (rawTrack.includes('backing') ? 'backing_vocals' : rawTrack.includes('vocal') ? 'vocals' : 'guitar'));
+    const normalizedTrack = VALID_TRACK_NAMES.has(rawTrack) ? rawTrack : TRACK_ALIASES[rawTrack];
     if (params.task === 'lego' || params.task === 'extract') {
+      if (!normalizedTrack) {
+        throw failure(`Unsupported track '${params.trackName}'. Choose one of: ${[...VALID_TRACK_NAMES].join(', ')}`, 400);
+      }
       params = { ...params, trackName: normalizedTrack };
     }
     const isVocalLayer = normalizedTrack === 'vocals' || normalizedTrack === 'backing_vocals';
@@ -449,23 +475,22 @@ export class Service {
       : params.task === 'lego'
         ? (isVocalLayer ? (params.lyrics?.trim() || inheritedCleanLyrics || '') : '[Instrumental]')
         : (params.lyrics !== undefined ? params.lyrics.trim() : (inherited.lyrics ?? ''));
-    const resolvedVocalLanguage = (params.vocalLanguage || inherited.vocalLanguage || 'en').toLowerCase();
+    const resolvedVocalLanguage = (cleanText(params.vocalLanguage) || cleanText(inherited.vocalLanguage) || 'unknown').toLowerCase();
     const userPrompt = params.prompt?.trim() || '';
     const effectivePrompt = params.task === 'extract'
       ? ''
-      : params.task === 'remix'
+      : params.task === 'remix' || params.task === 'edit'
         ? (userPrompt || songStyleDNA)
         : params.task === 'lego'
-          ? mergeStylePrompt(userPrompt || normalizedTrack.replace('_', ' '), songStyleDNA)
-          : mergeStylePrompt(userPrompt, songStyleDNA);
+          ? (userPrompt || mergeStylePrompt((normalizedTrack ?? '').replace('_', ' '), songStyleDNA, 180))
+          : mergeStylePrompt(userPrompt, songStyleDNA, 220);
     params = {
       ...params,
       lyrics: resolvedLyrics,
-      bpm: params.bpm ?? inherited.bpm,
-      keyScale: params.keyScale ?? inherited.keyScale,
-      timeSignature: params.timeSignature ?? inherited.timeSignature,
+      bpm: cleanBpm(params.bpm) ?? inherited.bpm,
+      keyScale: cleanText(params.keyScale) ?? inherited.keyScale,
+      timeSignature: cleanText(params.timeSignature) ?? inherited.timeSignature,
       vocalLanguage: resolvedVocalLanguage,
-      globalCaption: songStyleDNA || undefined,
       prompt: effectivePrompt,
     };
     if (params.task === 'edit') {
@@ -478,11 +503,12 @@ export class Service {
       params = {
         ...params,
         editMode: params.editMode ?? 'balanced',
-        editStrength: params.editStrength ?? 0.35,
+        editStrength: params.editStrength ?? 0.5,
       };
     }
     const isBaseOnlyTask = params.task === 'lego' || params.task === 'complete' || params.task === 'extract';
-    const quality = params.modelQuality ?? params.modelVariant ?? (isBaseOnlyTask ? 'base' : 'sft');
+    const defaultQuality = isBaseOnlyTask ? 'base' : params.task === 'remix' ? 'sft' : 'base';
+    const quality = params.modelQuality ?? params.modelVariant ?? defaultQuality;
     if (isBaseOnlyTask && quality !== 'base') throw failure(`${params.task} requires the XL Base model`);
     const model = `acestep-v15-xl-${quality}`;
     const workerTask: Release['task_type'] =
@@ -491,13 +517,7 @@ export class Service {
         : params.task === 'remix'
           ? (params.remixMode === 'preserve' ? 'cover-nofsq' : 'cover')
           : params.task;
-    const guidanceScale = quality === 'turbo'
-      ? 1.0
-      : params.task === 'edit' || params.task === 'extend' || params.task === 'extract'
-        ? 6.0
-        : params.task === 'lego' || params.task === 'remix'
-          ? 6.5
-          : 7.0;
+    const guidanceScale = quality === 'turbo' ? 1.0 : 7.0;
     const payload: Release = {
       model, task: workerTask, task_type: workerTask, src_audio_path: srcAudio,
       prompt: params.prompt ?? '', lyrics: params.lyrics ?? '',
@@ -509,48 +529,92 @@ export class Service {
       use_adg: quality === 'base' && (params.task === 'lego' || params.task === 'extract' || params.task === 'complete' || params.task === 'remix'),
       dcw_enabled: quality === 'turbo',
       cfg_interval_start: 0.0,
-      cfg_interval_end: quality === 'turbo' ? 1.0 : (params.task === 'edit' || params.task === 'extend' ? 0.95 : 1.0),
-      sampler_mode: (quality !== 'turbo' && (params.task === 'edit' || params.task === 'extend')) ? 'heun' : 'euler',
+      cfg_interval_end: 1.0,
+      infer_method: 'ode',
+      sampler_mode: 'euler',
       enable_normalization: params.task === 'remix',
       batch_size: 1, audio_format: 'wav',
       use_format: false, use_cot_caption: false, use_cot_language: false,
       seed: params.seed, use_random_seed: params.seed === undefined,
       bpm: params.bpm, key_scale: params.keyScale, time_signature: params.timeSignature, vocal_language: params.vocalLanguage,
     };
+    let voiceProvenance: Record<string, unknown> | undefined;
+    const isVoiceEligibleTask = params.task === 'edit' || params.task === 'extend' || params.task === 'remix' || (params.task === 'lego' && isVocalLayer);
+    const inheritedVoice = inherited.voice && typeof inherited.voice === 'object' ? inherited.voice as Record<string, unknown> : undefined;
+    const inheritedVoiceId = typeof inheritedVoice?.voice_id === 'string' && inheritedVoice.voice_id.trim()
+      ? inheritedVoice.voice_id.trim()
+      : undefined;
+    const activeVoiceId = params.voiceId ?? (isVoiceEligibleTask && !params.refAudioUrl ? inheritedVoiceId : undefined);
+    if (activeVoiceId && isVoiceEligibleTask) {
+      const voiceMode = params.voiceMode ?? (inheritedVoice?.voice_mode === 'reference' ? 'reference' : 'trained');
+      const strength = params.voiceCoverStrength ?? (typeof inheritedVoice?.voice_strength === 'number' ? inheritedVoice.voice_strength : 0.7);
+      const voice = await resolveVoice(activeVoiceId, model, voiceMode, strength, params.userAddress);
+      if (voice.artifactUrl && voice.artifactDigest) {
+        payload.lora_manifest_url = voice.artifactUrl;
+        payload.lora_manifest_digest = voice.artifactDigest;
+        payload.lora_alpha = strength;
+        if (voice.triggerTag) {
+          payload.prompt = applyVoiceTrigger(payload.prompt ?? '', voice.triggerTag);
+        }
+      } else if (voice.sampleUrl) {
+        payload.reference_audio_path = voice.sampleUrl;
+        if (params.task === 'remix') {
+          payload.audio_cover_strength = strength;
+        }
+      }
+      voiceProvenance = voice.provenance;
+    } else if (params.refAudioUrl && params.task !== 'extract') {
+      payload.reference_audio_path = canonicalAudioUrl(params.refAudioUrl);
+    }
     let sourceDuration = currentTake?.provenance?.outputDuration ?? song.duration ?? null;
+    let workerSpliced = false;
+    let extendTotalDuration: number | null = null;
     if (params.task === 'extend' || params.task === 'edit') {
       let workerStart = params.editStart;
       let workerEnd = params.editEnd;
-      if (params.task === 'extend' || !sourceDuration || sourceDuration <= 0) {
-        const source = await decodeWave((await readAudio(srcAudio)).buffer);
-        sourceDuration = readWave(source).duration;
-        if (params.task === 'extend') {
-          if (params.audioDuration! <= sourceDuration) throw failure('Extension duration must be greater than the source duration');
-          const extLength = params.audioDuration! - sourceDuration;
-          const insertPoint = (params.editEnd !== undefined && params.editEnd > 0 && params.editEnd < sourceDuration - 0.05)
-            ? params.editEnd
-            : sourceDuration;
-          const targetDuration = insertPoint + extLength;
-          const prefixWave = insertPoint < sourceDuration - 0.05 ? sliceWave(source, { start: 0, end: insertPoint }) : source;
-          const prefixUrl = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, prefixWave);
-          const paddedUrl = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, padWave(prefixWave, Math.ceil(targetDuration)));
-          const beatSec = params.bpm && params.bpm >= 40 ? 60 / params.bpm : 0.5;
-          const snappedOverlap = Math.max(0.5, Math.min(1.5, Math.round(1.0 / beatSec) * beatSec));
-          const pickupOverlap = insertPoint > 2.0 ? Math.min(snappedOverlap, insertPoint * 0.25) : 0;
+      let decodedSourceWave: Buffer | undefined;
+      if (!sourceDuration || sourceDuration <= 0) {
+        decodedSourceWave = await decodeWave((await readAudio(srcAudio)).buffer);
+        sourceDuration = readWave(decodedSourceWave).duration;
+      }
+      if (params.task === 'extend') {
+        if (params.audioDuration! <= sourceDuration) throw failure('Extension duration must be greater than the source duration');
+        const extLength = params.audioDuration! - sourceDuration;
+        const isMidSongExtend = params.editEnd !== undefined && params.editEnd > 0 && params.editEnd < sourceDuration - 0.05;
+        const insertPoint = isMidSongExtend ? params.editEnd! : sourceDuration;
+        const beatSec = params.bpm && params.bpm >= 40 ? 60 / params.bpm : 0.5;
+        const snappedOverlap = Math.max(0.5, Math.min(1.5, Math.round(1.0 / beatSec) * beatSec));
+        const pickupOverlap = insertPoint > 2.0 ? Math.min(snappedOverlap, insertPoint * 0.25) : 0;
+        if (isMidSongExtend) {
+          const source = decodedSourceWave ?? await decodeWave((await readAudio(srcAudio)).buffer);
+          const gapWave = insertGapWave(source, insertPoint, extLength);
+          const gapUrl = await uploadToR2('versions', `sources/${params.songId}/${randomUUID()}.wav`, gapWave);
+          const totalDuration = Number(readWave(gapWave).duration.toFixed(3));
+          const extEnd = Number((insertPoint + extLength).toFixed(3));
+          const remainingTail = sourceDuration - insertPoint;
+          const tailOverlap = remainingTail > 2.0 ? Math.min(snappedOverlap, remainingTail * 0.25) : 0;
+          params = { ...params, editStart: insertPoint, editEnd: extEnd };
+          workerStart = Math.max(0, Number((insertPoint - pickupOverlap).toFixed(3)));
+          workerEnd = Math.min(totalDuration, Number((extEnd + tailOverlap).toFixed(3)));
+          payload.src_audio_path = gapUrl;
+          payload.audio_duration = totalDuration;
+          extendTotalDuration = totalDuration;
+        } else {
+          const targetDuration = Number((sourceDuration + extLength).toFixed(3));
           params = { ...params, editStart: insertPoint, editEnd: targetDuration };
           workerStart = Math.max(0, Number((insertPoint - pickupOverlap).toFixed(3)));
           workerEnd = targetDuration;
-          payload.src_audio_path = paddedUrl;
-          payload.reference_audio_path = prefixUrl;
+          payload.src_audio_path = srcAudio;
           payload.audio_duration = targetDuration;
+          extendTotalDuration = targetDuration;
         }
+        workerSpliced = true;
+      } else {
+        workerSpliced = true;
       }
-      if (params.task === 'edit') {
-        const refAudio = master?.url || song.url || srcAudio;
-        if (refAudio) payload.reference_audio_path = refAudio;
-        if (sourceDuration && sourceDuration > 240 && params.editStart !== undefined && params.editEnd !== undefined) {
-          payload.lyrics = sliceWindowLyrics(allTakes, payload.lyrics ?? '', params.editStart, params.editEnd, sourceDuration);
-        }
+      const effectiveDuration = extendTotalDuration ?? sourceDuration;
+      if (submitted.lyrics === undefined && effectiveDuration && effectiveDuration > 240 && workerStart !== undefined && workerEnd !== undefined) {
+        payload.lyrics = sliceWindowLyrics(allTakes, payload.lyrics ?? '', workerStart, workerEnd, effectiveDuration);
       }
       const crossfadeSec = params.editCrossfadeSec !== undefined && params.editCrossfadeSec > 0
         ? Math.max(0.015, Math.min(0.50, params.editCrossfadeSec))
@@ -584,8 +648,11 @@ export class Service {
       if (params.trackName) payload.track_name = params.trackName;
       if (params.trackClasses) payload.track_classes = params.trackClasses;
       if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
-      const canonicalLegoInstruction = `Generate the ${normalizedTrack.toUpperCase()} track based on the audio context:`;
+      const canonicalLegoInstruction = `Generate the ${normalizedTrack!.toUpperCase()} track based on the audio context:`;
       if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
+        if (submitted.lyrics === undefined && isVocalLayer && sourceDuration && sourceDuration > 240) {
+          payload.lyrics = sliceWindowLyrics(allTakes, payload.lyrics ?? '', params.editStart, params.editEnd, sourceDuration);
+        }
         Object.assign(payload, {
           chunk_mask_mode: 'explicit',
           repainting_start: params.editStart,
@@ -603,7 +670,7 @@ export class Service {
       payload.track_name = params.trackName;
       payload.prompt = '';
       payload.lyrics = '';
-      payload.instruction = `Extract the ${normalizedTrack.toUpperCase()} track from the audio:`;
+      payload.instruction = `Extract the ${normalizedTrack!.toUpperCase()} track from the audio:`;
       if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
         Object.assign(payload, {
           chunk_mask_mode: 'explicit',
@@ -612,7 +679,6 @@ export class Service {
         });
       }
     }
-    if (params.globalCaption && params.task !== 'extract') payload.global_caption = params.globalCaption;
     if (params.task === 'complete') {
       if (params.audioDuration !== undefined && sourceDuration && params.audioDuration < sourceDuration) {
         throw failure('Completion duration cannot shorten the source duration');
@@ -632,8 +698,28 @@ export class Service {
       sourceDuration, target: params.task === 'lego' ? 'layer' : params.stemId && params.stemId !== master?.id ? 'stem' : 'master',
       targetStemId, ...(params.task === 'lego' ? { layerName: params.trackName ?? params.prompt ?? 'instrument' } : {}),
       region: params.editStart !== undefined && params.editEnd !== undefined ? { start: params.editStart, end: params.editEnd } : null,
-      outputDuration: params.task === 'extend' ? params.audioDuration! : sourceDuration, parameters: { ...params, submitted, resolved: { prompt: payload.prompt, lyrics: payload.lyrics, bpm: payload.bpm, keyScale: payload.key_scale, timeSignature: payload.time_signature, vocalLanguage: payload.vocal_language, seed: payload.seed, shift: payload.shift, samplerMode: payload.sampler_mode, remixMode: params.remixMode } },
+      outputDuration: params.task === 'extend' ? (extendTotalDuration ?? params.audioDuration!) : sourceDuration,
+      ...(workerSpliced ? { workerSpliced: true } : {}),
+      parameters: {
+        ...params,
+        submitted,
+        ...(voiceProvenance ? { voice: voiceProvenance } : {}),
+        resolved: {
+          prompt: payload.prompt,
+          lyrics: payload.lyrics,
+          bpm: payload.bpm,
+          keyScale: payload.key_scale,
+          timeSignature: payload.time_signature,
+          vocalLanguage: payload.vocal_language,
+          seed: payload.seed,
+          shift: payload.shift,
+          samplerMode: payload.sampler_mode,
+          remixMode: params.remixMode,
+        },
+      },
     };
+    if (payload.src_audio_path) await waitForInFlightAudio(payload.src_audio_path);
+    if (payload.reference_audio_path) await waitForInFlightAudio(payload.reference_audio_path);
     await setTaskContext(intentId, ctx);
     const response = await client.releaseTask(payload, { idempotencyKey: intentId });
     if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
@@ -653,10 +739,14 @@ export class Service {
     if (initial.workerTaskId) return this.finalizeEditResult({ ...params, taskId: initial.workerTaskId });
     const bound = initial.params;
     if (bound.songId !== params.songId || bound.task !== params.task || address(bound.userAddress) !== address(params.userAddress) || (params.stemId !== undefined && params.stemId !== bound.stemId)) throw failure('Task does not match supplied song, user, stem or task kind', 409);
-    if (initial.result && !initial.result.take) return initial.result;
+    if (initial.result && !initial.result.take) {
+      return Array.isArray(initial.result.stems)
+        ? { ...initial.result, stems: initial.result.stems.map((s: any) => presentItem(s)) }
+        : initial.result;
+    }
     let prefetchedTask: any;
     if (!initial.result && !initial.rawUrl && !(initial.params.task === 'extract' && initial.stems)) {
-      prefetchedTask = (await client.queryResult([params.taskId], ...(initial.model && !initial.model.endsWith('-turbo') ? [initial.model] : []))).results[params.taskId];
+      prefetchedTask = (await client.queryResult([params.taskId], ...(initial.model ? [initial.model] : []))).results[params.taskId];
       if (!prefetchedTask) return { status: 'pending', progress: 0 };
       if (prefetchedTask.status !== 'ready' && prefetchedTask.status !== 'error') {
         return { status: prefetchedTask.status, progress: prefetchedTask.progress, error: prefetchedTask.error };
@@ -669,16 +759,25 @@ export class Service {
         if (ctx.result.take) {
           const take = await getTakeById(ctx.result.take.id);
           const committed = !take && (await listCommitsBySong(params.songId)).some(commit => (commit.timeline_snapshot as any)?.provenance?.candidates?.includes(ctx.result!.take.id));
-          return { ...ctx.result, take: take ?? null, versionState: take ? take.is_active || take.provenance?.mergedInto ? 'merged' : 'pending' : committed ? 'merged' : 'discarded' };
+          const presentedTake = take ? presentItem(take) : null;
+          const presentedUrl = typeof ctx.result.audioUrl === 'string' ? presentAudio(ctx.result.audioUrl) : ctx.result.audioUrl;
+          return {
+            ...ctx.result,
+            take: presentedTake,
+            ...(presentedUrl ? { audioUrl: presentedUrl, audioUrls: [presentedUrl] } : {}),
+            versionState: take ? take.is_active || take.provenance?.mergedInto ? 'merged' : 'pending' : committed ? 'merged' : 'discarded',
+          };
         }
-        return ctx.result;
+        return Array.isArray(ctx.result.stems)
+          ? { ...ctx.result, stems: ctx.result.stems.map((s: any) => presentItem(s)) }
+          : ctx.result;
       }
       if (!(await getSongById(params.songId))) throw failure(`Song ${params.songId} not found`, 404);
       const save = async () => { await guarded(assertLease, () => setTaskContext(params.taskId, ctx)); };
       const id = identity(params.songId, params.taskId);
       if (ctx.params.task === 'extract' && ctx.stems) return this.finalizeSeparation(params.taskId, ctx, id, assertLease);
       if (!ctx.rawUrl) {
-        const task = prefetchedTask ?? (await client.queryResult([params.taskId], ...(ctx.model && !ctx.model.endsWith('-turbo') ? [ctx.model] : []))).results[params.taskId];
+        const task = prefetchedTask ?? (await client.queryResult([params.taskId], ...(ctx.model ? [ctx.model] : []))).results[params.taskId];
         if (!task) return { status: 'pending', progress: 0 };
         if (task.status !== 'ready') {
           const result = { status: task.status, progress: task.progress, error: task.error };
@@ -701,35 +800,49 @@ export class Service {
       }
       const rawUrl = ctx.rawUrl;
       if (!ctx.audioUrl) {
-        if (ctx.provenance?.region) {
+        if (ctx.params.task === 'lego') {
+          // Worker isolates regional lego cleanly with 15 ms cosine fades; skip destructive 0.88 full-mix RMS inflation.
+          ctx.audioUrl = await guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}.wav`, rawUrl));
+        } else if (ctx.provenance?.region) {
           const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(rawUrl)]);
           const decodedSource = await decodeWave(source.buffer);
           const srcDur = readWave(decodedSource).duration;
           const decodedGen = await decodeWave(generated.buffer);
           const genDur = readWave(decodedGen).duration;
-          const isMidSongExtend = ctx.params.task === 'extend' && ctx.provenance.region.start > 0 && ctx.provenance.region.start < srcDur - 0.05;
-          const workerAlreadySplicedEdit = ctx.params.task === 'edit' && Math.abs(genDur - srcDur) <= 0.15;
-          const workerAlreadySplicedEndExtend = ctx.params.task === 'extend' && !isMidSongExtend && Math.abs(genDur - ctx.provenance.region.end) <= 0.25;
-          if (workerAlreadySplicedEdit || workerAlreadySplicedEndExtend) {
-            ctx.provenance.outputDuration = genDur;
-            ctx.audioUrl = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, decodedGen));
+          const region = ctx.provenance.region;
+          const clampedGenEnd = Math.min(region.end, genDur);
+          const hasGenWindow = clampedGenEnd > region.start + 0.05;
+          const genRegion = hasGenWindow ? { start: region.start, end: clampedGenEnd } : undefined;
+          const refRegion =
+            ctx.params.task === 'extend'
+              ? { start: Math.max(0, region.start - 10), end: Math.min(srcDur, region.start) }
+              : region;
+          if (ctx.provenance.workerSpliced && (ctx.params.task === 'edit' || ctx.params.task === 'extend')) {
+            const matchedGen = matchLoudness(decodedGen, decodedSource, {
+              genRegion,
+              refRegion,
+              applyRegion: genRegion,
+              rampSec: 0.025,
+              targetRatio: 1.0,
+            });
+            ctx.provenance.outputDuration = readWave(matchedGen).duration;
+            ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, matchedGen, 'audio/wav'));
           } else {
-            let baseBuffer = source.buffer;
-            if (ctx.params.task === 'lego') {
-              baseBuffer = silentWave(decodedSource);
-            } else if (ctx.params.task === 'extend') {
-              const insertPt = ctx.provenance.region.start;
-              const extEnd = ctx.provenance.region.end;
-              const extLen = extEnd - insertPt;
-              if (insertPt > 0 && insertPt < srcDur - 0.05 && extLen > 0) {
-                const prefix = padWave(sliceWave(decodedSource, { start: 0, end: insertPt }), srcDur + extLen);
-                baseBuffer = await composeEdit(prefix, decodedSource, { start: extEnd, end: srcDur + extLen }, insertPt);
-              }
-            }
-            const composed = await composeEdit(baseBuffer, generated.buffer, ctx.provenance.region);
+            const matchedGen = matchLoudness(decodedGen, decodedSource, {
+              genRegion,
+              refRegion,
+              targetRatio: 1.0,
+            });
+            const composed = await composeEdit(decodedSource, matchedGen, region);
             ctx.provenance.outputDuration = readWave(composed).duration;
-            ctx.audioUrl = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, composed));
+            ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, composed, 'audio/wav'));
           }
+        } else if (ctx.provenance?.sourceUrl && ['remix', 'complete'].includes(ctx.params.task)) {
+          const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(rawUrl)]);
+          const [decodedSource, decodedGen] = await Promise.all([decodeWave(source.buffer), decodeWave(generated.buffer)]);
+          const matched = matchLoudness(decodedGen, decodedSource, { targetRatio: 1.0 });
+          ctx.provenance.outputDuration = readWave(matched).duration;
+          ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, matched, 'audio/wav'));
         } else ctx.audioUrl = await guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}.wav`, rawUrl));
         await save();
       }
@@ -745,7 +858,9 @@ export class Service {
         await save();
       }
       ctx.result = { status: 'ready', progress: 100, versionState: 'pending', take: ctx.take, audioUrl: ctx.audioUrl, audioUrls: [ctx.audioUrl] };
-      await guarded(assertLease, () => setTaskContext(params.taskId, ctx, { terminal: true })); return ctx.result;
+      await guarded(assertLease, () => setTaskContext(params.taskId, ctx, { terminal: true }));
+      const liveUrl = presentAudio(ctx.audioUrl);
+      return { ...ctx.result, take: presentItem(ctx.take), audioUrl: liveUrl, audioUrls: [liveUrl] };
     });
   }
 
@@ -756,10 +871,21 @@ export class Service {
     const entries = Object.entries(ctx.stems!);
     const needsTakes = entries.some((_, index) => !extractedTakes[index]);
     const needsCommit = !ctx.commit;
+    const extractRegion = ctx.params.task === 'extract' ? ctx.provenance?.region ?? null : null;
     const [uploadedUrls, existingTakes, commits] = await Promise.all([
       Promise.all(
         entries.map(async ([, rawUrl], index) => {
           if (extracted[index]?.url) return extracted[index].url as string;
+          if (extractRegion && extractRegion.end > extractRegion.start) {
+            const loaded = await readAudio(rawUrl);
+            const decoded = await decodeWave(loaded.buffer);
+            const dur = readWave(decoded).duration;
+            const bounded = { start: Math.max(0, Math.min(extractRegion.start, dur)), end: Math.max(0, Math.min(extractRegion.end, dur)) };
+            if (bounded.end > bounded.start) {
+              const isolated = await composeEdit(silentWave(decoded), decoded, bounded);
+              return stageToR2('versions', `stems/${id}-${index}.wav`, isolated, 'audio/wav');
+            }
+          }
           return persistAudioToR2('versions', `stems/${id}-${index}.wav`, rawUrl);
         })
       ),
@@ -767,40 +893,82 @@ export class Service {
       needsCommit ? listCommitsBySong(ctx.params.songId) : Promise.resolve([]),
     ]);
     let nextTakeNumber = needsTakes ? nextTake(existingTakes) : 1;
-    await Promise.all(
-      entries.map(async ([name], index) => {
-        if (!extracted[index]) {
-          const url = uploadedUrls[index];
-          const stem = await createStem({ id: `stem-${ctx.params.songId}-${name}`, song_id: ctx.params.songId, name: name.toLowerCase(), url, waveform_peaks_url: null, volume: 1, pan: 0, is_muted: true, is_solo: false });
-          const peaks = getInMemoryPeaks(url);
-          if (peaks) {
-            (stem as any).peaks = peaks;
-          }
-          extracted[index] = stem;
-        }
-        if (!extractedTakes[index]) {
-          const takeId = `take-extract-${id}-${index}`;
-          const takeNum = nextTakeNumber++;
-          if (!existingTakes.some((take) => take.id === takeId)) {
-            await createTake({ id: takeId, song_id: ctx.params.songId, stem_id: extracted[index].id, take_number: takeNum, model: ctx.model, task: 'extract', prompt: null, lyrics: null, url: extracted[index].url, waveform_url: null, is_active: true, seed: null });
-          }
+    const pendingStems: Array<{ index: number; row: Parameters<typeof createStem>[0] }> = [];
+    const pendingTakes: Array<{ index: number; row: Parameters<typeof createTake>[0] }> = [];
+    for (let index = 0; index < entries.length; index++) {
+      const [name] = entries[index];
+      const stemId = extracted[index]?.id ?? `stem-${ctx.params.songId}-${name}`;
+      const url = extracted[index]?.url ?? uploadedUrls[index];
+      if (!extracted[index]) {
+        pendingStems.push({
+          index,
+          row: { id: stemId, song_id: ctx.params.songId, name: name.toLowerCase(), url, waveform_peaks_url: null, volume: 1, pan: 0, is_muted: true, is_solo: false },
+        });
+      }
+      if (!extractedTakes[index]) {
+        const takeId = `take-extract-${id}-${index}`;
+        const takeNum = nextTakeNumber++;
+        if (!existingTakes.some((take) => take.id === takeId)) {
+          pendingTakes.push({
+            index,
+            row: { id: takeId, song_id: ctx.params.songId, stem_id: stemId, take_number: takeNum, model: ctx.model, task: 'extract', prompt: null, lyrics: null, url, waveform_url: null, is_active: true, seed: null },
+          });
+        } else {
           extractedTakes[index] = true;
         }
-      })
-    );
-    if (!ctx.commit) {
-      ctx.commit = commits.find((commit) => commit.id === `commit-${id}`) ?? await createCommit({ id: `commit-${id}`, song_id: ctx.params.songId, user_address: address(ctx.params.userAddress), parent_commit_id: commits[0]?.id ?? null, message: `Extracted real multi-track stems (${entries.map(([name]) => name).join(', ')})`, timeline_snapshot: { stems: ctx.extracted, stemsCount: extracted.length, timestamp: new Date().toISOString() } });
+      }
+    }
+    const existingCommit = commits.find((commit) => commit.id === `commit-${id}`);
+    const snapshotStems = entries.map(([name], index) => extracted[index] ?? {
+      id: `stem-${ctx.params.songId}-${name}`,
+      song_id: ctx.params.songId,
+      name: name.toLowerCase(),
+      url: uploadedUrls[index],
+      waveform_peaks_url: null,
+      volume: 1,
+      pan: 0,
+      is_muted: true,
+      is_solo: false,
+    });
+    const pendingCommit = !ctx.commit && !existingCommit
+      ? {
+          id: `commit-${id}`,
+          song_id: ctx.params.songId,
+          user_address: address(ctx.params.userAddress),
+          parent_commit_id: commits[0]?.id ?? null,
+          message: `Extracted real multi-track stems (${entries.map(([name]) => name).join(', ')})`,
+          timeline_snapshot: { stems: snapshotStems, stemsCount: snapshotStems.length, timestamp: new Date().toISOString() },
+        }
+      : undefined;
+    if (pendingStems.length || pendingTakes.length || pendingCommit) {
+      const batched = await createStemsBatch(
+        ctx.params.songId,
+        pendingStems.map((item) => item.row),
+        pendingTakes.map((item) => item.row),
+        pendingCommit,
+      );
+      pendingStems.forEach((item, idx) => {
+        extracted[item.index] = batched.stems[idx];
+      });
+      pendingTakes.forEach((item) => {
+        extractedTakes[item.index] = true;
+      });
+      if (!ctx.commit) {
+        ctx.commit = batched.commit ?? existingCommit;
+      }
+    } else if (!ctx.commit && existingCommit) {
+      ctx.commit = existingCommit;
     }
     const vocalsStem = extracted.find((s: any) => s && typeof s.name === 'string' && s.name.toLowerCase() === 'vocals');
     if (vocalsStem?.url) {
-      await scribeQueue.enqueue(ctx.params.songId, { priority: 'urgent', force: true }).catch(() => {});
+      void scribeQueue.enqueue(ctx.params.songId, { priority: 'urgent', force: true }).catch(() => {});
     }
     ctx.result = { status: 'ready', progress: 100, stems: ctx.extracted };
     await setTaskContext(taskId, ctx, { terminal: true });
     for (const fn of stemsListeners) {
       try { fn(ctx.params.songId); } catch { }
     }
-    return ctx.result;
+    return { status: 'ready', progress: 100, stems: ctx.extracted.map((s: any) => presentItem(s)) };
   }
 
   private inFlightAutoStems = new Map<string, Promise<void>>();
