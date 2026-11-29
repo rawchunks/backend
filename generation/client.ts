@@ -372,7 +372,15 @@ export class Client {
       for (const part of Array.isArray(parsed) ? parsed : []) {
         if (!record(part)) continue;
         addAudio(part.file);
-        if (record(part.metas)) metas.push({ ...part.metas, ...(typeof part.prompt === 'string' && !part.metas.prompt ? { prompt: part.prompt } : {}), ...(typeof part.lyrics === 'string' && !part.metas.lyrics ? { lyrics: part.lyrics } : {}) });
+        if (record(part.metas)) {
+          const lmCaption = typeof part.prompt === 'string' && part.prompt.trim() ? part.prompt.trim() : undefined;
+          metas.push({
+            ...part.metas,
+            ...(lmCaption ? { caption: lmCaption } : {}),
+            ...(typeof part.prompt === 'string' && !part.metas.prompt ? { prompt: part.prompt } : {}),
+            ...(typeof part.lyrics === 'string' && !part.metas.lyrics ? { lyrics: part.lyrics } : {}),
+          });
+        }
         if (!error && typeof part.error === 'string') error = part.error;
         if (typeof part.progress === 'number' && Number.isFinite(part.progress)) progress = Math.round(part.progress * 100);
         if (status === 'pending' && part.stage && part.stage !== 'queued') status = 'processing';
