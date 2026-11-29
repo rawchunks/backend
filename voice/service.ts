@@ -339,11 +339,22 @@ export class VoiceService {
       const declared = manifest.files.find((f: any) => f.filename === filename);
       if (!declared || declared.digest !== declarations.get(filename)!.digest) throw new ArtifactError('Adapter manifest file digest mismatch');
     }
-    const metrics = { ...(artifact.metrics ?? {}), ...(manifest.metrics ?? {}), stage: 'ready' };
+    const triggerTag = text(manifest.trigger_tag)
+      ? manifest.trigger_tag.trim()
+      : text(manifest.metrics?.trigger_tag)
+        ? manifest.metrics.trigger_tag.trim()
+        : undefined;
+    const metrics = { ...(artifact.metrics ?? {}), ...(manifest.metrics ?? {}), ...(triggerTag ? { trigger_tag: triggerTag } : {}), stage: 'ready' };
     if (!Number.isFinite(metrics.optimizer_steps) || Number(metrics.optimizer_steps) < 1 || !Number.isFinite(metrics.final_loss) || !Number.isFinite(metrics.effective_update_norm) || Number(metrics.effective_update_norm) <= 0) throw new ArtifactError('Training artifact does not prove an optimizer update');
     for (const filename of ['adapter_config.json', 'adapter_model.safetensors']) { await lease(); await this.d.upload('loras', `voices/${adapter.id}/${filename}`, bytes.get(filename)!, declarations.get(filename)!.content_type || (filename.endsWith('.json') ? 'application/json' : 'application/octet-stream')); }
     await lease(); const url = await this.d.upload('loras', `voices/${adapter.id}/manifest.json`, bytes.get('manifest.json')!, 'application/json');
     await lease(); await this.d.store.updateVoiceAdapter(adapter.id, { status: 'ready', artifact_url: url, artifact_digest: artifact.digest, metrics, error: null });
+    const stagingKeys = artifact.files
+      .map(file => file.r2_key)
+      .filter((key): key is string => text(key) && key.startsWith('staging/'));
+    if (stagingKeys.length) {
+      void Promise.allSettled(stagingKeys.map(key => this.d.remove('loras', key)));
+    }
   }
   private async advanceAdapters(voice: Voice, lease: () => Promise<void>) {
     const adapters = this.selectedAdapters(voice, await this.d.store.listAdaptersByGroup(voice.training_group));
@@ -360,7 +371,8 @@ export class VoiceService {
           const attempts = Number(adapter.metrics.dispatch_attempts ?? 0);
           if (dispatched && attempts >= 3) throw new ArtifactError('Voice training task expired before completing');
           const config = adapter.settings.training_config; if (!object(config)) throw new ArtifactError('Adapter receipt is missing its training settings');
-          const started = await this.d.worker.train({ model: adapter.model, source_audio_url: text(adapter.settings.source_audio_url) ? adapter.settings.source_audio_url : voice.sample_url!, sample_metadata: object(adapter.settings.sample_metadata) ? adapter.settings.sample_metadata : voice.metadata, training_config: config, checkpoint_fingerprint: adapter.checkpoint_fingerprint }, { idempotencyKey: adapter.task_id });
+          const mixAudioUrl = text(adapter.settings.mix_audio_url) ? adapter.settings.mix_audio_url : text(voice.metadata.source_url) ? voice.metadata.source_url : undefined;
+          const started = await this.d.worker.train({ model: adapter.model, source_audio_url: text(adapter.settings.source_audio_url) ? adapter.settings.source_audio_url : voice.sample_url!, ...(mixAudioUrl ? { mix_audio_url: mixAudioUrl } : {}), sample_metadata: object(adapter.settings.sample_metadata) ? adapter.settings.sample_metadata : voice.metadata, training_config: config, checkpoint_fingerprint: adapter.checkpoint_fingerprint }, { idempotencyKey: adapter.task_id });
           if (started.task_id !== adapter.task_id) throw new ArtifactError('Training admission task identifier mismatch');
           await assertLease(); await this.d.store.updateVoiceAdapter(adapter.id, { metrics: { ...adapter.metrics, dispatched: true, dispatch_attempts: attempts + 1, stage: 'queued' }, error: null });
           return;
