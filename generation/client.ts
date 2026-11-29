@@ -28,6 +28,7 @@ export interface Release {
   dcw_enabled?: boolean;
   cfg_interval_start?: number;
   cfg_interval_end?: number;
+  infer_method?: 'ode' | 'sde';
   sampler_mode?: 'euler' | 'heun';
   enable_normalization?: boolean;
   lm_cfg_scale?: number;
@@ -117,6 +118,7 @@ export interface Result {
 
 export interface AudioMeta {
   prompt?: string;
+  caption?: string;
   lyrics?: string;
   seed?: number;
   language?: string;
@@ -261,19 +263,35 @@ export class Client {
     }
   }
 
+  private hold(taskId: string, targetBaseUrl: string): void {
+    if (process.env.VITEST || !taskId || !targetBaseUrl) return;
+    const holdTimeoutMs = timeout(process.env.ACESTEP_HOLD_TIMEOUT_MS, 540_000);
+    void fetch(`${targetBaseUrl}/v1/wait`, {
+      method: 'POST',
+      body: JSON.stringify({ task_id: taskId }),
+      headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(holdTimeoutMs),
+    })
+      .then((res) => res.body?.cancel())
+      .catch(() => {});
+  }
+
   async releaseTask(payload: Release, options: { idempotencyKey?: string } = {}): Promise<Result> {
     if (!payload.model) throw Object.assign(new Error('Model specification is required for AceStep task release'), { statusCode: 400 });
     const taskType = payload.task_type || payload.task || 'text2music';
     const body = { ...payload, task: taskType, task_type: taskType };
     if (body.src_audio_path) body.src_audio_path = cleanAudioPath(body.src_audio_path);
     if (body.reference_audio_path) body.reference_audio_path = cleanAudioPath(body.reference_audio_path);
-    const json = await this.request('/release_task', body, this.timeoutMs, options.idempotencyKey, this.endpointForModel(body.model));
+    const targetBaseUrl = this.endpointForModel(body.model);
+    const json = await this.request('/release_task', body, this.timeoutMs, options.idempotencyKey, targetBaseUrl);
     const data = this.unwrap(json);
     const id = data.task_id ?? data.id;
     if (typeof id !== 'string' || !id.trim()) throw transportError('AceStep release response is missing a task identifier');
     if (options.idempotencyKey !== undefined && id !== options.idempotencyKey) throw transportError('AceStep release task identifier does not match the admission key');
     if (state(data.status) === 'error') throw transportError(data.error || data.message || json.error || 'AceStep rejected task');
-    return { task_id: id, status: state(data.status), message: data.message ?? json.error };
+    const status = state(data.status);
+    if (status === 'pending' || status === 'processing') this.hold(id, targetBaseUrl);
+    return { task_id: id, status, message: data.message ?? json.error };
   }
 
   private resolveStemMap(rawStems: unknown, targetBaseUrl?: string): Record<string, string> {
@@ -302,7 +320,9 @@ export class Client {
     const data = this.unwrap(await this.request('/isolate', { ...payload, src_audio_path: cleanAudioPath(payload.src_audio_path), wait: payload.wait ?? false }, this.timeoutMs, options.idempotencyKey, this.baseModelUrl));
     const id = data.task_id ?? data.id;
     if (options.idempotencyKey !== undefined && id !== options.idempotencyKey) throw transportError('AceStep separation task identifier does not match the admission key');
-    return { ...data, task_id: id, status: state(data.status), stems: this.resolveStemMap(data.stems, this.baseModelUrl) } as any;
+    const status = state(data.status);
+    if (status === 'pending' || status === 'processing') this.hold(id, this.baseModelUrl);
+    return { ...data, task_id: id, status, stems: this.resolveStemMap(data.stems, this.baseModelUrl) } as any;
   }
 
   async queryResult(taskIds: string[], model?: string): Promise<Query> {
