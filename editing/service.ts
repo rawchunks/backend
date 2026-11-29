@@ -1138,7 +1138,7 @@ export class Service {
     const hasLayerNames = Boolean(merge.layerNames && merge.layerNames.length > 0);
     const id = `take-merge-${identity(songId, JSON.stringify({ ...merge, takeIds: [...merge.takeIds].sort(), ...(hasLayerNames ? { layerNames: [...merge.layerNames!].sort() } : {}), srcAudioUrl: merge.takeIds.length === 0 ? merge.srcAudioUrl : undefined }))}`;
     const previous = takes.find(take => take.id === id);
-    if (previous) return { success: true, take: previous, activeTakeId: id, versionState: 'merged' };
+    if (previous && previous.is_active) return { success: true, take: previous, activeTakeId: id, versionState: 'merged' };
     const masterCommits = commits.filter(c => (c.timeline_snapshot as any)?.action);
     if ((commits[0]?.id ?? null) !== merge.commitId && (masterCommits[0]?.id ?? null) !== merge.commitId) throw failure('The master changed. Reload its current version before merging.', 409);
     if ((!merge.takeIds.length && !hasLayerNames) || new Set(merge.takeIds).size !== merge.takeIds.length) throw failure('Select distinct candidates to merge');
@@ -1163,21 +1163,21 @@ export class Service {
       if (regions.length) remaining.push({ id: candidate!.id, provenance: { ...candidate!.provenance!, regions } });
       else consume.push(candidate!.id);
     }
-    const [source, rendered] = await Promise.all([readAudio(song.url), readAudio(merge.srcAudioUrl)]);
+    const [source, rendered] = await Promise.all([readAudio(song.url), readAudio(canonicalAudioUrl(merge.srcAudioUrl))]);
     const renderedWave = readWave(await decodeWave(rendered.buffer));
-    const offset = start > 0.05 && renderedWave.duration < end - 0.05 ? 0 : start;
+    const offset = merge.audioOffset !== undefined ? merge.audioOffset : start;
     const spliceRegion = renderedWave.duration > end - offset + 0.05 && candidates.some(c => c?.task === 'extend')
       ? { start, end: start + renderedWave.duration - offset }
       : merge.region;
     const audio = await composeEdit(source.buffer, rendered.buffer, spliceRegion, offset, true);
-    const url = await guarded(assertLease, () => uploadToR2('versions', `edits/${id}.wav`, audio, 'audio/wav'));
+    const url = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, audio, 'audio/wav'));
     const master = stems.find(stem => stem.name.toLowerCase() === 'master' || stem.id.startsWith('stem-master') || stem.id.startsWith('stm-master'));
-    const provenance: TakeProvenance = { taskId: id, sourceUrl: song.url, sourceTakeId: takes.find(take => take.is_active && take.provenance?.target === 'master')?.id ?? null, sourceDuration: readWave(await decodeWave(source.buffer)).duration, target: 'master', targetStemId: master?.id ?? null, region: merge.region, outputDuration: readWave(audio).duration, audioOffset: start, candidates: merge.takeIds, original: merge.original, parameters: { commitId: merge.commitId, placements, ...(hasLayerNames ? { layerNames: merge.layerNames } : {}) } };
+    const provenance: TakeProvenance = { taskId: id, sourceUrl: song.url, sourceTakeId: takes.find(take => take.is_active && (take.provenance?.target === 'master' || take.task === 'text2music'))?.id ?? null, sourceDuration: readWave(await decodeWave(source.buffer)).duration, target: 'master', targetStemId: master?.id ?? null, region: merge.region, outputDuration: readWave(audio).duration, audioOffset: start, candidates: merge.takeIds, original: merge.original, parameters: { commitId: merge.commitId, placements, ...(hasLayerNames ? { layerNames: merge.layerNames } : {}) } };
     const take = { id, song_id: songId, stem_id: master?.id ?? null, take_number: nextTake(takes), task: 'merge', model: candidates[0]?.model ?? 'daw-mixdown', prompt: null, lyrics: null, url, is_active: true, provenance };
     const commit = { id: `commit-${id}`, song_id: songId, user_address: address(userAddress ?? song.creator), parent_commit_id: commits[0]?.id ?? merge.commitId, message: 'Merged section', timeline_snapshot: { action: 'merge', activeTakeId: id, takes: candidates, provenance, timestamp: new Date().toISOString() } };
     await guarded(assertLease, () => activateTake(songId, master?.id ?? null, id, { take, consume, remaining, master: true, url, duration: provenance.outputDuration!, commit }));
     void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
-    return { success: true, activeTakeId: id, take, commit, versionState: 'merged' };
+    return { success: true, activeTakeId: id, take: presentItem(take), commit, versionState: 'merged' };
   }
 
   async deleteTake(takeId: string) {
