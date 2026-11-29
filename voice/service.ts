@@ -13,9 +13,18 @@ import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './fo
 import { RequestError, checkUserOrPair, getWalletPair } from '../databases/users.js';
 
 export const VOICE_MODELS = { sft: 'acestep-v15-xl-sft' } as const;
-const SUPPORTED_VOICE_RUNTIME_MODELS = new Set<string>(['acestep-v15-xl-sft', 'acestep-v15-xl-turbo']);
+const SUPPORTED_VOICE_RUNTIME_MODELS = new Set<string>(['acestep-v15-xl-sft', 'acestep-v15-xl-base', 'acestep-v15-xl-turbo']);
 export type VoiceMode = 'reference' | 'trained';
 const hash = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
+
+export function applyVoiceTrigger(prompt: string, triggerTag?: string): string {
+  const tag = typeof triggerTag === 'string' ? triggerTag.trim() : '';
+  const body = typeof prompt === 'string' ? prompt.trim() : '';
+  if (!tag) return body;
+  if (!body) return tag;
+  if (body.toLowerCase().includes(tag.toLowerCase())) return body;
+  return `${tag}, ${body}`;
+}
 function stable(value: any): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stable(value[k])}`).join(',')}}`;
