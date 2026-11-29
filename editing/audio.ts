@@ -344,6 +344,20 @@ export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
     waves.push(wave);
     if (wave.frames > maxFrames) maxFrames = wave.frames;
   }
+  let peak = 0;
+  for (let frame = 0; frame < maxFrames; frame++) {
+    for (let ch = 0; ch < base.channels; ch++) {
+      let sum = 0;
+      for (const wave of waves) {
+        if (frame < wave.frames) {
+          sum += readSampleValue(wave, wave.samples, frame, ch);
+        }
+      }
+      const abs = Math.abs(sum);
+      if (abs > peak) peak = abs;
+    }
+  }
+  const headroomScale = peak > 0.98 ? 0.98 / peak : 1.0;
   const samples = Buffer.alloc(maxFrames * base.frameBytes, base.format === 1 && base.bits === 8 ? 128 : 0);
   for (let frame = 0; frame < maxFrames; frame++) {
     for (let ch = 0; ch < base.channels; ch++) {
@@ -353,7 +367,7 @@ export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
           sum += readSampleValue(wave, wave.samples, frame, ch);
         }
       }
-      writeSampleValue(base, samples, frame, ch, sum);
+      writeSampleValue(base, samples, frame, ch, sum * headroomScale);
     }
   }
   return encodeWave(base, samples);
