@@ -1183,6 +1183,7 @@ export interface RenderShotOptions {
   onFrameSynced?: (shot: Shot, frame: Frame) => Promise<void> | void;
   onRepairTake?: (shot: Shot, review: Review) => Promise<boolean>;
   onReviewReady?: (shot: Shot, takeId: string, review: Review) => Promise<void> | void;
+  onGateBPromise?: (promise: Promise<void>) => void;
 }
 
 export interface RenderShotResult {
@@ -1450,7 +1451,7 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
 
   const takeId = `take-${randomUUID().slice(0, 8)}`;
   const clipKey = `videos/wip/${songId}/shots/${shot.id}-${takeId.slice(-8)}.mp4`;
-  const clipUrl = await uploadToR2('versions', clipKey, bestResult.mp4, 'video/mp4', 'public, max-age=86400');
+  const clipUrl = await stageToR2('versions', clipKey, bestResult.mp4, 'video/mp4', { cacheControl: 'public, max-age=86400' });
 
   const trimInSec = bestResult.chained ? 0 : bestResult.review.alignedTrimSec;
   const take: Take = {
@@ -1467,11 +1468,11 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
     createdAt: Date.now(),
   };
 
-  // Non-blocking background Gate B on single-shot redos: clip plays immediately after Gate A (~11-14s),
+  // Non-blocking background Gate B: clip plays immediately after Gate A,
   // while multimodal anatomy/physics/reference scorecard populates asynchronously when ready.
   if (asyncCritic && quality !== '544p' && bestResult.review.passed && onReviewReady) {
     const captured = bestResult;
-    void evaluateClip({
+    const gateB = evaluateClip({
       mp4Buffer: captured.mp4,
       shot: captured.evalShot,
       quality,
@@ -1483,6 +1484,7 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
     })
       .then((fullReview) => onReviewReady(shot, takeId, fullReview))
       .catch(() => {});
+    opts.onGateBPromise?.(gateB);
   }
 
   return {
@@ -1724,7 +1726,7 @@ export async function editShotClip(opts: {
 
   const takeId = `take-${randomUUID().slice(0, 8)}`;
   const clipKey = `videos/wip/${songId}/shots/${shot.id}-e${shot.editTurns + 1}-${takeId.slice(-8)}.mp4`;
-  const clipUrl = await uploadToR2('versions', clipKey, rendered.mp4, 'video/mp4', 'public, max-age=86400');
+  const clipUrl = await stageToR2('versions', clipKey, rendered.mp4, 'video/mp4', { cacheControl: 'public, max-age=86400' });
 
   if (quality !== '544p' && review.passed && onReviewReady) {
     void evaluateClip({
