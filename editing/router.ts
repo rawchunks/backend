@@ -4,18 +4,21 @@ import { service } from './service.js';
 import { generateStrudelPattern } from '../agents/composer/service.js';
 import { readSong, readTake, readUser, checkUser } from '../databases/users.js';
 import { songSql } from '../databases/client.js';
-import { uploadToR2, readAudio } from '../storage/r2.js';
+import { getR2Url, uploadToR2, readAudio, serveMedia } from '../storage/r2.js';
 import { readWave, extractWavBipolarPeaks, getInMemoryPeaks, setInMemoryPeaks } from './audio.js';
+import { analyzeRhythm } from './analysis.js';
 import { randomUUID } from 'node:crypto';
 import { getWipState, setWipState, deleteWipState, getCachedPeaks, setCachedPeaks, subscribeTask, WIP_TTL_SECONDS } from '../broker/valkey.js';
 import { stateStreams } from '../broker/stream.js';
+
+const audioUrlSchema = z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/i.test(value) || /^https?:\/\//i.test(value));
 
 const baseSchema = {
   songId: z.string().min(1),
   stemId: z.string().optional(),
   sourceTakeId: z.string().optional(),
   userAddress: z.string().min(10),
-  srcAudioUrl: z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/i.test(value) || /^https?:\/\//i.test(value)).optional(),
+  srcAudioUrl: audioUrlSchema.optional(),
   modelQuality: z.enum(['turbo', 'sft', 'base']).optional(),
   modelVariant: z.enum(['turbo', 'sft', 'base']).optional(),
   seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
@@ -24,6 +27,10 @@ const baseSchema = {
   timeSignature: z.string().optional(),
   vocalLanguage: z.string().optional(),
   globalCaption: z.string().optional(),
+  voiceId: z.string().min(1).optional(),
+  voiceMode: z.enum(['reference', 'trained']).optional(),
+  voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
+  refAudioUrl: audioUrlSchema.optional(),
 };
 
 const editSectionSchema = z.object({
@@ -118,13 +125,11 @@ const applySchema = z.object({
 import { requireSessionPayment } from '../broker/payment.js';
 
 const PAID_EDIT_ACTIONS: Record<string, string> = {
-  '/extract': 'edit-extract',
   '/slice': 'edit-extract',
   '/edit': 'edit-section',
   '/layer': 'edit-layer',
   '/extend': 'edit-extend',
   '/remix': 'edit-remix',
-  '/isolate': 'edit-isolate',
   '/apply': 'edit-apply',
 };
 
@@ -159,7 +164,9 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         request.routeOptions?.url?.startsWith('/wip/') ||
         request.url.includes('/editing/wip/') ||
         request.routeOptions?.url === '/peaks' ||
-        request.url.includes('/editing/peaks');
+        request.url.includes('/editing/peaks') ||
+        request.routeOptions?.url?.startsWith('/audio/') ||
+        request.url.includes('/editing/audio/');
       if (isWipOrPeaksRoute) {
         return;
       }
@@ -269,6 +276,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         editLatentCrossfadeFrames: p.editLatentCrossfadeFrames,
         editCrossfadeSec: p.editCrossfadeSec,
         srcAudioUrl: p.srcAudioUrl,
+        voiceId: p.voiceId,
+        voiceMode: p.voiceMode,
+        voiceCoverStrength: p.voiceCoverStrength,
+        refAudioUrl: p.refAudioUrl,
       });
       return reply.status(202).send(res);
     } catch (err: any) {
@@ -303,6 +314,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         editStart: p.editStart ?? p.start,
         editEnd: p.editEnd ?? p.end,
         srcAudioUrl: p.srcAudioUrl,
+        voiceId: p.voiceId,
+        voiceMode: p.voiceMode,
+        voiceCoverStrength: p.voiceCoverStrength,
+        refAudioUrl: p.refAudioUrl,
       });
       return reply.status(202).send(res);
     } catch (err: any) {
@@ -380,12 +395,29 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
 
   fastify.get('/peaks', async (request, reply) => {
     try {
-      const { url, bins } = z
+      const { url: rawUrl, bins } = z
         .object({
           url: z.string().url(),
           bins: z.coerce.number().int().min(16).max(2048).optional(),
         })
         .parse(request.query);
+      let url = rawUrl;
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.pathname.startsWith('/api/editing/audio/')) {
+          const key = decodeURIComponent(parsed.pathname.slice('/api/editing/audio/'.length));
+          if (/^(?:stems|sections|edits)\/[A-Za-z0-9._/-]+\.wav$/i.test(key)) {
+            url = getR2Url('versions', key);
+          }
+        } else if (parsed.pathname.startsWith('/api/generation/audio/')) {
+          const rest = decodeURIComponent(parsed.pathname.slice('/api/generation/audio/'.length));
+          if (/^[0-9a-f]{64}\/\d+\.wav$/i.test(rest)) {
+            url = getR2Url('songs', `generated/${rest}`);
+          }
+        }
+      } catch {
+        // Use rawUrl as-is
+      }
       const targetBins = bins ?? 512;
       const cacheKey = `${url}|${targetBins}`;
       const memPeaks = getInMemoryPeaks(cacheKey) ?? (targetBins === 512 ? getInMemoryPeaks(url) : undefined);
@@ -486,6 +518,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         editLatentCrossfadeFrames: p.editLatentCrossfadeFrames,
         editCrossfadeSec: p.editCrossfadeSec,
         srcAudioUrl: p.srcAudioUrl,
+        voiceId: p.voiceId,
+        voiceMode: p.voiceMode,
+        voiceCoverStrength: p.voiceCoverStrength,
+        refAudioUrl: p.refAudioUrl,
       });
       return reply.status(202).send(res);
     } catch (err: any) {
@@ -518,6 +554,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         editStart: p.editStart ?? p.start,
         editEnd: p.editEnd ?? p.end,
         srcAudioUrl: p.srcAudioUrl,
+        voiceId: p.voiceId,
+        voiceMode: p.voiceMode,
+        voiceCoverStrength: p.voiceCoverStrength,
+        refAudioUrl: p.refAudioUrl,
       });
       return reply.status(202).send(res);
     } catch (err: any) {
@@ -647,7 +687,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
 
   const handleActivate = async (request: any, reply: any) => {
     try {
-      const { songId, stemId, takeId, userAddress, action, composition } = z.object({ songId: z.string().min(1), stemId: z.string().optional(), takeId: z.string().min(1), userAddress: z.string().min(10).optional(), action: z.enum(['base', 'merge']).optional(), composition: z.object({ placements: z.array(z.object({ takeId: z.string().min(1), shift: z.number().finite() })).optional(), takeIds: z.array(z.string().min(1)).default([]), layerNames: z.array(z.string().min(1)).optional(), region: z.object({ start: z.number().finite().min(0), end: z.number().finite().positive() }), original: z.boolean(), commitId: z.string().nullable(), srcAudioUrl: z.url() }).optional() }).parse(request.body);
+      const { songId, stemId, takeId, userAddress, action, composition } = z.object({ songId: z.string().min(1), stemId: z.string().optional(), takeId: z.string().min(1), userAddress: z.string().min(10).optional(), action: z.enum(['base', 'merge']).optional(), composition: z.object({ placements: z.array(z.object({ takeId: z.string().min(1), shift: z.number().finite() })).optional(), takeIds: z.array(z.string().min(1)).default([]), layerNames: z.array(z.string().min(1)).optional(), region: z.object({ start: z.number().finite().min(0), end: z.number().finite().positive() }), audioOffset: z.number().finite().min(0).optional(), original: z.boolean(), commitId: z.string().nullable(), srcAudioUrl: z.url() }).optional() }).parse(request.body);
       const result = action ? await service.switchActiveTake(songId, stemId || null, takeId, userAddress, action, composition) : await service.switchActiveTake(songId, stemId || null, takeId, userAddress);
       return reply.send(result);
     } catch (err: any) {
@@ -692,6 +732,22 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send(history);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message });
+    }
+  });
+
+  fastify.get('/analysis/:songId', async (request, reply) => {
+    const { songId } = request.params as { songId: string };
+    const query = (request.query as { bpm?: string; meter?: string } | undefined) ?? {};
+    const hintBpm = query.bpm !== undefined && Number.isFinite(Number(query.bpm)) ? Number(query.bpm) : undefined;
+    const meter = query.meter !== undefined && Number.isFinite(Number(query.meter)) ? Number(query.meter) : undefined;
+    try {
+      const { song } = await readSong(request, songId);
+      if (!song.url) return reply.status(404).send({ error: 'Song audio is not ready yet' });
+      const { buffer } = await readAudio(song.url);
+      const rhythm = await analyzeRhythm(buffer, { bpm: hintBpm, meter, cacheUrl: song.url });
+      return reply.send(rhythm);
+    } catch (err: any) {
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Audio analysis failed' });
     }
   });
 
@@ -749,5 +805,23 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         error: err.message || 'Failed to generate Strudel pattern',
       });
     }
+  });
+
+  fastify.get('/audio/*', async (request, reply) => {
+    const rawKey = ((request.params as Record<string, string>)['*'] || '').replace(/^\/+/, '');
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      return reply.status(400).send({ error: 'Invalid editing audio identifier' });
+    }
+    if (
+      !/^(?:stems|sections|edits)\/[A-Za-z0-9._/-]+\.wav$/i.test(key) ||
+      key.split('/').some((part) => !part || part === '.' || part === '..')
+    ) {
+      return reply.status(400).send({ error: 'Invalid editing audio identifier' });
+    }
+    const destination = getR2Url('versions', key);
+    return serveMedia(request, reply, destination, 'audio/wav');
   });
 };
