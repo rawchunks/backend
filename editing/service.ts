@@ -5,12 +5,47 @@ import { client, refinementShift, type Release } from '../generation/client.js';
 import { getSongById } from '../databases/songs.js';
 import { createTake, activateTake, listTakesBySong, getTakeById, deleteTake } from '../databases/takes.js';
 import type { TakeProvenance } from '../databases/schema/takes.js';
-import { createStem, updateStemMixer, listStemsBySong } from '../databases/stems.js';
+import { createStem, createStemsBatch, updateStemMixer, listStemsBySong } from '../databases/stems.js';
 import { createCommit, listCommitsBySong } from '../databases/commits.js';
-import { persistAudioToR2, readAudio, uploadToR2 } from '../storage/r2.js';
-import { composeEdit, decodeWave, mixWaves, readWave, sliceWave, padWave, silentWave, getInMemoryPeaks } from './audio.js';
+import { filterInFlightUrls, getR2Url, persistAudioToR2, playableUrl, readAudio, stageToR2, uploadToR2, waitForInFlightAudio } from '../storage/r2.js';
+import { composeEdit, decodeWave, insertGapWave, matchLoudness, mixWaves, readWave, sliceWave, silentWave, getInMemoryPeaks } from './audio.js';
+import { peekCachedRhythm } from './analysis.js';
+import { resolveVoice, applyVoiceTrigger } from '../voice/service.js';
 import { scribeQueue, readStoredAlignment } from '../scribe/service.js';
 import { COMPLETE_PRESETS, partitionSongTags } from '../options.js';
+
+function canonicalAudioUrl(rawUrl: string): string {
+  if (typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.pathname.startsWith('/api/editing/audio/')) {
+      const key = decodeURIComponent(parsed.pathname.slice('/api/editing/audio/'.length));
+      if (/^(?:stems|sections|edits)\/[A-Za-z0-9._/-]+\.wav$/i.test(key)) {
+        return getR2Url('versions', key);
+      }
+    } else if (parsed.pathname.startsWith('/api/generation/audio/')) {
+      const rest = decodeURIComponent(parsed.pathname.slice('/api/generation/audio/'.length));
+      if (/^[0-9a-f]{64}\/\d+\.wav$/i.test(rest)) {
+        return getR2Url('songs', `generated/${rest}`);
+      }
+    }
+  } catch {
+    // Non-HTTP relative or plain identifier stays unchanged
+  }
+  return rawUrl;
+}
+
+function presentAudio(url: string, inFlight?: ReadonlySet<string>): string {
+  return playableUrl(url, '/api/editing/audio', inFlight);
+}
+
+function presentItem<T extends { url?: string | null }>(item: T, inFlight?: ReadonlySet<string>): T {
+  if (!item?.url) return item;
+  const peaks = getInMemoryPeaks(item.url);
+  const url = presentAudio(item.url, inFlight);
+  if (url === item.url && !peaks) return item;
+  return { ...item, url, ...(peaks ? { peaks } : {}) };
+}
 
 const stemsListeners = new Set<(songId: string) => void>();
 export function onStemsUpdated(fn: (songId: string) => void): () => void {
@@ -45,6 +80,10 @@ export interface Edit {
   remixStrength?: number;
   remixMode?: 'style' | 'preserve';
   srcAudioUrl?: string;
+  voiceId?: string;
+  voiceMode?: 'reference' | 'trained';
+  voiceCoverStrength?: number;
+  refAudioUrl?: string;
   modelQuality?: 'turbo' | 'sft' | 'base';
   modelVariant?: 'turbo' | 'sft' | 'base';
 }
@@ -54,6 +93,7 @@ export interface Merge {
   layerNames?: string[];
   placements?: { takeId: string; shift: number }[];
   region: { start: number; end: number };
+  audioOffset?: number;
   original: boolean;
   commitId: string | null;
   srcAudioUrl: string;
@@ -91,16 +131,36 @@ const editSchema = z.object({
   editLatentCrossfadeFrames: z.number().finite().int().min(0).optional(), editCrossfadeSec: z.number().finite().min(0).optional(),
   audioDuration: z.number().finite().min(5).optional(), remixStrength: z.number().finite().min(0).max(1).optional(), remixMode: z.enum(['style', 'preserve']).optional(),
   globalCaption: z.string().optional(), trackName: z.string().optional(), trackClasses: z.array(z.string()).optional(), legoContextTrackIds: z.array(z.string()).optional(),
+  voiceId: z.string().min(1).optional(), voiceMode: z.enum(['reference', 'trained']).optional(), voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
+  refAudioUrl: z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/i.test(value) || /^https?:\/\//i.test(value)).optional(),
 });
 
-function buildSongStyleDNA(parts: Array<string | undefined | null>, maxChars = 420): string {
+function cleanText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'n/a') return undefined;
+  return trimmed;
+}
+
+function cleanBpm(value: unknown): number | undefined {
+  if (typeof value === 'number') return Number.isFinite(value) && value >= 30 && value <= 300 ? value : undefined;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'n/a') return undefined;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) && parsed >= 30 && parsed <= 300 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function buildSongStyleDNA(parts: Array<string | undefined | null>, maxChars = 180): string {
   const seen = new Set<string>();
   const tokens: string[] = [];
   for (const part of parts) {
     if (typeof part !== 'string') continue;
     for (const piece of part.split(',')) {
       const trimmed = piece.trim();
-      if (!trimmed) continue;
+      if (!trimmed || trimmed.toLowerCase() === 'n/a') continue;
       const key = trimmed.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -111,7 +171,7 @@ function buildSongStyleDNA(parts: Array<string | undefined | null>, maxChars = 4
   return joined.length <= maxChars ? joined : joined.slice(0, maxChars).replace(/,\s*[^,]*$/, '').trim();
 }
 
-function mergeStylePrompt(userPrompt: string, songStyleDNA: string, maxChars = 480): string {
+function mergeStylePrompt(userPrompt: string, songStyleDNA: string, maxChars = 220): string {
   const cleanUser = userPrompt.trim();
   const cleanDNA = songStyleDNA.trim();
   if (!cleanUser) return cleanDNA;
@@ -177,12 +237,13 @@ export function sourceSettings(source: any, takes: any[], commits: any[], seen =
   const submitted = parameters.submitted ?? parameters;
   const resolved = parameters.resolved ?? {};
   const own = {
-    prompt: submitted.prompt ?? source.prompt ?? resolved.prompt,
-    lyrics: submitted.lyrics ?? source.lyrics ?? resolved.lyrics,
-    bpm: submitted.bpm ?? resolved.bpm,
-    keyScale: submitted.keyScale ?? resolved.keyScale ?? resolved.keyscale ?? resolved.key_scale,
-    timeSignature: submitted.timeSignature ?? resolved.timeSignature ?? resolved.timesignature ?? resolved.time_signature,
-    vocalLanguage: submitted.vocalLanguage ?? resolved.vocalLanguage ?? resolved.language ?? resolved.vocal_language,
+    prompt: cleanText(submitted.prompt) ?? cleanText(source.prompt) ?? cleanText(resolved.caption) ?? cleanText(resolved.prompt),
+    lyrics: cleanText(submitted.lyrics) ?? cleanText(source.lyrics) ?? cleanText(resolved.lyrics),
+    bpm: cleanBpm(submitted.bpm) ?? cleanBpm(resolved.bpm),
+    keyScale: cleanText(submitted.keyScale) ?? cleanText(resolved.keyScale) ?? cleanText(resolved.keyscale) ?? cleanText(resolved.key_scale),
+    timeSignature: cleanText(submitted.timeSignature) ?? cleanText(resolved.timeSignature) ?? cleanText(resolved.timesignature) ?? cleanText(resolved.time_signature),
+    vocalLanguage: cleanText(submitted.vocalLanguage) ?? cleanText(resolved.vocalLanguage) ?? cleanText(resolved.language) ?? cleanText(resolved.vocal_language),
+    voice: parameters.voice && typeof parameters.voice === 'object' ? parameters.voice : undefined,
   };
   const parentId = source.provenance?.sourceTakeId;
   const saved = takes.find(take => take.id === parentId) ?? commits.flatMap(commit => (commit.timeline_snapshot as any)?.takes ?? []).find(take => take.id === parentId);
