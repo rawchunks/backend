@@ -729,8 +729,27 @@ export async function awaitDirectorSongContext(
   signal?: AbortSignal,
   onSyncState?: (status: 'running' | 'done') => void
 ): Promise<{ song: Song; score: Score } | null> {
-  const song = await getSongById(songId);
+  const [song, cachedScore] = await Promise.all([
+    getSongById(songId),
+    readCachedScore(songId),
+  ]);
   if (!song) return null;
+
+  if (
+    cachedScore &&
+    cachedScore.songId === songId &&
+    cachedScore.bars?.length > 0 &&
+    cachedScore.stems &&
+    Object.keys(cachedScore.stems).length > 0
+  ) {
+    const hasAlignedWords = cachedScore.sections.some((sec) =>
+      sec.lyrics?.some((line) => Array.isArray(line.words) && line.words.length > 0)
+    );
+    const hasVocals = Boolean(cachedScore.vocalStemUrl);
+    if (hasAlignedWords || !hasVocals) {
+      return { song, score: cachedScore };
+    }
+  }
 
   const [initialStems, cachedRhythm] = await Promise.all([
     loadSongStems(songId),

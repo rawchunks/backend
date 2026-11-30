@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { withJobLock } from '../../broker/valkey.js';
 import { projectSongs } from '../../databases/songs.js';
 import { readSong, RequestError } from '../../databases/users.js';
-import { deleteFromR2 } from '../../storage/r2.js';
+import { deleteFromR2, filterInFlightUrls, getR2Url, playableUrl, serveMedia } from '../../storage/r2.js';
 import {
   createEmptyPlan,
   reflectAndRepairTake,
@@ -44,7 +44,7 @@ import {
   getWip,
   isAbortError,
   MAX_ASSETS,
-  publishJobEvent,
+  publishJobEvent as rawPublishJobEvent,
   pushTake,
   saveWip,
   selectTake,
@@ -165,9 +165,112 @@ const assembleBody = z.object({
   saveAfter: z.boolean().optional(),
 });
 
+function presentMediaUrl(
+  url: string | null | undefined,
+  inFlight?: ReadonlySet<string>,
+): string | null | undefined {
+  if (!url) return url;
+  return playableUrl(url, '/api/video/media', inFlight);
+}
+
+function collectWipUrls(wip: Wip): string[] {
+  const urls: string[] = [];
+  if (wip.previewUrl) urls.push(wip.previewUrl);
+  if (!wip.plan) return urls;
+  for (const asset of wip.plan.bible.assets) {
+    if (asset.url) urls.push(asset.url);
+  }
+  for (const sec of wip.plan.sections) {
+    for (const sh of sec.shots) {
+      if (sh.clipUrl) urls.push(sh.clipUrl);
+      if (sh.startFrame?.url) urls.push(sh.startFrame.url);
+      if (sh.endFrame?.url) urls.push(sh.endFrame.url);
+      if (Array.isArray(sh.takes)) {
+        for (const tk of sh.takes) {
+          if (tk.url) urls.push(tk.url);
+        }
+      }
+    }
+  }
+  return urls;
+}
+
+function presentWip(wip: Wip, inFlight?: ReadonlySet<string>): Wip {
+  const previewUrl = presentMediaUrl(wip.previewUrl, inFlight);
+  if (!wip.plan) {
+    return previewUrl === wip.previewUrl ? wip : { ...wip, previewUrl };
+  }
+  return {
+    ...wip,
+    ...(wip.previewUrl !== undefined ? { previewUrl } : {}),
+    plan: {
+      ...wip.plan,
+      bible: {
+        ...wip.plan.bible,
+        assets: wip.plan.bible.assets.map((asset) => {
+          const url = presentMediaUrl(asset.url, inFlight) || asset.url;
+          return url === asset.url ? asset : { ...asset, url };
+        }),
+      },
+      sections: wip.plan.sections.map((sec) => ({
+        ...sec,
+        shots: sec.shots.map((sh) => {
+          const clipUrl = presentMediaUrl(sh.clipUrl, inFlight);
+          const startUrl = sh.startFrame?.url
+            ? presentMediaUrl(sh.startFrame.url, inFlight) || sh.startFrame.url
+            : undefined;
+          const endUrl = sh.endFrame?.url
+            ? presentMediaUrl(sh.endFrame.url, inFlight) || sh.endFrame.url
+            : undefined;
+          const takes = Array.isArray(sh.takes)
+            ? sh.takes.map((tk) => {
+                const url = presentMediaUrl(tk.url, inFlight) || tk.url;
+                return url === tk.url ? tk : { ...tk, url };
+              })
+            : sh.takes;
+          return {
+            ...sh,
+            ...(sh.clipUrl !== undefined ? { clipUrl } : {}),
+            ...(sh.startFrame && startUrl !== undefined && startUrl !== sh.startFrame.url
+              ? { startFrame: { ...sh.startFrame, url: startUrl } }
+              : {}),
+            ...(sh.endFrame && endUrl !== undefined && endUrl !== sh.endFrame.url
+              ? { endFrame: { ...sh.endFrame, url: endUrl } }
+              : {}),
+            ...(takes !== sh.takes ? { takes } : {}),
+          };
+        }),
+      })),
+    },
+  };
+}
+
+async function presentWipAsync(wip: Wip): Promise<Wip> {
+  const inFlight = await filterInFlightUrls(collectWipUrls(wip));
+  return presentWip(wip, inFlight);
+}
+
+function presentEvent(event: Record<string, unknown>): Record<string, unknown> {
+  let out = event;
+  if (out.wip && typeof out.wip === 'object') {
+    out = { ...out, wip: presentWip(out.wip as Wip) };
+  }
+  if (typeof out.url === 'string') {
+    const live = presentMediaUrl(out.url);
+    if (live && live !== out.url) {
+      out = out === event ? { ...out, url: live } : { ...out, url: live };
+    }
+  }
+  return out;
+}
+
+function publishJobEvent(songId: string, event: Record<string, unknown>): Promise<void> {
+  return rawPublishJobEvent(songId, presentEvent(event));
+}
+
 function writeNdjson(stream: PassThrough, event: Record<string, unknown>): void {
   if (!stream.destroyed && !stream.writableEnded) {
-    stream.write(`${JSON.stringify(event)}\n`);
+    stream.write(`${JSON.stringify(presentEvent(event))}\n`);
   }
 }
 
@@ -308,7 +411,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send({
         song: projected,
         score: analyzed.score,
-        wip,
+        wip: await presentWipAsync(wip),
       });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
@@ -362,10 +465,11 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
     });
 
     const cur = (await getWip(songId, { consistent: true }).catch(() => null)) ?? createIdleWip(songId, '720p');
-    conn.send({ type: 'wip', wip: cur });
+    const presentedCur = await presentWipAsync(cur);
+    conn.send({ type: 'wip', wip: presentedCur });
 
     if (activeFreshJobs(cur).length === 0) {
-      conn.send({ type: 'done', wip: cur });
+      conn.send({ type: 'done', wip: presentedCur });
       cleanup();
       return reply.send(conn.stream);
     }
@@ -894,7 +998,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
             dst.source = 'generated';
             return saveWip(cur);
           });
-          return reply.send({ wip });
+          return reply.send({ wip: presentWip(wip) });
         }
 
         if (snapshot.plan.bible.assets.length >= MAX_ASSETS) {
@@ -920,7 +1024,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           cur.plan.bible.assets.push(created);
           return saveWip(cur);
         });
-        return reply.send({ wip });
+        return reply.send({ wip: presentWip(wip) });
       }
 
       if (!shotId) throw new Error('shotId is required for shot keyframes');
@@ -988,7 +1092,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         });
       });
 
-      return reply.send({ wip });
+      return reply.send({ wip: presentWip(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: formatUserError(err, 'Keyframe generation failed') });
@@ -1072,7 +1176,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         return saveWip(cur);
       });
 
-      return reply.send({ wip });
+      return reply.send({ wip: presentWip(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: err?.message || 'Upload failed' });
@@ -1258,9 +1362,6 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       return reply.code(403).send({ error: 'Unauthorized' });
     }
 
-    const analyzed = await awaitDirectorSongContext(songId);
-    if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
-
     const isSingleShot = Boolean(parsed.data.shotId);
     const jobRec = createJobRecord(
       'render',
@@ -1284,7 +1385,17 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       if (await job.checkCancelled()) {
         throw new CancelledError();
       }
-      const cur = await getWip(songId, { consistent: true });
+      const [analyzed, cur] = await Promise.all([
+        awaitDirectorSongContext(songId, job.signal),
+        getWip(songId, { consistent: true }),
+      ]);
+      if (await job.checkCancelled()) {
+        throw new CancelledError();
+      }
+      if (!analyzed) {
+        emitBoth({ type: 'error', message: 'Song not found', wip: cur ?? undefined });
+        return;
+      }
       if (!cur?.plan) {
         emitBoth({ type: 'error', message: 'Create a storyboard before rendering', wip: cur ?? undefined });
         return;
@@ -1431,8 +1542,8 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           jobRec.detail = isSingleShot
             ? 'Rendering'
             : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready · ${shotTag}`;
-          const snap = await persist();
-          emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', wip: snap });
+          emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', wip: cur });
+          void persist().catch(() => {});
         },
         onShotDone: async (shot, res) => {
           if (job.signal.aborted) return;
@@ -1697,7 +1808,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         }
       });
 
-      return reply.send({ wip });
+      return reply.send({ wip: presentWip(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: formatUserError(err, 'Clip edit failed') });
@@ -2017,6 +2128,31 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(500).send({ error: err?.message || 'Failed to discard project' });
     }
+  });
+
+  /**
+   * GET /video/media/*
+   * Immediate L1/L2 in-flight media serving for freshly staged WIP clips, frames, assets, and previews
+   * with HTTP 206 Range support and 302 redirect to permanent R2 once background upload completes.
+   */
+  fastify.get('/media/*', async (request, reply) => {
+    const rawKey = ((request.params as Record<string, string>)['*'] || '').replace(/^\/+/, '');
+    let key: string;
+    try {
+      key = decodeURIComponent(rawKey);
+    } catch {
+      return reply.status(400).send({ error: 'Invalid video media identifier' });
+    }
+    if (
+      !/^videos\/wip\/[A-Za-z0-9._/-]+\.(?:mp4|jpe?g|png|webp)$/i.test(key) ||
+      key.split('/').some((part) => !part || part === '.' || part === '..')
+    ) {
+      return reply.status(400).send({ error: 'Invalid video media identifier' });
+    }
+    const ext = key.split('.').pop()?.toLowerCase();
+    const defaultCt = ext === 'mp4' ? 'video/mp4' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const destination = getR2Url('versions', key);
+    return serveMedia(request, reply, destination, defaultCt);
   });
 
   /**
