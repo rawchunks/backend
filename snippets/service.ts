@@ -660,4 +660,32 @@ class Queue {
       console.warn('[snippet] Backfill seed skipped:', err);
     }
   }
+
+  private async workerLoop(): Promise<void> {
+    while (this.running) {
+      let item: { songId: string; tier: 'urgent' | 'backfill'; force: boolean } | null = null;
+      try {
+        item = await dequeueSnippet();
+      } catch {
+        await new Promise((r) => setTimeout(r, IDLE_POLL_MS));
+        continue;
+      }
+      if (!item) {
+        await new Promise((r) => setTimeout(r, IDLE_POLL_MS));
+        continue;
+      }
+      try {
+        await extractSnippet(item.songId, { force: item.force });
+      } catch (err) {
+        console.warn(`[snippet] Extraction failed for ${item.songId}:`, err);
+      } finally {
+        await finishSnippet(item.songId);
+      }
+      if (item.tier === 'backfill' && this.running) {
+        await new Promise((r) => setTimeout(r, BACKFILL_PACE_MS));
+      }
+    }
+  }
 }
+
+export const snippetQueue = new Queue();
