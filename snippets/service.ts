@@ -615,3 +615,49 @@ export async function resolvePublicCard(
   await cacheSet(cacheKey, card, 120, 15_000);
   return card;
 }
+
+class Queue {
+  private running = false;
+  private loops: Promise<void>[] = [];
+  private seedTimer: ReturnType<typeof setInterval> | null = null;
+
+  start(): void {
+    if (this.running || process.env.VITEST) return;
+    this.running = true;
+    void this.seedBackfill();
+    this.seedTimer = setInterval(() => {
+      void this.seedBackfill();
+    }, SEED_INTERVAL_MS);
+    this.seedTimer.unref?.();
+    for (let i = 0; i < WORKER_CONCURRENCY; i++) {
+      this.loops.push(this.workerLoop());
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    if (this.seedTimer) {
+      clearInterval(this.seedTimer);
+      this.seedTimer = null;
+    }
+    await Promise.allSettled(this.loops);
+    this.loops = [];
+  }
+
+  async enqueue(songId: string, options?: { priority?: 'urgent' | 'backfill'; force?: boolean }): Promise<boolean> {
+    if (!songId || process.env.VITEST) return false;
+    return enqueueSnippet(songId, options).catch(() => false);
+  }
+
+  private async seedBackfill(): Promise<void> {
+    if (!this.running) return;
+    try {
+      const ids = await listSongsNeedingSnippet(40);
+      for (const id of ids) {
+        await enqueueSnippet(id, { priority: 'backfill' }).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[snippet] Backfill seed skipped:', err);
+    }
+  }
+}
