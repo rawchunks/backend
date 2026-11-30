@@ -454,3 +454,118 @@ export async function getAdminPost(idOrSlug: string): Promise<Post | null> {
   `;
   return rows[0] ? postFromRow(rows[0]) : null;
 }
+
+function sameAuthor(postAuthorAddress: string, actor: WalletPair): boolean {
+  const target = postAuthorAddress.trim().toLowerCase();
+  return Boolean(
+    (actor.evmAddress && actor.evmAddress.toLowerCase() === target) ||
+    (actor.svmAddress && actor.svmAddress.toLowerCase() === target),
+  );
+}
+
+export async function createPost(input: DraftInput, authorAddress: string): Promise<Post> {
+  await ensureBlogTable();
+  const slug = validateSlug(input.slug || input.title);
+  const status = input.status === 'published' ? 'published' : 'draft';
+  const tags = cleanTags(input.tags);
+  if (status === 'published' && tags.length === 0) {
+    throw new RequestError('Add at least one tag before publishing', 400);
+  }
+  const id = `pst-${randomUUID()}`;
+  const faqs = Array.isArray(input.faqs)
+    ? input.faqs.filter((f) => f.q.trim() && f.a.trim()).map((f) => ({ q: f.q.trim(), a: f.a.trim() }))
+    : [];
+
+  await userSql`
+    INSERT INTO public.blog_posts (
+      id, slug, title, description, tldr, body, cover, cover_alt,
+      tags, featured, track, faqs, canonical, status, author_address,
+      published_at, updated_at, created_at
+    ) VALUES (
+      ${id},
+      ${slug},
+      ${input.title.trim()},
+      ${input.description.trim()},
+      ${(input.tldr || '').trim()},
+      ${input.body || ''},
+      ${input.cover?.trim() || null},
+      ${input.coverAlt?.trim() || null},
+      ${JSON.stringify(tags)}::jsonb,
+      ${Boolean(input.featured)},
+      ${input.track?.trim() || null},
+      ${JSON.stringify(faqs)}::jsonb,
+      ${input.canonical?.trim() || null},
+      ${status},
+      ${authorAddress},
+      ${status === 'published' ? new Date().toISOString() : null},
+      NOW(),
+      NOW()
+    )
+  `;
+  const created = await getAdminPost(id);
+  if (!created) throw new RequestError('Failed to create article', 500);
+  return created;
+}
+
+export async function updatePost(
+  id: string,
+  input: Partial<DraftInput>,
+  actor: WalletPair,
+): Promise<Post> {
+  await ensureBlogTable();
+  const existing = await getAdminPost(id);
+  if (!existing) throw new RequestError('Article not found', 404);
+  if (!actor.isAdmin && !sameAuthor(existing.authorAddress, actor)) {
+    throw new RequestError('You can only edit your own articles', 403);
+  }
+
+  const nextSlug = input.slug !== undefined ? validateSlug(input.slug) : existing.slug;
+  const nextTitle = input.title !== undefined ? input.title.trim() : existing.title;
+  const nextDescription = input.description !== undefined ? input.description.trim() : existing.description;
+  const nextTldr = input.tldr !== undefined ? input.tldr.trim() : existing.tldr;
+  const nextBody = input.body !== undefined ? input.body : existing.body;
+  const nextCover = input.cover !== undefined ? (input.cover?.trim() || null) : existing.cover;
+  const nextCoverAlt = input.coverAlt !== undefined ? (input.coverAlt?.trim() || null) : existing.coverAlt;
+  const nextTags = input.tags !== undefined ? cleanTags(input.tags) : existing.tags;
+  const nextFeatured = input.featured !== undefined ? Boolean(input.featured) : existing.featured;
+  const nextTrack = input.track !== undefined ? (input.track?.trim() || null) : existing.track;
+  const nextFaqs = input.faqs !== undefined
+    ? input.faqs.filter((f) => f.q.trim() && f.a.trim()).map((f) => ({ q: f.q.trim(), a: f.a.trim() }))
+    : existing.faqs;
+  const nextCanonical = input.canonical !== undefined ? (input.canonical?.trim() || null) : existing.canonical;
+  const nextStatus = input.status !== undefined ? (input.status === 'published' ? 'published' : 'draft') : existing.status;
+
+  if (nextStatus === 'published' && nextTags.length === 0) {
+    throw new RequestError('Add at least one tag before publishing', 400);
+  }
+
+  const nextPublishedAt =
+    nextStatus === 'published'
+      ? (existing.publishedAt || new Date().toISOString())
+      : existing.publishedAt;
+
+  await userSql`
+    UPDATE public.blog_posts
+    SET
+      slug = ${nextSlug},
+      title = ${nextTitle},
+      description = ${nextDescription},
+      tldr = ${nextTldr},
+      body = ${nextBody},
+      cover = ${nextCover},
+      cover_alt = ${nextCoverAlt},
+      tags = ${JSON.stringify(nextTags)}::jsonb,
+      featured = ${nextFeatured},
+      track = ${nextTrack},
+      faqs = ${JSON.stringify(nextFaqs)}::jsonb,
+      canonical = ${nextCanonical},
+      status = ${nextStatus},
+      published_at = ${nextPublishedAt},
+      updated_at = NOW()
+    WHERE id = ${existing.id}
+  `;
+
+  const updated = await getAdminPost(existing.id);
+  if (!updated) throw new RequestError('Failed to update article', 500);
+  return updated;
+}
