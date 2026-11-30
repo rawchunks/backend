@@ -277,3 +277,89 @@ export async function verifySignedChallenge(input: {
   if (!valid) throw new RequestError('Invalid wallet signature', 401);
   return parsed.value;
 }
+
+/**
+ * Verifies a Thirdweb embedded wallet token and resolves its canonical
+ * [smartAccountEvm, swigSvm] identity pair — accepting either the smart account,
+ * the Swig SVM PDA, OR the underlying embedded admin EOA address.
+ */
+export async function resolveEmbeddedWalletToken(
+  token: string,
+  requestedAddress?: string | null,
+): Promise<EmbeddedIdentity> {
+  const cleanToken = token.trim();
+  if (!cleanToken || cleanToken.length > 8192 || /\s/.test(cleanToken)) {
+    throw new RequestError('Wallet authentication required', 401);
+  }
+  const clientId = (process.env.THIRDWEB_CLIENT_ID || '').trim();
+  if (!clientId) {
+    throw new RequestError('Wallet verification unavailable', 503);
+  }
+
+  const hash = createHash('sha256').update(cleanToken).digest('hex');
+  const cacheKey = `id:blog:tw:${hash}`;
+
+  const entry = await singleFlight(`blog:tw:${hash}`, async () => {
+    const cached = await cacheGet<{ pairs: Array<{ admin: string; evm: string; svm: string }> }>(
+      cacheKey,
+      TOKEN_L1_TTL_MS,
+    );
+    if (cached && cached.pairs.length > 0) return cached;
+
+    let response: Response;
+    try {
+      response = await fetch('https://embedded-wallet.thirdweb.com/api/2024-05-05/accounts', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer embedded-wallet-token:${cleanToken}`,
+          'x-client-id': clientId,
+        },
+        signal: AbortSignal.timeout(10000),
+        redirect: 'error',
+      });
+    } catch {
+      throw new RequestError('Wallet verification unavailable', 503);
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      throw new RequestError('Invalid wallet authentication', 401);
+    }
+    if (!response.ok) {
+      throw new RequestError('Wallet verification unavailable', 503);
+    }
+
+    const parsed = thirdwebAccountResponse.safeParse(await response.json().catch(() => null));
+    if (!parsed.success) {
+      throw new RequestError('Invalid wallet verification response', 503);
+    }
+
+    const admins = [...new Set(parsed.data.wallets.map((w) => w.address.toLowerCase()))];
+    const pairs: Array<{ admin: string; evm: string; svm: string }> = [];
+    for (const admin of admins) {
+      const [smartEvm, swigSvm] = await resolveCreditAddresses(admin);
+      pairs.push({ admin, evm: smartEvm.toLowerCase(), svm: swigSvm });
+    }
+    const next = { pairs };
+    await cacheSet(cacheKey, next, TOKEN_L2_TTL_SEC, TOKEN_L1_TTL_MS);
+    return next;
+  });
+
+  let matched = entry.pairs[0];
+  if (requestedAddress && requestedAddress.trim()) {
+    const wanted = parseAddress(requestedAddress).value;
+    const found = entry.pairs.find(
+      (p) => p.evm === wanted || p.svm === wanted || p.admin === wanted.toLowerCase(),
+    );
+    if (!found) {
+      throw new RequestError('Address does not belong to authenticated wallet', 403);
+    }
+    matched = found;
+  }
+
+  ensureSessionPairLinked([matched.evm, matched.svm]);
+  return {
+    owner: matched.evm,
+    addresses: [matched.evm, matched.svm],
+    admins: entry.pairs.map((p) => p.admin),
+  };
+}
