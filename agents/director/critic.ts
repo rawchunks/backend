@@ -326,29 +326,7 @@ export async function auditClipMotion(mp4Buffer: Buffer, signal?: AbortSignal): 
   const filePath = join(dir, 'shot.mp4');
   try {
     await writeFile(filePath, mp4Buffer);
-    const probe = await probeVideoStream(filePath, signal);
-
-    const { stdout } = await runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        filePath,
-        '-an',
-        '-vf',
-        `fps=${FPS},scale=${PROBE_W}:${PROBE_H},format=gray`,
-        '-f',
-        'rawvideo',
-        'pipe:1',
-      ],
-      30_000,
-      signal
-    );
-
-    return evaluateMotionFrames(stdout, probe.durationSec);
+    return await auditClipMotionFromPath(filePath, signal);
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -522,23 +500,42 @@ export async function evaluateGateA(opts: {
   leadInSec?: number;
   signal?: AbortSignal;
 }): Promise<GateAResult> {
-  const gateA = await auditClipMotion(opts.mp4Buffer, opts.signal);
-
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gatea-'));
+  const mp4Path = join(dir, 'shot.mp4');
+  let gateA: MotionAudit;
   let vocalSync: { alignedTrimSec: number; syncOffsetMs: number; correlation: number } | null = null;
-  if (opts.shot.chainedFromPrev) {
-    // Frame 0 of a velocity-carried shot joins the previous shot's exact cut frame and audio sample.
-    vocalSync = { alignedTrimSec: 0, syncOffsetMs: 0, correlation: 1 };
-  } else if (opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl)) {
-    vocalSync = await alignVocalEnvelope({
-      mp4Buffer: opts.mp4Buffer,
-      songAudioUrl: opts.songAudioUrl,
-      masterWavBuffer: opts.masterWavBuffer,
-      shotStartSec: opts.shot.startSec,
-      shotEndSec: opts.shot.endSec,
-      leadInSec: opts.leadInSec ?? 0,
-      clipDurationSec: gateA.durationSec,
-      signal: opts.signal,
-    });
+  try {
+    await writeFile(mp4Path, opts.mp4Buffer);
+    const needsVocalSync = !opts.shot.chainedFromPrev && Boolean(opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl));
+    const [motionAudit, aligned] = await Promise.all([
+      auditClipMotionFromPath(mp4Path, opts.signal),
+      needsVocalSync
+        ? alignVocalEnvelope({
+            mp4Buffer: opts.mp4Buffer,
+            mp4Path,
+            songAudioUrl: opts.songAudioUrl,
+            masterWavBuffer: opts.masterWavBuffer,
+            shotStartSec: opts.shot.startSec,
+            shotEndSec: opts.shot.endSec,
+            leadInSec: opts.leadInSec ?? 0,
+            clipDurationSec: opts.shot.renderSec,
+            signal: opts.signal,
+          })
+        : Promise.resolve(null),
+    ]);
+    gateA = motionAudit;
+    if (opts.shot.chainedFromPrev) {
+      vocalSync = { alignedTrimSec: 0, syncOffsetMs: 0, correlation: 1 };
+    } else if (aligned) {
+      const slotDurSec = Math.max(0.5, opts.shot.endSec - opts.shot.startSec);
+      const maxSlack = Math.max(0, gateA.durationSec - slotDurSec);
+      vocalSync = {
+        ...aligned,
+        alignedTrimSec: Math.round(Math.max(0, Math.min(maxSlack, aligned.alignedTrimSec)) * 1000) / 1000,
+      };
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 
   const failed = gateA.frozen || gateA.durationSec < 1.5;
