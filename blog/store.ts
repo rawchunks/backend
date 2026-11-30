@@ -569,3 +569,14 @@ export async function updatePost(
   if (!updated) throw new RequestError('Failed to update article', 500);
   return updated;
 }
+
+export async function deletePost(id: string, actor: WalletPair): Promise<boolean> {
+  await ensureBlogTable();
+  const existing = await getAdminPost(id);
+  if (!existing) return false;
+  if (!actor.isAdmin && !sameAuthor(existing.authorAddress, actor)) {
+    throw new RequestError('You can only delete your own articles', 403);
+  }
+  await userSql`DELETE FROM public.blog_posts WHERE id = ${existing.id}`;
+  return true;
+}
