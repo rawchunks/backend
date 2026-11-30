@@ -4,8 +4,10 @@ import { getR2Url, parseR2Url, readAudio, uploadToR2 } from '../storage/r2.js';
 import { sliceWave } from '../editing/audio.js';
 import { cacheGet, cacheSet, cached, singleFlight } from './cache.js';
 import { getSongById, isPublicInMode, projectSongs, queryPublicSongs } from './songs.js';
+import type { Snippet } from './schema/songs.js';
 import { listStemsBySong } from './stems.js';
 import { getWalletPairsByAddresses } from './users.js';
+import { ensureSnippet } from '../snippets/service.js';
 
 const EXTRACT_SECONDS = 16;
 const EXTRACT_OFFSET = 20;
@@ -31,6 +33,8 @@ export interface Track {
   licenses: number;
   stems: SeparatedStem[];
   extractSeconds: number;
+  snippetStart?: number;
+  peaks?: number[];
 }
 
 export interface Catalog {
@@ -86,7 +90,21 @@ export function parseWaveHeader(head: Buffer): WaveHeader | null {
   return { formatChunk, channels, rate, byteRate, blockAlign, bits, dataOffset, dataSize };
 }
 
-export function extractWindow(totalSeconds: number): { start: number; end: number } {
+export function extractWindow(
+  totalSeconds: number,
+  snippet?: Pick<Snippet, 'start' | 'end'> | null,
+): { start: number; end: number } {
+  if (
+    snippet &&
+    Number.isFinite(snippet.start) &&
+    Number.isFinite(snippet.end) &&
+    snippet.end > snippet.start &&
+    snippet.end - snippet.start <= 20.5
+  ) {
+    const start = Math.max(0, Math.min(totalSeconds > 0 ? totalSeconds : snippet.end, snippet.start));
+    const end = totalSeconds > 0 ? Math.min(totalSeconds, snippet.end) : snippet.end;
+    if (end > start + 0.5) return { start, end };
+  }
   if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return { start: 0, end: EXTRACT_SECONDS };
   if (totalSeconds <= EXTRACT_SECONDS) return { start: 0, end: totalSeconds };
   if (totalSeconds >= EXTRACT_OFFSET + EXTRACT_SECONDS + 4) {
@@ -121,13 +139,16 @@ async function fetchRange(url: string, start: number, end: number): Promise<Buff
   return buf;
 }
 
-async function sliceRemoteExtract(sourceUrl: string): Promise<Buffer> {
+async function sliceRemoteExtract(
+  sourceUrl: string,
+  snippet?: Pick<Snippet, 'start' | 'end'> | null,
+): Promise<Buffer> {
   const head = await fetchRange(sourceUrl, 0, 4095);
   const parsed = head ? parseWaveHeader(head) : null;
   if (parsed) {
     const totalFrames = Math.floor(parsed.dataSize / parsed.blockAlign);
     const totalSeconds = totalFrames / parsed.rate;
-    const win = extractWindow(totalSeconds);
+    const win = extractWindow(totalSeconds, snippet);
     const startFrame = Math.min(totalFrames, Math.floor(win.start * parsed.rate));
     const endFrame = Math.min(totalFrames, Math.floor(win.end * parsed.rate));
     const byteStart = parsed.dataOffset + startFrame * parsed.blockAlign;
@@ -141,7 +162,7 @@ async function sliceRemoteExtract(sourceUrl: string): Promise<Buffer> {
   const { buffer } = await readAudio(sourceUrl, 'audio/wav');
   const fullHead = parseWaveHeader(buffer);
   const totalSec = fullHead ? (fullHead.dataSize / fullHead.blockAlign) / fullHead.rate : 180;
-  const win = extractWindow(totalSec);
+  const win = extractWindow(totalSec, snippet);
   return sliceWave(buffer, win);
 }
 
@@ -202,7 +223,8 @@ async function buildCatalog(): Promise<Catalog> {
       licensePrice: Number(song.license_price ?? 0),
       licenses: Number(song.licenses ?? 0),
       stems: orderedStems,
-      extractSeconds: EXTRACT_SECONDS,
+      extractSeconds: song.snippet?.duration ? Math.round(song.snippet.duration) : EXTRACT_SECONDS,
+      ...(song.snippet ? { snippetStart: song.snippet.start, peaks: song.snippet.peaks } : {}),
     };
   });
 
@@ -243,9 +265,21 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       return reply.status(404).send({ error: 'Track not found' });
     }
 
-    const extractKey = `extracts/${song.id}/${stem}.wav`;
+    // Resolve smart snippet window so master & separated stems remain sample-accurate phase-locked
+    const smartSnippet = song.snippet?.url ? song.snippet : await ensureSnippet(song).catch(() => null);
+
+    // Master showcase audio directly serves the smart compressed MP3 snippet when available
+    if (stem === 'master' && smartSnippet?.url) {
+      reply.header('Cache-Control', 'public, max-age=86400');
+      return reply.redirect(smartSnippet.url, 302);
+    }
+
+    const windowTag = smartSnippet
+      ? `${smartSnippet.source}-${Math.round(smartSnippet.start * 10)}-${Math.round(smartSnippet.end * 10)}`
+      : 'default';
+    const extractKey = `extracts/${song.id}/${stem}-${windowTag}.wav`;
     const extractUrl = getR2Url('versions', extractKey);
-    const cacheKey = `showcase:ext:${song.id}:${stem}`;
+    const cacheKey = `showcase:ext:${song.id}:${stem}:${windowTag}`;
 
     const knownUrl = await cacheGet<string>(cacheKey, 60_000);
     if (knownUrl) {
@@ -253,7 +287,7 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       return reply.redirect(knownUrl, 302);
     }
 
-    // Check if the isolated 16s extract already exists on R2
+    // Check if the isolated smart-window extract already exists on R2
     try {
       const head = await fetch(extractUrl, { method: 'HEAD' });
       if (head.ok) {
@@ -279,8 +313,8 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       return reply.status(404).send({ error: 'Stem extract not available' });
     }
 
-    const sliced = await singleFlight(`showcase:slice:${song.id}:${stem}`, async () => {
-      const wav = await sliceRemoteExtract(sourceUrl!);
+    const sliced = await singleFlight(`showcase:slice:${song.id}:${stem}:${windowTag}`, async () => {
+      const wav = await sliceRemoteExtract(sourceUrl!, smartSnippet);
       await uploadToR2('versions', extractKey, wav, 'audio/wav').catch((err) => {
         request.log.warn({ err, extractKey }, 'Failed to cache showcase extract in R2');
       });
