@@ -363,3 +363,75 @@ export async function resolveEmbeddedWalletToken(
     admins: entry.pairs.map((p) => p.admin),
   };
 }
+
+async function resolveFromSignedToken(rawToken: string, via: 'cookie' | 'bearer'): Promise<Session | null> {
+  const payload = verifyToken<SessionPayload>(rawToken);
+  const now = Math.floor(Date.now() / 1000);
+  if (!payload || !payload.sub || payload.exp <= now) return null;
+  const pair =
+    (await getWalletPair(payload.sub).catch(() => null)) ||
+    (payload.evm ? await getWalletPair(payload.evm).catch(() => null) : null) ||
+    (payload.svm ? await getWalletPair(payload.svm).catch(() => null) : null);
+  if (!pair) return null;
+  return { address: pair.evmAddress || pair.svmAddress, pair, via };
+}
+
+export async function resolveSession(request: FastifyRequest): Promise<Session | null> {
+  // 1. First-party HttpOnly cross-subdomain cookie (.rawchunks.space SSO)
+  const cookies = parseCookies(request.headers.cookie);
+  if (cookies[SESSION_COOKIE]) {
+    const fromCookie = await resolveFromSignedToken(cookies[SESSION_COOKIE], 'cookie');
+    if (fromCookie) return fromCookie;
+  }
+
+  // 2. Bearer session token (localhost dev & cross-origin fallback)
+  const authHeader = request.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (bearer) {
+      const fromBearer = await resolveFromSignedToken(bearer, 'bearer');
+      if (fromBearer) return fromBearer;
+    }
+  }
+
+  // 3. Direct Thirdweb embedded wallet token
+  const walletToken = request.headers['x-wallet-auth-token'];
+  if (typeof walletToken === 'string' && walletToken.trim().length > 0) {
+    const reqAddr = typeof request.headers['x-session-user-address'] === 'string'
+      ? request.headers['x-session-user-address']
+      : null;
+    const identity = await resolveEmbeddedWalletToken(walletToken, reqAddr);
+    let pair =
+      (await getWalletPair(identity.owner).catch(() => null)) ||
+      (identity.addresses[1] ? await getWalletPair(identity.addresses[1]).catch(() => null) : null);
+    if (!pair) {
+      pair = await putWalletPair({
+        evmAddress: identity.addresses[0] ?? null,
+        svmAddress: identity.addresses[1] ?? null,
+      });
+    }
+    return { address: pair.evmAddress || pair.svmAddress, pair, via: 'token' };
+  }
+
+  return null;
+}
+
+export async function requireBlogRole(
+  request: FastifyRequest,
+  required: 'writer' | 'admin' = 'writer',
+): Promise<Session> {
+  const session = await resolveSession(request);
+  if (!session) {
+    throw new RequestError('Authentication required', 401);
+  }
+  const allowed = required === 'admin'
+    ? Boolean(session.pair.isAdmin)
+    : Boolean(session.pair.isAdmin || session.pair.isWriter);
+  if (!allowed) {
+    throw new RequestError(
+      required === 'admin' ? 'Admin access required' : 'Editorial access required',
+      403,
+    );
+  }
+  return session;
+}
