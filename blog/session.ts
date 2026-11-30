@@ -171,3 +171,109 @@ export function clearSessionCookies(request: FastifyRequest, reply: FastifyReply
   const clearIdentity = `${IDENTITY_COOKIE}=; ${cookieAttributes(request, false, 0)}`;
   reply.header('Set-Cookie', [clearSession, clearIdentity]);
 }
+
+function decodeBase58(input: string): Uint8Array {
+  let num = 0n;
+  for (const ch of input) {
+    const idx = BASE58_ALPHABET.indexOf(ch);
+    if (idx < 0) throw new RequestError('Invalid base58 encoding', 400);
+    num = num * 58n + BigInt(idx);
+  }
+  const bytes: number[] = [];
+  while (num > 0n) {
+    bytes.push(Number(num & 0xffn));
+    num >>= 8n;
+  }
+  bytes.reverse();
+  let leadingZeros = 0;
+  for (const ch of input) {
+    if (ch === '1') leadingZeros++;
+    else break;
+  }
+  const out = new Uint8Array(leadingZeros + bytes.length);
+  out.set(bytes, leadingZeros);
+  return out;
+}
+
+function decodeSignatureBytes(raw: string): Uint8Array {
+  const trimmed = raw.trim();
+  if (/^0x[0-9a-fA-F]+$/.test(trimmed)) {
+    return Uint8Array.from(Buffer.from(trimmed.slice(2), 'hex'));
+  }
+  if (/^[1-9A-HJ-NP-Za-km-z]{64,96}$/.test(trimmed)) {
+    try {
+      const decoded = decodeBase58(trimmed);
+      if (decoded.length === 64) return decoded;
+    } catch { /* fall through */ }
+  }
+  const fromB64 = Buffer.from(trimmed, 'base64');
+  if (fromB64.length === 64) return Uint8Array.from(fromB64);
+  throw new RequestError('Invalid signature format', 400);
+}
+
+export function createChallenge(rawAddress: string): { message: string; challengeToken: string; expiresAt: string } {
+  const parsed = parseAddress(rawAddress);
+  const nonce = randomBytes(16).toString('hex');
+  const issuedAt = new Date().toISOString();
+  const exp = Date.now() + CHALLENGE_TTL_MS;
+  const message = [
+    'Rawchunks Editorial Sign-In',
+    `Address: ${parsed.value}`,
+    `Nonce: ${nonce}`,
+    `Issued: ${issuedAt}`,
+  ].join('\n');
+  const challengeToken = signToken({
+    address: parsed.value,
+    nonce,
+    issuedAt,
+    exp,
+  } satisfies ChallengePayload);
+  return { message, challengeToken, expiresAt: new Date(exp).toISOString() };
+}
+
+export async function verifySignedChallenge(input: {
+  address: string;
+  message: string;
+  signature: string;
+  challengeToken: string;
+}): Promise<string> {
+  const parsed = parseAddress(input.address);
+  const payload = verifyToken<ChallengePayload>(input.challengeToken);
+  if (!payload || payload.exp < Date.now() || payload.address !== parsed.value) {
+    throw new RequestError('Sign-in challenge expired or invalid', 401);
+  }
+  const expectedMessage = [
+    'Rawchunks Editorial Sign-In',
+    `Address: ${payload.address}`,
+    `Nonce: ${payload.nonce}`,
+    `Issued: ${payload.issuedAt}`,
+  ].join('\n');
+  if (input.message !== expectedMessage) {
+    throw new RequestError('Signed message does not match challenge', 401);
+  }
+  if (parsed.kind === 'evm') {
+    if (!/^0x[0-9a-fA-F]+$/.test(input.signature.trim())) {
+      throw new RequestError('Invalid EVM signature', 401);
+    }
+    const valid = await verifyMessage({
+      address: parsed.value as Hex,
+      message: input.message,
+      signature: input.signature.trim() as Hex,
+    }).catch(() => false);
+    if (!valid) throw new RequestError('Invalid wallet signature', 401);
+    return parsed.value;
+  }
+
+  const pubBytes = decodeBase58(parsed.value);
+  if (pubBytes.length !== 32) throw new RequestError('Invalid Solana address', 400);
+  const sigBytes = decodeSignatureBytes(input.signature);
+  if (sigBytes.length !== 64) throw new RequestError('Invalid Solana signature', 401);
+  const key = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubBytes)]),
+    format: 'der',
+    type: 'spki',
+  });
+  const valid = cryptoVerify(null, Buffer.from(input.message, 'utf8'), key, Buffer.from(sigBytes));
+  if (!valid) throw new RequestError('Invalid wallet signature', 401);
+  return parsed.value;
+}
