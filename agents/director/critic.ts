@@ -135,6 +135,7 @@ async function extractBandpassPcm(inputPath: string, signal?: AbortSignal): Prom
  */
 export async function alignVocalEnvelope(opts: {
   mp4Buffer: Buffer;
+  mp4Path?: string;
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   shotStartSec: number;
@@ -152,16 +153,12 @@ export async function alignVocalEnvelope(opts: {
   }
 
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-vsync-'));
-  const mp4Path = join(dir, 'clip.mp4');
+  const mp4Path = opts.mp4Path ?? join(dir, 'clip.mp4');
   const wavPath = join(dir, 'song.wav');
   try {
-    await writeFile(mp4Path, opts.mp4Buffer);
-    const candPcm = await extractBandpassPcm(mp4Path, opts.signal);
-    if (!candPcm) {
-      return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
+    if (!opts.mp4Path) {
+      await writeFile(mp4Path, opts.mp4Buffer);
     }
-    const candEnv = rmsEnvelope(candPcm);
-
     const wav = opts.masterWavBuffer
       ? opts.masterWavBuffer
       : await decodeWave((await readAudio(opts.songAudioUrl!)).buffer);
@@ -176,10 +173,14 @@ export async function alignVocalEnvelope(opts: {
     const sliced = sliceWave(wav, { start: actualStart, end: sliceEnd });
     await writeFile(wavPath, sliced);
 
-    const refRawPcm = await extractBandpassPcm(wavPath, opts.signal);
-    if (!refRawPcm) {
+    const [candPcm, refRawPcm] = await Promise.all([
+      extractBandpassPcm(mp4Path, opts.signal),
+      extractBandpassPcm(wavPath, opts.signal),
+    ]);
+    if (!candPcm || !refRawPcm) {
       return { alignedTrimSec: Math.round(baseTrim * 1000) / 1000, syncOffsetMs: 0, correlation: 0 };
     }
+    const candEnv = rmsEnvelope(candPcm);
     const refRawEnv = rmsEnvelope(refRawPcm);
     const padFrames = Math.round(missingPreSec / (VOCAL_ENV_HOP_MS / 1000));
     const refEnv = new Float32Array(padFrames + refRawEnv.length);
@@ -218,7 +219,8 @@ export interface MotionAudit {
  */
 export function evaluateMotionFrames(
   rawGray: Buffer,
-  durationSec: number
+  durationSec: number,
+  sampleFps = FPS
 ): MotionAudit {
   const totalFrames = Math.floor(rawGray.length / PROBE_FRAME_BYTES);
   if (totalFrames < 2) {
@@ -234,6 +236,7 @@ export function evaluateMotionFrames(
   let sum1 = 0;
   let peakVal = -1;
   let peakIdx = 0;
+  const settleFrames = Math.max(1, Math.round((3 * sampleFps) / FPS));
 
   for (let f = 1; f < totalFrames; f++) {
     const prevOff = (f - 1) * PROBE_FRAME_BYTES;
@@ -245,14 +248,15 @@ export function evaluateMotionFrames(
     const norm = diff / (PROBE_FRAME_BYTES * 255);
     sum1 += norm;
 
-    // Ignore the very first 2 frames (codec I-frame settle) when locating kinetic peak
-    if (f >= 3 && norm > peakVal) {
+    // Ignore codec I-frame settle when locating kinetic peak
+    if (f >= settleFrames && norm > peakVal) {
       peakVal = norm;
       peakIdx = f;
     }
   }
 
-  const stride = Math.min(FREEZE_STRIDE_FRAMES, totalFrames - 1);
+  const strideFrames = Math.max(1, Math.round(sampleFps * 0.5));
+  const stride = Math.min(strideFrames, totalFrames - 1);
   let strideSum = 0;
   let strideStaticPairs = 0;
   const strideCount = Math.max(1, totalFrames - stride);
@@ -273,7 +277,7 @@ export function evaluateMotionFrames(
   const strideMean = strideSum / strideCount;
   const strideStaticRatio = strideStaticPairs / strideCount;
   const frozen = strideMean < FROZEN_STRIDE_MEAN_THRESHOLD || strideStaticRatio > FROZEN_STRIDE_RATIO_THRESHOLD;
-  const motionPeakSec = Math.round((peakIdx / FPS) * 1000) / 1000;
+  const motionPeakSec = Math.round((peakIdx / sampleFps) * 1000) / 1000;
 
   return {
     durationSec,
@@ -282,6 +286,34 @@ export function evaluateMotionFrames(
     motionMean: Math.round(motionMean * 10000) / 10000,
     motionPeakSec,
   };
+}
+
+const PROBE_FPS = 12;
+
+async function auditClipMotionFromPath(filePath: string, signal?: AbortSignal): Promise<MotionAudit> {
+  const [probe, { stdout }] = await Promise.all([
+    probeVideoStream(filePath, signal),
+    runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        filePath,
+        '-an',
+        '-vf',
+        `fps=${PROBE_FPS},scale=${PROBE_W}:${PROBE_H},format=gray`,
+        '-f',
+        'rawvideo',
+        'pipe:1',
+      ],
+      30_000,
+      signal
+    ),
+  ]);
+  return evaluateMotionFrames(stdout, probe.durationSec, PROBE_FPS);
 }
 
 /**
