@@ -249,3 +249,165 @@ async function ensureBlogTable(): Promise<void> {
   }
   await tableEnsured;
 }
+
+export function validateSlug(raw: string): string {
+  const clean = slugify(raw);
+  if (!clean || clean.length < 2) {
+    throw new RequestError('Article slug must contain at least 2 alphanumeric characters', 400);
+  }
+  if (RESERVED_SLUGS.has(clean)) {
+    throw new RequestError(`Slug "${clean}" is reserved`, 400);
+  }
+  return clean;
+}
+
+export function aggregateTopics(posts: Post[]): Topic[] {
+  const map = new Map<string, Topic>();
+  for (const post of posts) {
+    for (const tag of post.tags) {
+      const key = slugify(tag);
+      if (!key) continue;
+      const existing = map.get(key);
+      if (existing) existing.count += 1;
+      else map.set(key, { slug: key, label: tag, count: 1 });
+    }
+  }
+  return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+export function aggregateAuthors(posts: Post[]): AuthorSummary[] {
+  const map = new Map<string, AuthorSummary>();
+  for (const post of posts) {
+    const key = post.author.handle.toLowerCase();
+    const existing = map.get(key);
+    if (existing) existing.postCount += 1;
+    else map.set(key, { ...post.author, postCount: 1 });
+  }
+  return [...map.values()].sort((a, b) => b.postCount - a.postCount || a.name.localeCompare(b.name));
+}
+
+export async function listPublishedPosts(filters?: {
+  tag?: string;
+  author?: string;
+  q?: string;
+  sort?: 'latest' | 'oldest' | 'quick';
+}): Promise<{ posts: Post[]; tags: Topic[]; authors: AuthorSummary[] }> {
+  await ensureBlogTable();
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    WHERE p.status = 'published'
+    ORDER BY p.featured DESC, COALESCE(p.published_at, p.created_at) DESC
+  `;
+
+  const allPublished = rows.map(postFromRow);
+  const tags = aggregateTopics(allPublished);
+  const authors = aggregateAuthors(allPublished);
+
+  let filtered = allPublished;
+  if (filters?.tag?.trim()) {
+    const targetTag = slugify(filters.tag);
+    filtered = filtered.filter((post) => post.tags.some((t) => slugify(t) === targetTag));
+  }
+  if (filters?.author?.trim()) {
+    const targetAuthor = normalizeUrlSlug(filters.author);
+    const rawLower = filters.author.trim().toLowerCase();
+    filtered = filtered.filter(
+      (post) =>
+        post.author.handle.toLowerCase() === targetAuthor ||
+        post.author.address.toLowerCase() === rawLower ||
+        post.authorAddress.toLowerCase() === rawLower,
+    );
+  }
+  if (filters?.q?.trim()) {
+    const needle = filters.q.trim().toLowerCase();
+    filtered = filtered.filter((post) =>
+      `${post.title} ${post.description} ${post.tldr} ${post.tags.join(' ')} ${post.author.name}`
+        .toLowerCase()
+        .includes(needle),
+    );
+  }
+
+  const sort = filters?.sort || 'latest';
+  if (sort === 'oldest') {
+    filtered = [...filtered].sort(
+      (a, b) => new Date(a.publishedAt || a.createdAt).getTime() - new Date(b.publishedAt || b.createdAt).getTime(),
+    );
+  } else if (sort === 'quick') {
+    filtered = [...filtered].sort(
+      (a, b) =>
+        a.readingMinutes - b.readingMinutes ||
+        new Date(b.publishedAt || b.createdAt).getTime() - new Date(a.publishedAt || a.createdAt).getTime(),
+    );
+  } else {
+    filtered = [...filtered].sort(
+      (a, b) => new Date(b.publishedAt || b.createdAt).getTime() - new Date(a.publishedAt || a.createdAt).getTime(),
+    );
+  }
+
+  return { posts: filtered, tags, authors };
+}
+
+export async function getPublishedPost(slug: string): Promise<Post | null> {
+  await ensureBlogTable();
+  const clean = slugify(slug);
+  if (!clean) return null;
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    WHERE p.slug = ${clean} AND p.status = 'published'
+    LIMIT 1
+  `;
+  return rows[0] ? postFromRow(rows[0]) : null;
+}
+
+export async function getAuthorArchive(handle: string): Promise<{ author: Author; posts: Post[] } | null> {
+  await ensureBlogTable();
+  const pair = await getWalletPairByAddressOrNickname(handle);
+  if (!pair) return null;
+  const addresses = [pair.evmAddress, pair.svmAddress].filter(Boolean);
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    WHERE p.status = 'published'
+      AND (LOWER(p.author_address) = ANY(${addresses.map((a) => a.toLowerCase())}) OR p.author_address = ANY(${addresses}))
+    ORDER BY COALESCE(p.published_at, p.created_at) DESC
+  `;
+  return {
+    author: authorFromPair(pair, pair.evmAddress || pair.svmAddress),
+    posts: rows.map(postFromRow),
+  };
+}
