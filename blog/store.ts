@@ -411,3 +411,46 @@ export async function getAuthorArchive(handle: string): Promise<{ author: Author
     posts: rows.map(postFromRow),
   };
 }
+
+export async function listAdminPosts(): Promise<Post[]> {
+  await ensureBlogTable();
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    ORDER BY p.updated_at DESC, p.created_at DESC
+  `;
+  return rows.map(postFromRow);
+}
+
+export async function getAdminPost(idOrSlug: string): Promise<Post | null> {
+  await ensureBlogTable();
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    WHERE p.id = ${idOrSlug} OR p.slug = ${idOrSlug}
+    LIMIT 1
+  `;
+  return rows[0] ? postFromRow(rows[0]) : null;
+}
