@@ -337,9 +337,10 @@ def create_app() -> FastAPI:
             from acestep.api.jobs.durable import DurableQueue
             from acestep.api.training import TRAINING_MODELS, load_training_checkpoints
             from pathlib import Path
-            app.state.checkpoint_fingerprints = {}
+            if not isinstance(getattr(app.state, "checkpoint_fingerprints", None), dict):
+                app.state.checkpoint_fingerprints = {}
             for model in (app.state._config_path, app.state._config_path2, app.state._config_path3):
-                if model:
+                if model and model not in app.state.checkpoint_fingerprints:
                     app.state.checkpoint_fingerprints[model] = await asyncio.to_thread(
                         checkpoint_fingerprint, Path(app.state._checkpoint_dir) / model)
             if os.getenv("ACESTEP_TRAINING_URL", "").strip() and all(

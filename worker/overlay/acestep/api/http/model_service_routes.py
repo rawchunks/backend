@@ -137,14 +137,24 @@ def register_model_service_routes(
     Returns: None after route registration side effects on ``app``.
     """
 
+    def _slot_ready(suffix: str) -> bool:
+        if suffix and not getattr(app.state, f"_config_path{suffix}", ""):
+            return True
+        if not bool(getattr(app.state, f"_initialized{suffix}", False)):
+            return False
+        slot_handler = getattr(app.state, f"handler{suffix}", None)
+        return slot_handler is not None and getattr(slot_handler, "model", None) is not None
+
     @app.get("/health")
     async def health_check():
         """Health check endpoint for service status."""
 
         current_role = getattr(app.state, "role", "generation")
-        ready = (bool(getattr(app.state, "training_ready", False)) if current_role == "training" else
-            bool(getattr(app.state, "_initialized", False)) and
-            all(not getattr(app.state, "_config_path"+suffix, "") or getattr(app.state, "_initialized"+suffix, False) for suffix in ("2", "3")))
+        ready = (
+            bool(getattr(app.state, "training_ready", False))
+            if current_role == "training"
+            else all(_slot_ready(suffix) for suffix in ("", "2", "3"))
+        )
         inventory = _collect_model_inventory(app, get_project_root, get_model_name)
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=200 if ready else 503, content=wrap_response(

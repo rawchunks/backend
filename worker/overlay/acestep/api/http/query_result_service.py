@@ -83,6 +83,16 @@ def _build_store_result_payload(
         else:
             audio_paths = record.result.get("audio_paths", [])
             metas = record.result.get("metas", {}) or {}
+            raw_seed = str(record.result.get("seed_value", "") or "")
+            seed_parts = [part.strip() for part in raw_seed.split(",") if part.strip()]
+
+            def _seed_for(index: int) -> Any:
+                if index < len(seed_parts) and seed_parts[index].lstrip("-").isdigit():
+                    return int(seed_parts[index])
+                if len(seed_parts) == 1 and seed_parts[0].lstrip("-").isdigit():
+                    return int(seed_parts[0])
+                return None
+
             result_data = [
                 {
                     "file": path,
@@ -96,7 +106,7 @@ def _build_store_result_payload(
                         **metas,
                         "prompt": record.result.get("prompt", ""),
                         "lyrics": record.result.get("lyrics", ""),
-                        "seed": int(record.result["seed_value"]) if str(record.result.get("seed_value", "")).isdigit() else None,
+                        "seed": _seed_for(idx),
                         "bpm": metas.get("bpm"),
                         "duration": metas.get("duration"),
                         "genres": metas.get("genres", ""),
@@ -104,7 +114,7 @@ def _build_store_result_payload(
                         "timesignature": metas.get("timesignature", ""),
                     },
                 }
-                for path in audio_paths
+                for idx, path in enumerate(audio_paths)
             ] if audio_paths else [{
                 "file": "",
                 "wave": "",
