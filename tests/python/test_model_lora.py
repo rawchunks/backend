@@ -338,3 +338,136 @@ def test_explicit_adapter_controls_target_the_selected_resident_model(lora):
         assert client.post('/v1/lora/unload?model=acestep-v15-xl-sft',headers=lora.headers).status_code==200
     secondary.unload_lora.assert_called_once()
     lora.handler.unload_lora.assert_not_called()
+
+
+def test_health_returns_503_when_any_configured_slot_unhealthy(monkeypatch, tmp_path):
+    package = types.ModuleType("acestep")
+    package.__path__ = [str(FIXTURES.parent)]
+    monkeypatch.setitem(sys.modules, "acestep", package)
+    api_pkg = types.ModuleType("acestep.api")
+    api_pkg.__path__ = [str(FIXTURES)]
+    monkeypatch.setitem(sys.modules, "acestep.api", api_pkg)
+    http_pkg = types.ModuleType("acestep.api.http")
+    http_pkg.__path__ = [str(FIXTURES / "http")]
+    monkeypatch.setitem(sys.modules, "acestep.api.http", http_pkg)
+    constants = types.ModuleType("acestep.constants")
+    constants.TASK_TYPES_BASE = ["text2music", "repaint", "lego", "extract", "complete"]
+    constants.TASK_TYPES_TURBO = ["text2music", "repaint", "cover"]
+    constants.VALID_LANGUAGES = ["en", "unknown"]
+    constants.VALID_KEYSCALES = ["C major"]
+    monkeypatch.setitem(sys.modules, "acestep.constants", constants)
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.get_checkpoints_dir = lambda: tmp_path
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+    gpu_cfg = types.ModuleType("acestep.gpu_config")
+    gpu_cfg.VRAM_AUTO_OFFLOAD_THRESHOLD_GB = 16
+    gpu_cfg.get_gpu_config = lambda: types.SimpleNamespace(gpu_memory_gb=24)
+    gpu_cfg.resolve_lm_backend = lambda *_: "pt"
+    gpu_cfg.set_global_gpu_config = lambda _: None
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
+    monkeypatch.setenv("ACESTEP_CHECKPOINTS_DIR", str(tmp_path))
+    for name in ("acestep-v15-xl-turbo", "acestep-v15-xl-sft", "acestep-v15-xl-base"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "config.json").write_text("{}")
+
+    module = load("tested_model_service_routes", "model_service_routes.py")
+    app = FastAPI()
+    app.state.role = "generation"
+    app.state._config_path = "acestep-v15-xl-turbo"
+    app.state._config_path2 = "acestep-v15-xl-sft"
+    app.state._config_path3 = "acestep-v15-xl-base"
+    app.state._initialized = True
+    app.state._initialized2 = True
+    app.state._initialized3 = True
+    app.state.handler = types.SimpleNamespace(model=object())
+    app.state.handler2 = types.SimpleNamespace(model=object())
+    app.state.handler3 = types.SimpleNamespace(model=object())
+    app.state._llm_initialized = True
+    app.state.llm_handler = types.SimpleNamespace(last_init_params={"lm_model_path": "acestep-5Hz-lm-1.7B"})
+
+    module.register_model_service_routes(
+        app, lambda: None, lambda data, **kw: {"data": data, **kw}, Mock(), 10, 1.0,
+        lambda: str(tmp_path), lambda x: x, Mock(), lambda _, d: d,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        # Any configured slot with model=None OR _initialized=False flips /health to 503
+        app.state.handler2.model = None
+        assert client.get("/health").status_code == 503
+        app.state.handler2.model = object()
+        app.state._initialized3 = False
+        assert client.get("/health").status_code == 503
+
+
+def test_release_task_request_editing_defaults_and_dcw_guard(lora):
+    schema = load("tested_release_defaults", "release_task_models.py")
+    # repaint defaults chunk_mask_mode="explicit", repaint_latent_crossfade_frames=None, dcw_enabled=False on non-turbo
+    repaint_req = schema.GenerateMusicRequest(model="acestep-v15-xl-base", task_type="repaint", repainting_start=10.0, repainting_end=20.0, dcw_enabled=True)
+    assert repaint_req.chunk_mask_mode == "explicit"
+    assert repaint_req.repaint_latent_crossfade_frames is None
+    assert repaint_req.dcw_enabled is False
+
+    # bounded lego defaults chunk_mask_mode="explicit"; unbounded lego stays "auto"
+    bounded_lego = schema.GenerateMusicRequest(model="acestep-v15-xl-base", task_type="lego", repainting_start=5.0, repainting_end=15.0)
+    unbounded_lego = schema.GenerateMusicRequest(model="acestep-v15-xl-base", task_type="lego")
+    assert bounded_lego.chunk_mask_mode == "explicit"
+    assert unbounded_lego.chunk_mask_mode == "auto"
+
+    # turbo permits dcw_enabled=True and defaults text2music chunk_mask_mode="auto"
+    turbo_req = schema.GenerateMusicRequest(model="acestep-v15-xl-turbo", task_type="text2music", dcw_enabled=True)
+    assert turbo_req.dcw_enabled is True
+    assert turbo_req.chunk_mask_mode == "auto"
+
+
+def test_resolve_repaint_config_explicit_ten_frames_and_deterministic_ref_audio(monkeypatch, tmp_path):
+    import ast
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+
+    # _resolve_repaint_config must honor explicit 10 frames (not treat 10 as sentinel)
+    gm_path = FIXTURES.parent / "core/generation/handler/generate_music.py"
+    tree = ast.parse(gm_path.read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_resolve_repaint_config")
+    ns = {"Optional": __import__("typing").Optional, "Tuple": __import__("typing").Tuple, "math": __import__("math")}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(gm_path), "exec"), ns)
+    resolve_cfg = ns["_resolve_repaint_config"]
+    assert resolve_cfg("balanced", 0.5, 0.0, 10) == (0.5, 10, 0.025)
+    assert resolve_cfg("balanced", 0.5, 0.0, None) == (0.5, 12, 0.025)
+    assert resolve_cfg("balanced", 0.5, 0.0, 0) == (0.5, 0, 0.025)
+
+    # Verify "complete" is NOT duration-locked to src_audio in generate_music.py
+    gm_source = gm_path.read_text()
+    assert 'task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract")' in gm_source
+
+    # Deterministic 3x10s reference crop in io_audio.py
+    for name, path in [
+        ("acestep", FIXTURES.parent),
+        ("acestep.api", FIXTURES),
+        ("acestep.core", FIXTURES.parent / "core"),
+        ("acestep.core.generation", FIXTURES.parent / "core/generation"),
+        ("acestep.core.generation.handler", FIXTURES.parent / "core/generation/handler"),
+    ]:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(path)]
+        monkeypatch.setitem(sys.modules, name, pkg)
+    monkeypatch.delitem(sys.modules, "acestep.core.generation.handler.io_audio", raising=False)
+    io_audio = __import__("importlib").import_module("acestep.core.generation.handler.io_audio")
+
+    sr = 48000
+    t = np.linspace(0, 45.0, int(45.0 * sr), endpoint=False, dtype=np.float32)
+    wave = np.stack([0.3 * np.sin(2 * np.pi * (220 + 2 * t) * t), 0.3 * np.cos(2 * np.pi * (330 + t) * t)], axis=1)
+    ref_wav = tmp_path / "ref45.wav"
+    sf.write(str(ref_wav), wave, sr)
+
+    class Host(io_audio.IoAudioMixin):
+        def is_silence(self, audio):
+            return False
+
+    h = Host()
+    first = h.process_reference_audio(str(ref_wav))
+    second = h.process_reference_audio(str(ref_wav))
+    assert first is not None and second is not None
+    assert first.shape == (2, 30 * 48000)
+    assert torch.equal(first, second)
+

@@ -38,7 +38,10 @@ def test_options_publish_defaults_and_exact_timetable(training, tmp_path):
     selected = options["models"][0]
     assert selected["checkpoint_fingerprint"] == "a"*64
     config = selected["training_config"]
-    assert (config["lora_rank"], config["lora_alpha"], config["train_epochs"], config["learning_rate"], config["gradient_accumulation"]) == (64, 128, 120, 7e-5, 2)
+    assert (config["lora_rank"], config["lora_alpha"], config["train_epochs"], config["learning_rate"], config["gradient_accumulation"]) == (32, 32, 60, 1e-4, 2)
+    assert config["lora_dropout"] == pytest.approx(0.08)
+    assert config["snr_gamma"] == pytest.approx(5.0)
+    assert config["cfg_ratio"] == pytest.approx(0.15)
     assert config["gradient_checkpointing"] is True
     assert config["timestep_mu"] == -.4
 
@@ -222,7 +225,7 @@ def test_decode_audio_preserves_full_file_and_refuses_too_long(training,tmp_path
     monkeypatch.setitem(sys.modules,"soundfile",audio)
     assert training.decode_audio(source,destination) == 12
     command=calls[-1]
-    assert "-t" not in command and "-af" not in command and "-ar" not in command
+    assert "-t" not in command and "-af" not in command and "-ar" in command and "48000" in command
     monkeypatch.setattr(training.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"361"}]})))
     with pytest.raises(ValueError,match="360"):training.decode_audio(source,destination)
 
@@ -350,19 +353,212 @@ def test_cross_pod_audio_cache_and_peer_fetch(training, monkeypatch, tmp_path):
     client = types.SimpleNamespace(
         set=lambda k, v, ex=None: kv.__setitem__(k, v),
         get=lambda k: kv.get(k),
+        delete=lambda k: kv.pop(k, None),
+        exists=lambda k: int(k in kv),
     )
     store = types.SimpleNamespace(client=client)
-    monkeypatch.setattr(training, "_pod_audio_origin", lambda: "http://10.56.4.9:8001")
     training.cache_audio_file(store, wav_file)
-    assert kv[f"worker:audio-owner:{wav_file.name}"] == f"http://10.56.4.9:8001|{wav_file}"
     assert f"worker:audio:{wav_file.name}" in kv
-
-    # From another pod, peer fetch succeeds first; fallback to Valkey works if peer is same origin
     assert training.fetch_cached_audio_bytes(store, wav_file) == b"RIFF-cross-pod-audio"
 
-    # Large WAV (>256 KB) still registers audio-owner synchronously before returning
+    # Large WAV (>256 KB) marks pending synchronously and populates Valkey in background
     large_wav = tmp_path / "large-cross-pod.wav"
-    large_wav.write_bytes(b"RIFF" + b"X" * (512 * 1024))
+    large_bytes = b"RIFF" + b"X" * (512 * 1024)
+    large_wav.write_bytes(large_bytes)
     training.cache_audio_file(store, large_wav)
-    assert kv[f"worker:audio-owner:{large_wav.name}"] == f"http://10.56.4.9:8001|{large_wav}"
+    assert training.fetch_cached_audio_bytes(store, large_wav) == large_bytes
+
+
+def test_engine_single_logit_normal_and_min_snr_weights(monkeypatch):
+    torch = pytest.importorskip("torch")
+    for name, path in [("acestep", OVERLAY), ("acestep.training", OVERLAY / "training")]:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(path)]
+        monkeypatch.setitem(sys.modules, name, pkg)
+    dm = types.ModuleType("acestep.training.data_module")
+    dm.PreprocessedDataModule = object
+    monkeypatch.setitem(sys.modules, "acestep.training.data_module", dm)
+    lokr = types.ModuleType("acestep.training.lokr_utils")
+    lokr.check_lycoris_available = lambda: False
+    lokr.inject_lokr_into_dit = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "acestep.training.lokr_utils", lokr)
+    linj = types.ModuleType("acestep.training.lora_injection")
+    linj.inject_lora_into_dit = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "acestep.training.lora_injection", linj)
+    lutils = types.ModuleType("acestep.training.lora_utils")
+    lutils.check_peft_available = lambda: True
+    monkeypatch.setitem(sys.modules, "acestep.training.lora_utils", lutils)
+    monkeypatch.delitem(sys.modules, "acestep.training.engine", raising=False)
+    engine = importlib.import_module("acestep.training.engine")
+
+    cfg = engine.AdapterLoRAConfig()
+    tcfg = engine.AdapterTrainingConfig()
+    assert (cfg.r, cfg.alpha, cfg.dropout) == (32, 32, 0.08)
+    assert (tcfg.learning_rate, tcfg.max_epochs, tcfg.cfg_ratio, tcfg.snr_gamma, tcfg.lm_context_ratio) == (1e-4, 60, 0.15, 5.0, 0.5)
+
+    # Single logit-normal draw must cover low-noise timesteps (P(t <= 0.25) ~ 24.2%, NOT biased ~5.9%)
+    torch.manual_seed(42)
+    t, _r = engine.sample_timesteps(20000, device=torch.device("cpu"), dtype=torch.float32, timestep_mu=-0.4, timestep_sigma=1.0, data_proportion=1.0)
+    low_frac = float((t <= 0.25).float().mean().item())
+    assert 0.20 <= low_frac <= 0.29
+
+    # Flow-matching Min-SNR gamma=5.0 weights = (min(SNR, gamma) + 1) / (SNR + 1) in (0, 1]
+    probe_t = torch.tensor([0.1, 0.5, 0.9], dtype=torch.float32)
+    w = engine.compute_min_snr_weights(probe_t, snr_gamma=5.0)
+    assert float(w[0]) == pytest.approx(6.0 / 82.0, rel=1e-4)  # SNR=(0.9/0.1)^2=81 -> (5+1)/(81+1)
+    assert float(w[1]) == pytest.approx(1.0, rel=1e-4)  # SNR=1.0 -> (1+1)/(1+1)=1.0
+    assert float(w[2]) == pytest.approx(1.0, rel=1e-4)  # SNR<5 -> unclipped (w=1.0)
+
+
+def test_preprocess_inference_parity_lyrics_silence_timbre_and_lm_hints(monkeypatch):
+    torch = pytest.importorskip("torch")
+    for name, path in [("acestep", OVERLAY), ("acestep.training", OVERLAY / "training"), ("acestep.training.dataset_builder_modules", OVERLAY / "training/dataset_builder_modules")]:
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(path)]
+        monkeypatch.setitem(sys.modules, name, pkg)
+    pa = types.ModuleType("acestep.training.dataset_builder_modules.preprocess_audio")
+    pa.load_audio_stereo = lambda *a, **k: (torch.zeros(2, 48000), 48000)
+    monkeypatch.setitem(sys.modules, "acestep.training.dataset_builder_modules.preprocess_audio", pa)
+    pc = types.ModuleType("acestep.training.dataset_builder_modules.preprocess_context")
+    pc.build_context_latents = lambda sl, seq_len, device, dtype, src_latents=None: torch.cat([src_latents[0] if src_latents is not None else sl[0, :seq_len], torch.ones((seq_len, 64), device=device, dtype=dtype)], dim=-1)
+    monkeypatch.setitem(sys.modules, "acestep.training.dataset_builder_modules.preprocess_context", pc)
+    pt = types.ModuleType("acestep.training.dataset_builder_modules.preprocess_text")
+    pt.encode_text = lambda *a, **k: (torch.zeros((1, 4, 8)), torch.ones((1, 4), dtype=torch.bool))
+    monkeypatch.setitem(sys.modules, "acestep.training.dataset_builder_modules.preprocess_text", pt)
+    ldr = types.ModuleType("acestep.training.loader")
+    for fn_name in ("_resolve_dtype", "load_encoder_for_preprocessing", "load_silence_latent", "load_text_encoder", "load_vae", "unload_models"):
+        setattr(ldr, fn_name, lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "acestep.training.loader", ldr)
+    constants = types.ModuleType("acestep.constants")
+    constants.DEFAULT_DIT_INSTRUCTION = "Fill the audio semantic mask based on the given conditions:"
+    constants.SFT_GEN_PROMPT = "# Instruction\n{}\n\n# Caption\n{}\n\n# Metas\n{}<|endoftext|>\n"
+    monkeypatch.setitem(sys.modules, "acestep.constants", constants)
+    monkeypatch.delitem(sys.modules, "acestep.training.preprocess", raising=False)
+    pre = importlib.import_module("acestep.training.preprocess")
+
+    formatted = pre.format_training_lyrics("[Verse]\nSing clearly", "en")
+    assert formatted == "# Languages\nen\n\n# Lyric\n[Verse]\nSing clearly<|endoftext|>"
+
+    captured_tok = {}
+    class FakeTokenizer:
+        def __call__(self, text, **kwargs):
+            captured_tok.update(kwargs)
+            return types.SimpleNamespace(input_ids=torch.tensor([[1, 2, 3]]), attention_mask=torch.tensor([[1, 1, 1]]))
+
+    class FakeTextEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = torch.nn.Embedding(16, 4)
+
+    hidden, mask = pre.encode_training_lyrics(FakeTextEncoder(), FakeTokenizer(), "[Verse]\nHello", "en", "cpu", torch.float32)
+    assert captured_tok["max_length"] == 2048
+    assert captured_tok["padding"] == "longest"
+    assert mask.dtype == torch.bool
+    assert hidden.shape == (1, 3, 4)
+
+    # run_condition_encoder MUST pass 750-frame silence_latent (NOT target_latents) and bool masks
+    enc_seen = {}
+    class FakeEncModel:
+        def encoder(self, **kwargs):
+            enc_seen.update(kwargs)
+            return torch.zeros((1, 4, 8)), torch.ones((1, 4), dtype=torch.bool)
+        def tokenize(self, x, sl, mask):
+            return x * 0.5, torch.zeros((1, 2), dtype=torch.long), mask
+        def detokenize(self, q):
+            return q * 2.0
+
+    silence = torch.full((1, 1000, 64), 7.0)
+    pre.run_condition_encoder(
+        FakeEncModel(),
+        torch.zeros((1, 4, 8)),
+        torch.ones((1, 4), dtype=torch.long),
+        hidden,
+        torch.ones((1, 3), dtype=torch.long),
+        silence,
+        "cpu",
+        torch.float32,
+    )
+    assert enc_seen["refer_audio_acoustic_hidden_states_packed"].shape == (1, 750, 64)
+    assert torch.equal(enc_seen["refer_audio_acoustic_hidden_states_packed"], silence[:, :750, :])
+    assert enc_seen["text_attention_mask"].dtype == torch.bool
+    assert enc_seen["lyric_attention_mask"].dtype == torch.bool
+
+    # build_lm_hint_context_latents builds [seq_len, 128] context with 5Hz FSQ detokenized hints
+    target = torch.ones((1, 20, 64))
+    lm_ctx = pre.build_lm_hint_context_latents(FakeEncModel(), target, torch.ones((1, 20)), silence, "cpu", torch.float32)
+    assert lm_ctx is not None and lm_ctx.shape == (20, 128)
+
+
+def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+    import os
+    import shutil
+
+    def fake_ffmpeg(cmd, **kwargs):
+        if cmd and cmd[0] == "ffmpeg":
+            src_idx = cmd.index("-i") + 1
+            shutil.copyfile(cmd[src_idx], cmd[-1])
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(training.subprocess, "run", fake_ffmpeg)
+
+    # Deterministic vx_ trigger tag persisted into manifest + metrics
+    tag1 = training._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
+    tag2 = training._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
+    assert tag1 == tag2 == "vx_6789abcdef" and len(tag1) == 13
+    assert training._deterministic_trigger_tag("voice-train-0123456789abcdef", {"custom_tag": "vx_custom"}) == "vx_custom"
+
+    # StartTrainingRequest accepts optional mix_audio_url for dual-domain song clones
+    prepared = training.prepare_training_request(
+        state(tmp_path),
+        {"model": "acestep-v15-xl-sft", "source_audio_url": "https://r2.test/vocals.wav", "mix_audio_url": "https://r2.test/mix.wav"},
+    )
+    assert prepared["mix_audio_url"] == "https://r2.test/mix.wav"
+
+    # Dual-domain chunking produces dry stem chunks with DRY_VOCAL_CAPTION and mix chunks with real song caption
+    sr = 48000
+    t = np.linspace(0, 18.0, int(18.0 * sr), endpoint=False, dtype=np.float32)
+    wave = np.stack([0.2 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 220 * t)], axis=1)
+    vocal_wav = tmp_path / "vocal.wav"
+    mix_wav = tmp_path / "mix.wav"
+    sf.write(str(vocal_wav), wave, sr)
+    sf.write(str(mix_wav), wave * 0.8, sr)
+    chunks = training._slice_vocal_chunks(
+        vocal_wav,
+        tmp_path / "chunks",
+        18.0,
+        {"caption": "dreamy synth pop ballad", "lyrics": "[Verse]\nTest line", "bpm": 100},
+        "task-dual",
+        mix_wav=mix_wav,
+    )
+    stem_chunks = [c for c in chunks if c["caption"] == training.DRY_VOCAL_CAPTION]
+    mix_chunks = [c for c in chunks if c["caption"] == "dreamy synth pop ballad"]
+    assert len(stem_chunks) >= 1 and len(mix_chunks) >= 1
+    assert len(stem_chunks) == len(mix_chunks)
+    assert all(c["custom_tag"] == training._deterministic_trigger_tag("task-dual", {}) for c in chunks)
+
+    # _sweep_stale_training_roots removes >24h roots; _purge_training_scratch deletes scratch dirs while keeping artifact/
+    stale = tmp_path / "old-job"
+    fresh = tmp_path / "new-job"
+    stale.mkdir()
+    fresh.mkdir()
+    (stale / "temp.pt").write_bytes(b"123")
+    (fresh / "tensors").mkdir()
+    (fresh / "tensors" / "chunk.pt").write_bytes(b"456")
+    (fresh / "chunks").mkdir()
+    (fresh / "source.wav").write_bytes(b"wav")
+    (fresh / "artifact").mkdir()
+    (fresh / "artifact" / "manifest.json").write_text("{}")
+    old_ts = 1_000_000.0
+    os.utime(stale, (old_ts, old_ts))
+    training._sweep_stale_training_roots(tmp_path, keep_task_id="new-job")
+    assert not stale.exists()
+    assert fresh.exists()
+    training._purge_training_scratch(fresh)
+    assert not (fresh / "tensors").exists()
+    assert not (fresh / "chunks").exists()
+    assert not (fresh / "source.wav").exists()
+    assert (fresh / "artifact" / "manifest.json").is_file()
+
 
