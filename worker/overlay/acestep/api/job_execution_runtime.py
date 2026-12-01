@@ -6,7 +6,7 @@ import asyncio
 import time
 import traceback
 from typing import Any, Awaitable, Callable
-from acestep.api.gpu import run_gpu, apply_job_lora, ensure_threadsafe_handlers
+from acestep.api.gpu import run_gpu, lora_job_context, ensure_threadsafe_handlers
 
 
 async def run_one_job_runtime(
@@ -49,8 +49,8 @@ async def run_one_job_runtime(
     executor = app_state.executor
 
     from acestep.api.adapters import prepare_job_adapter
-    await prepare_job_adapter(app_state, req)
     await ensure_models_initialized_fn(app_state)
+    await prepare_job_adapter(app_state, req)
     job_store.mark_running(job_id)
     update_progress_job_cache_fn(
         app_state=app_state,
@@ -93,11 +93,8 @@ async def run_one_job_runtime(
             )
         except Exception:
             pass
-        cleanup_lora = apply_job_lora(selected_handler, req)
-        try:
+        with lora_job_context(selected_handler, req, app_state=app_state):
             return build_blocking_result_fn(selected_handler, selected_model_name)
-        finally:
-            cleanup_lora()
 
     t0 = time.time()
     try:
@@ -105,11 +102,17 @@ async def run_one_job_runtime(
         if getattr(req, "src_audio_path", None) or getattr(req, "reference_audio_path", None):
             from acestep.core.generation.handler.io_audio import resolve_job_audio_inputs
             await asyncio.to_thread(resolve_job_audio_inputs, req, job_store)
-        shared_gpu = not bool(getattr(req, "lora_path", None))
-        result = await run_gpu(app_state, _blocking_generate, shared=shared_gpu)
+        result = await run_gpu(app_state, _blocking_generate, shared=True)
         from acestep.api.training import cache_audio_file
-        for raw_path in (result.get("raw_audio_paths") or []) if isinstance(result, dict) else []:
-            cache_audio_file(job_store, raw_path)
+        raw_paths = (result.get("raw_audio_paths") or []) if isinstance(result, dict) else []
+        def _cache_raw_paths():
+            if len(raw_paths) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(4, len(raw_paths))) as pool:
+                    list(pool.map(lambda p: cache_audio_file(job_store, p), raw_paths))
+            elif raw_paths:
+                cache_audio_file(job_store, raw_paths[0])
+        await asyncio.to_thread(_cache_raw_paths)
         job_store.mark_succeeded(job_id, result)
         update_terminal_job_cache_fn(
             app_state=app_state,

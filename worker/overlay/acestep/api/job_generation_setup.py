@@ -166,9 +166,12 @@ def build_generation_setup(
         timesteps=parsed_timesteps,
         repainting_start=req.repainting_start,
         repainting_end=req.repainting_end if req.repainting_end else -1,
-        chunk_mask_mode=getattr(req, "chunk_mask_mode", "auto"),
+        chunk_mask_mode=(
+            getattr(req, "chunk_mask_mode", None)
+            or ("explicit" if req.task_type == "repaint" else "auto")
+        ),
         repaint_latent_crossfade_frames=getattr(
-            req, "repaint_latent_crossfade_frames", 10,
+            req, "repaint_latent_crossfade_frames", None,
         ),
         repaint_wav_crossfade_sec=getattr(
             req, "repaint_wav_crossfade_sec", 0.0,
