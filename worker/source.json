@@ -40,6 +40,8 @@
     "acestep/core/generation/handler/conditioning_target.py": "472b302837800f54972b5b5a3d6374b7855ee3eac9e05762757fcb41d5455068",
     "acestep/core/generation/handler/io_audio.py": "98798d2678e6e46fd437508864245f032eedf736249af3183b3dcc856642e449",
     "acestep/core/generation/handler/service_generate.py": "b44f85dca2320ed11ed26d3395108e0fdc9be82bf9435c5b75fb88910926874c",
+    "acestep/core/generation/handler/vae_decode_chunks.py": "8b0a38acb7619a7672968756cc01562f0681f628633f9b9fc21b3fe5c5fec80d",
+    "acestep/core/generation/handler/lora/adapter.py": null,
     "acestep/core/generation/handler/lora/lifecycle.py": "653d77beac88006f2d2f2f74621d72872623b805cf4fd9d4f64356ca47b80462"
   },
   "imageDigest": "sha256:1b1b512f896279c6b04e01e4d4529b95ecad5749f69b8c3b1cd6c206734302ab"
