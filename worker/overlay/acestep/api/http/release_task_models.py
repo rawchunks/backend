@@ -67,10 +67,11 @@ class GenerateMusicRequest(BaseModel):
         description="User-provided audio semantic codes string for code-control generation. When non-empty, skips LM code generation.",
     )
     task_type: str = "text2music"
-    chunk_mask_mode: Literal["explicit", "auto"] = "auto"
-    repaint_latent_crossfade_frames: int = Field(
-        default=10,
-        description="Latent-level boundary blend width in frames (25Hz, 10~0.4s)",
+    chunk_mask_mode: Optional[Literal["explicit", "auto"]] = None
+    repaint_latent_crossfade_frames: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Optional explicit latent-level boundary blend width in frames (25Hz); None lets repaint_mode/repaint_strength compute it.",
     )
     repaint_wav_crossfade_sec: float = Field(
         default=0.0,
@@ -152,6 +153,19 @@ class GenerateMusicRequest(BaseModel):
             raise ValueError("Adapter manifest URL and digest are required together")
         if self.lora_path and self.lora_manifest_url:
             raise ValueError("Choose a local LoRA path or an immutable manifest")
+        if self.chunk_mask_mode is None:
+            has_explicit_bounds = (
+                self.repainting_end is not None
+                and float(self.repainting_end) > float(self.repainting_start or 0.0)
+            )
+            if self.task_type == "repaint" or (
+                self.task_type in ("lego", "extract") and has_explicit_bounds
+            ):
+                self.chunk_mask_mode = "explicit"
+            else:
+                self.chunk_mask_mode = "auto"
+        if self.model and not self.model.endswith("-turbo"):
+            self.dcw_enabled = False
         return self
 
     class Config:

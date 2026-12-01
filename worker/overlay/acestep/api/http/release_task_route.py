@@ -36,3 +36,27 @@ def register_release_task_route(app,verify_token_from_request,wrap_response,stor
             if isinstance(exc,ValueError): raise HTTPException(409,str(exc)) from exc
             raise
         return wrap_response({'task_id':record.job_id,'status':record.status,'queue_position':position})
+
+    @app.post('/wait')
+    @app.post('/v1/wait')
+    async def wait_for_task(request:Request,authorization:Optional[str]=Header(None)):
+        try:
+            body=await request.json()
+        except Exception:
+            body={}
+        verify_token_from_request(body if isinstance(body,dict) else {},authorization)
+        task_id=str((body if isinstance(body,dict) else {}).get('task_id') or '').strip()
+        if not task_id:
+            raise HTTPException(400,'task_id is required')
+        timeout_sec=float(os.environ.get('ACESTEP_WAIT_TIMEOUT_SEC','540.0'))
+        exec_fn=getattr(app.state,'execute_job_by_id',None)
+        try:
+            if exec_fn is not None:
+                await asyncio.wait_for(exec_fn(task_id),timeout=timeout_sec)
+            record=await asyncio.wait_for(app.state.job_queue.wait(task_id),timeout=timeout_sec)
+        except asyncio.TimeoutError:
+            cur=store.get(task_id)
+            return wrap_response({'task_id':task_id,'status':cur.status if cur else 'running'})
+        except RuntimeError as exc:
+            raise HTTPException(404,'Unknown task') from exc
+        return wrap_response({'task_id':task_id,'status':record.status})
