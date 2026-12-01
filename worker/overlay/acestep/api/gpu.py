@@ -1,9 +1,11 @@
-"""Single GPU gate and per-job LoRA isolation with manual-state restoration."""
+"""Shared GPU gate and per-slot StaticLoRA isolation with zero weight mutation."""
 from __future__ import annotations
+
 import asyncio
+from contextlib import contextmanager
 from functools import partial
 from threading import Condition, RLock, get_ident
-from copy import deepcopy
+from typing import Any, Callable, Iterator
 
 GPU_LOCK = RLock()
 _RW_COND = Condition(RLock())
@@ -13,15 +15,57 @@ _exclusive_depth = 0
 _exclusive_waiting = 0
 _LLM_LOCK = RLock()
 _TOKENIZER_LOCK = RLock()
-_DIT_LOCK = RLock()
 _VAE_LOCK = RLock()
+_HANDLER_LOCKS_GUARD = RLock()
+_HANDLER_LOCKS: dict[int, RLock] = {}
+_DIFFUSION_LOCKS: dict[int, RLock] = {}
 
 
 def is_shared_gpu_busy() -> bool:
     return _shared_active > 1
 
 
-def _wrap_method_with_lock(obj, name: str, lock: RLock) -> None:
+def _get_static_lora_slot(handler: Any) -> Any:
+    model = getattr(handler, "model", None)
+    decoder = getattr(model, "decoder", None) if model is not None else None
+    return getattr(decoder, "_static_lora_slot", None)
+
+
+def slot_lock(handler: Any) -> RLock:
+    """Return the outer per-slot job lock (never acquired by child diffusion threads)."""
+    slot = _get_static_lora_slot(handler)
+    if slot is not None and getattr(slot, "lock", None) is not None:
+        return slot.lock
+    key = id(handler)
+    with _HANDLER_LOCKS_GUARD:
+        lock = _HANDLER_LOCKS.get(key)
+        if lock is None:
+            lock = RLock()
+            _HANDLER_LOCKS[key] = lock
+        return lock
+
+
+def diffusion_lock(handler: Any) -> RLock:
+    """Return the inner per-slot diffusion lock (distinct from ``slot_lock``).
+
+    ``generate_music`` executes ``service_generate`` on a child thread while the
+    executor thread blocks in ``thread.join()`` holding ``slot_lock``. Keeping
+    diffusion serialization on a separate inner lock prevents cross-thread
+    self-deadlock while still preventing LoRA buffer mutations mid-kernel.
+    """
+    slot = _get_static_lora_slot(handler)
+    if slot is not None and getattr(slot, "diffusion_lock", None) is not None:
+        return slot.diffusion_lock
+    key = id(handler)
+    with _HANDLER_LOCKS_GUARD:
+        lock = _DIFFUSION_LOCKS.get(key)
+        if lock is None:
+            lock = RLock()
+            _DIFFUSION_LOCKS[key] = lock
+        return lock
+
+
+def _wrap_method_with_lock(obj: Any, name: str, lock: RLock) -> None:
     fn = getattr(obj, name, None)
     if not callable(fn) or getattr(fn, "_rawchunks_locked", False):
         return
@@ -34,7 +78,7 @@ def _wrap_method_with_lock(obj, name: str, lock: RLock) -> None:
     setattr(obj, name, wrapped)
 
 
-def ensure_threadsafe_handlers(app_state, selected_handler) -> None:
+def ensure_threadsafe_handlers(app_state: Any, selected_handler: Any) -> None:
     llm_handler = getattr(app_state, "llm_handler", None)
     if llm_handler is not None and not getattr(llm_handler, "_rawchunks_threadsafe", False):
         for method_name in ("generate_with_stop_condition", "create_sample_from_query", "format_sample_from_input"):
@@ -43,7 +87,7 @@ def ensure_threadsafe_handlers(app_state, selected_handler) -> None:
     if selected_handler is not None and not getattr(selected_handler, "_rawchunks_threadsafe", False):
         _wrap_method_with_lock(selected_handler, "_prepare_text_conditioning_inputs", _TOKENIZER_LOCK)
         _wrap_method_with_lock(selected_handler, "_prepare_target_latents_and_wavs", _VAE_LOCK)
-        _wrap_method_with_lock(selected_handler, "_execute_service_generate_diffusion", _DIT_LOCK)
+        _wrap_method_with_lock(selected_handler, "_execute_service_generate_diffusion", diffusion_lock(selected_handler))
         _wrap_method_with_lock(selected_handler, "_decode_generate_music_pred_latents", _VAE_LOCK)
         empty_fn = getattr(selected_handler, "_empty_cache", None)
         if callable(empty_fn) and not getattr(empty_fn, "_rawchunks_locked", False):
@@ -56,7 +100,7 @@ def ensure_threadsafe_handlers(app_state, selected_handler) -> None:
         selected_handler._rawchunks_threadsafe = True
 
 
-def gpu_call(call, *args, **kwargs):
+def gpu_call(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     global _exclusive_owner, _exclusive_depth, _exclusive_waiting
     me = get_ident()
     with _RW_COND:
@@ -82,7 +126,7 @@ def gpu_call(call, *args, **kwargs):
                 _RW_COND.notify_all()
 
 
-def gpu_shared_call(call, *args, **kwargs):
+def gpu_shared_call(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     global _shared_active
     me = get_ident()
     with _RW_COND:
@@ -98,7 +142,7 @@ def gpu_shared_call(call, *args, **kwargs):
                 _RW_COND.notify_all()
 
 
-async def run_gpu(state, call, *args, shared: bool = False, **kwargs):
+async def run_gpu(state: Any, call: Callable[..., Any], *args: Any, shared: bool = False, **kwargs: Any) -> Any:
     runner = gpu_shared_call if shared else gpu_call
     future = asyncio.get_running_loop().run_in_executor(state.executor, partial(runner, call, *args, **kwargs))
     try:
@@ -107,72 +151,98 @@ async def run_gpu(state, call, *args, shared: bool = False, **kwargs):
         await asyncio.shield(future)
         raise
 
-def _success(result,warning=False):
-    if not isinstance(result,str) or not result.startswith(('✅','⚠') if warning else ('✅',)):
+
+def _mark_slot_unhealthy(app_state: Any, handler: Any) -> None:
+    """Flip the owning slot's readiness flag so /health immediately returns 503."""
+    if app_state is None or handler is None:
+        return
+    for suffix in ("", "2", "3"):
+        if getattr(app_state, f"handler{suffix}", None) is handler:
+            setattr(app_state, f"_initialized{suffix}", False)
+            return
+
+
+def _success(result: Any, warning: bool = False) -> None:
+    if not isinstance(result, str) or not result.startswith(("✅", "⚠") if warning else ("✅",)):
         raise RuntimeError(str(result))
 
-def apply_job_lora(handler,req):
-    path = getattr(req,'lora_path',None)
-    hot_cache = getattr(handler,'_lora_hot_cache_enabled',False) is True
-    if not path:
-        if hot_cache and getattr(handler,'_hot_cached_lora_path',None) and not getattr(handler,'_rawchunks_manual_lora',None):
-            _success(handler.set_use_lora(False),True)
-        return lambda:None
-    manual = deepcopy(getattr(handler,'_rawchunks_manual_lora',{})) if getattr(handler,'lora_loaded',False) else {}
-    if hot_cache and not manual:
-        cached_path = getattr(handler,'_hot_cached_lora_path',None)
-        if getattr(handler,'lora_loaded',False) and not cached_path:
-            raise RuntimeError('Cannot isolate job LoRA: existing adapter source is unknown')
-        def restore_hot():
+
+@contextmanager
+def lora_job_context(handler: Any, req: Any, app_state: Any = None) -> Iterator[None]:
+    """Per-slot synchronized LoRA scope guaranteeing Graph 1 cleanup on exit."""
+    path = getattr(req, "lora_path", None)
+    slot = _get_static_lora_slot(handler)
+    lock = slot_lock(handler)
+    with lock:
+        if slot is not None:
+            if not path:
+                slot.deactivate()
+                handler.use_lora = False
+                yield
+                return
             try:
-                _success(handler.set_use_lora(False),True)
+                strength = float(getattr(req, "lora_alpha", 1.0))
+                adapter_model = getattr(req, "_lora_adapter_model", None)
+                active = slot.activate(path, strength=strength, adapter_model=adapter_model)
+                handler.lora_loaded = True
+                handler.use_lora = True
+                handler.lora_scale = strength
+                handler._adapter_type = "lora"
+                handler._lora_active_adapter = active
             except BaseException:
-                handler._hot_cached_lora_path = None
-                handler.model = None
+                slot.deactivate()
+                handler.use_lora = False
+                if getattr(handler, "model", None) is None or getattr(handler.model, "decoder", None) is None:
+                    _mark_slot_unhealthy(app_state, handler)
                 raise
-        try:
-            if cached_path != path or not getattr(handler,'lora_loaded',False):
-                if getattr(handler,'lora_loaded',False):
-                    _success(handler.unload_lora(),True)
-                _success(handler.load_lora(path))
-                handler._hot_cached_lora_path = path
-            _success(handler.set_lora_scale(getattr(req,'lora_alpha',1.0)))
-            _success(handler.set_use_lora(True))
-        except BaseException:
-            handler._hot_cached_lora_path = None
             try:
-                _success(handler.unload_lora(),True)
-            except BaseException:
-                handler.model = None
-            raise
-        return restore_hot
-    if getattr(handler,'lora_loaded',False) and not manual:
-        raise RuntimeError('Cannot isolate job LoRA: existing adapter source is unknown')
-    try:
-        _success(handler.unload_lora(),True)
-    except BaseException:
-        handler.model=None
-        raise
-    def restore():
+                yield
+            finally:
+                slot.deactivate()
+                handler.use_lora = False
+            return
+
+        dlock = diffusion_lock(handler)
+        if not path:
+            if getattr(handler, "lora_loaded", False) and not getattr(handler, "_rawchunks_manual_lora", None):
+                with dlock:
+                    _success(handler.set_use_lora(False), True)
+            yield
+            return
+
         try:
-            _success(handler.unload_lora(),True)
-            for adapter in manual.get('adapters',[]):
-                name = adapter.get('name')
-                _success(handler.add_lora(adapter['path'],adapter_name=name) if name else handler.load_lora(adapter['path']))
-                _success(handler.set_lora_scale(name,adapter['scale']) if name else handler.set_lora_scale(adapter['scale']),True)
-            if manual.get('adapters'):
-                active = manual.get('active_adapter')
-                if active:
-                    _success(handler.set_active_lora_adapter(active))
-                _success(handler.set_use_lora(manual.get('enabled',True)))
-            handler._rawchunks_manual_lora=manual
+            with dlock:
+                _success(handler.load_lora(path))
+                _success(handler.set_lora_scale(getattr(req, "lora_alpha", 1.0)))
+                _success(handler.set_use_lora(True))
         except BaseException:
-            handler.model = None
+            try:
+                with dlock:
+                    _success(handler.unload_lora(), True)
+            except BaseException:
+                _mark_slot_unhealthy(app_state, handler)
             raise
-    try:
-        _success(handler.load_lora(path))
-        _success(handler.set_lora_scale(getattr(req,'lora_alpha',1.0)))
-        _success(handler.set_use_lora(True))
-    except BaseException:
-        restore(); raise
-    return restore
+        try:
+            yield
+        finally:
+            try:
+                with dlock:
+                    _success(handler.unload_lora(), True)
+            except BaseException:
+                _mark_slot_unhealthy(app_state, handler)
+                raise
+
+
+def apply_job_lora(handler: Any, req: Any, app_state: Any = None) -> Callable[[], None]:
+    """Activate per-job LoRA state and return a cleanup callback that always restores base Graph 1."""
+    ctx = lora_job_context(handler, req, app_state=app_state)
+    ctx.__enter__()
+    closed = False
+
+    def cleanup() -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            ctx.__exit__(None, None, None)
+
+    return cleanup
