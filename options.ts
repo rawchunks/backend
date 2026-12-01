@@ -693,23 +693,34 @@ export const SCULPT_MODES = [
 export function musicOptions(source: Record<string, any>) {
   if (!Array.isArray(source.models) || !Array.isArray(source.languages) || !Array.isArray(source.keys)) throw new Error('Invalid music options');
   const available = source.models.filter((model: any) => typeof model?.name === 'string' && /^acestep-v15-xl-(turbo|sft|base)$/.test(model.name) && Array.isArray(model.supported_task_types));
-  const MODE_ORDER: Record<string, number> = { sft: 0, turbo: 1, base: 2 };
-  const supported = (task: string) =>
+  const BASE_FIRST_ORDER: Record<string, number> = { base: 0, sft: 1, turbo: 2 };
+  const REMIX_ORDER: Record<string, number> = { sft: 0, base: 1, turbo: 2 };
+  const supported = (workerTask: string, order: Record<string, number> = BASE_FIRST_ORDER) =>
     available
-      .filter((model: any) => model.supported_task_types.includes(task))
+      .filter((model: any) => model.supported_task_types.includes(workerTask))
       .map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)
-      .sort((a: string, b: string) => (MODE_ORDER[a] ?? 99) - (MODE_ORDER[b] ?? 99));
-  const generation = supported('text2music').filter((id: string) => id !== 'base');
+      .sort((a: string, b: string) => (order[a] ?? 99) - (order[b] ?? 99));
+  const generation = supported('text2music', REMIX_ORDER).filter((id: string) => id !== 'base');
   if (!generation.length || source.languages.some((language: unknown) => typeof language !== 'string') || source.keys.some((key: unknown) => typeof key !== 'string')) throw new Error('Music options are unavailable');
   const languages = new Intl.DisplayNames(['en'], { type: 'language' });
   const workerTaskFor = (task: string) => (task === 'edit' || task === 'extend' ? 'repaint' : task === 'remix' ? 'cover' : task);
-  const taskModes = Object.fromEntries(Object.keys(tasks).map(task => [task, supported(workerTaskFor(task))]));
+  const taskModes = Object.fromEntries(
+    Object.keys(tasks).map(task => [
+      task,
+      supported(workerTaskFor(task), task === 'remix' ? REMIX_ORDER : BASE_FIRST_ORDER),
+    ]),
+  );
   const orderedEditModes = Array.from(new Set(available.map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)))
-    .sort((a, b) => (MODE_ORDER[a] ?? 99) - (MODE_ORDER[b] ?? 99))
+    .sort((a, b) => (BASE_FIRST_ORDER[a] ?? 99) - (BASE_FIRST_ORDER[b] ?? 99))
     .map(id => modes[id]);
   return {
     generation: {
-      modes: Object.values(modes).filter(mode => generation.some(id => id === mode.id)).map(mode => ({ id: mode.id, label: mode.id === 'turbo' ? 'FAST' : 'STUDIO MASTER' })),
+      variations: 2,
+      modes: Object.values(modes)
+        .filter(mode => generation.some(id => id === mode.id))
+        .map(mode => (mode.id === 'turbo'
+          ? { id: mode.id, label: 'FAST (5 CR)', description: 'Rapid synthesis for fast sketching and iteration.' }
+          : { id: mode.id, label: 'MASTER (10 CR)', description: 'Full-fidelity studio synthesis.' })),
       languages: source.languages.filter((id: string) => id !== 'unknown').map((id: string) => ({ id, label: languages.of(id) })),
       duration: { min: 5, max: 300 },
       genres: GENRE_CATEGORIES,
@@ -749,7 +760,20 @@ export function musicOptions(source: Record<string, any>) {
         remixStrength: number('Source preservation', 0.05, 1, { step: 0.05, tasks: ['remix'] }),
         remixMode: { label: 'Remix mode', type: 'select', tasks: ['remix'], options: REMIX_MODES },
         editCrossfadeSec: number('Transition length (seconds)', 0.02, 0.50, { step: 0.01, tasks: ['edit', 'extend'] }),
-        globalCaption: { label: 'Song description', type: 'text', tasks: ['edit', 'extend', 'lego', 'complete'] },
+        bpm: number('Tempo', 30, 300, { step: 1, tasks: ['edit', 'extend', 'lego', 'complete', 'remix'] }),
+        keyScale: { label: 'Key', type: 'select', tasks: ['edit', 'extend', 'lego', 'complete', 'remix'], options: source.keys.map((id: string) => ({ id, label: id })) },
+        timeSignature: { label: 'Meter', type: 'select', tasks: ['edit', 'extend', 'lego', 'complete', 'remix'], options: TIME_SIGNATURES },
+        voiceMode: {
+          label: 'Voice mode',
+          type: 'select',
+          tasks: ['edit', 'extend', 'remix', 'lego'],
+          options: [
+            { id: 'trained', label: 'Trained' },
+            { id: 'reference', label: 'Reference' },
+          ],
+        },
+        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05, tasks: ['edit', 'extend', 'remix', 'lego'] }),
+        refAudioUrl: { label: 'Reference audio', type: 'text', tasks: ['edit', 'extend', 'remix'] },
         trackName: {
           label: 'Instrument',
           type: 'select',
@@ -769,7 +793,10 @@ export function musicOptions(source: Record<string, any>) {
 
 export const optionsRouter: FastifyPluginAsync = async app => {
   app.get('/options', async (request, reply) => {
-    try { return musicOptions(await client.options()); }
+    try {
+      reply.header('Cache-Control', 'no-store');
+      return musicOptions(await client.options());
+    }
     catch (error) { request.log.error(error); return reply.code(503).send({ error: 'Music options are unavailable' }); }
   });
 };

@@ -27,6 +27,9 @@ import { PayPal } from './credits/paypal.js';
 import { Thirdweb } from './credits/thirdweb.js';
 import { installCreditBilling, recoverCreditServices } from './credits/billing.js';
 import { oauthRouter } from './oauth/router.js';
+import { authRouter, blogRouter } from './blog/router.js';
+import { snippetRouter } from './snippets/router.js';
+import { snippetQueue } from './snippets/service.js';
 
 dotenv.config({ path: resolve(process.cwd(), '.env') });
 
@@ -59,8 +62,10 @@ async function main() {
 
   // Register CORS
   await app.register(cors, {
-    origin: '*',
+    origin: true,
+    credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    maxAge: 86400,
   });
 
   // Register Multipart for Audio & File Uploads (up to 250MB)
@@ -172,6 +177,9 @@ async function main() {
   await app.register(voiceRoutes, { prefix: '/voices' });
   await app.register(oauthRouter, { prefix: '/api/oauth' });
   await app.register(oauthRouter, { prefix: '/oauth' });
+  await app.register(authRouter, { prefix: '/api/auth' });
+  await app.register(blogRouter, { prefix: '/api/blog' });
+  await app.register(snippetRouter);
 
   // Top-level clean one-word developer endpoints for external integrations & SDK
   const forward = (url: string) => async (req: any, reply: any) => {
@@ -219,7 +227,7 @@ async function main() {
     return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
   });
 
-  app.addHook('onClose', async () => { await stopDirectorWorkers(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
+  app.addHook('onClose', async () => { await stopDirectorWorkers(); await snippetQueue.stop(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
   const shutdown = () => {
     void app.close().catch(error => {
       app.log.error(error, 'Failed to drain API connections');
@@ -238,6 +246,7 @@ async function main() {
     if (databaseReady) {
       voiceService.start();
       scribeQueue.start();
+      snippetQueue.start();
     }
     app.log.info(`RawChunks Backend running at http://${HOST}:${PORT}`);
   } catch (err) {
