@@ -35,40 +35,15 @@ def _url_lock(key: str) -> Lock:
         return lock
 
 
-_R2_HOST_BUCKETS = {
-    "pub-62c17ba4ea004db3bee5152452c65d61.r2.dev": "songs",
-    "pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev": "versions",
-    "pub-1b122472089542a8826ac7f695328c46.r2.dev": "loras",
-}
-
-
-def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
-    """Rewrite public R2 development URLs to Cloudflare's authenticated R2 API when credentials exist."""
-    headers = {"User-Agent": "rawchunks-audio-worker"}
-    if "PYTEST_CURRENT_TEST" in os.environ:
-        return src_url, headers
-    acct = os.getenv("CF_ACCOUNT_ID", "").strip()
-    token = (os.getenv("CF_GLOBAL_TOKEN") or os.getenv("CF_API_TOKEN") or "").strip()
-    parsed = urllib.parse.urlsplit(src_url)
-    host = (parsed.hostname or "").lower()
-    bucket = _R2_HOST_BUCKETS.get(host) or (os.getenv("R2_BUCKET_NAME") or "rawchunks-audio-prod").strip()
-    if not (re.fullmatch(r"[0-9a-fA-F]{32}", acct) and token and bucket):
-        return src_url, headers
-    raw_path = parsed.path.lstrip("/")
-    if not raw_path or not (host.endswith(".r2.dev") or host.endswith(".r2.cloudflarestorage.com")):
-        return src_url, headers
-    segments = [urllib.parse.unquote(seg) for seg in raw_path.split("/") if seg]
-    if host.endswith(".r2.cloudflarestorage.com") and segments and segments[0] == bucket:
-        segments = segments[1:]
-    if not segments:
-        return src_url, headers
-    encoded_key = "/".join(urllib.parse.quote(seg, safe="") for seg in segments)
-    api_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{encoded_key}"
-    return api_url, {**headers, "Authorization": f"Bearer {token}"}
+from acestep.api.adapters import (
+    _R2_HOST_BUCKETS,
+    r2_authenticated_request,
+    r2_public_host,
+)
 
 
 def _url_cache_dir() -> Path:
-    if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
+    if not os.getenv("K_SERVICE") and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
         base = Path("/dev/shm/acestep/url_cache")
     else:
         base = Path(os.getenv("ACESTEP_TMPDIR", "/tmp/acestep")) / "url_cache"
@@ -313,15 +288,20 @@ class IoAudioMixin:
             total_frames = audio.shape[-1]
             segment_size = total_frames // 3
 
-            front_start = random.randint(0, max(0, segment_size - segment_frames))
+            seed_key = hashlib.sha256(
+                f"{audio_file}:{total_frames}".encode("utf-8", errors="replace")
+            ).digest()
+            rng = random.Random(int.from_bytes(seed_key[:8], "big"))
+
+            front_start = rng.randint(0, max(0, segment_size - segment_frames))
             front_audio = audio[:, front_start : front_start + segment_frames]
 
-            middle_start = segment_size + random.randint(
+            middle_start = segment_size + rng.randint(
                 0, max(0, segment_size - segment_frames)
             )
             middle_audio = audio[:, middle_start : middle_start + segment_frames]
 
-            back_start = 2 * segment_size + random.randint(
+            back_start = 2 * segment_size + rng.randint(
                 0, max(0, (total_frames - 2 * segment_size) - segment_frames)
             )
             back_audio = audio[:, back_start : back_start + segment_frames]

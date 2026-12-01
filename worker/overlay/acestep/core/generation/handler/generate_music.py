@@ -44,16 +44,16 @@ def _resolve_repaint_config(
     has_explicit_wav = explicit_wav_crossfade_sec is not None and float(explicit_wav_crossfade_sec) > 0.0
     clamped_explicit_wav = max(0.015, min(0.50, float(explicit_wav_crossfade_sec))) if has_explicit_wav else 0.0
     if mode == "aggressive":
-        cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else 0
+        cf_frames = int(explicit_latent_crossfade_frames) if explicit_latent_crossfade_frames is not None else 0
         wav_cf = clamped_explicit_wav if has_explicit_wav else 0.025
         return 0.0, max(0, cf_frames), wav_cf
     if mode == "conservative":
-        cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else 25
+        cf_frames = int(explicit_latent_crossfade_frames) if explicit_latent_crossfade_frames is not None else 25
         wav_cf = clamped_explicit_wav if has_explicit_wav else 0.05
         return 1.0, max(0, cf_frames), wav_cf
     inv = 1.0 - strength
     default_cf = round(25 * inv)
-    cf_frames = int(explicit_latent_crossfade_frames) if (explicit_latent_crossfade_frames is not None and explicit_latent_crossfade_frames != 10) else default_cf
+    cf_frames = int(explicit_latent_crossfade_frames) if explicit_latent_crossfade_frames is not None else default_cf
     wav_cf = clamped_explicit_wav if has_explicit_wav else max(0.015, 0.05 * inv)
     return inv, max(0, cf_frames), wav_cf
 
@@ -310,7 +310,7 @@ class GenerateMusicMixin:
         latent_shift: float = 0.0,
         latent_rescale: float = 1.0,
         chunk_mask_mode: str = "auto",
-        repaint_latent_crossfade_frames: int = 10,
+        repaint_latent_crossfade_frames: Optional[int] = None,
         repaint_wav_crossfade_sec: float = 0.0,
         repaint_mode: str = "balanced",
         repaint_strength: float = 0.5,
@@ -456,7 +456,7 @@ class GenerateMusicMixin:
             _win_start_idx: int = 0
             _win_end_idx: int = 0
             if processed_src_audio is not None and (
-                task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract", "complete")
+                task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract")
                 or (task_type == "text2music" and flow_edit_morph)
             ):
                 full_src_samples = int(processed_src_audio.shape[-1])
@@ -518,6 +518,13 @@ class GenerateMusicMixin:
                     "v1 overlay only applies to text2music / cover / cover-nofsq, ignoring.",
                     task_type,
                 )
+
+            if (
+                task_type in ("repaint", "lego")
+                and repainting_end is not None
+                and float(repainting_end) > float(repainting_start or 0.0)
+            ):
+                chunk_mask_mode = "explicit"
 
             service_inputs = self._prepare_generate_music_service_inputs(
                 actual_batch_size=actual_batch_size,
