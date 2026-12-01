@@ -39,8 +39,38 @@ async def _heartbeat(queue):
                 if elapsed >= deadline_window:
                     _fatal(queue, exc)
                 backoff = min(backoff * 2.0, 4.0)
-    except asyncio.CancelledError: raise
+    except (asyncio.CancelledError, SystemExit): raise
     except BaseException as exc: _fatal(queue, exc)
+
+async def _execute_claimed_item(identifier,payload,*,app_state,store,run_one_job,cleanup_job_temp_files):
+    if payload['kind'] == 'training':
+        from acestep.api.training import execute_training_job
+        async def run(identifier,req): await execute_training_job(app_state,store,identifier,req)
+        req = payload['request']
+    elif payload['kind'] == 'separate':
+        from acestep.api.http.separate import execute_separation_job
+        async def run(identifier,req): await execute_separation_job(app_state,store,identifier,req)
+        req = payload['request']
+    else:
+        from acestep.api.http.release_task_models import GenerateMusicRequest
+        run = run_one_job; req = GenerateMusicRequest(**payload['request'])
+    processing = asyncio.create_task(process_queue_item(identifier,req,app_state,store,run,cleanup_job_temp_files))
+    try:
+        await asyncio.shield(processing)
+    except asyncio.CancelledError:
+        await asyncio.shield(processing)
+        raise
+
+async def _execute_job_by_id(job_id,*,app_state,store,run_one_job,cleanup_job_temp_files):
+    queue = app_state.job_queue
+    if not hasattr(queue, 'claim_by_id'):
+        return False
+    item = await asyncio.to_thread(queue.claim_by_id, job_id)
+    if item is None:
+        return False
+    identifier, payload = item
+    await _execute_claimed_item(identifier,payload,app_state=app_state,store=store,run_one_job=run_one_job,cleanup_job_temp_files=cleanup_job_temp_files)
+    return True
 
 async def _queue_worker_loop(*,app_state,store,run_one_job,cleanup_job_temp_files):
     queue = app_state.job_queue
@@ -64,31 +94,19 @@ async def _queue_worker_loop(*,app_state,store,run_one_job,cleanup_job_temp_file
             if item is None:
                 await asyncio.sleep(.02); continue
             identifier,payload = item
-            if payload['kind'] == 'training':
-                from acestep.api.training import execute_training_job
-                async def run(identifier,req): await execute_training_job(app_state,store,identifier,req)
-                req = payload['request']
-            elif payload['kind'] == 'separate':
-                from acestep.api.http.separate import execute_separation_job
-                async def run(identifier,req): await execute_separation_job(app_state,store,identifier,req)
-                req = payload['request']
-            else:
-                from acestep.api.http.release_task_models import GenerateMusicRequest
-                run = run_one_job; req = GenerateMusicRequest(**payload['request'])
-            processing = asyncio.create_task(process_queue_item(identifier,req,app_state,store,run,cleanup_job_temp_files))
-            try:
-                await asyncio.shield(processing)
-            except asyncio.CancelledError:
-                await asyncio.shield(processing)
-                raise
-    except asyncio.CancelledError: raise
+            await _execute_claimed_item(identifier,payload,app_state=app_state,store=store,run_one_job=run_one_job,cleanup_job_temp_files=cleanup_job_temp_files)
+    except (asyncio.CancelledError, SystemExit): raise
     except BaseException as exc: _fatal(queue, exc)
 def start_worker_tasks(*,app_state,store,worker_count,run_one_job,cleanup_job_temp_files,cleanup_interval_seconds):
     if worker_count < 1 or os.getenv('ACESTEP_API_WORKERS','1') != '1':
         raise RuntimeError('Durable GPU scheduling requires one worker and one executor')
     queue = app_state.job_queue
     if not queue.acquire(): raise RuntimeError('Another GPU executor owns the Valkey lease')
-    workers = [
+    app_state.execute_job_by_id = lambda job_id: _execute_job_by_id(
+        job_id, app_state=app_state, store=store, run_one_job=run_one_job, cleanup_job_temp_files=cleanup_job_temp_files
+    )
+    http_execution = os.getenv('ACESTEP_HTTP_EXECUTION', '').lower() in ('1', 'true', 'yes') or bool(os.getenv('K_SERVICE'))
+    workers = [] if http_execution else [
         asyncio.create_task(_queue_worker_loop(app_state=app_state,store=store,run_one_job=run_one_job,cleanup_job_temp_files=cleanup_job_temp_files))
         for _ in range(worker_count)
     ]

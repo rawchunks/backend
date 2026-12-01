@@ -154,6 +154,45 @@ while id do
 end
 return {'', ''}
 """
+CLAIM_BY_ID = """
+local expected = {'hash','hash','list','hash','string'}
+for i,t in ipairs(expected) do
+ local actual = redis.call('TYPE',KEYS[i]).ok
+ if actual ~= 'none' and actual ~= t then return redis.error_reply('WRONGTYPE queue key') end
+end
+if redis.call('GET', KEYS[5]) ~= ARGV[1] then return {'', ''} end
+local id = ARGV[3]
+local raw = redis.call('HGET', KEYS[1], id)
+local payload = redis.call('HGET', KEYS[2], id)
+if not raw or not payload then return {'', ''} end
+local rec = cjson.decode(raw)
+if rec.status ~= 'queued' then return {'', ''} end
+redis.call('LREM', KEYS[3], 0, id)
+rec.claim = ARGV[2]
+redis.call('HSET', KEYS[1], id, cjson.encode(rec))
+redis.call('HSET', KEYS[4], id, ARGV[2])
+return {id, payload}
+"""
+CLAIM_BY_ID_MULTI = """
+local expected = {'hash','hash','list','hash','string'}
+for i,t in ipairs(expected) do
+ local actual = redis.call('TYPE',KEYS[i]).ok
+ if actual ~= 'none' and actual ~= t then return redis.error_reply('WRONGTYPE queue key') end
+end
+if redis.call('GET', KEYS[5]) ~= ARGV[1] then return {'', ''} end
+local id = ARGV[3]
+local raw = redis.call('HGET', KEYS[1], id)
+local payload = redis.call('HGET', KEYS[2], id)
+if not raw or not payload then return {'', ''} end
+local rec = cjson.decode(raw)
+if rec.status ~= 'queued' then return {'', ''} end
+redis.call('LREM', KEYS[3], 0, id)
+rec.claim = ARGV[2]
+rec.owner = ARGV[1]
+redis.call('HSET', KEYS[1], id, cjson.encode(rec))
+redis.call('HSET', KEYS[4], id, ARGV[1] .. ':' .. ARGV[2])
+return {id, payload}
+"""
 RECOVER_MULTI = """
 local lease_prefix = KEYS[5]
 local owner = ARGV[1]
@@ -283,6 +322,15 @@ class DurableQueue:
         if not identifier: return None
         self.claims[identifier] = token; self.store.claims[identifier] = (self.owner,token)
         return identifier,json.loads(payload)
+    def claim_by_id(self, identifier):
+        token = uuid4().hex
+        if self.max_executors > 1:
+            claimed_id,payload = self.store.client.eval(CLAIM_BY_ID_MULTI,5,self.keys[0],self.keys[1],self.keys[2],self.keys[3],self._owner_lease_key,self.owner,token,identifier)
+        else:
+            claimed_id,payload = self.store.client.eval(CLAIM_BY_ID,5,*self.keys,self.owner,token,identifier)
+        if not claimed_id: return None
+        self.claims[claimed_id] = token; self.store.claims[claimed_id] = (self.owner,token)
+        return claimed_id,json.loads(payload)
     def ack(self,identifier):
         script = ACK_MULTI if self.max_executors > 1 else ACK
         if not self.store.client.eval(script,5,self.keys[0],self.keys[1],self.keys[2],self.keys[3],self._owner_lease_key,self.owner,identifier,self.claims.get(identifier,'')):
