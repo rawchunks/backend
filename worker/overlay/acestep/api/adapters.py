@@ -4,21 +4,72 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
 from threading import RLock
+from typing import Tuple
+import urllib.parse
 from urllib.parse import urljoin, urlparse
-from urllib.request import urlopen, Request
+from urllib.request import Request, urlopen
+
+_R2_HOST_BUCKETS = {
+    "pub-62c17ba4ea004db3bee5152452c65d61.r2.dev": "songs",
+    "pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev": "versions",
+    "pub-1b122472089542a8826ac7f695328c46.r2.dev": "loras",
+}
+_R2_BUCKET_HOSTS = {bucket: host for host, bucket in _R2_HOST_BUCKETS.items()}
+
+
+def r2_public_host(bucket: str) -> str:
+    """Return the canonical public R2 hostname for a configured application bucket."""
+    host = _R2_BUCKET_HOSTS.get(bucket)
+    if not host:
+        raise ValueError(f"Unknown R2 bucket: {bucket}")
+    return host
+
+
+def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
+    """Rewrite public R2 development URLs to Cloudflare's authenticated R2 API when credentials exist."""
+    headers = {"User-Agent": "rawchunks-audio-worker"}
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        return src_url, headers
+    acct = os.getenv("CF_ACCOUNT_ID", "").strip()
+    token = (os.getenv("CF_GLOBAL_TOKEN") or os.getenv("CF_API_TOKEN") or "").strip()
+    parsed = urllib.parse.urlsplit(src_url)
+    host = (parsed.hostname or "").lower()
+    bucket = _R2_HOST_BUCKETS.get(host) or (os.getenv("R2_BUCKET_NAME") or "rawchunks-audio-prod").strip()
+    if not (re.fullmatch(r"[0-9a-fA-F]{32}", acct) and token and bucket):
+        return src_url, headers
+    raw_path = parsed.path.lstrip("/")
+    if not raw_path or not (host.endswith(".r2.dev") or host.endswith(".r2.cloudflarestorage.com")):
+        return src_url, headers
+    segments = [urllib.parse.unquote(seg) for seg in raw_path.split("/") if seg]
+    if host.endswith(".r2.cloudflarestorage.com") and segments and segments[0] == bucket:
+        segments = segments[1:]
+    if not segments:
+        return src_url, headers
+    encoded_key = "/".join(urllib.parse.quote(seg, safe="") for seg in segments)
+    api_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{encoded_key}"
+    return api_url, {**headers, "Authorization": f"Bearer {token}"}
 
 _LOCK = RLock()
-_FINGERPRINTS = {}
-_VERIFIED_FILES = {}
-_ARTIFACT_HOST = "pub-1b122472089542a8826ac7f695328c46.r2.dev"
+_FINGERPRINTS: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
+_VERIFIED_FILES: dict[tuple[str, int, int], str] = {}
+
+MAX_ADAPTER_BYTES = 175_000_000
+MAX_ADAPTER_CACHE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB atomic LRU disk cap
+_SUPPORTED_XL_MODELS = frozenset({
+    "acestep-v15-xl-turbo",
+    "acestep-v15-xl-sft",
+    "acestep-v15-xl-base",
+})
 
 
-def _hash(path):
+def _hash(path: Path | str) -> str:
     target = Path(path)
     stat = target.stat()
     if stat.st_size >= 65536:
@@ -36,12 +87,24 @@ def _hash(path):
     return hex_digest
 
 
-def checkpoint_fingerprint(model_dir) -> str:
+def checkpoint_fingerprint(model_dir: Path | str) -> str:
     directory = Path(model_dir).resolve(strict=True)
-    files = sorted(path for path in directory.rglob("*") if path.is_file() and (path.suffix in {".safetensors", ".bin"} or path.name == "config.json" or path.name.endswith(".index.json")))
+    files = sorted(
+        path
+        for path in directory.rglob("*")
+        if path.is_file()
+        and (
+            path.suffix in {".safetensors", ".bin"}
+            or path.name == "config.json"
+            or path.name.endswith(".index.json")
+        )
+    )
     if not files or not any(path.suffix in {".safetensors", ".bin"} for path in files):
         raise ValueError(f"Checkpoint has no validated weights: {directory}")
-    signature = tuple((str(path.relative_to(directory)), path.stat().st_size, path.stat().st_mtime_ns) for path in files)
+    signature = tuple(
+        (str(path.relative_to(directory)), path.stat().st_size, path.stat().st_mtime_ns)
+        for path in files
+    )
     with _LOCK:
         key = (str(directory), signature)
         if key not in _FINGERPRINTS:
@@ -53,12 +116,19 @@ def checkpoint_fingerprint(model_dir) -> str:
         return _FINGERPRINTS[key]
 
 
-def _download(url, target, maximum):
+def _download(url: str, target: Path | str, maximum: int) -> None:
+    artifact_host = r2_public_host("loras")
     parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname != _ARTIFACT_HOST or parsed.username or parsed.password:
+    if parsed.scheme != "https" or parsed.hostname != artifact_host or parsed.username or parsed.password:
         raise ValueError("Adapter artifacts must use the configured LoRA object store")
-    with urlopen(Request(url, headers={"User-Agent": "Rawchunks/1"}), timeout=60) as response:
-        if urlparse(response.url).hostname != _ARTIFACT_HOST:
+    req_url, req_headers = r2_authenticated_request(url)
+    allowed_hosts = {artifact_host}
+    rewritten_host = urlparse(req_url).hostname
+    if rewritten_host == "api.cloudflare.com":
+        allowed_hosts.add("api.cloudflare.com")
+    headers = {"User-Agent": "Rawchunks/1", **req_headers}
+    with urlopen(Request(req_url, headers=headers), timeout=60) as response:
+        if urlparse(response.url).hostname not in allowed_hosts:
             raise ValueError("Adapter artifact redirected outside its object store")
         size = 0
         with Path(target).open("wb") as output:
@@ -69,19 +139,119 @@ def _download(url, target, maximum):
                 output.write(chunk)
 
 
-def materialize_adapter(state, url, digest, model):
-    if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
-        raise ValueError("A SHA256 adapter manifest digest is required")
-    if model not in {"acestep-v15-xl-turbo", "acestep-v15-xl-sft", "acestep-v15-xl-base"}:
-        raise ValueError("An exact XL checkpoint is required for adapter loading")
+def _dir_bytes(path: Path) -> int:
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _evict_adapter_cache_lru(root: Path, *, keep: Path, max_bytes: int = MAX_ADAPTER_CACHE_BYTES) -> None:
+    """Atomically evict oldest cached adapter directories when disk cache exceeds ``max_bytes``."""
+    entries: list[tuple[int, int, Path]] = []
+    total = 0
+    for child in root.iterdir():
+        if not child.is_dir() or child.name.startswith("adapter-") or child.name.startswith(".evict-"):
+            continue
+        try:
+            mtime_ns = child.stat().st_mtime_ns
+        except OSError:
+            continue
+        size = _dir_bytes(child)
+        total += size
+        entries.append((mtime_ns, size, child))
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda item: item[0])
+    keep_resolved = keep.resolve(strict=False)
+    for _mtime, size, candidate in entries:
+        if total <= max_bytes:
+            break
+        if candidate.resolve(strict=False) == keep_resolved:
+            continue
+        evict_tmp = root / f".evict-{candidate.name}-{os.getpid()}"
+        try:
+            os.replace(candidate, evict_tmp)
+        except OSError:
+            continue
+        shutil.rmtree(evict_tmp, ignore_errors=True)
+        total -= size
+
+
+def _resolve_expected_fingerprint(state, requested_model: str, manifest_model: str) -> str:
+    """Validate manifest model compatibility against resident checkpoint fingerprints."""
+    allowed_manifest_models = (
+        {"acestep-v15-xl-base", "acestep-v15-xl-sft"}
+        if requested_model == "acestep-v15-xl-base"
+        else {requested_model}
+    )
+    if manifest_model not in allowed_manifest_models:
+        raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
     fingerprints = getattr(state, "checkpoint_fingerprints", None)
     if fingerprints is None:
         fingerprints = {}
         state.checkpoint_fingerprints = fingerprints
-    if model not in fingerprints:
-        fingerprints[model] = checkpoint_fingerprint(Path(state._checkpoint_dir) / model)
+    if manifest_model not in fingerprints:
+        fingerprints[manifest_model] = checkpoint_fingerprint(Path(state._checkpoint_dir) / manifest_model)
+    return fingerprints[manifest_model]
+
+
+def _validate_manifest_and_files(manifest: dict, state, requested_model: str) -> list[tuple[str, str]]:
+    if manifest.get("schema_version") != 1:
+        raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
+    manifest_model = manifest.get("model")
+    if not isinstance(manifest_model, str):
+        raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
+    expected_fp = _resolve_expected_fingerprint(state, requested_model, manifest_model)
+    if manifest.get("checkpoint_fingerprint") != expected_fp:
+        raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
+    metrics = manifest.get("metrics", {})
+    if (
+        not isinstance(metrics.get("optimizer_steps"), int)
+        or metrics["optimizer_steps"] < 1
+        or any(
+            not isinstance(metrics.get(key), (int, float)) or not math.isfinite(metrics[key])
+            for key in ("final_loss", "effective_update_norm")
+        )
+        or metrics["effective_update_norm"] <= 0
+    ):
+        raise ValueError("Adapter has no validated effective training update")
+    files = manifest.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("Adapter manifest contains no files")
+    pairs: list[tuple[str, str]] = []
+    names: set[str] = set()
+    for item in files:
+        name, checksum = item.get("filename"), item.get("digest")
+        if (
+            not isinstance(name, str)
+            or Path(name).name != name
+            or name in {".", "..", "manifest.json"}
+            or "\\" in name
+            or name in names
+            or not isinstance(checksum, str)
+            or len(checksum) != 64
+        ):
+            raise ValueError("Invalid adapter artifact entry")
+        names.add(name)
+        pairs.append((name, checksum))
+    if "adapter_config.json" not in names or not any(name.endswith(".safetensors") for name in names):
+        raise ValueError("Adapter configuration and inference weights are required")
+    return pairs
+
+
+def materialize_adapter(state, url: str, digest: str, model: str) -> str:
+    if not isinstance(digest, str) or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise ValueError("A SHA256 adapter manifest digest is required")
+    if model not in _SUPPORTED_XL_MODELS:
+        raise ValueError("An exact XL checkpoint is required for adapter loading")
     root = Path(os.getenv("ACESTEP_ADAPTER_CACHE", str(Path(state._checkpoint_dir) / "runtime" / "adapters")))
     root.mkdir(parents=True, exist_ok=True)
+    max_cache_bytes = int(os.getenv("ACESTEP_ADAPTER_CACHE_MAX_BYTES", str(MAX_ADAPTER_CACHE_BYTES)))
     destination = root / digest
     with _LOCK:
         if destination.is_dir():
@@ -89,29 +259,18 @@ def materialize_adapter(state, url, digest, model):
             if not manifest_path.is_file() or _hash(manifest_path) != digest:
                 raise ValueError("Adapter manifest checksum mismatch")
             manifest = json.loads(manifest_path.read_text())
-            if manifest.get("schema_version") != 1 or manifest.get("model") != model or manifest.get("checkpoint_fingerprint") != fingerprints[model]:
-                raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
-            metrics = manifest.get("metrics", {})
-            import math
-            if not isinstance(metrics.get("optimizer_steps"), int) or metrics["optimizer_steps"] < 1 or any(not isinstance(metrics.get(key), (int, float)) or not math.isfinite(metrics[key]) for key in ("final_loss", "effective_update_norm")) or metrics["effective_update_norm"] <= 0:
-                raise ValueError("Adapter has no validated effective training update")
-            files = manifest.get("files")
-            if not isinstance(files, list) or not files:
-                raise ValueError("Adapter manifest contains no files")
-            names = set()
-            for item in files:
-                name, checksum = item.get("filename"), item.get("digest")
-                if not isinstance(name, str) or Path(name).name != name or name in {".", "..", "manifest.json"} or "\\" in name or name in names or not isinstance(checksum, str) or len(checksum) != 64:
-                    raise ValueError("Invalid adapter artifact entry")
-                names.add(name)
+            pairs = _validate_manifest_and_files(manifest, state, model)
+            for name, checksum in pairs:
                 path = destination / name
                 if not path.is_file() or _hash(path) != checksum:
                     raise ValueError(f"Adapter file checksum mismatch: {name}")
-            if "adapter_config.json" not in names or not any(name.endswith(".safetensors") for name in names):
-                raise ValueError("Adapter configuration and inference weights are required")
             config_path = destination / "adapter_config.json"
             if not isinstance(json.loads(config_path.read_text()), dict):
                 raise ValueError("Invalid adapter configuration")
+            try:
+                os.utime(destination, None)
+            except OSError:
+                pass
             return str(destination)
         temporary = Path(tempfile.mkdtemp(prefix="adapter-", dir=root))
         try:
@@ -119,41 +278,39 @@ def materialize_adapter(state, url, digest, model):
             if _hash(temporary / "manifest.json") != digest:
                 raise ValueError("Adapter manifest checksum mismatch")
             manifest = json.loads((temporary / "manifest.json").read_text())
-            if manifest.get("schema_version") != 1 or manifest.get("model") != model or manifest.get("checkpoint_fingerprint") != fingerprints[model]:
-                raise ValueError("Adapter checkpoint is incompatible with the requested resident model")
-            metrics = manifest.get("metrics", {})
-            import math
-            if not isinstance(metrics.get("optimizer_steps"), int) or metrics["optimizer_steps"] < 1 or any(not isinstance(metrics.get(key), (int, float)) or not math.isfinite(metrics[key]) for key in ("final_loss", "effective_update_norm")) or metrics["effective_update_norm"] <= 0:
-                raise ValueError("Adapter has no validated effective training update")
-            files = manifest.get("files")
-            if not isinstance(files, list) or not files:
-                raise ValueError("Adapter manifest contains no files")
-            names = set()
-            for item in files:
-                name, checksum = item.get("filename"), item.get("digest")
-                if not isinstance(name, str) or Path(name).name != name or name in {".", "..", "manifest.json"} or "\\" in name or name in names or not isinstance(checksum, str) or len(checksum) != 64:
-                    raise ValueError("Invalid adapter artifact entry")
-                names.add(name)
+            pairs = _validate_manifest_and_files(manifest, state, model)
+            for name, checksum in pairs:
                 path = temporary / name
-                _download(urljoin(url, name), path, 300_000_000)
+                _download(urljoin(url, name), path, MAX_ADAPTER_BYTES)
                 if _hash(path) != checksum:
                     raise ValueError(f"Adapter file checksum mismatch: {name}")
-            if "adapter_config.json" not in names or not any(name.endswith(".safetensors") for name in names):
-                raise ValueError("Adapter configuration and inference weights are required")
             config_path = temporary / "adapter_config.json"
             if not isinstance(json.loads(config_path.read_text()), dict):
                 raise ValueError("Invalid adapter configuration")
             os.replace(temporary, destination)
+            _evict_adapter_cache_lru(root, keep=destination, max_bytes=max_cache_bytes)
             return str(destination)
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
 
 
-async def prepare_job_adapter(app_state, req, handler=None):
+async def prepare_job_adapter(app_state, req, handler=None) -> None:
     url = getattr(req, "lora_manifest_url", None)
     if not url:
         return
     if getattr(req, "lora_path", None):
         raise ValueError("Choose an adapter manifest or a local adapter, not both")
-    req.lora_path = await asyncio.to_thread(materialize_adapter, app_state, url, getattr(req, "lora_manifest_digest", None), req.model)
+    materialized = await asyncio.to_thread(
+        materialize_adapter,
+        app_state,
+        url,
+        getattr(req, "lora_manifest_digest", None),
+        req.model,
+    )
+    req.lora_path = materialized
+    manifest_path = Path(materialized) / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text())
+        if isinstance(manifest, dict) and isinstance(manifest.get("model"), str):
+            req._lora_adapter_model = manifest["model"]
