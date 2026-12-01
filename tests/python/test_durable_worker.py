@@ -471,41 +471,43 @@ def test_gpu_generation_and_separation_share_one_gate(separation):
     assert maximum == 1 and all(x == 200 for i, x in enumerate(results) if not i % 2)
 
 
-def test_job_lora_restores_manual_state_and_failure_blocks_handler():
+def test_job_lora_restores_base_state_and_failure_marks_slot_unhealthy():
     from acestep.api.gpu import apply_job_lora
 
     handler = Mock()
-    handler.lora_loaded = True
+    handler.lora_loaded = False
     handler.model = object()
-    handler._rawchunks_manual_lora = {
-        "adapters": [{"path": "/adapters/style", "name": "style", "scale": 0.4}],
-        "enabled": False,
-        "active_adapter": "style",
-    }
+    handler._rawchunks_manual_lora = {}
+    app_state = types.SimpleNamespace(handler=handler, _initialized=True)
     for name in (
         "unload_lora",
         "load_lora",
-        "add_lora",
         "set_lora_scale",
         "set_use_lora",
-        "set_active_lora_adapter",
     ):
         getattr(handler, name).return_value = "✅ ok"
     cleanup = apply_job_lora(
-        handler, types.SimpleNamespace(lora_path="/adapters/voice", lora_alpha=0.7)
+        handler,
+        types.SimpleNamespace(lora_path="/adapters/voice", lora_alpha=0.7),
+        app_state=app_state,
     )
     cleanup()
     handler.load_lora.assert_called_once_with("/adapters/voice")
-    handler.add_lora.assert_called_once_with("/adapters/style", adapter_name="style")
-    assert handler.set_lora_scale.call_args.args == ("style", 0.4)
-    assert handler.set_use_lora.call_args.args == (False,)
-    handler.unload_lora.side_effect = ["✅ ok", "❌ failed"]
+    assert handler.set_lora_scale.call_args.args == (0.7,)
+    assert handler.set_use_lora.call_args.args == (True,)
+    handler.unload_lora.assert_called_once()
+    assert app_state._initialized is True
+    handler.unload_lora.side_effect = ["❌ failed"]
     cleanup = apply_job_lora(
-        handler, types.SimpleNamespace(lora_path="/adapters/voice", lora_alpha=0.7)
+        handler,
+        types.SimpleNamespace(lora_path="/adapters/voice", lora_alpha=0.7),
+        app_state=app_state,
     )
     with pytest.raises(RuntimeError):
         cleanup()
-    assert handler.model is None
+    # Resident model is never nulled into a zombie slot; /health readiness flips False.
+    assert handler.model is not None
+    assert app_state._initialized is False
 
 
 def test_patch_preflight_idempotent_and_drift_fail_closed(tmp_path):
@@ -917,7 +919,7 @@ def test_startup_initializes_models_before_acquiring_executor_lease(init_fails):
         "_get_project_root", "initialize_training_state", "_get_model_name", "_ensure_model_downloaded", "_env_bool",
     ])
     scope.update({
-        "asynccontextmanager": asynccontextmanager, "FastAPI": FastAPI, "asyncio": asyncio,
+        "os": os, "asynccontextmanager": asynccontextmanager, "FastAPI": FastAPI, "asyncio": asyncio,
         "GenerateMusicRequest": object, "AceStepHandler": object, "LLMHandler": object,
         "initialize_lifespan_runtime": lambda **kwargs: runtime,
         "initialize_models_at_startup": initialize, "start_worker_tasks": start,
@@ -1257,7 +1259,7 @@ def test_actual_generation_runtime_applies_lora_before_result_and_restores_after
     asyncio.run(scenario())
     state.executor.shutdown()
     assert (
-        events == ["unload", "load:/voice", "scale", "generate", "unload"]
+        events == ["load:/voice", "scale", "generate", "unload"]
         and store.get("job").status == "succeeded"
     )
 
@@ -1446,49 +1448,34 @@ def test_multi_executor_concurrency_and_selective_orphan_recovery(durable):
     assert s1.get_stats() == {"total": 2, "queued": 0, "running": 0, "succeeded": 2, "failed": 0}
 
 
-def test_hot_lora_cache_reuses_loaded_adapter():
+def test_hot_lora_cache_reuses_static_slot_without_reloading():
     from types import SimpleNamespace
-    from acestep.api.gpu import apply_job_lora
-    events = []
-    handler = SimpleNamespace(
-        _lora_hot_cache_enabled=True,
-        _hot_cached_lora_path=None,
-        _rawchunks_manual_lora={},
-        lora_loaded=False,
-        model=object(),
-    )
-    def unload_lora():
-        events.append("unload")
-        handler.lora_loaded = False
-        return "✅ unloaded"
-    def load_lora(path):
-        events.append(f"load:{path}")
-        handler.lora_loaded = True
-        return "✅ loaded"
-    def set_lora_scale(scale):
-        events.append(f"scale:{scale}")
-        return "✅ scaled"
-    def set_use_lora(enabled):
-        events.append(f"use:{enabled}")
-        return "✅ toggled"
-    handler.unload_lora = unload_lora
-    handler.load_lora = load_lora
-    handler.set_lora_scale = set_lora_scale
-    handler.set_use_lora = set_use_lora
+    from threading import RLock
+    from acestep.api.gpu import lora_job_context
 
-    # First job with /voice-a loads from disk
-    restore1 = apply_job_lora(handler, SimpleNamespace(lora_path="/voice-a", lora_alpha=0.8))
-    restore1()
-    # Second job with same /voice-a reuses hot adapter without unload/load!
-    restore2 = apply_job_lora(handler, SimpleNamespace(lora_path="/voice-a", lora_alpha=0.9))
-    restore2()
-    # Third job with no LoRA simply ensures use_lora(False)
-    restore3 = apply_job_lora(handler, SimpleNamespace(lora_path=None))
-    restore3()
+    events = []
+
+    class FakeSlot:
+        lock = RLock()
+        def activate(self, path, *, strength=1.0, adapter_model=None):
+            events.append(f"activate:{path}:{strength}")
+            return "voice"
+        def deactivate(self):
+            events.append("deactivate")
+
+    decoder = SimpleNamespace(_static_lora_slot=FakeSlot())
+    handler = SimpleNamespace(model=SimpleNamespace(decoder=decoder), lora_loaded=False, use_lora=False)
+
+    with lora_job_context(handler, SimpleNamespace(lora_path="/voice-a", lora_alpha=0.8)):
+        assert handler.use_lora is True
+    with lora_job_context(handler, SimpleNamespace(lora_path="/voice-a", lora_alpha=0.9)):
+        assert handler.use_lora is True
+    with lora_job_context(handler, SimpleNamespace(lora_path=None)):
+        assert handler.use_lora is False
     assert events == [
-        "load:/voice-a", "scale:0.8", "use:True", "use:False",
-        "scale:0.9", "use:True", "use:False",
-        "use:False",
+        "activate:/voice-a:0.8", "deactivate",
+        "activate:/voice-a:0.9", "deactivate",
+        "deactivate",
     ]
 
 
@@ -1529,6 +1516,18 @@ def test_heartbeat_survives_transient_valkey_timeout():
 def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypatch):
     from types import SimpleNamespace
     import torch
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.get_checkpoints_dir = lambda: Path("/tmp")
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+    gpu_cfg = types.ModuleType("acestep.gpu_config")
+    gpu_cfg.VRAM_AUTO_OFFLOAD_THRESHOLD_GB = 16
+    gpu_cfg.get_gpu_config = lambda: SimpleNamespace(gpu_memory_gb=24)
+    gpu_cfg.resolve_lm_backend = lambda *_: "pt"
+    gpu_cfg.set_global_gpu_config = lambda _: None
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
+    llm_init = types.ModuleType("acestep.api.startup_llm_init")
+    llm_init.initialize_llm_at_startup = Mock()
+    monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
     from acestep.api import startup_model_init
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -1548,7 +1547,7 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
         silence_latent=torch.zeros((1, 5000, 64), dtype=torch.bfloat16),
     )
     startup_model_init._warmup_handler_pipeline(slot)
-    assert len(captured) == 3
+    assert len(captured) == 4
     for call in captured:
         assert call["text_attention_mask"].dtype is torch.bool
         assert call["lyric_attention_mask"].dtype is torch.bool
@@ -1562,6 +1561,18 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
 def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch, tmp_path):
     from types import SimpleNamespace
     import torch
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.get_checkpoints_dir = lambda: tmp_path
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+    gpu_cfg = types.ModuleType("acestep.gpu_config")
+    gpu_cfg.VRAM_AUTO_OFFLOAD_THRESHOLD_GB = 16
+    gpu_cfg.get_gpu_config = lambda: SimpleNamespace(gpu_memory_gb=40)
+    gpu_cfg.resolve_lm_backend = lambda *_: "pt"
+    gpu_cfg.set_global_gpu_config = lambda _: None
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
+    llm_init = types.ModuleType("acestep.api.startup_llm_init")
+    llm_init.initialize_llm_at_startup = Mock()
+    monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
     from acestep.api import startup_model_init
 
     reset_calls = []
@@ -1596,7 +1607,7 @@ def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch
             ensure_model_downloaded=lambda m, d: d,
             env_bool=lambda k, default=False: default,
         )
-        assert reset_calls[-2:] == ["cpu", None]
+        assert reset_calls[0] == "cpu" and reset_calls[-1] is None
     finally:
         orig_set_default_device(None)
 
