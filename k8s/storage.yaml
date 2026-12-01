@@ -13,44 +13,6 @@ parameters:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: genweights
-spec:
-  accessModes:
-    - ReadWriteOnce
-  capacity:
-    storage: 200Gi
-  storageClassName: premium-rwo
-  persistentVolumeReclaimPolicy: Retain
-  csi:
-    driver: pd.csi.storage.gke.io
-    fsType: ext4
-    volumeHandle: projects/gen-lang-client-0035632562/zones/us-central1-f/disks/genweights
-  nodeAffinity:
-    required:
-      nodeSelectorTerms:
-        - matchExpressions:
-            - key: topology.gke.io/zone
-              operator: In
-              values:
-                - us-central1-f
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: genweights
-  namespace: rawchunks
-spec:
-  accessModes:
-    - ReadWriteOnce
-  resources:
-    requests:
-      storage: 200Gi
-  storageClassName: premium-rwo
-  volumeName: genweights
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
   name: trainweights
 spec:
   accessModes:

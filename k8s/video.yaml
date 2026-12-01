@@ -56,12 +56,51 @@ spec:
         app: video-anchor
     spec:
       serviceAccountName: video-worker
-      nodeSelector:
-        role: anchor
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: role
+                    operator: In
+                    values:
+                      - anchor-od
+                      - anchor
+                      - burst
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: role
+                    operator: In
+                    values:
+                      - anchor-od
+            - weight: 50
+              preference:
+                matchExpressions:
+                  - key: role
+                    operator: In
+                    values:
+                      - anchor
+            - weight: 10
+              preference:
+                matchExpressions:
+                  - key: role
+                    operator: In
+                    values:
+                      - burst
       tolerations:
         - key: gpu-role
           operator: Equal
+          value: anchor-od
+          effect: NoSchedule
+        - key: gpu-role
+          operator: Equal
           value: anchor
+          effect: NoSchedule
+        - key: gpu-role
+          operator: Equal
+          value: burst
           effect: NoSchedule
         - key: nvidia.com/gpu
           operator: Exists

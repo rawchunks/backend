@@ -41,3 +41,24 @@ spec:
       ports:
         - protocol: TCP
           port: 8001
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: analyze-ingress
+  namespace: rawchunks
+spec:
+  podSelector:
+    matchLabels:
+      app: analyze
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api
+      ports:
+        - protocol: TCP
+          port: 8002

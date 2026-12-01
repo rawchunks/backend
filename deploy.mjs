@@ -7,9 +7,10 @@ const root = fileURLToPath(new URL('.', import.meta.url));
 const targets = {
   api: { manifest: 'k8s/backend.yaml', source: '.' },
   worker: { manifest: 'k8s/acestep-xl-15.yaml', source: 'worker' },
+  analyze: { manifest: 'k8s/analyze.yaml', source: 'editing' },
 };
 const target = targets[process.argv[2] ?? 'api'];
-if (!target) throw new Error('Expected deployment target: api or worker');
+if (!target) throw new Error('Expected deployment target: api, worker, or analyze');
 const run = (command, args, capture = false) => execFileSync(command, args, {
   cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
 });
