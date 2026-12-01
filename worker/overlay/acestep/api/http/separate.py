@@ -9,6 +9,7 @@ from socket import getaddrinfo as resolve_host
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, Optional
 from functools import partial
@@ -96,7 +97,7 @@ def _download(src,target):
     req_url = src
     req_headers = {'User-Agent':'rawchunks-audio-worker'}
     try:
-        from acestep.core.generation.handler.io_audio import r2_authenticated_request
+        from acestep.api.adapters import r2_authenticated_request
         req_url, req_headers = r2_authenticated_request(src)
         if req_url != src:
             _public_url(req_url)
@@ -234,7 +235,6 @@ def _execute(temp_dir,source,job_id,stem_type,model='htdemucs'):
     if model == 'bs_roformer' and stem_type in ('vocals', 'instrumental'):
         return _execute_bs_roformer(temp_dir, source, job_id, stem_type)
     import contextlib
-    from concurrent.futures import ThreadPoolExecutor
     with _DEMUCS_LOCK:
         separator = get_separator()
         use_amp = torch.cuda.is_available() and hasattr(torch, 'amp') and hasattr(torch.amp, 'autocast')
@@ -305,7 +305,7 @@ async def execute_separation_job(state,store,job_id,req):
     src = req['src_audio_path']; remote = urllib.parse.urlsplit(src).scheme in ('http','https')
     # Raw task IDs never form filesystem names; caller idempotency keys are
     # accepted by the queue only when safe for public task identifiers.
-    shm_dir = Path('/dev/shm') if remote and os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK) else temp_dir
+    shm_dir = Path('/dev/shm') if remote and not os.getenv('K_SERVICE') and os.path.isdir('/dev/shm') and os.access('/dev/shm', os.W_OK) else temp_dir
     input_path = shm_dir/f'{job_id}_input.audio'
     use_url_cache = remote and 'PYTEST_CURRENT_TEST' not in os.environ and os.environ.get('ACESTEP_DISABLE_URL_CACHE') != '1'
     cache_path = None
@@ -343,8 +343,14 @@ async def execute_separation_job(state,store,job_id,req):
         result = await run_gpu(state,_execute,temp_dir,source,job_id,req.get('stem_type','all'),req.get('model','htdemucs'),shared=True)
         if os.environ.get('ACESTEP_CACHE_STEMS_IN_REDIS', '').lower() in ('1', 'true', 'yes'):
             from acestep.api.training import cache_audio_file
-            for audio_path in (result.get('audio_paths') or []):
-                cache_audio_file(store, audio_path)
+            audio_paths = result.get('audio_paths') or []
+            def _cache_all_stems():
+                if len(audio_paths) > 1:
+                    with ThreadPoolExecutor(max_workers=min(5, len(audio_paths))) as pool:
+                        list(pool.map(lambda p: cache_audio_file(store, p), audio_paths))
+                elif audio_paths:
+                    cache_audio_file(store, audio_paths[0])
+            await asyncio.to_thread(_cache_all_stems)
         store.mark_succeeded(job_id,result)
     except BaseException as exc:
         store.mark_failed(job_id,str(exc))
@@ -374,7 +380,10 @@ def register_separate_route(app,verify_api_key,wrap_response,store):
         if not req.wait:
             return wrap_response({'task_id': record.job_id, 'status': record.status})
         wait_timeout = float(os.environ.get('ACESTEP_ISOLATE_WAIT_TIMEOUT_SEC', '20.0'))
+        exec_fn = getattr(app.state, 'execute_job_by_id', None)
         try:
+            if exec_fn is not None:
+                await asyncio.wait_for(exec_fn(record.job_id), timeout=wait_timeout)
             record = await asyncio.wait_for(app.state.job_queue.wait(record.job_id), timeout=wait_timeout)
         except asyncio.TimeoutError:
             cur = store.get(record.job_id) or record
