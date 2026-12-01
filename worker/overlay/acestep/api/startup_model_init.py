@@ -346,9 +346,9 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
         text_dim = int(getattr(model.config, "text_hidden_dim", 1024))
         is_turbo = bool(getattr(model.config, "is_turbo", False))
         warmup_shapes = (
-            ((1, 4500, 128, 512, True), (1, 1500, 64, 32, False), (2, 1500, 64, 32, False))
+            ((1, 4500, 128, 512, True), (2, 4500, 128, 512, True), (1, 1500, 64, 32, False), (2, 1500, 64, 32, False))
             if is_turbo
-            else ((1, 4500, 128, 512, True), (1, 1500, 64, 32, False))
+            else ((1, 4500, 128, 512, True), (2, 4500, 128, 512, True), (1, 1500, 64, 32, False))
         )
         with torch.inference_mode():
             for bsz, t_len, text_len, lyric_len, with_lm_hints in warmup_shapes:
@@ -381,13 +381,50 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
                 if is_turbo:
                     warmup_kwargs["diffusion_guidance_scale"] = 1.0
                 else:
-                    warmup_kwargs["timesteps"] = torch.tensor([1.0, 0.75, 0.0], device=device, dtype=dtype)
+                    # Step 1 (t=1.0 > 0.9) warms the non-CFG branch (bsz=1,2); step 2 (t=0.5 in [0.1,0.9]) warms CFG (2*bsz=2,4).
+                    warmup_kwargs["timesteps"] = torch.tensor([1.0, 0.5, 0.0], device=device, dtype=dtype)
                     warmup_kwargs["diffusion_guidance_scale"] = 7.0
-                    warmup_kwargs["cfg_interval_start"] = 0.0
-                    warmup_kwargs["cfg_interval_end"] = 1.0
+                    warmup_kwargs["cfg_interval_start"] = 0.1
+                    warmup_kwargs["cfg_interval_end"] = 0.9
                     warmup_kwargs["use_adg"] = False
                 _ = model.generate_audio(**warmup_kwargs)
                 del text_hs, lyric_hs, src_latents, chunk_masks
+            slot = getattr(getattr(model, "decoder", None), "_static_lora_slot", None)
+            if slot is not None and not is_turbo:
+                slot.warm_active()
+                try:
+                    for bsz in (1, 2):
+                        t_len, text_len, lyric_len = 1500, 64, 32
+                        text_hs = torch.zeros((bsz, text_len, text_dim), device=device, dtype=dtype)
+                        lyric_hs = torch.zeros((bsz, lyric_len, text_dim), device=device, dtype=dtype)
+                        src_latents = silence_latent[:, :t_len, :].expand(bsz, t_len, -1).to(device=device, dtype=dtype).contiguous()
+                        chunk_masks = torch.ones((bsz, t_len, 64), device=device, dtype=dtype)
+                        _ = model.generate_audio(
+                            text_hidden_states=text_hs,
+                            text_attention_mask=torch.ones((bsz, text_len), device=device, dtype=torch.bool),
+                            lyric_hidden_states=lyric_hs,
+                            lyric_attention_mask=torch.ones((bsz, lyric_len), device=device, dtype=torch.bool),
+                            refer_audio_acoustic_hidden_states_packed=torch.zeros((bsz, 750, 64), device=device, dtype=dtype),
+                            refer_audio_order_mask=torch.arange(bsz, device=device, dtype=torch.long),
+                            src_latents=src_latents,
+                            silence_latent=src_latents,
+                            chunk_masks=chunk_masks,
+                            is_covers=torch.ones((bsz,), device=device, dtype=torch.bool),
+                            precomputed_lm_hints_25Hz=src_latents,
+                            infer_steps=2,
+                            infer_method="ode",
+                            dcw_enabled=False,
+                            use_progress_bar=False,
+                            timesteps=torch.tensor([1.0, 0.5, 0.0], device=device, dtype=dtype),
+                            diffusion_guidance_scale=7.0,
+                            cfg_interval_start=0.1,
+                            cfg_interval_end=0.9,
+                            use_adg=False,
+                        )
+                        del text_hs, lyric_hs, src_latents, chunk_masks
+                    print(f"[API Server] StaticLoRASlot Graph 2 warmed up ({slot.slot_model or 'slot'}, bsz=1,2)", flush=True)
+                finally:
+                    slot.deactivate()
         torch.cuda.synchronize()
         print("[API Server] End-to-end 2-step DiT generate_audio pipeline warmed up")
     except Exception as exc:
@@ -418,14 +455,16 @@ def _compile_and_warmup_vae_decoder(slot_handler: Any) -> None:
         vae_param = next(vae.parameters())
         chunk_size = int(os.getenv("ACESTEP_VAE_DECODE_CHUNK_SIZE", "768"))
         with torch.inference_mode():
-            for frames in sorted({256, chunk_size}):
-                dummy = torch.zeros((1, 64, frames), device=vae_param.device, dtype=vae_param.dtype)
-                _ = vae.decode(dummy)
-                del dummy
+            for bsz in (1, 2):
+                for frames in sorted({256, chunk_size}):
+                    dummy = torch.zeros((bsz, 64, frames), device=vae_param.device, dtype=vae_param.dtype)
+                    _ = vae.decode(dummy)
+                    del dummy
             if hasattr(slot_handler, "tiled_decode"):
-                dummy_full = torch.zeros((1, 64, 4500), device=vae_param.device, dtype=vae_param.dtype)
-                _ = slot_handler.tiled_decode(dummy_full, chunk_size=chunk_size, offload_wav_to_cpu=False)
-                del dummy_full
+                for bsz in (1, 2):
+                    dummy_full = torch.zeros((bsz, 64, 4500), device=vae_param.device, dtype=vae_param.dtype)
+                    _ = slot_handler.tiled_decode(dummy_full, chunk_size=chunk_size, offload_wav_to_cpu=False)
+                    del dummy_full
             if hasattr(slot_handler, "tiled_encode"):
                 dummy_wav = torch.zeros((1, 2, 48000 * 10), device=vae_param.device, dtype=vae_param.dtype)
                 _ = slot_handler.tiled_encode(dummy_wav, offload_latent_to_cpu=False)
@@ -434,22 +473,6 @@ def _compile_and_warmup_vae_decoder(slot_handler: Any) -> None:
         print(f"[API Server] VAE decoder/encoder compiled (dynamic=True, chunk_size={chunk_size}) and tiled_decode/encode warmed up on GPU")
     except Exception as exc:
         print(f"[API Server] Warning: VAE decoder compile/warmup skipped: {exc}")
-
-
-def _install_vae_cache_clear(slot_handler: Any) -> None:
-    """Release cached DiT allocator blocks right before GPU VAE decode to prevent fragmentation OOM."""
-    if torch is None or not torch.cuda.is_available():
-        return
-    orig_decode = getattr(slot_handler, "_decode_generate_music_pred_latents", None)
-    if orig_decode is None or getattr(slot_handler, "_vae_cache_clear_installed", False):
-        return
-
-    def _decode_with_cache_clear(*args: Any, **kwargs: Any) -> Any:
-        torch.cuda.empty_cache()
-        return orig_decode(*args, **kwargs)
-
-    slot_handler._decode_generate_music_pred_latents = _decode_with_cache_clear
-    slot_handler._vae_cache_clear_installed = True
 
 
 def _install_cpu_parked_decoder(slot_handler: Any) -> None:
@@ -548,7 +571,7 @@ def _install_fast_nanovllm(llm_handler: Any) -> None:
                 if seq.top_k is not None and seq.top_k > 0:
                     top_ks_is_zero = False
                 self_r._cpu_top_ps[i] = seq.top_p if seq.top_p is not None else 1.0
-                if seq.top_p is not None and seq.top_p == 1.0:
+                if seq.top_p is not None and seq.top_p < 1.0:
                     top_ps_is_one = False
                 self_r._cpu_repetition_penalties[i] = seq.repetition_penalty if seq.repetition_penalty is not None else 1.0
                 if seq.repetition_penalty is not None and seq.repetition_penalty != 1.0:
@@ -617,55 +640,150 @@ def _install_fast_nanovllm(llm_handler: Any) -> None:
                 not is_prefill
                 and self_r.rank == 0
                 and audio_lm_weight is not None
-                and len(seqs) == 2
+                and len(seqs) >= 2
+                and len(seqs) % 2 == 0
                 and seqs[0].cfg_scale > 1.0
                 and seqs[0].paired_seq is not None
             ):
-                cond_seq = seqs[0]
-                proc = getattr(cond_seq, "logits_processor", None)
-                rep_pen = cond_seq.repetition_penalty
-                if (
-                    proc is not None
-                    and getattr(proc, "enabled", False)
-                    and getattr(proc, "state", None) == FSMState.CODES_GENERATION
-                    and (rep_pen is None or rep_pen == 1.0)
+                num_cond = len(seqs) // 2
+                cond_seqs = seqs[:num_cond]
+                if all(
+                    s.cfg_scale > 1.0
+                    and s.paired_seq is not None
+                    and not getattr(s, "is_unconditional", False)
+                    and getattr(getattr(s, "logits_processor", None), "enabled", False)
+                    and getattr(getattr(s, "logits_processor", None), "state", None) == FSMState.CODES_GENERATION
+                    and (s.repetition_penalty is None or s.repetition_penalty == 1.0)
+                    for s in cond_seqs
                 ):
-                    target_codes = getattr(proc, "target_codes", None)
-                    codes_count = getattr(proc, "codes_count", 0)
-                    proc_eos = getattr(proc, "eos_token_id", eos_id)
-                    if target_codes is not None and proc_eos is not None and codes_count >= target_codes:
-                        if cond_seq.logits_processor_update_state is not None:
-                            cond_seq.logits_processor_update_state(proc_eos)
-                        return [proc_eos]
+                    procs = [s.logits_processor for s in cond_seqs]
+                    target_codes_list = [getattr(p, "target_codes", None) for p in procs]
+                    codes_counts = [getattr(p, "codes_count", 0) for p in procs]
+                    proc_eos_list = [getattr(p, "eos_token_id", eos_id) for p in procs]
+                    done_flags = [
+                        tc is not None and pe is not None and cc >= tc
+                        for tc, pe, cc in zip(target_codes_list, proc_eos_list, codes_counts)
+                    ]
+                    if all(done_flags):
+                        out_tokens = []
+                        updated_procs: set[int] = set()
+                        for s, pe in zip(cond_seqs, proc_eos_list):
+                            if s.logits_processor_update_state is not None:
+                                proc_id = id(s.logits_processor)
+                                if proc_id not in updated_procs:
+                                    s.logits_processor_update_state(pe)
+                                    updated_procs.add(proc_id)
+                            out_tokens.append(pe)
+                        return out_tokens
+
                     input_ids, positions = self_r.prepare_decode(seqs)
                     hidden = _run_model_hidden(self_r, input_ids, positions, False)
                     reset_context()
                     logits_all = F.linear(hidden, audio_lm_weight)
-                    include_eos = target_codes is None and proc_eos is not None and eos_lm_weight is not None
-                    if include_eos:
+                    any_include_eos = any(
+                        tc is None and pe is not None and eos_lm_weight is not None
+                        for tc, pe in zip(target_codes_list, proc_eos_list)
+                    )
+                    if any_include_eos:
                         logits_all = torch.cat((logits_all, F.linear(hidden, eos_lm_weight)), dim=-1)
-                    cfg_scale = float(cond_seq.cfg_scale)
-                    logits_cfg = logits_all[1:2] + cfg_scale * (logits_all[:1] - logits_all[1:2])
-                    codes_temp = getattr(proc, "codes_temperature", None)
-                    use_topk = cond_seq.top_k is not None and cond_seq.top_k > 0
-                    use_topp = cond_seq.top_p is not None and cond_seq.top_p == 1.0
-                    if use_topk or use_topp:
-                        if codes_temp is not None:
-                            logits_cfg = logits_cfg / max(float(codes_temp), 1e-6)
+                    cond_logits = logits_all[:num_cond]
+                    uncond_logits = logits_all[num_cond:]
+                    if num_cond == 1:
+                        cfg_scale = float(cond_seqs[0].cfg_scale)
+                        logits_cfg = uncond_logits + cfg_scale * (cond_logits - uncond_logits)
+                    else:
+                        cfg_scales = torch.tensor(
+                            [float(s.cfg_scale) for s in cond_seqs],
+                            device=cond_logits.device,
+                            dtype=cond_logits.dtype,
+                        ).unsqueeze(-1)
+                        logits_cfg = uncond_logits + cfg_scales * (cond_logits - uncond_logits)
+                    if any_include_eos:
+                        for i, (tc, pe) in enumerate(zip(target_codes_list, proc_eos_list)):
+                            if tc is not None or pe is None:
+                                logits_cfg[i, audio_count] = float("-inf")
+                    codes_temps = [getattr(p, "codes_temperature", None) for p in procs]
+                    use_sampler = any(
+                        (s.top_k is not None and s.top_k > 0)
+                        or (s.top_p is not None and s.top_p < 1.0)
+                        for s in cond_seqs
+                    )
+                    if use_sampler:
+                        for i, ct in enumerate(codes_temps):
+                            if ct is not None:
+                                logits_cfg[i].div_(max(float(ct), 1e-6))
                         temperatures, _, top_ks, top_ps, _ = _fast_prepare_sample(self_r, seqs, is_cfg_batch=True)
-                        picked = int(self_r.sampler(logits_cfg, temperatures, top_ks=top_ks, top_ps=top_ps, repetition_penalties=None).item())
+                        picked_list = self_r.sampler(
+                            logits_cfg, temperatures, top_ks=top_ks, top_ps=top_ps, repetition_penalties=None
+                        ).tolist()
                     else:
                         logits_f = logits_cfg.float()
-                        eff_temp = float(cond_seq.temperature) * (max(float(codes_temp), 1e-6) if codes_temp is not None else 1.0)
-                        if eff_temp != 1.0:
-                            logits_f.div_(max(eff_temp, 1e-6))
+                        eff_temps = [
+                            float(s.temperature) * (max(float(ct), 1e-6) if ct is not None else 1.0)
+                            for s, ct in zip(cond_seqs, codes_temps)
+                        ]
+                        if any(t != 1.0 for t in eff_temps):
+                            t_tensor = torch.tensor(
+                                [max(t, 1e-6) for t in eff_temps],
+                                device=logits_f.device,
+                                dtype=logits_f.dtype,
+                            ).unsqueeze(-1)
+                            logits_f.div_(t_tensor)
                         probs = torch.softmax(logits_f, dim=-1)
-                        picked = int(probs.div_(torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)).argmax(dim=-1).item())
-                    token_id = proc_eos if (include_eos and picked == audio_count) else (audio_start + picked)
-                    if cond_seq.logits_processor_update_state is not None:
-                        cond_seq.logits_processor_update_state(token_id)
-                    return [token_id]
+                        picked_list = probs.div_(
+                            torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
+                        ).argmax(dim=-1).tolist()
+                    out_tokens = []
+                    updated_procs: set[int] = set()
+                    for s, picked, done, tc, pe in zip(
+                        cond_seqs, picked_list, done_flags, target_codes_list, proc_eos_list
+                    ):
+                        if done:
+                            token_id = pe
+                        elif any_include_eos and tc is None and picked == audio_count:
+                            token_id = pe
+                        else:
+                            token_id = audio_start + int(picked)
+                        if s.logits_processor_update_state is not None:
+                            proc_id = id(s.logits_processor)
+                            if proc_id not in updated_procs:
+                                s.logits_processor_update_state(token_id)
+                                updated_procs.add(proc_id)
+                        out_tokens.append(token_id)
+                    return out_tokens
             return orig_run(seqs, is_prefill)
+
+        # Unwrap nanovllm Sampler (and any compiled helper methods) from @torch.compile:
+        # PyTorch 2.10 TorchInductor SplitScan fails codegen for dynamic-batch cumsum over 217K vocab (batch_size>=2 with top_p<1.0).
+        sampler_unwrapped = False
+        sampler_obj = getattr(runner, "sampler", None)
+        if sampler_obj is not None:
+            if hasattr(sampler_obj, "_orig_mod"):
+                sampler_obj = sampler_obj._orig_mod
+                runner.sampler = sampler_obj
+                sampler_unwrapped = True
+            for attr_name in ("forward", "_apply_top_p", "_apply_top_k", "_sample"):
+                cls_fn = getattr(type(sampler_obj), attr_name, None)
+                orig_fn = cls_fn
+                while orig_fn is not None:
+                    inner = getattr(orig_fn, "_torchdynamo_orig_callable", None) or getattr(orig_fn, "__wrapped__", None)
+                    if inner is None or inner is orig_fn:
+                        break
+                    orig_fn = inner
+                if orig_fn is not None and orig_fn is not cls_fn:
+                    setattr(sampler_obj, attr_name, types.MethodType(orig_fn, sampler_obj))
+                    sampler_unwrapped = True
+                    continue
+                inst_fn = getattr(sampler_obj, attr_name, None)
+                orig_inst = inst_fn
+                while orig_inst is not None:
+                    inner = getattr(orig_inst, "_torchdynamo_orig_callable", None) or getattr(orig_inst, "__wrapped__", None)
+                    if inner is None or inner is orig_inst:
+                        break
+                    orig_inst = inner
+                if orig_inst is not None and orig_inst is not inst_fn:
+                    setattr(sampler_obj, attr_name, orig_inst)
+                    sampler_unwrapped = True
 
         runner.prepare_sample = types.MethodType(_fast_prepare_sample, runner)
         runner.run_model = types.MethodType(_fast_run_model, runner)
@@ -673,33 +791,35 @@ def _install_fast_nanovllm(llm_handler: Any) -> None:
         runner._fast_nanovllm_installed = True
         print(
             f"[API Server] Fast nanovllm decode installed "
-            f"(zero-sync run_model/prepare_sample, tqdm=off, audio_lm_head={audio_count}@{audio_start})"
+            f"(zero-sync run_model/prepare_sample, tqdm=off, audio_lm_head={audio_count}@{audio_start}, sampler_eager={sampler_unwrapped})"
         )
     except Exception as exc:
         print(f"[API Server] Warning: Fast nanovllm acceleration skipped: {exc}")
 
 
 def _warmup_llm_pipeline(llm_handler: Any) -> None:
-    """Warm up 5Hz LM Phase 1 (CoT) and Phase 2 (codes) so Request #1 has zero cold prefill/kernel lag."""
+    """Warm up 5Hz LM Phase 1 (CoT) and Phase 2 (codes) for batch_size 1 and 2 with top_p=0.9."""
     if llm_handler is None or not getattr(llm_handler, "llm_initialized", False):
         return
     try:
-        llm_handler.generate_with_stop_condition(
-            caption="Warmup ambient synth pad",
-            lyrics="[Instrumental]",
-            infer_type="llm_dit",
-            temperature=0.85,
-            cfg_scale=2.0,
-            target_duration=1.0,
-            use_cot_metas=True,
-            use_cot_caption=False,
-            use_cot_language=False,
-            batch_size=1,
-            seeds=[42],
-        )
+        for bsz, seeds in ((1, [42]), (2, [42, 43])):
+            llm_handler.generate_with_stop_condition(
+                caption="Warmup ambient synth pad",
+                lyrics="[Instrumental]",
+                infer_type="llm_dit",
+                temperature=0.85,
+                top_p=0.9,
+                cfg_scale=2.0,
+                target_duration=1.0,
+                use_cot_metas=True,
+                use_cot_caption=False,
+                use_cot_language=False,
+                batch_size=bsz,
+                seeds=seeds,
+            )
         if torch is not None and torch.cuda.is_available():
             torch.cuda.synchronize()
-        print("[API Server] 5Hz LM Phase 1 + Phase 2 pipeline warmed up")
+        print("[API Server] 5Hz LM Phase 1 + Phase 2 pipeline warmed up (batch_size=1,2, top_p=0.9)")
     except Exception as exc:
         print(f"[API Server] Warning: 5Hz LM warmup skipped: {exc}")
 
@@ -728,6 +848,8 @@ def do_model_initialization(
     gpu_memory_gb = gpu_config.gpu_memory_gb
     auto_offload = gpu_memory_gb > 0 and gpu_memory_gb < VRAM_AUTO_OFFLOAD_THRESHOLD_GB
 
+    compile_root = getattr(app.state, "_compile_cache_root", None)
+    compile_files_before = sum(len(f) for _, _, f in os.walk(compile_root)) if (compile_root and os.path.isdir(compile_root)) else 0
     print("[API Server] Initializing models...")
     if auto_offload:
         print("[API Server] Auto-enabling CPU offload (GPU < 16GB)")
@@ -763,6 +885,14 @@ def do_model_initialization(
         "offload_to_cpu": offload_to_cpu,
         "offload_dit_to_cpu": offload_dit_to_cpu,
     }
+    gcs_bucket = os.getenv("ACESTEP_GCS_BUCKET", "").strip()
+    if gcs_bucket:
+        from acestep.api.lifespan_runtime import stage_gcs_prefixes, evict_staged_weights
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        lm_name = get_model_name(os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")) or "acestep-5Hz-lm-1.7B"
+        shared_prefixes = ["vae", "scragvae", "Qwen3-Embedding-0.6B", lm_name, "roformer", "modules", "hub"]
+        stage_gcs_prefixes(gcs_bucket, shared_prefixes, checkpoint_dir)
+
     slots = [(handler, config_path, ""), (handler2, config_path2, "2"), (handler3, config_path3, "3")]
     for slot_handler, slot_config, suffix in slots:
         if not slot_config:
@@ -772,10 +902,12 @@ def do_model_initialization(
         setattr(app.state, initialized_attr, False)
         setattr(app.state, error_attr, None)
         model_name = get_model_name(slot_config)
-        print(f"[API Server] Loading DiT slot {suffix or '1'}: {model_name}")
+        print(f"[API Server] Loading DiT slot {suffix or '1'}: {model_name}", flush=True)
         try:
             if slot_handler is None:
                 raise RuntimeError(f"No handler for configured model {slot_config}")
+            if gcs_bucket and model_name:
+                stage_gcs_prefixes(gcs_bucket, [model_name], checkpoint_dir)
             if model_name:
                 ensure_model_downloaded(model_name, checkpoint_dir)
             if not suffix:
@@ -783,6 +915,17 @@ def do_model_initialization(
             status_msg, ok = slot_handler.initialize_service(config_path=slot_config, **init_kwargs)
             if not ok:
                 raise RuntimeError(status_msg)
+            if gcs_bucket and model_name:
+                from acestep.api.adapters import checkpoint_fingerprint
+                from pathlib import Path
+                fps = getattr(app.state, "checkpoint_fingerprints", None)
+                if not isinstance(fps, dict):
+                    fps = {}
+                    app.state.checkpoint_fingerprints = fps
+                fp = checkpoint_fingerprint(Path(checkpoint_dir) / model_name)
+                fps[slot_config] = fp
+                fps[model_name] = fp
+                evict_staged_weights(os.path.join(checkpoint_dir, model_name))
             slot_handler._lora_hot_cache_enabled = env_bool("ACESTEP_LORA_HOT_CACHE", True)
             if getattr(slot_handler, "gpu_config", None) is not None:
                 slot_handler.gpu_config.save_memory_mode = env_bool("ACESTEP_SAVE_MEMORY", True)
@@ -800,19 +943,30 @@ def do_model_initialization(
             if getattr(slot_handler, "model", None) is not None:
                 if hasattr(slot_handler.model, "_orig_mod"):
                     slot_handler.model = slot_handler.model._orig_mod
+                if model_name in ("acestep-v15-xl-sft", "acestep-v15-xl-base"):
+                    from acestep.core.generation.handler.lora.adapter import attach_static_lora_slot
+                    attached_slot = attach_static_lora_slot(slot_handler, slot_model=model_name)
+                    if attached_slot is not None:
+                        print(
+                            f"[API Server] StaticLoRASlot attached to {model_name} "
+                            f"({len(attached_slot.modules)} projections, max_rank={attached_slot.max_rank})",
+                            flush=True,
+                        )
                 _install_windowed_cfg_acceleration(slot_handler.model)
-                _install_fused_dit_kernels(slot_handler.model)
+                if env_bool("ACESTEP_COMPILE_MODEL", True):
+                    _install_fused_dit_kernels(slot_handler.model)
                 _warmup_handler_pipeline(slot_handler)
-                _install_vae_cache_clear(slot_handler)
             if not suffix:
                 _compile_and_warmup_vae_decoder(slot_handler)
-            elif suffix == "3":
+            elif suffix == "3" and gpu_memory_gb < 64.0:
                 _install_cpu_parked_decoder(slot_handler)
+            elif suffix == "3":
+                print(f"[API Server] Slot 3 ({model_name}) kept fully GPU-resident ({gpu_memory_gb:.1f} GB VRAM)", flush=True)
         except Exception as exc:
             setattr(app.state, error_attr, str(exc))
             raise
         setattr(app.state, initialized_attr, True)
-        print(f"[API Server] DiT slot {suffix or '1'} loaded: {model_name}")
+        print(f"[API Server] DiT slot {suffix or '1'} loaded: {model_name}", flush=True)
 
     app.state._service_init_kwargs = init_kwargs
     app.state._checkpoint_dir = checkpoint_dir
@@ -829,6 +983,10 @@ def do_model_initialization(
         ensure_model_downloaded=ensure_model_downloaded,
         env_bool=env_bool,
     )
+    if gcs_bucket:
+        lm_name = get_model_name(os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")) or "acestep-5Hz-lm-1.7B"
+        for dir_to_evict in (lm_name, "Qwen3-Embedding-0.6B"):
+            evict_staged_weights(os.path.join(checkpoint_dir, dir_to_evict))
     # nanovllm's ModelRunner.__init__ calls torch.set_default_device("cpu") instead of None,
     # leaving a DeviceContext(cpu) on PyTorch's global TorchFunctionMode stack that invalidates
     # every TorchDynamo compiled graph (all DiT layers + VAE) warmed up before LLM init.
@@ -848,6 +1006,12 @@ def do_model_initialization(
             print(f"[API Server] Warning: Demucs warm-load skipped: {exc}")
 
     print("[API Server] All models initialized successfully!")
+    if compile_root and os.getenv("ACESTEP_COMPILE_CACHE_GCS"):
+        compile_files_after = sum(len(f) for _, _, f in os.walk(compile_root)) if os.path.isdir(compile_root) else 0
+        if not getattr(app.state, "_compile_cache_hydrated", False) or compile_files_after > compile_files_before:
+            import threading
+            from acestep.api.lifespan_runtime import publish_compile_cache_to_gcs
+            threading.Thread(target=publish_compile_cache_to_gcs, args=(compile_root,), daemon=True).start()
 
 
 def initialize_models_at_startup(
