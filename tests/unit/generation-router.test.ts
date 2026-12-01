@@ -5,7 +5,35 @@ const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(
 vi.mock('../../broker/valkey.js', () => ({ subscribeTask: m.subscribeTask }));
 vi.mock('../../generation/service.js', () => ({ generationService: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
 vi.mock('../../generation/client.js', () => ({ acestepClient: { formatInput: m.formatInput, createSample: m.createSample } }));
-vi.mock('../../storage/r2.js', () => ({ uploadToR2: m.uploadToR2, resolveInFlightAudio: m.resolveInFlightAudio, getR2Url: m.getR2Url }));
+vi.mock('../../storage/r2.js', () => ({
+  uploadToR2: m.uploadToR2,
+  resolveInFlightAudio: m.resolveInFlightAudio,
+  getR2Url: m.getR2Url,
+  serveMedia: async (request: any, reply: any, destination: string, defaultContentType = 'application/octet-stream') => {
+    const inFlight = await m.resolveInFlightAudio(destination);
+    if (!inFlight) {
+      reply.header('Cache-Control', 'public, max-age=3600');
+      return reply.redirect(destination, 302);
+    }
+    const { buffer, contentType } = inFlight;
+    const total = buffer.byteLength;
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Content-Type', contentType || defaultContentType);
+    const range = typeof request.headers.range === 'string' ? request.headers.range : '';
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+    if (match) {
+      const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
+      const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+      const slice = buffer.subarray(start, end + 1);
+      reply.header('Content-Range', `bytes ${start}-${end}/${total}`);
+      reply.header('Content-Length', slice.byteLength);
+      return reply.status(206).send(slice);
+    }
+    reply.header('Content-Length', total);
+    return reply.status(200).send(buffer);
+  },
+}));
 import { generationRouter } from '../../generation/router.js';
 let app: FastifyInstance;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };

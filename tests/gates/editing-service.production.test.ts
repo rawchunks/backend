@@ -5,9 +5,30 @@ const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), separa
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult, separate: m.separate } }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: m.getSongById }));
 vi.mock('../../databases/takes.js', () => ({ createTake: m.createTake, activateTake: m.activateTake, listTakesBySong: m.listTakesBySong, getTakeById: m.getTakeById, deleteTake: m.deleteTake }));
-vi.mock('../../databases/stems.js', () => ({ createStem: m.createStem, updateStemMixer: m.updateStemMixer, listStemsBySong: m.listStemsBySong }));
+vi.mock('../../databases/stems.js', () => ({
+  createStem: m.createStem,
+  createStemsBatch: async (_songId: string, stems: any[], takes: any[], commit?: any) => {
+    const savedStems = [];
+    for (const stem of stems) savedStems.push(await m.createStem(stem));
+    const savedTakes = [];
+    for (const take of takes) savedTakes.push(await m.createTake(take));
+    const savedCommit = commit ? await m.createCommit(commit) : undefined;
+    return { stems: savedStems, takes: savedTakes, commit: savedCommit };
+  },
+  updateStemMixer: m.updateStemMixer,
+  listStemsBySong: m.listStemsBySong,
+}));
 vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
-vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, readAudio: async () => ({ buffer: fixtureWave(), contentType: 'audio/wav' }), uploadToR2: m.persistAudioToR2 }));
+vi.mock('../../storage/r2.js', () => ({
+  persistAudioToR2: m.persistAudioToR2,
+  stageToR2: m.persistAudioToR2,
+  playableUrl: (url: string) => url,
+  filterInFlightUrls: async () => new Set<string>(),
+  readAudio: async () => ({ buffer: fixtureWave(), contentType: 'audio/wav' }),
+  uploadToR2: m.persistAudioToR2,
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+  waitForInFlightAudio: async () => {},
+}));
 import { Service } from '../../editing/service.js';
 function fixtureWave() { const b = Buffer.alloc(44 + 60 * 8 * 2); b.write('RIFF'); b.writeUInt32LE(b.length - 8, 4); b.write('WAVE', 8); b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(8, 24); b.writeUInt32LE(16, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(b.length - 44, 40); return b; }
 let api: Service;

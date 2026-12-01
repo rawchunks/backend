@@ -8,7 +8,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: mocks.releaseTask, queryResult: mocks.queryResult } }));
 vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
 vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: vi.fn() }));
-vi.mock('../../voice/service.js', () => ({ resolveVoice: mocks.resolveVoice }));
+vi.mock('../../voice/service.js', () => ({
+  resolveVoice: mocks.resolveVoice,
+  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
+    const tag = triggerTag?.trim();
+    if (!tag) return prompt;
+    const clean = prompt.trim();
+    if (!clean) return tag;
+    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
+  },
+}));
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: mocks.persistAudioToR2 }));
 import { Service, generationService, service } from '../../generation/service.js';
 
@@ -40,8 +49,10 @@ describe('generation Service: model, lyrics and initial song', () => {
     contexts.delete('task-1');
     const result = await api.initiateGeneration({ ...base, modelVariant: modelVariant as any, bpm: 120, keyScale: 'D minor', audioDuration: 80, vocalLanguage: 'it', tags: ['DANCE'] });
     expect(mocks.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({ model, inference_steps, guidance_scale,
-      task: 'text2music', task_type: 'text2music', batch_size: 1, bpm: 120, key_scale: 'D minor', audio_duration: 80, vocal_language: 'it' }));
+      task: 'text2music', task_type: 'text2music', batch_size: 2, bpm: 120, key_scale: 'D minor', audio_duration: 80, vocal_language: 'it' }));
     expect(result).toMatchObject({ taskId: 'task-1', status: 'pending', model, steps: inference_steps });
+    expect(result.songs).toHaveLength(2);
+    expect(mocks.createSong).toHaveBeenCalledTimes(2);
     expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ creator: '0xabcdef012345', url: '', tags: ['DANCE'], duration: 80, version: 1, source: null }));
   });
   it('rejects an unsupported model variant before any worker or database side effect', async () => {
@@ -67,26 +78,29 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({ lyrics: '[Instrumental]', sample_mode: false, instrumental: true }));
     expect(result.lyrics).toBe('[Instrumental]');
   });
-  it('assigns Untitled #{count + 1} when no title is given', async () => {
+  it('assigns Untitled #{count + 1} (#1) and (#2) when no title is given', async () => {
     contexts.delete('task-1');
     mocks.countUntitledSongsByCreator.mockResolvedValueOnce(3);
     await api.initiateGeneration({ ...base, prompt: 'some prompt', creatorAddress: 'SolanaCaseSensitiveAddress' });
-    expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ title: 'Untitled #4', creator: 'SolanaCaseSensitiveAddress', tags: [] }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ title: 'Untitled #4 (#1)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: 'Untitled #4 (#2)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
   });
-  it('records selected prices before dispatch, including zero', async () => {
+  it('records selected prices before dispatch on both songs, including zero', async () => {
     contexts.delete('task-1');
     await api.initiateGeneration({ ...base, licenses: 0, stream_price: 0, license_price: 11 });
-    expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ licenses: 0, stream_price: 0, license_price: 11 }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ licenses: 0, stream_price: 0, license_price: 11, source: null }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ licenses: 0, stream_price: 0, license_price: 11, source: null }));
   });
-  it('preserves the explicit title', async () => {
+  it('preserves the explicit title with (#1) and (#2) labels', async () => {
     contexts.delete('task-1');
     await api.initiateGeneration({ ...base, title: 'Chosen title' });
-    expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ title: 'Chosen title' }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ title: 'Chosen title (#1)' }));
+    expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: 'Chosen title (#2)' }));
   });
-  it('retains a pending song and intent after an uncertain dispatch failure', async () => {
+  it('retains pending songs and intent after an uncertain dispatch failure', async () => {
     mocks.releaseTask.mockRejectedValue(new Error('GPU unavailable'));
     await expect(api.initiateGeneration(base)).rejects.toThrow('GPU unavailable');
-    expect(mocks.createSong).toHaveBeenCalledOnce();
+    expect(mocks.createSong).toHaveBeenCalledTimes(2);
   });
   it('propagates a failure creating the initial pending song', async () => {
     mocks.createSong.mockRejectedValue(new Error('database unavailable'));
@@ -153,21 +167,49 @@ describe('generation Service: status, persistence and non-destructive takes', ()
       [expect.objectContaining({ model: 'acestep-v15-xl-sft', lyrics: '  [Verse]\nHello  ', prompt: base.prompt, take_number: 1, is_active: true, url: result.primaryUrl })]);
     expect(result).toMatchObject({ status: 'ready', progress: 100, audioUrls: [result.primaryUrl], duration: 53 });
   });
-  it('persists a secondary song and creates one take for each variation', async () => {
-    mocks.queryResult.mockResolvedValue(ready(['raw-a.wav', 'raw-b.wav'], [{ duration: '41.6' }, { duration: 50.2 }]));
-    const result = await api.checkStatusAndFinalize('task-1', 'song-1');
-    const [, outputs, , versions] = mocks.finalizeSong.mock.calls[0];
-    expect(outputs[1]).toMatchObject({ id: 'song-1-var2', title: 'Song (Var 2)', creator: 'creator', source: 'song-1', duration: 50, tags: ['SOUL'] });
-    expect(versions.map((take: any) => take.is_active)).toEqual([true, false]);
-    expect(result).toMatchObject({ songAId: 'song-1', songBId: 'song-1-var2', durations: [42, 50], audioUrls: [expect.stringMatching(/\/1\.wav$/), expect.stringMatching(/\/2\.wav$/)] });
+  it('finalizes both upfront songs independently as first-class tracks with separate master stems and active takes', async () => {
+    contexts.delete('task-1');
+    const initial = await api.initiateGeneration({ ...base, title: 'Midnight', licenses: 5, stream_price: 0.03, license_price: 15 });
+    const [slotA, slotB] = initial.songs;
+    mocks.getSongById.mockImplementation(async id => {
+      if (id === slotA.id) return { ...parent, id, title: slotA.title, licenses: 5, stream_price: 0.03, license_price: 15 };
+      if (id === slotB.id) return { ...parent, id, title: slotB.title, licenses: 5, stream_price: 0.03, license_price: 15 };
+      return null;
+    });
+    mocks.queryResult.mockResolvedValue(ready(['raw-a.wav', 'raw-b.wav'], [{ duration: '41.6', seed: 101 }, { duration: 50.2, seed: 202 }]));
+    const result = await api.checkStatusAndFinalize('task-1', slotA.id);
+    expect(mocks.finalizeSong).toHaveBeenCalledTimes(2);
+    const [idA, outA, stemA, takesA] = mocks.finalizeSong.mock.calls[0];
+    const [idB, outB, stemB, takesB] = mocks.finalizeSong.mock.calls[1];
+    expect(idA).toBe(slotA.id);
+    expect(idB).toBe(slotB.id);
+    expect(outA[0]).toMatchObject({ id: slotA.id, title: 'Midnight (#1)', source: null, is_remix: false, licenses: 5, license_price: 15, duration: 42 });
+    expect(outB[0]).toMatchObject({ id: slotB.id, title: 'Midnight (#2)', source: null, is_remix: false, licenses: 5, license_price: 15, duration: 50 });
+    expect(stemA.song_id).toBe(slotA.id);
+    expect(stemB.song_id).toBe(slotB.id);
+    expect(stemA.id).not.toBe(stemB.id);
+    expect(takesA[0]).toMatchObject({ song_id: slotA.id, stem_id: stemA.id, take_number: 1, is_active: true, seed: 101 });
+    expect(takesB[0]).toMatchObject({ song_id: slotB.id, stem_id: stemB.id, take_number: 1, is_active: true, seed: 202 });
+    expect(result).toMatchObject({
+      songAId: slotA.id,
+      songBId: slotB.id,
+      durations: [42, 50],
+      audioUrls: [expect.stringMatching(/\/1\.wav$/), expect.stringMatching(/\/2\.wav$/)],
+    });
   });
-  it('delegates secondary-song conflict handling to the database transaction', async () => {
-    mocks.getSongById.mockImplementation(async id => id === 'song-1' ? parent : { id, tags: [] });
+  it('finalizes both songs cleanly without duplicating songs during finalize', async () => {
+    generationContext('task-1', 'song-1', {
+      songs: [
+        { id: 'song-1', variation: 1, title: 'Song (#1)' },
+        { id: 'song-2', variation: 2, title: 'Song (#2)' },
+      ],
+    });
+    mocks.getSongById.mockImplementation(async id => ({ ...parent, id, title: id === 'song-1' ? 'Song (#1)' : 'Song (#2)' }));
     mocks.queryResult.mockResolvedValue(ready(['raw-a.wav', 'raw-b.wav']));
     await api.checkStatusAndFinalize('task-1', 'song-1');
     expect(mocks.createSong).not.toHaveBeenCalled();
-    expect(mocks.finalizeSong.mock.calls[0][1].map((song: any) => song.id)).toEqual(['song-1', 'song-1-var2']);
-    expect(mocks.getSongById).toHaveBeenCalledExactlyOnceWith('song-1');
+    expect(mocks.finalizeSong).toHaveBeenCalledTimes(2);
+    expect(mocks.finalizeSong.mock.calls.map((call: any) => call[0])).toEqual(['song-1', 'song-2']);
   });
   it.each([undefined, 'invalid'])('falls back to stored song duration for metadata %j', async (duration) => {
     mocks.queryResult.mockResolvedValue(ready(['raw-a.wav'], [{ duration }]));
@@ -208,5 +250,35 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     expect(result.every(r => r.status === 'pending')).toBe(true);
     expect(mocks.persistAudioToR2).not.toHaveBeenCalled();
     expect(mocks.finalizeSong).not.toHaveBeenCalled();
+  });
+
+  it('prepends trained Voice LoRA triggerTag to generation prompt via applyVoiceTrigger', async () => {
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-1',
+      mode: 'trained',
+      artifactUrl: 'https://r2.test/loras/v1/manifest.json',
+      artifactDigest: 'a'.repeat(64),
+      triggerTag: 'sks_singer vocal',
+      provenance: { voice_id: 'voice-1', voice_mode: 'trained', trigger_tag: 'sks_singer vocal' },
+    });
+    await api.initiateGeneration({ ...base, modelVariant: 'sft', voiceId: 'voice-1', voiceMode: 'trained', voiceCoverStrength: 0.85 });
+    const payload = mocks.releaseTask.mock.calls[0][0];
+    expect(payload.prompt).toContain('sks_singer vocal');
+    expect(payload.prompt).toContain('a soulful song');
+    expect(payload.lora_manifest_url).toBe('https://r2.test/loras/v1/manifest.json');
+    expect(payload.lora_alpha).toBe(0.85);
+    expect(payload.reference_audio_path).toBeUndefined();
+  });
+
+  it('persists LM-refined worker meta.caption on generated take.prompt', async () => {
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-a.wav'], [{
+      bpm: 118,
+      keyscale: 'E minor',
+      caption: 'warm analog soul groove with brass stabs and intimate vocal phrasing',
+    }]));
+    await api.checkStatusAndFinalize('task-1', 'song-1');
+    const [, , , takes] = mocks.finalizeSong.mock.calls[0];
+    expect(takes[0].prompt).toBe('warm analog soul groove with brass stabs and intimate vocal phrasing');
   });
 });

@@ -64,10 +64,12 @@ describe('showcase WAV extract helpers', () => {
     expect(h48!.dataOffset).toBeGreaterThan(44);
   });
 
-  it('bounds extract windows strictly to 16 seconds', () => {
+  it('bounds extract windows strictly to 16 seconds or honors smart snippet bounds', () => {
     expect(extractWindow(180)).toEqual({ start: 20, end: 36 });
     expect(extractWindow(30)).toEqual({ start: 7, end: 23 });
     expect(extractWindow(10)).toEqual({ start: 0, end: 10 });
+    expect(extractWindow(180, { start: 42.5, end: 60.5 })).toEqual({ start: 42.5, end: 60.5 });
+    expect(extractWindow(50, { start: 42.5, end: 60.5 })).toEqual({ start: 42.5, end: 50 });
   });
 
   it('builds valid playable WAV slices readable by readWave', () => {

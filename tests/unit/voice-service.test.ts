@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../broker/valkey.js',()=>({}));
 vi.mock('../../generation/client.js',()=>({client:{}}));
 vi.mock('../../editing/service.js',()=>({sourceSettings:vi.fn()}));
-import { VoiceService } from '../../voice/service.js';
+import { VoiceService, applyVoiceTrigger } from '../../voice/service.js';
 import { audio, creator, sha, voiceFixture } from './voice-fixture.js';
 let f:ReturnType<typeof voiceFixture>,service:VoiceService;
 beforeEach(()=>{f=voiceFixture();service=new VoiceService(f.deps as any);});
@@ -113,5 +113,120 @@ describe('content aliases retain source recipes', () => {
   expect((await service.cloneVoiceFromAudio(audio)).voice.id).toBe(upload.id);
   expect(f.rows.size).toBe(2);
   expect(f.deps.remove).not.toHaveBeenCalled();
+ });
+});
+
+describe('XL base cross-slot resolution, trigger tags, dual-domain training and staging cleanup', () => {
+ it('applyVoiceTrigger prepends once, stays idempotent, and handles empty inputs', () => {
+  expect(applyVoiceTrigger('warm soul ballad', 'vx_0123456789')).toBe('vx_0123456789, warm soul ballad');
+  expect(applyVoiceTrigger('vx_0123456789, warm soul ballad', 'vx_0123456789')).toBe('vx_0123456789, warm soul ballad');
+  expect(applyVoiceTrigger('VX_0123456789 warm soul', 'vx_0123456789')).toBe('VX_0123456789 warm soul');
+  expect(applyVoiceTrigger('', 'vx_0123456789')).toBe('vx_0123456789');
+  expect(applyVoiceTrigger('warm soul ballad', undefined)).toBe('warm soul ballad');
+ });
+
+ it('resolves a ready xl-sft adapter on acestep-v15-xl-base with adapterModel and triggerTag', async () => {
+  const created = (await service.cloneVoiceFromAudio(audio)).voice;
+  await service.reconcile();
+  const sft = [...f.adapters.values()].find(a => a.model === 'acestep-v15-xl-sft')!;
+  f.adapters.set(sft.id, {
+   ...sft,
+   status: 'ready',
+   artifact_url: `https://r2.test/${sft.id}/manifest.json`,
+   artifact_digest: sha(sft.id),
+   metrics: { optimizer_steps: 240, final_loss: 0.14, effective_update_norm: 0.65, trigger_tag: 'vx_abc123def0' },
+  });
+  const resolved = await service.resolveVoice(created.id, 'acestep-v15-xl-base', 'trained', 0.8, creator);
+  expect(resolved.adapterId).toBe(sft.id);
+  expect(resolved.adapterModel).toBe('acestep-v15-xl-sft');
+  expect(resolved.triggerTag).toBe('vx_abc123def0');
+  expect(resolved.artifactUrl).toBe(`https://r2.test/${sft.id}/manifest.json`);
+  // Turbo gracefully resolves reference conditioning instead of loading an incompatible SFT LoRA.
+  const turboResolved = await service.resolveVoice(created.id, 'acestep-v15-xl-turbo', 'trained', 0.8, creator);
+  expect(turboResolved.mode).toBe('reference');
+  expect(turboResolved.sampleUrl).toBe(created.sample_url);
+ });
+
+ it('forwards mix_audio_url on song-cloned training without mutating sample_metadata', async () => {
+  f.deps.songMetadata = async () => ({
+   caption: 'Indie pop ballad',
+   lyrics: '[Verse]\nHold on tight',
+   raw_lyrics: '[Verse]\nHold on tight',
+   bpm: 96,
+   keyscale: 'G major',
+   language: 'en',
+   timesignature: '4',
+   is_instrumental: false,
+  });
+  f.deps.store.listPendingVoices.mockImplementation(async () => [...f.rows.values()].filter(v => !['ready', 'error'].includes(v.status)));
+  service = new VoiceService(f.deps as any);
+  const receipt = (await service.cloneVoiceFromSong({ songId: 'song', creator, name: 'Song Voice' })).voice;
+  f.deps.worker.queryResult.mockResolvedValue({ results: { [receipt.task_id!]: { status: 'ready', stems: { vocals: 'https://r2.test/vocals.wav' } } } } as any);
+  await service.reconcile();
+  await service.reconcile();
+  await service.reconcile();
+  const trainCall = f.deps.worker.train.mock.calls.find(call => call[0].mix_audio_url === 'https://r2.test/song.wav');
+  expect(trainCall).toBeTruthy();
+  expect(trainCall![0].sample_metadata.mix_audio_url).toBeUndefined();
+ });
+
+ it('persists manifest trigger_tag into adapter metrics and asynchronously deletes staging R2 keys', async () => {
+  const created = (await service.cloneVoiceFromAudio(audio)).voice;
+  await service.reconcile();
+  const sft = [...f.adapters.values()].find(a => a.model === 'acestep-v15-xl-sft')!;
+  const configBytes = Buffer.from('{"peft_type":"LORA","r":32,"lora_alpha":32}');
+  const weightBytes = Buffer.from('safetensors-payload');
+  const manifestObj = {
+   schema_version: 1,
+   model: 'acestep-v15-xl-sft',
+   task_id: sft.task_id,
+   checkpoint_fingerprint: sft.checkpoint_fingerprint,
+   training_config: sft.settings.training_config,
+   trigger_tag: 'vx_feedcafe01',
+   files: [
+    { filename: 'adapter_config.json', digest: sha(configBytes) },
+    { filename: 'adapter_model.safetensors', digest: sha(weightBytes) },
+   ],
+   metrics: { optimizer_steps: 240, final_loss: 0.12, effective_update_norm: 0.72 },
+  };
+  const manifestBytes = Buffer.from(JSON.stringify(manifestObj));
+  const manifestDigest = sha(manifestBytes);
+  const stagedUrls: Record<string, Buffer> = {
+   'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/manifest.json': manifestBytes,
+   'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_config.json': configBytes,
+   'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_model.safetensors': weightBytes,
+  };
+  f.deps.read.mockImplementation(async (url: string) => ({ buffer: stagedUrls[url], contentType: 'application/octet-stream' }));
+  f.deps.worker.queryTraining.mockResolvedValue({
+   results: {
+    [sft.task_id]: {
+     task_id: sft.task_id,
+     status: 'ready',
+     artifact: {
+      manifest: 'manifest.json',
+      digest: manifestDigest,
+      checkpoint_fingerprint: sft.checkpoint_fingerprint,
+      metrics: manifestObj.metrics,
+      files: [
+       { filename: 'manifest.json', digest: manifestDigest, r2_key: 'staging/task1/manifest.json', r2_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/manifest.json' },
+       { filename: 'adapter_config.json', digest: sha(configBytes), r2_key: 'staging/task1/adapter_config.json', r2_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_config.json' },
+       { filename: 'adapter_model.safetensors', digest: sha(weightBytes), r2_key: 'staging/task1/adapter_model.safetensors', r2_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_model.safetensors' },
+      ],
+     },
+    },
+   },
+  } as any);
+  await service.reconcile();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const persisted = f.adapters.get(sft.id);
+  expect(persisted.status).toBe('ready');
+  expect(persisted.metrics.trigger_tag).toBe('vx_feedcafe01');
+  const removedKeys = f.deps.remove.mock.calls.map((c: any[]) => `${c[0]}:${c[1]}`);
+  expect(removedKeys).toContain('loras:staging/task1/manifest.json');
+  expect(removedKeys).toContain('loras:staging/task1/adapter_config.json');
+  expect(removedKeys).toContain('loras:staging/task1/adapter_model.safetensors');
+  // Resolve uses persisted triggerTag seamlessly.
+  const resolved = await service.resolveVoice(created.id, 'acestep-v15-xl-sft', 'trained', 0.75, creator);
+  expect(resolved.triggerTag).toBe('vx_feedcafe01');
  });
 });

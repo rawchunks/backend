@@ -4,7 +4,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(), resolveVoice: vi.fn(), persistAudioToR2: vi.fn() }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult } }));
 vi.mock('../../databases/songs.js', () => ({ createSong: m.createSong, finalizeSong: m.finalizeSong, getSongById: m.getSongById, countUntitledSongsByCreator: m.countUntitledSongsByCreator }));
-vi.mock('../../voice/service.js', () => ({ resolveVoice: m.resolveVoice }));
+vi.mock('../../voice/service.js', () => ({
+  resolveVoice: m.resolveVoice,
+  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
+    const tag = triggerTag?.trim();
+    if (!tag) return prompt;
+    const clean = prompt.trim();
+    if (!clean) return tag;
+    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
+  },
+}));
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2 }));
 import { Service } from '../../generation/service.js';
 import { STRUCTURED_TAGS, createBlock, serializeBlocksToLyrics } from '../../../app/src/lib/lyrics.js';
@@ -185,7 +194,7 @@ describe('generation dispatch and voice integrity', () => {
     contexts.delete('task-1');
     m.releaseTask.mockResolvedValue({ status: 'pending' });
     await expect(api.initiateGeneration(base)).rejects.toThrow();
-    expect(m.createSong).toHaveBeenCalledOnce();
+    expect(m.createSong).toHaveBeenCalledTimes(2);
     expect(contexts.has('task-1')).toBe(false);
   });
   it.each([0, -5, Infinity, NaN])('rejects invalid direct generation duration %s', async (audioDuration) => {

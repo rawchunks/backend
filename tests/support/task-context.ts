@@ -14,6 +14,17 @@ export const broker = {
     const value = contexts.get(id);
     return value ? structuredClone(value) : null;
   },
+  async enqueueSnippet() {
+    return false;
+  },
+  valkeyCache: {
+    get: async () => null,
+    mget: async (...keys: string[]) => keys.map(() => null),
+    set: async () => 'OK',
+    del: async () => 0,
+  },
+  async publishCacheInvalidation() {},
+  async subscribeCacheInvalidation() { return () => {}; },
   async withJobLock<T>(key: string, fn: (assertLease: () => Promise<void>) => Promise<T>): Promise<T> {
     const previous = locks.get(key) ?? Promise.resolve();
     const current = previous.catch(() => {}).then(() => fn(Object.assign(async () => {}, { save: broker.setTaskContext })));

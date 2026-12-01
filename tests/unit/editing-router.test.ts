@@ -1,11 +1,16 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn(), uploadToR2: vi.fn() }));
+const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn(), uploadToR2: vi.fn(), serveMedia: vi.fn() }));
 vi.mock('../../editing/service.js', () => ({ service: m }));
 vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890' }), readTake: async () => ({}), readUser: () => '0x1234567890', checkUser: () => { } }));
 vi.mock('../../databases/client.js', () => ({ songSql: async () => [{ song_id: 's' }] }));
-vi.mock('../../storage/r2.js', () => ({ uploadToR2: m.uploadToR2 }));
+vi.mock('../../storage/r2.js', () => ({
+  uploadToR2: m.uploadToR2,
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+  serveMedia: m.serveMedia,
+  readAudio: vi.fn(),
+}));
 vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {} }));
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
@@ -231,5 +236,55 @@ describe('editing Fastify status and track-management routes', () => {
     m.getTimelineHistory.mockRejectedValue(new Error('history failed'));
     const result = await app.inject('/api/edit/history/song');
     expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'history failed' });
+  });
+  it('serves valid in-flight editing audio keys and rejects traversal/invalid keys', async () => {
+    m.serveMedia.mockImplementation(async (_req, reply, dest) => reply.code(200).send(dest));
+    const ok = await app.inject('/api/edit/audio/stems/abc123-0.wav');
+    expect(ok.statusCode).toBe(200);
+    expect(ok.body).toBe('https://r2.test/versions/stems/abc123-0.wav');
+    expect((await app.inject('/api/edit/audio/stems/..%2Fsecret.wav')).statusCode).toBe(400);
+    expect((await app.inject('/api/edit/audio/other/file.mp3')).statusCode).toBe(400);
+  });
+  it('forwards voiceId, voiceMode, voiceCoverStrength, and refAudioUrl on edit/layer/extend/remix routes', async () => {
+    const voice = { voiceId: 'voice-1', voiceMode: 'trained', voiceCoverStrength: 0.8, refAudioUrl: 'https://r2.test/versions/ref.wav' };
+    for (const [route, extra] of [
+      ['edit', { start: 0, end: 5 }],
+      ['layer', { prompt: 'vocals', trackName: 'vocals' }],
+      ['extend', { audioDuration: 90 }],
+      ['remix', { prompt: 'dub' }],
+    ] as const) {
+      const res = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...extra, ...voice } });
+      expect(res.statusCode).toBe(202);
+      expect(m.dispatchEditTask).toHaveBeenLastCalledWith(expect.objectContaining(voice));
+    }
+  });
+  it('forwards explicit composition.audioOffset on POST /activate', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/edit/activate',
+      payload: {
+        songId: 'song-1',
+        takeId: 'take-1',
+        userAddress: '0x1234567890',
+        action: 'merge',
+        composition: {
+          takeIds: ['take-1'],
+          region: { start: 5, end: 15 },
+          audioOffset: 0,
+          original: false,
+          commitId: null,
+          srcAudioUrl: 'https://r2.test/versions/slice.wav',
+        },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(m.switchActiveTake).toHaveBeenCalledWith(
+      'song-1',
+      null,
+      'take-1',
+      '0x1234567890',
+      'merge',
+      expect.objectContaining({ audioOffset: 0 }),
+    );
   });
 });

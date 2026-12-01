@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { composeEdit, spliceWave, readWave, sliceWave, padWave, extractWavBipolarPeaks } from '../../editing/audio.js';
+import { composeEdit, spliceWave, readWave, sliceWave, padWave, insertGapWave, mixWaves, extractWavBipolarPeaks, matchLoudness } from '../../editing/audio.js';
 
 function wave(samples: number[], rate = 8, channels = 1): Buffer {
   const data = Buffer.alloc(44 + samples.length * 2);
@@ -74,5 +74,97 @@ describe('deterministic sample composition for reviewable edits', () => {
     expect(peaks.mins[0]).toBeCloseTo(-0.25, 3);
     expect(peaks.maxs[1]).toBeCloseTo(32767 / 32768, 3);
     expect(peaks.mins[1]).toBe(0);
+  });
+
+  it('matches quiet generated AI audio RMS loudness to reference with soft-knee peak limiting', () => {
+    const sr = 1000;
+    const refSamples = Array.from({ length: sr }, (_, i) => Math.round(Math.sin((2 * Math.PI * 10 * i) / sr) * 16384)); // ~0.5 peak, 0.353 RMS
+    const quietGenSamples = Array.from({ length: sr }, (_, i) => Math.round(Math.sin((2 * Math.PI * 10 * i) / sr) * 8192)); // -6 dB quieter
+    const matched = readWave(matchLoudness(wave(quietGenSamples, sr, 1), wave(refSamples, sr, 1)));
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < matched.frames; i++) {
+      const v = matched.samples.readInt16LE(i * 2) / 32768;
+      sumSq += v * v;
+      if (Math.abs(v) > peak) peak = Math.abs(v);
+    }
+    const rms = Math.sqrt(sumSq / matched.frames);
+    expect(rms).toBeCloseTo(0.5 / Math.SQRT2, 2);
+    expect(peak).toBeLessThanOrEqual(0.971);
+  });
+
+  it('keeps silent generated audio silent without amplifying noise floor', () => {
+    const sr = 100;
+    const ref = wave(Array.from({ length: sr }, () => 16000), sr, 1);
+    const silent = wave(new Array(sr).fill(0), sr, 1);
+    const result = matchLoudness(silent, ref);
+    expect(result).toEqual(silent);
+  });
+
+  it('applies soft-knee peak protection when boosting high-crest material', () => {
+    const sr = 1000;
+    const ref = wave(Array.from({ length: sr }, (_, i) => Math.round(Math.sin((2 * Math.PI * 5 * i) / sr) * 26000)), sr, 1);
+    const spiky = Array.from({ length: sr }, (_, i) => (i % 50 === 0 ? 28000 : Math.round(Math.sin((2 * Math.PI * 5 * i) / sr) * 8000)));
+    const matched = readWave(matchLoudness(wave(spiky, sr, 1), ref));
+    let peak = 0;
+    for (let i = 0; i < matched.frames; i++) {
+      const v = Math.abs(matched.samples.readInt16LE(i * 2) / 32768);
+      if (v > peak) peak = v;
+    }
+    expect(peak).toBeLessThanOrEqual(0.975);
+    expect(peak).toBeGreaterThan(0.89);
+  });
+
+  it('inserts an exact silence gap mid-song and shifts tail frames without altering prefix or tail samples', () => {
+    const source = wave([10, 20, 30, 40, 50, 60, 70, 80], 4, 1); // 2.0s @ 4 Hz
+    const gapped = readWave(insertGapWave(source, 1.0, 0.5)); // insert 2 zero frames at frame 4
+    expect(gapped.duration).toBe(2.5);
+    expect(Array.from({ length: gapped.frames }, (_, i) => gapped.samples.readInt16LE(i * 2))).toEqual([
+      10, 20, 30, 40, 0, 0, 50, 60, 70, 80,
+    ]);
+    expect(() => insertGapWave(source, -0.1, 0.5)).toThrow();
+    expect(() => insertGapWave(source, 2.5, 0.5)).toThrow();
+    expect(() => insertGapWave(source, 1.0, 0)).toThrow();
+  });
+
+  it('ramps regional matchLoudness gain smoothly with raised-cosine boundaries and keeps outside samples bit-exact', () => {
+    const sr = 1000;
+    const ref = wave(Array.from({ length: sr }, () => 16000), sr, 1);
+    const gen = wave(Array.from({ length: sr }, () => 4000), sr, 1);
+    const matched = readWave(matchLoudness(gen, ref, {
+      genRegion: { start: 0.2, end: 0.8 },
+      refRegion: { start: 0.2, end: 0.8 },
+      applyRegion: { start: 0.2, end: 0.8 },
+      rampSec: 0.025,
+      targetRatio: 1.0,
+    }));
+    // Outside [0.2, 0.8] untouched
+    expect(matched.samples.readInt16LE(199 * 2)).toBe(4000);
+    expect(matched.samples.readInt16LE(801 * 2)).toBe(4000);
+    // Deep inside region boosted toward reference (~16000)
+    expect(matched.samples.readInt16LE(500 * 2)).toBeGreaterThan(15000);
+    // Smooth cosine ramp at boundary: no 1-sample cliff > 1200 (vs raw step jump of 12000!)
+    let maxStep = 0;
+    for (let i = 195; i <= 235; i++) {
+      const step = Math.abs(matched.samples.readInt16LE(i * 2) - matched.samples.readInt16LE((i - 1) * 2));
+      if (step > maxStep) maxStep = step;
+    }
+    expect(maxStep).toBeLessThan(1200);
+  });
+
+  it('applies proportional peak-safe headroom scaling in mixWaves without hard clipping', async () => {
+    const sr = 100;
+    const stem = wave(Array.from({ length: sr }, (_, i) => Math.round(Math.sin((2 * Math.PI * 3 * i) / sr) * 26000)), sr, 1);
+    const mixed = readWave(await mixWaves([stem, stem, stem]));
+    let peak = 0;
+    let clippedSamples = 0;
+    for (let i = 0; i < mixed.frames; i++) {
+      const v = Math.abs(mixed.samples.readInt16LE(i * 2) / 32768);
+      if (v > peak) peak = v;
+      if (v >= 0.995) clippedSamples++;
+    }
+    expect(peak).toBeLessThanOrEqual(0.985);
+    expect(peak).toBeGreaterThan(0.95);
+    expect(clippedSamples).toBe(0);
   });
 });

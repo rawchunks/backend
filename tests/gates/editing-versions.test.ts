@@ -17,6 +17,11 @@ vi.mock('../../storage/r2.js', () => ({
   persistAudioToR2: async (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
   readAudio: async (url: string) => ({ buffer: audio.get(url) ?? sourceWave(), contentType: 'audio/wav' }),
   uploadToR2: async (_bucket: string, key: string, buffer: Buffer) => { const url = `https://fixture.invalid/${key}`; audio.set(url, buffer); return url; },
+  stageToR2: async (_bucket: string, key: string, buffer: Buffer) => { const url = `https://fixture.invalid/${key}`; audio.set(url, buffer); return url; },
+  playableUrl: (url: string) => url,
+  filterInFlightUrls: async () => new Set<string>(),
+  getR2Url: (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
+  waitForInFlightAudio: async () => {},
 }));
 import { clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
@@ -211,7 +216,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
 
   it('honors SFT for edit rather than substituting Base', async () => {
     await new Service().dispatchEditTask({ ...edit, task: 'edit', modelQuality: 'sft', editStart: 0, editEnd: 5, editMode: 'balanced', editStrength: .2 });
-    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ model: 'acestep-v15-xl-sft', task_type: 'repaint', repaint_mode: 'balanced', repaint_strength: .2, chunk_mask_mode: 'explicit', sampler_mode: 'heun', enable_normalization: false });
+    expect(worker.releaseTask.mock.calls[0][0]).toMatchObject({ model: 'acestep-v15-xl-sft', task_type: 'repaint', repaint_mode: 'balanced', repaint_strength: .2, chunk_mask_mode: 'explicit', sampler_mode: 'euler', infer_method: 'ode', cfg_interval_end: 1.0, guidance_scale: 7.0, enable_normalization: false });
   });
 
   it('preserves the source and exact changed interval in persistent provenance', async () => {
@@ -264,5 +269,76 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
       expect((await listTakesBySong(f.song.id)).filter(take => take.is_active).map(take => take.id)).toEqual([f.take.id]);
       expect(await listCommitsBySong(f.song.id)).toEqual([]);
     } finally { await postgres.song.exec('DROP TRIGGER reject_edit_merge ON takes; DROP FUNCTION reject_edit_merge()'); }
+  });
+
+  it('splices a trimmed rendered slice with small start offset (0.02s) cleanly and records text2music sourceTakeId', async () => {
+    const service = new Service();
+    const candidate = await generateVersion(service, { ...edit, task: 'edit' as const, editStart: 0.02, editEnd: 10.02 } as typeof edit);
+    const slice = Buffer.alloc(44 + 10 * 8 * 2);
+    sourceWave().copy(slice, 0, 0, 44);
+    slice.writeUInt32LE(slice.length - 8, 4);
+    slice.writeUInt32LE(slice.length - 44, 40);
+    for (let frame = 0; frame < 10 * 8; frame++) {
+      slice.writeInt16LE(1500, 44 + frame * 2);
+    }
+    audio.set('https://fixture.invalid/trimmed-slice.wav', slice);
+    const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
+      takeIds: [candidate.take.id],
+      region: { start: 0.02, end: 10.02 },
+      audioOffset: 0,
+      original: false,
+      commitId: null,
+      srcAudioUrl: 'https://fixture.invalid/trimmed-slice.wav',
+    });
+    expect(result.success).toBe(true);
+    expect(result.take?.provenance?.sourceTakeId).toBe(f.take.id);
+    const song = await getSongById(f.song.id);
+    const merged = readWave(audio.get(song!.url)!);
+    expect(merged.samples.readFloatLE(4 * 8 * 4)).toBeCloseTo(1500 / 32768, 5);
+  });
+
+  it('copies parent root master take provenance when creating a forked/remixed song so edits inherit musical DNA', async () => {
+    await createTake({
+      ...f.take,
+      id: 'take-root-dna',
+      song_id: f.song.id,
+      take_number: 2,
+      is_active: true,
+      model: 'acestep-v15-xl-sft',
+      task: 'text2music',
+      prompt: 'velvet nocturnal synthwave with lush analog pads',
+      lyrics: '[Verse]\nNeon rain falls slow',
+      seed: 4242,
+      provenance: {
+        taskId: 'gen-dna',
+        sourceUrl: f.song.url,
+        sourceTakeId: null,
+        sourceDuration: 120,
+        target: 'master',
+        targetStemId: f.stem.id,
+        region: null,
+        outputDuration: 120,
+        parameters: {
+          submitted: { prompt: 'velvet nocturnal synthwave', bpm: 108, keyScale: 'D minor', timeSignature: '4', vocalLanguage: 'en' },
+        },
+      },
+    });
+    const forked = await createSong({ ...f.song, id: 'song-forked', source: f.song.id, is_remix: true });
+    expect(forked.id).toBe('song-forked');
+    const forkedTakes = await listTakesBySong('song-forked');
+    expect(forkedTakes).toHaveLength(1);
+    expect(forkedTakes[0]).toMatchObject({
+      song_id: 'song-forked',
+      is_active: true,
+      prompt: 'velvet nocturnal synthwave with lush analog pads',
+      lyrics: '[Verse]\nNeon rain falls slow',
+      seed: 4242,
+    });
+    expect((forkedTakes[0].provenance?.parameters as any)?.submitted).toMatchObject({
+      bpm: 108,
+      keyScale: 'D minor',
+      timeSignature: '4',
+      vocalLanguage: 'en',
+    });
   });
 });

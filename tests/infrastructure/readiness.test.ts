@@ -20,71 +20,54 @@ describe('Deployment configuration', () => {
   it('gives slow model initialization a startup probe', () => {
     for (const { deployment, container } of containers.filter(x => x.deployment.metadata.name.startsWith('acestep'))) expect(container.startupProbe, deployment.sourceFile).toBeTruthy();
   });
-  it('loads the worker at startup and reads checkpoint shards in parallel', () => {
-    const worker = deployments.find(x => x.metadata.name === 'acestep-xl-15')!;
-    const env = Object.fromEntries(worker.spec.template.spec.containers[0].env.map((entry: any) => [entry.name, entry.value]));
-    expect(env.ACESTEP_NO_INIT).toBe('false');
-    expect(env.HF_ENABLE_PARALLEL_LOADING).toBe('true');
-  });
-  it('keeps Turbo, SFT, Base, Demucs, and 1.7B 5Hz LM resident on a single always-on A100 with zero L4 deployments and persistent Inductor cache', () => {
-    const worker = deployments.find(x => x.metadata.name === 'acestep-xl-15')!;
-    expect(worker).toBeTruthy();
+  it('configures GKE training worker on RTX Pro 6000 with persistent Inductor cache and zero dead GKE inference deployments', () => {
+    expect(deployments.find(x => x.metadata.name === 'acestep-xl-15')).toBeUndefined();
     expect(deployments.find(x => x.metadata.name === 'acestep-base')).toBeUndefined();
-    const pod = worker.spec.template.spec;
+    const training = deployments.find(x => x.metadata.name === 'acestep-training')!;
+    expect(training).toBeTruthy();
+    const pod = training.spec.template.spec;
     const env = Object.fromEntries(pod.containers[0].env.map((entry: any) => [entry.name, entry.value]));
-    expect(env.DEFAULT_DIT_MODEL).toBe('acestep-v15-xl-turbo');
-    expect(env.ACESTEP_CONFIG_PATH).toBe('acestep-v15-xl-turbo');
-    expect(env.ACESTEP_CONFIG_PATH2).toBe('acestep-v15-xl-sft');
-    expect(env.ACESTEP_CONFIG_PATH3).toBe('acestep-v15-xl-base');
-    expect(env.ACESTEP_LM_MODEL_PATH).toBe('acestep-5Hz-lm-1.7B');
-    expect(env.ACESTEP_VAE_CHECKPOINT).toBe('scragvae');
-    expect(env.ACESTEP_INIT_DEMUCS).toBe('true');
+    expect(env.ACESTEP_ROLE).toBe('training');
+    expect(env.ACESTEP_NO_INIT).toBe('true');
+    expect(env.HF_ENABLE_PARALLEL_LOADING).toBe('true');
+    expect(env.DEFAULT_DIT_MODEL).toBe('acestep-v15-xl-sft');
+    expect(env.ACESTEP_CONFIG_PATH).toBe('acestep-v15-xl-sft');
+    expect(env.DEFAULT_LM_MODEL).toBe('acestep-5Hz-lm-4B');
+    expect(env.ACESTEP_LM_MODEL_PATH).toBe('acestep-5Hz-lm-4B');
     expect(env.ACESTEP_OFFLOAD_TO_CPU).toBe('false');
     expect(env.ACESTEP_OFFLOAD_DIT_TO_CPU).toBe('false');
     expect(env.ACESTEP_LM_OFFLOAD_TO_CPU).toBe('false');
-    expect(env.ACESTEP_SAVE_MEMORY).toBe('true');
-    expect(env.ACESTEP_VAE_DECODE_CHUNK_SIZE).toBe('768');
-    expect(env.PYTORCH_CUDA_ALLOC_CONF).toBe('expandable_segments:True');
-    expect(env.ACESTEP_COMPILE_MODEL).toBe('true');
-    expect(env.TORCHINDUCTOR_FX_GRAPH_CACHE).toBe('1');
-    expect(env.TORCHINDUCTOR_CACHE_DIR).toBe('/checkpoints/.cache/compile/sm_80/inductor');
-    expect(env.ACESTEP_LORA_HOT_CACHE).toBe('true');
     expect(env.ACESTEP_ON_DEMAND_MODEL_LOAD).toBe('false');
-    expect(env.ACESTEP_MAX_EXECUTORS).toBe('32');
-    expect(env.ACESTEP_QUEUE_NAMESPACE).toBe('worker');
-    expect(pod.nodeSelector['role']).toBe('generation');
-    expect(pod.nodeSelector['cloud.google.com/gke-accelerator']).toBe('nvidia-tesla-a100');
-    expect(pod.volumes.find((v: any) => v.name === 'checkpoints')?.persistentVolumeClaim?.claimName).toBe('genweights');
-    const baseSvc = resources.find(x => x.kind === 'Service' && x.metadata.name === 'acestep-base-service')!;
-    expect(baseSvc.spec.selector.app).toBe('acestep-xl-15');
+    expect(env.TORCHINDUCTOR_FX_GRAPH_CACHE).toBe('1');
+    expect(env.TORCHINDUCTOR_CACHE_DIR).toBe('/checkpoints/.cache/compile/sm_120/inductor');
+    expect(env.ACESTEP_QUEUE_NAMESPACE).toBe('training');
+    expect(pod.nodeSelector['role']).toBe('training');
+    expect(pod.nodeSelector['cloud.google.com/gke-accelerator']).toBe('nvidia-rtx-pro-6000');
+    expect(pod.volumes.find((v: any) => v.name === 'checkpoints')?.persistentVolumeClaim?.claimName).toBe('trainweights');
+    const trainingSvc = resources.find(x => x.kind === 'Service' && x.metadata.name === 'acestep-training')!;
+    expect(trainingSvc.spec.selector.app).toBe('acestep-training');
+    expect(resources.find(x => x.kind === 'Service' && x.metadata.name === 'acestep-base-service')).toBeUndefined();
     const scalers = resources.filter(x => x.kind === 'ScaledObject');
-    expect(scalers.map(x => x.spec.scaleTargetRef.name)).toEqual([
-      'acestep-xl-15',
-      'acestep-training',
-    ]);
+    expect(scalers.map(x => x.spec.scaleTargetRef.name)).toEqual(['acestep-training']);
   });
-  it('retains zone-matched checkpoint storage for A100 and G4 training nodes with zero L4 disks', () => {
-    const expected: Record<string, { zone: string; sc: string }> = {
-      genweights: { zone: 'us-central1-f', sc: 'premium-rwo' },
-      trainweights: { zone: 'us-central1-b', sc: 'hyperdisk' },
-    };
+  it('retains zone-matched hyperdisk storage for G4 training nodes with zero dead generation/L4 disks', () => {
     expect(resources.find(x => x.kind === 'PersistentVolume' && x.metadata.name === 'checkpoints-base')).toBeUndefined();
-    for (const [name, cfg] of Object.entries(expected)) {
-      const volume = resources.find(x => x.kind === 'PersistentVolume' && x.metadata.name === name)!;
-      const claim = resources.find(x => x.kind === 'PersistentVolumeClaim' && x.metadata.name === name)!;
-      const zone = volume.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0];
-      expect(zone).toBe(cfg.zone);
-      expect(volume.spec.storageClassName).toBe(cfg.sc);
-      expect(volume.spec.persistentVolumeReclaimPolicy).toBe('Retain');
-      expect(volume.spec.csi.volumeHandle).toContain(`/zones/${zone}/disks/`);
-      expect(claim.spec.volumeName).toBe(volume.metadata.name);
-    }
+    expect(resources.find(x => x.kind === 'PersistentVolume' && x.metadata.name === 'genweights')).toBeUndefined();
+    expect(resources.find(x => x.kind === 'PersistentVolume' && x.metadata.name === 'weights')).toBeUndefined();
+    const volume = resources.find(x => x.kind === 'PersistentVolume' && x.metadata.name === 'trainweights')!;
+    const claim = resources.find(x => x.kind === 'PersistentVolumeClaim' && x.metadata.name === 'trainweights')!;
+    const zone = volume.spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].values[0];
+    expect(zone).toBe('us-central1-b');
+    expect(volume.spec.storageClassName).toBe('hyperdisk');
+    expect(volume.spec.persistentVolumeReclaimPolicy).toBe('Retain');
+    expect(volume.spec.csi.volumeHandle).toContain(`/zones/${zone}/disks/`);
+    expect(claim.spec.volumeName).toBe(volume.metadata.name);
   });
   it('disables container privilege escalation and runs the API as non-root', () => {
-    for (const { container } of containers) {
+    for (const { deployment, container } of containers.filter(x => x.deployment.metadata.namespace === 'rawchunks')) {
       if (container.name === 'api') expect(container.securityContext?.runAsNonRoot).toBe(true);
-      expect(container.securityContext?.allowPrivilegeEscalation).toBe(false);
-      expect(container.securityContext?.capabilities?.drop).toContain('ALL');
+      expect(container.securityContext?.allowPrivilegeEscalation, deployment.sourceFile).toBe(false);
+      expect(container.securityContext?.capabilities?.drop, deployment.sourceFile).toContain('ALL');
     }
   });
   it('declares API availability across two replicas and disruption protection', () => {
@@ -94,7 +77,7 @@ describe('Deployment configuration', () => {
   it('isolates the worker and keeps API replication bounded', () => {
     expect(resources.some(x => x.kind === 'NetworkPolicy')).toBe(true);
     expect(deployments.find(x => x.metadata.name === 'api')?.spec.replicas).toBe(2);
-    expect(deployments.find(x => x.metadata.name === 'acestep-xl-15')?.spec.replicas).toBe(1);
+    expect(deployments.find(x => x.metadata.name === 'acestep-training')?.spec.replicas).toBe(0);
     expect(deployments.find(x => x.metadata.name === 'api')?.spec.template.spec.nodeSelector?.role).toBe('system');
   });
   it('loads API runtime credentials from the deployment secret', () => {

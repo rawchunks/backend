@@ -1,13 +1,51 @@
 import { broker, contexts, resetContexts, generationContext, editContext } from '../support/task-context.js';
 vi.mock('../../broker/valkey.js', () => broker);
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), separate: vi.fn(), getSongById: vi.fn(), createTake: vi.fn(), activateTake: vi.fn(), listTakesBySong: vi.fn(), getTakeById: vi.fn(), deleteTake: vi.fn(), createStem: vi.fn(), updateStemMixer: vi.fn(), listStemsBySong: vi.fn(), createCommit: vi.fn(), listCommitsBySong: vi.fn(), persistAudioToR2: vi.fn() }));
+const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), separate: vi.fn(), getSongById: vi.fn(), createTake: vi.fn(), activateTake: vi.fn(), listTakesBySong: vi.fn(), getTakeById: vi.fn(), deleteTake: vi.fn(), createStem: vi.fn(), updateStemMixer: vi.fn(), listStemsBySong: vi.fn(), createCommit: vi.fn(), listCommitsBySong: vi.fn(), persistAudioToR2: vi.fn(), waitForInFlightAudio: vi.fn(), resolveVoice: vi.fn(), peekCachedRhythm: vi.fn(), readStoredAlignment: vi.fn(), readAudio: vi.fn() }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult, separate: m.separate } }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: m.getSongById }));
 vi.mock('../../databases/takes.js', () => ({ createTake: m.createTake, activateTake: m.activateTake, listTakesBySong: m.listTakesBySong, getTakeById: m.getTakeById, deleteTake: m.deleteTake }));
-vi.mock('../../databases/stems.js', () => ({ createStem: m.createStem, updateStemMixer: m.updateStemMixer, listStemsBySong: m.listStemsBySong }));
+vi.mock('../../databases/stems.js', () => ({
+  createStem: m.createStem,
+  createStemsBatch: async (_songId: string, stems: any[], takes: any[], commit?: any) => {
+    const savedStems = [];
+    for (const stem of stems) savedStems.push(await m.createStem(stem));
+    const savedTakes = [];
+    for (const take of takes) savedTakes.push(await m.createTake(take));
+    const savedCommit = commit ? await m.createCommit(commit) : undefined;
+    return { stems: savedStems, takes: savedTakes, commit: savedCommit };
+  },
+  updateStemMixer: m.updateStemMixer,
+  listStemsBySong: m.listStemsBySong,
+}));
 vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
-vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, readAudio: async () => ({ buffer: fixtureWave(), contentType: 'audio/wav' }), uploadToR2: m.persistAudioToR2 }));
+vi.mock('../../storage/r2.js', () => ({
+  persistAudioToR2: m.persistAudioToR2,
+  stageToR2: m.persistAudioToR2,
+  playableUrl: (url: string) => url,
+  filterInFlightUrls: async () => new Set<string>(),
+  readAudio: (...args: any[]) => m.readAudio(...args),
+  uploadToR2: m.persistAudioToR2,
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+  waitForInFlightAudio: m.waitForInFlightAudio,
+}));
+vi.mock('../../editing/analysis.js', () => ({
+  peekCachedRhythm: m.peekCachedRhythm,
+}));
+vi.mock('../../scribe/service.js', () => ({
+  scribeQueue: { enqueue: vi.fn(async () => {}) },
+  readStoredAlignment: m.readStoredAlignment,
+}));
+vi.mock('../../voice/service.js', () => ({
+  resolveVoice: m.resolveVoice,
+  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
+    const tag = triggerTag?.trim();
+    if (!tag) return prompt;
+    const clean = prompt.trim();
+    if (!clean) return tag;
+    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
+  },
+}));
 import { Service, editingService, service } from '../../editing/service.js';
 
 const base = { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
@@ -21,6 +59,9 @@ beforeEach(() => {
   m.getTakeById.mockResolvedValue(null); m.listStemsBySong.mockResolvedValue([]); m.deleteTake.mockResolvedValue(true); m.listTakesBySong.mockResolvedValue([]); m.listCommitsBySong.mockResolvedValue([]);
   m.createStem.mockImplementation(async input => input); m.createTake.mockImplementation(async input => { m.getTakeById.mockResolvedValue(input); return input; }); m.createCommit.mockImplementation(async input => input);
   m.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
+  m.peekCachedRhythm.mockResolvedValue(null);
+  m.readStoredAlignment.mockReturnValue(null);
+  m.readAudio.mockImplementation(async () => ({ buffer: fixtureWave(), contentType: 'audio/wav' }));
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -48,8 +89,8 @@ describe('editing Service: dispatch and model routing', () => {
     expect(result).toEqual({ taskId: 'task-1', status: 'pending', songId: 'song-1', stemId: 'stem-1', task: 'remix' });
   });
   it.each([
-    [{}, 'acestep-v15-xl-sft', 50, 6.5], [{ modelQuality: 'base' }, 'acestep-v15-xl-base', 50, 6.5],
-    [{ modelQuality: 'sft' }, 'acestep-v15-xl-sft', 50, 6.5], [{ modelVariant: 'sft' }, 'acestep-v15-xl-sft', 50, 6.5],
+    [{}, 'acestep-v15-xl-sft', 50, 7.0], [{ modelQuality: 'base' }, 'acestep-v15-xl-base', 50, 7.0],
+    [{ modelQuality: 'sft' }, 'acestep-v15-xl-sft', 50, 7.0], [{ modelVariant: 'sft' }, 'acestep-v15-xl-sft', 50, 7.0],
     [{ modelQuality: 'turbo' }, 'acestep-v15-xl-turbo', 8, 1], [{ modelVariant: 'turbo' }, 'acestep-v15-xl-turbo', 8, 1],
   ])('routes model selection %j to %s', async (selection, model, inference_steps, guidance_scale) => {
     contexts.delete('task-1');
@@ -60,11 +101,12 @@ describe('editing Service: dispatch and model routing', () => {
     await expect(api.dispatchEditTask({ ...base, task: 'edit', editStart: 0 })).rejects.toThrow('start and end bounds');
     expect(m.releaseTask).not.toHaveBeenCalled();
   });
-  it('forwards edit zero-valued controls, bounds, sampler, and reference audio', async () => {
+  it('forwards edit zero-valued controls, bounds, and clean ODE euler defaults without forced reference audio', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({ ...base, task: 'edit', editStart: 0, editEnd: 5, editMode: 'conservative', editStrength: 0, editLatentCrossfadeFrames: 0, editCrossfadeSec: 0, lyrics: 'new words' });
-    expect(m.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({
-      model: 'acestep-v15-xl-sft',
+    const payload = m.releaseTask.mock.calls[0][0];
+    expect(payload).toEqual(expect.objectContaining({
+      model: 'acestep-v15-xl-base',
       task: 'repaint',
       task_type: 'repaint',
       repainting_start: 0,
@@ -73,65 +115,76 @@ describe('editing Service: dispatch and model routing', () => {
       repaint_strength: 0,
       repaint_latent_crossfade_frames: 0,
       repaint_wav_crossfade_sec: 0,
-      sampler_mode: 'heun',
-      guidance_scale: 6.0,
-      cfg_interval_end: 0.95,
+      sampler_mode: 'euler',
+      infer_method: 'ode',
+      guidance_scale: 7.0,
+      cfg_interval_start: 0.0,
+      cfg_interval_end: 1.0,
+      dcw_enabled: false,
       enable_normalization: false,
-      reference_audio_path: 'original.wav',
       lyrics: 'new words',
     }));
+    expect(payload.reference_audio_path).toBeUndefined();
   });
-  it('forwards supported lego caption, canonical instruction, and track class controls without reference_audio', async () => {
+  it('forwards supported lego canonical instruction and track class controls without dead global_caption or reference_audio', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({ ...base, task: 'lego', globalCaption: 'mix', trackName: 'drums', trackClasses: ['drums'] });
-    expect(m.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({
+    const payload = m.releaseTask.mock.calls[0][0];
+    expect(payload).toEqual(expect.objectContaining({
       model: 'acestep-v15-xl-base',
       task: 'lego',
-      global_caption: 'mix',
       track_name: 'drums',
       track_classes: ['drums'],
       instruction: 'Generate the DRUMS track based on the audio context:',
       use_adg: true,
     }));
-    expect(m.releaseTask.mock.calls[0][0].reference_audio_path).toBeUndefined();
+    expect(payload.global_caption).toBeUndefined();
+    expect(payload.reference_audio_path).toBeUndefined();
   });
   it('requires an explicit extension duration', async () => {
     await expect(api.dispatchEditTask({ ...base, task: 'extend' })).rejects.toThrow('duration');
   });
-  it('extends from actual decoded duration with beat-snapped pickup overlap and reference prefix', async () => {
+  it('extends from actual decoded duration directly on source audio without Node silence padding or forced reference audio', async () => {
     contexts.delete('task-1'); m.getSongById.mockResolvedValue({ ...parent, duration: 0 });
     await api.dispatchEditTask({ ...base, task: 'extend', audioDuration: 120 });
     const payload = m.releaseTask.mock.calls[0][0];
     expect(payload).toMatchObject({
-      model: 'acestep-v15-xl-sft',
+      model: 'acestep-v15-xl-base',
       task_type: 'repaint',
       repainting_start: 59,
       repainting_end: 120,
       audio_duration: 120,
       repaint_mode: 'balanced',
-      repaint_strength: 0.35,
-      sampler_mode: 'heun',
+      repaint_strength: 0.5,
+      sampler_mode: 'euler',
+      infer_method: 'ode',
+      guidance_scale: 7.0,
+      cfg_interval_end: 1.0,
+      dcw_enabled: false,
       enable_normalization: false,
+      src_audio_path: parent.url,
     });
-    expect(payload.src_audio_path).not.toBe(parent.url);
-    expect(payload.reference_audio_path).toBeTruthy();
-    const uploaded = m.persistAudioToR2.mock.calls.filter(call => call[1].startsWith('sources/')).at(-1)!;
-    expect(uploaded[2].readUInt32LE(40) / 16).toBe(120);
-    expect(uploaded[2].subarray(44, 44 + 60 * 16)).toEqual(fixtureWave().subarray(44));
+    expect(payload.reference_audio_path).toBeUndefined();
+    expect(m.persistAudioToR2.mock.calls.filter(call => call[1].startsWith('sources/'))).toHaveLength(0);
   });
-  it('provides complete source seconds for fractional extensions while preserving beat-snapped pickup boundary', async () => {
+  it('preserves exact fractional extension bounds without Math.ceil rounding or redundant R2 staging', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({ ...base, task: 'extend', audioDuration: 61.251 });
-    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({ repainting_start: 59, repainting_end: 61.251, audio_duration: 61.251 });
-    const uploaded = m.persistAudioToR2.mock.calls.filter(call => call[1].startsWith('sources/')).at(-1)!;
-    expect(uploaded[2].readUInt32LE(40) / 16).toBe(62);
+    const payload = m.releaseTask.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      src_audio_path: parent.url,
+      repainting_start: 59,
+      repainting_end: 61.251,
+      audio_duration: 61.251,
+    });
+    expect(m.persistAudioToR2.mock.calls.filter(call => call[1].startsWith('sources/'))).toHaveLength(0);
   });
   it('inherits source metadata through a consumed source snapshot and removes silent-tail reinjection', async () => {
     contexts.delete('task-1');
     m.listTakesBySong.mockResolvedValue([{ id: 'merged', url: parent.url, stem_id: null, is_active: true, provenance: { sourceTakeId: 'original', parameters: {} } }]);
     m.listCommitsBySong.mockResolvedValue([{ timeline_snapshot: { takes: [{ id: 'original', lyrics: '[Verse]\n[whispered]\nHello', provenance: { parameters: { submitted: { bpm: 100, keyScale: 'C major', vocalLanguage: 'en' } } } }] } }]);
     await api.dispatchEditTask({ ...base, task: 'extend', audioDuration: 75, seed: 7301 });
-    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({ lyrics: '[Verse]\n[whispered]\nHello', bpm: 100, key_scale: 'C major', vocal_language: 'en', seed: 7301, use_random_seed: false, use_format: false, repaint_mode: 'balanced', repaint_strength: 0.35, shift: 3 });
+    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({ lyrics: '[Verse]\n[whispered]\nHello', bpm: 100, key_scale: 'C major', vocal_language: 'en', seed: 7301, use_random_seed: false, use_format: false, repaint_mode: 'balanced', repaint_strength: 0.5, shift: 3 });
     expect(contexts.get('task-1').provenance.parameters).toMatchObject({ submitted: { seed: 7301 }, resolved: { bpm: 100 } });
   });
   it('keeps explicit extension choices including empty lyrics instead of inherited values', async () => {
@@ -153,7 +206,28 @@ describe('editing Service: dispatch and model routing', () => {
     expect(m.separate.mock.calls[0][0]).toEqual({ src_audio_path: 'original.wav', stem_type: 'all' });
     expect(m.releaseTask).not.toHaveBeenCalled();
   });
-  it('routes extract with an ACE-Step instrument (e.g. guitar or vocals) to acestep-v15-xl-base with empty prompt/lyrics', async () => {
+  it('routes full-track Demucs stem extract (vocals/drums/bass) to fast separateStems instead of xl-base', async () => {
+    contexts.delete('task-1');
+    const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'vocals', modelQuality: 'base' });
+    expect(result).toMatchObject({ task: 'extract', taskId: 'sep-1', status: 'ready' });
+    expect(m.separate).toHaveBeenCalledWith({ src_audio_path: 'original.wav', stem_type: 'vocals' }, expect.anything());
+    expect(m.releaseTask).not.toHaveBeenCalled();
+  });
+  it('routes sub-region vocals extract to acestep-v15-xl-base with bounds', async () => {
+    contexts.delete('task-1');
+    const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'vocals', editStart: 5, editEnd: 15, modelQuality: 'base' });
+    expect(result).toMatchObject({ task: 'extract', taskId: 'task-1', status: 'pending' });
+    expect(m.separate).not.toHaveBeenCalled();
+    expect(m.releaseTask).toHaveBeenCalledWith(expect.objectContaining({
+      task: 'extract',
+      task_type: 'extract',
+      track_name: 'vocals',
+      model: 'acestep-v15-xl-base',
+      repainting_start: 5,
+      repainting_end: 15,
+    }), expect.anything());
+  });
+  it('routes extract with an ACE-Step instrument (e.g. guitar) to acestep-v15-xl-base with empty prompt/lyrics', async () => {
     contexts.delete('task-1');
     const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'guitar', modelQuality: 'base' });
     expect(result).toMatchObject({ task: 'extract', taskId: 'task-1', status: 'pending' });
@@ -382,5 +456,249 @@ describe('editing Service: finalize, activation, mixer and history', () => {
   it.each(['listStemsBySong', 'listTakesBySong', 'listCommitsBySong', 'getSongById', 'createStem', 'createTake', 'createCommit'])('propagates history %s failure', async method => {
     m[method as 'createStem'].mockRejectedValue(new Error(`${method} failed`));
     await expect(api.getTimelineHistory('song-1')).rejects.toThrow(`${method} failed`);
+  });
+});
+
+describe('editing Service: conditioning fidelity, voice parity, and DSP safeguards', () => {
+  it('root-anchors song DNA across chained edits, strips empty/N/A metadata, caps prompt length, and defaults vocal_language to unknown', async () => {
+    contexts.delete('task-1');
+    m.getSongById.mockResolvedValue({
+      ...parent,
+      genres: ['Indie Rock', 'Post-Punk'],
+      production: ['Analog Warmth', 'Live Recording'],
+      mood: ['Melancholic', 'Driving'],
+      vocal: ['Raspy Male'],
+      tags: ['Indie Rock', 'Extra Tag '.repeat(20)],
+    });
+    m.listTakesBySong.mockResolvedValue([
+      {
+        id: 'take-root',
+        task: 'text2music',
+        url: parent.url,
+        is_active: false,
+        prompt: 'jangly electric guitars, crisp drums',
+        provenance: { parameters: { submitted: { bpm: 126, keyScale: 'A minor', timeSignature: '4' } } },
+      },
+      {
+        id: 'take-edit-1',
+        task: 'edit',
+        url: parent.url,
+        is_active: true,
+        prompt: 'prior edit directive that must not accumulate',
+        provenance: {
+          sourceTakeId: 'take-root',
+          parameters: { submitted: { prompt: '', bpm: 'N/A', keyScale: 'N/A', vocalLanguage: 'N/A' } },
+        },
+      },
+    ]);
+    // Explicit edit prompt stays pure (no DNA bloat); metadata strips "" / "N/A" and defaults language to unknown
+    await api.dispatchEditTask({
+      ...base,
+      task: 'edit',
+      editStart: 10,
+      editEnd: 20,
+      prompt: 'punchier guitar chorus',
+    });
+    const editPayload = m.releaseTask.mock.calls[0][0];
+    expect(editPayload.prompt).toBe('punchier guitar chorus');
+    expect(editPayload.bpm).toBe(126);
+    expect(editPayload.key_scale).toBe('A minor');
+    expect(editPayload.time_signature).toBe('4');
+    expect(editPayload.vocal_language).toBe('unknown');
+
+    // Empty edit prompt & extend continuity anchor strictly to root initialGenTake DNA (capped <=220 chars), never prior edit prompts
+    contexts.delete('task-1');
+    await api.dispatchEditTask({
+      ...base,
+      task: 'edit',
+      editStart: 10,
+      editEnd: 20,
+      prompt: '',
+    });
+    const emptyEditPayload = m.releaseTask.mock.calls[1][0];
+    expect(emptyEditPayload.prompt).toContain('jangly electric guitars');
+    expect(emptyEditPayload.prompt).not.toContain('prior edit directive');
+    expect(emptyEditPayload.prompt.length).toBeLessThanOrEqual(180);
+
+    contexts.delete('task-1');
+    await api.dispatchEditTask({
+      ...base,
+      task: 'extend',
+      audioDuration: 90,
+      prompt: 'soaring guitar outro',
+    });
+    const extendPayload = m.releaseTask.mock.calls[2][0];
+    expect(extendPayload.prompt).toContain('soaring guitar outro');
+    expect(extendPayload.prompt).toContain('jangly electric guitars');
+    expect(extendPayload.prompt).not.toContain('prior edit directive');
+    expect(extendPayload.prompt.length).toBeLessThanOrEqual(220);
+  });
+
+  it('rejects unknown trackName with HTTP 400 instead of silently falling back to guitar', async () => {
+    await expect(api.dispatchEditTask({ ...base, task: 'lego', trackName: 'theremin' })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(api.dispatchEditTask({ ...base, task: 'extract', trackName: 'theremin' })).rejects.toMatchObject({ statusCode: 400 });
+    expect(m.releaseTask).not.toHaveBeenCalled();
+  });
+
+  it('uses peekCachedRhythm cache-only fallback when bpm/keyScale are absent without overriding explicit values', async () => {
+    contexts.delete('task-1');
+    m.peekCachedRhythm.mockResolvedValueOnce({
+      bpm: 112.4,
+      pulseBpm: 112.4,
+      meter: 4,
+      keyScale: 'F# minor',
+      keyConfidence: 0.78,
+      durationSec: 60,
+      beats: [],
+      bars: [],
+      hits: [],
+      segments: [],
+    });
+    await api.dispatchEditTask({ ...base, task: 'edit', editStart: 4, editEnd: 12 });
+    expect(m.peekCachedRhythm).toHaveBeenCalledWith('original.wav');
+    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({ bpm: 112, key_scale: 'F# minor' });
+
+    // Explicit values skip cache fallback completely
+    m.peekCachedRhythm.mockClear();
+    contexts.delete('task-1');
+    await api.dispatchEditTask({ ...base, task: 'edit', editStart: 4, editEnd: 12, bpm: 95, keyScale: 'C major' });
+    expect(m.peekCachedRhythm).not.toHaveBeenCalled();
+    expect(m.releaseTask.mock.calls[1][0]).toMatchObject({ bpm: 95, key_scale: 'C major' });
+  });
+
+  it('resolves trained Voice LoRA with triggerTag on edit, omits reference_audio_path, and inherits parent voice', async () => {
+    contexts.delete('task-1');
+    m.resolveVoice.mockResolvedValue({
+      voiceId: 'voice-abc',
+      mode: 'trained',
+      artifactUrl: 'https://r2.test/loras/voice-abc/manifest.json',
+      artifactDigest: 'b'.repeat(64),
+      triggerTag: 'sks_diva',
+      provenance: { voice_id: 'voice-abc', voice_mode: 'trained', voice_strength: 0.8, trigger_tag: 'sks_diva' },
+    });
+    m.listTakesBySong.mockResolvedValue([
+      {
+        id: 'take-root',
+        task: 'text2music',
+        url: parent.url,
+        is_active: true,
+        provenance: { parameters: { voice: { voice_id: 'voice-abc', voice_mode: 'trained', voice_strength: 0.8 } } },
+      },
+    ]);
+    await api.dispatchEditTask({ ...base, task: 'edit', editStart: 10, editEnd: 18, prompt: 'soaring chorus harmony' });
+    expect(m.resolveVoice).toHaveBeenCalledWith('voice-abc', 'acestep-v15-xl-base', 'trained', 0.8, base.userAddress);
+    const payload = m.releaseTask.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      lora_manifest_url: 'https://r2.test/loras/voice-abc/manifest.json',
+      lora_manifest_digest: 'b'.repeat(64),
+      lora_alpha: 0.8,
+    });
+    expect(payload.prompt).toContain('sks_diva');
+    expect(payload.reference_audio_path).toBeUndefined();
+  });
+
+  it('canonicalizes proxy audio URLs and awaits waitForInFlightAudio before worker release and separation', async () => {
+    contexts.delete('task-1');
+    await api.dispatchEditTask({
+      ...base,
+      task: 'edit',
+      editStart: 5,
+      editEnd: 15,
+      srcAudioUrl: 'https://api.rawchunks.io/api/editing/audio/edits/abc.wav',
+      refAudioUrl: 'https://api.rawchunks.io/api/editing/audio/stems/ref.wav',
+    });
+    expect(m.waitForInFlightAudio).toHaveBeenCalledWith('https://r2.test/versions/edits/abc.wav');
+    expect(m.waitForInFlightAudio).toHaveBeenCalledWith('https://r2.test/versions/stems/ref.wav');
+    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({
+      src_audio_path: 'https://r2.test/versions/edits/abc.wav',
+      reference_audio_path: 'https://r2.test/versions/stems/ref.wav',
+    });
+
+    m.waitForInFlightAudio.mockClear();
+    await api.separateStems({
+      songId: 'song-1',
+      srcAudioUrl: `https://api.rawchunks.io/api/generation/audio/${'a'.repeat(64)}/0.wav`,
+    });
+    expect(m.waitForInFlightAudio).toHaveBeenCalledWith(`https://r2.test/songs/generated/${'a'.repeat(64)}/0.wav`);
+    expect(m.separate.mock.calls[0][0].src_audio_path).toBe(`https://r2.test/songs/generated/${'a'.repeat(64)}/0.wav`);
+  });
+
+  it('dispatches bidirectional mid-song extend with gap-inserted source and both pickup and tail overlaps', async () => {
+    contexts.delete('task-1');
+    await api.dispatchEditTask({
+      ...base,
+      task: 'extend',
+      editEnd: 30,
+      audioDuration: 75,
+    });
+    const payload = m.releaseTask.mock.calls[0][0];
+    expect(payload).toMatchObject({
+      task_type: 'repaint',
+      repainting_start: 29,
+      repainting_end: 46,
+      audio_duration: 75,
+    });
+    expect(payload.src_audio_path).toMatch(/^https:\/\/r2\.test\/versions\/sources\//);
+    const uploaded = m.persistAudioToR2.mock.calls.find(call => call[1].startsWith('sources/'))!;
+    expect(uploaded[2].readUInt32LE(40) / 16).toBe(75);
+    expect(contexts.get('task-1').provenance).toMatchObject({
+      workerSpliced: true,
+      region: { start: 30, end: 45 },
+      outputDuration: 75,
+    });
+  });
+
+  it('slices lyrics window on >240s songs only when lyrics were inherited, preserving explicit user lyrics', async () => {
+    m.getSongById.mockResolvedValue({ ...parent, duration: 300 });
+    m.listTakesBySong.mockResolvedValue([
+      { id: 'root', task: 'text2music', url: parent.url, is_active: true, lyrics: 'Line 1\nLine 2\nLine 3' },
+    ]);
+    m.readStoredAlignment.mockReturnValue({
+      lines: [
+        { text: '[Verse 1]', isTag: true },
+        { text: 'Line 1', start: 5, end: 15, isTag: false },
+        { text: '[Chorus]', isTag: true },
+        { text: 'Line 2', start: 120, end: 130, isTag: false },
+        { text: '[Outro]', isTag: true },
+        { text: 'Line 3', start: 260, end: 280, isTag: false },
+      ],
+    });
+
+    // Inherited lyrics -> sliced to window around [115, 135]
+    contexts.delete('task-1');
+    await api.dispatchEditTask({ ...base, task: 'edit', editStart: 115, editEnd: 135 });
+    expect(m.releaseTask.mock.calls[0][0].lyrics).toBe('[Chorus]\nLine 2');
+
+    // Explicit caller lyrics -> preserved verbatim without slicing
+    contexts.delete('task-1');
+    await api.dispatchEditTask({ ...base, task: 'edit', editStart: 115, editEnd: 135, lyrics: '[Bridge]\nMy freshly written chorus' });
+    expect(m.releaseTask.mock.calls[1][0].lyrics).toBe('[Bridge]\nMy freshly written chorus');
+  });
+
+  it('skips full-mix loudness matching on lego finalization and forwards -turbo model to queryResult', async () => {
+    m.queryResult.mockResolvedValue({ results: { 'task-1': { status: 'ready', audio_urls: ['generated-lego.wav'] } } });
+    editContext('task-1', { task: 'lego', trackName: 'guitar', editStart: 10, editEnd: 20 });
+    contexts.get('task-1').model = 'acestep-v15-xl-turbo';
+    await api.finalizeEditResult({ ...base, task: 'lego', taskId: 'task-1' });
+    expect(m.queryResult).toHaveBeenCalledWith(['task-1'], 'acestep-v15-xl-turbo');
+    expect(m.readAudio).not.toHaveBeenCalled();
+    expect(m.persistAudioToR2).toHaveBeenCalledWith('versions', expect.stringMatching(/^edits\/[a-f0-9]+\.wav$/), 'generated-lego.wav');
+  });
+
+  it('isolates regional AI extract output to ctx.provenance.region in finalizeSeparation', async () => {
+    const loud = fixtureWave();
+    for (let i = 0; i < 60 * 8; i++) loud.writeInt16LE(5000, 44 + i * 2);
+    m.readAudio.mockResolvedValue({ buffer: loud, contentType: 'audio/wav' });
+    m.queryResult.mockResolvedValue({ results: { 'task-1': { status: 'ready', audio_urls: ['extracted-guitar.wav'] } } });
+    editContext('task-1', { task: 'extract', trackName: 'guitar', editStart: 10, editEnd: 20 });
+    contexts.get('task-1').provenance = { region: { start: 10, end: 20 } };
+    const result = await api.finalizeEditResult({ ...base, task: 'extract', taskId: 'task-1' });
+    expect(result.status).toBe('ready');
+    const stagedBuffer: Buffer = m.persistAudioToR2.mock.calls[0][2];
+    expect(Buffer.isBuffer(stagedBuffer)).toBe(true);
+    // Samples before 10s (frame 0) and after 20s (frame 30*8) must be zeroed; inside [10,20] (frame 15*8) preserved
+    expect(stagedBuffer.readInt16LE(44 + 0 * 2)).toBe(0);
+    expect(stagedBuffer.readInt16LE(44 + 15 * 8 * 2)).toBe(5000);
+    expect(stagedBuffer.readInt16LE(44 + 30 * 8 * 2)).toBe(0);
   });
 });

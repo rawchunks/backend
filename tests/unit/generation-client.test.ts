@@ -247,4 +247,15 @@ describe('generation Client: durable training contract', () => {
     fetchMock.mockResolvedValue(reply({ data: [{ task_id: 'training', status: 0, stage: 'training', step: 4, total_steps: 10, loss: .4 }] }));
     expect((await api.queryTraining(['training'])).results.training).toMatchObject({ status: 'processing', stage: 'training', step: 4, total_steps: 10, loss: .4 });
   });
+
+  it('preserves worker-returned part.prompt as meta.caption in queryResult', async () => {
+    const part = [{ file: '/v1/audio?path=out.wav', status: 1, prompt: 'deep dub techno chords with dusty tape reverb', metas: { bpm: 122, keyscale: 'F minor' } }];
+    fetchMock.mockResolvedValue(reply({ data: [{ task_id: 'task-cap', status: 1, result: JSON.stringify(part) }] }));
+    const { results } = await api.queryResult(['task-cap'], 'acestep-v15-xl-sft');
+    expect(results['task-cap'].metas?.[0]).toMatchObject({
+      bpm: 122,
+      keyscale: 'F minor',
+      caption: 'deep dub techno chords with dusty tape reverb',
+    });
+  });
 });
