@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
 from acestep.api.gpu import run_gpu
@@ -25,21 +25,24 @@ from acestep.api.jobs.durable import QueueFull
 TRAINING_MODELS = ("acestep-v15-xl-sft",)
 ADAPTER_FILES = {"manifest.json": "application/json", "adapter_config.json": "application/json",
                  "adapter_model.safetensors": "application/octet-stream", "lokr_weights.safetensors": "application/octet-stream"}
-R2_LORAS_PUBLIC_BASE = "https://pub-1b122472089542a8826ac7f695328c46.r2.dev"
+DRY_VOCAL_CAPTION = "isolated solo vocals, a cappella, dry studio vocal"
+TRAINING_ROOT_TTL_SECONDS = 86400
 
 
 class TrainingConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    lora_rank: int = Field(64, ge=1, le=256)
-    lora_alpha: int = Field(128, ge=1, le=512)
-    lora_dropout: float = Field(.1, ge=0, lt=1)
-    learning_rate: float = Field(7e-5, gt=0, le=1)
-    train_epochs: int = Field(120, ge=1, le=10000)
+    lora_rank: int = Field(32, ge=1, le=32)
+    lora_alpha: int = Field(32, ge=1, le=64)
+    lora_dropout: float = Field(.08, ge=0, lt=1)
+    learning_rate: float = Field(1e-4, gt=0, le=1)
+    train_epochs: int = Field(60, ge=1, le=10000)
     train_batch_size: int = Field(1, ge=1, le=32)
     gradient_accumulation: int = Field(2, ge=1, le=1024)
-    warmup_steps: int = Field(48, ge=0, le=5000)
-    target_steps: int = Field(600, ge=1, le=20000)
+    warmup_steps: int = Field(30, ge=0, le=5000)
+    target_steps: Optional[int] = Field(None, ge=1, le=20000)
     save_every_n_epochs: int = Field(20, ge=1)
+    snr_gamma: float = Field(5.0, ge=0.0, le=20.0)
+    cfg_ratio: float = Field(0.15, ge=0.0, le=0.5)
     training_seed: int = 42
     gradient_checkpointing: Literal[True] = True
     # These are supplied from the selected checkpoint and checked at admission.
@@ -59,6 +62,7 @@ class StartTrainingRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: Literal["acestep-v15-xl-sft"]
     source_audio_url: Optional[str] = None
+    mix_audio_url: Optional[str] = None
     tensor_dir: Optional[str] = None
     sample_metadata: dict[str, Any] = Field(default_factory=dict)
     training_config: TrainingConfig = Field(default_factory=TrainingConfig)
@@ -68,10 +72,11 @@ class StartTrainingRequest(BaseModel):
     def source(self):
         if bool(self.source_audio_url) == bool(self.tensor_dir):
             raise ValueError("Exactly one source_audio_url or tensor_dir is required")
-        if self.source_audio_url:
-            parsed = urlparse(self.source_audio_url)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc:
-                raise ValueError("source_audio_url must be an HTTP URL")
+        for url_val in (self.source_audio_url, self.mix_audio_url):
+            if url_val:
+                parsed = urlparse(url_val)
+                if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                    raise ValueError("source_audio_url must be an HTTP URL")
         json.dumps(self.sample_metadata, allow_nan=False)
         return self
 
@@ -131,29 +136,37 @@ def initialize_training_runtime(state):
         ensure_model_downloaded(component, str(root))
     from acestep.training.path_safety import set_safe_root
     set_safe_root(state.training_artifact_root)
+    _sweep_stale_training_roots(Path(state.training_artifact_root))
     state.training_ready = True
 
 
-_POD_AUDIO_ORIGIN: Optional[str] = None
-_POD_AUDIO_ORIGIN_RESOLVED: bool = False
+_BINARY_REDIS_CLIENTS: dict[int, Any] = {}
 
 
-def _pod_audio_origin() -> Optional[str]:
-    global _POD_AUDIO_ORIGIN, _POD_AUDIO_ORIGIN_RESOLVED
-    if _POD_AUDIO_ORIGIN_RESOLVED:
-        return _POD_AUDIO_ORIGIN
+def _binary_redis_client(client: Any) -> Any:
+    if client is None:
+        return None
+    pool = getattr(client, "connection_pool", None)
+    if pool is None or not hasattr(pool, "connection_kwargs"):
+        return None
+    key = id(pool)
+    cached = _BINARY_REDIS_CLIENTS.get(key)
+    if cached is not None:
+        return cached
     try:
-        import socket
-        ip = socket.gethostbyname(socket.gethostname())
-        if not ip or ip.startswith("127."):
-            _POD_AUDIO_ORIGIN = None
+        import redis
+        kwargs = dict(pool.connection_kwargs)
+        kwargs["decode_responses"] = False
+        conn_cls = getattr(pool, "connection_class", None)
+        if conn_cls is not None:
+            bin_pool = redis.ConnectionPool(connection_class=conn_cls, **kwargs)
         else:
-            port = int(os.getenv("ACESTEP_API_PORT", "8001"))
-            _POD_AUDIO_ORIGIN = f"http://{ip}:{port}"
+            bin_pool = redis.ConnectionPool(**kwargs)
+        bin_client = redis.Redis(connection_pool=bin_pool)
+        _BINARY_REDIS_CLIENTS[key] = bin_client
+        return bin_client
     except Exception:
-        _POD_AUDIO_ORIGIN = None
-    _POD_AUDIO_ORIGIN_RESOLVED = True
-    return _POD_AUDIO_ORIGIN
+        return None
 
 
 def cache_audio_file(store, file_path: str | Path, ttl_seconds: int = 900) -> None:
@@ -163,27 +176,35 @@ def cache_audio_file(store, file_path: str | Path, ttl_seconds: int = 900) -> No
         if client is None or not path.is_file():
             return
         file_size = path.stat().st_size
-        origin = _pod_audio_origin()
-        if origin:
-            try:
-                client.set(f"worker:audio-owner:{path.name}", f"{origin}|{path}", ex=ttl_seconds)
-            except Exception:
-                pass
+        if file_size > 96 * 1024 * 1024:
+            return
+        pending_key = f"worker:audio-pending:{path.name}"
+        bin_key = f"worker:audio:bin:{path.name}"
+        bin_client = _binary_redis_client(client)
 
         def _write_valkey() -> None:
-            if file_size > 64 * 1024 * 1024:
-                return
             try:
-                import base64
                 raw = path.read_bytes()
-                encoded = base64.b64encode(raw).decode("ascii")
-                client.set(f"worker:audio:{path.name}", encoded, ex=ttl_seconds)
+                if bin_client is not None:
+                    bin_client.set(bin_key, raw, ex=ttl_seconds)
+                else:
+                    import base64
+                    client.set(f"worker:audio:{path.name}", base64.b64encode(raw).decode("ascii"), ex=ttl_seconds)
             except Exception:
                 pass
+            finally:
+                try:
+                    client.delete(pending_key)
+                except Exception:
+                    pass
 
         if file_size <= 256 * 1024:
             _write_valkey()
         else:
+            try:
+                client.set(pending_key, "1", ex=60)
+            except Exception:
+                pass
             import threading
             threading.Thread(target=_write_valkey, daemon=True).start()
     except Exception:
@@ -195,35 +216,32 @@ def fetch_cached_audio_bytes(store, target_path: str | Path) -> Optional[bytes]:
     name = Path(target_path).name
     if not name or client is None:
         return None
-    try:
-        owner_entry = client.get(f"worker:audio-owner:{name}")
-        if owner_entry and "|" in str(owner_entry):
-            owner_origin, owner_path = str(owner_entry).split("|", 1)
-            local_origin = _pod_audio_origin()
-            if owner_origin and owner_origin != local_origin:
-                import httpx
-                api_key = os.getenv("ACESTEP_API_KEY", "").strip()
-                headers = {"x-worker-peer-hop": "1"}
-                if api_key:
-                    headers["Authorization"] = f"Bearer {api_key}"
-                resp = httpx.get(
-                    f"{owner_origin}/v1/audio",
-                    params={"path": owner_path},
-                    headers=headers,
-                    timeout=15.0,
-                )
-                if resp.status_code == 200 and resp.content:
-                    return resp.content
-    except Exception:
-        pass
-    try:
-        import base64
-        encoded = client.get(f"worker:audio:{name}")
-        if encoded:
-            return base64.b64decode(encoded)
-    except Exception:
-        pass
-    return None
+    import time
+    bin_client = _binary_redis_client(client)
+    bin_key = f"worker:audio:bin:{name}"
+    pending_key = f"worker:audio-pending:{name}"
+    deadline = time.monotonic() + 15.0
+    while True:
+        try:
+            if bin_client is not None:
+                raw = bin_client.get(bin_key)
+                if isinstance(raw, (bytes, bytearray)) and raw:
+                    return bytes(raw)
+        except Exception:
+            pass
+        try:
+            import base64
+            encoded = client.get(f"worker:audio:{name}")
+            if encoded:
+                return base64.b64decode(encoded)
+        except Exception:
+            pass
+        try:
+            if not client.exists(pending_key) or time.monotonic() >= deadline:
+                return None
+        except Exception:
+            return None
+        time.sleep(0.05)
 
 
 def _handle_queued_training_control(request: Request, path: str, body: bytes):
@@ -340,7 +358,8 @@ def _upload_r2_staging(key: str, data: bytes, content_type: str) -> Optional[str
         timeout=httpx.Timeout(120.0, connect=10.0),
     )
     resp.raise_for_status()
-    return f"{R2_LORAS_PUBLIC_BASE}/{encoded_key}"
+    from acestep.api.adapters import r2_public_host
+    return f"https://{r2_public_host('loras')}/{encoded_key}"
 
 
 def _download_r2_staging(key: str) -> Optional[bytes]:
@@ -393,28 +412,44 @@ def register_role_middleware(app):
         if current == "training" and not is_training and path not in ("/health", "/v1/stats", "/query_result"):
             return Response("Endpoint is unavailable on the training role", status_code=409)
         response = await call_next(request)
-        if (
-            current == "generation"
-            and path == "/v1/audio"
-            and request.method == "GET"
-            and response.status_code == 404
-            and request.headers.get("x-worker-peer-hop") != "1"
-        ):
-            target = request.query_params.get("path", "")
-            name = Path(target).name
-            store = getattr(request.app.state, "job_store", None)
-            if name and store is not None:
-                try:
-                    raw = await asyncio.to_thread(fetch_cached_audio_bytes, store, target)
-                    if raw:
-                        temp_dir = getattr(request.app.state, "temp_audio_dir", None)
-                        if temp_dir and len(raw) <= 1024 * 1024:
-                            local_path = Path(temp_dir) / name
-                            local_path.parent.mkdir(parents=True, exist_ok=True)
-                            local_path.write_bytes(raw)
-                        return Response(raw, status_code=200, media_type="audio/wav")
-                except Exception:
-                    pass
+        if current == "generation" and path == "/v1/audio" and request.method == "GET":
+            if (
+                response.status_code == 404
+                and request.headers.get("x-worker-peer-hop") != "1"
+            ):
+                target = request.query_params.get("path", "")
+                name = Path(target).name
+                store = getattr(request.app.state, "job_store", None)
+                if name and store is not None:
+                    try:
+                        raw = await asyncio.to_thread(fetch_cached_audio_bytes, store, target)
+                        if raw:
+                            temp_dir = getattr(request.app.state, "temp_audio_dir", None)
+                            if temp_dir and len(raw) <= 1024 * 1024:
+                                local_path = Path(temp_dir) / name
+                                local_path.parent.mkdir(parents=True, exist_ok=True)
+                                local_path.write_bytes(raw)
+                            def _iter_raw(buf: bytes, chunk: int = 262144):
+                                for off in range(0, len(buf), chunk):
+                                    yield buf[off : off + chunk]
+                            return StreamingResponse(_iter_raw(raw), status_code=200, media_type="audio/wav")
+                    except Exception:
+                        pass
+            elif response.status_code == 200 and os.getenv("K_SERVICE"):
+                # Cloud Run HTTP/1.1 rejects non-streaming responses > 32 MiB (e.g., 180s 48kHz stereo WAV = 33 MiB).
+                # Stripping Content-Length switches Uvicorn to Transfer-Encoding: chunked (unlimited streaming size).
+                stream_headers = {
+                    k: v
+                    for k, v in response.headers.items()
+                    if k.lower() not in ("content-length", "content-type", "transfer-encoding", "connection")
+                }
+                media_type = response.headers.get("content-type", "audio/wav").split(";")[0].strip()
+                return StreamingResponse(
+                    response.body_iterator,
+                    status_code=200,
+                    headers=stream_headers,
+                    media_type=media_type or "audio/wav",
+                )
         return response
 
 
@@ -467,14 +502,68 @@ def decode_audio(source: Path, destination: Path) -> float:
     return actual
 
 
+def _deterministic_trigger_tag(task_id: str, explicit_metadata: Optional[dict[str, Any]] = None) -> str:
+    explicit = (explicit_metadata or {}).get("custom_tag")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    tag_slug = re.sub(r"[^a-z0-9]", "", task_id.lower())[-10:] or "voice"
+    return f"vx_{tag_slug}"
+
+
+def _sweep_stale_training_roots(
+    artifact_root: Path,
+    *,
+    max_age_seconds: int = TRAINING_ROOT_TTL_SECONDS,
+    keep_task_id: Optional[str] = None,
+) -> None:
+    """Remove completed training job directories older than ``max_age_seconds``."""
+    import time
+    if not artifact_root.is_dir():
+        return
+    cutoff = time.time() - max_age_seconds
+    for child in artifact_root.iterdir():
+        if not child.is_dir():
+            continue
+        if keep_task_id and child.name == keep_task_id:
+            continue
+        try:
+            if child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _purge_training_scratch(root: Path) -> None:
+    """Delete large intermediate audio/chunk/tensor scratch files while keeping served ``artifact/``."""
+    if not root.is_dir():
+        return
+    for name in ("source.audio", "source.wav", "mix.audio", "mix.wav", "dataset.json"):
+        target = root / name
+        if target.is_file():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+    for sample_wav in root.glob("sample-*.wav"):
+        try:
+            sample_wav.unlink()
+        except OSError:
+            pass
+    for subdir in ("chunks", "mix-chunks", "tensors", "input-tensors"):
+        folder = root / subdir
+        if folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def _slice_vocal_chunks(
     source_wav: Path,
     chunks_dir: Path,
     duration: float,
     explicit_metadata: dict[str, Any],
     task_id: str,
+    mix_wav: Optional[Path] = None,
 ) -> list[dict[str, Any]]:
-    """Slice isolated vocal audio into 8-16 clean 15-25s -14 LUFS chunks with phrase-aligned lyrics."""
+    """Slice isolated vocal audio (and optional matching full-mix segments) into clean -14 LUFS chunks."""
     import numpy as np
     import soundfile as sf
 
@@ -483,8 +572,7 @@ def _slice_vocal_chunks(
     total_frames = audio.shape[0]
     total_dur = total_frames / float(sr)
 
-    tag_slug = re.sub(r"[^a-z0-9]", "", task_id.lower())[-10:] or "voice"
-    trigger_tag = str(explicit_metadata.get("custom_tag") or f"voice_{tag_slug}").strip()
+    trigger_tag = _deterministic_trigger_tag(task_id, explicit_metadata)
     alignment = explicit_metadata.get("lyrics_alignment")
     base_lyrics = str(explicit_metadata.get("raw_lyrics") or explicit_metadata.get("lyrics") or "").strip()
 
@@ -564,6 +652,17 @@ def _slice_vocal_chunks(
 
     out_samples: list[dict[str, Any]] = []
     clean_base = {k: v for k, v in explicit_metadata.items() if k not in ("lyrics_alignment", "audio_path", "filename", "duration")}
+    has_mix = mix_wav is not None and mix_wav.is_file()
+    mix_audio = None
+    mix_sr = sr
+    if has_mix:
+        mix_audio, mix_sr = sf.read(str(mix_wav), dtype="float32", always_2d=True)
+    full_mix_caption = str(clean_base.get("caption") or "").strip()
+    dry_caption = DRY_VOCAL_CAPTION if (has_mix or bool(explicit_metadata.get("isolated_vocals"))) else (full_mix_caption or DRY_VOCAL_CAPTION)
+    mix_chunks_dir = chunks_dir.parent / "mix-chunks"
+    if has_mix:
+        mix_chunks_dir.mkdir(parents=True, exist_ok=True)
+
     for idx, (_rms, s, e, chunk_lyrics) in enumerate(scored):
         raw_chunk = chunks_dir / f"raw-{idx:02d}.wav"
         norm_chunk = chunks_dir / f"chunk-{idx:02d}.wav"
@@ -586,6 +685,7 @@ def _slice_vocal_chunks(
         chunk_dur = round(info.frames / float(info.samplerate), 3)
         sample_entry = {
             **clean_base,
+            "caption": dry_caption,
             "audio_path": str(norm_chunk),
             "filename": norm_chunk.name,
             "duration": chunk_dur,
@@ -596,6 +696,40 @@ def _slice_vocal_chunks(
             sample_entry["lyrics"] = chunk_lyrics
             sample_entry["raw_lyrics"] = chunk_lyrics
         out_samples.append(sample_entry)
+
+        if has_mix and mix_audio is not None and full_mix_caption:
+            ms_i = max(0, min(mix_audio.shape[0] - 1, int(round(s * mix_sr))))
+            me_i = max(ms_i + 1, min(mix_audio.shape[0], int(round(e * mix_sr))))
+            raw_mix = mix_chunks_dir / f"raw-mix-{idx:02d}.wav"
+            norm_mix = mix_chunks_dir / f"mix-{idx:02d}.wav"
+            sf.write(str(raw_mix), mix_audio[ms_i:me_i], mix_sr, subtype="FLOAT")
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-i", str(raw_mix),
+                    "-af", "loudnorm=I=-14:TP=-1.0:LRA=11",
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le",
+                    str(norm_mix),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            raw_mix.unlink(missing_ok=True)
+            mix_info = sf.info(str(norm_mix))
+            mix_dur = round(mix_info.frames / float(mix_info.samplerate), 3)
+            mix_entry = {
+                **clean_base,
+                "caption": full_mix_caption,
+                "audio_path": str(norm_mix),
+                "filename": norm_mix.name,
+                "duration": mix_dur,
+                "custom_tag": trigger_tag,
+                "is_instrumental": False,
+            }
+            if chunk_lyrics:
+                mix_entry["lyrics"] = chunk_lyrics
+                mix_entry["raw_lyrics"] = chunk_lyrics
+            out_samples.append(mix_entry)
     return out_samples
 
 
@@ -604,7 +738,7 @@ async def download_source(url: str, destination: Path):
     req_url = url
     req_headers: dict[str, str] = {}
     try:
-        from acestep.core.generation.handler.io_audio import r2_authenticated_request
+        from acestep.api.adapters import r2_authenticated_request
         req_url, req_headers = r2_authenticated_request(url)
     except Exception:
         req_url = url
@@ -790,9 +924,18 @@ def _make_artifact(state, task_id, request, output, metrics, *, adapter_type="lo
         {"filename": f["filename"], "digest": f["digest"], "content_type": f["content_type"]}
         for f in files
     ]
-    manifest = {"schema_version": 1, "task_id": task_id, "model": request["model"],
-        "checkpoint_fingerprint": request["checkpoint_fingerprint"], "adapter_type": adapter_type,
-        "training_config": request["training_config"], "files": manifest_files, "metrics": metrics}
+    trigger_tag = metrics.get("trigger_tag")
+    manifest = {
+        "schema_version": 1,
+        "task_id": task_id,
+        "model": request["model"],
+        "checkpoint_fingerprint": request["checkpoint_fingerprint"],
+        "adapter_type": adapter_type,
+        "training_config": request["training_config"],
+        "files": manifest_files,
+        "metrics": metrics,
+        **({"trigger_tag": trigger_tag} if isinstance(trigger_tag, str) and trigger_tag.strip() else {}),
+    }
     _write_json(output/"manifest.json", manifest)
     manifest_raw = (output/"manifest.json").read_bytes()
     digest = hashlib.sha256(manifest_raw).hexdigest()
@@ -810,7 +953,21 @@ def _make_artifact(state, task_id, request, output, metrics, *, adapter_type="lo
         "manifest": "manifest.json", "digest": digest, "checkpoint_fingerprint": request["checkpoint_fingerprint"], "metrics": metrics}
 
 
-def _train_blocking(state, store, task_id, request, tensor_dir: str):
+def _estimate_tensor_audio_seconds(tensor_dir: Path) -> float:
+    import torch
+    total_sec = 0.0
+    for pt_file in sorted(tensor_dir.glob("*.pt")):
+        try:
+            data = torch.load(str(pt_file), map_location="cpu", weights_only=True)
+            tl = data.get("target_latents")
+            if tl is not None and hasattr(tl, "shape") and len(tl.shape) >= 1:
+                total_sec += float(tl.shape[0]) / 25.0
+        except Exception:
+            pass
+    return total_sec
+
+
+def _train_blocking(state, store, task_id, request, tensor_dir: str, trigger_tag: Optional[str] = None):
     from acestep.training.engine import AdapterLoKRConfig, AdapterLoRAConfig, AdapterTrainer, AdapterTrainingConfig
     from acestep.training.loader import load_decoder_for_training
     cfg = request["training_config"]
@@ -823,11 +980,22 @@ def _train_blocking(state, store, task_id, request, tensor_dir: str):
         variant = "xl_sft"
         model = load_decoder_for_training(state._checkpoint_dir, variant, "cuda", "bf16")
         num_tensors = len(list(Path(tensor_dir).glob("*.pt")))
+        total_audio_sec = _estimate_tensor_audio_seconds(Path(tensor_dir))
         grad_accum = max(1, int(cfg["gradient_accumulation"]))
         batch_size = max(1, int(cfg["train_batch_size"]))
         steps_per_epoch = max(1, math.ceil(math.ceil(max(1, num_tensors) / batch_size) / grad_accum))
-        target_steps = int(cfg.get("target_steps") or 600)
+        raw_target = cfg.get("target_steps")
+        target_steps = int(raw_target) if raw_target else max(220, min(1200, num_tensors * 25))
         effective_epochs = max(1, math.ceil(target_steps / steps_per_epoch))
+        warmup_steps = max(10, int(round(0.10 * target_steps)))
+        requested_rank = int(cfg["lora_rank"])
+        requested_alpha = int(cfg["lora_alpha"])
+        if total_audio_sec > 0.0 and total_audio_sec < 480.0 and requested_rank >= 32:
+            effective_rank = 16
+            effective_alpha = min(requested_alpha, 16)
+        else:
+            effective_rank = requested_rank
+            effective_alpha = requested_alpha
         config = AdapterTrainingConfig(
             dataset_dir=tensor_dir,
             model_variant=variant,
@@ -846,24 +1014,34 @@ def _train_blocking(state, store, task_id, request, tensor_dir: str):
             persistent_workers=False,
             pin_memory=False,
             log_every=1,
-            warmup_steps=int(cfg.get("warmup_steps", 48)),
+            warmup_steps=warmup_steps,
+            cfg_ratio=float(cfg.get("cfg_ratio", 0.15)),
+            snr_gamma=float(cfg.get("snr_gamma", 5.0)),
             timestep_mu=cfg["timestep_mu"],
             timestep_sigma=cfg["timestep_sigma"],
             data_proportion=cfg["data_proportion"],
             adapter_type=request.get("adapter_type", "lora"),
         )
         adapter = (AdapterLoKRConfig(**request["lokr_config"]) if config.adapter_type == "lokr" else
-                   AdapterLoRAConfig(r=cfg["lora_rank"], alpha=cfg["lora_alpha"], dropout=cfg["lora_dropout"]))
+                   AdapterLoRAConfig(r=effective_rank, alpha=effective_alpha, dropout=cfg["lora_dropout"]))
         trainer = AdapterTrainer(model, adapter, config)
         steps, loss = consume_updates(trainer, {"should_stop": False}, store, task_id)
         _check_cancel(store, task_id)
         final = attempt / "final"
         if config.adapter_type == "lora":
-            norm = validate_lora(final, cfg["lora_rank"], cfg["lora_alpha"])
+            norm = validate_lora(final, effective_rank, effective_alpha)
         else:
             norm = validate_lokr(trainer, final)
             _write_json(final/"adapter_config.json", {"adapter_type": "lokr", "lokr_config": request["lokr_config"]})
-        metrics = {"optimizer_steps": steps, "final_loss": loss, "effective_update_norm": norm, "num_chunks": num_tensors}
+        metrics = {
+            "optimizer_steps": steps,
+            "final_loss": loss,
+            "effective_update_norm": norm,
+            "num_chunks": num_tensors,
+            "effective_rank": effective_rank,
+            "effective_alpha": effective_alpha,
+            **({"trigger_tag": trigger_tag} if isinstance(trigger_tag, str) and trigger_tag.strip() else {}),
+        }
         artifact = _make_artifact(state, task_id, request, final, metrics, adapter_type=config.adapter_type)
         # Only this validated attempt can become the task's served artifact.
         served = output_root / "artifact"
@@ -912,102 +1090,119 @@ async def execute_training_job(state, store, task_id, request):
         raise RuntimeError("Training jobs require the training role")
     store.mark_running(task_id)
     _progress(store, task_id, stage="running", progress=.01)
+    _sweep_stale_training_roots(Path(state.training_artifact_root), keep_task_id=task_id)
     root = _job_root(state, task_id)
     root.mkdir(parents=True, exist_ok=True)
     _check_cancel(store, task_id)
     operation = request.get("operation", "train")
     samples = request.get("samples")
-    if request.get("source_audio_url"):
-        _progress(store, task_id, stage="downloading")
-        source = root / "source.audio"
-        await download_source(request["source_audio_url"], source)
-        _check_cancel(store, task_id)
-        decoded = root / "source.wav"
-        duration = await asyncio.to_thread(decode_audio, source, decoded)
-        explicit = dict(request.get("sample_metadata", {}))
-        explicit.setdefault("is_instrumental", False)
-        samples = await asyncio.to_thread(
-            _slice_vocal_chunks,
-            decoded,
-            root / "chunks",
-            duration,
-            explicit,
-            task_id,
-        )
-    if samples is not None:
-        if not samples:
-            raise RuntimeError("Dataset is empty")
-        if not request.get("source_audio_url"):
-            normalized = []
-            for index, sample in enumerate(samples):
-                source_path = Path(sample["audio_path"])
-                if not source_path.is_file():
-                    raise RuntimeError("Dataset source audio is missing")
-                destination = root / f"sample-{index}.wav"
-                duration = await asyncio.to_thread(decode_audio, source_path, destination)
-                normalized.append({**sample, "audio_path": str(destination), "filename": destination.name, "duration": duration})
-            samples = normalized
-        _progress(store, task_id, stage="labeling", total_steps=len(samples), progress=.05)
-        samples = await run_gpu(state, label_samples, state, samples, request["model"], store, task_id)
-        _check_cancel(store, task_id)
-        dataset = root / "dataset.json"
-        metadata = dict(request.get("dataset_metadata", {"name": task_id, "all_instrumental": False}))
-        metadata["genre_ratio"] = 0
-        metadata.setdefault("tag_position", "prepend")
-        _write_json(dataset, {"metadata": metadata, "samples": samples})
-        _check_cancel(store, task_id)
-        if operation == "label":
-            result = {"samples": samples, "labeled_count": len(samples), "dataset_json": str(dataset)}
-            builder = getattr(state, "dataset_builder", None)
-            if builder is not None and [s.to_dict() for s in builder.samples] == request["samples"]:
-                from acestep.training.dataset_builder import AudioSample
-                updated_samples = [AudioSample.from_dict(sample) for sample in samples]
+    trigger_tag: Optional[str] = None
+    try:
+        if request.get("source_audio_url"):
+            _progress(store, task_id, stage="downloading")
+            source = root / "source.audio"
+            await download_source(request["source_audio_url"], source)
+            _check_cancel(store, task_id)
+            decoded = root / "source.wav"
+            duration = await asyncio.to_thread(decode_audio, source, decoded)
+            mix_decoded: Optional[Path] = None
+            if request.get("mix_audio_url"):
+                mix_source = root / "mix.audio"
+                await download_source(request["mix_audio_url"], mix_source)
                 _check_cancel(store, task_id)
-                builder.samples = updated_samples
-                state.dataset_json_path = str(dataset)
+                mix_decoded = root / "mix.wav"
+                await asyncio.to_thread(decode_audio, mix_source, mix_decoded)
+            explicit = dict(request.get("sample_metadata", {}))
+            explicit.setdefault("is_instrumental", False)
+            trigger_tag = _deterministic_trigger_tag(task_id, explicit)
+            samples = await asyncio.to_thread(
+                _slice_vocal_chunks,
+                decoded,
+                root / "chunks",
+                duration,
+                explicit,
+                task_id,
+                mix_decoded,
+            )
+        if samples is not None:
+            if not samples:
+                raise RuntimeError("Dataset is empty")
+            if not request.get("source_audio_url"):
+                normalized = []
+                for index, sample in enumerate(samples):
+                    source_path = Path(sample["audio_path"])
+                    if not source_path.is_file():
+                        raise RuntimeError("Dataset source audio is missing")
+                    destination = root / f"sample-{index}.wav"
+                    duration = await asyncio.to_thread(decode_audio, source_path, destination)
+                    normalized.append({**sample, "audio_path": str(destination), "filename": destination.name, "duration": duration})
+                samples = normalized
+            _progress(store, task_id, stage="labeling", total_steps=len(samples), progress=.05)
+            samples = await run_gpu(state, label_samples, state, samples, request["model"], store, task_id)
             _check_cancel(store, task_id)
-            store.mark_succeeded(task_id, result)
-            return
-        from acestep.training.preprocess import preprocess_audio_files
-        tensor_dir = root / "tensors"
-        # A recovered attempt rebuilds from its admitted audio instead of
-        # treating partial or completed tensor files as a completed phase.
-        if tensor_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, tensor_dir)
-        _progress(store, task_id, stage="preprocessing", progress=.15)
-        def preprocess():
+            dataset = root / "dataset.json"
+            metadata = dict(request.get("dataset_metadata", {"name": task_id, "all_instrumental": False}))
+            metadata["genre_ratio"] = 0
+            metadata.setdefault("tag_position", "prepend")
+            if trigger_tag:
+                metadata["custom_tag"] = trigger_tag
+            _write_json(dataset, {"metadata": metadata, "samples": samples})
             _check_cancel(store, task_id)
-            result = preprocess_audio_files(audio_dir=None, output_dir=str(tensor_dir), checkpoint_dir=state._checkpoint_dir,
-                variant="xl_sft", max_duration=240,
-                dataset_json=str(dataset), device="cuda", precision="bf16",
-                cancel_check=lambda: _cancelled(store, task_id),
-                progress_callback=lambda current,total,msg: _progress(store, task_id, stage="preprocessing",
-                    step=current, total_steps=total, progress=.15+.05*current/max(total,1)))
-            _check_cancel(store, task_id)
-            if result.get("failed") or result.get("processed") != len(samples):
-                raise RuntimeError(f"Dataset preprocessing failed: {result}")
-            return result
-        processed = await run_gpu(state, preprocess)
-        if operation == "preprocess":
-            _check_cancel(store, task_id)
-            store.mark_succeeded(task_id, {**processed, "tensor_dir": str(tensor_dir)})
-            return
-    else:
-        # Copy durable admitted tensor bytes into the job root before training.
-        tensor_dir = root / "tensors"
-        snapshot = root / "input-tensors"
-        source = Path(request.get("tensor_snapshot_dir") or request["tensor_dir"])
-        if not snapshot.exists():
-            await asyncio.to_thread(shutil.copytree, source, snapshot)
-        if tensor_dir.exists():
-            await asyncio.to_thread(shutil.rmtree, tensor_dir)
-        await asyncio.to_thread(shutil.copytree, snapshot, tensor_dir)
-    _check_cancel(store, task_id)
-    if not tensor_dir.is_dir() or not list(tensor_dir.glob("*.pt")):
-        raise RuntimeError("No preprocessed tensor files found")
-    result = await run_gpu(state, _train_blocking, state, store, task_id, request, str(tensor_dir))
-    _check_cancel(store, task_id)
-    store.mark_succeeded(task_id, result)
+            if operation == "label":
+                result = {"samples": samples, "labeled_count": len(samples), "dataset_json": str(dataset)}
+                builder = getattr(state, "dataset_builder", None)
+                if builder is not None and [s.to_dict() for s in builder.samples] == request["samples"]:
+                    from acestep.training.dataset_builder import AudioSample
+                    updated_samples = [AudioSample.from_dict(sample) for sample in samples]
+                    _check_cancel(store, task_id)
+                    builder.samples = updated_samples
+                    state.dataset_json_path = str(dataset)
+                _check_cancel(store, task_id)
+                store.mark_succeeded(task_id, result)
+                return
+            from acestep.training.preprocess import preprocess_audio_files
+            tensor_dir = root / "tensors"
+            # A recovered attempt rebuilds from its admitted audio instead of
+            # treating partial or completed tensor files as a completed phase.
+            if tensor_dir.exists():
+                await asyncio.to_thread(shutil.rmtree, tensor_dir)
+            _progress(store, task_id, stage="preprocessing", progress=.15)
+            def preprocess():
+                _check_cancel(store, task_id)
+                result = preprocess_audio_files(audio_dir=None, output_dir=str(tensor_dir), checkpoint_dir=state._checkpoint_dir,
+                    variant="xl_sft", max_duration=240,
+                    dataset_json=str(dataset), device="cuda", precision="bf16",
+                    cancel_check=lambda: _cancelled(store, task_id),
+                    progress_callback=lambda current,total,msg: _progress(store, task_id, stage="preprocessing",
+                        step=current, total_steps=total, progress=.15+.05*current/max(total,1)))
+                _check_cancel(store, task_id)
+                if result.get("failed") or result.get("processed") != len(samples):
+                    raise RuntimeError(f"Dataset preprocessing failed: {result}")
+                return result
+            processed = await run_gpu(state, preprocess)
+            if operation == "preprocess":
+                _check_cancel(store, task_id)
+                store.mark_succeeded(task_id, {**processed, "tensor_dir": str(tensor_dir)})
+                return
+        else:
+            # Copy durable admitted tensor bytes into the job root before training.
+            tensor_dir = root / "tensors"
+            snapshot = root / "input-tensors"
+            source = Path(request.get("tensor_snapshot_dir") or request["tensor_dir"])
+            if not snapshot.exists():
+                await asyncio.to_thread(shutil.copytree, source, snapshot)
+            if tensor_dir.exists():
+                await asyncio.to_thread(shutil.rmtree, tensor_dir)
+            await asyncio.to_thread(shutil.copytree, snapshot, tensor_dir)
+        _check_cancel(store, task_id)
+        if not tensor_dir.is_dir() or not list(tensor_dir.glob("*.pt")):
+            raise RuntimeError("No preprocessed tensor files found")
+        result = await run_gpu(state, _train_blocking, state, store, task_id, request, str(tensor_dir), trigger_tag)
+        _check_cancel(store, task_id)
+        store.mark_succeeded(task_id, result)
+    finally:
+        if operation == "train":
+            await asyncio.to_thread(_purge_training_scratch, root)
 
 
 def prepare_training_request(state, body: dict, *, adapter_type="lora"):

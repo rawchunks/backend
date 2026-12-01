@@ -26,9 +26,9 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class AdapterLoRAConfig:
-    r: int = 64
-    alpha: int = 128
-    dropout: float = 0.1
+    r: int = 32
+    alpha: int = 32
+    dropout: float = 0.08
     target_modules: List[str] = field(default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"])
     bias: str = "none"
 
@@ -38,8 +38,8 @@ class AdapterLoRAConfig:
 
 @dataclass
 class AdapterLoKRConfig:
-    linear_dim: int = 64
-    linear_alpha: int = 128
+    linear_dim: int = 32
+    linear_alpha: int = 32
     factor: int = -1
     decompose_both: bool = False
     use_tucker: bool = False
@@ -59,12 +59,12 @@ class AdapterTrainingConfig:
     device: str = "cuda"
     precision: str = "bf16"
     output_dir: str = ""
-    learning_rate: float = 7e-5
+    learning_rate: float = 1e-4
     weight_decay: float = 0.01
     max_grad_norm: float = 1.0
     batch_size: int = 1
     gradient_accumulation_steps: int = 2
-    max_epochs: int = 120
+    max_epochs: int = 60
     save_every_n_epochs: int = 20
     seed: int = 42
     gradient_checkpointing: bool = True
@@ -74,8 +74,10 @@ class AdapterTrainingConfig:
     pin_memory_device: str = ""
     prefetch_factor: Optional[int] = None
     log_every: int = 1
-    warmup_steps: int = 48
+    warmup_steps: int = 30
     cfg_ratio: float = 0.15
+    snr_gamma: float = 5.0
+    lm_context_ratio: float = 0.5
     timestep_mu: float = -0.4
     timestep_sigma: float = 1.0
     data_proportion: float = 0.5
@@ -107,11 +109,25 @@ def sample_timesteps(
     timestep_mu: float = -0.4,
     timestep_sigma: float = 1.0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Continuous logit-normal flow-matching timestep sampling (r = t for ACE-Step 1.5)."""
-    t = torch.sigmoid(torch.randn((batch_size,), device=device, dtype=dtype) * timestep_sigma + timestep_mu)
-    r = torch.sigmoid(torch.randn((batch_size,), device=device, dtype=dtype) * timestep_sigma + timestep_mu)
-    t, r = torch.maximum(t, r), torch.minimum(t, r)
+    """Single continuous logit-normal flow-matching timestep draw (r = t).
+
+    Avoids max(t1, t2) squared-CDF skew so low-noise vocal timbre/formant
+    timesteps (t <= 0.25) receive their full logit-normal probability mass.
+    """
+    t = torch.sigmoid(
+        torch.randn((batch_size,), device=device, dtype=torch.float32) * timestep_sigma + timestep_mu
+    ).to(dtype=dtype)
     return t, t
+
+
+def compute_min_snr_weights(t: torch.Tensor, snr_gamma: float = 5.0) -> torch.Tensor:
+    """Flow-matching Min-SNR-gamma weights in (0, 1] using SNR(t) = ((1 - t) / t)^2."""
+    if snr_gamma <= 0.0:
+        return torch.ones_like(t, dtype=torch.float32)
+    t_f32 = t.float().clamp(min=1e-4, max=1.0 - 1e-4)
+    snr = ((1.0 - t_f32) / t_f32).pow(2)
+    clipped = torch.minimum(snr, torch.full_like(snr, float(snr_gamma)))
+    return (clipped + 1.0) / (snr + 1.0)
 
 
 def apply_cfg_dropout(
@@ -193,6 +209,8 @@ class FlowMatchingAdapterModule(nn.Module):
         self.last_training_loss: float = 0.0
 
         self._cfg_ratio = float(training_config.cfg_ratio)
+        self._snr_gamma = float(getattr(training_config, "snr_gamma", 5.0))
+        self._lm_context_ratio = float(getattr(training_config, "lm_context_ratio", 0.5))
         self._timestep_mu = float(training_config.timestep_mu)
         self._timestep_sigma = float(training_config.timestep_sigma)
         self._data_proportion = float(training_config.data_proportion)
@@ -229,8 +247,17 @@ class FlowMatchingAdapterModule(nn.Module):
             encoder_hidden_states = batch["encoder_hidden_states"].to(self.device, dtype=self.dtype)
             encoder_attention_mask = batch["encoder_attention_mask"].to(self.device, dtype=self.dtype)
             context_latents = batch["context_latents"].to(self.device, dtype=self.dtype)
-
+            lm_context_latents = batch.get("lm_context_latents")
             bsz = target_latents.shape[0]
+            if (
+                lm_context_latents is not None
+                and self._lm_context_ratio > 0.0
+                and lm_context_latents.shape == context_latents.shape
+            ):
+                lm_ctx = lm_context_latents.to(self.device, dtype=self.dtype)
+                use_lm_ctx = (torch.rand((bsz,), device=self.device) < self._lm_context_ratio).view(-1, 1, 1)
+                context_latents = torch.where(use_lm_ctx, lm_ctx, context_latents)
+
             if self._null_cond_emb is not None and self._cfg_ratio > 0.0:
                 encoder_hidden_states = apply_cfg_dropout(encoder_hidden_states, self._null_cond_emb, self._cfg_ratio)
 
@@ -259,11 +286,78 @@ class FlowMatchingAdapterModule(nn.Module):
                 context_latents=context_latents,
             )
             flow = x1 - x0
-            loss = F.mse_loss(decoder_outputs[0], flow)
+            per_elem = F.mse_loss(decoder_outputs[0].float(), flow.float(), reduction="none")
+            frame_mask = attention_mask.float().unsqueeze(-1)
+            denom = (frame_mask.sum(dim=(1, 2)) * per_elem.shape[-1]).clamp(min=1.0)
+            per_sample = (per_elem * frame_mask).sum(dim=(1, 2)) / denom
+            weights = compute_min_snr_weights(t, self._snr_gamma)
+            loss = (per_sample * weights).mean()
 
         loss = loss.float()
         self.last_training_loss = float(loss.item())
         return loss
+
+
+def _build_dual_context_loader(
+    sample_paths: List[str],
+    *,
+    batch_size: int,
+    num_workers: int,
+    pin_memory: bool,
+) -> torch.utils.data.DataLoader:
+    """DataLoader preserving optional dual-regime ``lm_context_latents`` alongside ``context_latents``."""
+
+    class _DualDataset(torch.utils.data.Dataset):
+        def __len__(self) -> int:
+            return len(sample_paths)
+
+        def __getitem__(self, idx: int) -> Dict[str, Any]:
+            data = torch.load(sample_paths[idx], map_location="cpu", weights_only=True)
+            item: Dict[str, Any] = {
+                "target_latents": data["target_latents"],
+                "attention_mask": data["attention_mask"],
+                "encoder_hidden_states": data["encoder_hidden_states"],
+                "encoder_attention_mask": data["encoder_attention_mask"],
+                "context_latents": data["context_latents"],
+                "metadata": data.get("metadata", {}),
+            }
+            if "lm_context_latents" in data and data["lm_context_latents"] is not None:
+                item["lm_context_latents"] = data["lm_context_latents"]
+            return item
+
+    def _pad_1d(t: torch.Tensor, target: int) -> torch.Tensor:
+        if t.shape[0] >= target:
+            return t
+        return torch.cat([t, t.new_zeros(target - t.shape[0])], dim=0)
+
+    def _pad_2d(t: torch.Tensor, target: int) -> torch.Tensor:
+        if t.shape[0] >= target:
+            return t
+        return torch.cat([t, t.new_zeros(target - t.shape[0], t.shape[1])], dim=0)
+
+    def _collate(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+        max_t = max(s["target_latents"].shape[0] for s in batch)
+        max_l = max(s["encoder_hidden_states"].shape[0] for s in batch)
+        out: Dict[str, Any] = {
+            "target_latents": torch.stack([_pad_2d(s["target_latents"], max_t) for s in batch]),
+            "attention_mask": torch.stack([_pad_1d(s["attention_mask"], max_t) for s in batch]),
+            "context_latents": torch.stack([_pad_2d(s["context_latents"], max_t) for s in batch]),
+            "encoder_hidden_states": torch.stack([_pad_2d(s["encoder_hidden_states"], max_l) for s in batch]),
+            "encoder_attention_mask": torch.stack([_pad_1d(s["encoder_attention_mask"], max_l) for s in batch]),
+            "metadata": [s["metadata"] for s in batch],
+        }
+        if all("lm_context_latents" in s for s in batch):
+            out["lm_context_latents"] = torch.stack([_pad_2d(s["lm_context_latents"], max_t) for s in batch])
+        return out
+
+    return torch.utils.data.DataLoader(
+        _DualDataset(),
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        collate_fn=_collate,
+    )
 
 
 def _build_cosine_warmup_scheduler(
@@ -363,7 +457,12 @@ class AdapterTrainer:
                 yield TrainingUpdate(0, 0.0, "[FAIL] No valid samples found in dataset directory", kind="fail")
                 return
 
-            train_loader = data_module.train_dataloader()
+            train_loader = _build_dual_context_loader(
+                data_module.train_dataset.valid_paths,
+                batch_size=cfg.batch_size,
+                num_workers=num_workers,
+                pin_memory=cfg.pin_memory,
+            )
             grad_accum = max(1, int(cfg.gradient_accumulation_steps))
             steps_per_epoch = max(1, math.ceil(len(train_loader) / grad_accum))
             total_steps = steps_per_epoch * cfg.max_epochs
