@@ -1,20 +1,116 @@
 import { createHash } from 'node:crypto';
+import { getAddress } from 'viem';
+import {
+  AccountRole,
+  address as svmAddress,
+  appendTransactionMessageInstruction,
+  compileTransaction,
+  createTransactionMessage,
+  generateKeyPairSigner,
+  getAddressEncoder,
+  getBase58Decoder,
+  getBase58Encoder,
+  getProgramDerivedAddress,
+  getTransactionDecoder,
+  getTransactionEncoder,
+  partiallySignTransaction,
+  pipe,
+  setTransactionMessageFeePayer,
+  setTransactionMessageLifetimeUsingBlockhash,
+  type Address as SvmAddress,
+  type Instruction,
+} from '@solana/kit';
 import { CreditStore } from './store.js';
-import { getActiveNetworkSet } from '../broker/payment.js';
+import { getActiveNetworkSet, getFacilitatorChain } from '../broker/payment.js';
+import { valkey, withJobLock } from '../broker/valkey.js';
 
 export const packs = [
   { id: 'usd-10', amountAtomics: '10000000', usd: '10.00' },
   { id: 'usd-25', amountAtomics: '25000000', usd: '25.00' },
   { id: 'usd-100', amountAtomics: '100000000', usd: '100.00' },
 ] as const;
-const fail = (message: string, statusCode = 502) => Object.assign(new Error(message), { statusCode });
 
-export function blockchainForNetwork(network?: string): 'base' | 'tempo' | 'solana' | null {
+const fail = (message: string, statusCode = 502) => Object.assign(new Error(message), { statusCode });
+const COINFLOW_SANDBOX_BASE = 'https://api-sandbox.coinflow.cash';
+const COINFLOW_MERCHANT_ID = 'rawchunks';
+const SYSTEM_PROGRAM: SvmAddress = svmAddress('11111111111111111111111111111111');
+const SPL_TOKEN_PROGRAM: SvmAddress = svmAddress('TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+const ASSOCIATED_TOKEN_PROGRAM: SvmAddress = svmAddress('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
+const SOLANA_ATA_RENT_LAMPORTS = 2_500_000;
+
+export function blockchainForNetwork(network?: string): 'base' | 'solana' | null {
   if (!network || !getActiveNetworkSet().has(network)) return null;
   if (network === 'eip155:84532') return 'base';
-  if (network === 'eip155:42431') return 'tempo';
   if (network.startsWith('solana:')) return 'solana';
   return null;
+}
+
+function assertWalletForBlockchain(blockchain: 'base' | 'solana', rawWallet?: string): string {
+  const trimmed = typeof rawWallet === 'string' ? rawWallet.trim() : '';
+  if (!trimmed) throw fail('Wallet address is required for card checkout', 400);
+  if (blockchain === 'base') {
+    if (!/^0x[a-fA-F0-9]{40}$/.test(trimmed)) {
+      throw fail('Valid EVM wallet address is required for Base Sepolia checkout', 400);
+    }
+    return getAddress(trimmed);
+  }
+  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
+    throw fail('Valid Solana wallet address is required for Solana Devnet checkout', 400);
+  }
+  return trimmed;
+}
+
+async function deriveAssociatedTokenAddress(owner: SvmAddress, mint: SvmAddress): Promise<SvmAddress> {
+  const enc = getAddressEncoder();
+  const [ata] = await getProgramDerivedAddress({
+    programAddress: ASSOCIATED_TOKEN_PROGRAM,
+    seeds: [enc.encode(owner), enc.encode(SPL_TOKEN_PROGRAM), enc.encode(mint)],
+  });
+  return ata;
+}
+
+function buildCreateAtaIdempotentInstruction(params: {
+  payer: SvmAddress;
+  ata: SvmAddress;
+  owner: SvmAddress;
+  mint: SvmAddress;
+}): Instruction {
+  return {
+    programAddress: ASSOCIATED_TOKEN_PROGRAM,
+    accounts: [
+      { address: params.payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: params.ata, role: AccountRole.WRITABLE },
+      { address: params.owner, role: AccountRole.READONLY },
+      { address: params.mint, role: AccountRole.READONLY },
+      { address: SYSTEM_PROGRAM, role: AccountRole.READONLY },
+      { address: SPL_TOKEN_PROGRAM, role: AccountRole.READONLY },
+    ],
+    data: new Uint8Array([1]),
+  };
+}
+
+function buildSplTransferCheckedInstruction(params: {
+  source: SvmAddress;
+  mint: SvmAddress;
+  destination: SvmAddress;
+  authority: SvmAddress;
+  amount: bigint;
+  decimals: number;
+}): Instruction {
+  const data = new Uint8Array(10);
+  data[0] = 12; // TransferChecked
+  new DataView(data.buffer).setBigUint64(1, params.amount, true);
+  data[9] = params.decimals;
+  return {
+    programAddress: SPL_TOKEN_PROGRAM,
+    accounts: [
+      { address: params.source, role: AccountRole.WRITABLE },
+      { address: params.mint, role: AccountRole.READONLY },
+      { address: params.destination, role: AccountRole.WRITABLE },
+      { address: params.authority, role: AccountRole.READONLY_SIGNER },
+    ],
+    data,
+  };
 }
 
 export class PayPal {
