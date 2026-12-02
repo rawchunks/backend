@@ -1213,16 +1213,108 @@ export async function recoverPayments() {
   recoveryCursor = cursor;
   for (const id of ids) {
     try {
-      await withJobLock(id, async lease => {
-        const state = await getTaskContext<PlaybackPayment>(id);
-        if (!state) { await valkey.srem(recoverySet, id); return; }
+      const peek = await getTaskContext<PlaybackPayment | PendingSettlement | TaskPayment | DirectorPayment>(id);
+      if (!peek) {
+        await valkey.srem(recoverySet, id);
+        continue;
+      }
+      if (peek.kind === 'task') {
+        let terminal: 'ready' | 'error' | null = null;
+        try {
+          if (peek.task.kind === 'generate') {
+            const { generationService } = await import('../generation/service.js');
+            const res = await generationService.checkStatusAndFinalize(peek.task.taskId, peek.task.songId);
+            if (res?.status === 'ready' || res?.status === 'error') terminal = res.status;
+          } else if (peek.task.kind === 'edit') {
+            const { editingService } = await import('../editing/service.js');
+            const res = await editingService.finalizeEditResult({ ...(peek.task.params as any), taskId: peek.task.taskId });
+            if (res?.status === 'ready' || res?.status === 'error') terminal = res.status;
+          } else if (peek.task.kind === 'voice') {
+            const { voiceService } = await import('../voice/service.js');
+            const voice = await voiceService.getVoice(peek.task.taskId);
+            if (!voice) terminal = 'error';
+            else if (voice.status === 'saved' || voice.status === 'ready') terminal = 'ready';
+            else if (voice.status === 'error') terminal = 'error';
+          }
+        } catch (err: any) {
+          if (err?.statusCode === 404 && Date.now() - peek.createdAt > 15 * 60_000) {
+            terminal = 'error';
+          }
+        }
+        if (terminal === 'ready') {
+          await settleTaskPayment(peek.taskId, true);
+        } else if (terminal === 'error') {
+          await settleTaskPayment(peek.taskId, false, { reason: 'Recovered failed async task' });
+        } else if (Date.now() - peek.createdAt > 60 * 60_000) {
+          await settleTaskPayment(peek.taskId, false, { reason: 'Async task timed out before completion' });
+        }
+        continue;
+      }
+
+      await withJobLock(id, async (lease) => {
+        const entry = await getTaskContext<PlaybackPayment | PendingSettlement | DirectorPayment>(id);
+        if (!entry) {
+          await valkey.srem(recoverySet, id);
+          return;
+        }
+        if (entry.kind === 'settlement') {
+          const { result } = await sendPayment(entry, 'settle', entry.settle);
+          if (durableStatuses.has(String(result.status || ''))) {
+            await valkey.del(`context:${id}`).catch(() => {});
+            await valkey.srem(recoverySet, id);
+          }
+          return;
+        }
+        if (entry.kind === 'director') {
+          const { getWip } = await import('../agents/director/state.js');
+          const wip = await getWip(entry.songId, { consistent: true });
+          const job = wip?.jobs?.find((j) => j.id === entry.jobId);
+          const now = Date.now();
+          const registeredAt = entry.registeredAt ?? entry.updatedAt;
+          if (!job && now - registeredAt < DIRECTOR_STARTUP_GRACE_MS) {
+            return;
+          }
+          const stillRunning =
+            job?.status === 'running' && now - (job.updatedAt || job.startedAt || entry.updatedAt) < 10 * 60_000;
+          if (stillRunning && now - entry.updatedAt < 12 * 60_000) {
+            return;
+          }
+          const state: SessionPaymentState = {
+            paymentIntentId: entry.paymentIntentId,
+            token: entry.token,
+            userAddress: entry.account,
+            network: entry.network,
+            amountWei: entry.amountWei,
+            action: entry.action,
+            resource: entry.resource,
+            payTo: entry.payTo,
+            creatorAddress: entry.creatorAddress,
+            deferred: true,
+            finalized: false,
+          };
+          const delivered = clampFinalAmountWei(entry.amountWei, entry.deliveredWei);
+          if (delivered > 0n) {
+            await settlePreparedPayment(state, delivered.toString());
+          } else {
+            await abortPreparedPayment(state, 'Director job ended without billable output');
+          }
+          await valkey.del(`context:${id}`).catch(() => {});
+          await valkey.srem(recoverySet, id);
+          return;
+        }
+        const state = entry;
         await drainPayment(state, lease);
         for (const item of state.obligations) {
           if (item.receipt?.status === 'confirmed' || !item.settle) continue;
           const { result, headers } = await sendPayment(state, 'settle', item.settle);
           const status = String(result.status || '');
           if (durableStatuses.has(status)) {
-            item.receipt = { ...item.receipt!, status, headers, txHash: typeof result.txHash === 'string' ? result.txHash : item.receipt?.txHash };
+            item.receipt = {
+              ...item.receipt!,
+              status,
+              headers,
+              txHash: typeof result.txHash === 'string' ? result.txHash : item.receipt?.txHash,
+            };
             if (state.creator && state.songId && item.receipt.txHash) {
               const grossAtomics = BigInt(String(state.billedWei || item.receipt.billedWei || item.settle.finalAmountWei || '0'));
               const creatorAtomics = (grossAtomics * 8000n) / 10000n;
@@ -1246,7 +1338,9 @@ export async function recoverPayments() {
           }
         }
         await lease.save(id, state);
-        if (state.closed && state.obligations.every(item => item.receipt?.status === 'confirmed')) await valkey.srem(recoverySet, id);
+        if (state.closed && state.obligations.every((item) => item.receipt?.status === 'confirmed')) {
+          await valkey.srem(recoverySet, id);
+        }
       });
     } catch (error) {
       if (error instanceof PaymentError && (error.statusCode === 404 || error.statusCode === 410)) {
