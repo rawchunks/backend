@@ -1,5 +1,14 @@
 import { createHash, createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
-import type { FastifyRequest, FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
+import {
+  ComposeSDK,
+  APIError,
+  PaymentRequiredError,
+  createMemoryStorage,
+  type PaymentPrepareInput,
+  type PaymentSettleInput,
+  type PaymentAbortInput,
+} from '@compose-market/sdk';
 import { fetchChains, type FacilitatorChain, type NetworkId } from '@compose-market/sdk/chains';
 import { valkey, getTaskContext, withJobLock, type JobLease } from './valkey.js';
 
@@ -41,7 +50,7 @@ export async function getFacilitatorChains(forceRefresh = false): Promise<Facili
     const active = getActiveNetworkSet();
     return facilitatorChainsCache.chains.filter((chain) => active.has(chain.network));
   }
-  const response = await fetchChains({ baseUrl, fetch: globalThis.fetch });
+  const response = await fetchChains({ baseUrl, fetch: (input, init) => globalThis.fetch(input, init) });
   facilitatorChainsCache = { baseUrl, expiresAt: now + 5 * 60 * 1000, chains: response.chains };
   const active = getActiveNetworkSet();
   return response.chains.filter((chain) => active.has(chain.network));
@@ -78,9 +87,45 @@ export interface SessionPaymentConfig {
   durationMs?: number;
 }
 
+export const SKETCH_ATOMICS = 5000n;
+export const VIDEO_MINUTE_ATOMICS = 500_000n;
+
 export const PRICING = {
   vibe: { amountWei: '50000', priceUsd: 0.05, action: 'vibe' },
+  composer: { amountWei: '50000', priceUsd: 0.05, action: 'composer' },
+  conceptsAll: { amountWei: '50000', priceUsd: 0.05, action: 'video-concepts-all' },
+  conceptsSingle: { amountWei: '20000', priceUsd: 0.02, action: 'video-concepts-single' },
+  storyboard: { amountWei: '20000', priceUsd: 0.02, action: 'video-storyboard' },
+  sketch: { amountWei: '5000', priceUsd: 0.005, action: 'video-sketch' },
+  assemble: { amountWei: '50000', priceUsd: 0.05, action: 'video-assemble' },
+  upscale: { amountWei: '50000', priceUsd: 0.05, action: 'video-upscale' },
+  assembleUpscale: { amountWei: '100000', priceUsd: 0.1, action: 'video-assemble-upscale' },
 } as const satisfies Record<string, SessionPaymentConfig>;
+
+export function priceSketches(count: number, action = 'video-sketch'): SessionPaymentConfig | null {
+  if (!Number.isFinite(count) || count <= 0) return null;
+  const whole = Math.floor(count);
+  if (whole <= 0) return null;
+  const atomics = BigInt(whole) * SKETCH_ATOMICS;
+  return {
+    amountWei: String(atomics),
+    priceUsd: Number(atomics) / 1_000_000,
+    action,
+  };
+}
+
+export function priceVideoDuration(durationSec: number, action: string): SessionPaymentConfig | null {
+  if (!Number.isFinite(durationSec) || durationSec <= 0) return null;
+  const durationMs = Math.max(1, Math.ceil(durationSec * 1000));
+  const atomics = (VIDEO_MINUTE_ATOMICS * BigInt(durationMs) + 59_999n) / 60_000n;
+  if (atomics <= 0n) return null;
+  return {
+    amountWei: String(atomics),
+    priceUsd: Number(atomics) / 1_000_000,
+    action,
+    durationMs,
+  };
+}
 
 export type SessionPaymentResolver = (
   req: FastifyRequest
