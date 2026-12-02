@@ -547,6 +547,64 @@ function applyExposedHeaders(reply: FastifyReply, headers: Record<string, string
   reply.header('access-control-expose-headers', [...merged].join(', '));
 }
 
+function createComposeClient(params: { token: string; userAddress: string; network: string }): ComposeSDK {
+  return new ComposeSDK({
+    baseUrl: getComposeApiUrl(),
+    key: params.token,
+    userAddress: params.userAddress,
+    network: params.network as NetworkId,
+    storage: createMemoryStorage(),
+    fetch: (input, init) => globalThis.fetch(input, init),
+    timeoutMs: 20000,
+    retry: { maxRetries: 0 },
+    defaultHeaders: {
+      Authorization: `Bearer ${params.token}`,
+      'x-session-user-address': params.userAddress,
+      'x-network-id': params.network,
+    },
+  });
+}
+
+async function callComposePayment(
+  params: { token: string; userAddress: string; network: string },
+  operation: 'prepare' | 'settle' | 'abort',
+  body: PaymentBody,
+): Promise<{ result: PaymentBody; headers: Record<string, string> }> {
+  try {
+    const client = createComposeClient(params);
+    const call =
+      operation === 'prepare'
+        ? client.x402.payments.prepare(body as unknown as PaymentPrepareInput)
+        : operation === 'settle'
+          ? client.x402.payments.settle(body as unknown as PaymentSettleInput)
+          : client.x402.payments.abort(body as unknown as PaymentAbortInput);
+    const { data, response } = await call.withResponse();
+    const headers = pickExposedHeaders(response.headers);
+    if (!data || typeof data !== 'object') {
+      throw new PaymentError(502, { error: 'Invalid payment provider response' }, headers);
+    }
+    return { result: data as unknown as PaymentBody, headers };
+  } catch (error) {
+    if (error instanceof PaymentError) throw error;
+    if (error instanceof APIError) {
+      const headers = pickExposedHeaders(error.headers);
+      if (
+        error instanceof PaymentRequiredError &&
+        error.paymentRequiredHeader &&
+        !Object.keys(headers).some((k) => k.toLowerCase() === 'payment-required')
+      ) {
+        headers['PAYMENT-REQUIRED'] = error.paymentRequiredHeader;
+      }
+      const responseBody: PaymentBody =
+        error.body && typeof error.body === 'object'
+          ? (error.body as PaymentBody)
+          : { error: error.message || 'Payment provider rejected the request', code: error.code };
+      throw new PaymentError(error.status ?? 502, responseBody, headers);
+    }
+    throw new PaymentError(503, { error: 'Payment provider unavailable; obligation retained' });
+  }
+}
+
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
   try {
