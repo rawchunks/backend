@@ -952,29 +952,12 @@ export function installPaymentLifecycle(app: FastifyInstance): void {
   });
 }
 
-async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
-  let response: Response;
-  try {
-    response = await fetch(`${getComposeApiUrl()}/api/payments/${operation}`, {
-      method: 'POST', signal: AbortSignal.timeout(20000),
-      headers: {
-        Authorization: `Bearer ${state.token}`,
-        'Content-Type': 'application/json',
-        'x-network-id': state.network,
-        'x-session-user-address': state.account,
-        ...(state.paymentSignature ? { 'PAYMENT-SIGNATURE': state.paymentSignature } : {}),
-      },
-      body: JSON.stringify(body),
-    });
-  } catch { throw new PaymentError(503, { error: 'Payment provider unavailable; obligation retained' }); }
-  const headers: Record<string, string> = {};
-  response.headers.forEach((value, name) => {
-    if (/^(payment-|x-payment-|x-session-|x-key-|x-settlement|x-receipt|x-transaction-|retry-after)/i.test(name)) headers[name] = value;
-  });
-  const result = await response.json().catch(() => null) as PaymentBody | null;
-  if (!response.ok) throw new PaymentError(response.status, result || { error: 'Payment provider rejected the request' }, headers);
-  if (!result || typeof result !== 'object') throw new PaymentError(502, { error: 'Invalid payment provider response' }, headers);
-  return { result, headers };
+async function sendPayment(state: { token: string; network: string; account: string }, operation: 'prepare' | 'settle' | 'abort', body: PaymentBody) {
+  return callComposePayment(
+    { token: state.token, userAddress: state.account, network: state.network },
+    operation,
+    body,
+  );
 }
 
 async function admitPlayback(state: PlaybackPayment, lease: JobLease) {
@@ -983,7 +966,9 @@ async function admitPlayback(state: PlaybackPayment, lease: JobLease) {
   }
   if (!state.intent) {
     const { result } = await sendPayment(state, 'prepare', state.admission);
-    if (typeof result.paymentIntentId !== 'string' || !result.paymentIntentId) throw new PaymentError(502, { error: 'Payment provider did not admit playback' });
+    if (typeof result.paymentIntentId !== 'string' || !result.paymentIntentId) {
+      throw new PaymentError(502, { error: 'Payment provider did not admit playback' });
+    }
     state.intent = result.paymentIntentId;
     await lease.save(state.id, state);
   }
@@ -993,16 +978,23 @@ async function admitPlayback(state: PlaybackPayment, lease: JobLease) {
 function settlementBody(state: PlaybackPayment, intent: string, cumulative: bigint): PaymentBody {
   const previous = BigInt(state.billedWei);
   const delta = cumulative - previous;
-  const creator = state.creator ? cumulative * 80n / 100n - previous * 80n / 100n : 0n;
+  const creator = state.creator ? (cumulative * 80n) / 100n - (previous * 80n) / 100n : 0n;
   const treasury = delta - creator;
   // Zero-valued explicit split fields are rejected by Compose. Tiny tails may have only one recipient.
-  if (!creator || !treasury) return {
-    paymentIntentId: intent, finalAmountWei: String(delta), executeImmediately: true,
-    royalties: creator ? { creator: state.creator, treasury: state.creator } : { treasury: state.treasury },
-  };
+  if (!creator || !treasury) {
+    return {
+      paymentIntentId: intent,
+      finalAmountWei: String(delta),
+      executeImmediately: true,
+      royalties: creator ? { creator: state.creator, treasury: state.creator } : { treasury: state.treasury },
+    };
+  }
   return {
-    paymentIntentId: intent, finalAmountWei: String(delta), executeImmediately: true,
-    providerAmountWei: String(creator), platformFeeWei: String(treasury),
+    paymentIntentId: intent,
+    finalAmountWei: String(delta),
+    executeImmediately: true,
+    providerAmountWei: String(creator),
+    platformFeeWei: String(treasury),
     royalties: { creator: state.creator, treasury: state.treasury },
   };
 }
@@ -1025,33 +1017,58 @@ async function resolveStreamCreator(creatorAddress: string, network: string): Pr
 }
 
 export async function prepareStreamPaymentIntent(params: {
-  token: string; paymentSignature?: string; holdOwner?: string; holdId?: string;
-  network: string; userAddress: string; maxAmountWei: string; songId: string;
-  creatorAddress: string; payTo?: string; streamPriceUsd?: number; durationMs?: number; idempotencyKey?: string;
+  token: string;
+  network: string;
+  userAddress: string;
+  maxAmountWei: string;
+  songId: string;
+  creatorAddress: string;
+  payTo?: string;
+  streamPriceUsd?: number;
+  durationMs?: number;
+  idempotencyKey?: string;
 }): Promise<string> {
   const identity = params.idempotencyKey || randomUUID();
   const id = `payment:${createHash('sha256').update(`${params.token}:${params.network}:${params.songId}:${identity}`).digest('hex')}`;
-  return withJobLock(id, async lease => {
+  return withJobLock(id, async (lease) => {
     let state = await getTaskContext<PlaybackPayment>(id);
     if (!state) {
       const rate = Math.round((params.streamPriceUsd ?? Number(params.maxAmountWei) / 1000000) * 1000000);
       const durationMs = params.durationMs ?? 60000;
-      if (!Number.isSafeInteger(rate) || rate < 0 || !Number.isSafeInteger(durationMs) || durationMs <= 0) throw new PaymentError(400, { error: 'Invalid playback price or duration' });
+      if (!Number.isSafeInteger(rate) || rate < 0 || !Number.isSafeInteger(durationMs) || durationMs <= 0) {
+        throw new PaymentError(400, { error: 'Invalid playback price or duration' });
+      }
       const treasury = params.payTo || getPlatformTreasury(params.network);
       const creator = await resolveStreamCreator(params.creatorAddress, params.network);
       state = {
-        id, token: params.token,
-        ...(params.paymentSignature ? { paymentSignature: params.paymentSignature } : {}),
-        ...(params.holdOwner ? { holdOwner: params.holdOwner } : {}),
-        ...(params.holdId ? { holdId: params.holdId } : {}),
-        network: params.network, account: params.userAddress, songId: params.songId,
-        creator, treasury, rate: String(rate), durationMs,
+        kind: 'playback',
+        id,
+        token: params.token,
+        network: params.network,
+        account: params.userAddress,
+        songId: params.songId,
+        creator,
+        treasury,
+        rate: String(rate),
+        durationMs,
         admission: {
-          maxAmountWei: params.maxAmountWei, service: 'rawchunks', action: 'stream-playback',
-          resource: `/api/songs/${params.songId}/stream`, method: 'GET', payTo: treasury,
-          royalties: { creator: creator || undefined, treasury }, runId: id, idempotencyKey: `${id}:admission`,
+          maxAmountWei: params.maxAmountWei,
+          service: 'rawchunks',
+          action: 'stream-playback',
+          resource: `/api/songs/${params.songId}/stream`,
+          method: 'GET',
+          payTo: treasury,
+          royalties: { creator: creator || undefined, treasury },
+          runId: id,
+          idempotencyKey: `${id}:admission`,
         },
-        observedMs: 0, acceptedMs: 0, billedWei: '0', terminal: false, closed: false, usedAdmission: false, obligations: [],
+        observedMs: 0,
+        acceptedMs: 0,
+        billedWei: '0',
+        terminal: false,
+        closed: false,
+        usedAdmission: false,
+        obligations: [],
       };
       await valkey.sadd(recoverySet, id);
       await lease.save(id, state);
@@ -1066,11 +1083,16 @@ async function drainPayment(state: PlaybackPayment, lease: JobLease): Promise<Pl
   const before = BigInt(state.billedWei);
   while (state.pending || state.observedMs > state.acceptedMs) {
     if (!state.pending) {
-      const cumulative = BigInt(state.observedMs) * BigInt(state.rate) / 60000n;
-      if (cumulative <= BigInt(state.billedWei)) { state.acceptedMs = state.observedMs; await lease.save(state.id, state); break; }
+      const cumulative = (BigInt(state.observedMs) * BigInt(state.rate)) / 60000n;
+      if (cumulative <= BigInt(state.billedWei)) {
+        state.acceptedMs = state.observedMs;
+        await lease.save(state.id, state);
+        break;
+      }
       const identity = `${state.id}:${state.observedMs}`;
       state.pending = {
-        millis: state.observedMs, cumulativeWei: String(cumulative),
+        millis: state.observedMs,
+        cumulativeWei: String(cumulative),
         prepare: { ...state.admission, maxAmountWei: String(cumulative - BigInt(state.billedWei)), runId: identity, idempotencyKey: identity },
         ...(!state.usedAdmission ? { settle: settlementBody(state, state.intent!, cumulative) } : {}),
       };
@@ -1079,27 +1101,30 @@ async function drainPayment(state: PlaybackPayment, lease: JobLease): Promise<Pl
     const pending = state.pending;
     if (!pending.settle) {
       const { result } = await sendPayment(state, 'prepare', pending.prepare);
-      if (typeof result.paymentIntentId !== 'string' || !result.paymentIntentId) throw new PaymentError(502, { error: 'Missing checkpoint intent' });
+      if (typeof result.paymentIntentId !== 'string' || !result.paymentIntentId) {
+        throw new PaymentError(502, { error: 'Missing checkpoint intent' });
+      }
       pending.settle = settlementBody(state, result.paymentIntentId, BigInt(pending.cumulativeWei));
       await lease.save(state.id, state);
     }
-    if (state.holdOwner && state.holdId) {
-      const { creditStore } = await import('../credits/store.js');
-      await creditStore().commit(state.holdOwner, state.holdId, BigInt(pending.cumulativeWei), pending.millis);
-    }
     const { result, headers } = await sendPayment(state, 'settle', pending.settle);
     const status = String(result.status || '');
-    if (!durableStatuses.has(status)) throw new PaymentError(502, { error: 'Payment was not durably accepted', status }, headers);
+    if (!durableStatuses.has(status)) {
+      throw new PaymentError(502, { error: 'Payment was not durably accepted', status }, headers);
+    }
     const deltaAtomics = BigInt(pending.cumulativeWei) - BigInt(state.billedWei);
     const cumulativeAtomics = BigInt(pending.cumulativeWei);
     const cumulativeCreatorAtomics = state.creator ? (cumulativeAtomics * 8000n) / 10000n : 0n;
     pending.receipt = {
-      status, acceptedListenedSeconds: pending.millis / 1000, billedWei: pending.cumulativeWei,
-      deltaWei: String(deltaAtomics), headers,
+      status,
+      acceptedListenedSeconds: pending.millis / 1000,
+      billedWei: pending.cumulativeWei,
+      deltaWei: String(deltaAtomics),
+      headers,
       ...(typeof result.txHash === 'string' ? { txHash: result.txHash } : {}),
     };
     if (state.creator && state.songId && cumulativeCreatorAtomics > 0n) {
-      const earningId = state.holdId ? `crd:${state.holdId}` : `x402:${state.id}`;
+      const earningId = `x402:${state.id}`;
       import('../databases/earnings.js')
         .then(({ recordSongEarning }) =>
           recordSongEarning({
@@ -1125,39 +1150,56 @@ async function drainPayment(state: PlaybackPayment, lease: JobLease): Promise<Pl
     await lease.save(state.id, state);
   }
   if (state.terminal && !state.closed) {
-    if (!state.usedAdmission) await sendPayment(state, 'abort', { paymentIntentId: state.intent, reason: 'Playback ended without billable audio' });
-    if (state.holdOwner && state.holdId) {
-      const { creditStore } = await import('../credits/store.js');
-      await creditStore().release(state.holdOwner, state.holdId);
+    if (!state.usedAdmission) {
+      await sendPayment(state, 'abort', { paymentIntentId: state.intent, reason: 'Playback ended without billable audio' });
     }
     state.closed = true;
     await lease.save(state.id, state);
   }
   const latest = state.obligations.at(-1)?.receipt;
   const receipt = {
-    status: latest?.status || 'skipped', acceptedListenedSeconds: state.acceptedMs / 1000,
-    billedWei: state.billedWei, deltaWei: String(BigInt(state.billedWei) - before), txHash: latest?.txHash, headers: latest?.headers,
+    status: latest?.status || 'skipped',
+    acceptedListenedSeconds: state.acceptedMs / 1000,
+    billedWei: state.billedWei,
+    deltaWei: String(BigInt(state.billedWei) - before),
+    txHash: latest?.txHash,
+    headers: latest?.headers,
   };
-  if (state.closed && state.obligations.every(item => item.receipt?.status === 'confirmed')) await valkey.srem(recoverySet, state.id);
+  if (state.closed && state.obligations.every((item) => item.receipt?.status === 'confirmed')) {
+    await valkey.srem(recoverySet, state.id);
+  }
   return receipt;
 }
 
 export async function settleStreamCheckpoint(params: {
-  paymentIntentId: string; network: string; listenedSeconds: number; token?: string; songId?: string; terminal?: boolean;
-  streamPriceUsd?: number; creatorAddress?: string; payTo?: string;
+  paymentIntentId: string;
+  network: string;
+  listenedSeconds: number;
+  token?: string;
+  songId?: string;
+  terminal?: boolean;
+  streamPriceUsd?: number;
+  creatorAddress?: string;
+  payTo?: string;
 }): Promise<PlaybackReceipt> {
-  if (!Number.isFinite(params.listenedSeconds) || params.listenedSeconds < 0) throw new PaymentError(400, { error: 'Invalid playback checkpoint' });
+  if (!Number.isFinite(params.listenedSeconds) || params.listenedSeconds < 0) {
+    throw new PaymentError(400, { error: 'Invalid playback checkpoint' });
+  }
   if (!params.network || !getActiveNetworkSet().has(params.network)) {
     throw new PaymentError(402, { error: 'Network is not active in current mode', code: 'inactive_network' });
   }
   const id = await valkey.get(playbackKey(params.paymentIntentId));
   if (!id) throw new PaymentError(404, { error: 'Unknown playback identifier; restart playback' });
-  return withJobLock(id, async lease => {
+  return withJobLock(id, async (lease) => {
     const state = await getTaskContext<PlaybackPayment>(id);
     if (!state) throw new PaymentError(404, { error: 'Unknown playback identifier; restart playback' });
-    if (params.token !== state.token || params.network !== state.network || params.songId !== state.songId) throw new PaymentError(403, { error: 'Playback credential, network or song does not match' });
+    if (params.token !== state.token || params.network !== state.network || params.songId !== state.songId) {
+      throw new PaymentError(403, { error: 'Playback credential, network or song does not match' });
+    }
     const millis = Math.min(state.durationMs, Math.round(params.listenedSeconds * 1000));
-    if (state.closed && millis > state.acceptedMs) throw new PaymentError(409, { error: 'Playback has already closed' });
+    if (state.closed && millis > state.acceptedMs) {
+      throw new PaymentError(409, { error: 'Playback has already closed' });
+    }
     state.observedMs = Math.max(state.observedMs, millis);
     state.terminal ||= params.terminal === true;
     await lease.save(state.id, state);
