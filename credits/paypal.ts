@@ -337,6 +337,92 @@ export class PayPal {
     await this.validateOrder({ ...op, order_id: order.id }, await this.request(`/v2/checkout/orders/${encodeURIComponent(order.id)}`));
     return { operationId: id, orderId: order.id, status: order.status };
   }
+
+  private async ensureCoinflowWhitelist(apiKey: string, blockchain: 'base' | 'solana', programId: string): Promise<void> {
+    const cacheKey = `cf:wl:${blockchain}:${programId}`;
+    if (valkey.status === 'ready') {
+      const cached = await valkey.get(cacheKey).catch(() => null);
+      if (cached === '1') return;
+    }
+    const res = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/merchant/program`, {
+      method: 'POST',
+      headers: {
+        Authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ blockchain, programId }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as any;
+      const details = typeof errBody?.details === 'string' ? errBody.details : JSON.stringify(errBody?.details ?? '');
+      const isDuplicate = res.status === 409 || (res.status === 400 && errBody?.details === 'Duplicate request');
+      if (!isDuplicate) {
+        throw fail(`Coinflow program whitelist failed (${res.status}): ${details}`);
+      }
+    }
+    if (valkey.status === 'ready') {
+      await valkey.set(cacheKey, '1', 'EX', 604800).catch(() => {});
+    }
+  }
+
+  private async getCoinflowSessionKey(apiKey: string, walletAddress: string, blockchain: 'base' | 'solana'): Promise<string> {
+    const sessionRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/auth/session-key`, {
+      method: 'GET',
+      headers: {
+        Authorization: apiKey,
+        'x-coinflow-auth-wallet': walletAddress,
+        'x-coinflow-auth-blockchain': blockchain,
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!sessionRes.ok) throw fail(`Coinflow session-key request failed (${sessionRes.status})`);
+    const { key: sessionKey } = (await sessionRes.json()) as { key?: string };
+    if (typeof sessionKey !== 'string' || !sessionKey) throw fail('Invalid Coinflow session-key response');
+    return sessionKey;
+  }
+
+  private async tokenizeSandboxCard(apiKey: string): Promise<string> {
+    const btRes = await this.transport('https://api.test.basistheory.com/tokens', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'BT-API-KEY': process.env.BASISTHEORY_TEST_API_KEY || 'key_test_us_pub_9dHTSnq4U88b42p354zPqq',
+      },
+      body: JSON.stringify({
+        id: "{{ data.number | alias_card: 'true', 'true' }}_bt",
+        type: 'card',
+        data: {
+          number: '4111111111111111',
+          cvc: '123',
+          expiration_month: 12,
+          expiration_year: 2028,
+        },
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!btRes.ok) throw fail(`BasisTheory card tokenization failed (${btRes.status})`);
+    const btData = (await btRes.json()) as { id?: string };
+    if (typeof btData.id !== 'string' || !btData.id) throw fail('Invalid BasisTheory token response');
+
+    const regRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/tokenize/register`, {
+      method: 'POST',
+      headers: {
+        Authorization: apiKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        token: btData.id,
+        provider: 'one',
+        merchantId: COINFLOW_MERCHANT_ID,
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!regRes.ok) throw fail(`Coinflow token registration failed (${regRes.status})`);
+    const regData = (await regRes.json()) as { token?: string };
+    if (typeof regData.token !== 'string' || !regData.token) throw fail('Invalid Coinflow token registration response');
+    return regData.token;
+  }
   private async coinflowCheckout(op: any, captureId: string, payerEmail?: string, markCompleted = true) {
     if (typeof op.context?.coinflowPaymentId === 'string' && op.context.coinflowPaymentId) {
       return {
