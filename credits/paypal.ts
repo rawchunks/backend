@@ -763,6 +763,25 @@ export class PayPal {
       deliveredAtomics: String(op.amount),
     };
   }
+
+  private readonly opQueues = new Map<string, Promise<unknown>>();
+
+  private async withOperationLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+    const run = async (): Promise<T> => {
+      if (valkey.status === 'ready') {
+        return withJobLock(`credit-op:${this.store.environment}:${id}`, async () => fn());
+      }
+      return fn();
+    };
+    const previous = this.opQueues.get(id) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(run);
+    const tracked = current.then(() => {}, () => {}).finally(() => {
+      if (this.opQueues.get(id) === tracked) this.opQueues.delete(id);
+    });
+    this.opQueues.set(id, tracked);
+    return current;
+  }
+
   async capture(
     owner: string,
     id: string | undefined,
@@ -771,43 +790,49 @@ export class PayPal {
   ) {
     let resolvedId = id;
     if (!resolvedId) {
-      const byOrder = await this.store.tx(async c =>
+      const byOrder = await this.store.tx(async (c) =>
         (await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND order_id=$2', [this.store.environment, orderId])).rows[0],
       );
       if (!byOrder || byOrder.owner !== owner) throw fail('Unknown payment operation', 404);
       resolvedId = String(byOrder.id);
     }
-    const op = await this.operation(resolvedId, owner);
-    if (op.order_id !== orderId) throw fail('Order does not belong to this operation', 409);
-    if (op.status === 'credited' || op.status === 'completed') {
-      return {
-        operationId: resolvedId,
-        status: op.status,
-        ...(op.context?.coinflowPaymentId ? { coinflowPaymentId: op.context.coinflowPaymentId } : {}),
-      };
-    }
-    const order = await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}`);
-    await this.validateOrder(op, order);
-    if (order.status !== 'COMPLETED') {
-      const captureBody = card
-        ? {
-            payment_source: {
-              card: {
-                number: card.number,
-                expiry: card.expiry,
-                security_code: card.securityCode,
-                name: card.name || 'License Buyer',
-              },
-            },
-          }
-        : {};
-      try {
-        await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, 'POST', captureBody, `capture-${resolvedId}`);
-      } catch (error) {
-        if ((await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}`)).status !== 'COMPLETED') throw error;
+    return this.withOperationLock(resolvedId, async () => {
+      const op = await this.operation(resolvedId!, owner);
+      if (op.order_id !== orderId) throw fail('Order does not belong to this operation', 409);
+      if (op.status === 'completed') {
+        return {
+          operationId: resolvedId!,
+          status: op.status,
+          ...(op.context?.coinflowPaymentId ? { coinflowPaymentId: op.context.coinflowPaymentId } : {}),
+          ...(op.context?.txHash ? { txHash: op.context.txHash } : {}),
+          ...(op.context?.network ? { network: op.context.network } : {}),
+          ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
+          deliveredAtomics: String(op.context?.deliveredAtomics || op.amount),
+        };
       }
-    }
-    return this.reconcile(resolvedId);
+      const order = await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}`);
+      await this.validateOrder(op, order);
+      if (order.status !== 'COMPLETED') {
+        const captureBody = card
+          ? {
+              payment_source: {
+                card: {
+                  number: card.number,
+                  expiry: card.expiry,
+                  security_code: card.securityCode,
+                  name: card.name || 'License Buyer',
+                },
+              },
+            }
+          : {};
+        try {
+          await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}/capture`, 'POST', captureBody, `capture-${resolvedId}`);
+        } catch (error) {
+          if ((await this.request(`/v2/checkout/orders/${encodeURIComponent(orderId)}`)).status !== 'COMPLETED') throw error;
+        }
+      }
+      return this.reconcileUnlocked(resolvedId!);
+    });
   }
   async reconcile(id: string): Promise<{ operationId: string; status: string; coinflowPaymentId?: string; orderId?: string; captureId?: string }> {
     const op = await this.operation(id);
