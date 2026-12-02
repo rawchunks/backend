@@ -264,6 +264,58 @@ export async function admitCredits(
   reply.header('x-credit-charged-atomics', config.amountWei);
 }
 
+export function deferCreditSettlement(req: FastifyRequest): void {
+  if ((req as any).creditBilling) {
+    (req as any).creditDeferred = true;
+  }
+}
+
+async function settleCreditHold(billing: Billing, finalAmountWei?: string): Promise<void> {
+  const store = creditStore();
+  const row = await store.tx(async (c) =>
+    (await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [store.environment, billing.hold])).rows[0],
+  );
+  if (!row || row.closed) return;
+  const maxAtomics = BigInt(row.maximum);
+  const targetAtomics =
+    finalAmountWei !== undefined
+      ? (() => {
+          const parsed = BigInt(finalAmountWei);
+          return parsed < 0n ? 0n : parsed > maxAtomics ? maxAtomics : parsed;
+        })()
+      : maxAtomics;
+  if (targetAtomics > 0n) {
+    await store.commit(billing.owner, billing.hold, targetAtomics);
+  }
+  await store.release(billing.owner, billing.hold);
+}
+
+export async function finalizeCreditSettlement(
+  req: FastifyRequest,
+  succeeded: boolean,
+  finalAmountWei?: string,
+): Promise<void> {
+  const billing = (req as any).creditBilling as Billing | undefined;
+  if (!billing || (req as any).creditFinalized) return;
+  (req as any).creditFinalized = true;
+  try {
+    const effective =
+      !succeeded
+        ? 0n
+        : finalAmountWei !== undefined
+          ? BigInt(finalAmountWei)
+          : undefined;
+    if (succeeded && (effective === undefined || effective > 0n)) {
+      await settleCreditHold(billing, effective !== undefined ? effective.toString() : undefined);
+    } else {
+      const store = creditStore();
+      await store.release(billing.owner, billing.hold);
+    }
+  } catch {
+    // Non-blocking stream finalization
+  }
+}
+
 export async function checkpointCredits(req: FastifyRequest) {
   const hasWalletToken =
     typeof req.headers['x-wallet-auth-token'] === 'string' && req.headers['x-wallet-auth-token'].trim().length > 0;
