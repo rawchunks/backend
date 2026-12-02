@@ -273,13 +273,16 @@ export class Thirdweb {
     input: { operationId: string; onrampId?: string; transactionHash?: string; chainId?: number },
   ) {
     const op = await this.operation(input.operationId, owner);
-    if (op.status === 'credited' || op.status === 'completed') {
+    if (op.status === 'completed') {
       return {
         operationId: op.id,
         status: op.status,
         ...(op.capture_id ? { captureId: op.capture_id } : {}),
         ...(op.context?.thirdwebPaymentId ? { thirdwebPaymentId: op.context.thirdwebPaymentId } : {}),
-        ...(op.context?.creditedAtomics ? { creditedAtomics: op.context.creditedAtomics } : {}),
+        ...(op.context?.deliveredAtomics ? { deliveredAtomics: op.context.deliveredAtomics } : {}),
+        ...(op.context?.destinationTxHash ? { txHash: op.context.destinationTxHash } : {}),
+        ...(op.context?.network ? { network: op.context.network } : {}),
+        ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
       };
     }
     if (!input.onrampId && !input.transactionHash && !op.context?.onrampId && !op.context?.transactionHash) {
