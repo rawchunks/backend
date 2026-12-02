@@ -128,7 +128,7 @@ export function priceVideoDuration(durationSec: number, action: string): Session
 }
 
 export type SessionPaymentResolver = (
-  req: FastifyRequest
+  req: FastifyRequest,
 ) => Promise<SessionPaymentConfig | null> | SessionPaymentConfig | null;
 
 export interface SessionPaymentOptions {
@@ -138,6 +138,7 @@ export interface SessionPaymentOptions {
 
 // In-memory cache to track local budget increments during burst/concurrent requests (zero latency)
 const localBudgetCache = new Map<string, { used: number; expiresAt: number }>();
+
 const revokedSessionTokens = new Map<string, number>();
 
 function isRevokedToken(token: string): boolean {
@@ -360,11 +361,27 @@ export async function settleSessionPaymentAsync(params: {
 }
 
 type PaymentBody = Record<string, unknown>;
+
 export class PaymentError extends Error {
   constructor(public statusCode: number, public body: PaymentBody, public headers: Record<string, string> = {}) {
     super(typeof body.error === 'string' ? body.error : 'Payment request failed');
   }
 }
+
+export interface SessionPaymentState {
+  paymentIntentId: string;
+  token: string;
+  userAddress: string;
+  network: string;
+  amountWei: string;
+  action: string;
+  resource: string;
+  payTo: string;
+  creatorAddress?: string;
+  deferred: boolean;
+  finalized: boolean;
+}
+
 export interface PlaybackReceipt {
   status: string;
   acceptedListenedSeconds: number;
@@ -373,6 +390,7 @@ export interface PlaybackReceipt {
   txHash?: string;
   headers?: Record<string, string>;
 }
+
 interface PaymentObligation {
   millis: number;
   cumulativeWei: string;
@@ -380,12 +398,11 @@ interface PaymentObligation {
   settle?: PaymentBody;
   receipt?: PlaybackReceipt;
 }
+
 interface PlaybackPayment {
+  kind?: 'playback';
   id: string;
   token: string;
-  paymentSignature?: string;
-  holdOwner?: string;
-  holdId?: string;
   network: string;
   account: string;
   songId: string;
@@ -403,6 +420,70 @@ interface PlaybackPayment {
   usedAdmission: boolean;
   pending?: PaymentObligation;
   obligations: PaymentObligation[];
+}
+
+export interface PaymentBudgetSnapshot {
+  limitWei?: string;
+  usedWei?: string;
+  lockedWei?: string;
+  remainingWei?: string;
+}
+
+export interface PaymentSettlementResult {
+  status: 'settled' | 'aborted';
+  finalAmountWei: string;
+  txHash?: string;
+  budget?: PaymentBudgetSnapshot;
+}
+
+export type TaskPaymentSpec =
+  | { kind: 'generate'; taskId: string; songId: string }
+  | { kind: 'edit'; taskId: string; params: Record<string, unknown> }
+  | { kind: 'voice'; taskId: string };
+
+interface PendingSettlement {
+  kind: 'settlement';
+  id: string;
+  token: string;
+  network: string;
+  account: string;
+  settle: PaymentBody;
+}
+
+interface TaskPayment {
+  kind: 'task';
+  id: string;
+  taskId: string;
+  task: TaskPaymentSpec;
+  paymentIntentId: string;
+  token: string;
+  network: string;
+  account: string;
+  amountWei: string;
+  action: string;
+  resource: string;
+  payTo: string;
+  creatorAddress?: string;
+  createdAt: number;
+}
+
+interface DirectorPayment {
+  kind: 'director';
+  id: string;
+  songId: string;
+  jobId: string;
+  paymentIntentId: string;
+  token: string;
+  network: string;
+  account: string;
+  amountWei: string;
+  deliveredWei: string;
+  action: string;
+  resource: string;
+  payTo: string;
+  creatorAddress?: string;
+  registeredAt?: number;
+  updatedAt: number;
 }
 const recoverySet = 'payments';
 const playbackKey = (intent: string) => `payment:${intent}`;
