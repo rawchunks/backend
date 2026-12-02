@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { authenticate, resolveCreditOwner } from './auth.js';
+import { authenticate } from './auth.js';
 import { creditStore, type CreditLotSource } from './store.js';
-import { getActiveNetworkSet, getNetworkMode, type SessionPaymentConfig, type SessionPaymentOptions, type SessionPaymentResolver } from '../broker/payment.js';
+import { getActiveNetworkSet, type SessionPaymentConfig, type SessionPaymentOptions, type SessionPaymentResolver } from '../broker/payment.js';
 
 interface Billing {
   owner: string;
@@ -168,26 +168,27 @@ async function buildBatchSettlementSignature(
   ).toString('base64');
 }
 
-export async function bindCreditTask(taskId: string, worker: any) {
-  const billing = context.getStore();
+export async function bindCreditTask(taskId: string, worker: any, req?: FastifyRequest) {
+  const billing = context.getStore() ?? ((req as any)?.creditBilling as Billing | undefined);
   if (!billing) return;
+  if (req) {
+    (req as any).creditDeferred = true;
+    (req as any).creditFinalized = true;
+  }
   const store = creditStore();
-  await store.tx(c =>
-    c.query(
-      'UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2 AND NOT closed',
-      [
-        store.environment,
-        billing.hold,
-        JSON.stringify({
-          kind: worker.kind,
-          taskId,
-          worker,
-          ...(billing.network ? { network: billing.network } : {}),
-          ...(billing.userAddress ? { userAddress: billing.userAddress } : {}),
-          ...(billing.action ? { action: billing.action } : {}),
-        }),
-      ],
-    ),
+  await store.tx((c) =>
+    c.query('UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2 AND NOT closed', [
+      store.environment,
+      billing.hold,
+      JSON.stringify({
+        kind: worker.kind,
+        taskId,
+        worker,
+        ...(billing.network ? { network: billing.network } : {}),
+        ...(billing.userAddress ? { userAddress: billing.userAddress } : {}),
+        ...(billing.action ? { action: billing.action } : {}),
+      }),
+    ]),
   );
 }
 
@@ -198,11 +199,14 @@ export async function admitCredits(
   options?: SessionPaymentOptions,
 ) {
   if (process.env.CREDITS_ENABLED !== 'true') {
-    throw Object.assign(new Error('Prepaid Credits unavailable'), { statusCode: 503 });
+    throw Object.assign(new Error('Welcome Credits unavailable'), { statusCode: 503 });
   }
   const rawSource = req.headers['x-credit-source'];
-  if (rawSource !== 'promo' && rawSource !== 'card') {
-    throw Object.assign(new Error('Credit source (promo or card) required'), { statusCode: 400 });
+  if (rawSource !== 'promo') {
+    throw Object.assign(
+      new Error('Card top-ups fund your on-chain wallet session directly. Only promo credits use x-credit-source: promo.'),
+      { statusCode: 400 },
+    );
   }
   const requestedNetwork =
     typeof req.headers['x-network-id'] === 'string' && req.headers['x-network-id'].trim()
@@ -211,10 +215,8 @@ export async function admitCredits(
   if (requestedNetwork && !getActiveNetworkSet().has(requestedNetwork)) {
     throw Object.assign(new Error('Network is not active in current mode'), { statusCode: 402 });
   }
-  const source: CreditLotSource = rawSource;
-  const hasWalletToken =
-    typeof req.headers['x-wallet-auth-token'] === 'string' && req.headers['x-wallet-auth-token'].trim().length > 0;
-  const identity = source === 'promo' || hasWalletToken ? await authenticate(req) : await resolveCreditOwner(req);
+  const source: CreditLotSource = 'promo';
+  const identity = await authenticate(req);
   const store = creditStore();
 
   const supplied = req.body as any;
@@ -225,7 +227,6 @@ export async function admitCredits(
     }
   }
 
-  let config: SessionPaymentConfig | null;
   if (options?.metered) {
     const { getSongById } = await import('../databases/songs.js');
     const song = await getSongById((req.params as any).id);
@@ -235,30 +236,19 @@ export async function admitCredits(
       reply.header('x-creator-exempt', 'true');
       return;
     }
-    if (source === 'promo') {
-      throw Object.assign(
-        new Error("Promo credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!"),
-        { statusCode: 402 },
-      );
-    }
-    const rate = Math.round(song.stream_price * 1000000);
-    const durationSec = song.duration && song.duration > 0 ? song.duration : 180;
-    const durationMs = Math.ceil(durationSec * 1000);
-    if (!Number.isSafeInteger(rate) || rate < 0 || !Number.isSafeInteger(durationMs) || durationMs <= 0) {
-      throw new Error('Streaming price or duration unavailable');
-    }
-    const maximum = (BigInt(rate) * BigInt(durationMs) + 59999n) / 60000n;
-    if (!maximum) return;
-    config = { amountWei: String(maximum), priceUsd: Number(maximum) / 1000000, action: 'stream-playback', creatorAddress: song.creator };
-  } else {
-    config = typeof resolver === 'function' ? await resolver(req) : resolver;
+    throw Object.assign(
+      new Error("Welcome credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!"),
+      { statusCode: 402 },
+    );
   }
+
+  const config = typeof resolver === 'function' ? await resolver(req) : resolver;
   if (!config) return;
 
   const key = req.headers['x-idempotency-key'];
   const holdId = typeof key === 'string' && key.length <= 80 ? `crd:${identity.owner.slice(0, 18)}:${key}` : `crd:${randomUUID()}`;
   const hold = await store.reserve(identity.owner, source, holdId, BigInt(config.amountWei), req.url.split('?')[0], config.creatorAddress);
-  if (hold.context && !options?.metered) {
+  if (hold.context) {
     throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
   }
   const billing: Billing = {
@@ -269,98 +259,9 @@ export async function admitCredits(
     action: config.action,
   };
   (req as any).creditBilling = billing;
-  (req as any).creditMetered = Boolean(options?.metered);
   (req as any).paymentIntentId = hold.id;
-  if (options?.metered && !hold.context) {
-    try {
-      const song = (req as any).song;
-      const durationSec = song.duration && song.duration > 0 ? song.duration : 180;
-      const durationMs = Math.ceil(durationSec * 1000);
-      const streamNetwork: string | undefined = requestedNetwork || song[getNetworkMode()] || undefined;
-      let composePaymentIntentId: string | undefined;
-      let composeToken: string | undefined;
-      let composeUserAddress: string | undefined;
-      if (process.env.COMPOSE_API_URL && streamNetwork) {
-        const { prepareStreamPaymentIntent, PaymentError } = await import('../broker/payment.js');
-        let composeSession = await resolveCardComposeSession(streamNetwork, identity.userAddress, config.amountWei);
-        if (composeSession?.token) {
-          const payerAddr = composeSession.userAddress;
-          const paymentSignature = await buildBatchSettlementSignature(identity.owner, payerAddr, streamNetwork, hold.id);
-          try {
-            composePaymentIntentId = await prepareStreamPaymentIntent({
-              token: composeSession.token,
-              paymentSignature,
-              holdOwner: identity.owner,
-              holdId: hold.id,
-              network: streamNetwork,
-              userAddress: payerAddr,
-              maxAmountWei: config.amountWei,
-              songId: song.id,
-              creatorAddress: song.creator,
-              streamPriceUsd: song.stream_price,
-              durationMs,
-              idempotencyKey: hold.id,
-            });
-            composeToken = composeSession.token;
-            composeUserAddress = payerAddr;
-          } catch (prepErr) {
-            if (prepErr instanceof PaymentError && (prepErr.statusCode === 401 || prepErr.statusCode === 402)) {
-              invalidateCardComposeSession(streamNetwork, identity.userAddress);
-              composeSession = await resolveCardComposeSession(streamNetwork, identity.userAddress, config.amountWei, true);
-              if (composeSession?.token) {
-                composePaymentIntentId = await prepareStreamPaymentIntent({
-                  token: composeSession.token,
-                  paymentSignature,
-                  holdOwner: identity.owner,
-                  holdId: hold.id,
-                  network: streamNetwork,
-                  userAddress: composeSession.userAddress,
-                  maxAmountWei: config.amountWei,
-                  songId: song.id,
-                  creatorAddress: song.creator,
-                  streamPriceUsd: song.stream_price,
-                  durationMs,
-                  idempotencyKey: `${hold.id}:retry`,
-                }).catch(() => undefined);
-                if (composePaymentIntentId) {
-                  composeToken = composeSession.token;
-                  composeUserAddress = composeSession.userAddress;
-                }
-              }
-            } else {
-              throw prepErr;
-            }
-          }
-        }
-      }
-      await store.tx(c =>
-        c.query(
-          'UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2 AND context IS NULL',
-          [
-            store.environment,
-            hold.id,
-            JSON.stringify({
-              kind: 'stream',
-              version: 1,
-              songId: song.id,
-              userAddress: identity.userAddress,
-              ...(streamNetwork ? { network: streamNetwork } : {}),
-              ...(composePaymentIntentId ? { paymentIntentId: composePaymentIntentId } : {}),
-              ...(composeToken ? { composeToken } : {}),
-              ...(composeUserAddress ? { composeUserAddress } : {}),
-              rate: String(Math.round(song.stream_price * 1000000)),
-              durationMs,
-              startedAt: Date.now(),
-            }),
-          ],
-        ),
-      );
-    } catch (err) {
-      await store.release(identity.owner, hold.id).catch(() => {});
-      throw err;
-    }
-  }
   reply.header('x-credit-hold-id', hold.id);
+  reply.header('x-credit-charged-atomics', config.amountWei);
 }
 
 export async function checkpointCredits(req: FastifyRequest) {
