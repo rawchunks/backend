@@ -618,168 +618,149 @@ export class PayPal {
     }
     return { paymentId, txHash: sendData.signature };
   }
-  private async coinflowCheckout(op: any, captureId: string, payerEmail?: string, markCompleted = true) {
-    if (typeof op.context?.coinflowPaymentId === 'string' && op.context.coinflowPaymentId) {
+
+  private async coinflowCheckout(op: any, captureId: string, payerEmail?: string) {
+    if (typeof op.context?.coinflowPaymentId === 'string' && op.context.coinflowPaymentId && op.status === 'completed') {
       return {
         operationId: op.id,
-        status: markCompleted ? 'completed' : op.status,
+        status: 'completed',
         orderId: op.order_id,
         captureId,
         coinflowPaymentId: op.context.coinflowPaymentId,
+        ...(typeof op.context?.txHash === 'string' ? { txHash: op.context.txHash } : {}),
+        network: op.context?.network,
+        walletAddress: op.context?.walletAddress,
+        deliveredAtomics: String(op.amount),
       };
     }
     const apiKey = process.env.COINFLOW_SANDBOX_API_KEY;
     if (!apiKey) throw fail('Coinflow Sandbox configuration unavailable', 503);
-    const coinflowBase = 'https://api-sandbox.coinflow.cash';
-    const rawWallet = typeof (op.context?.walletAddress || op.owner) === 'string' ? String(op.context?.walletAddress || op.owner).trim() : '';
-    const blockchain =
-      op.context?.blockchain ||
-      blockchainForNetwork(op.context?.network) ||
-      (rawWallet.startsWith('0x') ? 'base' : 'solana');
-    const walletAddress =
-      blockchain === 'solana'
-        ? (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(rawWallet)
-            ? rawWallet
-            : process.env.SOLANA_TREASURY_WALLET || '139ckThCRxYDDFXgfRjH4TCiaTJETbb1UMLwACvWJ1fq')
-        : (/^0x[a-fA-F0-9]{40}$/.test(rawWallet)
-            ? rawWallet
-            : process.env.FACILITATOR_ETHEREUM_ADDRESS || process.env.TREASURY_WALLET || '0x742d35Cc6634C0532925a3b844Bc9e7595f5bE21');
-    if (!walletAddress) throw fail('Missing wallet address for Coinflow checkout', 400);
 
-    const sessionRes = await this.transport(`${coinflowBase}/api/auth/session-key`, {
-      method: 'GET',
-      headers: {
-        Authorization: apiKey,
-        'x-coinflow-auth-wallet': walletAddress,
-        'x-coinflow-auth-blockchain': blockchain,
-      },
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!sessionRes.ok) throw fail(`Coinflow session-key request failed (${sessionRes.status})`);
-    const { key: sessionKey } = (await sessionRes.json()) as { key?: string };
-    if (typeof sessionKey !== 'string' || !sessionKey) throw fail('Invalid Coinflow session-key response');
-
-    const btRes = await this.transport('https://api.test.basistheory.com/tokens', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'BT-API-KEY': process.env.BASISTHEORY_TEST_API_KEY || 'key_test_us_pub_9dHTSnq4U88b42p354zPqq',
-      },
-      body: JSON.stringify({
-        id: "{{ data.number | alias_card: 'true', 'true' }}_bt",
-        type: 'card',
-        data: {
-          number: '4111111111111111',
-          cvc: '123',
-          expiration_month: 12,
-          expiration_year: 2028,
-        },
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!btRes.ok) throw fail(`BasisTheory card tokenization failed (${btRes.status})`);
-    const btData = (await btRes.json()) as { id?: string };
-    if (typeof btData.id !== 'string' || !btData.id) throw fail('Invalid BasisTheory token response');
-
-    const regRes = await this.transport(`${coinflowBase}/api/tokenize/register`, {
-      method: 'POST',
-      headers: {
-        Authorization: apiKey,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        token: btData.id,
-        provider: 'one',
-        merchantId: 'rawchunks',
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!regRes.ok) throw fail(`Coinflow token registration failed (${regRes.status})`);
-    const regData = (await regRes.json()) as { token?: string };
-    if (typeof regData.token !== 'string' || !regData.token) throw fail('Invalid Coinflow token registration response');
-
+    const network = typeof op.context?.network === 'string' ? op.context.network.trim() : '';
+    const blockchain = blockchainForNetwork(network);
+    if (!network || !blockchain) {
+      throw fail(`Unsupported network for Coinflow checkout: ${network || 'missing'}`, 400);
+    }
+    const walletAddress = assertWalletForBlockchain(blockchain, op.context?.walletAddress || op.owner);
     const cents = Number(op.context?.cents) || Math.max(1, Math.round(Number(op.amount) / 10000));
     const email = (payerEmail || process.env.PAYPAL_CREATOR_EMAIL || 'sb-1llge53425539@personal.example.com').toLowerCase();
-    const checkoutRes = await this.transport(`${coinflowBase}/api/checkout/card/rawchunks`, {
-      method: 'POST',
-      headers: {
-        Authorization: apiKey,
-        'x-coinflow-auth-session-key': sessionKey,
-        'x-coinflow-auth-wallet': walletAddress,
-        'x-coinflow-auth-blockchain': blockchain,
-        'x-device-id': `dev-${op.id}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        subtotal: { cents, currency: 'USD' },
-        settlementType: 'Credits',
-        email,
-        chargebackProtectionData: [
-          {
-            productName: op.kind === 'license' ? 'Rawchunks Song License' : 'Rawchunks Credits',
-            productType: op.kind === 'license' ? 'inGameProduct' : 'topUp',
-            quantity: 1,
-          },
-        ],
-        card: {
-          cardToken: regData.token,
-          email,
-          firstName: 'Rawchunks',
-          lastName: 'User',
-          address1: '123 Main St',
-          city: 'New York',
-          state: 'NY',
-          zip: '10001',
-          country: 'US',
-          expYear: '28',
-          expMonth: '12',
-          saveCard: false,
-        },
-        webhookInfo: {
-          operationId: op.id,
-          ...(op.context?.songId ? { songId: op.context.songId } : {}),
-          ...(op.context?.chainSongId ? { chainSongId: op.context.chainSongId } : {}),
-          ...(op.context?.packId ? { packId: op.context.packId } : {}),
-          network: op.context?.network,
-          paypalOrderId: op.order_id,
-          paypalCaptureId: captureId,
-        },
-      }),
-      signal: AbortSignal.timeout(25000),
-    });
-    if (!checkoutRes.ok) {
-      const errBody = await checkoutRes.json().catch(() => ({})) as any;
-      throw fail(`Coinflow card checkout failed (${checkoutRes.status})${errBody?.details ? `: ${JSON.stringify(errBody.details)}` : ''}`);
-    }
-    const { paymentId } = (await checkoutRes.json()) as { paymentId?: string };
-    if (typeof paymentId !== 'string' || !paymentId) throw fail('Coinflow returned no paymentId');
+    const cardToken = await this.tokenizeSandboxCard(apiKey);
 
-    await this.store.tx(c =>
-      markCompleted
-        ? c.query(
-            "UPDATE credit_operations SET status='completed',capture_id=$3,context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2",
-            [
-              this.store.environment,
-              op.id,
-              captureId,
-              JSON.stringify({ coinflowPaymentId: paymentId, coinflowBlockchain: blockchain }),
-            ],
-          )
-        : c.query(
-            'UPDATE credit_operations SET context=context||$3::jsonb,updated_at=now() WHERE environment=$1 AND id=$2',
-            [
-              this.store.environment,
-              op.id,
-              JSON.stringify({ coinflowPaymentId: paymentId, coinflowBlockchain: blockchain }),
-            ],
-          ),
-    );
+    let paymentId: string;
+    let txHash: string | undefined;
+
+    if (blockchain === 'solana') {
+      const delivered = await this.deliverSolanaUsdc({
+        apiKey,
+        op,
+        captureId,
+        userWallet: walletAddress,
+        network,
+        cents,
+        email,
+        cardToken,
+      });
+      paymentId = delivered.paymentId;
+      txHash = delivered.txHash;
+    } else {
+      await this.ensureCoinflowWhitelist(apiKey, 'base', walletAddress);
+      const sessionKey = await this.getCoinflowSessionKey(apiKey, walletAddress, 'base');
+      const checkoutRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/checkout/card/${COINFLOW_MERCHANT_ID}`, {
+        method: 'POST',
+        headers: {
+          Authorization: apiKey,
+          'x-coinflow-auth-session-key': sessionKey,
+          'x-coinflow-auth-wallet': walletAddress,
+          'x-coinflow-auth-blockchain': 'base',
+          'x-device-id': `dev-${op.id}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          subtotal: { cents, currency: 'USD' },
+          transactionData: {
+            type: 'token',
+            destination: walletAddress,
+            waitForHash: true,
+          },
+          email,
+          chargebackProtectionData: [
+            {
+              productName: op.kind === 'license' ? 'Rawchunks Song License' : 'Rawchunks USDC Top-Up',
+              productType: op.kind === 'license' ? 'inGameProduct' : 'topUp',
+              quantity: 1,
+            },
+          ],
+          card: {
+            cardToken,
+            email,
+            firstName: 'Rawchunks',
+            lastName: 'User',
+            address1: '123 Main St',
+            city: 'New York',
+            state: 'NY',
+            zip: '10001',
+            country: 'US',
+            expYear: '28',
+            expMonth: '12',
+            saveCard: false,
+          },
+          webhookInfo: {
+            operationId: op.id,
+            ...(op.context?.songId ? { songId: op.context.songId } : {}),
+            ...(op.context?.chainSongId ? { chainSongId: op.context.chainSongId } : {}),
+            ...(op.context?.packId ? { packId: op.context.packId } : {}),
+            network,
+            recipientWallet: walletAddress,
+            paypalOrderId: op.order_id,
+            paypalCaptureId: captureId,
+          },
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (!checkoutRes.ok) {
+        const errBody = (await checkoutRes.json().catch(() => ({}))) as any;
+        throw fail(`Coinflow card checkout failed (${checkoutRes.status})${errBody?.details ? `: ${JSON.stringify(errBody.details)}` : ''}`);
+      }
+      const cfBody = (await checkoutRes.json()) as { paymentId?: string; hash?: string; signature?: string };
+      if (typeof cfBody.paymentId !== 'string' || !cfBody.paymentId) throw fail('Coinflow returned no paymentId');
+      paymentId = cfBody.paymentId;
+      txHash =
+        typeof cfBody.hash === 'string' && cfBody.hash
+          ? cfBody.hash
+          : typeof cfBody.signature === 'string' && cfBody.signature
+            ? cfBody.signature
+            : undefined;
+      if (!txHash) {
+        const paymentRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/merchant/payments/${encodeURIComponent(paymentId)}`, {
+          method: 'GET',
+          headers: { Authorization: apiKey },
+          signal: AbortSignal.timeout(10000),
+        }).catch(() => null);
+        if (paymentRes?.ok) {
+          const paymentData = (await paymentRes.json().catch(() => null)) as { signature?: string; hash?: string } | null;
+          if (typeof paymentData?.signature === 'string' && paymentData.signature) txHash = paymentData.signature;
+          else if (typeof paymentData?.hash === 'string' && paymentData.hash) txHash = paymentData.hash;
+        }
+      }
+    }
+
+    await this.store.completeOperation(op.owner, op.id, captureId, {
+      coinflowPaymentId: paymentId,
+      coinflowBlockchain: blockchain,
+      ...(txHash ? { txHash } : {}),
+      deliveredAtomics: String(op.amount),
+    });
+
     return {
       operationId: op.id,
-      status: markCompleted ? 'completed' : op.status,
+      status: 'completed',
       orderId: op.order_id,
       captureId,
       coinflowPaymentId: paymentId,
+      ...(txHash ? { txHash } : {}),
+      network,
+      walletAddress,
+      deliveredAtomics: String(op.amount),
     };
   }
   async capture(
