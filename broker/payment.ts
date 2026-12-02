@@ -851,6 +851,107 @@ export async function settleTaskPayment(
   return outcome;
 }
 
+export async function registerDirectorPayment(request: FastifyRequest, songId: string, jobId: string): Promise<void> {
+  const sessionPayment = (request as any).sessionPayment as SessionPaymentState | undefined;
+  if (!sessionPayment || sessionPayment.finalized) return;
+  const id = directorPaymentKey(songId, jobId);
+  const now = Date.now();
+  const entry: DirectorPayment = {
+    kind: 'director',
+    id,
+    songId,
+    jobId,
+    paymentIntentId: sessionPayment.paymentIntentId,
+    token: sessionPayment.token,
+    network: sessionPayment.network,
+    account: sessionPayment.userAddress,
+    amountWei: sessionPayment.amountWei,
+    deliveredWei: '0',
+    action: sessionPayment.action,
+    resource: sessionPayment.resource,
+    payTo: sessionPayment.payTo,
+    creatorAddress: sessionPayment.creatorAddress,
+    registeredAt: now,
+    updatedAt: now,
+  };
+  await withJobLock(id, async (lease) => {
+    await valkey.sadd(recoverySet, id);
+    await lease.save(id, entry);
+  }).catch(() => {});
+}
+
+export async function updateDirectorPayment(songId: string, jobId: string, deliveredWei: string): Promise<void> {
+  const id = directorPaymentKey(songId, jobId);
+  await withJobLock(id, async (lease) => {
+    const current = await getTaskContext<DirectorPayment>(id);
+    if (!current || current.kind !== 'director') return;
+    current.deliveredWei = clampFinalAmountWei(current.amountWei, deliveredWei).toString();
+    current.updatedAt = Date.now();
+    await lease.save(id, current);
+  }).catch(() => {});
+}
+
+export async function clearDirectorPayment(songId: string, jobId: string): Promise<void> {
+  const id = directorPaymentKey(songId, jobId);
+  await withJobLock(id, async () => {
+    await valkey.del(`context:${id}`).catch(() => {});
+    await valkey.srem(recoverySet, id).catch(() => {});
+  }).catch(async () => {
+    await valkey.del(`context:${id}`).catch(() => {});
+    await valkey.srem(recoverySet, id).catch(() => {});
+  });
+}
+
+export async function finalizeDirectorPayment(
+  request: FastifyRequest,
+  songId: string,
+  jobId: string,
+  succeeded: boolean,
+  options?: { finalAmountWei?: string; reason?: string },
+): Promise<PaymentSettlementResult | null> {
+  const id = directorPaymentKey(songId, jobId);
+  return withJobLock(id, async () => {
+    const payment = await finalizePayment(request, succeeded, options);
+    await valkey.del(`context:${id}`).catch(() => {});
+    await valkey.srem(recoverySet, id).catch(() => {});
+    return payment;
+  }).catch(async () => {
+    const payment = await finalizePayment(request, succeeded, options);
+    await valkey.del(`context:${id}`).catch(() => {});
+    await valkey.srem(recoverySet, id).catch(() => {});
+    return payment;
+  });
+}
+
+export function installPaymentLifecycle(app: FastifyInstance): void {
+  app.addHook('onSend', async (request, reply, payload) => {
+    const state = (request as any).sessionPayment as SessionPaymentState | undefined;
+    if (!state || state.finalized) return payload;
+    if (reply.statusCode >= 400) {
+      state.finalized = true;
+      const aborted = await abortPreparedPayment(state, `Handler returned status ${reply.statusCode}`);
+      if (aborted) {
+        applyExposedHeaders(reply, aborted.headers);
+      }
+      return payload;
+    }
+    if (state.deferred) return payload;
+    state.finalized = true;
+    const settled = await settlePreparedPayment(state);
+    if (settled) {
+      applyExposedHeaders(reply, settled.headers);
+    }
+    return payload;
+  });
+
+  app.addHook('onError', async (request, _reply, error) => {
+    const state = (request as any).sessionPayment as SessionPaymentState | undefined;
+    if (!state || state.finalized) return;
+    state.finalized = true;
+    await abortPreparedPayment(state, error?.message || 'Handler threw an unhandled error');
+  });
+}
+
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
   try {
