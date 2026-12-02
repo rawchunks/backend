@@ -423,6 +423,201 @@ export class PayPal {
     if (typeof regData.token !== 'string' || !regData.token) throw fail('Invalid Coinflow token registration response');
     return regData.token;
   }
+
+  private async fetchSolanaLatestBlockhash(rpcUrl: string): Promise<{ blockhash: string; lastValidBlockHeight: bigint }> {
+    const res = await this.transport(rpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getLatestBlockhash',
+        params: [{ commitment: 'confirmed' }],
+      }),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw fail(`Solana RPC getLatestBlockhash failed (${res.status})`);
+    const data = (await res.json()) as any;
+    const val = data?.result?.value;
+    if (!val?.blockhash || val?.lastValidBlockHeight === undefined) {
+      throw fail('Invalid Solana getLatestBlockhash response');
+    }
+    return { blockhash: String(val.blockhash), lastValidBlockHeight: BigInt(val.lastValidBlockHeight) };
+  }
+
+  private async deliverSolanaUsdc(params: {
+    apiKey: string;
+    op: any;
+    captureId: string;
+    userWallet: string;
+    network: string;
+    cents: number;
+    email: string;
+    cardToken: string;
+  }): Promise<{ paymentId: string; txHash: string }> {
+    const chain = await getFacilitatorChain(params.network);
+    const usdcMint = svmAddress(chain.assetAddress);
+    const decimals = chain.decimals || 6;
+    const userPubkey = svmAddress(params.userWallet);
+    const userUsdcAta = await deriveAssociatedTokenAddress(userPubkey, usdcMint);
+
+    await this.ensureCoinflowWhitelist(params.apiKey, 'solana', userUsdcAta);
+
+    const relaySigner = await generateKeyPairSigner();
+    const relayPubkey = relaySigner.address;
+    const relayUsdcAta = await deriveAssociatedTokenAddress(relayPubkey, usdcMint);
+    const sessionKey = await this.getCoinflowSessionKey(params.apiKey, relayPubkey, 'solana');
+
+    const checkoutRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/checkout/card/${COINFLOW_MERCHANT_ID}`, {
+      method: 'POST',
+      headers: {
+        Authorization: params.apiKey,
+        'x-coinflow-auth-session-key': sessionKey,
+        'x-coinflow-auth-wallet': relayPubkey,
+        'x-coinflow-auth-blockchain': 'solana',
+        'x-device-id': `dev-${params.op.id}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        subtotal: { cents: params.cents, currency: 'USD' },
+        settlementType: 'Credits',
+        rent: { lamports: SOLANA_ATA_RENT_LAMPORTS },
+        email: params.email,
+        chargebackProtectionData: [
+          {
+            productName: params.op.kind === 'license' ? 'Rawchunks Song License' : 'Rawchunks USDC Top-Up',
+            productType: params.op.kind === 'license' ? 'inGameProduct' : 'topUp',
+            quantity: 1,
+          },
+        ],
+        card: {
+          cardToken: params.cardToken,
+          email: params.email,
+          firstName: 'Rawchunks',
+          lastName: 'User',
+          address1: '123 Main St',
+          city: 'New York',
+          state: 'NY',
+          zip: '10001',
+          country: 'US',
+          expYear: '28',
+          expMonth: '12',
+          saveCard: false,
+        },
+        webhookInfo: {
+          operationId: params.op.id,
+          ...(params.op.context?.songId ? { songId: params.op.context.songId } : {}),
+          ...(params.op.context?.chainSongId ? { chainSongId: params.op.context.chainSongId } : {}),
+          ...(params.op.context?.packId ? { packId: params.op.context.packId } : {}),
+          network: params.network,
+          recipientWallet: params.userWallet,
+          paypalOrderId: params.op.order_id,
+          paypalCaptureId: params.captureId,
+        },
+      }),
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!checkoutRes.ok) {
+      const errBody = (await checkoutRes.json().catch(() => ({}))) as any;
+      throw fail(`Coinflow Solana checkout failed (${checkoutRes.status})${errBody?.details ? `: ${JSON.stringify(errBody.details)}` : ''}`);
+    }
+    const { paymentId } = (await checkoutRes.json()) as { paymentId?: string };
+    if (typeof paymentId !== 'string' || !paymentId) throw fail('Coinflow returned no paymentId');
+
+    const latestBlockhash = await this.fetchSolanaLatestBlockhash(chain.rpcUrl);
+    const amountAtomics = BigInt(params.op.amount);
+    const message = pipe(
+      createTransactionMessage({ version: 'legacy' }),
+      (m) => setTransactionMessageFeePayer(relayPubkey, m),
+      (m) => setTransactionMessageLifetimeUsingBlockhash(latestBlockhash as any, m),
+      (m) =>
+        appendTransactionMessageInstruction(
+          buildCreateAtaIdempotentInstruction({
+            payer: relayPubkey,
+            ata: userUsdcAta,
+            owner: userPubkey,
+            mint: usdcMint,
+          }),
+          m,
+        ),
+      (m) =>
+        appendTransactionMessageInstruction(
+          buildSplTransferCheckedInstruction({
+            source: relayUsdcAta,
+            mint: usdcMint,
+            destination: userUsdcAta,
+            authority: relayPubkey,
+            amount: amountAtomics,
+            decimals,
+          }),
+          m,
+        ),
+    );
+    const compiled = compileTransaction(message);
+    const wireBytes = new Uint8Array(getTransactionEncoder().encode(compiled));
+    const base58Tx = getBase58Decoder().decode(wireBytes);
+
+    let wrappedBase58: string | undefined;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const redeemRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/redeem`, {
+        method: 'POST',
+        headers: {
+          Authorization: params.apiKey,
+          'x-coinflow-auth-session-key': sessionKey,
+          'x-coinflow-auth-wallet': relayPubkey,
+          'x-coinflow-auth-blockchain': 'solana',
+          'x-device-id': `dev-${params.op.id}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          merchantId: COINFLOW_MERCHANT_ID,
+          subtotal: { cents: params.cents, currency: 'USD' },
+          transaction: base58Tx,
+          rent: { lamports: SOLANA_ATA_RENT_LAMPORTS },
+        }),
+        signal: AbortSignal.timeout(25000),
+      });
+      if (redeemRes.status === 412 && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+      if (!redeemRes.ok) {
+        const errBody = (await redeemRes.json().catch(() => ({}))) as any;
+        throw fail(`Coinflow Solana redeem failed (${redeemRes.status})${errBody?.details ? `: ${JSON.stringify(errBody.details)}` : ''}`);
+      }
+      const redeemData = (await redeemRes.json()) as { transaction?: string };
+      if (typeof redeemData.transaction !== 'string' || !redeemData.transaction) {
+        throw fail('Coinflow Solana redeem returned no transaction');
+      }
+      wrappedBase58 = redeemData.transaction;
+      break;
+    }
+    if (!wrappedBase58) throw fail('Coinflow Solana redeem timed out waiting for credits');
+
+    const decodedWrapped = getTransactionDecoder().decode(getBase58Encoder().encode(wrappedBase58));
+    const signedTx = await partiallySignTransaction([relaySigner.keyPair], decodedWrapped);
+    const signedBase58 = getBase58Decoder().decode(new Uint8Array(getTransactionEncoder().encode(signedTx)));
+
+    const sendRes = await this.transport(`${COINFLOW_SANDBOX_BASE}/api/utils/send-coinflow-tx`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        merchantId: COINFLOW_MERCHANT_ID,
+        signedTransaction: signedBase58,
+        confirm: true,
+      }),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!sendRes.ok) {
+      const errBody = (await sendRes.json().catch(() => ({}))) as any;
+      throw fail(`Coinflow Solana broadcast failed (${sendRes.status})${errBody?.details ? `: ${JSON.stringify(errBody.details)}` : ''}`);
+    }
+    const sendData = (await sendRes.json()) as { signature?: string };
+    if (typeof sendData.signature !== 'string' || !sendData.signature) {
+      throw fail('Coinflow Solana broadcast returned no signature');
+    }
+    return { paymentId, txHash: sendData.signature };
+  }
   private async coinflowCheckout(op: any, captureId: string, payerEmail?: string, markCompleted = true) {
     if (typeof op.context?.coinflowPaymentId === 'string' && op.context.coinflowPaymentId) {
       return {
