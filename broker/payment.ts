@@ -136,9 +136,6 @@ export interface SessionPaymentOptions {
   metered?: boolean;
 }
 
-// In-memory cache to track local budget increments during burst/concurrent requests (zero latency)
-const localBudgetCache = new Map<string, { used: number; expiresAt: number }>();
-
 const revokedSessionTokens = new Map<string, number>();
 
 function isRevokedToken(token: string): boolean {
@@ -155,19 +152,6 @@ function isRevokedToken(token: string): boolean {
 function revokeToken(token: string): void {
   const hash = createHash('sha256').update(token).digest('hex');
   revokedSessionTokens.set(hash, Date.now() + 30 * 60 * 1000);
-}
-
-function getTrackedBudgetUsed(keyId: string, initialUsed: number): number {
-  const now = Date.now();
-  const cached = localBudgetCache.get(keyId);
-  if (cached && cached.expiresAt > now) {
-    return Math.max(cached.used, initialUsed);
-  }
-  return initialUsed;
-}
-
-function trackBudgetUsed(keyId: string, newUsed: number): void {
-  localBudgetCache.set(keyId, { used: newUsed, expiresAt: Date.now() + 30 * 60 * 1000 });
 }
 
 export function extractSessionToken(req: FastifyRequest): string | null {
@@ -257,107 +241,6 @@ export function getComposeApiUrl(): string {
     throw new Error('COMPOSE_API_URL is required and must be configured');
   }
   return url.replace(/\/+$/, '');
-}
-
-export async function settleSessionPaymentAsync(params: {
-  token: string;
-  paymentSignature?: string;
-  network: string;
-  userAddress: string;
-  amountWei: string;
-  action: string;
-  resource: string;
-  method: string;
-  payTo?: string;
-  creatorAddress?: string;
-}): Promise<void> {
-  try {
-    const composeUrl = getComposeApiUrl();
-    const payTo = params.payTo || getPlatformTreasury(params.network);
-
-    const headers: Record<string, string> = {
-      'Authorization': `Bearer ${params.token}`,
-      'Content-Type': 'application/json',
-      'x-network-id': params.network,
-      'x-session-user-address': params.userAddress,
-      ...(params.paymentSignature ? { 'PAYMENT-SIGNATURE': params.paymentSignature } : {}),
-    };
-
-    const totalWei = BigInt(params.amountWei);
-    const creatorAddress = params.creatorAddress;
-    const treasuryAddress = payTo;
-    const creatorShareWei = creatorAddress ? ((totalWei * 8000n) / 10000n).toString() : '0';
-    const treasuryFeeWei = creatorAddress ? (totalWei - BigInt(creatorShareWei)).toString() : totalWei.toString();
-
-    const prepareBody: Record<string, unknown> = {
-      maxAmountWei: params.amountWei,
-      service: 'rawchunks',
-      action: params.action,
-      resource: params.resource,
-      method: params.method,
-      payTo,
-      royalties: {
-        creator: creatorAddress,
-        treasury: treasuryAddress,
-      },
-    };
-
-    if (creatorAddress) {
-      prepareBody.creatorAddress = creatorAddress;
-    }
-
-    const prepareRes = await fetch(`${composeUrl}/api/payments/prepare`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(prepareBody),
-    });
-
-    if (!prepareRes.ok) {
-      if (prepareRes.status === 401 || prepareRes.status === 403) revokeToken(params.token);
-      const errText = await prepareRes.text().catch(() => '');
-      console.warn(`[Payment] Async prepare failed (${prepareRes.status}):`, errText);
-      return;
-    }
-
-    const prepareData = (await prepareRes.json()) as { paymentIntentId?: string };
-    if (!prepareData.paymentIntentId) {
-      console.warn('[Payment] Async prepare did not return paymentIntentId:', prepareData);
-      return;
-    }
-
-    const settleBody: Record<string, unknown> = {
-      paymentIntentId: prepareData.paymentIntentId,
-      finalAmountWei: params.amountWei,
-      executeImmediately: true,
-      royalties: {
-        creator: creatorAddress,
-        treasury: treasuryAddress,
-      },
-    };
-
-    if (creatorAddress) {
-      settleBody.providerAmountWei = creatorShareWei;
-      settleBody.platformFeeWei = treasuryFeeWei;
-    }
-
-    const settleRes = await fetch(`${composeUrl}/api/payments/settle`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(settleBody),
-    });
-
-    if (!settleRes.ok) {
-      const errText = await settleRes.text().catch(() => '');
-      console.warn(`[Payment] Async settle failed (${settleRes.status}):`, errText);
-      return;
-    }
-
-    const settleData = (await settleRes.json()) as { status?: string; txHash?: string };
-    console.log(`[Payment] Settled intent ${prepareData.paymentIntentId} on-chain: status=${settleData.status}, txHash=${settleData.txHash}`);
-  } catch (err: any) {
-    // Non-blocking background log
-    console.warn('[Payment] Async settlement error:', err?.message || err);
-  }
 }
 
 type PaymentBody = Record<string, unknown>;
@@ -1358,11 +1241,12 @@ function extractX402SignatureNetwork(raw: unknown): string | null | 'malformed' 
   try {
     const decoded = JSON.parse(Buffer.from(raw.trim(), 'base64').toString('utf8')) as Record<string, any>;
     if (!decoded || typeof decoded !== 'object') return 'malformed';
-    const net = typeof decoded.network === 'string' && decoded.network
-      ? decoded.network
-      : typeof decoded.accepted?.network === 'string' && decoded.accepted.network
-        ? decoded.accepted.network
-        : null;
+    const net =
+      typeof decoded.network === 'string' && decoded.network
+        ? decoded.network
+        : typeof decoded.accepted?.network === 'string' && decoded.accepted.network
+          ? decoded.accepted.network
+          : null;
     return net || 'malformed';
   } catch {
     return 'malformed';
@@ -1371,15 +1255,28 @@ function extractX402SignatureNetwork(raw: unknown): string | null | 'malformed' 
 
 export function requireSessionPayment(
   configOrResolver: SessionPaymentConfig | SessionPaymentResolver,
-  options?: SessionPaymentOptions
+  options?: SessionPaymentOptions,
 ) {
   return async function sessionPaymentPreHandler(request: FastifyRequest, reply: FastifyReply) {
-    const activeNetworks = getActiveNetworkSet();
+    const token = extractSessionToken(request);
     const rawHeaderNetwork = typeof request.headers['x-network-id'] === 'string' ? request.headers['x-network-id'].trim() : '';
+    const rawPaymentSig = request.headers['payment-signature'] ?? request.headers['x-payment'];
+    const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
+    if (
+      isTestMode &&
+      !request.headers['x-test-require-session'] &&
+      !token &&
+      !rawHeaderNetwork &&
+      rawPaymentSig === undefined &&
+      !request.headers['x-credit-source']
+    ) {
+      return;
+    }
+
+    const activeNetworks = getActiveNetworkSet();
     if (rawHeaderNetwork && !activeNetworks.has(rawHeaderNetwork)) {
       return reply.status(402).send({ error: 'Network is not active in current mode', code: 'inactive_network' });
     }
-    const rawPaymentSig = request.headers['payment-signature'] ?? request.headers['x-payment'];
     if (rawPaymentSig !== undefined) {
       const sigNet = extractX402SignatureNetwork(rawPaymentSig);
       if (sigNet === 'malformed' || !sigNet || !activeNetworks.has(sigNet) || (rawHeaderNetwork && rawHeaderNetwork !== sigNet)) {
@@ -1404,11 +1301,7 @@ export function requireSessionPayment(
       return;
     }
 
-    const requiredAmount = Number(config.amountWei);
-    const token = extractSessionToken(request);
-
     if (!token) {
-      const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
       if (isTestMode && !request.headers['x-test-require-session']) {
         return;
       }
@@ -1435,7 +1328,7 @@ export function requireSessionPayment(
 
     const payload = parseComposeToken(token);
     if (!payload) {
-      return reply.status(401).send({ error: 'Invalid Compose session token' });
+      return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Invalid Compose session token' });
     }
 
     const now = Math.floor(Date.now() / 1000);
@@ -1448,24 +1341,6 @@ export function requireSessionPayment(
       return reply.status(401).header('x-session-invalid', 'true').send({ error: 'The Compose session belongs to another network' });
     }
 
-    const currentUsed = getTrackedBudgetUsed(payload.keyId, payload.budgetUsed || 0);
-    const remaining = (payload.budgetLimit || 0) - currentUsed;
-
-    if (!options?.metered && remaining < requiredAmount) {
-      return reply.status(402)
-        .header('x-session-budget-limit', String(payload.budgetLimit))
-        .header('x-session-budget-used', String(currentUsed))
-        .header('x-session-budget-remaining', String(Math.max(0, remaining)))
-        .header('access-control-expose-headers', 'PAYMENT-REQUIRED, x-session-budget-limit, x-session-budget-used, x-session-budget-remaining')
-        .send({
-          error: 'Insufficient session budget',
-          budgetLimit: payload.budgetLimit,
-          budgetUsed: currentUsed,
-          budgetRemaining: Math.max(0, remaining),
-          required: requiredAmount,
-        });
-    }
-
     const resolvedNetwork = payload.network || (request.headers['x-network-id'] as string);
     if (!resolvedNetwork) {
       return reply.status(400).send({ error: 'Session token or request is missing network specification' });
@@ -1474,9 +1349,15 @@ export function requireSessionPayment(
     if (options?.metered) {
       try {
         const intent = await prepareStreamPaymentIntent({
-          token, network: resolvedNetwork, userAddress: payload.sub, maxAmountWei: config.amountWei,
-          songId: (request.params as any)?.id || '', creatorAddress: config.creatorAddress || '', payTo: config.payTo,
-          streamPriceUsd: config.priceUsd, durationMs: config.durationMs,
+          token,
+          network: resolvedNetwork,
+          userAddress: payload.sub,
+          maxAmountWei: config.amountWei,
+          songId: (request.params as any)?.id || '',
+          creatorAddress: config.creatorAddress || '',
+          payTo: config.payTo,
+          streamPriceUsd: config.priceUsd,
+          durationMs: config.durationMs,
           idempotencyKey: typeof request.headers['x-idempotency-key'] === 'string' ? request.headers['x-idempotency-key'] : undefined,
         });
         request.headers['x-session-user-address'] = payload.sub;
@@ -1484,41 +1365,66 @@ export function requireSessionPayment(
         (request as any).paymentIntentId = intent;
       } catch (error) {
         if (!(error instanceof PaymentError)) throw error;
-        for (const [name, value] of Object.entries(error.headers)) reply.header(name, value);
-        reply.header('access-control-expose-headers', Object.keys(error.headers).join(', '));
+        if (error.statusCode === 401 || error.statusCode === 403) revokeToken(token);
+        applyExposedHeaders(reply, error.headers);
         return reply.status(error.statusCode).send(error.body);
       }
       return;
     }
 
-    // Update in-memory tracked budget
-    const newUsed = currentUsed + requiredAmount;
-    const newRemaining = Math.max(0, (payload.budgetLimit || 0) - newUsed);
-    trackBudgetUsed(payload.keyId, newUsed);
+    const payTo = config.payTo || getPlatformTreasury(resolvedNetwork);
+    const idempotencyKey =
+      typeof request.headers['x-idempotency-key'] === 'string' && request.headers['x-idempotency-key'].trim()
+        ? request.headers['x-idempotency-key'].trim()
+        : undefined;
+    const resource = request.url.split('?')[0];
+    const prepareBody: PaymentBody = {
+      maxAmountWei: config.amountWei,
+      service: 'rawchunks',
+      action: config.action,
+      resource,
+      method: request.method,
+      payTo,
+      royalties: {
+        creator: config.creatorAddress,
+        treasury: payTo,
+      },
+      ...(config.creatorAddress ? { creatorAddress: config.creatorAddress } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+    };
 
-    // Stamp response headers for frontend HUD
-    reply.header('x-session-budget-limit', String(payload.budgetLimit));
-    reply.header('x-session-budget-used', String(newUsed));
-    reply.header('x-session-budget-remaining', String(newRemaining));
-    reply.header('access-control-expose-headers', 'PAYMENT-REQUIRED, x-session-budget-limit, x-session-budget-used, x-session-budget-remaining');
-
-    // In-memory identity injection: satisfies readUser(request) with ZERO db latency
-    request.headers['x-session-user-address'] = payload.sub;
-    request.headers['x-network-id'] = resolvedNetwork;
-
-    // Schedule asynchronous settlement without adding request latency
-    setImmediate(() => {
-      void settleSessionPaymentAsync({
+    try {
+      const { result, headers } = await callComposePayment(
+        { token, userAddress: payload.sub, network: resolvedNetwork },
+        'prepare',
+        prepareBody,
+      );
+      if (typeof result.paymentIntentId !== 'string' || !result.paymentIntentId) {
+        applyExposedHeaders(reply, headers);
+        return reply.status(502).send({ error: 'Payment provider did not return a paymentIntentId' });
+      }
+      applyExposedHeaders(reply, headers);
+      request.headers['x-session-user-address'] = payload.sub;
+      request.headers['x-network-id'] = resolvedNetwork;
+      (request as any).paymentIntentId = result.paymentIntentId;
+      (request as any).sessionPayment = {
+        paymentIntentId: result.paymentIntentId,
         token,
-        network: resolvedNetwork,
         userAddress: payload.sub,
+        network: resolvedNetwork,
         amountWei: config.amountWei,
         action: config.action,
-        resource: request.url,
-        method: request.method,
-        payTo: config.payTo,
+        resource,
+        payTo,
         creatorAddress: config.creatorAddress,
-      });
-    });
+        deferred: false,
+        finalized: false,
+      } satisfies SessionPaymentState;
+    } catch (error) {
+      if (!(error instanceof PaymentError)) throw error;
+      if (error.statusCode === 401 || error.statusCode === 403) revokeToken(token);
+      applyExposedHeaders(reply, error.headers);
+      return reply.status(error.statusCode).send(error.body);
+    }
   };
 }
