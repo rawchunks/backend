@@ -682,6 +682,77 @@ async function settlePreparedPayment(
   }
 }
 
+async function abortPreparedPayment(
+  state: SessionPaymentState,
+  reason: string,
+): Promise<{ result: PaymentBody; headers: Record<string, string> } | null> {
+  try {
+    return await callComposePayment(
+      { token: state.token, userAddress: state.userAddress, network: state.network },
+      'abort',
+      { paymentIntentId: state.paymentIntentId, reason },
+    );
+  } catch (error) {
+    console.warn(
+      `[Payment] Abort failed for intent ${state.paymentIntentId}:`,
+      error instanceof PaymentError ? `${error.statusCode} ${JSON.stringify(error.body)}` : error,
+    );
+    return null;
+  }
+}
+
+export function deferPayment(request: FastifyRequest): void {
+  const sessionPayment = (request as any).sessionPayment as SessionPaymentState | undefined;
+  if (sessionPayment) sessionPayment.deferred = true;
+  if ((request as any).creditBilling) {
+    (request as any).creditDeferred = true;
+  }
+}
+
+export async function finalizePayment(
+  request: FastifyRequest,
+  succeeded: boolean,
+  options?: { finalAmountWei?: string; reason?: string },
+): Promise<PaymentSettlementResult | null> {
+  let outcome: PaymentSettlementResult | null = null;
+  const sessionPayment = (request as any).sessionPayment as SessionPaymentState | undefined;
+  if (sessionPayment && !sessionPayment.finalized) {
+    sessionPayment.finalized = true;
+    const effectiveWei = succeeded ? clampFinalAmountWei(sessionPayment.amountWei, options?.finalAmountWei) : 0n;
+    if (effectiveWei > 0n) {
+      const settled = await settlePreparedPayment(sessionPayment, effectiveWei.toString());
+      const txHash = typeof settled?.result.txHash === 'string' ? settled.result.txHash : undefined;
+      const budget = settled ? extractBudgetSnapshot(settled.headers) : undefined;
+      outcome = {
+        status: 'settled',
+        finalAmountWei: effectiveWei.toString(),
+        ...(txHash ? { txHash } : {}),
+        ...(budget ? { budget } : {}),
+      };
+    } else {
+      const aborted = await abortPreparedPayment(sessionPayment, options?.reason || 'Operation failed before completion');
+      const budget = aborted ? extractBudgetSnapshot(aborted.headers) : undefined;
+      outcome = {
+        status: 'aborted',
+        finalAmountWei: '0',
+        ...(budget ? { budget } : {}),
+      };
+    }
+  }
+  if ((request as any).creditBilling) {
+    const { finalizeCreditSettlement } = await import('../credits/billing.js');
+    await finalizeCreditSettlement(request, succeeded, options?.finalAmountWei);
+    if (!outcome) {
+      const effectiveWei = succeeded ? (options?.finalAmountWei !== undefined ? BigInt(options.finalAmountWei) : 1n) : 0n;
+      outcome = {
+        status: effectiveWei > 0n ? 'settled' : 'aborted',
+        finalAmountWei: succeeded ? (options?.finalAmountWei ?? '0') : '0',
+      };
+    }
+  }
+  return outcome;
+}
+
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
   try {
