@@ -182,7 +182,7 @@ export class Thirdweb {
     ) {
       throw fail('Idempotency key reused for a different package', 409);
     }
-    if (existing.status === 'credited' || existing.status === 'completed') {
+    if (existing.status === 'completed') {
       throw fail('Order has already been completed; start a new checkout', 409);
     }
     return {
@@ -252,7 +252,7 @@ export class Thirdweb {
     ) {
       throw fail('Idempotency key reused for a different license checkout', 409);
     }
-    if (existing.status === 'credited' || existing.status === 'completed') {
+    if (existing.status === 'completed') {
       throw fail('Order has already been completed; start a new checkout', 409);
     }
     return {
