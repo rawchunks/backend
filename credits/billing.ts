@@ -316,6 +316,31 @@ export async function finalizeCreditSettlement(
   }
 }
 
+export async function settleCreditHoldByTaskId(
+  taskId: string,
+  succeeded: boolean,
+  finalAmountWei?: string,
+): Promise<void> {
+  if (process.env.CREDITS_ENABLED !== 'true' || !taskId) return;
+  try {
+    const store = creditStore();
+    const row = await store.tx(async (c) =>
+      (await c.query(
+        "SELECT * FROM credit_holds WHERE environment=$1 AND credit_source='promo' AND NOT closed AND context->>'taskId'=$2 LIMIT 1",
+        [store.environment, taskId],
+      )).rows[0],
+    );
+    if (!row || !row.owner) return;
+    if (succeeded) {
+      await settleCreditHold({ owner: row.owner, hold: row.id }, finalAmountWei);
+    } else {
+      await store.release(row.owner, row.id);
+    }
+  } catch {
+    // Recoverable via recoverCreditServices
+  }
+}
+
 export async function checkpointCredits(req: FastifyRequest) {
   const hasWalletToken =
     typeof req.headers['x-wallet-auth-token'] === 'string' && req.headers['x-wallet-auth-token'].trim().length > 0;
