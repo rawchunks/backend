@@ -834,13 +834,42 @@ export class PayPal {
       return this.reconcileUnlocked(resolvedId!);
     });
   }
-  async reconcile(id: string): Promise<{ operationId: string; status: string; coinflowPaymentId?: string; orderId?: string; captureId?: string }> {
+
+  async reconcile(id: string): Promise<{
+    operationId: string;
+    status: string;
+    coinflowPaymentId?: string;
+    txHash?: string;
+    orderId?: string;
+    captureId?: string;
+    network?: string;
+    walletAddress?: string;
+    deliveredAtomics?: string;
+  }> {
+    return this.withOperationLock(id, () => this.reconcileUnlocked(id));
+  }
+
+  private async reconcileUnlocked(id: string): Promise<{
+    operationId: string;
+    status: string;
+    coinflowPaymentId?: string;
+    txHash?: string;
+    orderId?: string;
+    captureId?: string;
+    network?: string;
+    walletAddress?: string;
+    deliveredAtomics?: string;
+  }> {
     const op = await this.operation(id);
-    if (op.status === 'credited' || op.status === 'completed') {
+    if (op.status === 'completed') {
       return {
         operationId: id,
         status: op.status,
         ...(op.context?.coinflowPaymentId ? { coinflowPaymentId: op.context.coinflowPaymentId } : {}),
+        ...(op.context?.txHash ? { txHash: op.context.txHash } : {}),
+        ...(op.context?.network ? { network: op.context.network } : {}),
+        ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
+        deliveredAtomics: String(op.context?.deliveredAtomics || op.amount),
       };
     }
     if (!op.order_id) return this.createOrder(id);
@@ -857,33 +886,38 @@ export class PayPal {
       unit = await this.validateOrder(await this.operation(id), order);
     }
     if (order.status !== 'COMPLETED') return { operationId: id, status: order.status };
-    const capture = unit.payments?.captures?.[0], usd = this.expectedUsd(op);
-    if (unit.payments?.captures?.length !== 1 || capture?.status !== 'COMPLETED' || capture.amount?.currency_code !== 'USD' || capture.amount.value !== usd || typeof capture.id !== 'string') throw fail('PayPal capture verification failed');
-    if (op.kind === 'license') {
-      return this.coinflowCheckout(op, capture.id, order.payer?.email_address, true);
+    const capture = unit.payments?.captures?.[0];
+    const usd = this.expectedUsd(op);
+    if (
+      unit.payments?.captures?.length !== 1 ||
+      capture?.status !== 'COMPLETED' ||
+      capture.amount?.currency_code !== 'USD' ||
+      capture.amount.value !== usd ||
+      typeof capture.id !== 'string'
+    ) {
+      throw fail('PayPal capture verification failed');
     }
-    let coinflowPaymentId: string | undefined = op.context?.coinflowPaymentId;
-    if (process.env.COINFLOW_SANDBOX_API_KEY) {
-      try {
-        const cf = await this.coinflowCheckout(op, capture.id, order.payer?.email_address, false);
-        coinflowPaymentId = cf.coinflowPaymentId;
-      } catch (err) {
-        console.warn('[PayPal] Coinflow checkout warning during credit purchase:', err instanceof Error ? err.message : String(err));
-      }
-    }
-    await this.store.creditCapture(op.owner, id, capture.id, BigInt(op.amount));
-    return {
-      operationId: id,
-      status: 'credited',
-      ...(coinflowPaymentId ? { coinflowPaymentId } : {}),
-    };
+    return this.coinflowCheckout(op, capture.id, order.payer?.email_address);
   }
+
   async webhook(headers: Record<string, unknown>, event: any) {
     if (!process.env.PAYPAL_WEBHOOK_ID) throw fail('PayPal webhook verification unavailable', 503);
     const verified = await this.request('/v1/notifications/verify-webhook-signature', 'POST', {
-      auth_algo: headers['paypal-auth-algo'], cert_url: headers['paypal-cert-url'], transmission_id: headers['paypal-transmission-id'], transmission_sig: headers['paypal-transmission-sig'], transmission_time: headers['paypal-transmission-time'], webhook_id: process.env.PAYPAL_WEBHOOK_ID, webhook_event: event,
+      auth_algo: headers['paypal-auth-algo'],
+      cert_url: headers['paypal-cert-url'],
+      transmission_id: headers['paypal-transmission-id'],
+      transmission_sig: headers['paypal-transmission-sig'],
+      transmission_time: headers['paypal-transmission-time'],
+      webhook_id: process.env.PAYPAL_WEBHOOK_ID,
+      webhook_event: event,
     });
     if (verified.verification_status !== 'SUCCESS' || typeof event?.id !== 'string') throw fail('Unverified PayPal webhook', 401);
-    await this.store.tx(c => c.query('INSERT INTO credit_events(environment,id,payload) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [this.store.environment, event.id, JSON.stringify(event)]));
+    await this.store.tx((c) =>
+      c.query('INSERT INTO credit_events(environment,id,payload) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [
+        this.store.environment,
+        event.id,
+        JSON.stringify(event),
+      ]),
+    );
   }
 }
