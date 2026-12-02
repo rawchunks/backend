@@ -24,7 +24,7 @@ export interface CreditConnection {
   release(): void;
 }
 export interface CreditPool { connect(): Promise<CreditConnection>; end?(): Promise<void> }
-export type CreditLotSource = 'promo' | 'card';
+export type CreditLotSource = 'promo';
 export const PROMO_CAMPAIGN_ID = 'promo:welcome-100';
 export const PROMO_MAX_CLAIMS = 1000;
 export const PROMO_AMOUNT_ATOMICS = 1_000_000n;
@@ -106,8 +106,8 @@ export class CreditStore {
       if (hasSessionLots) {
         await c.query('UPDATE credit_session_lots SET remaining = 0 WHERE remaining > 0');
       }
-      await c.query('UPDATE credit_lots SET available = available + allocated, allocated = 0 WHERE allocated > 0');
-      await c.query('UPDATE credit_accounts a SET available = COALESCE((SELECT SUM(l.available) FROM credit_lots l WHERE l.environment = a.environment AND l.owner = a.owner AND NOT l.disputed), 0)');
+      await c.query("UPDATE credit_lots SET available = available + allocated, allocated = 0 WHERE allocated > 0 AND id LIKE 'promo:%'");
+      await c.query("UPDATE credit_accounts a SET available = COALESCE((SELECT SUM(l.available) FROM credit_lots l WHERE l.environment = a.environment AND l.owner = a.owner AND l.id LIKE 'promo:%' AND NOT l.disputed), 0)");
     });
   }
 
