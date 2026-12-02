@@ -485,9 +485,67 @@ interface DirectorPayment {
   registeredAt?: number;
   updatedAt: number;
 }
+
+const DIRECTOR_STARTUP_GRACE_MS = 60_000;
+
 const recoverySet = 'payments';
 const playbackKey = (intent: string) => `payment:${intent}`;
+const taskPaymentKey = (taskId: string) => `task-payment:${taskId}`;
+const directorPaymentKey = (songId: string, jobId: string) => `director-payment:${songId}:${jobId}`;
 const durableStatuses = new Set(['queued', 'submitted', 'confirmed']);
+const EXPOSED_HEADER_RE = /^(payment-|x-payment-|x-session-|x-key-|x-settlement|x-receipt|x-transaction-|retry-after)/i;
+
+function extractBudgetSnapshot(headers: Record<string, string>): PaymentBudgetSnapshot | undefined {
+  let limitWei: string | undefined;
+  let usedWei: string | undefined;
+  let lockedWei: string | undefined;
+  let remainingWei: string | undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    const key = name.toLowerCase();
+    if (key === 'x-session-budget-limit' || (!limitWei && key === 'x-key-budget-limit')) limitWei = value;
+    else if (key === 'x-session-budget-used' || (!usedWei && key === 'x-key-budget-used')) usedWei = value;
+    else if (key === 'x-session-budget-locked') lockedWei = value;
+    else if (key === 'x-session-budget-remaining' || (!remainingWei && key === 'x-key-budget-remaining')) remainingWei = value;
+  }
+  if (!limitWei && !usedWei && !lockedWei && !remainingWei) return undefined;
+  return {
+    ...(limitWei !== undefined ? { limitWei } : {}),
+    ...(usedWei !== undefined ? { usedWei } : {}),
+    ...(lockedWei !== undefined ? { lockedWei } : {}),
+    ...(remainingWei !== undefined ? { remainingWei } : {}),
+  };
+}
+
+function pickExposedHeaders(source: Headers | Record<string, string> | undefined): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (!source) return headers;
+  if (source instanceof Headers) {
+    source.forEach((value, name) => {
+      if (EXPOSED_HEADER_RE.test(name)) headers[name] = value;
+    });
+    return headers;
+  }
+  for (const [name, value] of Object.entries(source)) {
+    if (typeof value === 'string' && EXPOSED_HEADER_RE.test(name)) headers[name] = value;
+  }
+  return headers;
+}
+
+function applyExposedHeaders(reply: FastifyReply, headers: Record<string, string>): void {
+  const entries = Object.entries(headers);
+  if (!entries.length) return;
+  for (const [name, value] of entries) {
+    reply.header(name, value);
+  }
+  const existing = String(reply.getHeader('access-control-expose-headers') || '');
+  const merged = new Set(
+    [
+      ...existing.split(',').map((item) => item.trim()).filter(Boolean),
+      ...entries.map(([name]) => name),
+    ],
+  );
+  reply.header('access-control-expose-headers', [...merged].join(', '));
+}
 
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
