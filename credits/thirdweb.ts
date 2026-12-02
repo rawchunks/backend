@@ -318,17 +318,21 @@ export class Thirdweb {
     status: string;
     captureId?: string;
     thirdwebPaymentId?: string;
-    creditedAtomics?: string;
+    txHash?: string;
+    network?: string;
+    walletAddress?: string;
     deliveredAtomics?: string;
   }> {
     const op = await this.operation(id);
-    if (op.status === 'credited' || op.status === 'completed') {
+    if (op.status === 'completed') {
       return {
         operationId: op.id,
         status: op.status,
         ...(op.capture_id ? { captureId: op.capture_id } : {}),
         ...(op.context?.thirdwebPaymentId ? { thirdwebPaymentId: op.context.thirdwebPaymentId } : {}),
-        ...(op.context?.creditedAtomics ? { creditedAtomics: op.context.creditedAtomics } : {}),
+        ...(op.context?.destinationTxHash ? { txHash: op.context.destinationTxHash } : {}),
+        ...(op.context?.network ? { network: op.context.network } : {}),
+        ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
         ...(op.context?.deliveredAtomics ? { deliveredAtomics: op.context.deliveredAtomics } : {}),
       };
     }
@@ -459,34 +463,19 @@ export class Thirdweb {
       deliveredAtomics: String(deliveredAtomics),
     };
 
-    if (op.kind === 'license') {
-      if (deliveredAtomics < BigInt(op.amount)) {
-        throw fail('Delivered USDC is below the required license price', 409);
-      }
-      await this.store.completeOperation(op.owner, op.id, captureId, metaPatch);
-      return {
-        operationId: op.id,
-        status: 'completed',
-        captureId,
-        ...(thirdwebPaymentId ? { thirdwebPaymentId } : {}),
-        deliveredAtomics: String(deliveredAtomics),
-      };
+    if (op.kind === 'license' && deliveredAtomics < BigInt(op.amount)) {
+      throw fail('Delivered USDC is below the required license price', 409);
     }
-
-    await this.store.tx(c =>
-      c.query('UPDATE credit_operations SET context=context||$3::jsonb,updated_at=now() WHERE environment=$1 AND id=$2', [
-        this.store.environment,
-        op.id,
-        JSON.stringify(metaPatch),
-      ]),
-    );
-    await this.store.creditCapture(op.owner, op.id, captureId, BigInt(op.amount), deliveredAtomics);
+    await this.store.completeOperation(op.owner, op.id, captureId, metaPatch);
     return {
       operationId: op.id,
-      status: 'credited',
+      status: 'completed',
       captureId,
       ...(thirdwebPaymentId ? { thirdwebPaymentId } : {}),
-      creditedAtomics: String(deliveredAtomics),
+      ...(destinationTxHash ? { txHash: destinationTxHash } : {}),
+      network: expectedNetwork,
+      walletAddress: op.context?.walletAddress,
+      deliveredAtomics: String(deliveredAtomics),
     };
   }
 
@@ -544,7 +533,7 @@ export class Thirdweb {
     if (!operationId || data.status !== 'COMPLETED') return;
 
     const op = await this.operation(operationId).catch(() => null);
-    if (!op || op.status === 'credited' || op.status === 'completed') return;
+    if (!op || op.status === 'completed') return;
 
     const expectedChainId = Number(op.context?.chainId);
     const expectedToken = typeof op.context?.tokenAddress === 'string' ? op.context.tokenAddress.toLowerCase() : '';
