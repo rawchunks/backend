@@ -605,6 +605,83 @@ async function callComposePayment(
   }
 }
 
+function clampFinalAmountWei(maxAmountWei: string, requested?: string): bigint {
+  const maxWei = BigInt(maxAmountWei);
+  if (requested === undefined) return maxWei;
+  const parsed = BigInt(requested);
+  if (parsed <= 0n) return 0n;
+  return parsed > maxWei ? maxWei : parsed;
+}
+
+function buildDirectSettleBody(state: SessionPaymentState, finalAmountWei?: string): PaymentBody {
+  const totalWei = clampFinalAmountWei(state.amountWei, finalAmountWei);
+  const creatorAddress = state.creatorAddress;
+  const creatorShareWei = creatorAddress ? ((totalWei * 8000n) / 10000n).toString() : '0';
+  const treasuryFeeWei = creatorAddress ? (totalWei - BigInt(creatorShareWei)).toString() : totalWei.toString();
+  const settleBody: PaymentBody = {
+    paymentIntentId: state.paymentIntentId,
+    finalAmountWei: totalWei.toString(),
+    executeImmediately: true,
+    royalties: {
+      creator: creatorAddress,
+      treasury: state.payTo,
+    },
+  };
+  if (creatorAddress && creatorShareWei !== '0' && treasuryFeeWei !== '0') {
+    settleBody.providerAmountWei = creatorShareWei;
+    settleBody.platformFeeWei = treasuryFeeWei;
+  }
+  return settleBody;
+}
+
+async function persistPendingSettlement(state: SessionPaymentState, settleBody: PaymentBody): Promise<void> {
+  const id = `settlement:${state.paymentIntentId}`;
+  const entry: PendingSettlement = {
+    kind: 'settlement',
+    id,
+    token: state.token,
+    network: state.network,
+    account: state.userAddress,
+    settle: settleBody,
+  };
+  await withJobLock(id, async (lease) => {
+    await valkey.sadd(recoverySet, id);
+    await lease.save(id, entry);
+  }).catch((err) => {
+    console.warn('[Payment] Failed to persist settlement recovery entry:', err instanceof Error ? err.message : err);
+  });
+}
+
+async function settlePreparedPayment(
+  state: SessionPaymentState,
+  finalAmountWei?: string,
+): Promise<{ result: PaymentBody; headers: Record<string, string> } | null> {
+  const settleBody = buildDirectSettleBody(state, finalAmountWei);
+  try {
+    const settled = await callComposePayment(
+      { token: state.token, userAddress: state.userAddress, network: state.network },
+      'settle',
+      settleBody,
+    );
+    const txHash = typeof settled.result.txHash === 'string' ? settled.result.txHash : undefined;
+    console.log(
+      `[Payment] Settled intent ${state.paymentIntentId} (${state.network}): amount=${String(settleBody.finalAmountWei)}, status=${String(settled.result.status || 'ok')}${txHash ? `, txHash=${txHash}` : ''}`,
+    );
+    return settled;
+  } catch (error) {
+    if (error instanceof PaymentError) {
+      if (error.statusCode >= 500) {
+        await persistPendingSettlement(state, settleBody);
+      }
+      console.warn(`[Payment] Settle failed (${error.statusCode}) for intent ${state.paymentIntentId}:`, error.body);
+      return null;
+    }
+    await persistPendingSettlement(state, settleBody);
+    console.warn('[Payment] Settle error for intent', state.paymentIntentId, error);
+    return null;
+  }
+}
+
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
   try {
