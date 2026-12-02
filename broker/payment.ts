@@ -753,6 +753,104 @@ export async function finalizePayment(
   return outcome;
 }
 
+export async function bindTaskPayment(request: FastifyRequest, task: TaskPaymentSpec): Promise<void> {
+  deferPayment(request);
+  const sessionPayment = (request as any).sessionPayment as SessionPaymentState | undefined;
+  if (sessionPayment && !sessionPayment.finalized) {
+    sessionPayment.finalized = true;
+    const id = taskPaymentKey(task.taskId);
+    const entry: TaskPayment = {
+      kind: 'task',
+      id,
+      taskId: task.taskId,
+      task,
+      paymentIntentId: sessionPayment.paymentIntentId,
+      token: sessionPayment.token,
+      network: sessionPayment.network,
+      account: sessionPayment.userAddress,
+      amountWei: sessionPayment.amountWei,
+      action: sessionPayment.action,
+      resource: sessionPayment.resource,
+      payTo: sessionPayment.payTo,
+      creatorAddress: sessionPayment.creatorAddress,
+      createdAt: Date.now(),
+    };
+    await withJobLock(id, async (lease) => {
+      await valkey.sadd(recoverySet, id);
+      await lease.save(id, entry);
+    }).catch((err) => {
+      console.warn('[Payment] Failed to persist task payment binding:', err instanceof Error ? err.message : err);
+    });
+  }
+  if ((request as any).creditBilling) {
+    const { bindCreditTask } = await import('../credits/billing.js');
+    await bindCreditTask(task.taskId, task, request);
+  }
+}
+
+export async function settleTaskPayment(
+  taskId: string,
+  succeeded: boolean,
+  options?: { finalAmountWei?: string; reason?: string },
+): Promise<PaymentSettlementResult | null> {
+  if (!taskId) return null;
+  const id = taskPaymentKey(taskId);
+  let outcome: PaymentSettlementResult | null = null;
+  try {
+    const existing = await getTaskContext<TaskPayment>(id);
+    if (existing && existing.kind === 'task') {
+      outcome = await withJobLock(id, async () => {
+        const current = await getTaskContext<TaskPayment>(id);
+        if (!current || current.kind !== 'task') return null;
+        const state: SessionPaymentState = {
+          paymentIntentId: current.paymentIntentId,
+          token: current.token,
+          userAddress: current.account,
+          network: current.network,
+          amountWei: current.amountWei,
+          action: current.action,
+          resource: current.resource,
+          payTo: current.payTo,
+          creatorAddress: current.creatorAddress,
+          deferred: true,
+          finalized: false,
+        };
+        const effectiveWei = succeeded ? clampFinalAmountWei(state.amountWei, options?.finalAmountWei) : 0n;
+        let result: PaymentSettlementResult;
+        if (effectiveWei > 0n) {
+          const settled = await settlePreparedPayment(state, effectiveWei.toString());
+          const txHash = typeof settled?.result.txHash === 'string' ? settled.result.txHash : undefined;
+          const budget = settled ? extractBudgetSnapshot(settled.headers) : undefined;
+          result = {
+            status: 'settled',
+            finalAmountWei: effectiveWei.toString(),
+            ...(txHash ? { txHash } : {}),
+            ...(budget ? { budget } : {}),
+          };
+        } else {
+          const aborted = await abortPreparedPayment(state, options?.reason || 'Async operation failed');
+          const budget = aborted ? extractBudgetSnapshot(aborted.headers) : undefined;
+          result = {
+            status: 'aborted',
+            finalAmountWei: '0',
+            ...(budget ? { budget } : {}),
+          };
+        }
+        await valkey.del(`context:${id}`).catch(() => {});
+        await valkey.srem(recoverySet, id).catch(() => {});
+        return result;
+      });
+    }
+  } catch (err) {
+    console.warn('[Payment] Failed to finalize task payment:', taskId, err instanceof Error ? err.message : err);
+  }
+  if (process.env.CREDITS_ENABLED === 'true') {
+    const { settleCreditHoldByTaskId } = await import('../credits/billing.js');
+    await settleCreditHoldByTaskId(taskId, succeeded, options?.finalAmountWei);
+  }
+  return outcome;
+}
+
 async function sendPayment(state: PlaybackPayment, operation: string, body: PaymentBody) {
   let response: Response;
   try {
