@@ -192,26 +192,12 @@ export class CreditStore {
   }
 
   private async balanceInConnection(c: CreditConnection, owner: string, identityHash?: string | null): Promise<CreditBalanceSnapshot> {
-    const account = (await c.query('SELECT * FROM credit_accounts WHERE environment=$1 AND owner=$2', [this.environment, owner])).rows[0];
     const promo = await this.promoStatus(c, owner, identityHash);
-    if (!account) {
-      return {
-        availableAtomics: '0',
-        reservedAtomics: '0',
-        spentAtomics: '0',
-        suspendedAtomics: '0',
-        promo,
-      };
-    }
-    const cardTotals = (await c.query(
-      "SELECT coalesce(sum(available+allocated),0)::text AS available,coalesce(sum(reserved),0)::text AS reserved,coalesce(sum(spent),0)::text AS spent,coalesce(sum(suspended),0)::text AS suspended FROM credit_lots WHERE environment=$1 AND owner=$2 AND id NOT LIKE 'promo:%' AND NOT disputed",
-      [this.environment, owner],
-    )).rows[0];
     return {
-      availableAtomics: cardTotals.available,
-      reservedAtomics: cardTotals.reserved,
-      spentAtomics: cardTotals.spent,
-      suspendedAtomics: cardTotals.suspended,
+      availableAtomics: '0',
+      reservedAtomics: '0',
+      spentAtomics: '0',
+      suspendedAtomics: '0',
       promo,
     };
   }
@@ -262,7 +248,10 @@ export class CreditStore {
   async reserve(owner: string, source: CreditLotSource, id: string, maximum: bigint, resource: string, creator?: string) {
     positive(maximum);
     identifier(id);
-    if (creator && source === 'promo') {
+    if (source !== 'promo') {
+      throw fail('Only Welcome Credits (promo) are supported in the credits store', 400);
+    }
+    if (creator) {
       throw fail("Promo credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!", 402);
     }
     const hold = await this.tx(async c => {
@@ -292,9 +281,7 @@ export class CreditStore {
 
       const lots = (
         await c.query(
-          source === 'promo'
-            ? "SELECT * FROM credit_lots WHERE environment=$1 AND owner=$2 AND available>0 AND NOT disputed AND id LIKE 'promo:%' ORDER BY created_at,id FOR UPDATE"
-            : "SELECT * FROM credit_lots WHERE environment=$1 AND owner=$2 AND available>0 AND NOT disputed AND id NOT LIKE 'promo:%' ORDER BY created_at,id FOR UPDATE",
+          "SELECT * FROM credit_lots WHERE environment=$1 AND owner=$2 AND available>0 AND NOT disputed AND id LIKE 'promo:%' ORDER BY created_at,id FOR UPDATE",
           [this.environment, owner],
         )
       ).rows;
@@ -316,7 +303,7 @@ export class CreditStore {
       }
 
       if (remaining > 0n) {
-        throw fail(source === 'promo' ? 'Insufficient available Campaign Credits' : 'Insufficient available Card Credits', 402);
+        throw fail('Insufficient available Welcome Credits', 402);
       }
 
       await c.query('UPDATE credit_accounts SET available=available-$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(maximum)]);
@@ -388,33 +375,6 @@ export class CreditStore {
         await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(amount)]);
       }
       await c.query('UPDATE credit_holds SET closed=true WHERE environment=$1 AND id=$2', [this.environment, id]);
-    });
-    await this.invalidateOwner(owner);
-  }
-
-  async creditCapture(owner: string, id: string, captureId: string, amount: bigint, deliveredAtomics?: bigint) {
-    const credited = deliveredAtomics ?? amount;
-    positive(amount);
-    positive(credited);
-    await this.tx(async c => {
-      await this.account(c, owner);
-      const op = (await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [this.environment, id, owner])).rows[0];
-      if (!op) throw fail('Unknown payment operation', 404);
-      if (String(op.amount) !== String(amount) || op.kind !== 'purchase') throw fail('Capture amount mismatch');
-      if (op.status === 'credited') {
-        if (op.capture_id !== captureId) throw fail('Capture replay mismatch');
-        return;
-      }
-      if (await this.posting(c, owner, `capture:${captureId}`, credited, 'purchase')) {
-        await c.query('INSERT INTO credit_lots(environment,id,owner,capture_id,amount,available) VALUES($1,$2,$3,$4,$5,$5)', [this.environment, id, owner, captureId, String(credited)]);
-        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(credited)]);
-      } else {
-        throw fail('Capture is already attributed to another operation');
-      }
-      await c.query(
-        "UPDATE credit_operations SET status='credited',capture_id=$3,context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2",
-        [this.environment, id, captureId, JSON.stringify({ creditedAtomics: String(credited) })],
-      );
     });
     await this.invalidateOwner(owner);
   }
