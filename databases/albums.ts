@@ -258,6 +258,57 @@ export async function removeSongFromAlbum(albumId: string, songId: string): Prom
   return true;
 }
 
+export async function reorderAlbumSongs(albumId: string, songIds: string[]): Promise<string[]> {
+  const album = await getAlbumById(albumId);
+  if (!album) throw new RequestError('Album not found', 404);
+
+  const cleaned = songIds.map((id) => (typeof id === 'string' ? id.trim() : ''));
+  if (cleaned.some((id) => id.length === 0)) {
+    throw new RequestError('songIds must contain non-empty song IDs', 400);
+  }
+  const providedSet = new Set(cleaned);
+  if (providedSet.size !== cleaned.length) {
+    throw new RequestError('Duplicate song IDs in album order', 400);
+  }
+
+  const existing = await songDb
+    .select({ song_id: albumSongs.song_id })
+    .from(albumSongs)
+    .where(eq(albumSongs.album_id, albumId))
+    .orderBy(asc(albumSongs.position), asc(albumSongs.added_at), asc(albumSongs.song_id));
+
+  const existingIds = existing.map((row) => row.song_id);
+  const existingSet = new Set(existingIds);
+  for (const songId of cleaned) {
+    if (!existingSet.has(songId)) {
+      throw new RequestError('Song is not a member of this album', 400);
+    }
+  }
+
+  const ordered = [
+    ...cleaned,
+    ...existingIds.filter((songId) => !providedSet.has(songId)),
+  ];
+
+  if (ordered.length > 0) {
+    const statements = ordered.map((songId, position) =>
+      songDb
+        .update(albumSongs)
+        .set({ position })
+        .where(and(eq(albumSongs.album_id, albumId), eq(albumSongs.song_id, songId))),
+    );
+    await songDb.batch(statements as [any, ...any[]]);
+  }
+
+  await invalidateAlbumCache({
+    albumId,
+    creator: album.creator,
+    songIds: ordered,
+    includeMarket: true,
+  });
+  return ordered;
+}
+
 export async function getSongsByAlbum(albumId: string) {
   return songDb
     .select()
