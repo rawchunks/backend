@@ -147,6 +147,17 @@ function formatCategoryBlock(categories: readonly TagCategory[], ruleLabel: stri
   return lines.join('\n');
 }
 
+export function getStylePillarsIndex(): string {
+  return [
+    '=== TIER-1 STYLE PILLARS INDEX ===',
+    `Genre pillars (pick 1-3 pillar IDs to disclose full tags, up to ${MAX_GENRE_TAGS} final tags):`,
+    ...GENRE_CATEGORIES.map((c) => `  • ${c.id} (${c.label}) — ${c.desc}`),
+    '',
+    `Mood pillars (pick 1-3 pillar IDs to disclose full tags, up to ${MAX_MOOD_TAGS} final tags):`,
+    ...MOOD_CATEGORIES.map((c) => `  • ${c.id} (${c.label}) — ${c.desc}`),
+  ].join('\n');
+}
+
 /**
  * Structured, segmented ACE-Step XL 1.5 Tag Library context for the Songwriter Agent.
  * Includes descriptions for each section and tag so the agent selects each dimension independently.
