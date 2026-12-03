@@ -266,7 +266,7 @@ export async function copySong(id: string): Promise<Song> {
   const statements: any[] = [
     songDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${family}, 0))`),
     songDb.execute(sql`
-    insert into songs (id, title, family, basis, creator, source, is_remix, version, url, duration, tags, genres, production, mood, vocal, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet, album_id)
+    insert into songs (id, title, family, basis, creator, source, is_remix, version, url, duration, tags, genres, production, mood, vocal, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
     select ${next}, title, ${family}, ${id}, creator, source, is_remix,
       (select coalesce(max(version), 0) + 1 from songs where coalesce(family, id) = ${family}),
       url, duration, tags, genres, production, mood, vocal,
@@ -275,8 +275,15 @@ export async function copySong(id: string): Promise<Song> {
       case when source is null and not is_remix then license_price else 0 end,
       case when (source is not null or is_remix) and ${mode} = 'testnet' then testnet else null end,
       case when (source is not null or is_remix) and ${mode} = 'mainnet' then mainnet else null end,
-      image, video, snippet, album_id
+      image, video, snippet
     from songs where id = ${id} and not exists (${draft})
+    `),
+    songDb.execute(sql`
+    insert into album_songs (album_id, song_id, position)
+    select m.album_id, ${next}, coalesce((select max(a2.position) + 1 from album_songs a2 where a2.album_id = m.album_id), 0)
+    from album_songs m
+    where m.song_id = ${id} and ${inserted}
+    on conflict (album_id, song_id) do nothing
     `),
   ];
   for (const lane of lanes) statements.push(songDb.execute(sql`
