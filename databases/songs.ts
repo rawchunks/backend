@@ -5,7 +5,8 @@ import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
 import { commits } from './schema/commits.js';
 import { getWalletPair, getWalletPairsByAddresses, resolveIdentityAddresses, getWalletPairByAddressOrNickname, normalizeUrlSlug, parseAddress, RequestError } from './users.js';
-import { cacheGet, cacheSet, cacheDel } from './cache.js';
+import { cacheGet, cacheSet, cacheDel, MARKET_FOLDS_CACHE_PREFIX, invalidateMarketSongCache, invalidateAlbumCache } from './cache.js';
+import { getAlbumIdsBySongIds } from './albums.js';
 import { ensureGenreCovers, normalizeGenreSlug } from './genres.js';
 import { isNonGenreTag, partitionSongTags } from '../options.js';
 import { getActiveNetworkSet, getActiveNetworks, getNetworkMode } from '../broker/payment.js';
@@ -14,6 +15,7 @@ import { deleteFromR2, parseR2Url } from '../storage/r2.js';
 import { randomUUID } from 'node:crypto';
 
 const MARKET_FOLDS_CACHE_PREFIX = 'songs:market:folds:';
+
 const MARKET_FOLDS_TTL = 60;
 const PLAY_DEDUP_PREFIX = 'songs:play-dedup:';
 const PLAY_DEDUP_TTL = 45;
@@ -31,7 +33,11 @@ export function isPublicInMode(song: Partial<Song>): boolean {
 }
 
 /** Project a multi-mode DB song row to the flat wire shape for the active NETWORK_MODE. */
-export function projectSong<T extends Partial<Song>>(song: T, creatorOverride?: string) {
+export function projectSong<T extends Partial<Song>>(
+  song: T,
+  creatorOverride?: string,
+  albumIds?: string[],
+) {
   const mode = getNetworkMode();
   const network = song[mode] ?? null;
   const chainSongId = song.chain_song_id?.[mode] ?? null;
@@ -44,6 +50,7 @@ export function projectSong<T extends Partial<Song>>(song: T, creatorOverride?: 
     ...(chainSongId !== null ? { chain_song_id: chainSongId } : 'chain_song_id' in song ? { chain_song_id: null } : {}),
     ...(txHash !== null ? { tx_hash: txHash } : 'tx_hash' in song ? { tx_hash: null } : {}),
     ...(typeof song.public === 'boolean' ? { public: isPublicInMode(song) } : {}),
+    ...(albumIds !== undefined ? { album_ids: albumIds } : {}),
   };
 }
 
@@ -80,11 +87,28 @@ function resolveRowCreator(row: Partial<Song>, overrides: Map<string, string>): 
   return undefined;
 }
 
-/** Project a batch of songs, resolving cross-family paired creator addresses when needed. */
-export async function projectSongs<T extends Partial<Song>>(rows: T[]) {
-  const overrides = await resolveModeCreators(rows);
-  if (overrides.size === 0) return rows.map(row => projectSong(row));
-  return rows.map(row => projectSong(row, resolveRowCreator(row, overrides)));
+/** Project a batch of songs, resolving cross-family paired creator addresses and album memberships. */
+export async function projectSongs<T extends Partial<Song>>(
+  rows: T[],
+  options?: { includePrivateAlbums?: boolean },
+) {
+  if (rows.length === 0) return [];
+  const songIds = rows
+    .map((row) => row.id)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0);
+  const [overrides, albumIdsBySong] = await Promise.all([
+    resolveModeCreators(rows),
+    songIds.length > 0
+      ? getAlbumIdsBySongIds(songIds, { includePrivateAlbums: options?.includePrivateAlbums === true })
+      : Promise.resolve(new Map<string, string[]>()),
+  ]);
+  return rows.map((row) =>
+    projectSong(
+      row,
+      overrides.size > 0 ? resolveRowCreator(row, overrides) : undefined,
+      row.id ? (albumIdsBySong.get(row.id) ?? []) : [],
+    ),
+  );
 }
 
 function modePublicCondition() {
