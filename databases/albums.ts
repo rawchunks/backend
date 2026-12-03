@@ -1,11 +1,121 @@
-import { eq, desc, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
-import { albums, type Album, type NewAlbum } from './schema/albums.js';
-import { songs } from './schema/songs.js';
-import { resolveIdentityAddresses } from './users.js';
-import { cacheGet, cacheSet, cacheDel } from './cache.js';
+import { albums, albumSongs, type Album, type NewAlbum } from './schema/albums.js';
+import { songs, type Song } from './schema/songs.js';
+import { RequestError, resolveIdentityAddresses } from './users.js';
+import { cacheGet, cacheSet, invalidateAlbumCache } from './cache.js';
+import { getActiveNetworkSet, getNetworkMode } from '../broker/payment.js';
 
 const ALBUM_CACHE_TTL = 90;
+
+export interface AlbumSummary extends Album {
+  song_ids: string[];
+  song_count: number;
+  public_song_count: number;
+}
+
+export function isPublicSongInActiveMode(song: Partial<Song>): boolean {
+  if (!song.public) return false;
+  const mode = getNetworkMode();
+  const activeNetworks = getActiveNetworkSet();
+  const modeNet = song[mode];
+  if (modeNet) {
+    return activeNetworks.has(modeNet);
+  }
+  if (song.chain_song_id?.[mode]) {
+    return true;
+  }
+  const otherMode = mode === 'mainnet' ? 'testnet' : 'mainnet';
+  if (song[otherMode] || song.chain_song_id?.[otherMode]) {
+    return false;
+  }
+  return true;
+}
+
+export async function attachAlbumMetrics(
+  albumRows: Album[],
+  options: { includePrivateSongs: boolean },
+): Promise<AlbumSummary[]> {
+  if (albumRows.length === 0) return [];
+  const albumIds = albumRows.map((row) => row.id);
+  const memberships = await songDb
+    .select({
+      album_id: albumSongs.album_id,
+      song_id: albumSongs.song_id,
+      public: songs.public,
+      testnet: songs.testnet,
+      mainnet: songs.mainnet,
+      chain_song_id: songs.chain_song_id,
+    })
+    .from(albumSongs)
+    .innerJoin(songs, eq(songs.id, albumSongs.song_id))
+    .where(inArray(albumSongs.album_id, albumIds))
+    .orderBy(asc(albumSongs.position), asc(albumSongs.added_at), asc(albumSongs.song_id));
+
+  const allByAlbum = new Map<string, string[]>();
+  const publicByAlbum = new Map<string, string[]>();
+
+  for (const row of memberships) {
+    const allList = allByAlbum.get(row.album_id);
+    if (allList) allList.push(row.song_id);
+    else allByAlbum.set(row.album_id, [row.song_id]);
+
+    if (isPublicSongInActiveMode(row)) {
+      const pubList = publicByAlbum.get(row.album_id);
+      if (pubList) pubList.push(row.song_id);
+      else publicByAlbum.set(row.album_id, [row.song_id]);
+    }
+  }
+
+  return albumRows.map((album) => {
+    const allIds = allByAlbum.get(album.id) ?? [];
+    const publicIds = publicByAlbum.get(album.id) ?? [];
+    if (options.includePrivateSongs) {
+      return {
+        ...album,
+        song_ids: allIds,
+        song_count: allIds.length,
+        public_song_count: publicIds.length,
+      };
+    }
+    return {
+      ...album,
+      song_ids: publicIds,
+      song_count: publicIds.length,
+      public_song_count: publicIds.length,
+    };
+  });
+}
+
+export async function getAlbumIdsBySongIds(
+  songIds: string[],
+  options?: { includePrivateAlbums?: boolean },
+): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  const uniqueIds = Array.from(new Set(songIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return result;
+
+  const whereClause = options?.includePrivateAlbums
+    ? inArray(albumSongs.song_id, uniqueIds)
+    : and(inArray(albumSongs.song_id, uniqueIds), eq(albums.public, true));
+
+  const rows = await songDb
+    .select({
+      song_id: albumSongs.song_id,
+      album_id: albumSongs.album_id,
+    })
+    .from(albumSongs)
+    .innerJoin(albums, eq(albums.id, albumSongs.album_id))
+    .where(whereClause)
+    .orderBy(asc(albumSongs.added_at), asc(albumSongs.album_id));
+
+  for (const row of rows) {
+    const list = result.get(row.song_id);
+    if (list) list.push(row.album_id);
+    else result.set(row.song_id, [row.album_id]);
+  }
+  return result;
+}
 
 export async function createAlbum(data: NewAlbum): Promise<Album> {
   const [album] = await songDb.insert(albums).values(data).returning();
