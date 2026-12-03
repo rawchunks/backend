@@ -326,8 +326,8 @@ export async function recordSongEarning(input: RecordSongEarningInput): Promise<
   const sortedKey = Array.from(new Set([creator, ...idAddrs.map(normalizeCreator)])).sort().join(',');
   await Promise.all([
     cacheDel(`earnings:creator:${creator}`),
-    cacheDel(`earnings:v4:testnet:creator:${sortedKey}`),
-    cacheDel(`earnings:v4:mainnet:creator:${sortedKey}`),
+    cacheDel(`earnings:testnet:creator:${sortedKey}`),
+    cacheDel(`earnings:mainnet:creator:${sortedKey}`),
   ]);
 }
 
@@ -666,7 +666,7 @@ export async function getCreatorEarnings(
   const normalizedInput = normalizeCreator(creatorInput);
   const addresses = await resolveIdentityAddresses(normalizedInput);
   const normalizedAddresses = Array.from(new Set([normalizedInput, ...addresses.map(normalizeCreator)]));
-  const cacheKey = `earnings:v4:${mode}:creator:${normalizedAddresses.slice().sort().join(',')}`;
+  const cacheKey = `earnings:${mode}:creator:${normalizedAddresses.slice().sort().join(',')}`;
 
   let baseData: CreatorEarningsResponse | undefined;
   if (!options?.refresh) {
@@ -699,7 +699,6 @@ export async function getCreatorEarnings(
     ]);
 
     const chains = await getActiveChainMap();
-    const modeCol = mode === 'mainnet' ? songSql`mainnet` : songSql`testnet`;
 
     const [rawEarningsRows, rawRemixRows] = allSongIds.length > 0
       ? await Promise.all([
@@ -710,13 +709,21 @@ export async function getCreatorEarnings(
               AND network = ANY(${activeNetworks})
             ORDER BY created_at DESC
           `,
-        songSql`
-            SELECT source, COUNT(DISTINCT creator)::int AS cnt
-            FROM songs
-            WHERE source = ANY(${allSongIds})
-              AND (${modeCol} IS NULL OR ${modeCol} = ANY(${activeNetworks}))
-            GROUP BY source
-          `,
+        mode === 'mainnet'
+          ? songSql`
+              SELECT source, COUNT(DISTINCT creator)::int AS cnt
+              FROM songs
+              WHERE source = ANY(${allSongIds})
+                AND (mainnet IS NULL OR mainnet = ANY(${activeNetworks}))
+              GROUP BY source
+            `
+          : songSql`
+              SELECT source, COUNT(DISTINCT creator)::int AS cnt
+              FROM songs
+              WHERE source = ANY(${allSongIds})
+                AND (testnet IS NULL OR testnet = ANY(${activeNetworks}))
+              GROUP BY source
+            `,
       ])
       : [[], []];
 
@@ -908,39 +915,26 @@ export async function getCreatorEarnings(
         const durationMs = Math.max(1000, Math.round(durationSec * 1000));
         const dbPlays = Math.max(0, Number(song.plays || 0));
         const plays = Math.max(dbPlays, streamEntry.count);
-        const extraPlays = Math.max(0, plays - streamEntry.count);
-        const perPlayMs = Math.min(durationMs, 35_000);
-        const extraStreamedMs = extraPlays * perPlayMs;
-        const extraGrossAtomics =
-          extraPlays > 0 && streamPriceAtomics > 0n
-            ? (streamPriceAtomics * BigInt(extraStreamedMs)) / 60000n
-            : 0n;
-        const extraProfitAtomics = (extraGrossAtomics * CREATOR_SHARE_BPS) / BPS_DENOMINATOR;
 
-        const baseStreamProfitAtomics = streamEntry.creatorAtomics;
-        const baseStreamGrossAtomics =
-          streamEntry.grossAtomics >= baseStreamProfitAtomics
+        const streamProfitAtomics = streamEntry.creatorAtomics;
+        const streamGrossAtomics =
+          streamEntry.grossAtomics >= streamProfitAtomics
             ? streamEntry.grossAtomics
-            : (baseStreamProfitAtomics * BPS_DENOMINATOR) / CREATOR_SHARE_BPS;
-
-        const streamProfitAtomics = baseStreamProfitAtomics + extraProfitAtomics;
-        const streamGrossAtomics = baseStreamGrossAtomics + extraGrossAtomics;
+            : (streamProfitAtomics * BPS_DENOMINATOR) / CREATOR_SHARE_BPS;
 
         const totalProfitAtomics = licenseProfitAtomics + streamProfitAtomics;
         const totalGrossAtomics = licenseGrossAtomics + streamGrossAtomics;
         const totalFeeAtomics =
           totalGrossAtomics > totalProfitAtomics ? totalGrossAtomics - totalProfitAtomics : 0n;
 
-        let baseStreamedMs = Number(streamEntry.streamedMs);
-        if (baseStreamedMs <= 0 && baseStreamGrossAtomics > 0n && streamPriceAtomics > 0n) {
-          baseStreamedMs = Math.round(Number((baseStreamGrossAtomics * 60000n) / streamPriceAtomics));
+        let streamedMs = Number(streamEntry.streamedMs);
+        if (streamedMs <= 0 && streamGrossAtomics > 0n && streamPriceAtomics > 0n) {
+          streamedMs = Math.round(Number((streamGrossAtomics * 60000n) / streamPriceAtomics));
         }
-        const streamedMs = baseStreamedMs + extraStreamedMs;
 
-        const effectivePlayCountForAvg = plays > 0 ? plays : streamEntry.count;
         const avgStreamedMs =
-          effectivePlayCountForAvg > 0 && streamedMs > 0
-            ? Math.round(streamedMs / effectivePlayCountForAvg)
+          streamEntry.count > 0 && streamedMs > 0
+            ? Math.round(streamedMs / streamEntry.count)
             : 0;
         const ratioPct =
           durationMs > 0 && avgStreamedMs > 0
@@ -1046,46 +1040,6 @@ export async function getCreatorEarnings(
       });
     }
 
-    for (const songItem of Object.values(songsRecord)) {
-      const extraPlays = Math.max(0, songItem.plays - songItem.streamSettlements);
-      const net = songItem.network;
-      if (extraPlays > 0 && net) {
-        const perPlayMs = Math.min(songItem.durationMs, 35_000);
-        const perPlayTotalUsd =
-          songItem.streamPriceUsd > 0
-            ? Number(((perPlayMs / 60000) * songItem.streamPriceUsd).toFixed(6))
-            : 0;
-        const perPlayRoyaltiesUsd = Number((perPlayTotalUsd * 0.8).toFixed(6));
-        const perPlayFeeUsd = Number((perPlayTotalUsd - perPlayRoyaltiesUsd).toFixed(6));
-        const perPlayRatioPct =
-          songItem.durationMs > 0
-            ? Number(Math.min(100, (perPlayMs / songItem.durationMs) * 100).toFixed(1))
-            : 0;
-        for (let idx = 0; idx < extraPlays; idx++) {
-          events.push({
-            id: `play:${songItem.songId}:${idx + 1}`,
-            songId: songItem.songId,
-            songTitle: songItem.title,
-            genre: songItem.primaryGenre,
-            network: net,
-            networkFamily: songItem.networkFamily,
-            networkLabel: songItem.networkLabel,
-            kind: 'stream',
-            royaltiesUsd: perPlayRoyaltiesUsd,
-            platformFeeUsd: perPlayFeeUsd,
-            totalUsd: perPlayTotalUsd,
-            streamedMs: perPlayMs,
-            durationMs: songItem.durationMs,
-            ratioPct: perPlayRatioPct,
-            txHash: songItem.txHash,
-            explorerUrl: songItem.explorerUrl,
-            payer: null,
-            timestamp: songItem.lastPlayedAt,
-          });
-        }
-      }
-    }
-
     events.sort((a, b) => b.timestamp - a.timestamp);
 
     const networkBuckets = new Map<string, NetworkEarningsBreakdown>();
@@ -1168,16 +1122,15 @@ function buildSummaryFromItems(items: SongEarningsItem[], activeNetworkFilter: s
   const totalPlays = items.reduce((acc, s) => acc + s.plays, 0);
   const totalStreamedMs = items.reduce((acc, s) => acc + s.streamedMs, 0);
   const totalSettlements = items.reduce((acc, s) => acc + s.streamSettlements, 0);
-  const effectivePlayDenom = totalSettlements > 0 ? totalSettlements : totalPlays;
-  const avgStreamedMs = effectivePlayDenom > 0 ? Math.round(totalStreamedMs / effectivePlayDenom) : 0;
+  const avgStreamedMs = totalSettlements > 0 && totalStreamedMs > 0 ? Math.round(totalStreamedMs / totalSettlements) : 0;
 
-  // Weighted average ratio across songs with streams
+  // Weighted average ratio across songs with recorded stream settlements
   let weightedRatioNum = 0;
   let weightedRatioDen = 0;
   let peakRatioPct = 0;
   for (const s of items) {
     if (s.ratioPct > peakRatioPct) peakRatioPct = s.ratioPct;
-    const weight = s.streamSettlements > 0 ? s.streamSettlements : s.plays;
+    const weight = s.streamSettlements;
     if (weight > 0 && s.ratioPct > 0) {
       weightedRatioNum += s.ratioPct * weight;
       weightedRatioDen += weight;
