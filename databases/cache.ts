@@ -176,3 +176,27 @@ export async function invalidateMarketSongCache(): Promise<void> {
   }
   await cacheDel(...keys);
 }
+
+export async function invalidateAlbumCache(options?: {
+  albumId?: string;
+  creator?: string;
+  songIds?: string[];
+  includeMarket?: boolean;
+}): Promise<void> {
+  const keys: string[] = [
+    'albums:public',
+    'albums:public:testnet',
+    'albums:public:mainnet',
+  ];
+  if (options?.albumId) keys.push(`albums:id:${options.albumId}`);
+  if (options?.creator) keys.push(`albums:creator:${options.creator}`);
+  if (options?.songIds?.length) {
+    for (const songId of options.songIds) {
+      if (songId) keys.push(`songs:id:${songId}`);
+    }
+  }
+  await Promise.all([
+    cacheDel(...keys),
+    options?.includeMarket ? invalidateMarketSongCache() : Promise.resolve(),
+  ]);
+}
