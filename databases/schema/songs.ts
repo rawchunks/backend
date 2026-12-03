@@ -41,7 +41,6 @@ export const songs = pgTable('songs', {
   image: text('image'), // Album or song cover art URL / Data URL
   video: text('video'), // Persisted silent background video URL (R2)
   snippet: jsonb('snippet').$type<Snippet | null>(), // Smart 15-20s public extract metadata (R2 MP3/MP4/JPG + peaks)
-  album_id: text('album_id'), // Associated album ID
   public: boolean('public').default(false).notNull(),
   testnet: text('testnet'),
   mainnet: text('mainnet'),

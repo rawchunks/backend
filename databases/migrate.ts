@@ -112,6 +112,8 @@ export async function runMigrations() {
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
     );
   `;
+  await songSql`CREATE INDEX IF NOT EXISTS albums_creator_created_idx ON albums (creator, created_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS albums_public_created_idx ON albums (created_at DESC) WHERE public = true;`;
   await songSql`
     CREATE TABLE IF NOT EXISTS songs (
       id TEXT PRIMARY KEY,
@@ -137,7 +139,6 @@ export async function runMigrations() {
       image TEXT,
       video TEXT,
       snippet JSONB,
-      album_id TEXT REFERENCES albums(id) ON DELETE SET NULL,
       public BOOLEAN DEFAULT FALSE NOT NULL,
       testnet TEXT,
       mainnet TEXT,
@@ -150,6 +151,41 @@ export async function runMigrations() {
       published_at TIMESTAMPTZ,
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
     );
+  `;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS album_songs (
+      album_id TEXT NOT NULL REFERENCES albums(id) ON DELETE CASCADE,
+      song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
+      position INTEGER NOT NULL DEFAULT 0,
+      added_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (album_id, song_id)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS album_songs_album_position_idx ON album_songs (album_id, position);`;
+  await songSql`CREATE INDEX IF NOT EXISTS album_songs_song_idx ON album_songs (song_id);`;
+  await songSql`
+    DO $$ BEGIN
+      IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public'
+          AND table_name = 'songs'
+          AND column_name = 'album_id'
+      ) THEN
+        INSERT INTO album_songs (album_id, song_id, position, added_at)
+        SELECT
+          s.album_id,
+          s.id,
+          (ROW_NUMBER() OVER (PARTITION BY s.album_id ORDER BY s.created_at ASC, s.id ASC) - 1)::integer,
+          s.created_at
+        FROM songs s
+        JOIN albums a ON a.id = s.album_id
+        WHERE s.album_id IS NOT NULL
+        ON CONFLICT (album_id, song_id) DO NOTHING;
+
+        ALTER TABLE songs DROP COLUMN IF EXISTS album_id;
+      END IF;
+    END $$;
   `;
 
   await songSql`
