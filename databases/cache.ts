@@ -160,3 +160,19 @@ export async function cached<T>(
     return result;
   });
 }
+
+export const MARKET_FOLDS_CACHE_PREFIX = 'songs:market:folds:';
+
+export async function invalidateMarketSongCache(): Promise<void> {
+  const keys: string[] = [];
+  for (const mode of ['testnet', 'mainnet'] as const) {
+    keys.push(`songs:all:${mode}`);
+    for (const limit of [12, 20, 50, 100]) {
+      keys.push(`${MARKET_FOLDS_CACHE_PREFIX}${mode}:${limit}`);
+      for (const win of [15, 30, 60]) {
+        keys.push(`${MARKET_FOLDS_CACHE_PREFIX}${mode}:${limit}:${win}`);
+      }
+    }
+  }
+  await cacheDel(...keys);
+}
