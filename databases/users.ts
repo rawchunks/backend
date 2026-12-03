@@ -249,7 +249,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
     const insertedSongs = await songSql`
       INSERT INTO songs (
         id, title, family, basis, creator, source, version, url, duration, tags,
-        licenses, stream_price, license_price, network, image, album_id, public, metadata_cid
+        licenses, stream_price, license_price, image, public, metadata_cid
       )
       SELECT
         ${newSongId},
@@ -265,9 +265,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
         ${Number(template.licenses ?? 0)},
         ${Number(template.stream_price ?? 0.01)},
         ${Number(template.license_price ?? 5)},
-        NULL,
         ${template.image ?? null},
-        NULL,
         false,
         NULL
       WHERE NOT EXISTS (
