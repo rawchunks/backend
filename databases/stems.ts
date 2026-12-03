@@ -65,7 +65,7 @@ export async function createStemsBatch(
         .values({ ...t, is_active: false })
         .onConflictDoUpdate({
           target: takes.id,
-          set: { url: t.url, is_active: false },
+          set: { url: t.url, is_active: false, ...(t.provenance !== undefined ? { provenance: t.provenance } : {}) },
           setWhere: scope,
         })
     );
