@@ -19,7 +19,9 @@ import {
   deleteAlbum,
   addSongToAlbum,
   removeSongFromAlbum,
+  reorderAlbumSongs,
   getSongsByAlbum,
+  isPublicSongInActiveMode,
 } from './albums.js';
 import {
   createPlaylist,
@@ -109,15 +111,17 @@ const songPatch = z.object({
   metadata_cid: z.string().nullable().optional(),
   image: z.string().nullable().optional(),
   video: z.string().nullable().optional(),
-  album_id: z.string().nullable().optional(),
   public: z.boolean().optional(),
   network: text.nullable().optional(),
   chain_song_id: text.nullable().optional(),
   tx_hash: text.nullable().optional(),
 }).strict().refine(data => Object.keys(data).length > 0, 'At least one song field is required');
 
-async function projectOne<T extends Partial<NewSong>>(song: T) {
-  return (await projectSongs([song]))[0];
+async function projectOne<T extends Partial<NewSong>>(
+  song: T,
+  options?: { includePrivateAlbums?: boolean },
+) {
+  return (await projectSongs([song], options))[0];
 }
 
 async function projectFolds(folds: MarketFoldsResponse) {
@@ -173,6 +177,47 @@ const albumPatch = z.object({
   releaseConfig: albumReleaseConfigSchema,
   public: z.boolean().optional(),
 }).strict().refine(data => Object.keys(data).length > 0, 'At least one album field is required');
+
+const albumOrderBody = z.object({
+  userAddress: address.optional(),
+  songIds: z.array(text),
+}).strict();
+
+function isPrivateWorkspacePlaybackContext(request: FastifyRequest): boolean {
+  const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
+  return playbackContext.startsWith('profile') || playbackContext.startsWith('dashboard');
+}
+
+async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress: string): Promise<boolean> {
+  if (request.headers['x-session-user-address'] !== undefined) {
+    try {
+      const userAddress = readUser(request);
+      await checkUserOrPair(userAddress, ownerAddress);
+      return true;
+    } catch (error) {
+      if (error instanceof RequestError) return false;
+      throw error;
+    }
+  }
+  const token = extractSessionToken(request);
+  if (token) {
+    const payload = parseComposeToken(token);
+    const now = Math.floor(Date.now() / 1000);
+    if (payload?.sub && (!payload.exp || payload.exp >= now)) {
+      try {
+        const parsedSub = parseAddress(payload.sub).value;
+        await checkUserOrPair(parsedSub, ownerAddress);
+        return true;
+      } catch (error) {
+        if (error instanceof RequestError || (error instanceof Error && error.message === 'Invalid wallet address')) {
+          return false;
+        }
+        throw error;
+      }
+    }
+  }
+  return false;
+}
 
 function resolveViewerAddresses(request: FastifyRequest): string[] {
   const raw = [
@@ -272,6 +317,8 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
 }
 
 const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
+const OWNER_CACHE_CONTROL = 'private, no-store';
+const OWNER_VARY_HEADER = 'x-session-user-address, x-wallet-auth-token, authorization';
 
 export const databaseRouter: FastifyPluginAsync = async app => {
   const requireSongReader = async (request: FastifyRequest, id: string) => {
@@ -393,7 +440,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         const rows = query.limit === undefined && query.offset === undefined
           ? await listSongsByCreator(query.creator)
           : await listSongsByCreator(query.creator, query.limit, query.offset);
-        return reply.send(await projectSongs(rows));
+        return reply.send(await projectSongs(rows, { includePrivateAlbums: true }));
       }
       if (query.paginated === 'true' || query.sort || query.genre || query.search || query.sinceMinutes) {
         reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
@@ -471,8 +518,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   app.post('/songs/:id/play', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
-      const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
-      if (playbackContext.startsWith('profile')) {
+      if (isPrivateWorkspacePlaybackContext(request)) {
         const existing = await getSongById(id);
         if (!existing) return reply.status(404).send({ error: 'Song not found' });
         return reply.send({ id: existing.id, plays: existing.plays ?? 0, last_played_at: existing.last_played_at, skipped: true });
@@ -501,12 +547,20 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         existing = await songsModule.getSongByTitleSlug(id, creator);
       }
       if (!existing) return reply.status(404).send({ error: 'Song not found' });
+      let viewerIsOwner = false;
       if (!isPublicInMode(existing)) {
         await readSong(request, existing.id);
+        viewerIsOwner = true;
+      } else {
+        viewerIsOwner = await isAuthenticatedOwner(request, existing.creator);
+      }
+      reply.header('Vary', OWNER_VARY_HEADER);
+      if (viewerIsOwner) {
+        reply.header('Cache-Control', OWNER_CACHE_CONTROL);
       }
       const project = await getFullSongProject(existing.id);
       if (!project?.song) return reply.status(404).send({ error: 'Song not found' });
-      return reply.send({ ...project, song: await projectOne(project.song) });
+      return reply.send({ ...project, song: await projectOne(project.song, { includePrivateAlbums: viewerIsOwner }) });
     } catch (error) { return failure(request, reply, error, 'Failed to retrieve song'); }
   });
 
@@ -546,8 +600,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id } = request.params as { id: string };
       const listenedSeconds = (request.body as any)?.listenedSeconds;
       if (typeof listenedSeconds !== 'number' || !Number.isFinite(listenedSeconds) || listenedSeconds < 0 || ((request.body as any)?.terminal !== undefined && typeof (request.body as any)?.terminal !== 'boolean')) throw new RequestError('Invalid playback checkpoint', 400);
-      const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
-      const isPrivateWorkspacePlayback = playbackContext.startsWith('profile');
+      const isPrivateWorkspacePlayback = isPrivateWorkspacePlaybackContext(request);
       const viewerAddresses = resolveViewerAddresses(request);
       const viewer =
         (request.headers['x-user-address'] as string | undefined) ||
@@ -556,18 +609,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
 
       const intentId = String((request.body as any)?.paymentIntentId || '');
       if (request.headers['x-credit-source'] || intentId.startsWith('crd:')) {
-        if (listenedSeconds >= 10 && id && !isPrivateWorkspacePlayback) {
-          await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : (viewer || intentId)).catch(() => { });
-        }
-        const { checkpointCredits } = await import('../credits/billing.js');
-        const creditCheckpoint = await checkpointCredits(request);
-        const receiptHeaders = (creditCheckpoint.result as any)?.headers as Record<string, string> | undefined;
-        if (receiptHeaders) {
-          for (const [name, value] of Object.entries(receiptHeaders)) reply.header(name, value);
-          reply.header('access-control-expose-headers', Object.keys(receiptHeaders).join(', '));
-        }
-        const status = creditCheckpoint.result.status;
-        return reply.status(status === 'queued' || status === 'submitted' ? 202 : 200).send(creditCheckpoint);
+        return reply.status(402).send({ error: 'Streaming requires an active wallet session' });
       }
       const song = await getSongById(id);
       if (!song) return reply.status(404).send({ error: 'Song not found' });
@@ -626,7 +668,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         ...(tx_hash !== undefined ? { tx_hash: tx_hash ? { [mode]: tx_hash } : null } : {}),
       };
       const updated = await updateSong(id, patch);
-      return updated ? reply.send(await projectOne(updated)) : reply.status(404).send({ error: 'Song not found' });
+      return updated ? reply.send(await projectOne(updated, { includePrivateAlbums: true })) : reply.status(404).send({ error: 'Song not found' });
     } catch (error) { return failure(request, reply, error, 'Failed to update song'); }
   });
   app.post('/songs/:id/remix', async (request, reply) => {
@@ -644,7 +686,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         const existingSongs = (await listSongsByCreator(creator)) || [];
         const existing = existingSongs.find((s) => s.source === source.id);
         if (existing) {
-          return reply.status(200).send(await projectOne(existing));
+          return reply.status(200).send(await projectOne(existing, { includePrivateAlbums: true }));
         }
       }
       const song = await createSong({
@@ -677,7 +719,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
           payer: creator,
         }).catch(() => { });
       }
-      return reply.status(201).send(await projectOne(song));
+      return reply.status(201).send(await projectOne(song, { includePrivateAlbums: true }));
     } catch (error) { return failure(request, reply, error, 'Could not create remix'); }
   });
   app.delete('/songs/:id', async (request, reply) => {
@@ -699,7 +741,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     try {
       const { id } = request.params as { id: string };
       await readSong(request, id);
-      return reply.status(201).send(await projectOne(await copySong(id)));
+      return reply.status(201).send(await projectOne(await copySong(id), { includePrivateAlbums: true }));
     } catch (error) { return failure(request, reply, error, 'Could not open a song version'); }
   });
   app.get('/songs/:id/takes', async (request, reply) => {
@@ -728,7 +770,15 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     try {
       const { creator, public: isPub } = request.query as { creator?: string; public?: string };
       if (creator) {
-        return reply.send(await listAlbumsByCreator(creator));
+        address.parse(creator);
+        if (isPub === 'true') {
+          reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+          return reply.send(await listAlbumsByCreator(creator, { publicOnly: true }));
+        }
+        reply.header('Vary', OWNER_VARY_HEADER);
+        const isOwner = await isAuthenticatedOwner(request, creator);
+        reply.header('Cache-Control', isOwner ? OWNER_CACHE_CONTROL : PUBLIC_CACHE_CONTROL);
+        return reply.send(await listAlbumsByCreator(creator, { publicOnly: !isOwner }));
       }
       if (isPub === 'true') {
         reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
@@ -768,10 +818,40 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   app.get('/albums/:id', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      reply.header('Vary', OWNER_VARY_HEADER);
       const album = await getAlbumById(id);
       if (!album) return reply.status(404).send({ error: 'Album not found' });
-      const songs = await getSongsByAlbum(id);
-      return reply.send({ ...album, songs: await projectSongs(songs) });
+
+      let isOwner = false;
+      if (!album.public) {
+        const userAddress = readUser(request);
+        await checkUserOrPair(userAddress, album.creator);
+        isOwner = true;
+      } else {
+        isOwner = await isAuthenticatedOwner(request, album.creator);
+      }
+
+      reply.header('Cache-Control', isOwner ? OWNER_CACHE_CONTROL : PUBLIC_CACHE_CONTROL);
+      const albumSongsList = await getSongsByAlbum(id);
+      const publicSongsList = albumSongsList.filter(isPublicSongInActiveMode);
+
+      if (isOwner) {
+        return reply.send({
+          ...album,
+          song_ids: albumSongsList.map((song) => song.id),
+          song_count: albumSongsList.length,
+          public_song_count: publicSongsList.length,
+          songs: await projectSongs(albumSongsList, { includePrivateAlbums: true }),
+        });
+      }
+
+      return reply.send({
+        ...album,
+        song_ids: publicSongsList.map((song) => song.id),
+        song_count: publicSongsList.length,
+        public_song_count: publicSongsList.length,
+        songs: await projectSongs(publicSongsList, { includePrivateAlbums: false }),
+      });
     } catch (error) {
       return failure(request, reply, error, 'Failed to get album');
     }
@@ -815,6 +895,24 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     }
   });
 
+  app.put('/albums/:id/songs/order', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const userAddress = readUser(request);
+      const body = albumOrderBody.parse(request.body);
+      if (body.userAddress) {
+        await checkUserOrPair(userAddress, body.userAddress);
+      }
+      const existing = await getAlbumById(id);
+      if (!existing) return reply.status(404).send({ error: 'Album not found' });
+      await checkUserOrPair(userAddress, existing.creator);
+      const songIds = await reorderAlbumSongs(id, body.songIds);
+      return reply.send({ success: true, albumId: id, song_ids: songIds });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to reorder album songs');
+    }
+  });
+
   app.post('/albums/:id/songs', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
@@ -823,7 +921,9 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       if (!existing) return reply.status(404).send({ error: 'Album not found' });
       await checkUserOrPair(userAddress, existing.creator);
       const { songId } = z.object({ songId: text }).parse(request.body);
-      await readSong(request, songId);
+      const song = await getSongById(songId);
+      if (!song) return reply.status(404).send({ error: 'Song not found' });
+      await checkUserOrPair(userAddress, song.creator);
       const ok = await addSongToAlbum(id, songId);
       if (!ok) return reply.status(404).send({ error: 'Song not found' });
       return reply.send({ success: true, albumId: id, songId });
@@ -839,9 +939,12 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const existing = await getAlbumById(id);
       if (!existing) return reply.status(404).send({ error: 'Album not found' });
       await checkUserOrPair(userAddress, existing.creator);
-      const ok = await removeSongFromAlbum(songId);
-      if (!ok) return reply.status(404).send({ error: 'Song not found' });
-      return reply.send({ success: true, songId });
+      const song = await getSongById(songId);
+      if (!song) return reply.status(404).send({ error: 'Song not found' });
+      await checkUserOrPair(userAddress, song.creator);
+      const ok = await removeSongFromAlbum(id, songId);
+      if (!ok) return reply.status(404).send({ error: 'Song not found in album' });
+      return reply.send({ success: true, albumId: id, songId });
     } catch (error) {
       return failure(request, reply, error, 'Failed to remove song from album');
     }
