@@ -262,12 +262,17 @@ export class Service {
         if (!task) return { status: 'pending', progress: 0 };
         if (task.status !== 'ready') {
           const result = { status: task.status, progress: task.progress ?? 0, error: task.error };
-          if (task.status === 'error') { ctx.result = result; await assertLease.save(taskId, ctx, { terminal: true }); }
+          if (task.status === 'error') {
+            ctx.result = result;
+            await assertLease.save(taskId, ctx, { terminal: true });
+            void settleTaskPayment(taskId, false, { reason: task.error || 'Generation failed' }).catch(() => {});
+          }
           return result;
         }
         if (!Array.isArray(task.audio_urls) || !task.audio_urls.length || task.audio_urls.some((url) => typeof url !== 'string' || !url)) {
           ctx.result = { status: 'error', progress: 0, error: 'Worker completed without valid audio output' };
           await assertLease.save(taskId, ctx, { terminal: true });
+          void settleTaskPayment(taskId, false, { reason: 'Worker completed without valid audio output' }).catch(() => {});
           return ctx.result;
         }
         const fallback = typeof parent.duration === 'number' && Number.isFinite(parent.duration) && parent.duration > 0 ? parent.duration : undefined;
@@ -336,7 +341,6 @@ export class Service {
             mood: target.mood ?? [],
             vocal: target.vocal ?? [],
             image: target.image,
-            album_id: target.album_id,
           };
           const resolvedSeed =
             ctx.metas?.[index]?.seed ??
@@ -431,6 +435,7 @@ export class Service {
         if (urlsChanged || missingIndices.length > 0) await save();
         throw err;
       }
+      void settleTaskPayment(taskId, true).catch(() => {});
       return completedResult;
     });
   }
