@@ -276,3 +276,68 @@ export async function upsampleCoverPrompt(
   }
   return caption;
 }
+
+export function storeCover(bytes: Buffer, mimeType: string) {
+  if (!bytes.length || !/^image\/[\w.+-]+$/.test(mimeType)) {
+    throw Object.assign(new Error('Upload an image file'), { statusCode: 400 });
+  }
+  return uploadToR2('songs', `covers/${randomUUID()}`, bytes, mimeType);
+}
+
+function buildVisualRequest(basedOn: string, kind: Cover['kind']): string {
+  if (kind === 'album') {
+    return `Minimal cover for a song, based on ${basedOn}. *DO NOT* add *ANY* text on the image. Style: ${COVER_BRAND}`;
+  }
+  if (kind === 'genre') {
+    return `Visual centerpiece representing the musical genre ${basedOn}. Palette and lighting: ${COVER_BRAND_COLORS}.`;
+  }
+  return `Visual centerpiece inspired by ${basedOn}. Palette and lighting: ${COVER_BRAND_COLORS}.`;
+}
+
+export async function generateCoverArt(input: Cover): Promise<string> {
+  let baseUrl = (process.env.VIDEO_API_URL || '').trim();
+  while (baseUrl.endsWith('/')) baseUrl = baseUrl.slice(0, -1);
+  if (!baseUrl) {
+    throw Object.assign(new Error('VIDEO_API_URL is not configured'), { statusCode: 500 });
+  }
+
+  const basedOn = buildCoverBasis(input);
+  if (!basedOn) {
+    throw Object.assign(new Error('Cover context is empty'), { statusCode: 400 });
+  }
+
+  const kind = input.kind ?? 'song';
+  const basePrompt = buildVisualRequest(basedOn, kind);
+  const upsampledPrompt = await upsampleCoverPrompt(basePrompt, kind);
+
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const response = await fetch(`${baseUrl}/image`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      prompt: upsampledPrompt,
+      width: 1024,
+      height: 1024,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    const err: any = new Error('Failed to generate cover image');
+    err.statusCode = 502;
+    err.upstreamStatus = response.status;
+    err.upstreamBody = errorText;
+    throw err;
+  }
+
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (!bytes.length) {
+    throw Object.assign(new Error('No image data returned from cover model'), { statusCode: 502 });
+  }
+
+  const mimeType = response.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
+  return storeCover(bytes, mimeType);
+}
