@@ -232,151 +232,6 @@ const PRODUCTION_VOCAL_TOOLS = [
   },
 ];
 
-const AGENT_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'read_styles_library',
-      description: 'Read the Studio style tags library to see valid sonic/production tags.',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'read_parameters_library',
-      description: 'Read the Studio global parameters library (valid BPM range, musical keys/scales, durations, and language codes).',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'read_lyrics_library',
-      description: 'Read the Lyrics Canvas bracketed tags library (Structure, Intensity, Solo, Vocal style tags).',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_title',
-      description: 'Populate the song title field.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: { type: 'string', description: 'Evocative, concise song title (2-5 words).' },
-        },
-        required: ['title'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_prompt',
-      description: 'Populate the Studio musical prompt describing genre, rhythm, arrangement, instruments, and production vibe.',
-      parameters: {
-        type: 'object',
-        properties: {
-          prompt: {
-            type: 'string',
-            description: 'Rich sonic production prompt for AceStep (max 350 chars). Describe style, groove, instruments, and atmosphere.',
-          },
-        },
-        required: ['prompt'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_vocal_config',
-      description: 'Configure whether the song is instrumental, its vocal language, and segmented vocal characteristics (1 per section across Voice Type, Register & Range, Vocal Timbre, Vocal Delivery).',
-      parameters: {
-        type: 'object',
-        properties: {
-          instrumental: {
-            type: 'boolean',
-            description: 'true ONLY if the user explicitly asked for an instrumental/beat with no vocals; false otherwise.',
-          },
-          vocalLanguage: {
-            type: 'string',
-            description: '2-letter ISO language code. Default to "en" (or the language the user wrote the prompt in) unless the user explicitly asks for lyrics in another language.',
-          },
-          vocal: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'When instrumental=false, select up to 1 tag per vocal section (Voice Type, Register & Range, Vocal Timbre, Vocal Delivery) from the styles library.',
-          },
-        },
-        required: ['instrumental', 'vocalLanguage'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_style_tags',
-      description: 'Populate the segmented Studio conditioning tags: Genres & Sub-Genres (1-3 tags), Production & Sound (1 per section across Timbre, Production, Mix & Space, Era), and Mood & Atmosphere (1-3 tags).',
-      parameters: {
-        type: 'object',
-        properties: {
-          genres: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '1 to 3 Genre / Sub-Genre tags from the GENRES library.',
-          },
-          production: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Up to 4 Production & Sound tags (at most 1 per section: Timbre, Production, Mix & Space, Era) from the PRODUCTION library.',
-          },
-          mood: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '1 to 3 Mood & Atmosphere tags from the MOOD library.',
-          },
-          tags: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Optional combined array of style tags.',
-          },
-        },
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_global_parameters',
-      description: 'Populate the global musical parameters (BPM, time signature, key & scale, and duration in seconds).',
-      parameters: {
-        type: 'object',
-        properties: {
-          bpm: { type: 'integer', description: 'Tempo in BPM (40-220).' },
-          timeSignature: {
-            type: 'string',
-            enum: ['2', '3', '4', '6'],
-            description: 'Meter numerator: "4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), or "2" (2/4 March).',
-          },
-          keyScale: { type: 'string', description: 'Musical key and scale, e.g. "A minor", "C major", "F# minor".' },
-          audioDuration: { type: 'integer', description: 'Song duration in seconds (e.g. 90, 120, 180).' },
-        },
-        required: ['bpm', 'keyScale', 'audioDuration'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'trigger_cover',
-      description: 'Invoke the Studio cover art generator function (no prompt needed; uses song context automatically).',
-      parameters: { type: 'object', properties: {}, additionalProperties: false },
-    },
-  },
-];
-
 interface StreamToolCall {
   id: string;
   name: string;
@@ -639,13 +494,26 @@ export async function translateImageToSongPrompt(params: {
   return raw.replace(/^["']+|["']+$/g, '').trim();
 }
 
+function parseToolArgs(raw: string): Record<string, any> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 /**
- * Orchestrates the full Songwriter Agent (/vibe) workflow in real-time:
- * 0. ONLY if an image is attached, translates the image into a natural song prompt via nvidia/Nemotron-3.5-Super-VL
- * 1. Nemotron-3-Ultra inspects the modular libraries on demand (read_styles_library, read_parameters_library, read_lyrics_library)
- * 2. Streams field updates (title, prompt, instrumental, vocalLanguage, tags, bpm, keyScale, audioDuration) live
- * 3. Invokes generateCoverArt directly in parallel (without generating an image prompt)
- * 4. Streams poetic, bracket-tagged lyrics token-by-token into the Lyrics Canvas
+ * Orchestrates the Songwriter Agent (/vibe) using an Instant DAG Progressive-Discovery Harness:
+ * 0. Media pre-processing (parallel Vision VL + Audio DSP/STT when attached)
+ * 1. Node 1 (Tier-1 Index + Core Brief): sets title, prompt, vocal config, global parameters,
+ *    and selects Genre & Mood pillars from the dynamic Tier-1 index to progressively disclose
+ * 2. Node 2 Parallel Fan-Out:
+ *    - 2a: Full Tier-2 Genre & Mood libraries (all tags + full descriptions) for opened pillars (+ on-demand pillar reader)
+ *    - 2b: Full Tier-2 Production & Vocal libraries (all sections + full descriptions)
+ *    - 2c: Token-by-token Lyrics stream (when non-instrumental)
+ * Cover art is decoupled to standalone POST /api/generation/cover (cover.ts), invoked non-blocking by Studio.
  */
 export async function runVibeAgentStream(params: {
   userPrompt?: string;
@@ -720,7 +588,9 @@ export async function runVibeAgentStream(params: {
     timeSignature: '4' as '2' | '3' | '4' | '6',
     keyScale: audioAnalysis?.features?.keyScale || 'A minor',
     audioDuration: 120,
-    coverTriggered: false,
+    openedGenrePillars: [] as string[],
+    openedMoodPillars: [] as string[],
+    coreFieldsEmitted: 0,
   };
 
   if (audioAnalysis?.features) {
@@ -728,155 +598,19 @@ export async function runVibeAgentStream(params: {
     emit({ type: 'field', field: 'keyScale', value: state.keyScale });
   }
 
-  let coverPromise: Promise<void> | null = null;
+  emit({ type: 'status', step: 'Composing song details...' });
 
-  const startCoverGeneration = () => {
-    if (coverPromise) return;
-    state.coverTriggered = true;
-    emit({ type: 'cover_start' });
-    coverPromise = (async () => {
-      try {
-        const imageUrl = await generateCoverArt({
-          prompt: state.prompt || effectivePrompt,
-          title: state.title || undefined,
-          style: state.tags.length ? state.tags.join(', ') : undefined,
-        });
-        emit({ type: 'cover', imageUrl });
-      } catch (err: any) {
-        // Non-fatal if cover art fails; rest of the song form still completes
-        console.warn('[Vibe Agent] Cover generation warning:', err?.message || err);
-      }
-    })();
-  };
-
-  const handleActionTool = (call: StreamToolCall): string => {
-    let args: Record<string, any> = {};
-    try {
-      args = call.arguments ? JSON.parse(call.arguments) : {};
-    } catch {
-      args = {};
-    }
-
-    switch (call.name) {
-      case 'read_styles_library':
-        return getStylesLibraryContext();
-      case 'read_parameters_library':
-        return getParametersLibraryContext();
-      case 'read_lyrics_library':
-        return getLyricsLibraryContext();
-      case 'set_title': {
-        const cleanTitle = typeof args.title === 'string' ? args.title.trim().slice(0, 100) : '';
-        if (cleanTitle) {
-          state.title = cleanTitle;
-          emit({ type: 'field', field: 'title', value: cleanTitle });
-        }
-        return 'ok';
-      }
-      case 'set_prompt': {
-        const cleanPrompt = typeof args.prompt === 'string' ? args.prompt.trim().slice(0, 500) : '';
-        if (cleanPrompt) {
-          state.prompt = cleanPrompt;
-          emit({ type: 'field', field: 'prompt', value: cleanPrompt });
-        }
-        return 'ok';
-      }
-      case 'set_vocal_config': {
-        const isInst = Boolean(args.instrumental);
-        const lang = normalizeLanguage(args.vocalLanguage);
-        state.instrumental = isInst;
-        state.vocalLanguage = lang;
-        emit({ type: 'field', field: 'instrumental', value: isInst });
-        if (!isInst) {
-          emit({ type: 'field', field: 'vocalLanguage', value: lang });
-          const vocalTags = normalizeVocal(args.vocal);
-          if (vocalTags.length > 0) {
-            state.vocal = vocalTags;
-            emit({ type: 'field', field: 'vocal', value: vocalTags });
-          }
-        } else {
-          state.vocal = [];
-          emit({ type: 'field', field: 'vocal', value: [] });
-        }
-        return 'ok';
-      }
-      case 'set_style_tags': {
-        const rawPool = [
-          ...(Array.isArray(args.genres) ? args.genres : []),
-          ...(Array.isArray(args.production) ? args.production : []),
-          ...(Array.isArray(args.mood) ? args.mood : []),
-          ...(Array.isArray(args.tags) ? args.tags : []),
-        ];
-        const genres = normalizeGenres(
-          Array.isArray(args.genres) && args.genres.length > 0 ? args.genres : rawPool
-        );
-        const production = normalizeProduction(
-          Array.isArray(args.production) && args.production.length > 0 ? args.production : rawPool
-        );
-        const mood = normalizeMood(
-          Array.isArray(args.mood) && args.mood.length > 0 ? args.mood : rawPool
-        );
-        if (genres.length > 0) {
-          state.genres = genres;
-          emit({ type: 'field', field: 'genres', value: genres });
-        }
-        if (production.length > 0) {
-          state.production = production;
-          emit({ type: 'field', field: 'production', value: production });
-        }
-        if (mood.length > 0) {
-          state.mood = mood;
-          emit({ type: 'field', field: 'mood', value: mood });
-        }
-        const combined = Array.from(new Set([...state.genres, ...state.production, ...state.mood]));
-        if (combined.length > 0) {
-          state.tags = combined;
-          emit({ type: 'field', field: 'tags', value: combined });
-        }
-        return 'ok';
-      }
-      case 'set_global_parameters': {
-        const bpm = normalizeBpm(args.bpm);
-        const timeSignature = normalizeTimeSignature(args.timeSignature);
-        const keyScale = normalizeKeyScale(args.keyScale);
-        const audioDuration = normalizeDuration(args.audioDuration);
-        if (bpm) {
-          state.bpm = bpm;
-          emit({ type: 'field', field: 'bpm', value: bpm });
-        }
-        if (timeSignature) {
-          state.timeSignature = timeSignature;
-          emit({ type: 'field', field: 'timeSignature', value: timeSignature });
-        }
-        if (keyScale) {
-          state.keyScale = keyScale;
-          emit({ type: 'field', field: 'keyScale', value: keyScale });
-        }
-        if (audioDuration) {
-          state.audioDuration = audioDuration;
-          emit({ type: 'field', field: 'audioDuration', value: audioDuration });
-        }
-        return 'ok';
-      }
-      case 'trigger_cover': {
-        startCoverGeneration();
-        return 'cover_triggered';
-      }
-      default:
-        return 'unknown_tool';
-    }
-  };
-
-  emit({ type: 'status', step: 'Reading Studio libraries...' });
-
-  const messages: any[] = [
+  // Node 1: Core creative brief + Tier-1 pillar router
+  const briefMessages: any[] = [
     {
       role: 'system',
       content: [
         'You are the Studio Songwriter & Producer Agent for Rawchunks.',
-        'Your job is to configure the Studio form fields based on the user vibe prompt.',
-        'Workflow:',
-        '1. First, call `read_styles_library` and `read_parameters_library` to inspect valid Studio style tags and parameter constraints (do NOT guess tag names before reading the library).',
-        '2. Next, call `set_title`, `set_prompt`, `set_vocal_config`, `set_style_tags`, `set_global_parameters`, and `trigger_cover` to populate every field of the form.',
+        'Call `set_title`, `set_prompt`, `set_vocal_config`, `set_global_parameters`, and `open_style_pillars` in parallel to configure the core Studio fields and select which Genre and Mood pillars to disclose.',
+        '',
+        getStylePillarsIndex(),
+        '',
+        getParametersLibraryContext(),
       ].join('\n'),
     },
     {
@@ -885,54 +619,257 @@ export async function runVibeAgentStream(params: {
     },
   ];
 
-  // Up to 2 tool turns: Turn 1 reads the independent libraries on-demand; Turn 2 streams the setter tool calls
-  for (let turn = 0; turn < 2; turn++) {
-    const toolOutputs: { call: StreamToolCall; output: string }[] = [];
-    const calls = await streamNebiusToolTurn(
-      messages,
-      'required',
-      async (call) => {
-        const output = handleActionTool(call);
-        toolOutputs.push({ call, output });
-      },
-      signal
-    );
+  await streamNebiusToolTurn(
+    briefMessages,
+    BRIEF_TOOLS,
+    'required',
+    (call) => {
+      const args = parseToolArgs(call.arguments);
+      switch (call.name) {
+        case 'set_title': {
+          const cleanTitle = typeof args.title === 'string' ? args.title.trim().slice(0, 100) : '';
+          if (cleanTitle) {
+            state.title = cleanTitle;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'title', value: cleanTitle });
+          }
+          break;
+        }
+        case 'set_prompt': {
+          const cleanPrompt = typeof args.prompt === 'string' ? args.prompt.trim().slice(0, 500) : '';
+          if (cleanPrompt) {
+            state.prompt = cleanPrompt;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'prompt', value: cleanPrompt });
+          }
+          break;
+        }
+        case 'set_vocal_config': {
+          const isInst = Boolean(args.instrumental);
+          const lang = normalizeLanguage(args.vocalLanguage);
+          state.instrumental = isInst;
+          state.vocalLanguage = lang;
+          state.coreFieldsEmitted += 1;
+          emit({ type: 'field', field: 'instrumental', value: isInst });
+          if (!isInst) {
+            emit({ type: 'field', field: 'vocalLanguage', value: lang });
+          } else {
+            state.vocal = [];
+            emit({ type: 'field', field: 'vocal', value: [] });
+          }
+          break;
+        }
+        case 'set_global_parameters': {
+          const bpm = normalizeBpm(args.bpm);
+          const timeSignature = normalizeTimeSignature(args.timeSignature);
+          const keyScale = normalizeKeyScale(args.keyScale);
+          const audioDuration = normalizeDuration(args.audioDuration);
+          if (bpm) {
+            state.bpm = bpm;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'bpm', value: bpm });
+          }
+          if (timeSignature) {
+            state.timeSignature = timeSignature;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'timeSignature', value: timeSignature });
+          }
+          if (keyScale) {
+            state.keyScale = keyScale;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'keyScale', value: keyScale });
+          }
+          if (audioDuration) {
+            state.audioDuration = audioDuration;
+            state.coreFieldsEmitted += 1;
+            emit({ type: 'field', field: 'audioDuration', value: audioDuration });
+          }
+          break;
+        }
+        case 'open_style_pillars': {
+          if (Array.isArray(args.genrePillars)) {
+            state.openedGenrePillars = args.genrePillars.map((v: unknown) => String(v)).filter(Boolean);
+          }
+          if (Array.isArray(args.moodPillars)) {
+            state.openedMoodPillars = args.moodPillars.map((v: unknown) => String(v)).filter(Boolean);
+          }
+          break;
+        }
+      }
+    },
+    signal,
+  );
 
-    if (!calls.length) break;
+  if (state.coreFieldsEmitted === 0) {
+    throw Object.assign(new Error('Songwriter agent did not populate song details'), { statusCode: 502 });
+  }
 
-    const hasSetters = calls.some((c) => c.name.startsWith('set_') || c.name === 'trigger_cover');
-    const hasReaders = calls.some((c) => c.name.startsWith('read_'));
+  const meterLabel =
+    PARAMETERS_LIBRARY.timeSignature.values.find((t) => t.id === state.timeSignature)?.label
+    || `${state.timeSignature}/4`;
 
-    messages.push({
-      role: 'assistant',
-      content: null,
-      tool_calls: calls.map((c) => ({
-        id: c.id,
-        type: 'function',
-        function: { name: c.name, arguments: c.arguments || '{}' },
-      })),
-    });
+  const songBrief = [
+    `User Vibe Prompt: ${effectivePrompt}`,
+    state.title ? `Song Title: ${state.title}` : '',
+    state.prompt ? `Musical Style & Arrangement: ${state.prompt}` : '',
+    `Instrumental: ${state.instrumental}`,
+    `BPM: ${state.bpm}, Time Signature: ${meterLabel}, Key: ${state.keyScale}, Duration: ${state.audioDuration}s`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-    for (const { call, output } of toolOutputs) {
-      messages.push({
-        role: 'tool',
-        tool_call_id: call.id,
-        name: call.name,
-        content: output,
-      });
+  // Node 2a: Progressive Tier-2 Disclosure for Genres & Mood (full unstripped descriptions)
+  const runGenreMoodNode = async (): Promise<void> => {
+    const openedGenreSet = new Set(state.openedGenrePillars.map((id) => id.toLowerCase()));
+    const openedMoodSet = new Set(state.openedMoodPillars.map((id) => id.toLowerCase()));
+    const remainingGenres = openedGenreSet.size > 0
+      ? GENRE_TAGS_LIBRARY.filter((c) => !openedGenreSet.has(c.id.toLowerCase()))
+      : [];
+    const remainingMoods = openedMoodSet.size > 0
+      ? MOOD_TAGS_LIBRARY.filter((c) => !openedMoodSet.has(c.id.toLowerCase()))
+      : [];
+    const otherPillarsLines: string[] = [];
+    if (remainingGenres.length > 0) {
+      otherPillarsLines.push(
+        `Other Genre pillars available via read_style_pillar: ${remainingGenres.map((c) => `${c.id} (${c.label} — ${c.desc})`).join('; ')}`,
+      );
+    }
+    if (remainingMoods.length > 0) {
+      otherPillarsLines.push(
+        `Other Mood pillars available via read_style_pillar: ${remainingMoods.map((c) => `${c.id} (${c.label} — ${c.desc})`).join('; ')}`,
+      );
     }
 
-    // If all setter tools already ran in a single turn, no second turn needed
-    if (hasSetters && !hasReaders) break;
-  }
+    const messages: any[] = [
+      {
+        role: 'system',
+        content: [
+          'Select exact Genre (1-3) and Mood (1-3) tags from the disclosed full tag libraries by calling `set_genre_and_mood`.',
+          ...(otherPillarsLines.length > 0
+            ? ['If you need tags from another pillar, call `read_style_pillar` first.', ...otherPillarsLines]
+            : []),
+          '',
+          getDisclosedCategoryBlock('genre', state.openedGenrePillars),
+          '',
+          getDisclosedCategoryBlock('mood', state.openedMoodPillars),
+        ].join('\n'),
+      },
+      { role: 'user', content: songBrief },
+    ];
 
-  // Ensure cover art is triggered even if the model omitted trigger_cover
-  if (!state.coverTriggered) {
-    startCoverGeneration();
-  }
+    for (let turn = 0; turn < 2; turn++) {
+      const toolOutputs: { call: StreamToolCall; output: string }[] = [];
+      let setCalled = false;
+      const turnTools = turn === 0 ? GENRE_MOOD_TOOLS : [GENRE_MOOD_TOOLS[1]];
+      const calls = await streamNebiusToolTurn(
+        messages,
+        turnTools,
+        'required',
+        (call) => {
+          const args = parseToolArgs(call.arguments);
+          if (call.name === 'read_style_pillar') {
+            const dim = args.dimension === 'mood' ? 'mood' : 'genre';
+            const pillarId = typeof args.pillarId === 'string' ? args.pillarId.trim() : '';
+            const output = getDisclosedCategoryBlock(dim, pillarId ? [pillarId] : undefined);
+            toolOutputs.push({ call, output });
+          } else if (call.name === 'set_genre_and_mood') {
+            setCalled = true;
+            const rawPool = [
+              ...(Array.isArray(args.genres) ? args.genres : []),
+              ...(Array.isArray(args.mood) ? args.mood : []),
+            ];
+            const genres = normalizeGenres(
+              Array.isArray(args.genres) && args.genres.length > 0 ? args.genres : rawPool,
+            );
+            const mood = normalizeMood(
+              Array.isArray(args.mood) && args.mood.length > 0 ? args.mood : rawPool,
+            );
+            if (genres.length > 0) {
+              state.genres = genres;
+              emit({ type: 'field', field: 'genres', value: genres });
+            }
+            if (mood.length > 0) {
+              state.mood = mood;
+              emit({ type: 'field', field: 'mood', value: mood });
+            }
+            toolOutputs.push({ call, output: 'ok' });
+          } else {
+            toolOutputs.push({ call, output: 'unknown_tool' });
+          }
+        },
+        signal,
+      );
 
-  // Stream lyrics token-by-token if the song is not instrumental
-  if (!state.instrumental) {
+      if (!calls.length || setCalled) break;
+
+      messages.push({
+        role: 'assistant',
+        content: null,
+        tool_calls: calls.map((c) => ({
+          id: c.id,
+          type: 'function',
+          function: { name: c.name, arguments: c.arguments || '{}' },
+        })),
+      });
+      for (const { call, output } of toolOutputs) {
+        messages.push({
+          role: 'tool',
+          tool_call_id: call.id,
+          name: call.name,
+          content: output,
+        });
+      }
+    }
+  };
+
+  // Node 2b: Progressive Tier-2 Disclosure for Production & Vocal (full unstripped sections)
+  const runProductionVocalNode = async (): Promise<void> => {
+    const libraries = [
+      getDisclosedCategoryBlock('production'),
+      ...(state.instrumental ? [] : ['', getDisclosedCategoryBlock('vocal')]),
+    ].join('\n');
+
+    const messages: any[] = [
+      {
+        role: 'system',
+        content: [
+          state.instrumental
+            ? 'Select segmented Production & Sound tags (at most 1 per section) by calling `set_production_and_vocal`.'
+            : 'Select segmented Production & Sound tags (at most 1 per section) and Vocal Characteristics (at most 1 per section) by calling `set_production_and_vocal`.',
+          '',
+          libraries,
+        ].join('\n'),
+      },
+      { role: 'user', content: songBrief },
+    ];
+
+    await streamNebiusToolTurn(
+      messages,
+      PRODUCTION_VOCAL_TOOLS,
+      'required',
+      (call) => {
+        if (call.name !== 'set_production_and_vocal') return;
+        const args = parseToolArgs(call.arguments);
+        const production = normalizeProduction(args.production);
+        if (production.length > 0) {
+          state.production = production;
+          emit({ type: 'field', field: 'production', value: production });
+        }
+        if (!state.instrumental) {
+          const vocal = normalizeVocal(args.vocal);
+          if (vocal.length > 0) {
+            state.vocal = vocal;
+            emit({ type: 'field', field: 'vocal', value: vocal });
+          }
+        }
+      },
+      signal,
+    );
+  };
+
+  // Node 2c: Stream lyrics concurrently with Tier-2 tag selection
+  const runLyricsNode = async (): Promise<void> => {
+    if (state.instrumental) return;
     emit({ type: 'status', step: 'Writing lyrics...' });
     emit({ type: 'lyrics_start' });
     await streamSongLyrics({
@@ -944,15 +881,19 @@ export async function runVibeAgentStream(params: {
       onDelta: (delta) => emit({ type: 'lyrics_delta', delta }),
       signal,
     });
-  }
+  };
+
+  const tagsPromise = Promise.all([runGenreMoodNode(), runProductionVocalNode()]).then(() => {
+    const combined = Array.from(new Set([...state.genres, ...state.production, ...state.mood]));
+    if (combined.length > 0) {
+      state.tags = combined;
+      emit({ type: 'field', field: 'tags', value: combined });
+    }
+  });
+
+  await Promise.all([tagsPromise, runLyricsNode()]);
 
   emit({ type: 'songwriter_ready' });
-
-  if (coverPromise) {
-    emit({ type: 'status', step: 'Finalizing cover art...' });
-    await coverPromise;
-  }
-
   emit({ type: 'done' });
 }
 
