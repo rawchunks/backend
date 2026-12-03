@@ -1,7 +1,7 @@
 import { eq, inArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
 import { genreCovers } from './schema/genres.js';
-import { generateCoverArt } from '../generation/router.js';
+import { generateCoverArt } from '../generation/cover.js';
 import { cacheDel } from './cache.js';
 import { NON_GENRE_SLUGS } from '../options.js';
 
@@ -112,10 +112,10 @@ async function generateAndPersistGenreCover(
 
   const task = (async () => {
     try {
-      // Prompt the cover-art agent with "${new-genre}" as both prompt and title
+      // Prompt the cover-art generator with the clean genre label (no duplicate title)
       const imageUrl = await generateFn({
         prompt: label,
-        title: label,
+        kind: 'genre',
       });
 
       const now = new Date();
