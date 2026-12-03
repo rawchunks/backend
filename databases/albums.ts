@@ -309,10 +309,12 @@ export async function reorderAlbumSongs(albumId: string, songIds: string[]): Pro
   return ordered;
 }
 
-export async function getSongsByAlbum(albumId: string) {
-  return songDb
-    .select()
-    .from(songs)
-    .where(eq(songs.album_id, albumId))
-    .orderBy(desc(songs.created_at));
+export async function getSongsByAlbum(albumId: string): Promise<Song[]> {
+  const rows = await songDb
+    .select({ song: songs })
+    .from(albumSongs)
+    .innerJoin(songs, eq(songs.id, albumSongs.song_id))
+    .where(eq(albumSongs.album_id, albumId))
+    .orderBy(asc(albumSongs.position), asc(albumSongs.added_at), asc(albumSongs.song_id));
+  return rows.map((row) => row.song);
 }
