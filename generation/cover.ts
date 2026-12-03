@@ -230,3 +230,49 @@ export async function resolveCoverContext(input: Cover, request?: any): Promise<
     tags: input.tags !== undefined ? input.tags : project.song.tags ?? undefined,
   };
 }
+
+export async function upsampleCoverPrompt(
+  basePrompt: string,
+  kind: Cover['kind'] = 'song',
+): Promise<string> {
+  const nebiusKey = (process.env.NEBIUS_API_KEY || '').trim();
+  if (!nebiusKey) {
+    throw Object.assign(new Error('NEBIUS_API_KEY is not configured'), { statusCode: 500 });
+  }
+
+  const isAlbum = kind === 'album';
+  const response = await fetch(NEBIUS_API_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${nebiusKey}`,
+    },
+    body: JSON.stringify({
+      model: COVER_UPSAMPLER_MODEL,
+      temperature: isAlbum ? 0.85 : 0.65,
+      max_tokens: isAlbum ? 320 : 260,
+      chat_template_kwargs: { enable_thinking: false },
+      messages: [
+        { role: 'system', content: isAlbum ? ALBUM_UPSAMPLER_SYSTEM : VISUAL_UPSAMPLER_SYSTEM },
+        { role: 'user', content: basePrompt },
+      ],
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => '');
+    const err: any = new Error('Failed to upsample cover prompt');
+    err.statusCode = 502;
+    err.upstreamStatus = response.status;
+    err.upstreamBody = errorText;
+    throw err;
+  }
+
+  const data: any = await response.json();
+  const raw = String(data?.choices?.[0]?.message?.content || '');
+  const caption = collapseWhitespace(stripOuterQuotes(raw));
+  if (!caption) {
+    throw Object.assign(new Error('Cover prompt upsampler returned an empty caption'), { statusCode: 502 });
+  }
+  return caption;
+}
