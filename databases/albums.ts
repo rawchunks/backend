@@ -117,10 +117,19 @@ export async function getAlbumIdsBySongIds(
   return result;
 }
 
-export async function createAlbum(data: NewAlbum): Promise<Album> {
-  const [album] = await songDb.insert(albums).values(data).returning();
-  await Promise.all([cacheDel('albums:public'), cacheDel(`albums:creator:${album.creator}`)]);
-  return album;
+export async function createAlbum(data: NewAlbum): Promise<AlbumSummary> {
+  const creator = /^0x/i.test(data.creator) ? data.creator.toLowerCase() : data.creator;
+  const [album] = await songDb
+    .insert(albums)
+    .values({ ...data, creator })
+    .returning();
+  await invalidateAlbumCache({ albumId: album.id, creator: album.creator });
+  return {
+    ...album,
+    song_ids: [],
+    song_count: 0,
+    public_song_count: 0,
+  };
 }
 
 export async function getAlbumById(id: string): Promise<Album | null> {
@@ -131,25 +140,37 @@ export async function getAlbumById(id: string): Promise<Album | null> {
   return album || null;
 }
 
-export async function listAlbumsByCreator(creator: string): Promise<Album[]> {
+export async function listAlbumsByCreator(
+  creator: string,
+  options?: { publicOnly?: boolean },
+): Promise<AlbumSummary[]> {
   const addresses = await resolveIdentityAddresses(creator);
-  return songDb
+  if (addresses.length === 0) return [];
+  const publicOnly = options?.publicOnly === true;
+  const whereClause = publicOnly
+    ? and(inArray(albums.creator, addresses), eq(albums.public, true))
+    : inArray(albums.creator, addresses);
+  const rows = await songDb
     .select()
     .from(albums)
-    .where(inArray(albums.creator, addresses))
+    .where(whereClause)
     .orderBy(desc(albums.created_at));
+  return attachAlbumMetrics(rows, { includePrivateSongs: !publicOnly });
 }
 
-export async function listPublicAlbums(): Promise<Album[]> {
-  const cached = await cacheGet<Album[]>('albums:public');
+export async function listPublicAlbums(): Promise<AlbumSummary[]> {
+  const mode = getNetworkMode();
+  const cacheKey = `albums:public:${mode}`;
+  const cached = await cacheGet<AlbumSummary[]>(cacheKey);
   if (cached) return cached;
   const rows = await songDb
     .select()
     .from(albums)
     .where(eq(albums.public, true))
     .orderBy(desc(albums.created_at));
-  await cacheSet('albums:public', rows, ALBUM_CACHE_TTL);
-  return rows;
+  const enriched = await attachAlbumMetrics(rows, { includePrivateSongs: false });
+  await cacheSet(cacheKey, enriched, ALBUM_CACHE_TTL);
+  return enriched;
 }
 
 export async function updateAlbum(id: string, data: Partial<Omit<NewAlbum, 'id' | 'created_at'>>): Promise<Album | null> {
