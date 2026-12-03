@@ -418,6 +418,9 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   if (['id', 'creator', 'created_at', 'published_at'].some((key) => key in updates)) {
     throw new Error('Song identity and ownership cannot be updated');
   }
+  if ('album_id' in updates) {
+    throw new RequestError('Use album membership endpoints to manage song albums', 400);
+  }
   const song = await getSongById(id);
   if (!song) return null;
 
@@ -532,6 +535,7 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   await Promise.all([
     cacheDel(`songs:id:${id}`),
     cacheDel(`snippet:card:${id}`),
+    invalidateAlbumCache(),
     invalidateMarketSongCache(),
   ]);
   return updated;
