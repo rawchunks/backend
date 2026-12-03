@@ -5,78 +5,9 @@ import { z } from 'zod';
 import { generateSchema } from './schema.js';
 import { generationService } from './service.js';
 import { acestepClient } from './client.js';
-import { randomUUID } from 'node:crypto';
-import { getR2Url, serveMedia, uploadToR2 } from '../storage/r2.js';
-
-const coverSchema = z.object({
-  prompt: z.string().min(1),
-  title: z.string().optional(),
-  style: z.string().optional(),
-});
-
-function storeCover(bytes: Buffer, mimeType: string) {
-  if (!bytes.length || !/^image\/[\w.+-]+$/.test(mimeType)) throw Object.assign(new Error('Upload an image file'), { statusCode: 400 });
-  return uploadToR2('songs', `covers/${randomUUID()}`, bytes, mimeType);
-}
-
-export async function generateCoverArt({
-  prompt,
-  title,
-  style,
-}: {
-  prompt?: string;
-  title?: string;
-  style?: string;
-}): Promise<string> {
-  const apiKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
-  if (!apiKey) {
-    throw Object.assign(new Error('GOOGLE_GENERATIVE_AI_API_KEY is not configured'), { statusCode: 500 });
-  }
-
-  // Minimal $Brand - one-line summary of landing/src/lib/theme.ts
-  const brand = 'underground acid cyberpunk aesthetic with neon green (#00ff41), hot punk magenta (#ff00a0), and cyber cyan (#00ccff) on deep black';
-  const promptParts = [(prompt || '').trim()];
-  if (title?.trim()) promptParts.push(title.trim());
-  if (style?.trim()) promptParts.push(style.trim());
-  const basedOn = promptParts.filter(Boolean).join(', ');
-  const textPrompt = `Minimal cover for a song, based on ${basedOn}. No text. Style: ${brand}`;
-
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-2.1:generateContent?key=${apiKey}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: textPrompt }] }],
-        generationConfig: {
-          responseModalities: ['IMAGE'],
-        },
-      }),
-    }
-  );
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    const err: any = new Error('Failed to generate cover image');
-    err.statusCode = 502;
-    err.upstreamStatus = response.status;
-    err.upstreamBody = errorText;
-    throw err;
-  }
-
-  const data: any = await response.json();
-  const candidatePart = data?.candidates?.[0]?.content?.parts?.find((part: any) => part.inlineData?.data);
-  const inlineData = candidatePart?.inlineData;
-
-  if (!inlineData?.data) {
-    throw Object.assign(new Error('No image data returned from cover model'), { statusCode: 502 });
-  }
-
-  const mimeType = inlineData.mimeType || 'image/jpeg';
-  return storeCover(Buffer.from(inlineData.data, 'base64'), mimeType);
-}
-
-import { requireSessionPayment } from '../broker/payment.js';
+import { getR2Url, serveMedia } from '../storage/r2.js';
+import { bindTaskPayment, deferPayment, extractSessionToken, parseComposeToken, requireSessionPayment } from '../broker/payment.js';
+import { coverSchema, generateCoverArt, resolveCoverContext, storeCover } from './cover.js';
 
 const requireUserUnlessUnitTest = async (request: any) => {
   const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
@@ -95,14 +26,35 @@ const generationPricing = (request: any) => {
 
 export const generationRouter: FastifyPluginAsync = async (fastify) => {
   const streamState = stateStreams(fastify);
-  fastify.post('/generate', { preHandler: [requireSessionPayment(generationPricing)] }, async (request, reply) => {
+  fastify.post('/generate', {
+    preHandler: [
+      async (request, reply) => {
+        const raw = request.body && typeof request.body === 'object' ? { ...(request.body as Record<string, unknown>) } : {};
+        if (!raw.creatorAddress) {
+          const fromHeader = typeof request.headers['x-session-user-address'] === 'string' ? request.headers['x-session-user-address'].trim() : '';
+          const token = extractSessionToken(request);
+          const fromToken = token ? parseComposeToken(token)?.sub : undefined;
+          if (fromHeader) raw.creatorAddress = fromHeader;
+          else if (fromToken) raw.creatorAddress = fromToken;
+        }
+        const parsed = generateSchema.safeParse(raw);
+        if (!parsed.success) {
+          return reply.status(400).send({ error: parsed.error.issues[0]?.message || 'Invalid generation request' });
+        }
+        (request as any).validatedGeneration = parsed.data;
+      },
+      requireSessionPayment(generationPricing),
+    ],
+  }, async (request, reply) => {
     try {
       if (request.body && typeof request.body === 'object' && !(request.body as any).creatorAddress) {
         const authedUser = request.headers['x-session-user-address'];
         if (typeof authedUser === 'string') (request.body as any).creatorAddress = authedUser;
       }
-      const parsed = generateSchema.parse(request.body);
+      const parsed = (request as any).validatedGeneration ?? generateSchema.parse(request.body);
+      deferPayment(request);
       const result = await generationService.initiateGeneration(parsed);
+      await bindTaskPayment(request, { kind: 'generate', taskId: result.taskId, songId: result.songId });
       return reply.status(202).send(result);
     } catch (err: any) {
       request.log.error(err);
@@ -200,8 +152,9 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
         const imageUrl = await storeCover(image.bytes, image.mimeType);
         return reply.send({ imageUrl });
       }
-      const { prompt, title, style } = coverSchema.parse(request.body);
-      const imageUrl = await generateCoverArt({ prompt, title, style });
+      const parsed = coverSchema.parse(request.body);
+      const context = await resolveCoverContext(parsed, request);
+      const imageUrl = await generateCoverArt(context);
       return reply.send({ imageUrl });
     } catch (err: any) {
       request.log.error(err);
