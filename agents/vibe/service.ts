@@ -383,12 +383,25 @@ interface StreamToolCall {
   arguments: string;
 }
 
+function isCompleteJsonObject(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return Boolean(parsed && typeof parsed === 'object');
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Calls Nebius AI Studio with streaming enabled and yields completed tool calls incrementally as they finish streaming.
+ * Calls Nebius AI Studio with streaming enabled and yields completed tool calls incrementally
+ * only once each tool call has valid JSON arguments (or on stream end).
  */
 async function streamNebiusToolTurn(
   messages: any[],
-  toolChoice: 'auto' | 'required' = 'auto',
+  tools: any[],
+  toolChoice: 'auto' | 'required' = 'required',
   onToolCallReady?: (call: StreamToolCall) => Promise<void> | void,
   signal?: AbortSignal
 ): Promise<StreamToolCall[]> {
@@ -402,7 +415,7 @@ async function streamNebiusToolTurn(
     body: JSON.stringify({
       model: SONGWRITER_MODEL,
       messages,
-      tools: AGENT_TOOLS,
+      tools,
       tool_choice: toolChoice,
       temperature: 0.6,
       max_tokens: 1024,
@@ -423,9 +436,10 @@ async function streamNebiusToolTurn(
   const toolCallsByIndex = new Map<number, StreamToolCall>();
   const emittedIndices = new Set<number>();
 
-  const flushCompletedUpTo = async (upToExclusiveIndex: number) => {
+  const flushCompletedUpTo = async (upToExclusiveIndex: number, force = false) => {
     for (const [idx, call] of toolCallsByIndex.entries()) {
       if (idx < upToExclusiveIndex && !emittedIndices.has(idx) && call.name) {
+        if (!force && !isCompleteJsonObject(call.arguments)) continue;
         emittedIndices.add(idx);
         if (onToolCallReady) await onToolCallReady(call);
       }
@@ -457,7 +471,7 @@ async function streamNebiusToolTurn(
         for (const tc of deltaToolCalls) {
           const idx = typeof tc.index === 'number' ? tc.index : 0;
           if (idx > 0) {
-            await flushCompletedUpTo(idx);
+            await flushCompletedUpTo(idx, false);
           }
           const existing = toolCallsByIndex.get(idx) || {
             id: tc.id || `call_${idx}`,
@@ -473,7 +487,7 @@ async function streamNebiusToolTurn(
     }
   }
 
-  await flushCompletedUpTo(Number.MAX_SAFE_INTEGER);
+  await flushCompletedUpTo(Number.MAX_SAFE_INTEGER, true);
   return Array.from(toolCallsByIndex.values());
 }
 
