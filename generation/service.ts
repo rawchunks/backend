@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getTaskContext, setTaskContext, withJobLock, enqueueSnippet } from '../broker/valkey.js';
+import { settleTaskPayment } from '../broker/payment.js';
 import { generateSchema } from './schema.js';
 import { client, refinementShift, type Release, type AudioMeta } from './client.js';
 import { createSong, finalizeSong, getSongById, countUntitledSongsByCreator } from '../databases/songs.js';
-import { addSongToAlbum } from '../databases/albums.js';
+import { addSongToAlbum, getAlbumById } from '../databases/albums.js';
+import { checkUserOrPair, parseAddress } from '../databases/users.js';
 import { resolveVoice, applyVoiceTrigger } from '../voice/service.js';
 import { isInFlightAudio, persistAudioToR2 } from '../storage/r2.js';
 import { scribeQueue } from '../scribe/service.js';
@@ -143,6 +145,13 @@ export class Service {
 
     const taskId = `gen-${randomUUID()}`;
     const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
+    const albumId = params.albumId?.trim() || undefined;
+    if (albumId) {
+      const album = await getAlbumById(albumId);
+      if (!album) throw failure('Album not found', 404);
+      const normalizedCreator = parseAddress(params.creatorAddress).value;
+      await checkUserOrPair(normalizedCreator, album.creator);
+    }
     let baseTitle = params.title?.trim();
     if (!baseTitle) {
       const untitledCount = await countUntitledSongsByCreator(creator);
@@ -186,13 +195,12 @@ export class Service {
             mood: partitioned.mood,
             vocal: partitioned.vocal,
             image: params.image || '',
-            album_id: params.albumId || null,
           }),
         ),
       );
-      if (params.albumId) {
+      if (albumId) {
         for (const slot of slots) {
-          await addSongToAlbum(params.albumId, slot.id);
+          await addSongToAlbum(albumId, slot.id);
         }
       }
       return created;
