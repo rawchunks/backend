@@ -14,7 +14,7 @@ import { enqueueScribe, enqueueSnippet } from '../broker/valkey.js';
 import { deleteFromR2, parseR2Url } from '../storage/r2.js';
 import { randomUUID } from 'node:crypto';
 
-const MARKET_FOLDS_CACHE_PREFIX = 'songs:market:folds:';
+export { invalidateMarketSongCache };
 
 const MARKET_FOLDS_TTL = 60;
 const PLAY_DEDUP_PREFIX = 'songs:play-dedup:';
@@ -116,20 +116,6 @@ function modePublicCondition() {
   const activeNetworks = [...getActiveNetworks()];
   const modeCol = mode === 'mainnet' ? songs.mainnet : songs.testnet;
   return and(eq(songs.public, true), inArray(modeCol, activeNetworks))!;
-}
-
-export async function invalidateMarketSongCache(): Promise<void> {
-  const keys: string[] = [];
-  for (const mode of ['testnet', 'mainnet'] as const) {
-    keys.push(`songs:all:${mode}`);
-    for (const limit of [12, 20, 50, 100]) {
-      keys.push(`${MARKET_FOLDS_CACHE_PREFIX}${mode}:${limit}`);
-      for (const win of [15, 30, 60]) {
-        keys.push(`${MARKET_FOLDS_CACHE_PREFIX}${mode}:${limit}:${win}`);
-      }
-    }
-  }
-  await Promise.all(keys.map((k) => cacheDel(k)));
 }
 
 export async function createSong(songData: NewSong): Promise<Song> {
@@ -705,7 +691,7 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
         }
       }
     }
-    await Promise.all([cacheDel(`songs:id:${id}`), cacheDel(`snippet:card:${id}`), invalidateMarketSongCache()]);
+    await Promise.all([cacheDel(`songs:id:${id}`), cacheDel(`snippet:card:${id}`), invalidateAlbumCache(), invalidateMarketSongCache()]);
   }
   return result.length > 0;
 }
