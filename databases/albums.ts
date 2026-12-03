@@ -173,27 +173,40 @@ export async function listPublicAlbums(): Promise<AlbumSummary[]> {
   return enriched;
 }
 
-export async function updateAlbum(id: string, data: Partial<Omit<NewAlbum, 'id' | 'created_at'>>): Promise<Album | null> {
+export async function updateAlbum(
+  id: string,
+  data: Partial<Omit<NewAlbum, 'id' | 'created_at'>>,
+): Promise<AlbumSummary | null> {
   const [updated] = await songDb
     .update(albums)
     .set(data)
     .where(eq(albums.id, id))
     .returning();
-  if (updated) {
-    await Promise.all([
-      cacheSet(`albums:id:${id}`, updated, ALBUM_CACHE_TTL),
-      cacheDel('albums:public'),
-      cacheDel(`albums:creator:${updated.creator}`),
-    ]);
-  }
-  return updated || null;
+  if (!updated) return null;
+
+  const [summary] = await attachAlbumMetrics([updated], { includePrivateSongs: true });
+  await invalidateAlbumCache({
+    albumId: id,
+    creator: updated.creator,
+    songIds: summary.song_ids,
+    includeMarket: true,
+  });
+  return summary;
 }
 
 export async function deleteAlbum(id: string): Promise<boolean> {
-  await songDb.update(songs).set({ album_id: null }).where(eq(songs.album_id, id));
+  const memberRows = await songDb
+    .select({ song_id: albumSongs.song_id })
+    .from(albumSongs)
+    .where(eq(albumSongs.album_id, id));
   const result = await songDb.delete(albums).where(eq(albums.id, id)).returning();
   if (result.length > 0) {
-    await Promise.all([cacheDel(`albums:id:${id}`), cacheDel('albums:public')]);
+    await invalidateAlbumCache({
+      albumId: id,
+      creator: result[0].creator,
+      songIds: memberRows.map((row) => row.song_id),
+      includeMarket: true,
+    });
   }
   return result.length > 0;
 }
