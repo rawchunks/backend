@@ -158,6 +158,36 @@ export function getStylePillarsIndex(): string {
   ].join('\n');
 }
 
+export function getDisclosedCategoryBlock(
+  dimension: 'genre' | 'mood' | 'production' | 'vocal',
+  pillarIds?: readonly string[],
+): string {
+  if (dimension === 'production') {
+    return formatCategoryBlock(
+      PRODUCTION_CATEGORIES,
+      'PRODUCTION & SOUND (segmented into 4 independent sections — select up to 1 tag per section: Timbre, Production, Mix, Era):',
+    );
+  }
+  if (dimension === 'vocal') {
+    return formatCategoryBlock(
+      VOCAL_CATEGORIES,
+      'VOCAL CHARACTERISTICS (segmented into 4 independent sections — select up to 1 tag per section: Type, Register, Timbre, Delivery):',
+    );
+  }
+  const source = dimension === 'genre' ? GENRE_CATEGORIES : MOOD_CATEGORIES;
+  const maxTags = dimension === 'genre' ? MAX_GENRE_TAGS : MAX_MOOD_TAGS;
+  const label = dimension === 'genre' ? 'GENRES & SUB-GENRES' : 'MOOD & ATMOSPHERE';
+  const requested = Array.isArray(pillarIds) && pillarIds.length > 0
+    ? new Set(pillarIds.map((id) => id.trim().toLowerCase()))
+    : null;
+  const matched = requested ? source.filter((c) => requested.has(c.id.toLowerCase())) : source;
+  const categories = matched.length > 0 ? matched : source;
+  return formatCategoryBlock(
+    categories,
+    `${label} (select 1 to ${maxTags} exact tags total across these disclosed pillars):`,
+  );
+}
+
 /**
  * Structured, segmented ACE-Step XL 1.5 Tag Library context for the Songwriter Agent.
  * Includes descriptions for each section and tag so the agent selects each dimension independently.
