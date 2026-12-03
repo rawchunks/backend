@@ -212,23 +212,50 @@ export async function deleteAlbum(id: string): Promise<boolean> {
 }
 
 export async function addSongToAlbum(albumId: string, songId: string): Promise<boolean> {
-  const result = await songDb
-    .update(songs)
-    .set({ album_id: albumId })
-    .where(eq(songs.id, songId))
-    .returning();
-  if (result.length > 0) await cacheDel(`songs:id:${songId}`);
-  return result.length > 0;
+  const [albumRows, songRows] = await Promise.all([
+    songDb.select({ id: albums.id, creator: albums.creator }).from(albums).where(eq(albums.id, albumId)).limit(1),
+    songDb.select({ id: songs.id }).from(songs).where(eq(songs.id, songId)).limit(1),
+  ]);
+  if (!albumRows[0] || !songRows[0]) return false;
+
+  await songDb.execute(sql`
+    INSERT INTO album_songs (album_id, song_id, position)
+    VALUES (
+      ${albumId},
+      ${songId},
+      COALESCE((SELECT MAX(position) + 1 FROM album_songs WHERE album_id = ${albumId}), 0)
+    )
+    ON CONFLICT (album_id, song_id) DO NOTHING
+  `);
+
+  await invalidateAlbumCache({
+    albumId,
+    creator: albumRows[0].creator,
+    songIds: [songId],
+    includeMarket: true,
+  });
+  return true;
 }
 
-export async function removeSongFromAlbum(songId: string): Promise<boolean> {
-  const result = await songDb
-    .update(songs)
-    .set({ album_id: null })
-    .where(eq(songs.id, songId))
-    .returning();
-  if (result.length > 0) await cacheDel(`songs:id:${songId}`);
-  return result.length > 0;
+export async function removeSongFromAlbum(albumId: string, songId: string): Promise<boolean> {
+  const deleted = await songDb
+    .delete(albumSongs)
+    .where(and(eq(albumSongs.album_id, albumId), eq(albumSongs.song_id, songId)))
+    .returning({ album_id: albumSongs.album_id, song_id: albumSongs.song_id });
+  if (deleted.length === 0) return false;
+
+  const [album] = await songDb
+    .select({ creator: albums.creator })
+    .from(albums)
+    .where(eq(albums.id, albumId))
+    .limit(1);
+  await invalidateAlbumCache({
+    albumId,
+    creator: album?.creator,
+    songIds: [songId],
+    includeMarket: true,
+  });
+  return true;
 }
 
 export async function getSongsByAlbum(albumId: string) {
