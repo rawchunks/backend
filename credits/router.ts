@@ -239,11 +239,14 @@ export const creditsRouter: FastifyPluginAsync = async app => {
         id: op.id,
         status: op.status,
         amountAtomics: String(op.amount),
+        deliveredAtomics: op.context?.deliveredAtomics ?? null,
         orderId: op.order_id,
         kind: op.kind,
+        network: op.context?.network ?? null,
+        walletAddress: op.context?.walletAddress ?? null,
+        txHash: op.context?.destinationTxHash ?? null,
         coinflowPaymentId: null,
         thirdwebPaymentId: op.context?.thirdwebPaymentId ?? null,
-        creditedAtomics: op.context?.creditedAtomics ?? null,
       };
     }
     let op = await paypal.operation(input.id, identity.owner);
@@ -255,9 +258,13 @@ export const creditsRouter: FastifyPluginAsync = async app => {
       id: op.id,
       status: op.status,
       amountAtomics: String(op.amount),
+      deliveredAtomics: op.context?.deliveredAtomics ?? null,
       orderId: op.order_id,
       kind: op.kind,
-      coinflowPaymentId: op.context.coinflowPaymentId ?? null,
+      network: op.context?.network ?? null,
+      walletAddress: op.context?.walletAddress ?? null,
+      txHash: op.context?.txHash ?? null,
+      coinflowPaymentId: op.context?.coinflowPaymentId ?? null,
       thirdwebPaymentId: null,
     };
   });
