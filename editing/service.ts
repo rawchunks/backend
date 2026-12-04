@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { settleTaskPayment } from '../broker/payment.js';
 import { client, refinementShift, type Release } from '../generation/client.js';
 import { getSongById } from '../databases/songs.js';
 import { createTake, activateTake, listTakesBySong, getTakeById, deleteTake } from '../databases/takes.js';
@@ -86,6 +87,106 @@ export interface Edit {
   refAudioUrl?: string;
   modelQuality?: 'turbo' | 'sft' | 'base';
   modelVariant?: 'turbo' | 'sft' | 'base';
+}
+
+const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
+const STEM_REFRESH_TTL_MS = 180_000;
+
+function isMasterStemRow(stem: { id?: string | null; name?: string | null } | null | undefined): boolean {
+  if (!stem) return false;
+  const lower = typeof stem.name === 'string' ? stem.name.toLowerCase() : '';
+  const id = typeof stem.id === 'string' ? stem.id : '';
+  return lower === 'master' || id.startsWith('stem-master') || id.startsWith('stm-master');
+}
+
+function isSeparatedStem(stem: { id?: string | null; name?: string | null; url?: string | null } | null | undefined): boolean {
+  if (!stem || typeof stem.name !== 'string' || !stem.url) return false;
+  return !isMasterStemRow(stem);
+}
+
+function stemRefreshKey(songId: string): string {
+  return `stem-refresh:${songId}`;
+}
+
+export interface StemRefresh {
+  taskId: string;
+  task: 'extract';
+  stemType: string;
+  status: string;
+  userAddress: string;
+  stems?: any[];
+}
+
+interface RefreshState {
+  masterUrl: string;
+  tasks: StemRefresh[];
+  startedAt: number;
+}
+
+function findStaleSeparatedStems(
+  stems: Array<{ id?: string | null; name?: string | null; url?: string | null; created_at?: Date | string | null }>,
+  takes: Array<{ id?: string | null; stem_id?: string | null; task?: string | null; url?: string | null; is_active?: boolean | null; created_at?: Date | string | null; provenance?: TakeProvenance | null }>,
+): { masterUrl: string; staleStems: typeof stems; skipCustomLayers?: ReadonlySet<string> } | null {
+  const separated = stems.filter(isSeparatedStem);
+  if (!separated.length) return null;
+
+  const masterStem = stems.find(isMasterStemRow);
+  const activeMasterTake = takes.find(
+    (t) =>
+      t?.is_active &&
+      (t.stem_id === masterStem?.id ||
+        t.stem_id == null ||
+        (typeof t.stem_id === 'string' && (t.stem_id.startsWith('stem-master') || t.stem_id.startsWith('stm-master')))),
+  );
+  const rawMasterUrl = activeMasterTake?.url || masterStem?.url || '';
+  if (!rawMasterUrl) return null;
+  const canonicalMaster = canonicalAudioUrl(rawMasterUrl);
+
+  const activeMergeParams = (activeMasterTake?.provenance?.parameters ?? {}) as Record<string, any>;
+  const mergedLayerNames = Array.isArray(activeMergeParams.layerNames)
+    ? activeMergeParams.layerNames
+        .filter((n: unknown): n is string => typeof n === 'string' && Boolean(n.trim()))
+        .map((n: string) => n.toLowerCase())
+    : [];
+  const mergedCandidates = Array.isArray(activeMasterTake?.provenance?.candidates) ? activeMasterTake!.provenance!.candidates : [];
+  const preservedSingleLayer =
+    activeMasterTake?.task === 'merge' && mergedCandidates.length === 0 && mergedLayerNames.length === 1
+      ? mergedLayerNames[0]
+      : null;
+
+  const masterCreatedMs = activeMasterTake?.created_at ? new Date(activeMasterTake.created_at).getTime() : NaN;
+  const masterWasModified = Boolean(activeMasterTake && activeMasterTake.task !== 'text2music');
+
+  const staleStems = separated.filter((stem) => {
+    const stemName = stem.name!.toLowerCase();
+    const activeStemTake =
+      takes.find((t) => t?.is_active && t.stem_id === stem.id) ??
+      takes.find((t) => t?.stem_id === stem.id && t.url && stem.url && canonicalAudioUrl(t.url) === canonicalAudioUrl(stem.url));
+
+    const storedMasterUrl = (activeStemTake?.provenance?.parameters as Record<string, any> | undefined)?.sourceMasterUrl;
+    if (typeof storedMasterUrl === 'string' && storedMasterUrl.trim()) {
+      if (preservedSingleLayer && !DEMUCS_STEMS.has(stemName) && stemName === preservedSingleLayer) {
+        return false;
+      }
+      return canonicalAudioUrl(storedMasterUrl) !== canonicalMaster;
+    }
+
+    if (!masterWasModified) return false;
+    if (preservedSingleLayer && !DEMUCS_STEMS.has(stemName) && stemName === preservedSingleLayer) {
+      return false;
+    }
+
+    const stemTimeRaw = activeStemTake?.created_at ?? stem.created_at;
+    const stemCreatedMs = stemTimeRaw ? new Date(stemTimeRaw).getTime() : NaN;
+    if (Number.isFinite(masterCreatedMs) && Number.isFinite(stemCreatedMs)) {
+      return masterCreatedMs > stemCreatedMs + 1000;
+    }
+    return false;
+  });
+
+  if (!staleStems.length) return null;
+  const skipCustomLayers = preservedSingleLayer ? new Set([preservedSingleLayer]) : undefined;
+  return { masterUrl: canonicalMaster, staleStems, skipCustomLayers };
 }
 
 export interface Merge {
