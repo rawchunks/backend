@@ -364,6 +364,121 @@ export function prepareKleinRequest(
   return normalized ? { prompt, bboxes: normalized } : { prompt };
 }
 
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new CancelledError());
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new CancelledError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function isTransientHttpError(err: unknown): boolean {
+  const status = Number((err as any)?.status || (err as any)?.statusCode || 0);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String((err as any)?.message || '').toLowerCase();
+  return msg.includes('econnreset') || msg.includes('etimedout') || msg.includes('fetch failed') || msg.includes('timed out');
+}
+
+export interface GenerateImageBufferOptions {
+  prompt: string;
+  width: number;
+  height: number;
+  refs?: string[];
+  mode?: KleinMode;
+  steps?: number;
+  bboxes?: BBox[];
+  seed?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Low-level unified FLUX 3 Image Klein client (`POST ${VIDEO_API_URL}/image`).
+ */
+export async function generateImageBuffer(
+  opts: GenerateImageBufferOptions
+): Promise<{ buffer: Buffer; mimeType: string; seed?: number; inferMs?: number }> {
+  if (opts.signal?.aborted) throw new CancelledError();
+  const url = `${imageBaseUrl()}/image`;
+  const body: Record<string, unknown> = {
+    prompt: opts.prompt,
+    width: opts.width,
+    height: opts.height,
+    refs: opts.refs ?? [],
+    mode: opts.mode ?? 'compose',
+  };
+  if (typeof opts.steps === 'number' && Number.isFinite(opts.steps)) body.steps = Math.round(opts.steps);
+  if (opts.bboxes && opts.bboxes.length > 0) body.bboxes = opts.bboxes;
+  if (typeof opts.seed === 'number' && Number.isFinite(opts.seed)) body.seed = Math.round(opts.seed);
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (opts.signal?.aborted) throw new CancelledError();
+    const ac = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => ac.abort(new CancelledError());
+    opts.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort(new Error('ETIMEDOUT: image generation timed out'));
+    }, IMAGE_CALL_TIMEOUT_MS);
+    timer.unref?.();
+
+    try {
+      const resp = await withAbort(
+        fetch(url, {
+          method: 'POST',
+          headers: imageHeaders(),
+          body: JSON.stringify(body),
+          signal: ac.signal,
+        }),
+        ac.signal
+      );
+
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        const err: any = new Error(text.slice(0, 240) || `Image worker HTTP ${resp.status}`);
+        err.status = resp.status;
+        err.statusCode = resp.status >= 500 ? 502 : resp.status;
+        throw err;
+      }
+
+      const buffer = Buffer.from(await resp.arrayBuffer());
+      if (buffer.length === 0) {
+        throw Object.assign(new Error('Image generation returned empty output'), { statusCode: 502 });
+      }
+      const mimeType = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
+      const seedHeader = Number.parseInt(resp.headers.get('x-seed') || '', 10);
+      const msHeader = Number.parseInt(resp.headers.get('x-infer-ms') || '', 10);
+      return {
+        buffer,
+        mimeType: mimeType.startsWith('image/') ? mimeType : 'image/jpeg',
+        seed: Number.isFinite(seedHeader) ? seedHeader : undefined,
+        inferMs: Number.isFinite(msHeader) ? msHeader : undefined,
+      };
+    } catch (err) {
+      if (opts.signal?.aborted) throw new CancelledError();
+      const effectiveErr = timedOut ? new Error('ETIMEDOUT: image generation timed out') : err;
+      if (!timedOut && isAbortError(effectiveErr)) throw new CancelledError();
+      lastErr = effectiveErr;
+      if (!isTransientHttpError(effectiveErr) || attempt === 2) throw effectiveErr;
+      await sleep(1200 * (attempt + 1), opts.signal);
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+  throw lastErr;
+}
+
 export interface GenerateFrameOptions {
   songId: string;
   prompt: string;
