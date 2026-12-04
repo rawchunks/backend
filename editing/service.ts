@@ -1398,8 +1398,14 @@ export class Service {
   }
 
   async switchActiveTake(songId: string, stemId: string | null, takeId: string, userAddress?: string, action: 'base' | 'merge' = 'base', merge?: Merge) {
-    return withJobLock(`song:${songId}`, async assertLease => {
-      if (action === 'merge' && merge) return this.mergeCandidates(songId, merge, userAddress, assertLease);
+    type RefreshPlan = { masterUrl: string; userAddress: string; stems: any[]; skipCustomLayers?: ReadonlySet<string> };
+    let refreshPlan: RefreshPlan | null = null;
+    const result = await withJobLock(`song:${songId}`, async assertLease => {
+      if (action === 'merge' && merge) {
+        const merged = await this.mergeCandidates(songId, merge, userAddress, assertLease);
+        refreshPlan = merged.refreshPlan;
+        return merged.response;
+      }
       const song = await getSongById(songId);
       if (!song) throw failure('Song not found', 404);
       let take = (await listTakesBySong(songId)).find(take => take.id === takeId);
@@ -1500,10 +1506,24 @@ export class Service {
       };
       await guarded(assertLease, () => activateTake(songId, targetStemId, takeId, { stem: layer, consume, master, commit, url: finalTake.url, provenance: finalTake.provenance, duration: master ? finalTake.provenance?.outputDuration ?? undefined : undefined }));
       if (master) {
-        void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+        const refreshUser = userAddress ?? song.creator;
+        if (stems.some(isSeparatedStem) && finalTake.url && refreshUser) {
+          refreshPlan = { masterUrl: finalTake.url, userAddress: refreshUser, stems };
+        } else {
+          void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+        }
       }
       return { success: true, activeTakeId: takeId, take: presentItem(mergedTake), commit, versionState: action === 'merge' ? 'merged' : 'active' };
     });
+    if (refreshPlan) {
+      const plan = refreshPlan as RefreshPlan;
+      const stemRefreshTasks = await this.refreshExistingStems(songId, plan.masterUrl, plan.userAddress, plan.stems, plan.skipCustomLayers);
+      if (stemRefreshTasks.length > 0) {
+        return { ...result, stemRefreshTasks };
+      }
+      void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+    }
+    return result;
   }
 
   private async mergeCandidates(songId: string, merge: Merge, userAddress: string | undefined, assertLease: () => Promise<void>) {
@@ -1513,7 +1533,7 @@ export class Service {
     const hasLayerNames = Boolean(merge.layerNames && merge.layerNames.length > 0);
     const id = `take-merge-${identity(songId, JSON.stringify({ ...merge, takeIds: [...merge.takeIds].sort(), ...(hasLayerNames ? { layerNames: [...merge.layerNames!].sort() } : {}), srcAudioUrl: merge.takeIds.length === 0 ? merge.srcAudioUrl : undefined }))}`;
     const previous = takes.find(take => take.id === id);
-    if (previous && previous.is_active) return { success: true, take: previous, activeTakeId: id, versionState: 'merged' };
+    if (previous && previous.is_active) return { response: { success: true, take: previous, activeTakeId: id, versionState: 'merged' }, refreshPlan: null };
     const masterCommits = commits.filter(c => (c.timeline_snapshot as any)?.action);
     if ((commits[0]?.id ?? null) !== merge.commitId && (masterCommits[0]?.id ?? null) !== merge.commitId) throw failure('The master changed. Reload its current version before merging.', 409);
     if ((!merge.takeIds.length && !hasLayerNames) || new Set(merge.takeIds).size !== merge.takeIds.length) throw failure('Select distinct candidates to merge');
@@ -1541,7 +1561,7 @@ export class Service {
     const [source, rendered] = await Promise.all([readAudio(song.url), readAudio(canonicalAudioUrl(merge.srcAudioUrl))]);
     const renderedWave = readWave(await decodeWave(rendered.buffer));
     const offset = merge.audioOffset !== undefined ? merge.audioOffset : start;
-    const spliceRegion = renderedWave.duration > end - offset + 0.05 && candidates.some(c => c?.task === 'extend')
+    const spliceRegion = renderedWave.duration - offset > end - start + 0.05 && candidates.some(c => c?.task === 'extend')
       ? { start, end: start + renderedWave.duration - offset }
       : merge.region;
     const audio = await composeEdit(source.buffer, rendered.buffer, spliceRegion, offset, true);
@@ -1551,8 +1571,19 @@ export class Service {
     const take = { id, song_id: songId, stem_id: master?.id ?? null, take_number: nextTake(takes), task: 'merge', model: candidates[0]?.model ?? 'daw-mixdown', prompt: null, lyrics: null, url, is_active: true, provenance };
     const commit = { id: `commit-${id}`, song_id: songId, user_address: address(userAddress ?? song.creator), parent_commit_id: commits[0]?.id ?? merge.commitId, message: 'Merged section', timeline_snapshot: { action: 'merge', activeTakeId: id, takes: candidates, provenance, timestamp: new Date().toISOString() } };
     await guarded(assertLease, () => activateTake(songId, master?.id ?? null, id, { take, consume, remaining, master: true, url, duration: provenance.outputDuration!, commit }));
-    void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
-    return { success: true, activeTakeId: id, take: presentItem(take), commit, versionState: 'merged' };
+    const refreshUser = userAddress ?? song.creator;
+    const hasSeparated = stems.some(isSeparatedStem);
+    const skipCustomLayers =
+      merge.takeIds.length === 0 && hasLayerNames && merge.layerNames!.length === 1
+        ? new Set([merge.layerNames![0].toLowerCase()])
+        : undefined;
+    if (!hasSeparated || !refreshUser) {
+      void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+    }
+    return {
+      response: { success: true, activeTakeId: id, take: presentItem(take), commit, versionState: 'merged' },
+      refreshPlan: hasSeparated && refreshUser ? { masterUrl: url, userAddress: refreshUser, stems, skipCustomLayers } : null,
+    };
   }
 
   async deleteTake(takeId: string) {
@@ -1578,15 +1609,17 @@ export class Service {
       getTaskContext<any>(key),
     ]);
     if (fastContext?.done || (fastStems.length && !fastContext)) {
-      const inFlight = await filterInFlightUrls([...fastStems.map((s) => s.url), ...fastTakes.map((t) => t.url)]);
+      const reconciled = await this.reconcileStemsForHistory(songId, fastStems, fastTakes);
+      const inFlight = await filterInFlightUrls([...reconciled.stems.map((s) => s.url), ...reconciled.takes.map((t) => t.url)]);
       return {
-        stems: fastStems.map((s) => presentItem(s, inFlight)),
-        takes: fastTakes.map((t) => presentItem(t, inFlight)),
+        stems: reconciled.stems.map((s) => presentItem(s, inFlight)),
+        takes: reconciled.takes.map((t) => presentItem(t, inFlight)),
         commits: fastCommits,
+        ...(reconciled.stemRefreshTasks.length ? { stemRefreshTasks: reconciled.stemRefreshTasks } : {}),
       };
     }
 
-    return withJobLock(`song:${songId}`, async (assertLease) => {
+    const initialized = await withJobLock(`song:${songId}`, async (assertLease) => {
       const [stems, takes, commits, context] = await Promise.all([
         listStemsBySong(songId),
         listTakesBySong(songId),
@@ -1594,15 +1627,10 @@ export class Service {
         getTaskContext<any>(key),
       ]);
       if (context?.done || (stems.length && !context)) {
-        const inFlight = await filterInFlightUrls([...stems.map((s) => s.url), ...takes.map((t) => t.url)]);
-        return {
-          stems: stems.map((s) => presentItem(s, inFlight)),
-          takes: takes.map((t) => presentItem(t, inFlight)),
-          commits,
-        };
+        return { stems, takes, commits };
       }
       const song = await getSongById(songId);
-      if (!song?.url) return { stems: stems.map((s) => presentItem(s)), takes: takes.map((t) => presentItem(t)), commits };
+      if (!song?.url) return { stems, takes, commits, skipReconcile: true as const };
       const ctx = context ?? {};
       const save = async () => { await guarded(assertLease, () => setTaskContext(key, ctx)); };
       await save();
@@ -1616,15 +1644,29 @@ export class Service {
         ctx.commit = commits.find((commit) => commit.id === `commit-init-${songId}`) ?? await guarded(assertLease, () => createCommit({ id: `commit-init-${songId}`, song_id: songId, user_address: song.creator, parent_commit_id: commits[0]?.id ?? null, message: `Initial Master Track (${song.title})`, timeline_snapshot: { stems: [ctx.stem], takes: takes.length ? takes : [ctx.take], activeTakeId: ctx.take.id, takesCount: takes.length + 1, timestamp: new Date().toISOString() } })); await save();
       }
       ctx.done = true; await guarded(assertLease, () => setTaskContext(key, ctx, { terminal: true }));
-      const finalStems = stems.length ? stems : [ctx.stem];
-      const finalTakes = takes.length ? takes : [ctx.take];
-      const inFlight = await filterInFlightUrls([...finalStems.map((s) => s.url), ...finalTakes.map((t) => t.url)]);
       return {
-        stems: finalStems.map((s) => presentItem(s, inFlight)),
-        takes: finalTakes.map((t) => presentItem(t, inFlight)),
+        stems: stems.length ? stems : [ctx.stem],
+        takes: takes.length ? takes : [ctx.take],
         commits: commits.length ? commits : [ctx.commit],
       };
     });
+
+    if (initialized.skipReconcile) {
+      return {
+        stems: initialized.stems.map((s) => presentItem(s)),
+        takes: initialized.takes.map((t) => presentItem(t)),
+        commits: initialized.commits,
+      };
+    }
+
+    const reconciled = await this.reconcileStemsForHistory(songId, initialized.stems, initialized.takes);
+    const inFlight = await filterInFlightUrls([...reconciled.stems.map((s) => s.url), ...reconciled.takes.map((t) => t.url)]);
+    return {
+      stems: reconciled.stems.map((s) => presentItem(s, inFlight)),
+      takes: reconciled.takes.map((t) => presentItem(t, inFlight)),
+      commits: initialized.commits,
+      ...(reconciled.stemRefreshTasks.length ? { stemRefreshTasks: reconciled.stemRefreshTasks } : {}),
+    };
   }
 }
 
