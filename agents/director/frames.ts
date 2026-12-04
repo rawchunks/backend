@@ -5,9 +5,66 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import { parseR2Url, readFromR2, stageToR2 } from '../../storage/r2.js';
-import { CancelledError, withAbort, type Asset, type Frame } from './state.js';
+import { getDirectorLimits, getFluxSkill } from './skills.js';
+import { CancelledError, isAbortError, withAbort, type Asset, type BBox, type Frame } from './state.js';
 
-export const IMAGE_MODEL = 'gemini-nano-banana-2.1';
+export const IMAGE_MODEL = 'flux-3-image-klein';
+export type KleinMode = 'compose' | 'edit';
+
+const REWRITE_MODEL = 'gemini-4-hydrogen';
+const IMAGE_CALL_TIMEOUT_MS = 180_000;
+const BATCH_STREAM_TIMEOUT_MS = 600_000;
+
+const ORDINALS = [
+  'the first image',
+  'the second image',
+  'the third image',
+  'the fourth image',
+  'the fifth image',
+  'the sixth image',
+];
+
+export function ordinalRefLabel(index: number): string {
+  return ORDINALS[index] ?? `image ${index + 1}`;
+}
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isValidBBoxId(id: string): boolean {
+  if (!id || !isAsciiLetter(id.charCodeAt(0))) return false;
+  for (let i = 1; i < id.length; i++) {
+    const c = id.charCodeAt(i);
+    if (!isAsciiLetter(c) && !isAsciiDigit(c) && c !== 95) return false;
+  }
+  return true;
+}
+
+function parseBBoxOrigin(raw: string): { kind: 'target' } | { kind: 'ref'; index: number } | null {
+  if (raw === 'target') return { kind: 'target' };
+  const prefix = 'ref_image_';
+  if (!raw.startsWith(prefix)) return null;
+  const suffix = raw.slice(prefix.length);
+  if (!suffix) return null;
+  for (let i = 0; i < suffix.length; i++) {
+    if (!isAsciiDigit(suffix.charCodeAt(i))) return null;
+  }
+  const index = Number.parseInt(suffix, 10);
+  return Number.isInteger(index) && index >= 0 ? { kind: 'ref', index } : null;
+}
+
+function stripExactToken(text: string, token: string): string {
+  if (!token || !text.includes(token)) return text;
+  let out = text.split(token).join('');
+  while (out.includes('  ')) out = out.split('  ').join(' ');
+  out = out.split(' ,').join(',').split(' .').join('.').split(' ;').join(';');
+  return out.trim();
+}
 const MAX_NB_REFS = 14;
 
 export function createClient(): GoogleGenAI {
@@ -16,6 +73,36 @@ export function createClient(): GoogleGenAI {
     throw new Error('GOOGLE_GENERATIVE_AI_API_KEY is not configured');
   }
   return new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+}
+
+function imageBaseUrl(): string {
+  let url = (process.env.VIDEO_API_URL || '').trim();
+  while (url.endsWith('/')) url = url.slice(0, -1);
+  if (!url) {
+    throw Object.assign(new Error('VIDEO_API_URL is not configured'), { statusCode: 500 });
+  }
+  return url;
+}
+
+function imageHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const key = (process.env.ACESTEP_API_KEY || '').trim();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+  }
+  return headers;
+}
+
+export function defaultKleinSteps(imageSize: '1K' | '2K' = '1K'): number {
+  return imageSize === '2K' ? 12 : 8;
+}
+
+export function dimensionsForSize(imageSize: '1K' | '2K' = '1K'): { width: number; height: number } {
+  const { klein } = getDirectorLimits();
+  if (imageSize === '2K') {
+    return { width: klein.width2k, height: klein.height2k };
+  }
+  return { width: klein.width1k, height: klein.height1k };
 }
 
 export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
@@ -57,13 +144,25 @@ function runFfmpeg(args: string[], timeoutMs = 30_000): Promise<void> {
 }
 
 /**
- * Normalize an uploaded user image into a clean 16:9 JPEG stored in R2 `versions`.
+ * Normalize an uploaded user image into a clean JPEG:
+ * - `assets`: preserve the original aspect ratio (never center-crop vertical/square uploads!),
+ *   downscaling only if the longest edge exceeds 1920px and aligning dimensions to 16px multiples.
+ * - `frames`: fit cleanly to Klein 1K 16:9 canvas (`1360x768`).
  */
 export async function normalizeAndStoreUpload(
   songId: string,
   data: Buffer,
   folder: 'assets' | 'frames'
 ): Promise<{ url: string; key: string }> {
+  const { klein } = getDirectorLimits();
+  const { width, height } = dimensionsForSize('1K');
+  const maxEdge = klein.width2k;
+  const grid = klein.gridPx;
+  const vf =
+    folder === 'assets'
+      ? `scale='max(${grid},round(min(iw,if(gt(iw,ih),${maxEdge},iw*${maxEdge}/max(ih,1)))/${grid})*${grid})':'max(${grid},round(min(ih,if(gt(ih,iw),${maxEdge},ih*${maxEdge}/max(iw,1)))/${grid})*${grid})':flags=lanczos,setsar=1`
+      : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
+
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-img-'));
   const inPath = join(dir, 'in.bin');
   const outPath = join(dir, 'out.jpg');
@@ -78,7 +177,7 @@ export async function normalizeAndStoreUpload(
       '-i',
       inPath,
       '-vf',
-      'scale=1344:768:force_original_aspect_ratio=increase,crop=1344:768,setsar=1',
+      vf,
       '-q:v',
       '3',
       '-frames:v',
@@ -116,10 +215,153 @@ function extractImageFromInteraction(interaction: any): { data: string; mimeType
 }
 
 export interface FrameReference {
-  url: string;
+  id?: string;
+  url?: string;
+  buffer?: Buffer;
+  mimeType?: string;
   label?: string;
   role?: Asset['role'];
   description?: string;
+}
+
+export function roleRank(role: Asset['role'] | undefined): number {
+  if (!role) return 4;
+  const idx = getDirectorLimits().references.roleOrder.indexOf(role);
+  return idx >= 0 ? idx : 4;
+}
+
+/**
+ * Deduplicate and order conditioning references cleanly within Klein's active budget (<= 6)
+ * using the single canonical role order (`character -> prop -> world -> style`).
+ * When `pinFirst` is true, keeps the base image pinned at slot 0 (`"the first image"`).
+ */
+export function selectKleinRefs(
+  references: FrameReference[] | undefined,
+  opts: { maxRefs?: number; pinFirst?: boolean } = {}
+): FrameReference[] {
+  if (!Array.isArray(references) || references.length === 0) return [];
+  const limitMax = getDirectorLimits().klein.maxRefs;
+  const maxRefs = Math.max(0, Math.min(limitMax, opts.maxRefs ?? limitMax));
+  if (maxRefs === 0) return [];
+
+  const deduped: FrameReference[] = [];
+  const seen = new Set<string>();
+  for (const ref of references) {
+    if (!ref.url && !ref.buffer) continue;
+    const key = ref.url || (ref.id ? `id:${ref.id}` : '');
+    if (key) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    deduped.push(ref);
+  }
+  if (deduped.length === 0) return [];
+
+  if (opts.pinFirst) {
+    const [base, ...rest] = deduped;
+    const ranked = rest
+      .map((ref, idx) => ({ ref, idx, rank: roleRank(ref.role) }))
+      .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+      .map((x) => x.ref);
+    return [base, ...ranked].slice(0, maxRefs);
+  }
+
+  return deduped
+    .map((ref, idx) => ({ ref, idx, rank: roleRank(ref.role) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((x) => x.ref)
+    .slice(0, maxRefs);
+}
+
+function normalizeBoxTuple(raw: unknown, scale: number): [number, number, number, number] | null {
+  if (!Array.isArray(raw) || raw.length !== 4) return null;
+  const nums = raw.map((v) => Number(v));
+  if (nums.some((n) => !Number.isFinite(n))) return null;
+  const maxVal = Math.max(...nums);
+  const scaled = maxVal <= 1.0 && Math.min(...nums) >= 0 ? nums.map((n) => Math.round(n * scale)) : nums.map((n) => Math.round(n));
+  const [y1, x1, y2, x2] = scaled;
+  if (y1 < 0 || x1 < 0 || y2 <= y1 || x2 <= x1 || y2 > scale || x2 > scale) return null;
+  return [y1, x1, y2, x2];
+}
+
+/**
+ * Validate and normalize Klein bounding boxes against BFL `src/flux3/bbox.py` exact invariants
+ * (`[y1, x1, y2, x2]` on the `0–1000` canvas, matching ref provenance & inline `<id>` citations).
+ */
+export function normalizeKleinBBoxes(
+  bboxes: BBox[] | undefined,
+  refCount: number,
+  caption?: string
+): BBox[] | undefined {
+  if (!Array.isArray(bboxes) || bboxes.length === 0) return undefined;
+  const scale = getDirectorLimits().klein.bboxScale;
+  const out: BBox[] = [];
+  const seenIds = new Set<string>();
+
+  for (const row of bboxes) {
+    if (!row || typeof row !== 'object') continue;
+    const id = typeof row.id === 'string' ? row.id.trim() : '';
+    if (!id || !isValidBBoxId(id) || seenIds.has(id)) continue;
+    if (caption && !caption.includes(`<${id}>`)) continue;
+    const desc = typeof row.desc === 'string' ? row.desc.trim() : '';
+
+    if (refCount === 0) {
+      if (row.from !== undefined && String(row.from).trim() !== 'target') continue;
+      if (row.src_bbox !== undefined && row.src_bbox !== null) continue;
+      const box = normalizeBoxTuple(row.bbox ?? row.tgt_bbox, scale);
+      if (!box) continue;
+      seenIds.add(id);
+      out.push({ id, bbox: box, desc });
+      continue;
+    }
+
+    const fromRaw = typeof row.from === 'string' ? row.from.trim() : '';
+    const origin = parseBBoxOrigin(fromRaw);
+    if (!origin) continue;
+    if (origin.kind === 'ref') {
+      if (origin.index >= refCount) continue;
+      if (row.src_bbox === null || row.src_bbox === undefined) continue;
+      const src = normalizeBoxTuple(row.src_bbox, scale);
+      if (!src) continue;
+      const tgt = row.tgt_bbox === null ? null : row.tgt_bbox !== undefined ? normalizeBoxTuple(row.tgt_bbox, scale) : null;
+      if (row.tgt_bbox !== undefined && row.tgt_bbox !== null && !tgt) continue;
+      seenIds.add(id);
+      out.push({ id, from: fromRaw, src_bbox: src, tgt_bbox: tgt, desc });
+    } else {
+      if (row.src_bbox !== undefined && row.src_bbox !== null) continue;
+      const tgt = normalizeBoxTuple(row.tgt_bbox ?? row.bbox, scale);
+      if (!tgt) continue;
+      seenIds.add(id);
+      out.push({ id, from: 'target', src_bbox: null, tgt_bbox: tgt, desc });
+    }
+  }
+
+  return out.length > 0 ? out : undefined;
+}
+
+/**
+ * Prepare a clean BFL FLUX 3 Image Klein request payload:
+ * - Sends the prompt directly with zero synthetic anchor prefixes or boilerplate suffixes.
+ * - Validates optional `bboxes` strictly; if any bbox row is dropped, removes its orphaned `<id>`
+ *   token cleanly via exact string matching (zero regex).
+ */
+export function prepareKleinRequest(
+  rawPrompt: string,
+  refs: FrameReference[],
+  bboxes?: BBox[]
+): { prompt: string; bboxes?: BBox[] } {
+  let prompt = rawPrompt.trim();
+  const normalized = normalizeKleinBBoxes(bboxes, refs.length, prompt);
+  if (Array.isArray(bboxes) && bboxes.length > 0) {
+    const keptIds = new Set((normalized ?? []).map((b) => b.id));
+    for (const row of bboxes) {
+      const id = typeof row?.id === 'string' ? row.id.trim() : '';
+      if (id && !keptIds.has(id)) {
+        prompt = stripExactToken(prompt, `<${id}>`);
+      }
+    }
+  }
+  return normalized ? { prompt, bboxes: normalized } : { prompt };
 }
 
 export interface GenerateFrameOptions {
