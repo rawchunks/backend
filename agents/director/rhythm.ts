@@ -5,13 +5,14 @@ import {
   snapToGrid,
   type Cue,
   type Highlight,
-  type Rhythm,
+  type Rhythm as BaseRhythm,
 } from '../../editing/analysis.js';
 import {
   FPS,
   MAX_ASSETS,
   type Accent,
   type Asset,
+  type BBox,
   type Continuity,
   type Hit,
   type Lyric,
@@ -23,6 +24,10 @@ import {
   type Transition,
   type Vocal,
 } from './state.js';
+
+export interface Rhythm extends BaseRhythm {
+  synthetic?: boolean;
+}
 
 export { analyzeHighlight, analyzeRhythm, snapToGrid, type Cue, type Highlight, type Rhythm };
 
@@ -122,7 +127,9 @@ export interface RawDirectorShot {
   transition?: Transition;
   accent?: Accent;
   startFramePrompt?: string;
+  startFrameBboxes?: BBox[];
   endFramePrompt?: string;
+  endFrameBboxes?: BBox[];
   assetIds?: string[];
 }
 
@@ -278,15 +285,7 @@ export function validateSectionShots(opts: {
       const wordCount = prompt.split(' ').filter((w) => w.trim().length > 0).length;
       if (wordCount > limits.prompt.hardMaxWords) {
         errors.push(
-          `Shot ${num} prompt is too verbose (${wordCount} words > ${limits.prompt.hardMaxWords} max). Rewrite as ${limits.prompt.minSentences}-${limits.prompt.maxSentences} short, clear present-tense sentences (${limits.prompt.targetMinWords}-${limits.prompt.targetMaxWords} words).`
-        );
-      }
-      const lowPrompt = prompt.toLowerCase();
-      const forbiddenLabels = ['camera:', 'lighting:', 'visual style:', 'audio:', 'style:'];
-      const hitLabel = forbiddenLabels.find((lbl) => lowPrompt.includes(lbl));
-      if (hitLabel) {
-        errors.push(
-          `Shot ${num} prompt contains forbidden label "${hitLabel}". Weave framing, lighting, and movement naturally into plain present-tense sentences.`
+          `Shot ${num} prompt is too verbose (${wordCount} words > ${limits.prompt.hardMaxWords} max). Rewrite concisely in ${limits.prompt.targetMinWords}-${limits.prompt.targetMaxWords} words of present-tense motion prose.`
         );
       }
     }
@@ -380,7 +379,13 @@ export function validateSectionShots(opts: {
         typeof raw.startFramePrompt === 'string' && raw.startFramePrompt.trim()
           ? raw.startFramePrompt.trim()
           : undefined,
+      ...(Array.isArray(raw.startFrameBboxes) && raw.startFrameBboxes.length > 0
+        ? { startFrameBboxes: raw.startFrameBboxes }
+        : {}),
       endFramePrompt: hasEndFrame ? raw.endFramePrompt!.trim() : undefined,
+      ...(Array.isArray(raw.endFrameBboxes) && raw.endFrameBboxes.length > 0
+        ? { endFrameBboxes: raw.endFrameBboxes }
+        : {}),
       assetIds: rawAssetIds,
       status: 'draft',
       resolution: quality,
