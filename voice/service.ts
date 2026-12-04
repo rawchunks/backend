@@ -8,6 +8,7 @@ import { sourceSettings } from '../editing/service.js';
 import { readStoredAlignment } from '../scribe/service.js';
 import { client } from '../generation/client.js';
 import { withJobLock, publishVoice } from '../broker/valkey.js';
+import { settleTaskPayment } from '../broker/payment.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './format.js';
 import { RequestError, checkUserOrPair, getWalletPair } from '../databases/users.js';
@@ -410,7 +411,15 @@ export class VoiceService {
           await lease(); await this.d.store.updateVoice(original.id, { ...(error instanceof ArtifactError ? { status: 'error' as const } : {}), error: error?.message || 'Voice preparation unavailable' });
         }
         const current = await this.d.store.getVoiceById(original.id);
-        if (current) { await lease(); await this.d.store.updateVoice(original.id, { metadata: { ...current.metadata, reconciled_at: new Date().toISOString() } }); }
+        if (current) {
+          await lease();
+          await this.d.store.updateVoice(original.id, { metadata: { ...current.metadata, reconciled_at: new Date().toISOString() } });
+          if (current.status === 'saved' || current.status === 'ready') {
+            void settleTaskPayment(original.id, true).catch(() => {});
+          } else if (current.status === 'error') {
+            void settleTaskPayment(original.id, false, { reason: current.error || 'Voice extraction failed' }).catch(() => {});
+          }
+        }
         await this.emit(original.id);
       }).catch(error => console.warn('[Voice coordinator]', entry.id, error.message));
     }

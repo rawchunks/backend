@@ -20,7 +20,7 @@ function errorReply(reply: any, error: any, fallback: string) {
   return reply.status(oversized ? 413 : malformed ? 400 : 500).send({ error: oversized ? 'Audio file exceeds upload limit' : malformed ? (error instanceof VoiceInputError ? error.message : 'Invalid multipart request') : fallback });
 }
 
-import { requireSessionPayment } from '../broker/payment.js';
+import { bindTaskPayment, deferPayment, finalizePayment, requireSessionPayment } from '../broker/payment.js';
 
 const voicePrice = { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' };
 
@@ -33,18 +33,31 @@ export default async function voiceRoutes(app: FastifyInstance) {
       name?: string;
       creator: string;
     };
-  }>('/', { preHandler: [requireSessionPayment(voicePrice)] }, async (req, reply) => {
+  }>('/', {
+    preHandler: [
+      async (req, reply) => {
+        const { songId, name, creator } = (req.body as any) || {};
+        if (!validText(songId) || !validText(creator) || (name !== undefined && typeof name !== 'string')) {
+          return reply.status(400).send({ error: 'songId and creator are required' });
+        }
+      },
+      requireSessionPayment(voicePrice),
+    ],
+  }, async (req, reply) => {
     const { songId, name, creator } = req.body || {};
-    if (!validText(songId) || !validText(creator) || (name !== undefined && typeof name !== 'string')) {
-      return reply.status(400).send({ error: 'songId and creator are required' });
-    }
 
     try {
       const userAddress = readUser(req);
       const requestedCreator = validateVoiceCreator(creator);
       await checkUserOrPair(userAddress, requestedCreator);
       await readSong(req, songId);
+      deferPayment(req);
       const result = await voiceService.cloneVoiceFromSong({ songId, name, creator });
+      if (result.voice?.status === 'extracting') {
+        await bindTaskPayment(req, { kind: 'voice', taskId: result.voice.id });
+      } else {
+        await finalizePayment(req, true);
+      }
       return reply.status(202).send(result);
     } catch (err: any) {
       req.log.error(err);
