@@ -484,104 +484,90 @@ export interface GenerateFrameOptions {
   prompt: string;
   references?: FrameReference[];
   imageSize?: '1K' | '2K';
-  thinking?: 'minimal' | 'medium';
-  previousInteractionId?: string;
   folder?: 'frames' | 'assets';
+  mode?: KleinMode;
+  steps?: number;
+  bboxes?: BBox[];
+  seed?: number;
+  pinFirst?: boolean;
+  refCache?: Map<string, Promise<{ buffer: Buffer; mimeType: string }>>;
   signal?: AbortSignal;
 }
 
+async function resolveRefBuffer(
+  ref: FrameReference,
+  refCache?: Map<string, Promise<{ buffer: Buffer; mimeType: string }>>
+): Promise<{ buffer: Buffer; mimeType: string }> {
+  if (ref.buffer) {
+    return { buffer: ref.buffer, mimeType: ref.mimeType || 'image/jpeg' };
+  }
+  const url = ref.url!;
+  if (refCache) {
+    const existing = refCache.get(url);
+    if (existing) return existing;
+    const req = readAssetBuffer(url).catch((err) => {
+      refCache.delete(url);
+      throw err;
+    });
+    refCache.set(url, req);
+    return req;
+  }
+  return readAssetBuffer(url);
+}
+
 /**
- * Generate or edit a 16:9 keyframe or reference sheet using
- * `gemini-nano-banana-2.1` via Interactions API (`v1beta`).
- * Always passes explicit labeled reference images whenever provided (never silently
- * dropping references behind `previous_interaction_id`).
+ * Generate or edit a 16:9 keyframe (`1K` = 1360x768) or hero Bible reference plate (`2K` = 1920x1088)
+ * using self-hosted FLUX 3 Image Klein (`POST ${VIDEO_API_URL}/image`).
  */
 export async function generateFrame(opts: GenerateFrameOptions): Promise<Frame> {
   if (opts.signal?.aborted) throw new CancelledError();
-  const client = createClient();
-  const imageSize = opts.imageSize ?? '1K';
-  const hasRefs = Boolean(opts.references && opts.references.length > 0);
-  const usePrevChain = Boolean(opts.previousInteractionId && !hasRefs);
-  const thinking = opts.thinking ?? (hasRefs ? 'medium' : 'minimal');
+  const folder = opts.folder ?? 'frames';
+  const defaultSize: '1K' | '2K' = folder === 'assets' ? '2K' : '1K';
+  const effectiveSize: '1K' | '2K' = opts.imageSize ?? defaultSize;
+  const { width, height } = dimensionsForSize(effectiveSize);
+  const effectiveSteps =
+    typeof opts.steps === 'number' && Number.isFinite(opts.steps)
+      ? Math.round(opts.steps)
+      : defaultKleinSteps(effectiveSize);
+  const selected = selectKleinRefs(opts.references, { pinFirst: opts.pinFirst });
+  const mode: KleinMode = opts.mode ?? (opts.pinFirst ? 'edit' : 'compose');
 
-  const inputBlocks: Array<Record<string, unknown>> = [];
+  const loadedRefs = selected.length > 0
+    ? await withAbort(
+        Promise.all(selected.map((ref) => resolveRefBuffer(ref, opts.refCache))),
+        opts.signal
+      )
+    : [];
 
-  if (hasRefs && opts.references) {
-    const capped = opts.references.slice(0, MAX_NB_REFS);
-    for (let i = 0; i < capped.length; i++) {
-      if (opts.signal?.aborted) throw new CancelledError();
-      const ref = capped[i];
-      const { buffer, mimeType } = await readAssetBuffer(ref.url);
-      const roleTag = ref.role ? ` (${ref.role})` : '';
-      const labelText = (ref.label || `Reference ${i + 1}`).trim();
-      const descText = ref.description?.trim() ? `: ${ref.description.trim().slice(0, 260)}` : '';
-      inputBlocks.push({
-        type: 'text',
-        text: `Reference ${i + 1} — ${labelText}${roleTag}${descText}`,
-      });
-      inputBlocks.push({
-        type: 'image',
-        mime_type: mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg',
-        data: buffer.toString('base64'),
-      });
-    }
-  }
+  if (opts.signal?.aborted) throw new CancelledError();
+  const refsB64 = loadedRefs.map((r) => r.buffer.toString('base64'));
+  const prepared = prepareKleinRequest(opts.prompt, selected, opts.bboxes);
 
-  const refPrefix = hasRefs
-    ? 'Faithfully incorporate every labeled reference image above (characters even when secondary or distant, props, style, and location continuity), preserving exact facial identity, hair, wardrobe, lighting direction, and distinct spatial separation between subjects. '
-    : '';
-
-  const motionReadySuffix =
-    opts.folder === 'assets'
-      ? ' Render ONE clean 16:9 single-view hero plate with zero split screens, grids, or text labels.'
-      : ' Compose ONE clean 16:9 cinematic film still ready to animate forward: unobstructed five-finger hands gripping solid objects or resting naturally, feet anchored solidly to ground, single coherent lighting source, sharp spatial depth, zero edge-cropped hands, and zero motion blur.';
-
-  inputBlocks.push({
-    type: 'text',
-    text: `${refPrefix}${opts.prompt.trim()}${motionReadySuffix}`,
+  const generated = await generateImageBuffer({
+    prompt: prepared.prompt,
+    width,
+    height,
+    refs: refsB64,
+    mode,
+    steps: effectiveSteps,
+    bboxes: prepared.bboxes,
+    seed: opts.seed,
+    signal: opts.signal,
   });
 
-  const payload: Record<string, unknown> = {
-    model: IMAGE_MODEL,
-    input: inputBlocks,
-    response_format: {
-      type: 'image',
-      mime_type: 'image/jpeg',
-      aspect_ratio: '16:9',
-      image_size: imageSize,
-    },
-    generation_config: {
-      thinking_level: thinking,
-    },
-  };
-
-  if (usePrevChain && opts.previousInteractionId) {
-    payload.previous_interaction_id = opts.previousInteractionId;
-  }
-
   if (opts.signal?.aborted) throw new CancelledError();
-  const interaction: any = await withAbort(
-    (client.interactions.create as any)(payload, opts.signal ? { signal: opts.signal } : undefined),
-    opts.signal
-  );
-  if (opts.signal?.aborted) throw new CancelledError();
-  const extracted = extractImageFromInteraction(interaction);
-  if (!extracted) {
-    throw new Error('Keyframe generation returned no image');
-  }
-
-  const buf = Buffer.from(extracted.data, 'base64');
   const id = randomUUID();
-  const folder = opts.folder ?? 'frames';
   const key = `videos/wip/${opts.songId}/${folder}/${id}.jpg`;
-  const url = await stageToR2('versions', key, buf, extracted.mimeType, { cacheControl: 'public, max-age=86400' });
+  const url = await stageToR2('versions', key, generated.buffer, generated.mimeType, {
+    cacheControl: 'public, max-age=86400',
+  });
 
   return {
     url,
     key,
     prompt: opts.prompt.trim(),
-    interactionId: typeof interaction?.id === 'string' ? interaction.id : undefined,
     source: 'generated',
+    ...(prepared.bboxes ? { bboxes: prepared.bboxes } : {}),
   };
 }
 
@@ -590,18 +576,27 @@ export async function generateAsset(opts: {
   label: string;
   role: Asset['role'];
   prompt: string;
-  references?: Array<{ url: string; label?: string }>;
-  previousInteractionId?: string;
+  references?: FrameReference[];
+  imageSize?: '1K' | '2K';
+  mode?: KleinMode;
+  pinFirst?: boolean;
+  steps?: number;
+  bboxes?: BBox[];
+  seed?: number;
+  userProvided?: boolean;
   signal?: AbortSignal;
 }): Promise<Asset> {
   const frame = await generateFrame({
     songId: opts.songId,
     prompt: opts.prompt,
     references: opts.references,
-    imageSize: '1K',
-    thinking: 'medium',
-    previousInteractionId: opts.previousInteractionId,
+    imageSize: opts.imageSize ?? '2K',
     folder: 'assets',
+    mode: opts.mode,
+    pinFirst: opts.pinFirst,
+    steps: opts.steps,
+    bboxes: opts.bboxes,
+    seed: opts.seed,
     signal: opts.signal,
   });
   return {
@@ -611,7 +606,7 @@ export async function generateAsset(opts: {
     url: frame.url,
     key: frame.key,
     prompt: frame.prompt,
-    interactionId: frame.interactionId,
     source: 'generated',
+    ...(opts.userProvided ? { userProvided: true } : {}),
   };
 }
