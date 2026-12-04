@@ -2170,6 +2170,8 @@ export interface RunDirectorOptions {
   wip: Wip;
   score: Score;
   songAudioUrl?: string | null;
+  /** Optional deferred full song context (Demucs + Librosa + Scribe) awaited before Stage 2 while Stage 1 runs immediately on metadata+lyrics. */
+  resolveFullScore?: () => Promise<{ score: Score; songAudioUrl?: string | null } | null>;
   instruction?: string;
   sectionId?: string;
   shotId?: string;
@@ -2179,159 +2181,309 @@ export interface RunDirectorOptions {
 
 /**
  * Genuine 3-Stage Autonomous Agent Harness for fresh storyboards:
- * 1. World Director bounded ReAct loop (`set_world`, structured Librosa score + inline base64 refs, zero audio uploads)
- * 2. Parallel Autonomous Section Directors (`SECTION_CONCURRENCY = 6`, each receives Librosa bars/beats/segments/hits/tags/Scribe ms lyrics, authors its OWN shot counts & cut timestamps inside a bounded physical-validation loop) + concurrent Reference Sheet painting
- * 3. Parallel Opening Sketches per section using ONLY Director-bound `assetIds`
+ * 1. World Director bounded ReAct loop (`set_world`, starts immediately on fast metadata+lyrics while Demucs+Librosa finish in parallel)
+ * 2. Parallel Autonomous Section Directors (`SECTION_CONCURRENCY = 6`, Librosa bars/beats/segments/hits/tags/Scribe ms lyrics) + batched Klein Reference Sheet painting (`generateSketchBatch`)
+ * 3. Immediate post-Stage-2 fleet & audio prewarm + deferred bulk sketching via Klein `/sketch-batch`
  */
 async function runFreshParallelPlan(opts: {
   wip: Wip;
   score: Score;
+  songAudioUrl?: string | null;
+  resolveFullScore?: () => Promise<{ score: Score; songAudioUrl?: string | null } | null>;
   userMsgText: string;
   emit: (event: AgentEvent) => void;
-  persist: () => Promise<void>;
+  schedulePersist: () => Promise<Wip | void>;
+  flushPersist: () => Promise<Wip | void>;
   signal?: AbortSignal;
 }): Promise<string> {
-  const { wip, score, userMsgText, emit, persist, signal } = opts;
+  const { wip, resolveFullScore, userMsgText, emit, schedulePersist, flushPersist, signal } = opts;
   if (signal?.aborted) throw new CancelledError();
   const plan = wip.plan!;
-  const rhythm = scoreToRhythm(score);
+  let activeScore = opts.score;
+  let activeSongAudioUrl = opts.songAudioUrl ?? null;
+  const approvedConcept = wip.concepts?.approvedId
+    ? wip.concepts.options.find((c) => c.id === wip.concepts?.approvedId)
+    : undefined;
 
-  // Stage 1: Visual World, Cast specs, and per-section arcs (bounded ReAct validation loop!)
-  emit({
-    type: 'step',
-    stepId: 'world',
-    status: 'running',
-    label: 'Designing visual world & cast',
-    detail: `${score.bpm} BPM · ${score.sections.length} sections`,
-  });
+  let plannedNewRefs: Array<{
+    id: string;
+    label: string;
+    role: 'character' | 'world' | 'style' | 'prop';
+    prompt: string;
+  }> = [];
 
-  const worldInput: Array<Record<string, unknown>> = [];
-  const uploadedAssets = plan.bible.assets.filter((a) => a.source === 'uploaded').slice(0, MAX_ASSETS);
-  for (const a of uploadedAssets) {
-    const imgBlock = await buildInlineImageBlock(a.url);
-    if (imgBlock) {
-      worldInput.push({ type: 'text', text: `User-uploaded reference (${a.id}, "${a.label}", role=${a.role}):\n` });
-      worldInput.push(imgBlock);
-    }
-  }
-  worldInput.push({
-    type: 'text',
-    text: `SONG OVERVIEW:\n${serializeWorldOverview(score, plan.bible.assets)}\n\nARTIST DIRECTION:\n${userMsgText}\n\nCall set_world now.`,
-  });
+  if (approvedConcept) {
+    const mergedAssets = mergeConceptAssets(wip, approvedConcept.assets);
 
-  let worldArgs: Record<string, any> | null = null;
-  let worldPrevId: string | undefined;
-  let worldNextInput: unknown = worldInput;
-  const maxNewRefs = Math.max(0, MAX_ASSETS - plan.bible.assets.length);
-  const expectedSectionIds = score.sections.map((s) => s.id);
-
-  for (let turn = 0; turn < MAX_VALIDATION_TURNS; turn++) {
-    if (signal?.aborted) throw new CancelledError();
-    const payload: Record<string, unknown> = {
-      model: DIRECTOR_MODEL,
-      system_instruction: WORLD_SYSTEM_INSTRUCTION,
-      tools: WORLD_TOOLS,
-      input: worldNextInput,
-      generation_config: {
-        thinking_level: 'low',
-        thinking_summaries: 'auto',
-        tool_choice: { allowed_tools: { mode: 'any', tools: ['set_world'] } },
-      },
+    plan.bible = {
+      ...approvedConcept.bible,
+      assets: mergedAssets,
     };
-    if (worldPrevId) payload.previous_interaction_id = worldPrevId;
 
-    const worldRes = await streamInteraction(
-      payload,
-      (thought) => emit({ type: 'thought', text: thought }),
-      signal
-    );
-    if (signal?.aborted) throw new CancelledError();
-    if (worldRes.id) worldPrevId = worldRes.id;
-
-    const worldCall = worldRes.calls.find((c) => c.name === 'set_world');
-    if (!worldCall) {
-      worldNextInput = 'Call set_world with complete visual bible, references, and sectionArcs for every section ID.';
-      continue;
-    }
-
-    const cand = worldCall.arguments ?? {};
-    const errors: string[] = [];
-    for (const field of ['concept', 'look', 'palette', 'lens', 'lighting', 'motif'] as const) {
-      if (typeof cand[field] !== 'string' || !cand[field].trim()) {
-        errors.push(`Missing non-empty visual bible field "${field}".`);
+    const arcMap = new Map(approvedConcept.sectionArcs.map((a) => [a.sectionId, a]));
+    for (const sec of plan.sections) {
+      const entry = arcMap.get(sec.id);
+      if (entry) {
+        sec.notes = entry.arc;
+        if (entry.location) sec.location = entry.location;
       }
     }
-    const rawRefs = Array.isArray(cand.references) ? cand.references : [];
-    if (rawRefs.length > maxNewRefs) {
-      errors.push(`Provided ${rawRefs.length} new references, exceeding available slots (${maxNewRefs}).`);
-    }
-    const rawArcs = Array.isArray(cand.sectionArcs) ? cand.sectionArcs : [];
-    const seenArcIds = new Set(rawArcs.map((a: any) => String(a?.sectionId || '')));
-    const missingArcIds = expectedSectionIds.filter((id) => !seenArcIds.has(id));
-    if (missingArcIds.length > 0) {
-      errors.push(`Missing sectionArcs for: [${missingArcIds.join(', ')}].`);
+
+    const remainingSlots = Math.max(0, MAX_ASSETS - mergedAssets.length);
+    const conceptPlanned = Array.isArray(approvedConcept.plannedRefs)
+      ? approvedConcept.plannedRefs.filter((r) => r?.label && r?.prompt).slice(0, remainingSlots)
+      : [];
+
+    if (conceptPlanned.length > 0) {
+      plannedNewRefs = conceptPlanned.map((r) => ({
+        id: `asset-${randomUUID().slice(0, 8)}`,
+        label: String(r.label).trim(),
+        role: normalizeRole(r.role),
+        prompt: String(r.prompt).trim(),
+      }));
+    } else if (remainingSlots > 0) {
+      const distinctLocations = new Set(
+        plan.sections.map((s) => (s.location || '').trim().toLowerCase()).filter(Boolean)
+      );
+      if (distinctLocations.size >= 2 || plan.sections.length >= 2) {
+        emit({
+          type: 'step',
+          stepId: 'world',
+          status: 'running',
+          label: 'Completing cast & location roster',
+          detail: `${mergedAssets.length}/${MAX_ASSETS} slots used`,
+        });
+
+        const completionInput = JSON.stringify({
+          bible: {
+            concept: plan.bible.concept,
+            look: plan.bible.look,
+            palette: plan.bible.palette,
+            lens: plan.bible.lens,
+            lighting: plan.bible.lighting,
+            motif: plan.bible.motif,
+          },
+          referenceSlots: `${mergedAssets.length}/${MAX_ASSETS} used (${remainingSlots} available)`,
+          existingReferences: mergedAssets.map((a) => ({
+            id: a.id,
+            label: a.label,
+            role: a.role,
+            prompt: a.prompt || '',
+          })),
+          sectionArcs: plan.sections.map((s) => ({
+            sectionId: s.id,
+            label: s.label,
+            location: s.location || '',
+            arc: s.notes,
+          })),
+          artistDirection: userMsgText,
+        });
+
+        try {
+          const compRes = await streamInteraction(
+            {
+              model: DIRECTOR_MODEL,
+              system_instruction: WORLD_COMPLETION_SYSTEM_INSTRUCTION,
+              tools: COMPLETE_WORLD_REFS_TOOLS,
+              input: `${completionInput}\n\nCall complete_world_refs with 0 to ${remainingSlots} genuinely needed missing references.`,
+              generation_config: {
+                thinking_level: 'low',
+                thinking_summaries: 'auto',
+                tool_choice: { allowed_tools: { mode: 'any', tools: ['complete_world_refs'] } },
+              },
+            },
+            (thought) => emit({ type: 'thought', text: thought }),
+            signal
+          );
+          if (signal?.aborted) throw new CancelledError();
+          const compCall = compRes.calls.find((c) => c.name === 'complete_world_refs');
+          const extraRefs = Array.isArray(compCall?.arguments?.references)
+            ? compCall!.arguments.references.slice(0, remainingSlots)
+            : [];
+          plannedNewRefs = extraRefs
+            .filter((r: any) => r?.label && r?.prompt)
+            .map((r: any) => ({
+              id: `asset-${randomUUID().slice(0, 8)}`,
+              label: String(r.label).trim(),
+              role: normalizeRole(r.role),
+              prompt: String(r.prompt).trim(),
+            }));
+        } catch (err) {
+          if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+          console.warn('[Director] Cast/world completion skipped:', err instanceof Error ? err.message : String(err));
+        }
+      }
     }
 
-    if (errors.length === 0) {
-      worldArgs = cand;
-      break;
+    const savedWorld = (await flushPersist().catch(() => undefined)) ?? wip;
+    warmVideoFleet(wip.songId, desiredBurstForPlan(plan, Math.max(6, plan.sections.length)));
+    emit({ type: 'wip', wip: savedWorld });
+    emit({
+      type: 'step',
+      stepId: 'world',
+      status: 'done',
+      label: `Concept locked: ${approvedConcept.title}`,
+      detail:
+        plannedNewRefs.length > 0
+          ? `${mergedAssets.length + plannedNewRefs.length}/${MAX_ASSETS} references planned`
+          : plan.bible.concept.slice(0, 88),
+    });
+  } else {
+    // Stage 1: Visual World, Cast specs, and per-section arcs (unblocked immediately on fast metadata + lyrics!)
+    emit({
+      type: 'step',
+      stepId: 'world',
+      status: 'running',
+      label: 'Designing visual world & cast',
+      detail: activeScore.synthetic
+        ? `${activeScore.sections.length} sections`
+        : `${activeScore.bpm} BPM · ${activeScore.sections.length} sections`,
+    });
+
+    const worldInput: Array<Record<string, unknown>> = [];
+    const userAssets = collectUserProvidedAssets(wip);
+    const userBlocks = await Promise.all(
+      userAssets.map(async (a) => ({ asset: a, block: await buildInlineImageBlock(a.url, 'medium') }))
+    );
+    for (const { asset: a, block } of userBlocks) {
+      if (block) {
+        worldInput.push({
+          type: 'text',
+          text: `User-provided reference (id=${a.id}, label="${a.label}", role=${a.role}${a.prompt ? `, prompt="${a.prompt.slice(0, 220)}"` : ''}):\n`,
+        });
+        worldInput.push(block);
+      }
+    }
+    worldInput.push({
+      type: 'text',
+      text: `SONG OVERVIEW:\n${serializeWorldOverview(activeScore, plan.bible.assets)}\n\nARTIST DIRECTION:\n${userMsgText}\n\nCall set_world now.`,
+    });
+
+    let worldArgs: Record<string, any> | null = null;
+    let worldPrevId: string | undefined;
+    let worldNextInput: unknown = worldInput;
+    const maxNewRefs = Math.max(0, MAX_ASSETS - plan.bible.assets.length);
+    const expectedSectionIds = activeScore.sections.map((s) => s.id);
+
+    for (let turn = 0; turn < MAX_VALIDATION_TURNS; turn++) {
+      if (signal?.aborted) throw new CancelledError();
+      const payload: Record<string, unknown> = {
+        model: DIRECTOR_MODEL,
+        system_instruction: WORLD_SYSTEM_INSTRUCTION,
+        tools: WORLD_TOOLS,
+        input: worldNextInput,
+        generation_config: {
+          thinking_level: 'low',
+          thinking_summaries: 'auto',
+          tool_choice: { allowed_tools: { mode: 'any', tools: ['set_world'] } },
+        },
+      };
+      if (worldPrevId) payload.previous_interaction_id = worldPrevId;
+
+      const worldRes = await streamInteraction(
+        payload,
+        (thought) => emit({ type: 'thought', text: thought }),
+        signal
+      );
+      if (signal?.aborted) throw new CancelledError();
+      if (worldRes.id) worldPrevId = worldRes.id;
+
+      const worldCall = worldRes.calls.find((c) => c.name === 'set_world');
+      if (!worldCall) {
+        worldNextInput = 'Call set_world with complete visual bible, references, and sectionArcs for every section ID.';
+        continue;
+      }
+
+      const cand = worldCall.arguments ?? {};
+      const errors: string[] = [];
+      for (const field of ['concept', 'look', 'palette', 'lens', 'lighting', 'motif'] as const) {
+        if (typeof cand[field] !== 'string' || !cand[field].trim()) {
+          errors.push(`Missing non-empty visual bible field "${field}".`);
+        }
+      }
+      const rawRefs = Array.isArray(cand.references) ? cand.references : [];
+      if (rawRefs.length > maxNewRefs) {
+        errors.push(`Provided ${rawRefs.length} new references, exceeding available slots (${maxNewRefs}).`);
+      }
+      const rawArcs = Array.isArray(cand.sectionArcs) ? cand.sectionArcs : [];
+      const seenArcIds = new Set(rawArcs.map((a: any) => String(a?.sectionId || '')));
+      const missingArcIds = expectedSectionIds.filter((id) => !seenArcIds.has(id));
+      if (missingArcIds.length > 0) {
+        errors.push(`Missing sectionArcs for: [${missingArcIds.join(', ')}].`);
+      }
+
+      if (errors.length === 0) {
+        worldArgs = cand;
+        break;
+      }
+
+      worldNextInput = [
+        {
+          type: 'function_result',
+          name: 'set_world',
+          call_id: worldCall.id,
+          is_error: true,
+          result: [{ type: 'text', text: JSON.stringify({ ok: false, errors }) }],
+        },
+      ];
     }
 
-    worldNextInput = [
-      {
-        type: 'function_result',
-        name: 'set_world',
-        call_id: worldCall.id,
-        is_error: true,
-        result: [{ type: 'text', text: JSON.stringify({ ok: false, errors }) }],
-      },
-    ];
+    if (!worldArgs) {
+      throw new Error('Director did not return a complete visual world specification');
+    }
+
+    plan.bible = {
+      ...plan.bible,
+      concept: String(worldArgs.concept).trim(),
+      look: String(worldArgs.look).trim(),
+      palette: String(worldArgs.palette).trim(),
+      lens: String(worldArgs.lens).trim(),
+      lighting: String(worldArgs.lighting).trim(),
+      motif: String(worldArgs.motif).trim(),
+    };
+
+    const arcMap = new Map<string, { arc: string; location?: string }>();
+    for (const item of worldArgs.sectionArcs) {
+      if (item?.sectionId && item?.arc) {
+        arcMap.set(String(item.sectionId), {
+          arc: String(item.arc).trim(),
+          location: typeof item.location === 'string' && item.location.trim() ? item.location.trim() : undefined,
+        });
+      }
+    }
+    for (const sec of plan.sections) {
+      const entry = arcMap.get(sec.id);
+      if (entry) {
+        sec.notes = entry.arc;
+        if (entry.location) sec.location = entry.location;
+      }
+    }
+
+    const rawRefSpecs = Array.isArray(worldArgs.references) ? worldArgs.references.slice(0, maxNewRefs) : [];
+    plannedNewRefs = rawRefSpecs
+      .filter((r: any) => r?.label && r?.prompt)
+      .map((r: any) => ({
+        id: `asset-${randomUUID().slice(0, 8)}`,
+        label: String(r.label).trim(),
+        role: (r.role === 'character' || r.role === 'world' || r.role === 'style' || r.role === 'prop' ? r.role : 'character') as
+          | 'character'
+          | 'world'
+          | 'style'
+          | 'prop',
+        prompt: String(r.prompt).trim(),
+      }));
+
+    const savedWorld = (await flushPersist().catch(() => undefined)) ?? wip;
+    warmVideoFleet(wip.songId, desiredBurstForPlan(plan, Math.max(6, plan.sections.length)));
+    emit({ type: 'wip', wip: savedWorld });
+    emit({
+      type: 'step',
+      stepId: 'world',
+      status: 'done',
+      label: 'Visual world created',
+      detail: plan.bible.concept.slice(0, 88),
+    });
   }
-
-  if (!worldArgs) {
-    throw new Error('Director did not return a complete visual world specification');
-  }
-
-  plan.bible = {
-    ...plan.bible,
-    concept: String(worldArgs.concept).trim(),
-    look: String(worldArgs.look).trim(),
-    palette: String(worldArgs.palette).trim(),
-    lens: String(worldArgs.lens).trim(),
-    lighting: String(worldArgs.lighting).trim(),
-    motif: String(worldArgs.motif).trim(),
-  };
-
-  const arcMap = new Map<string, { arc: string; location?: string }>();
-  for (const item of worldArgs.sectionArcs) {
-    if (item?.sectionId && item?.arc) {
-      arcMap.set(String(item.sectionId), {
-        arc: String(item.arc).trim(),
-        location: typeof item.location === 'string' && item.location.trim() ? item.location.trim() : undefined,
-      });
-    }
-  }
-  for (const sec of plan.sections) {
-    const entry = arcMap.get(sec.id);
-    if (entry) {
-      sec.notes = entry.arc;
-      if (entry.location) sec.location = entry.location;
-    }
-  }
-
-  const rawRefSpecs = Array.isArray(worldArgs.references) ? worldArgs.references.slice(0, maxNewRefs) : [];
-  const plannedNewRefs = rawRefSpecs
-    .filter((r: any) => r?.label && r?.prompt)
-    .map((r: any) => ({
-      id: `asset-${randomUUID().slice(0, 8)}`,
-      label: String(r.label).trim(),
-      role: (r.role === 'character' || r.role === 'world' || r.role === 'style' || r.role === 'prop' ? r.role : 'character') as
-        | 'character'
-        | 'world'
-        | 'style'
-        | 'prop',
-      prompt: String(r.prompt).trim(),
-    }));
 
   const allPlannedRefMeta = [
     ...plan.bible.assets.map((a) => ({ id: a.id, label: a.label, role: a.role, description: a.prompt || '' })),
@@ -2339,26 +2491,8 @@ async function runFreshParallelPlan(opts: {
   ];
   const validPlannedIds = new Set(allPlannedRefMeta.map((r) => r.id));
 
-  await persist();
-  warmVideoFleet(wip.songId, desiredBurstForPlan(plan, Math.max(6, plan.sections.length)));
-  emit({ type: 'wip', wip });
-  emit({
-    type: 'step',
-    stepId: 'world',
-    status: 'done',
-    label: 'Visual world created',
-    detail: plan.bible.concept.slice(0, 88),
-  });
-
-  // Stage 2 (PARALLEL): Autonomous Section Direction (Librosa score + physical validation) + Reference Sheets
-  emit({
-    type: 'step',
-    stepId: 'sections',
-    status: 'running',
-    label: `Directing ${plan.sections.length} sections`,
-    detail: `0 / ${plan.sections.length} complete`,
-  });
-
+  // Kick off batched Klein Reference Sheet painting IMMEDIATELY after Stage 1 — overlaps any remaining Demucs/Librosa tail!
+  let refsDone = 0;
   if (plannedNewRefs.length > 0) {
     emit({
       type: 'step',
@@ -2369,18 +2503,139 @@ async function runFreshParallelPlan(opts: {
     });
   }
 
+  const specById = new Map(plannedNewRefs.map((r) => [r.id, r]));
+  const recordGeneratedRef = async (spec: (typeof plannedNewRefs)[number], frame: Frame) => {
+    const asset: Asset = {
+      id: spec.id,
+      label: spec.label,
+      role: spec.role,
+      url: frame.url,
+      key: frame.key,
+      prompt: frame.prompt,
+      source: 'generated',
+    };
+    plan.bible.assets.push(asset);
+    refsDone += 1;
+    const saved = (await schedulePersist().catch(() => undefined)) ?? wip;
+    emit({
+      type: 'sketch',
+      label: asset.label,
+      url: asset.url,
+      doneCount: refsDone,
+      totalCount: plannedNewRefs.length,
+      wip: saved,
+    });
+  };
+
+  const refsPromise = (async () => {
+    if (plannedNewRefs.length === 0) return;
+    if (signal?.aborted) throw new CancelledError();
+    const res = await generateSketchBatch({
+      songId: wip.songId,
+      folder: 'assets',
+      items: plannedNewRefs.map((spec) => ({
+        id: spec.id,
+        prompt: spec.prompt,
+        imageSize: '2K',
+        mode: 'compose',
+      })),
+      signal,
+      onItem: async (id, frame) => {
+        const spec = specById.get(id);
+        if (!spec || signal?.aborted) return;
+        await recordGeneratedRef(spec, frame);
+      },
+    });
+    if (signal?.aborted) throw new CancelledError();
+
+    // Retry any transient item failures once via single-frame endpoint so no Bible ref is dropped silently
+    const missed = plannedNewRefs.filter((spec) => !res.frames.has(spec.id));
+    if (missed.length > 0) {
+      await runPool(
+        missed,
+        Math.min(4, missed.length),
+        async (spec) => {
+          if (signal?.aborted) throw new CancelledError();
+          try {
+            const generated = await generateAsset({
+              songId: wip.songId,
+              label: spec.label,
+              role: spec.role,
+              prompt: spec.prompt,
+              imageSize: '2K',
+              mode: 'compose',
+              signal,
+            });
+            if (signal?.aborted) throw new CancelledError();
+            generated.id = spec.id;
+            plan.bible.assets.push(generated);
+            refsDone += 1;
+            const saved = (await schedulePersist().catch(() => undefined)) ?? wip;
+            emit({
+              type: 'sketch',
+              label: generated.label,
+              url: generated.url,
+              doneCount: refsDone,
+              totalCount: plannedNewRefs.length,
+              wip: saved,
+            });
+          } catch (err) {
+            if (isAbortError(err) || signal?.aborted) throw new CancelledError();
+            refsDone += 1;
+          }
+        },
+        signal
+      );
+    }
+  })();
+  refsPromise.catch(() => {});
+
+  // Resolve full Demucs + Librosa + Scribe timing right before Stage 2 section direction
+  if (resolveFullScore) {
+    const full = await resolveFullScore();
+    if (signal?.aborted) throw new CancelledError();
+    if (full?.score) {
+      activeScore = full.score;
+      if (full.songAudioUrl) activeSongAudioUrl = full.songAudioUrl;
+      const prevById = new Map(plan.sections.map((s) => [s.id, s]));
+      plan.sections = activeScore.sections.map((s, i) => {
+        const prev = prevById.get(s.id) ?? plan.sections[i];
+        return {
+          id: s.id,
+          label: s.label,
+          tags: s.tags,
+          startSec: s.startSec,
+          endSec: s.endSec,
+          energy: s.energy,
+          location: prev?.location,
+          notes: prev?.notes ?? '',
+          shots: [],
+        };
+      });
+    }
+  }
+  const rhythm = scoreToRhythm(activeScore);
+
+  // Stage 2 (PARALLEL): Autonomous Section Direction (Librosa score + physical validation) concurrently with refsPromise
+  emit({
+    type: 'step',
+    stepId: 'sections',
+    status: 'running',
+    label: `Directing ${plan.sections.length} sections`,
+    detail: `0 / ${plan.sections.length} complete`,
+  });
+
   let sectionsDone = 0;
-  let refsDone = 0;
 
   const sectionsPromise = runPool(
     plan.sections,
     SECTION_CONCURRENCY,
     async (sec, secIdx) => {
       if (signal?.aborted) throw new CancelledError();
-      const scoreSec = score.sections.find((s) => s.id === sec.id);
+      const scoreSec = activeScore.sections.find((s) => s.id === sec.id);
       if (!scoreSec) throw new Error(`Missing score section ${sec.id}`);
 
-      const secContext = serializeSingleSectionContext(score, plan, secIdx, allPlannedRefMeta);
+      const secContext = serializeSingleSectionContext(activeScore, plan, secIdx, allPlannedRefMeta);
       const initialInput = `SECTION CONTEXT:\n${secContext}\n\nARTIST DIRECTION:\n${userMsgText}\n\nAuthor your complete contiguous shot list for ${sec.id} (${sec.startSec}s..${sec.endSec}s) and call set_section.`;
 
       let secPrevId: string | undefined;
@@ -2452,14 +2707,14 @@ async function runFreshParallelPlan(opts: {
       reindexPlanShots(plan, true);
 
       sectionsDone += 1;
-      await persist();
+      const saved = (await schedulePersist().catch(() => undefined)) ?? wip;
       emit({
         type: 'section',
         sectionId: sec.id,
         label: sec.label,
         doneCount: sectionsDone,
         totalCount: plan.sections.length,
-        wip,
+        wip: saved,
       });
       emit({
         type: 'step',
@@ -2468,40 +2723,6 @@ async function runFreshParallelPlan(opts: {
         label: sectionsDone === plan.sections.length ? `Directed all ${plan.sections.length} sections` : `Directing ${plan.sections.length} sections`,
         detail: `${sectionsDone} / ${plan.sections.length} complete`,
       });
-    },
-    signal
-  );
-
-  const refsPromise = runPool(
-    plannedNewRefs,
-    4,
-    async (spec) => {
-      if (signal?.aborted) throw new CancelledError();
-      try {
-        const generated = await generateAsset({
-          songId: wip.songId,
-          label: spec.label,
-          role: spec.role,
-          prompt: `${spec.prompt}. ${plan.bible.look} ${plan.bible.palette}`.trim(),
-          signal,
-        });
-        if (signal?.aborted) throw new CancelledError();
-        generated.id = spec.id;
-        plan.bible.assets.push(generated);
-        refsDone += 1;
-        await persist();
-        emit({
-          type: 'sketch',
-          label: generated.label,
-          url: generated.url,
-          doneCount: refsDone,
-          totalCount: plannedNewRefs.length,
-          wip,
-        });
-      } catch (err) {
-        if (isAbortError(err) || signal?.aborted) throw new CancelledError();
-        refsDone += 1;
-      }
     },
     signal
   );
@@ -2525,84 +2746,58 @@ async function runFreshParallelPlan(opts: {
   // directly onto shots missing them so the storyboard UI and LTX envelope stay 100% deterministic.
   enforceShotRefs(plan);
 
-  // Align parallel chunk openings with shared `partitionParallelChunks` so Stage 3 paints
-  // EVERY chunk opening + cut shot upfront (zero blocking sketch waterfall when user clicks Render!).
-  const leadShotSet = new Set<string>();
-  const leadShots: Shot[] = [];
+  // Align parallel chunk openings with shared `partitionParallelChunks`.
   for (const sec of plan.sections) {
     const chunks = partitionParallelChunks(sec.shots);
     for (const chunk of chunks) {
       const opener = chunk[0];
-      if (opener) {
-        if (opener.continuity !== 'cut') {
-          opener.continuity = 'cut';
-          opener.renderSec = computeRenderSec(Math.max(0.4, opener.endSec - opener.startSec), {
-            lipSync: Boolean(opener.lipSync),
-            hasEndFrame: Boolean(opener.endFrame?.url || opener.endFramePrompt),
-          });
-        }
-        if (opener.mode !== 'text' && !opener.startFrame?.url && !leadShotSet.has(opener.id)) {
-          leadShotSet.add(opener.id);
-          leadShots.push(opener);
-        }
-      }
-      for (const sh of chunk) {
-        if (sh.continuity === 'cut' && sh.mode !== 'text' && !sh.startFrame?.url && !leadShotSet.has(sh.id)) {
-          leadShotSet.add(sh.id);
-          leadShots.push(sh);
-        }
+      if (opener && opener.continuity !== 'cut') {
+        opener.continuity = 'cut';
+        opener.renderSec = computeRenderSec(Math.max(0.4, opener.endSec - opener.startSec), {
+          lipSync: Boolean(opener.lipSync),
+          hasEndFrame: Boolean(opener.endFrame?.url || opener.endFramePrompt),
+        });
       }
     }
   }
 
-  // Refresh fleet warm demand with the exact chunk count of the finalized plan
+  // Carry the approved concept's Shot-1 opening frame directly onto Shot 1 so it is never re-billed
+  // or flagged stale when newly painted refs (#3..#6) are attached to Shot 1.
+  const finalShots = allShots(plan);
+  if (approvedConcept?.openingFrame && finalShots[0]) {
+    finalShots[0].startFrame = {
+      ...approvedConcept.openingFrame,
+      assetIds: [...finalShots[0].assetIds].sort(),
+    };
+    finalShots[0].startFramePrompt = approvedConcept.openingPrompt || finalShots[0].prompt;
+    if (approvedConcept.openingBboxes) {
+      finalShots[0].startFrameBboxes = approvedConcept.openingBboxes;
+    }
+    finalShots[0].continuity = 'cut';
+  }
+
+  // Storyboard intentionally defers bulk sketching until the artist picks NO SKETCHES / HALF / ALL.
+  wip.sketchPromptPending = finalShots.some((sh) => !sh.startFrame?.url);
+
+  // Fire prompt & audio prewarming IMMEDIATELY after Stage 2 (before final persist/modal wait!)
   warmVideoFleet(wip.songId, desiredBurstForPlan(plan));
-
-  await persist();
-  emit({ type: 'wip', wip });
-
-  // Stage 3 (PARALLEL): Paint opening storyboard sketch F0 for every parallel chunk & cut shot
-  if (leadShots.length > 0) {
-    emit({
-      type: 'step',
-      stepId: 'sketches',
-      status: 'running',
-      label: `Sketching opening frames (0 / ${leadShots.length})`,
-    });
-
-    const sketchRes = await sketchShotsBatch({
-      wip,
-      shots: leadShots,
-      persist,
-      signal,
-      emit: (ev) => {
-        emit(ev);
-        if (ev.type === 'sketch' && ev.doneCount && ev.totalCount) {
-          emit({
-            type: 'step',
-            stepId: 'sketches',
-            status: ev.doneCount >= ev.totalCount ? 'done' : 'running',
-            label:
-              ev.doneCount >= ev.totalCount
-                ? `Sketched ${ev.doneCount} opening frames`
-                : `Sketching opening frames (${ev.doneCount} / ${ev.totalCount})`,
-          });
-        }
-      },
-    });
-
-    emit({
-      type: 'step',
-      stepId: 'sketches',
-      status: 'done',
-      label: `Sketched ${sketchRes.sketched} opening frames`,
+  if (activeSongAudioUrl) {
+    prewarmRenderAssets({
+      songId: wip.songId,
+      plan,
+      songAudioUrl: activeSongAudioUrl,
+      vocalStemUrl: activeScore.vocalStemUrl,
+      stems: activeScore.stems,
+      bpm: activeScore.bpm,
     });
   }
 
-  const finalShots = allShots(plan);
+  const savedFinal = (await flushPersist().catch(() => undefined)) ?? wip;
+  emit({ type: 'wip', wip: savedFinal });
+
   const lipSyncCount = finalShots.filter((sh) => sh.lipSync).length;
   const parts = [
-    `Ready with ${plan.sections.length} sections, ${finalShots.length} shots, ${plan.bible.assets.length} reference sheets, and ${leadShots.length} opening sketches.`,
+    `Storyboard ready with ${plan.sections.length} sections, ${finalShots.length} shots, and ${plan.bible.assets.length} reference sheets.`,
   ];
   if (lipSyncCount > 0) {
     parts.push(`${lipSyncCount} vocal shots are set for millisecond lip-sync.`);
@@ -2614,7 +2809,7 @@ async function runFreshParallelPlan(opts: {
  * Run a Director planning or conversational revision turn on `gemini-4-hydrogen`.
  */
 export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
-  const { wip, score, songAudioUrl, instruction, sectionId, shotId, emit, signal } = opts;
+  const { wip, score, songAudioUrl, resolveFullScore, instruction, sectionId, shotId, emit, signal } = opts;
   if (signal?.aborted) throw new CancelledError();
 
   const isFresh = !wip.plan || wip.plan.sections.length === 0 || wip.plan.sections.every((s) => s.shots.length === 0 || s.shots.every((sh) => !sh.prompt));
@@ -2652,19 +2847,33 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
   wip.stage = 'planning';
   wip.error = null;
 
-  let saveChain = Promise.resolve();
-  const persist = () => {
-    saveChain = saveChain.then(async () => {
-      if (signal?.aborted) {
-        throw new CancelledError();
-      }
-      await saveWip(wip);
-    });
-    return saveChain;
-  };
+  const saver = createCoalescedSaver<Wip>(
+    async () => {
+      if (signal?.aborted) throw new CancelledError();
+      const saved = await mutateWip(wip.songId, async (existing) => {
+        const latest = existing ?? wip;
+        mergePlanIntoLatest(latest, wip, {
+          sectionId,
+          shotId,
+          isFresh: isFresh && !sectionId && !shotId,
+        });
+        latest.messages = mergeMessagesById(latest.messages, wip.messages);
+        latest.quality = wip.quality;
+        latest.sketchPromptPending = wip.sketchPromptPending;
+        latest.error = wip.error ?? null;
+        latest.stage = deriveStage(latest);
+        return saveWip(latest);
+      });
+      wip.rev = saved.rev;
+      wip.jobs = saved.jobs;
+      wip.stage = saved.stage;
+      return saved;
+    },
+    { delayMs: 150, signal }
+  );
 
-  await persist();
-  emit({ type: 'wip', wip });
+  const initialSaved = await saver.flush();
+  emit({ type: 'wip', wip: initialSaved });
 
   let finalSummary = '';
 
@@ -2672,9 +2881,12 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
     finalSummary = await runFreshParallelPlan({
       wip,
       score,
+      songAudioUrl,
+      resolveFullScore,
       userMsgText,
       emit,
-      persist,
+      schedulePersist: () => saver.schedule(),
+      flushPersist: () => saver.flush(),
       signal,
     });
   } else {
@@ -2714,7 +2926,7 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
       const reqPayload: Record<string, unknown> = {
         model: DIRECTOR_MODEL,
         system_instruction: REVISION_SYSTEM_INSTRUCTION,
-        tools: DIRECTOR_TOOLS,
+        tools: STORYBOARD_TOOLS,
         input: nextInput,
         generation_config: {
           thinking_level: 'low',
@@ -2751,6 +2963,9 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
           emit({ type: 'step', stepId: stepKey, status: 'running', label: `Applying ${call.name.replaceAll('_', ' ')}` });
         }
         try {
+          if (call.name === 'edit_clip') {
+            throw new Error('Use the clip edit action for rendered video edits');
+          }
           const exec = await executeTool(call.name, call.arguments, wip, score, songAudioUrl, signal);
           if (exec.presented) presentedText = exec.presented;
           if (exec.statusLabel) {
@@ -2778,8 +2993,8 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
         }
       }
 
-      await persist();
-      emit({ type: 'wip', wip });
+      const saved = (await saver.schedule().catch(() => undefined)) ?? wip;
+      emit({ type: 'wip', wip: saved });
 
       if (presentedText) {
         finalSummary = presentedText;
@@ -2801,8 +3016,8 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
     text: cleanSummary,
     createdAt: Date.now(),
   });
-  await persist();
-  emit({ type: 'wip', wip });
-  emit({ type: 'done', summary: cleanSummary, wip });
-  return wip;
+  const finalSaved = await saver.flush();
+  emit({ type: 'wip', wip: finalSaved });
+  emit({ type: 'done', summary: cleanSummary, wip: finalSaved });
+  return finalSaved;
 }
