@@ -3650,3 +3650,343 @@ export async function proposeConcepts(opts: {
   emit({ type: 'done', summary: cleanSummary, wip: saved });
   return { wip: saved, summary: cleanSummary };
 }
+
+export async function refineConcept(opts: {
+  wip: Wip;
+  score: Score;
+  conceptId: string;
+  instruction: string;
+  emit: (event: AgentEvent) => void;
+  signal?: AbortSignal;
+}): Promise<{ wip: Wip; summary: string }> {
+  const { wip, score, conceptId, instruction, emit, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+  if (!wip.concepts || wip.concepts.options.length === 0) {
+    throw new Error('Generate visual concepts before refining one');
+  }
+  const idx = wip.concepts.options.findIndex((c) => c.id === conceptId);
+  if (idx < 0) {
+    throw new Error('Selected concept not found');
+  }
+
+  const current = wip.concepts.options[idx];
+  const userAssets = collectUserProvidedAssets(wip);
+  const userMsgText = instruction.trim();
+
+  emit({
+    type: 'step',
+    stepId: 'concept-refine',
+    status: 'running',
+    label: `Refining "${current.title}"`,
+  });
+
+  const inputBlocks: Array<Record<string, unknown>> = [];
+  const [refBlocks, openerBlock] = await Promise.all([
+    Promise.all(current.assets.map(async (a, i) => ({ a, i, block: await buildInlineImageBlock(a.url, 'medium') }))),
+    current.openingFrame?.url ? buildInlineImageBlock(current.openingFrame.url, 'medium') : Promise.resolve(null),
+  ]);
+  for (const { a, i, block } of refBlocks) {
+    if (block) {
+      inputBlocks.push({
+        type: 'text',
+        text: `Current Reference [${i}] (${ordinalRefLabel(i)}, id=${a.id}, "${a.label}", role=${a.role}${a.userProvided || a.source === 'uploaded' ? ', user-provided' : ''}):\n`,
+      });
+      inputBlocks.push(block);
+    }
+  }
+  if (openerBlock) {
+    inputBlocks.push({ type: 'text', text: 'Current Shot-1 Opening Frame:\n' });
+    inputBlocks.push(openerBlock);
+  }
+  inputBlocks.push({
+    type: 'text',
+    text: `SONG OVERVIEW:\n${serializeWorldOverview(score, userAssets)}\n\nSELECTED CONCEPT:\n${JSON.stringify({
+      title: current.title,
+      tagline: current.tagline,
+      ...current.bible,
+      referenceSlots: `${current.assets.length}/${MAX_ASSETS} painted, ${current.plannedRefs?.length ?? 0} planned`,
+      openingPrompt: current.openingPrompt,
+      references: current.assets.map((a, i) => ({
+        index: i,
+        id: a.id,
+        label: a.label,
+        role: a.role,
+        prompt: a.prompt || '',
+        userProvided: Boolean(a.userProvided || a.source === 'uploaded'),
+      })),
+      plannedRefs: current.plannedRefs ?? [],
+      sectionArcs: current.sectionArcs,
+    })}\n\nARTIST FOLLOW-UP:\n${userMsgText}\n\nCall update_concept now.`,
+  });
+
+  const res = await streamInteraction(
+    {
+      model: DIRECTOR_MODEL,
+      system_instruction: CONCEPT_SINGLE_SYSTEM_INSTRUCTION,
+      tools: REFINE_CONCEPT_TOOLS,
+      input: inputBlocks,
+      generation_config: {
+        thinking_level: 'low',
+        thinking_summaries: 'auto',
+        tool_choice: { allowed_tools: { mode: 'any', tools: ['update_concept'] } },
+      },
+    },
+    (thought) => emit({ type: 'thought', text: thought }),
+    signal
+  );
+  if (signal?.aborted) throw new CancelledError();
+
+  const call = res.calls.find((c) => c.name === 'update_concept');
+  if (!call) {
+    throw new Error('Director did not return concept updates');
+  }
+  const args = call.arguments ?? {};
+
+  const nextConcept: Concept = {
+    ...current,
+    title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : current.title,
+    tagline: typeof args.tagline === 'string' && args.tagline.trim() ? args.tagline.trim() : current.tagline,
+    bible: {
+      concept: typeof args.concept === 'string' && args.concept.trim() ? args.concept.trim() : current.bible.concept,
+      look: typeof args.look === 'string' && args.look.trim() ? args.look.trim() : current.bible.look,
+      palette: typeof args.palette === 'string' && args.palette.trim() ? args.palette.trim() : current.bible.palette,
+      lens: typeof args.lens === 'string' && args.lens.trim() ? args.lens.trim() : current.bible.lens,
+      lighting: typeof args.lighting === 'string' && args.lighting.trim() ? args.lighting.trim() : current.bible.lighting,
+      motif: typeof args.motif === 'string' && args.motif.trim() ? args.motif.trim() : current.bible.motif,
+    },
+    openingPrompt:
+      typeof args.openingPrompt === 'string' && args.openingPrompt.trim()
+        ? args.openingPrompt.trim()
+        : current.openingPrompt,
+    openingBboxes: Array.isArray(args.openingBboxes)
+      ? (args.openingBboxes as BBox[])
+      : current.openingBboxes,
+    sectionArcs:
+      Array.isArray(args.sectionArcs) && args.sectionArcs.length > 0
+        ? args.sectionArcs
+            .filter((a: any) => a?.sectionId && a?.arc)
+            .map((a: any) => ({
+              sectionId: String(a.sectionId),
+              arc: String(a.arc).trim(),
+              location: typeof a.location === 'string' && a.location.trim() ? a.location.trim() : undefined,
+            }))
+        : current.sectionArcs,
+    assets: [...current.assets],
+    plannedRefs: Array.isArray(args.plannedRefs)
+      ? args.plannedRefs
+          .filter((r: any) => r?.label && r?.prompt)
+          .slice(0, MAX_ASSETS)
+          .map((r: any) => ({
+            label: String(r.label).trim(),
+            role: normalizeRole(r.role),
+            prompt: String(r.prompt).trim(),
+          }))
+      : current.plannedRefs,
+    openingFrame: current.openingFrame,
+  };
+
+  const obsoleteKeys: string[] = [];
+  const rawRefs = Array.isArray(args.references) ? args.references : [];
+  const editIndices = new Set<number>(
+    Array.isArray(args.editRefIndices)
+      ? args.editRefIndices.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n >= 0 && n < MAX_ASSETS)
+      : []
+  );
+  const regenIndices = new Set<number>(
+    Array.isArray(args.regenerateRefIndices)
+      ? args.regenerateRefIndices.map((n: unknown) => Number(n)).filter((n: number) => Number.isInteger(n) && n >= 0 && n < MAX_ASSETS)
+      : []
+  );
+  const refOps: Array<{ refIdx: number; mode: 'edit' | 'compose' }> = [];
+  for (const refIdx of editIndices) {
+    refOps.push({ refIdx, mode: 'edit' });
+  }
+  for (const refIdx of regenIndices) {
+    if (!editIndices.has(refIdx)) refOps.push({ refIdx, mode: 'compose' });
+  }
+
+  if (refOps.length > 0) {
+    emit({
+      type: 'step',
+      stepId: 'concept-refs',
+      status: 'running',
+      label: `Updating ${refOps.length} reference${refOps.length === 1 ? '' : 's'}`,
+    });
+
+    const updatedSlots: Array<Asset | undefined> = Array.from({ length: MAX_ASSETS }, (_, i) => current.assets[i]);
+
+    await runPool(
+      refOps,
+      Math.min(3, refOps.length),
+      async ({ refIdx, mode }) => {
+        if (signal?.aborted) throw new CancelledError();
+        const existing = current.assets[refIdx];
+        const spec = rawRefs[refIdx] ?? {
+          label: existing?.label || `Reference ${refIdx + 1}`,
+          role: existing?.role || 'character',
+          prompt: existing?.prompt || userMsgText,
+        };
+        const label = String(spec.label || existing?.label || `Reference ${refIdx + 1}`).trim();
+        const role = normalizeRole(spec.role ?? existing?.role);
+        const promptText = String(spec.prompt || userMsgText).trim();
+        const isEdit = mode === 'edit' && Boolean(existing?.url);
+
+        const frame = await generateFrame({
+          songId: wip.songId,
+          prompt: promptText,
+          references: isEdit
+            ? [{ id: existing!.id, url: existing!.url, label: existing!.label, role: existing!.role, description: existing!.prompt }]
+            : undefined,
+          imageSize: '2K',
+          folder: 'assets',
+          mode: isEdit ? 'edit' : 'compose',
+          pinFirst: isEdit,
+          signal,
+        });
+        if (signal?.aborted) throw new CancelledError();
+
+        if (existing?.key) obsoleteKeys.push(existing.key);
+        const nextAsset: Asset = {
+          id: existing?.id ?? `asset-${randomUUID().slice(0, 8)}`,
+          label,
+          role,
+          url: frame.url,
+          key: frame.key,
+          prompt: promptText,
+          source: existing?.source ?? 'generated',
+          ...(existing?.userProvided ? { userProvided: true } : {}),
+        };
+        updatedSlots[refIdx] = nextAsset;
+      },
+      signal
+    );
+
+    nextConcept.assets = sortAssetsCanonical(updatedSlots.filter((a): a is Asset => Boolean(a))).slice(0, MAX_ASSETS);
+
+    emit({
+      type: 'step',
+      stepId: 'concept-refs',
+      status: 'done',
+      label: `Updated ${refOps.length} reference${refOps.length === 1 ? '' : 's'}`,
+    });
+  } else {
+    nextConcept.assets = sortAssetsCanonical(nextConcept.assets).slice(0, MAX_ASSETS);
+  }
+
+  // Enforce total <= MAX_ASSETS across painted assets + plannedRefs
+  if (nextConcept.plannedRefs && nextConcept.plannedRefs.length > 0) {
+    const allowedPlanned = Math.max(0, MAX_ASSETS - nextConcept.assets.length);
+    nextConcept.plannedRefs = nextConcept.plannedRefs.slice(0, allowedPlanned);
+    if (nextConcept.plannedRefs.length === 0) delete nextConcept.plannedRefs;
+  }
+
+  const shouldRegenOpener =
+    args.regenerateOpeningFrame === true ||
+    (refOps.length > 0 && args.regenerateOpeningFrame !== false) ||
+    !nextConcept.openingFrame?.url;
+
+  if (shouldRegenOpener) {
+    emit({
+      type: 'step',
+      stepId: 'concept-opener',
+      status: 'running',
+      label: 'Updating Shot-1 opening frame',
+    });
+
+    const refs = selectKleinRefs(
+      nextConcept.assets.map((a) => ({
+        id: a.id,
+        url: a.url,
+        label: a.label,
+        role: a.role,
+        description: a.prompt,
+      }))
+    );
+    const hasBboxes = Array.isArray(nextConcept.openingBboxes) && nextConcept.openingBboxes.length > 0;
+    const frame = await generateFrame({
+      songId: wip.songId,
+      prompt: nextConcept.openingPrompt,
+      references: refs.length > 0 ? refs : undefined,
+      imageSize: '1K',
+      folder: 'frames',
+      mode: 'compose',
+      bboxes: hasBboxes ? nextConcept.openingBboxes : undefined,
+      signal,
+    });
+    if (signal?.aborted) throw new CancelledError();
+    if (nextConcept.openingFrame?.key) obsoleteKeys.push(nextConcept.openingFrame.key);
+    frame.assetIds = refs.map((r) => r.id!).filter(Boolean).sort();
+    frame.promptHash = createHash('sha256').update(nextConcept.openingPrompt).digest('hex').slice(0, 16);
+    nextConcept.openingFrame = frame;
+
+    emit({
+      type: 'step',
+      stepId: 'concept-opener',
+      status: 'done',
+      label: 'Updated Shot-1 opening frame',
+    });
+  }
+
+  const cleanSummary = String(args.summary || `Updated "${nextConcept.title}".`)
+    .trim()
+    .replaceAll('**', '')
+    .replaceAll('`', '');
+
+  const newMessages: Message[] = [
+    { id: `msg-${randomUUID().slice(0, 8)}`, role: 'user', text: userMsgText, createdAt: Date.now() },
+    { id: `msg-${randomUUID().slice(0, 8)}`, role: 'director', text: cleanSummary, createdAt: Date.now() + 1 },
+  ];
+  wip.concepts.options[idx] = nextConcept;
+  wip.concepts.selectedId = nextConcept.id;
+  wip.concepts.editsUsed = (wip.concepts.editsUsed ?? 0) + 1;
+  wip.concepts.messages = [...(wip.concepts.messages ?? []), ...newMessages];
+  wip.stage = 'concepts';
+  wip.error = null;
+
+  const saved = await mutateWip(wip.songId, async (existing) => {
+    const latest = existing ?? wip;
+    if (!latest.concepts) {
+      latest.concepts = wip.concepts;
+    } else {
+      const nextOptions = [...latest.concepts.options];
+      const matchIdx = nextOptions.findIndex((c) => c.id === nextConcept.id);
+      if (matchIdx >= 0) nextOptions[matchIdx] = nextConcept;
+      else nextOptions[idx] = nextConcept;
+      latest.concepts = {
+        ...latest.concepts,
+        options: nextOptions,
+        selectedId: nextConcept.id,
+        editsUsed: Math.max(latest.concepts.editsUsed ?? 0, wip.concepts!.editsUsed),
+        messages: mergeMessagesById(latest.concepts.messages, newMessages),
+      };
+    }
+    latest.error = null;
+    latest.stage = deriveStage(latest);
+    return saveWip(latest);
+  });
+  wip.rev = saved.rev;
+  wip.jobs = saved.jobs;
+  wip.stage = saved.stage;
+
+  const protectedKeys = new Set<string>(collectConceptKeys(saved.concepts?.options ?? wip.concepts.options));
+  for (const u of collectUserProvidedAssets(saved)) if (u.key) protectedKeys.add(u.key);
+  for (const u of userAssets) if (u.key) protectedKeys.add(u.key);
+  if (saved.plan) {
+    for (const a of saved.plan.bible.assets) if (a.key) protectedKeys.add(a.key);
+  }
+  for (const key of obsoleteKeys) {
+    if (!protectedKeys.has(key)) {
+      void deleteFromR2('versions', key).catch(() => {});
+    }
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'concept-refine',
+    status: 'done',
+    label: `Refined "${nextConcept.title}"`,
+  });
+  emit({ type: 'wip', wip: saved });
+  emit({ type: 'done', summary: cleanSummary, wip: saved });
+  return { wip: saved, summary: cleanSummary };
+}
