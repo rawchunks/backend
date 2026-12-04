@@ -3021,3 +3021,145 @@ export async function runDirectorTurn(opts: RunDirectorOptions): Promise<Wip> {
   emit({ type: 'done', summary: cleanSummary, wip: finalSaved });
   return finalSaved;
 }
+
+export type SketchMode = 'none' | 'half' | 'all' | 'section' | 'shots';
+
+export function selectSketchTargets(
+  plan: Plan | null,
+  opts: {
+    mode?: SketchMode;
+    sectionId?: string;
+    shotIds?: string[];
+    onlyUnsketched?: boolean;
+  } = {}
+): Shot[] {
+  if (!plan) return [];
+  const mode: SketchMode =
+    opts.mode ??
+    (opts.shotIds?.length ? 'shots' : opts.sectionId ? 'section' : 'all');
+  if (mode === 'none') return [];
+
+  const onlyUnsketched = opts.onlyUnsketched !== false;
+  const filterEligible = (list: Shot[]) =>
+    onlyUnsketched ? list.filter((sh) => !sh.startFrame?.url) : list;
+
+  if (mode === 'shots') {
+    const wanted = new Set(opts.shotIds ?? []);
+    return filterEligible(allShots(plan).filter((sh) => wanted.has(sh.id)));
+  }
+
+  if (mode === 'section') {
+    const pool = opts.sectionId
+      ? plan.sections.find((s) => s.id === opts.sectionId)?.shots ?? []
+      : [];
+    return filterEligible(pool);
+  }
+
+  const candidates = filterEligible(allShots(plan));
+  if (mode === 'all' || candidates.length <= 1) {
+    return candidates;
+  }
+
+  // mode === 'half': pick Math.ceil(candidates.length / 2) shots, prioritizing parallel chunk openers & cut shots first
+  const targetCount = Math.ceil(candidates.length / 2);
+  const candidateIds = new Set(candidates.map((sh) => sh.id));
+  const picked = new Set<string>();
+  const ordered: Shot[] = [];
+
+  const add = (sh: Shot) => {
+    if (ordered.length >= targetCount) return;
+    if (!candidateIds.has(sh.id) || picked.has(sh.id)) return;
+    picked.add(sh.id);
+    ordered.push(sh);
+  };
+
+  for (const sec of plan.sections) {
+    for (const chunk of partitionParallelChunks(sec.shots)) {
+      if (chunk[0]) add(chunk[0]);
+    }
+  }
+  for (const sh of candidates) {
+    if (sh.continuity === 'cut') add(sh);
+  }
+  if (ordered.length < targetCount) {
+    const remaining = candidates.filter((sh) => !picked.has(sh.id));
+    const need = targetCount - ordered.length;
+    for (let i = 0; i < need && i < remaining.length; i++) {
+      const idx = Math.floor((i * remaining.length) / need);
+      add(remaining[idx]);
+    }
+    for (const sh of remaining) {
+      if (ordered.length >= targetCount) break;
+      add(sh);
+    }
+  }
+
+  return ordered.sort((a, b) => a.index - b.index);
+}
+
+export function selectRenderTargets(
+  wip: Wip | null,
+  opts: {
+    quality?: Quality;
+    sectionId?: string;
+    shotId?: string;
+    onlyUnrendered?: boolean;
+  } = {},
+  activeJobTargetIds?: ReadonlySet<string>
+): { targets: Shot[]; skippedApproved: number; error?: string } {
+  if (!wip?.plan) {
+    return { targets: [], skippedApproved: 0, error: 'Create a storyboard before rendering' };
+  }
+
+  const quality: Quality = opts.quality ?? wip.quality ?? '720p';
+  const isSingleShot = Boolean(opts.shotId);
+  let targets: Shot[] = [];
+
+  if (opts.shotId) {
+    const hit = findShot(wip.plan, opts.shotId);
+    if (!hit) {
+      return { targets: [], skippedApproved: 0, error: 'Shot not found' };
+    }
+    targets = [hit.shot];
+  } else if (opts.sectionId) {
+    const sec = wip.plan.sections.find((s) => s.id === opts.sectionId);
+    if (!sec) {
+      return { targets: [], skippedApproved: 0, error: 'Section not found' };
+    }
+    targets = sec.shots;
+  } else {
+    targets = allShots(wip.plan);
+  }
+
+  let skippedApproved = 0;
+  if (!isSingleShot) {
+    const before = targets.length;
+    targets = targets.filter((s) => !s.approved);
+    skippedApproved = before - targets.length;
+  }
+
+  if (opts.onlyUnrendered && !isSingleShot) {
+    targets = targets.filter((s) => !s.clipUrl || s.resolution !== quality || s.status !== 'ready');
+  }
+
+  if (!isSingleShot && activeJobTargetIds && activeJobTargetIds.size > 0) {
+    targets = targets.filter((s) => !activeJobTargetIds.has(s.id));
+  }
+
+  return { targets, skippedApproved };
+}
+
+function normalizeRole(raw: unknown): Asset['role'] {
+  return raw === 'character' || raw === 'world' || raw === 'style' || raw === 'prop' ? raw : 'character';
+}
+
+function collectConceptKeys(options: Concept[]): string[] {
+  const keys = new Set<string>();
+  for (const opt of options) {
+    for (const a of opt.assets) {
+      if (a.key) keys.add(a.key);
+    }
+    if (opt.openingFrame?.key) keys.add(opt.openingFrame.key);
+  }
+  return [...keys];
+}
