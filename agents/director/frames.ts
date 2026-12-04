@@ -610,3 +610,222 @@ export async function generateAsset(opts: {
     ...(opts.userProvided ? { userProvided: true } : {}),
   };
 }
+
+export interface SketchBatchItem {
+  id: string;
+  prompt: string;
+  references?: FrameReference[];
+  imageSize?: '1K' | '2K';
+  mode?: KleinMode;
+  steps?: number;
+  bboxes?: BBox[];
+  seed?: number;
+  pinFirst?: boolean;
+}
+
+export interface GenerateSketchBatchOptions {
+  songId: string;
+  items: SketchBatchItem[];
+  folder?: 'frames' | 'assets';
+  signal?: AbortSignal;
+  onItem?: (id: string, frame: Frame) => Promise<void> | void;
+  onItemError?: (id: string, error: string) => Promise<void> | void;
+}
+
+/**
+ * Fleet-parallel batched Klein generator (`POST ${VIDEO_API_URL}/sketch-batch`).
+ * Deduplicates and encodes every shared Bible reference ONCE into `shared_refs`,
+ * streams completed JPEGs back over NDJSON, and stages each frame immediately to R2.
+ */
+export async function generateSketchBatch(
+  opts: GenerateSketchBatchOptions
+): Promise<{ frames: Map<string, Frame>; failed: Map<string, string> }> {
+  const frames = new Map<string, Frame>();
+  const failed = new Map<string, string>();
+  if (opts.items.length === 0) return { frames, failed };
+  if (opts.signal?.aborted) throw new CancelledError();
+
+  const folder = opts.folder ?? 'frames';
+  const defaultSize: '1K' | '2K' = folder === 'assets' ? '2K' : '1K';
+  const refCache = new Map<string, Promise<{ buffer: Buffer; mimeType: string }>>();
+  const sharedRefOrder = new Map<string, { refId: string; ref: FrameReference }>();
+  const itemMeta = new Map<string, { rawPrompt: string; bboxes?: BBox[] }>();
+
+  const payloadItems: Array<Record<string, unknown>> = [];
+  for (const item of opts.items) {
+    const selected = selectKleinRefs(item.references, { pinFirst: item.pinFirst });
+    const refIds: string[] = [];
+    for (const ref of selected) {
+      const dedupKey = ref.url || (ref.id ? `id:${ref.id}` : `mem:${sharedRefOrder.size}`);
+      let entry = sharedRefOrder.get(dedupKey);
+      if (!entry) {
+        const refId = ref.id || `ref-${sharedRefOrder.size}`;
+        entry = { refId, ref };
+        sharedRefOrder.set(dedupKey, entry);
+      }
+      refIds.push(entry.refId);
+    }
+
+    const effectiveSize: '1K' | '2K' = item.imageSize ?? defaultSize;
+    const { width, height } = dimensionsForSize(effectiveSize);
+    const effectiveSteps =
+      typeof item.steps === 'number' && Number.isFinite(item.steps)
+        ? Math.round(item.steps)
+        : defaultKleinSteps(effectiveSize);
+    const prepared = prepareKleinRequest(item.prompt, selected, item.bboxes);
+    const mode: KleinMode = item.mode ?? (item.pinFirst ? 'edit' : 'compose');
+    itemMeta.set(item.id, { rawPrompt: item.prompt.trim(), bboxes: prepared.bboxes });
+
+    const wireItem: Record<string, unknown> = {
+      id: item.id,
+      prompt: prepared.prompt,
+      width,
+      height,
+      ref_ids: refIds,
+      mode,
+      steps: effectiveSteps,
+    };
+    if (prepared.bboxes && prepared.bboxes.length > 0) wireItem.bboxes = prepared.bboxes;
+    if (typeof item.seed === 'number' && Number.isFinite(item.seed)) wireItem.seed = Math.round(item.seed);
+    payloadItems.push(wireItem);
+  }
+
+  const sharedRefs: Record<string, string> = {};
+  if (sharedRefOrder.size > 0) {
+    await withAbort(
+      Promise.all(
+        Array.from(sharedRefOrder.values()).map(async ({ refId, ref }) => {
+          const loaded = await resolveRefBuffer(ref, refCache);
+          sharedRefs[refId] = loaded.buffer.toString('base64');
+        })
+      ),
+      opts.signal
+    );
+  }
+
+  const url = `${imageBaseUrl()}/sketch-batch`;
+  const payload = JSON.stringify({ shared_refs: sharedRefs, items: payloadItems });
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (opts.signal?.aborted) throw new CancelledError();
+    const ac = new AbortController();
+    let timedOut = false;
+    let emittedAny = false;
+    const onParentAbort = () => ac.abort(new CancelledError());
+    opts.signal?.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ac.abort(new Error('ETIMEDOUT: sketch batch timed out'));
+    }, BATCH_STREAM_TIMEOUT_MS);
+    timer.unref?.();
+
+    try {
+      const resp = await withAbort(
+        fetch(url, {
+          method: 'POST',
+          headers: imageHeaders(),
+          body: payload,
+          signal: ac.signal,
+        }),
+        ac.signal
+      );
+
+      if (!resp.ok) {
+        const text = await resp.text().catch(() => '');
+        const err: any = new Error(text.slice(0, 240) || `Sketch batch HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
+      if (!resp.body) {
+        throw new Error('Sketch batch returned no stream body');
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      const pendingTasks: Promise<void>[] = [];
+
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        const msg = JSON.parse(trimmed) as Record<string, any>;
+        const id = typeof msg.id === 'string' ? msg.id : '';
+        if (!id) return;
+        emittedAny = true;
+
+        if (msg.ok && typeof msg.jpeg_b64 === 'string' && msg.jpeg_b64.length > 0) {
+          const jpeg = Buffer.from(msg.jpeg_b64, 'base64');
+          const meta = itemMeta.get(id);
+          const task = (async () => {
+            if (opts.signal?.aborted) return;
+            const key = `videos/wip/${opts.songId}/${folder}/${randomUUID()}.jpg`;
+            const stagedUrl = await stageToR2('versions', key, jpeg, 'image/jpeg', {
+              cacheControl: 'public, max-age=86400',
+            });
+            const frame: Frame = {
+              url: stagedUrl,
+              key,
+              prompt: meta?.rawPrompt || '',
+              source: 'generated',
+              ...(meta?.bboxes ? { bboxes: meta.bboxes } : {}),
+            };
+            frames.set(id, frame);
+            await opts.onItem?.(id, frame);
+          })().catch((err) => {
+            if (isAbortError(err) || opts.signal?.aborted) {
+              throw new CancelledError();
+            }
+            frames.delete(id);
+            const reason = err instanceof Error ? err.message : String(err);
+            failed.set(id, reason);
+            return Promise.resolve(opts.onItemError?.(id, reason)).catch(() => {});
+          });
+          pendingTasks.push(task);
+        } else {
+          const reason = typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : 'Image generation failed';
+          failed.set(id, reason);
+          const task = Promise.resolve(opts.onItemError?.(id, reason)).catch(() => {});
+          pendingTasks.push(task);
+        }
+      };
+
+      while (true) {
+        if (opts.signal?.aborted) throw new CancelledError();
+        const chunk = await withAbort(reader.read(), ac.signal);
+        if (chunk.done) break;
+        buf += decoder.decode(chunk.value, { stream: true });
+        let nl = buf.indexOf('\n');
+        while (nl >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          handleLine(line);
+          nl = buf.indexOf('\n');
+        }
+      }
+      buf += decoder.decode();
+      if (buf.trim()) handleLine(buf);
+      if (pendingTasks.length > 0) {
+        await Promise.all(pendingTasks);
+      }
+
+      for (const item of opts.items) {
+        if (!frames.has(item.id) && !failed.has(item.id)) {
+          failed.set(item.id, 'No image returned');
+        }
+      }
+      return { frames, failed };
+    } catch (err) {
+      if (opts.signal?.aborted) throw new CancelledError();
+      const effectiveErr = timedOut ? new Error('ETIMEDOUT: sketch batch timed out') : err;
+      if (!timedOut && isAbortError(effectiveErr)) throw new CancelledError();
+      lastErr = effectiveErr;
+      if (emittedAny || !isTransientHttpError(effectiveErr) || attempt === 2) throw effectiveErr;
+      await sleep(1500 * (attempt + 1), opts.signal);
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+  throw lastErr;
+}
