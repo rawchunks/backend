@@ -564,6 +564,96 @@ export async function saveWip(wip: Wip): Promise<Wip> {
   return next;
 }
 
+/**
+ * Coalesces rapid sequential Valkey WIP persists into at most one in-flight write + one
+ * trailing flush after `delayMs`, while `flush()` forces an immediate durable commit.
+ */
+export function createCoalescedSaver<T>(
+  writeFn: () => Promise<T>,
+  opts: { delayMs?: number; signal?: AbortSignal } = {}
+): { schedule: () => Promise<T>; flush: () => Promise<T> } {
+  const delayMs = opts.delayMs ?? 150;
+  let timer: NodeJS.Timeout | null = null;
+  let inFlight: Promise<T> | null = null;
+  let dirty = false;
+  let lastResult: T | undefined;
+  let waiters: Array<{ resolve: (val: T) => void; reject: (err: unknown) => void }> = [];
+
+  const drain = (): Promise<T> => {
+    if (inFlight) {
+      dirty = true;
+      return new Promise<T>((resolve, reject) => {
+        waiters.push({ resolve, reject });
+      });
+    }
+    const batchWaiters = waiters;
+    waiters = [];
+    dirty = false;
+    const run = (async () => {
+      if (opts.signal?.aborted) throw new CancelledError();
+      const res = await writeFn();
+      lastResult = res;
+      return res;
+    })();
+    inFlight = run;
+    run.then(
+      (val) => {
+        inFlight = null;
+        for (const w of batchWaiters) w.resolve(val);
+        if (dirty) {
+          void drain().catch(() => {});
+        }
+      },
+      (err) => {
+        inFlight = null;
+        for (const w of batchWaiters) w.reject(err);
+        if (dirty) {
+          dirty = false;
+          const rest = waiters;
+          waiters = [];
+          for (const w of rest) w.reject(err);
+        }
+      }
+    );
+    return run;
+  };
+
+  const schedule = (): Promise<T> => {
+    if (opts.signal?.aborted) return Promise.reject(new CancelledError());
+    dirty = true;
+    return new Promise<T>((resolve, reject) => {
+      waiters.push({ resolve, reject });
+      if (!timer && !inFlight) {
+        timer = setTimeout(() => {
+          timer = null;
+          void drain().catch(() => {});
+        }, delayMs);
+        timer.unref?.();
+      }
+    });
+  };
+
+  const flush = async (): Promise<T> => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (inFlight) {
+      dirty = true;
+      while (inFlight) {
+        await inFlight;
+      }
+      if (dirty || waiters.length > 0) {
+        return drain();
+      }
+      return lastResult as T;
+    }
+    return drain();
+  };
+
+  return { schedule, flush };
+}
+
 export async function deleteWip(songId: string): Promise<boolean> {
   assertId(songId);
   const removed = await valkeyWips.del(wipKey(songId));
