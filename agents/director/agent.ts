@@ -244,7 +244,6 @@ export function mergePlanIntoLatest(
     }),
   }));
 }
-const SKETCH_CONCURRENCY = 10;
 
 const WORLD_SYSTEM_INSTRUCTION = `You are a film director designing the visual world for a music video inside Rawchunks.
 
@@ -3989,4 +3988,50 @@ export async function refineConcept(opts: {
   emit({ type: 'wip', wip: saved });
   emit({ type: 'done', summary: cleanSummary, wip: saved });
   return { wip: saved, summary: cleanSummary };
+}
+
+export function approveConcept(
+  wip: Wip,
+  score: Score,
+  conceptId: string
+): { concept: Concept; obsoleteKeys: string[] } {
+  if (!wip.concepts || wip.concepts.options.length === 0) {
+    throw new Error('No visual concepts available to approve');
+  }
+  const chosen = wip.concepts.options.find((c) => c.id === conceptId);
+  if (!chosen) {
+    throw new Error('Selected concept not found');
+  }
+
+  const mergedAssets = mergeConceptAssets(wip, chosen.assets);
+
+  const keepKeys = new Set<string>();
+  for (const a of mergedAssets) if (a.key) keepKeys.add(a.key);
+  if (chosen.openingFrame?.key) keepKeys.add(chosen.openingFrame.key);
+  const obsoleteKeys = collectConceptKeys(wip.concepts.options.filter((c) => c.id !== chosen.id)).filter(
+    (key) => !keepKeys.has(key)
+  );
+
+  const plan = createEmptyPlan(score, mergedAssets);
+  plan.bible = {
+    ...chosen.bible,
+    assets: mergedAssets,
+  };
+  const arcMap = new Map(chosen.sectionArcs.map((a) => [a.sectionId, a]));
+  for (const sec of plan.sections) {
+    const entry = arcMap.get(sec.id);
+    if (entry) {
+      sec.notes = entry.arc;
+      if (entry.location) sec.location = entry.location;
+    }
+  }
+
+  wip.plan = plan;
+  wip.concepts.selectedId = chosen.id;
+  wip.concepts.approvedId = chosen.id;
+  wip.concepts.options = [chosen];
+  wip.sketchPromptPending = false;
+  wip.error = null;
+
+  return { concept: chosen, obsoleteKeys };
 }
