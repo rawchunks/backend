@@ -933,6 +933,7 @@ export function abortAllDirectorJobs(): void {
 export function restoredStage(wip: Wip): Stage {
   if (wip.previewUrl) return 'ready';
   if (wip.plan && allShots(wip.plan).some((s) => Boolean(s.prompt))) return 'review';
+  if (wip.concepts && wip.concepts.options.length > 0 && !wip.concepts.approvedId) return 'concepts';
   return 'idle';
 }
 
