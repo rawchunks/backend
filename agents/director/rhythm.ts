@@ -465,6 +465,51 @@ export function partitionParallelChunks(
   return chunks;
 }
 
+/**
+ * GPU-aware stanza balancer: when `groups.length < availableGpus`, splits the largest stanza groups
+ * at non-carrying independent boundaries (`cut`, `text`, or explicit `startFrame`) near their midpoint
+ * so idle GPUs stay saturated without EVER breaking an unsketched 17f velocity-carry chain.
+ */
+export function splitGroupsForGpus(groups: Shot[][], availableGpus: number): Shot[][] {
+  const target = Math.max(1, Math.floor(availableGpus));
+  if (groups.length === 0 || groups.length >= target) return groups;
+
+  const out = groups.map((g) => [...g]);
+  while (out.length < target) {
+    let bestIdx = -1;
+    let bestLen = 1;
+    let bestSplit = -1;
+
+    for (let i = 0; i < out.length; i++) {
+      const g = out[i];
+      if (g.length <= bestLen) continue;
+      const mid = g.length / 2;
+      let chosen = -1;
+      let chosenDist = Infinity;
+      for (let k = 1; k < g.length; k++) {
+        const sh = g[k];
+        const independent = sh.continuity === 'cut' || sh.mode === 'text' || Boolean(sh.startFrame?.url);
+        if (!independent) continue;
+        const dist = Math.abs(k - mid);
+        if (dist < chosenDist) {
+          chosenDist = dist;
+          chosen = k;
+        }
+      }
+      if (chosen > 0) {
+        bestIdx = i;
+        bestLen = g.length;
+        bestSplit = chosen;
+      }
+    }
+
+    if (bestIdx < 0 || bestSplit <= 0) break;
+    const victim = out[bestIdx];
+    out.splice(bestIdx, 1, victim.slice(0, bestSplit), victim.slice(bestSplit));
+  }
+  return out;
+}
+
 export interface Guide {
   asset: Asset;
   strength: number;
