@@ -3,10 +3,12 @@ import { valkey, valkeyWips, valkeyWipsReader, WIP_TTL_SECONDS } from '../../bro
 export const FPS = 24;
 export const MAX_ASSETS = 6;
 export const MAX_TAKES = 3;
+export const MAX_CONCEPT_FREE_EDITS = 3;
 export const CANCEL_TTL_SECONDS = 600;
 
 export type Stage =
   | 'idle'
+  | 'concepts'
   | 'planning'
   | 'review'
   | 'rendering'
@@ -18,7 +20,7 @@ export type Stage =
 export type Quality = '544p' | '720p' | '1080p';
 export type Master = 'none' | '1080p' | '4k';
 export type Resolution = Quality | '4k';
-export type EditKind = 'restyle' | 'retake' | 'day_to_night' | 'clean_plate' | 'refine' | 'inpaint';
+export type EditKind = 'restyle' | 'retake' | 'day_to_night' | 'clean_plate' | 'refine';
 export type Continuity = 'continue' | 'cut';
 export type Track = 'vocals' | 'drums' | 'bass' | 'other' | 'guitar' | 'piano' | 'instrumental' | 'mix' | 'none';
 export type Mode = 'image' | 'refs' | 'text';
@@ -108,6 +110,16 @@ export interface Score {
   tags: string[];
   vocalStemUrl?: string | null;
   stems?: Record<string, string>;
+  synthetic?: boolean;
+}
+
+export interface BBox {
+  id: string;
+  bbox?: [number, number, number, number];
+  from?: string;
+  src_bbox?: [number, number, number, number] | null;
+  tgt_bbox?: [number, number, number, number] | null;
+  desc?: string;
 }
 
 export interface Asset {
@@ -117,18 +129,18 @@ export interface Asset {
   url: string;
   key: string;
   prompt?: string;
-  interactionId?: string;
   source: 'generated' | 'uploaded';
+  userProvided?: boolean;
 }
 
 export interface Frame {
   url: string;
   key: string;
   prompt: string;
-  interactionId?: string;
   source: 'generated' | 'uploaded';
   assetIds?: string[];
   promptHash?: string;
+  bboxes?: BBox[];
 }
 
 export interface Review {
@@ -149,6 +161,8 @@ export interface Review {
   syncOffsetMs?: number;
   score?: number;
   notes?: string;
+  gateBStatus?: 'ok' | 'skipped' | 'error';
+  gateBError?: string;
 }
 
 export interface Take {
@@ -161,6 +175,9 @@ export interface Take {
   syncOffsetMs?: number;
   motionPeakSec?: number;
   durationSec?: number;
+  meanLuma?: number;
+  startThumbB64?: string;
+  midThumbB64?: string;
   qa?: Review | null;
   createdAt: number;
 }
@@ -189,7 +206,7 @@ export interface Edl {
   cuts: Cut[];
 }
 
-export type JobType = 'plan' | 'sketch' | 'frame' | 'render' | 'edit' | 'assemble';
+export type JobType = 'concepts' | 'plan' | 'sketch' | 'frame' | 'render' | 'edit' | 'assemble' | 'upscale';
 
 export interface Job {
   id: string;
@@ -225,7 +242,9 @@ export interface Shot {
   transition: Transition;
   accent: Accent;
   startFramePrompt?: string;
+  startFrameBboxes?: BBox[];
   endFramePrompt?: string;
+  endFrameBboxes?: BBox[];
   startFrame?: Frame | null;
   endFrame?: Frame | null;
   assetIds: string[];
@@ -280,13 +299,43 @@ export interface Plan {
   sections: Section[];
 }
 
+export interface PlannedRef {
+  label: string;
+  role: Asset['role'];
+  prompt: string;
+}
+
+export interface Concept {
+  id: string;
+  title: string;
+  tagline: string;
+  bible: Omit<Bible, 'assets'>;
+  sectionArcs: Array<{ sectionId: string; arc: string; location?: string }>;
+  assets: Asset[];
+  plannedRefs?: PlannedRef[];
+  useExistingAssetIds?: string[];
+  openingPrompt: string;
+  openingBboxes?: BBox[];
+  openingFrame: Frame | null;
+}
+
+export interface Board {
+  options: Concept[];
+  selectedId?: string;
+  approvedId?: string;
+  editsUsed: number;
+  maxFreeEdits: number;
+  messages: Message[];
+}
+
 export interface Wip {
   songId: string;
   rev: number;
   stage: Stage;
   quality: Quality;
   updatedAt: number;
-  directorInteractionId?: string;
+  concepts?: Board | null;
+  sketchPromptPending?: boolean;
   plan: Plan | null;
   messages: Message[];
   previewUrl?: string | null;
@@ -301,14 +350,15 @@ export interface Wip {
 }
 
 const TRANSITIONS: Record<Stage, readonly Stage[]> = {
-  idle: ['idle', 'planning', 'review', 'error'],
-  planning: ['review', 'ready', 'idle', 'error'],
-  review: ['planning', 'review', 'rendering', 'assembling', 'idle', 'error'],
+  idle: ['idle', 'concepts', 'planning', 'review', 'error'],
+  concepts: ['concepts', 'planning', 'review', 'idle', 'error'],
+  planning: ['concepts', 'review', 'ready', 'idle', 'error'],
+  review: ['concepts', 'planning', 'review', 'rendering', 'assembling', 'idle', 'error'],
   rendering: ['rendering', 'assembling', 'review', 'ready', 'error'],
   assembling: ['ready', 'review', 'error'],
-  ready: ['planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
-  saved: ['planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
-  error: ['idle', 'planning', 'review', 'rendering', 'assembling'],
+  ready: ['concepts', 'planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
+  saved: ['concepts', 'planning', 'review', 'rendering', 'assembling', 'ready', 'saved', 'idle', 'error'],
+  error: ['idle', 'concepts', 'planning', 'review', 'rendering', 'assembling'],
 };
 
 export function canTransition(from: Stage, to: Stage): boolean {
