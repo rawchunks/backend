@@ -207,6 +207,8 @@ interface Context {
   workerTaskId?: string;
   params: Edit;
   model: string;
+  refresh?: boolean;
+  refreshMasterUrl?: string;
   provenance?: TakeProvenance;
   rawUrl?: string;
   audioUrl?: string;
@@ -394,8 +396,7 @@ export class Service {
     });
   }
 
-  async separateStems(params: { songId: string; stemType?: string; srcAudioUrl?: string; userAddress?: string }): Promise<any> {
-    const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
+  async separateStems(params: { songId: string; stemType?: string; srcAudioUrl?: string; userAddress?: string; refresh?: boolean; refreshMasterUrl?: string }): Promise<any> {
     const requestedStem = (params.stemType || 'all').trim().toLowerCase();
     const song = await getSongById(params.songId);
     if (!song) throw failure(`Song ${params.songId} not found`, 404);
@@ -403,6 +404,7 @@ export class Service {
     if (!srcAudio) throw failure(`No audio source available for song ${params.songId}`);
     const userAddress = params.userAddress || song.creator;
     if (!userAddress) throw failure(`User address or song creator is required to record separation for song ${params.songId}`);
+    const refreshMeta = params.refresh ? { refresh: true, refreshMasterUrl: canonicalAudioUrl(params.refreshMasterUrl || srcAudio) } : undefined;
     if (!DEMUCS_STEMS.has(requestedStem)) {
       return this.dispatchEditTask({
         songId: params.songId,
@@ -411,12 +413,12 @@ export class Service {
         trackName: requestedStem,
         srcAudioUrl: srcAudio,
         modelQuality: 'base',
-      });
+      }, refreshMeta);
     }
     await waitForInFlightAudio(srcAudio);
     const operationId = `sep-${randomUUID()}`;
     const payload = { src_audio_path: srcAudio, stem_type: requestedStem };
-    const ctx: Context = { kind: 'edit', params: { songId: params.songId, userAddress, task: 'extract', srcAudioUrl: srcAudio }, model: 'demucs-htdemucs', dispatch: payload, dispatched: true };
+    const ctx: Context = { kind: 'edit', params: { songId: params.songId, userAddress, task: 'extract', srcAudioUrl: srcAudio }, model: 'demucs-htdemucs', dispatch: payload, dispatched: true, ...(refreshMeta ?? {}) };
     await setTaskContext(operationId, ctx);
     const response = await client.separate(payload, { idempotencyKey: operationId });
     const taskId = response.task_id || operationId;
@@ -440,15 +442,14 @@ export class Service {
     return this.separateStems(params);
   }
 
-  async dispatchEditTask(params: Edit): Promise<any> {
+  async dispatchEditTask(params: Edit, meta?: { refresh?: boolean; refreshMasterUrl?: string }): Promise<any> {
     if (!taskSchema.safeParse(params.task).success) throw failure(`Invalid editing task '${params.task}'`);
     editSchema.parse(params);
     if (params.modelQuality && params.modelVariant && params.modelQuality !== params.modelVariant) throw failure('Conflicting modelQuality and modelVariant');
     const rawExtractTrack = params.trackName?.trim().toLowerCase();
-    const DEMUCS_EXTRACT_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
     const hasSubRegion = params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart;
-    if (params.task === 'extract' && (!rawExtractTrack || (!hasSubRegion && DEMUCS_EXTRACT_STEMS.has(rawExtractTrack)))) {
-      return this.separateStems({ songId: params.songId, stemType: rawExtractTrack || (params as any).stemType || 'all', srcAudioUrl: params.srcAudioUrl, userAddress: params.userAddress });
+    if (params.task === 'extract' && (!rawExtractTrack || (!hasSubRegion && DEMUCS_STEMS.has(rawExtractTrack)))) {
+      return this.separateStems({ songId: params.songId, stemType: rawExtractTrack || (params as any).stemType || 'all', srcAudioUrl: params.srcAudioUrl, userAddress: params.userAddress, ...(meta ?? {}) });
     }
     if (params.task === 'edit' && (params.editStart === undefined || params.editEnd === undefined || params.editEnd <= params.editStart)) throw failure('Edit start and end bounds must define a positive interval');
     if (params.task === 'extend' && params.audioDuration === undefined) throw failure('Target audio duration is required for extension');
@@ -793,7 +794,7 @@ export class Service {
       Object.assign(payload, { audio_cover_strength: params.remixStrength });
     }
     const intentId = `edit-${randomUUID()}`;
-    const ctx: Context = { kind: 'edit', params: { ...params }, model, dispatch: payload };
+    const ctx: Context = { kind: 'edit', params: { ...params }, model, dispatch: payload, ...(meta?.refresh ? { refresh: true, refreshMasterUrl: meta.refreshMasterUrl } : {}) };
     ctx.provenance = {
       taskId: intentId, sourceUrl: srcAudio, sourceTakeId: sourceTake?.id ?? null,
       sourceDuration, target: params.task === 'lego' ? 'layer' : params.stemId && params.stemId !== master?.id ? 'stem' : 'master',
@@ -853,7 +854,7 @@ export class Service {
         return { status: prefetchedTask.status, progress: prefetchedTask.progress, error: prefetchedTask.error };
       }
     }
-    return withJobLock(`song:${params.songId}`, async (assertLease) => {
+    const output = await withJobLock(`song:${params.songId}`, async (assertLease) => {
       const ctx = await getTaskContext<Context>(params.taskId);
       if (!ctx || ctx.kind !== 'edit') throw failure('Unknown edit task', 404);
       if (ctx.result) {
@@ -963,17 +964,33 @@ export class Service {
       const liveUrl = presentAudio(ctx.audioUrl);
       return { ...ctx.result, take: presentItem(ctx.take), audioUrl: liveUrl, audioUrls: [liveUrl] };
     });
+    if (output && (output.status === 'ready' || output.status === 'error')) {
+      await this.clearStemRefreshTask(params.songId, params.taskId);
+      void settleTaskPayment(params.taskId, output.status === 'ready', {
+        ...(output.status === 'error' ? { reason: output.error || 'Edit failed' } : {}),
+      }).catch(() => {});
+    }
+    return output;
   }
 
   private async finalizeSeparation(taskId: string, ctx: Context, id: string, assertLease: () => Promise<void>) {
     await assertLease();
+    if (ctx.refresh && ctx.refreshMasterUrl) {
+      const latestSong = await getSongById(ctx.params.songId);
+      if (latestSong?.url && canonicalAudioUrl(latestSong.url) !== canonicalAudioUrl(ctx.refreshMasterUrl)) {
+        ctx.result = { status: 'ready', progress: 100, stale: true, stems: [] };
+        await setTaskContext(taskId, ctx, { terminal: true });
+        return ctx.result;
+      }
+    }
     const extracted = ctx.extracted ??= [];
     const extractedTakes = ctx.extractedTakes ??= [];
     const entries = Object.entries(ctx.stems!);
     const needsTakes = entries.some((_, index) => !extractedTakes[index]);
-    const needsCommit = !ctx.commit;
+    const needsCommit = !ctx.commit && !ctx.refresh;
     const extractRegion = ctx.params.task === 'extract' ? ctx.provenance?.region ?? null : null;
-    const [uploadedUrls, existingTakes, commits] = await Promise.all([
+    const sourceMasterUrl = canonicalAudioUrl(ctx.refreshMasterUrl || ctx.params.srcAudioUrl || ctx.provenance?.sourceUrl || '');
+    const [uploadedUrls, existingStems, existingTakes, commits] = await Promise.all([
       Promise.all(
         entries.map(async ([, rawUrl], index) => {
           if (extracted[index]?.url) return extracted[index].url as string;
@@ -990,20 +1007,35 @@ export class Service {
           return persistAudioToR2('versions', `stems/${id}-${index}.wav`, rawUrl);
         })
       ),
+      listStemsBySong(ctx.params.songId).catch(() => []),
       needsTakes ? listTakesBySong(ctx.params.songId) : Promise.resolve([]),
       needsCommit ? listCommitsBySong(ctx.params.songId) : Promise.resolve([]),
     ]);
     let nextTakeNumber = needsTakes ? nextTake(existingTakes) : 1;
     const pendingStems: Array<{ index: number; row: Parameters<typeof createStem>[0] }> = [];
     const pendingTakes: Array<{ index: number; row: Parameters<typeof createTake>[0] }> = [];
+    const resolvedMeta = entries.map(([name]) => {
+      const normalized = name.toLowerCase();
+      const matched = existingStems.find(
+        (s) => isSeparatedStem(s) && s.name.toLowerCase() === normalized,
+      );
+      return {
+        normalized,
+        stemId: matched?.id ?? `stem-${ctx.params.songId}-${name}`,
+        volume: matched && typeof matched.volume === 'number' ? matched.volume : 1,
+        pan: matched && typeof matched.pan === 'number' ? matched.pan : 0,
+        is_muted: matched ? Boolean(matched.is_muted) : true,
+        is_solo: matched ? Boolean(matched.is_solo) : false,
+      };
+    });
     for (let index = 0; index < entries.length; index++) {
-      const [name] = entries[index];
-      const stemId = extracted[index]?.id ?? `stem-${ctx.params.songId}-${name}`;
+      const meta = resolvedMeta[index];
+      const stemId = extracted[index]?.id ?? meta.stemId;
       const url = extracted[index]?.url ?? uploadedUrls[index];
       if (!extracted[index]) {
         pendingStems.push({
           index,
-          row: { id: stemId, song_id: ctx.params.songId, name: name.toLowerCase(), url, waveform_peaks_url: null, volume: 1, pan: 0, is_muted: true, is_solo: false },
+          row: { id: stemId, song_id: ctx.params.songId, name: meta.normalized, url, waveform_peaks_url: null, volume: meta.volume, pan: meta.pan, is_muted: meta.is_muted, is_solo: meta.is_solo },
         });
       }
       if (!extractedTakes[index]) {
@@ -1012,26 +1044,54 @@ export class Service {
         if (!existingTakes.some((take) => take.id === takeId)) {
           pendingTakes.push({
             index,
-            row: { id: takeId, song_id: ctx.params.songId, stem_id: stemId, take_number: takeNum, model: ctx.model, task: 'extract', prompt: null, lyrics: null, url, waveform_url: null, is_active: true, seed: null },
+            row: {
+              id: takeId,
+              song_id: ctx.params.songId,
+              stem_id: stemId,
+              take_number: takeNum,
+              model: ctx.model,
+              task: 'extract',
+              prompt: null,
+              lyrics: null,
+              url,
+              waveform_url: null,
+              is_active: true,
+              seed: null,
+              provenance: {
+                taskId,
+                sourceUrl: sourceMasterUrl || url,
+                sourceTakeId: null,
+                sourceDuration: ctx.provenance?.sourceDuration ?? null,
+                target: 'stem',
+                targetStemId: stemId,
+                region: extractRegion,
+                outputDuration: null,
+                parameters: {
+                  stemName: meta.normalized,
+                  ...(sourceMasterUrl ? { sourceMasterUrl } : {}),
+                  ...(ctx.refresh ? { refresh: true } : {}),
+                },
+              },
+            },
           });
         } else {
           extractedTakes[index] = true;
         }
       }
     }
-    const existingCommit = commits.find((commit) => commit.id === `commit-${id}`);
-    const snapshotStems = entries.map(([name], index) => extracted[index] ?? {
-      id: `stem-${ctx.params.songId}-${name}`,
+    const existingCommit = needsCommit ? commits.find((commit) => commit.id === `commit-${id}`) : undefined;
+    const snapshotStems = entries.map(([,], index) => extracted[index] ?? {
+      id: resolvedMeta[index].stemId,
       song_id: ctx.params.songId,
-      name: name.toLowerCase(),
+      name: resolvedMeta[index].normalized,
       url: uploadedUrls[index],
       waveform_peaks_url: null,
-      volume: 1,
-      pan: 0,
-      is_muted: true,
-      is_solo: false,
+      volume: resolvedMeta[index].volume,
+      pan: resolvedMeta[index].pan,
+      is_muted: resolvedMeta[index].is_muted,
+      is_solo: resolvedMeta[index].is_solo,
     });
-    const pendingCommit = !ctx.commit && !existingCommit
+    const pendingCommit = needsCommit && !existingCommit
       ? {
           id: `commit-${id}`,
           song_id: ctx.params.songId,
@@ -1054,7 +1114,7 @@ export class Service {
       pendingTakes.forEach((item) => {
         extractedTakes[item.index] = true;
       });
-      if (!ctx.commit) {
+      if (!ctx.commit && (batched.commit || existingCommit)) {
         ctx.commit = batched.commit ?? existingCommit;
       }
     } else if (!ctx.commit && existingCommit) {
