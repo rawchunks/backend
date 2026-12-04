@@ -1221,32 +1221,44 @@ export function applyShotFields(
 }
 
 function serializeWorldOverview(score: Score, existingAssets: Plan['bible']['assets']): string {
+  const isSynthetic = Boolean(score.synthetic);
+  const songOverview: Record<string, unknown> = {
+    title: score.title,
+    prompt: score.prompt,
+    genres: score.genres,
+    mood: score.mood,
+    production: score.production,
+    vocal: score.vocal,
+    keyScale: score.keyScale,
+    vocalLanguage: score.vocalLanguage,
+    durationSec: score.durationSec,
+    allTags: score.tags,
+  };
+  if (!isSynthetic) {
+    songOverview.bpm = score.bpm;
+    songOverview.pulseBpm = score.pulseBpm;
+    songOverview.meter = `${score.meter}/4`;
+    songOverview.segments = score.segments ?? [];
+  }
+
   return JSON.stringify({
-    song: {
-      title: score.title,
-      prompt: score.prompt,
-      genres: score.genres,
-      mood: score.mood,
-      production: score.production,
-      vocal: score.vocal,
-      bpm: score.bpm,
-      pulseBpm: score.pulseBpm,
-      meter: `${score.meter}/4`,
-      keyScale: score.keyScale,
-      vocalLanguage: score.vocalLanguage,
-      durationSec: score.durationSec,
-      allTags: score.tags,
-      segments: score.segments ?? [],
-    },
+    song: songOverview,
+    referenceSlots: `${existingAssets.length}/${MAX_ASSETS} used (${Math.max(0, MAX_ASSETS - existingAssets.length)} available)`,
     maxAdditionalReferences: Math.max(0, MAX_ASSETS - existingAssets.length),
-    existingReferences: existingAssets.map((a) => ({ id: a.id, label: a.label, role: a.role })),
+    existingReferences: existingAssets.map((a) => ({
+      id: a.id,
+      label: a.label,
+      role: a.role,
+      prompt: a.prompt || '',
+      userProvided: Boolean(a.userProvided || a.source === 'uploaded'),
+    })),
     sections: score.sections.map((s) => ({
       id: s.id,
       label: s.label,
       startSec: s.startSec,
       endSec: s.endSec,
       durationSec: Math.round((s.endSec - s.startSec) * 1000) / 1000,
-      energy: s.energy,
+      ...(isSynthetic ? {} : { energy: s.energy }),
       tags: s.tags,
       lyrics: s.lyrics.map((l) => l.text).join(' / '),
     })),
@@ -1257,37 +1269,45 @@ function serializeSingleSectionContext(
   score: Score,
   plan: Plan,
   sectionIndex: number,
-  plannedReferences: Array<{ id: string; label: string; role: string }>
+  plannedReferences: Array<{ id: string; label: string; role: Asset['role']; description?: string }>
 ): string {
   const section = plan.sections[sectionIndex];
   const scoreSec = score.sections.find((s) => s.id === section.id);
   const prevSec = sectionIndex > 0 ? plan.sections[sectionIndex - 1] : null;
   const nextSec = sectionIndex + 1 < plan.sections.length ? plan.sections[sectionIndex + 1] : null;
+  const isSynthetic = Boolean(score.synthetic);
 
-  const barsInSec = score.bars
-    .filter((b) => b.endSec > section.startSec + 0.02 && b.startSec < section.endSec - 0.02)
-    .map((b) => ({
-      bar: b.index,
-      startSec: b.startSec,
-      endSec: b.endSec,
-      energy: b.energy,
-      centroidHz: b.centroidHz,
-      bandwidthHz: b.bandwidthHz,
-      flatness: b.flatness,
-      chroma: b.chroma,
-    }));
+  const barsInSec = isSynthetic
+    ? []
+    : score.bars
+        .filter((b) => b.endSec > section.startSec + 0.02 && b.startSec < section.endSec - 0.02)
+        .map((b) => ({
+          bar: b.index,
+          startSec: b.startSec,
+          endSec: b.endSec,
+          energy: b.energy,
+          centroidHz: b.centroidHz,
+          bandwidthHz: b.bandwidthHz,
+          flatness: b.flatness,
+          chroma: b.chroma,
+        }));
 
-  const beatsInSec = score.beats
-    .filter((bt) => bt.t >= section.startSec && bt.t <= section.endSec)
-    .map((bt) => bt.t);
+  const beatsInSec = isSynthetic
+    ? []
+    : score.beats
+        .filter((bt) => bt.t >= section.startSec && bt.t <= section.endSec)
+        .map((bt) => bt.t);
 
-  const segmentsInSec = (score.segments ?? [])
-    .filter((t) => t >= section.startSec && t <= section.endSec);
+  const segmentsInSec = isSynthetic
+    ? []
+    : (score.segments ?? []).filter((t) => t >= section.startSec && t <= section.endSec);
 
-  const strongHits = score.hits
-    .filter((h) => h.t >= section.startSec && h.t <= section.endSec && h.strength >= 0.6)
-    .slice(0, 18)
-    .map((h) => ({ t: h.t, strength: h.strength }));
+  const strongHits = isSynthetic
+    ? []
+    : score.hits
+        .filter((h) => h.t >= section.startSec && h.t <= section.endSec && h.strength >= 0.6)
+        .slice(0, 18)
+        .map((h) => ({ t: h.t, strength: h.strength }));
 
   const lyricsTimeline = (scoreSec?.lyrics ?? []).map((l) => ({
     text: l.text,
@@ -1305,12 +1325,15 @@ function serializeSingleSectionContext(
     new Set(['vocals', 'drums', 'bass', 'other', 'instrumental', ...Object.keys(score.stems ?? {}), 'mix', 'none'])
   );
 
+  const orderedRefs = plannedReferences
+    .map((ref, idx) => ({ ref, idx, rank: roleRank(ref.role) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((item) => item.ref);
+
   return JSON.stringify({
     song: {
       title: score.title,
-      bpm: score.bpm,
-      pulseBpm: score.pulseBpm,
-      meter: `${score.meter}/4`,
+      ...(isSynthetic ? {} : { bpm: score.bpm, pulseBpm: score.pulseBpm, meter: `${score.meter}/4` }),
       genres: score.genres,
       mood: score.mood,
       vocal: score.vocal,
@@ -1324,12 +1347,14 @@ function serializeSingleSectionContext(
       lighting: plan.bible.lighting,
       motif: plan.bible.motif,
     },
-    references: plannedReferences,
-    songMap: plan.sections.map((s) => ({
+    referenceSlots: `${orderedRefs.length}/${MAX_ASSETS} available`,
+    references: orderedRefs,
+    songMap: plan.sections.map((s, idx) => ({
       id: s.id,
       label: s.label,
       location: s.location || '',
       arc: s.notes,
+      isCurrent: idx === sectionIndex,
     })),
     continuity: {
       prevSection: prevSec
@@ -1341,7 +1366,7 @@ function serializeSingleSectionContext(
     },
     physicalLimits: {
       coverage: `Contiguous shots from ${section.startSec}s to ${section.endSec}s (no gaps or overlaps).`,
-      preferredShotSec: '3.0s to 5.5s (peak anatomy/physics stability; reserve >6.0s for slow vocal holds)',
+      preferredShotSec: '3.0s to 5.5s',
       minShotSec: Math.min(1.0, Math.max(0.4, secDur)),
       maxShotSec: 12.0,
       maxWithLipSyncSec: 10.0,
@@ -1353,7 +1378,7 @@ function serializeSingleSectionContext(
       startSec: section.startSec,
       endSec: section.endSec,
       durationSec: secDur,
-      energy: section.energy,
+      ...(isSynthetic ? {} : { energy: section.energy }),
       tags: section.tags,
       location: section.location || '',
       arc: section.notes,
@@ -1368,6 +1393,7 @@ function serializeSingleSectionContext(
 }
 
 function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: string, targetShotId?: string): string {
+  const isSynthetic = Boolean(score.synthetic);
   const sectionsSummary = score.sections.map((s) => {
     const planSec = plan.sections.find((ps) => ps.id === s.id);
     const inScope =
@@ -1375,41 +1401,43 @@ function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: strin
       s.id === targetSectionId ||
       Boolean(planSec?.shots.some((sh) => sh.id === targetShotId));
 
-    const segmentsInSec = (score.segments ?? []).filter((t) => t >= s.startSec && t < s.endSec);
-    const barsInSec = inScope
-      ? score.bars
-        .filter((b) => b.endSec > s.startSec + 0.02 && b.startSec < s.endSec - 0.02)
-        .map((b) => ({
-          bar: b.index,
-          startSec: b.startSec,
-          endSec: b.endSec,
-          energy: b.energy,
-          centroidHz: b.centroidHz,
-          flatness: b.flatness,
-        }))
-      : undefined;
+    const segmentsInSec = isSynthetic ? [] : (score.segments ?? []).filter((t) => t >= s.startSec && t < s.endSec);
+    const barsInSec =
+      inScope && !isSynthetic
+        ? score.bars
+            .filter((b) => b.endSec > s.startSec + 0.02 && b.startSec < s.endSec - 0.02)
+            .map((b) => ({
+              bar: b.index,
+              startSec: b.startSec,
+              endSec: b.endSec,
+              energy: b.energy,
+              centroidHz: b.centroidHz,
+              flatness: b.flatness,
+            }))
+        : undefined;
 
     return {
       id: s.id,
       label: s.label,
       startSec: s.startSec,
       endSec: s.endSec,
-      energy: s.energy,
+      ...(isSynthetic ? {} : { energy: s.energy }),
       tags: s.tags,
+      location: planSec?.location || '',
       notes: planSec?.notes || '',
       bars: barsInSec,
-      segments: inScope ? segmentsInSec : undefined,
+      segments: inScope && !isSynthetic ? segmentsInSec : undefined,
       lyrics: inScope
         ? s.lyrics.map((l) => ({
-          text: l.text,
-          startSec: l.startSec,
-          endSec: l.endSec,
-          words: (l.words ?? []).map((w) => ({
-            text: w.text,
-            startMs: Math.round(w.start * 1000),
-            endMs: Math.round(w.end * 1000),
-          })),
-        }))
+            text: l.text,
+            startSec: l.startSec,
+            endSec: l.endSec,
+            words: (l.words ?? []).map((w) => ({
+              text: w.text,
+              startMs: Math.round(w.start * 1000),
+              endMs: Math.round(w.end * 1000),
+            })),
+          }))
         : undefined,
       shots: (planSec?.shots ?? []).map((sh) => ({
         shotId: sh.id,
@@ -1419,17 +1447,21 @@ function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: strin
         error: sh.error || undefined,
         qaNotes: sh.qa?.notes || undefined,
         prompt: sh.prompt || '(empty)',
+        startFramePrompt: inScope ? sh.startFramePrompt : undefined,
+        endFramePrompt: inScope ? sh.endFramePrompt : undefined,
         camera: inScope ? sh.camera : undefined,
         motion: inScope ? sh.motion : undefined,
         lipSync: Boolean(sh.lipSync),
         vocalCue: inScope ? sh.vocalCue : undefined,
-        vocals: inScope && Array.isArray(sh.vocals) && sh.vocals.length > 0
-          ? sh.vocals.map((v) => ({ startMs: v.localStartMs, endMs: v.localEndMs, text: v.text }))
-          : undefined,
+        vocals:
+          inScope && Array.isArray(sh.vocals) && sh.vocals.length > 0
+            ? sh.vocals.map((v) => ({ startMs: v.localStartMs, endMs: v.localEndMs, text: v.text }))
+            : undefined,
         mode: sh.mode,
         transition: sh.transition,
         accent: sh.accent,
         hasStartFrame: Boolean(sh.startFrame?.url),
+        hasEndFrame: Boolean(sh.endFrame?.url),
         hasClip: Boolean(sh.clipUrl),
         assetIds: sh.assetIds,
       })),
@@ -1439,12 +1471,12 @@ function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: strin
   return JSON.stringify({
     song: {
       title: score.title,
-      bpm: score.bpm,
-      meter: `${score.meter}/4`,
+      ...(isSynthetic ? {} : { bpm: score.bpm, meter: `${score.meter}/4` }),
       genres: score.genres,
       mood: score.mood,
       durationSec: score.durationSec,
     },
+    referenceSlots: `${plan.bible.assets.length}/${MAX_ASSETS} used (${Math.max(0, MAX_ASSETS - plan.bible.assets.length)} available)`,
     bible: {
       concept: plan.bible.concept,
       look: plan.bible.look,
@@ -1452,7 +1484,13 @@ function serializeScoreContext(score: Score, plan: Plan, targetSectionId?: strin
       lens: plan.bible.lens,
       lighting: plan.bible.lighting,
       motif: plan.bible.motif,
-      assets: plan.bible.assets.map((a) => ({ id: a.id, label: a.label, role: a.role, prompt: a.prompt })),
+      assets: plan.bible.assets.map((a) => ({
+        id: a.id,
+        label: a.label,
+        role: a.role,
+        prompt: a.prompt,
+        userProvided: Boolean(a.userProvided || a.source === 'uploaded'),
+      })),
     },
     physicalLimits: {
       minShotSec: 1.0,
