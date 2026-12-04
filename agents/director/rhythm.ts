@@ -29,7 +29,7 @@ export interface Rhythm extends BaseRhythm {
   synthetic?: boolean;
 }
 
-export { analyzeHighlight, analyzeRhythm, snapToGrid, type Cue, type Highlight, type Rhythm };
+export { analyzeHighlight, analyzeRhythm, snapToGrid, type Cue, type Highlight };
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -515,24 +515,22 @@ export interface Guide {
   strength: number;
 }
 
-const GUIDE_ROLE_RANK: Record<Asset['role'], number> = {
-  character: 0,
-  prop: 1,
-  style: 2,
-  world: 3,
-};
+function guideRoleRank(role: Asset['role']): number {
+  const idx = getDirectorLimits().references.roleOrder.indexOf(role);
+  return idx >= 0 ? idx : 4;
+}
 
 /**
  * Deterministic LTX-2.5 multi-reference guide resolver:
- * Maps STRICTLY `shot.assetIds` in MSR V2 canonical slot order:
- * Characters -> Props -> Style (`pic1..picK`), then Location/World (`background` last), max 4,
- * with zero hidden fallback injection — guaranteeing 100% parity between what the artist sees
- * attached to the shot and the exact visual guide envelope sent to LTX-2.5.
+ * Maps strictly `shot.assetIds` in unified canonical order (`character -> prop -> world -> style`),
+ * selecting the top `maxVideoGuides` (4) guides for LTX-2.5 MSR while keeping up to 6 `assetIds`
+ * available on the shot for FLUX 3 Image Klein, with zero hidden fallback injection.
  */
 export function resolveShotGuides(shot: Shot, assets: Asset[]): Guide[] {
   if (!Array.isArray(shot.assetIds) || shot.assetIds.length === 0 || assets.length === 0) {
     return [];
   }
+  const maxGuides = getDirectorLimits().references.maxVideoGuides;
   const byId = new Map(assets.map((a) => [a.id, a]));
   const seen = new Set<string>();
   const matched: Asset[] = [];
@@ -544,11 +542,11 @@ export function resolveShotGuides(shot: Shot, assets: Asset[]): Guide[] {
       matched.push(found);
     }
   }
-  matched.sort((a, b) => GUIDE_ROLE_RANK[a.role] - GUIDE_ROLE_RANK[b.role]);
+  matched.sort((a, b) => guideRoleRank(a.role) - guideRoleRank(b.role));
 
   let sawLeadChar = false;
   let sawWorld = false;
-  return matched.slice(0, 4).map((asset) => {
+  return matched.slice(0, maxGuides).map((asset) => {
     if (asset.role === 'character' && !sawLeadChar) {
       sawLeadChar = true;
       return { asset, strength: 0.72 };
