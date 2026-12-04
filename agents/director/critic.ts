@@ -5,7 +5,7 @@ import { decodeWave, readWave, sliceWave } from '../../editing/audio.js';
 import { readAudio } from '../../storage/r2.js';
 import { probeVideoStream, runProcess } from './assemble.js';
 import { createClient, readAssetBuffer } from './frames.js';
-import { CancelledError, FPS, isAbortError, withAbort, type Quality, type Review, type Shot } from './state.js';
+import { CancelledError, FPS, isAbortError, MAX_ASSETS, withAbort, type Quality, type Review, type Shot } from './state.js';
 
 export const DECISION_MODEL = 'gemini-decision-1';
 
@@ -288,7 +288,164 @@ export function evaluateMotionFrames(
   };
 }
 
+/**
+ * Pure midpoint brightness computation (0..1) directly from the 64x36 8-bit grayscale stream
+ * already extracted for motion audit — zero extra FFmpeg spawns needed for Producer EDL grading.
+ */
+export function computeMeanLumaFromGray(rawGray: Buffer): number {
+  const totalFrames = Math.floor(rawGray.length / PROBE_FRAME_BYTES);
+  if (totalFrames <= 0) return 0.5;
+  const midIdx = Math.floor(totalFrames / 2);
+  const start = midIdx * PROBE_FRAME_BYTES;
+  let sum = 0;
+  for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+    sum += rawGray[start + p];
+  }
+  return Math.round((sum / (PROBE_FRAME_BYTES * 255)) * 1000) / 1000;
+}
+
 const PROBE_FPS = 12;
+
+interface SinglePassProbeResult {
+  motion: MotionAudit;
+  meanLuma: number;
+  startThumbB64?: string;
+  midThumbB64?: string;
+  criticMp4?: Buffer;
+  inspectionStills?: Array<{ label: string; jpeg: Buffer }>;
+}
+
+/**
+ * Single-pass FFmpeg media probe: decodes `filePath` ONCE to produce:
+ * - 64x36@12fps grayscale motion & midpoint luma stream
+ * - 320x180 start + mid Producer thumbnails (cached onto Take to eliminate double R2 downloads)
+ * - Optional Gate-B 20/50/80% 960px inspection stills + 640x360@12fps proxy MP4 (when `includeGateB`)
+ */
+async function probeClipSinglePass(
+  filePath: string,
+  dir: string,
+  opts: { mp4Bytes: number; includeGateB: boolean; signal?: AbortSignal }
+): Promise<SinglePassProbeResult> {
+  const probe = await probeVideoStream(filePath, opts.signal);
+  const dur = probe.durationSec;
+  const clampTs = (t: number) => Math.max(0, Math.min(Math.max(0, dur - 0.08), t)).toFixed(3);
+
+  const grayPath = join(dir, 'gray.raw');
+  const startThumbPath = join(dir, 'thumb_start.jpg');
+  const midThumbPath = join(dir, 'thumb_mid.jpg');
+  const needProxy = opts.includeGateB && opts.mp4Bytes > 1_800_000;
+  const lowPath = join(dir, 'low.mp4');
+  const stillSpecs = opts.includeGateB && Number.isFinite(dur) && dur >= 0.4
+    ? [
+        { ts: clampTs(dur * 0.2), label: 'early (20%)', path: join(dir, 'still_0.jpg') },
+        { ts: clampTs(dur * 0.5), label: 'middle (50%)', path: join(dir, 'still_1.jpg') },
+        { ts: clampTs(dur * 0.8), label: 'late (80%)', path: join(dir, 'still_2.jpg') },
+      ]
+    : [];
+
+  const splitLabels = ['[vg]', '[vts]', '[vtm]'];
+  for (let i = 0; i < stillSpecs.length; i++) splitLabels.push(`[vs${i}]`);
+  if (needProxy) splitLabels.push('[vlow]');
+
+  const tStart = clampTs(Math.min(0.25, dur * 0.15));
+  const tMid = clampTs(Math.max(Math.min(0.25, dur * 0.15) + 0.05, dur * 0.5));
+
+  const filterParts = [
+    `[0:v]split=${splitLabels.length}${splitLabels.join('')}`,
+    `[vg]fps=${PROBE_FPS},scale=${PROBE_W}:${PROBE_H},format=gray[og]`,
+    `[vts]select='gte(t\\,${tStart})',scale=320:180:force_original_aspect_ratio=decrease[ots]`,
+    `[vtm]select='gte(t\\,${tMid})',scale=320:180:force_original_aspect_ratio=decrease[otm]`,
+  ];
+  stillSpecs.forEach((st, i) => {
+    filterParts.push(`[vs${i}]select='gte(t\\,${st.ts})',scale='min(960,iw)':-2[os${i}]`);
+  });
+  if (needProxy) {
+    filterParts.push('[vlow]fps=12,scale=640:360:force_original_aspect_ratio=decrease[olow]');
+  }
+
+  const ffArgs = [
+    '-nostdin',
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-y',
+    '-i',
+    filePath,
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    '[og]',
+    '-an',
+    '-f',
+    'rawvideo',
+    grayPath,
+    '-map',
+    '[ots]',
+    '-fps_mode',
+    'vfr',
+    '-frames:v',
+    '1',
+    '-q:v',
+    '7',
+    startThumbPath,
+    '-map',
+    '[otm]',
+    '-fps_mode',
+    'vfr',
+    '-frames:v',
+    '1',
+    '-q:v',
+    '7',
+    midThumbPath,
+  ];
+  stillSpecs.forEach((st, i) => {
+    ffArgs.push('-map', `[os${i}]`, '-fps_mode', 'vfr', '-frames:v', '1', '-q:v', '2', st.path);
+  });
+  if (needProxy) {
+    ffArgs.push(
+      '-map',
+      '[olow]',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'ultrafast',
+      '-crf',
+      '25',
+      '-an',
+      lowPath
+    );
+  }
+
+  await runProcess('ffmpeg', ffArgs, 35_000, opts.signal);
+
+  const [rawGray, startThumbBuf, midThumbBuf, lowBuf, stillBufs] = await Promise.all([
+    readFile(grayPath).catch(() => Buffer.alloc(0)),
+    readFile(startThumbPath).catch(() => null),
+    readFile(midThumbPath).catch(() => null),
+    needProxy ? readFile(lowPath).catch(() => null) : Promise.resolve(null),
+    Promise.all(
+      stillSpecs.map(async (st) => {
+        const jpeg = await readFile(st.path).catch(() => null);
+        return jpeg && jpeg.length > 512 ? { label: st.label, jpeg } : null;
+      })
+    ),
+  ]);
+
+  const motion = evaluateMotionFrames(rawGray, dur, PROBE_FPS);
+  const meanLuma = computeMeanLumaFromGray(rawGray);
+  const inspectionStills = stillBufs
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .map((x) => ({ label: x.label, jpeg: Buffer.from(x.jpeg) }));
+
+  return {
+    motion,
+    meanLuma,
+    startThumbB64: startThumbBuf && startThumbBuf.length > 256 ? startThumbBuf.toString('base64') : undefined,
+    midThumbB64: midThumbBuf && midThumbBuf.length > 256 ? midThumbBuf.toString('base64') : undefined,
+    criticMp4: lowBuf && lowBuf.length > 1024 ? lowBuf : undefined,
+    inspectionStills: opts.includeGateB ? inspectionStills : undefined,
+  };
+}
 
 async function auditClipMotionFromPath(filePath: string, signal?: AbortSignal): Promise<MotionAudit> {
   const [probe, { stdout }] = await Promise.all([
