@@ -378,6 +378,8 @@ export function createIdleWip(songId: string, quality: Quality = '720p'): Wip {
     stage: 'idle',
     quality,
     updatedAt: Date.now(),
+    concepts: null,
+    sketchPromptPending: false,
     plan: null,
     messages: [],
     previewUrl: null,
@@ -408,8 +410,9 @@ export function upsertJob(wip: Wip, job: Job): void {
 
 export function deriveStage(wip: Wip): Stage {
   const running = (Array.isArray(wip.jobs) ? wip.jobs : []).filter((j) => j.status === 'running');
+  if (running.some((j) => j.type === 'concepts')) return 'concepts';
   if (running.some((j) => j.type === 'plan')) return 'planning';
-  if (running.some((j) => j.type === 'assemble')) return 'assembling';
+  if (running.some((j) => j.type === 'assemble' || j.type === 'upscale')) return 'assembling';
   if (running.some((j) => j.type === 'render' || j.type === 'edit')) return 'rendering';
   if (wip.stage === 'saved' && !wip.assemblyStale) return 'saved';
   return restoredStage(wip);
