@@ -49,6 +49,7 @@ function isValidLibrosaScore(score: unknown, songId: string): score is Score {
   if (!score || typeof score !== 'object') return false;
   const parsed = score as Score;
   return (
+    !parsed.synthetic &&
     parsed.songId === songId &&
     Array.isArray(parsed.segments) &&
     isValidLibrosaBars(parsed.bars)
@@ -58,7 +59,7 @@ function isValidLibrosaScore(score: unknown, songId: string): score is Score {
 function isValidLibrosaRhythm(rhythm: unknown): rhythm is Rhythm {
   if (!rhythm || typeof rhythm !== 'object') return false;
   const parsed = rhythm as Rhythm;
-  return Array.isArray(parsed.segments) && isValidLibrosaBars(parsed.bars);
+  return !parsed.synthetic && Array.isArray(parsed.segments) && isValidLibrosaBars(parsed.bars);
 }
 
 async function readCachedScore(songId: string): Promise<Score | null> {
@@ -630,6 +631,7 @@ function buildSynthesizedRhythm(durationSec: number, bpm = 120, meter = 4): Rhyt
     bars,
     hits: [],
     segments: [0],
+    synthetic: true,
   };
 }
 
@@ -708,6 +710,7 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
     tags,
     vocalStemUrl,
     stems: Object.keys(stemMap).length > 0 ? stemMap : undefined,
+    ...(rhythm.synthetic ? { synthetic: true } : {}),
   };
 
   if (cachedRhythm) {
@@ -763,31 +766,57 @@ export async function awaitDirectorSongContext(
     onSyncState?.('running');
   }
 
-  if (!hasStems) {
-    await editingService.awaitSongStems(songId, signal);
-  }
-  if (signal?.aborted) return null;
+  // Parallel Stage 0: run Librosa rhythm DSP concurrently with Demucs stems + Scribe alignment!
+  const rhythmTask = (!cachedRhythm && song.url)
+    ? (async () => {
+        const takes0 = await listTakesBySong(songId);
+        const active0 =
+          takes0.find((t) => t.is_active && t.stem_id === null) ??
+          takes0.find((t) => t.is_active) ??
+          takes0[0];
+        const settings0 = active0 ? sourceSettings(active0, takes0, []) : {};
+        const { buffer } = await readAudio(song.url!);
+        if (signal?.aborted) return null;
+        const wav = await decodeWave(buffer);
+        if (signal?.aborted) return null;
+        const computed = await analyzeRhythm(wav, {
+          bpm: settings0.bpm ? Number(settings0.bpm) : undefined,
+          meter: parseMeter(settings0.timeSignature),
+        });
+        await writeCachedRhythm(songId, song.url!, computed);
+        return computed;
+      })().catch(() => null)
+    : Promise.resolve(cachedRhythm);
 
-  // Ensure Scribe word-level timestamps are aligned (and upgraded to the isolated vocal stem if vocal)
-  const takes = await listTakesBySong(songId);
-  const existingAlignment = readStoredAlignment(takes);
-  const activeTake =
-    takes.find((t) => t.is_active && t.stem_id === null) ??
-    takes.find((t) => t.is_active) ??
-    takes[0];
-  const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
-  const alignmentSource = rawParams.lyricsAlignmentSource;
-  const isInstrumental =
-    rawParams.lyricsStatus === 'instrumental' ||
-    activeTake?.lyrics === '[Instrumental]' ||
-    Boolean(rawParams.submitted?.instrumental);
-  if (!isInstrumental && (!existingAlignment || alignmentSource !== 'vocals')) {
-    if (!notifiedWait) {
-      notifiedWait = true;
-      onSyncState?.('running');
+  const stemsAndLyricsTask = (async () => {
+    if (!hasStems) {
+      await editingService.awaitSongStems(songId, signal);
     }
-    await processSongLyrics(songId).catch(() => null);
-  }
+    if (signal?.aborted) return;
+
+    // Ensure Scribe word-level timestamps are aligned (and upgraded to the isolated vocal stem if vocal)
+    const takes = await listTakesBySong(songId);
+    const existingAlignment = readStoredAlignment(takes);
+    const activeTake =
+      takes.find((t) => t.is_active && t.stem_id === null) ??
+      takes.find((t) => t.is_active) ??
+      takes[0];
+    const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
+    const alignmentSource = rawParams.lyricsAlignmentSource;
+    const isInstrumental =
+      rawParams.lyricsStatus === 'instrumental' ||
+      activeTake?.lyrics === '[Instrumental]' ||
+      Boolean(rawParams.submitted?.instrumental);
+    if (!isInstrumental && (!existingAlignment || alignmentSource !== 'vocals')) {
+      if (!notifiedWait) {
+        notifiedWait = true;
+        onSyncState?.('running');
+      }
+      await processSongLyrics(songId).catch(() => null);
+    }
+  })();
+
+  await Promise.all([rhythmTask, stemsAndLyricsTask]);
   if (signal?.aborted) return null;
 
   const analyzed = await analyzeSong(songId, { useCache: !notifiedWait });
