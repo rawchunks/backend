@@ -1,7 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { service } from './service.js';
-import { generateStrudelPattern } from '../agents/composer/service.js';
 import { readSong, readTake, readUser, checkUser } from '../databases/users.js';
 import { songSql } from '../databases/client.js';
 import { getR2Url, uploadToR2, readAudio, serveMedia } from '../storage/r2.js';
@@ -122,7 +121,7 @@ const applySchema = z.object({
   srcAudioUrl: z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/i.test(value) || /^https?:\/\//i.test(value)).optional(),
 });
 
-import { requireSessionPayment } from '../broker/payment.js';
+import { bindTaskPayment, deferPayment, requireSessionPayment } from '../broker/payment.js';
 
 const PAID_EDIT_ACTIONS: Record<string, string> = {
   '/slice': 'edit-extract',
@@ -133,19 +132,23 @@ const PAID_EDIT_ACTIONS: Record<string, string> = {
   '/apply': 'edit-apply',
 };
 
-const resolveEditAction = (url: string, routeUrl?: string): string | null => {
-  if (routeUrl && PAID_EDIT_ACTIONS[routeUrl]) return PAID_EDIT_ACTIONS[routeUrl];
-  for (const [path, action] of Object.entries(PAID_EDIT_ACTIONS)) {
-    if (url.endsWith(path)) return action;
+const resolveEditAction = (url: string, routeUrl?: string, body?: unknown): string | null => {
+  const pathname = routeUrl || url.split('?')[0].replace(/\/+$/, '');
+  const matched =
+    (routeUrl && PAID_EDIT_ACTIONS[routeUrl]) ||
+    Object.entries(PAID_EDIT_ACTIONS).find(([path]) => pathname.endsWith(path))?.[1] ||
+    null;
+  if (matched === 'edit-apply' && (body as Record<string, unknown> | null)?.task === 'extract') {
+    return null;
   }
-  return null;
+  return matched;
 };
 
 export const editingRouter: FastifyPluginAsync = async (fastify) => {
   const streamState = stateStreams(fastify);
   fastify.addHook('preHandler', async (request, reply) => {
     if (request.method === 'POST') {
-      const action = resolveEditAction(request.url, request.routeOptions?.url);
+      const action = resolveEditAction(request.url, request.routeOptions?.url, request.body);
       if (action) {
         const handler = requireSessionPayment({ amountWei: '20000', priceUsd: 0.02, action });
         await handler(request, reply);
@@ -253,6 +256,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post('/edit', async (request, reply) => {
     try {
       const p = editSectionSchema.parse(request.body);
+      deferPayment(request);
       const res = await service.dispatchEditTask({
         modelQuality: p.modelQuality,
         modelVariant: p.modelVariant,
@@ -281,6 +285,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         voiceCoverStrength: p.voiceCoverStrength,
         refAudioUrl: p.refAudioUrl,
       });
+      if (res?.taskId) {
+        await bindTaskPayment(request, {
+          kind: 'edit',
+          taskId: res.taskId,
+          params: { songId: p.songId, stemId: p.stemId, userAddress: p.userAddress, task: 'edit' },
+        });
+      }
       return reply.status(202).send(res);
     } catch (err: any) {
       request.log.error(err);
@@ -291,6 +302,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post('/layer', async (request, reply) => {
     try {
       const p = layerSchema.parse(request.body);
+      deferPayment(request);
       const res = await service.dispatchEditTask({
         modelQuality: p.modelQuality,
         modelVariant: p.modelVariant,
@@ -319,6 +331,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         voiceCoverStrength: p.voiceCoverStrength,
         refAudioUrl: p.refAudioUrl,
       });
+      if (res?.taskId) {
+        await bindTaskPayment(request, {
+          kind: 'edit',
+          taskId: res.taskId,
+          params: { songId: p.songId, stemId: p.stemId, userAddress: p.userAddress, task: 'lego' },
+        });
+      }
       return reply.status(202).send(res);
     } catch (err: any) {
       request.log.error(err);
@@ -494,6 +513,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post('/extend', async (request, reply) => {
     try {
       const p = extendSchema.parse(request.body);
+      deferPayment(request);
       const res = await service.dispatchEditTask({
         modelQuality: p.modelQuality,
         modelVariant: p.modelVariant,
@@ -523,6 +543,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         voiceCoverStrength: p.voiceCoverStrength,
         refAudioUrl: p.refAudioUrl,
       });
+      if (res?.taskId) {
+        await bindTaskPayment(request, {
+          kind: 'edit',
+          taskId: res.taskId,
+          params: { songId: p.songId, stemId: p.stemId, userAddress: p.userAddress, task: 'extend' },
+        });
+      }
       return reply.status(202).send(res);
     } catch (err: any) {
       request.log.error(err);
@@ -533,6 +560,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post('/remix', async (request, reply) => {
     try {
       const p = remixSchema.parse(request.body);
+      deferPayment(request);
       const res = await service.dispatchEditTask({
         modelQuality: p.modelQuality,
         modelVariant: p.modelVariant,
@@ -559,6 +587,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         voiceCoverStrength: p.voiceCoverStrength,
         refAudioUrl: p.refAudioUrl,
       });
+      if (res?.taskId) {
+        await bindTaskPayment(request, {
+          kind: 'edit',
+          taskId: res.taskId,
+          params: { songId: p.songId, stemId: p.stemId, userAddress: p.userAddress, task: 'remix' },
+        });
+      }
       return reply.status(202).send(res);
     } catch (err: any) {
       request.log.error(err);
@@ -586,11 +621,21 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post('/apply', async (request, reply) => {
     try {
       const parsed = applySchema.parse(request.body);
+      if (parsed.task !== 'extract') {
+        deferPayment(request);
+      }
       const result = await service.dispatchEditTask({
         ...parsed,
         editStart: parsed.editStart ?? parsed.start,
         editEnd: parsed.editEnd ?? parsed.end,
       });
+      if (parsed.task !== 'extract' && result?.taskId) {
+        await bindTaskPayment(request, {
+          kind: 'edit',
+          taskId: result.taskId,
+          params: { songId: parsed.songId, stemId: parsed.stemId, userAddress: parsed.userAddress, task: parsed.task },
+        });
+      }
       return reply.status(202).send(result);
     } catch (err: any) {
       request.log.error(err);
@@ -748,62 +793,6 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send(rhythm);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Audio analysis failed' });
-    }
-  });
-
-  fastify.post('/strudel', async (request, reply) => {
-    try {
-      const p = z.object({
-        songId: z.string().optional(),
-        prompt: z.string().refine((v) => v.trim().length > 0, { message: 'Prompt is required' }),
-        currentCode: z.string().optional(),
-        bpm: z.number().finite().min(30).max(300).optional(),
-        keyScale: z.string().optional(),
-        stylePrompt: z.string().optional(),
-        timeSignature: z.string().optional(),
-        selectedTrack: z.string().optional(),
-        selection: z.object({
-          start: z.number().finite().min(0),
-          end: z.number().finite().min(0),
-          trackId: z.string().optional(),
-        }).optional(),
-        playhead: z.number().finite().min(0).optional(),
-        stems: z.array(z.string()).optional(),
-        tracks: z.array(z.object({
-          id: z.string(),
-          name: z.string(),
-          type: z.string(),
-          muted: z.boolean().optional(),
-          solo: z.boolean().optional(),
-        })).optional(),
-        songContext: z.string().max(4000).optional(),
-        musicalContext: z.string().max(4000).optional(),
-        musical_context: z.string().max(4000).optional(),
-      }).parse(request.body);
-
-      const resolvedContext = (p.songContext || p.musicalContext || p.musical_context || '').trim();
-      const code = await generateStrudelPattern({
-        songId: p.songId,
-        prompt: p.prompt.trim(),
-        currentCode: p.currentCode,
-        bpm: p.bpm,
-        keyScale: p.keyScale,
-        stylePrompt: p.stylePrompt,
-        timeSignature: p.timeSignature,
-        selectedTrack: p.selectedTrack,
-        selection: p.selection,
-        playhead: p.playhead,
-        stems: p.stems,
-        tracks: p.tracks,
-        musicalContext: resolvedContext || undefined,
-      });
-
-      return reply.send({ code });
-    } catch (err: any) {
-      request.log.error(err, 'Strudel generation error');
-      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to generate Strudel pattern',
-      });
     }
   });
 
