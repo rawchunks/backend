@@ -931,18 +931,73 @@ export async function streamInteraction(
   return { id: interactionId, text: outputText.trim(), calls };
 }
 
-async function buildInlineImageBlock(url: string): Promise<Record<string, unknown> | null> {
+async function buildInlineImageBlock(
+  url: string,
+  resolution: 'low' | 'medium' = 'medium'
+): Promise<Record<string, unknown> | null> {
   try {
     const { buffer, mimeType } = await readAssetBuffer(url);
     return {
       type: 'image',
       mime_type: mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg',
-      resolution: 'low',
+      resolution,
       data: buffer.toString('base64'),
     };
-  } catch {
+  } catch (err) {
+    console.warn('[Director] Failed to load inline reference image:', url, err instanceof Error ? err.message : String(err));
     return null;
   }
+}
+
+export function collectUserProvidedAssets(wip: Wip): Asset[] {
+  const planAssets = wip.plan?.bible.assets ?? [];
+  if (planAssets.length === 0) return [];
+  const hasAuthoredShots = Boolean(
+    wip.plan?.sections.some((sec) => sec.shots.some((sh) => Boolean(sh.prompt?.trim())))
+  );
+  const conceptGeneratedIds = new Set<string>();
+  for (const opt of wip.concepts?.options ?? []) {
+    for (const a of opt.assets) {
+      if (!a.userProvided && a.source !== 'uploaded') {
+        conceptGeneratedIds.add(a.id);
+      }
+    }
+  }
+  return planAssets
+    .filter((a) => {
+      if (a.userProvided || a.source === 'uploaded') return true;
+      if (!hasAuthoredShots && !conceptGeneratedIds.has(a.id)) return true;
+      return false;
+    })
+    .slice(0, MAX_ASSETS);
+}
+
+function sortAssetsCanonical(assets: Asset[]): Asset[] {
+  return assets
+    .map((asset, idx) => ({ asset, idx, rank: roleRank(asset.role) }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .map((item) => item.asset);
+}
+
+function mergeConceptAssets(wip: Wip, conceptAssets: Asset[]): Asset[] {
+  const userAssets = collectUserProvidedAssets(wip);
+  const chosenById = new Map(conceptAssets.map((a) => [a.id, a]));
+  const merged: Asset[] = [];
+  const seen = new Set<string>();
+  for (const u of userAssets) {
+    const latest = chosenById.get(u.id) ?? u;
+    if (!seen.has(latest.id)) {
+      seen.add(latest.id);
+      merged.push(latest);
+    }
+  }
+  for (const c of conceptAssets) {
+    if (!seen.has(c.id)) {
+      seen.add(c.id);
+      merged.push(c);
+    }
+  }
+  return sortAssetsCanonical(merged).slice(0, MAX_ASSETS);
 }
 
 function validMode(v: unknown, fallback: Mode): Mode {
