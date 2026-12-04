@@ -1038,20 +1038,79 @@ function promptHash16(text: string): string {
  *   3. Any global `style` asset when slot headroom allows (respecting LTX MSR max 4 active slots).
  * - Orders slots deterministically: characters -> props -> style -> world.
  */
+function remapRefTokens(text: string, indexMap: ReadonlyMap<number, number>): string {
+  if (!text || !text.includes('<ref_image_')) return text;
+  let changed = false;
+  for (const [oldIdx, newIdx] of indexMap) {
+    if (oldIdx !== newIdx) {
+      changed = true;
+      break;
+    }
+  }
+  if (!changed) return text;
+  let out = text;
+  for (const [oldIdx] of indexMap) {
+    const token = `<ref_image_${oldIdx}>`;
+    if (out.includes(token)) {
+      out = out.split(token).join(`\u0000REF_${oldIdx}\u0000`);
+    }
+  }
+  for (const [oldIdx, newIdx] of indexMap) {
+    const placeholder = `\u0000REF_${oldIdx}\u0000`;
+    if (out.includes(placeholder)) {
+      out = out.split(placeholder).join(`<ref_image_${newIdx}>`);
+    }
+  }
+  return out;
+}
+
+function remapBBoxOrigins(bboxes: BBox[] | undefined, indexMap: ReadonlyMap<number, number>): BBox[] | undefined {
+  if (!Array.isArray(bboxes) || bboxes.length === 0) return bboxes;
+  let changed = false;
+  const out: BBox[] = [];
+  for (const box of bboxes) {
+    if (typeof box.from === 'string' && box.from.startsWith('ref_image_')) {
+      const oldIdx = Number.parseInt(box.from.slice('ref_image_'.length), 10);
+      if (Number.isInteger(oldIdx)) {
+        const mapped = indexMap.get(oldIdx);
+        if (mapped === undefined) {
+          changed = true;
+          continue;
+        }
+        if (mapped !== oldIdx) {
+          changed = true;
+          out.push({ ...box, from: `ref_image_${mapped}` });
+          continue;
+        }
+      }
+    }
+    out.push(box);
+  }
+  return changed ? (out.length > 0 ? out : undefined) : bboxes;
+}
+
+function buildRefSlotMap(oldIds: string[], newIds: string[]): Map<number, number> {
+  const newPos = new Map<string, number>();
+  newIds.forEach((id, idx) => newPos.set(id, idx));
+  const map = new Map<number, number>();
+  oldIds.forEach((id, oldIdx) => {
+    const mapped = newPos.get(id);
+    if (mapped !== undefined) map.set(oldIdx, mapped);
+  });
+  return map;
+}
+
+/**
+ * Pure structural sanitizer for per-shot reference bindings:
+ * - Strips invalid/missing asset IDs and deduplicates.
+ * - Sorts remaining IDs in canonical order (`character -> prop -> world -> style`) capped at `MAX_ASSETS` (6).
+ * - Honors 0-ref cutaways and Director-chosen asset subsets without injecting forced defaults.
+ * - Remaps `<ref_image_i>` and bbox provenance strictly when `bboxes` exist on the shot.
+ */
 export function enforceShotRefs(plan: Plan): void {
   const byId = new Map(plan.bible.assets.map((a) => [a.id, a]));
-  const worldAssets = plan.bible.assets.filter((a) => a.role === 'world');
-  const charAssets = plan.bible.assets.filter((a) => a.role === 'character');
-  const styleAssets = plan.bible.assets.filter((a) => a.role === 'style');
-  const leadCharAsset = charAssets[0] ?? null;
-  const maxActiveSlots = Math.min(MAX_ASSETS, 4);
 
   for (const sec of plan.sections) {
-    const secLoc = (sec.location || '').toLowerCase();
-    const matchedWorld =
-      (secLoc ? worldAssets.find((w) => secLoc.includes(w.label.toLowerCase())) : undefined) ??
-      worldAssets[0];
-
     for (const sh of sec.shots) {
       const seen = new Set<string>();
       const validIds: string[] = [];
@@ -1061,46 +1120,39 @@ export function enforceShotRefs(plan: Plan): void {
           validIds.push(id);
         }
       }
+
       if (sh.mode === 'text') {
-        sh.assetIds = validIds;
+        sh.assetIds = [];
         continue;
       }
 
-      const hasChar = validIds.some((id) => byId.get(id)?.role === 'character');
-      if (!hasChar && leadCharAsset) {
-        if (validIds.length >= maxActiveSlots) {
-          // Make room by dropping the lowest-priority non-world duplicate/style if full
-          const dropIdx = validIds.findIndex((id) => byId.get(id)?.role === 'style');
-          if (dropIdx >= 0) validIds.splice(dropIdx, 1);
-          else validIds.pop();
+      const sortedIds = validIds
+        .map((id, idx) => ({ id, idx, rank: roleRank(byId.get(id)?.role) }))
+        .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+        .map((entry) => entry.id)
+        .slice(0, MAX_ASSETS);
+
+      const hasStartBboxes = Array.isArray(sh.startFrameBboxes) && sh.startFrameBboxes.length > 0;
+      const hasEndBboxes = Array.isArray(sh.endFrameBboxes) && sh.endFrameBboxes.length > 0;
+
+      if ((hasStartBboxes || hasEndBboxes) && validIds.length > 0) {
+        const slotMap = buildRefSlotMap(validIds, sortedIds);
+        if (hasStartBboxes) {
+          if (sh.startFramePrompt) sh.startFramePrompt = remapRefTokens(sh.startFramePrompt, slotMap);
+          sh.startFrameBboxes = remapBBoxOrigins(sh.startFrameBboxes, slotMap);
         }
-        validIds.unshift(leadCharAsset.id);
-      }
-
-      const hasWorld = validIds.some((id) => byId.get(id)?.role === 'world');
-      if (!hasWorld && matchedWorld) {
-        if (validIds.length >= maxActiveSlots) {
-          const dropIdx = validIds.findIndex((id) => byId.get(id)?.role === 'style');
-          if (dropIdx >= 0) validIds.splice(dropIdx, 1);
-          else validIds.pop();
+        if (hasEndBboxes) {
+          if (sh.endFramePrompt) sh.endFramePrompt = remapRefTokens(sh.endFramePrompt, slotMap);
+          sh.endFrameBboxes = remapBBoxOrigins(sh.endFrameBboxes, slotMap);
         }
-        validIds.push(matchedWorld.id);
       }
 
-      for (const st of styleAssets) {
-        if (validIds.length >= maxActiveSlots) break;
-        if (!validIds.includes(st.id)) validIds.push(st.id);
-      }
-
-      // Canonical MSR slot ordering: character -> prop -> style -> world
-      const roleRank: Record<Asset['role'], number> = { character: 0, prop: 1, style: 2, world: 3 };
-      validIds.sort((a, b) => (roleRank[byId.get(a)!.role] ?? 9) - (roleRank[byId.get(b)!.role] ?? 9));
-      sh.assetIds = validIds.slice(0, maxActiveSlots);
+      sh.assetIds = sortedIds;
     }
   }
 }
 
-function applyShotFields(
+export function applyShotFields(
   target: Shot,
   item: Record<string, any>,
   validAssetIds: Set<string>
@@ -1132,13 +1184,29 @@ function applyShotFields(
   if (item.mode) target.mode = validMode(item.mode, target.mode);
   if (item.transition) target.transition = validTransition(item.transition, target.transition);
   if (item.accent) target.accent = validAccent(item.accent, target.accent);
+  const startPromptUpdated =
+    typeof item.startFramePrompt === 'string' &&
+    item.startFramePrompt.trim().length > 0 &&
+    item.startFramePrompt.trim() !== target.startFramePrompt;
   if (typeof item.startFramePrompt === 'string' && item.startFramePrompt.trim()) {
     target.startFramePrompt = item.startFramePrompt.trim();
-  } else if (promptChanged && target.prompt) {
-    target.startFramePrompt = target.prompt;
   }
+  if (Array.isArray(item.startFrameBboxes)) {
+    target.startFrameBboxes = item.startFrameBboxes.length > 0 ? (item.startFrameBboxes as BBox[]) : undefined;
+  } else if (startPromptUpdated) {
+    target.startFrameBboxes = undefined;
+  }
+  const endPromptUpdated =
+    typeof item.endFramePrompt === 'string' &&
+    item.endFramePrompt.trim().length > 0 &&
+    item.endFramePrompt.trim() !== target.endFramePrompt;
   if (typeof item.endFramePrompt === 'string' && item.endFramePrompt.trim()) {
     target.endFramePrompt = item.endFramePrompt.trim();
+  }
+  if (Array.isArray(item.endFrameBboxes)) {
+    target.endFrameBboxes = item.endFrameBboxes.length > 0 ? (item.endFrameBboxes as BBox[]) : undefined;
+  } else if (endPromptUpdated) {
+    target.endFrameBboxes = undefined;
   }
   if (Array.isArray(item.assetIds)) {
     target.assetIds = item.assetIds.filter((id: string) => validAssetIds.has(id)).slice(0, MAX_ASSETS);
