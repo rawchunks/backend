@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Asset } from './state.js';
 
 const SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'skills');
 
-type SkillName = 'cinematography' | 'physics' | 'references' | 'sketches';
+export type SkillName = 'flux' | 'video';
 
 export interface DirectorLimits {
   prompt: {
@@ -12,9 +13,6 @@ export interface DirectorLimits {
     targetMinWords: number;
     targetMaxWords: number;
     hardMaxWords: number;
-    minSentences: number;
-    maxSentences: number;
-    maxWordsPerSentence: number;
   };
   shot: {
     preferredMinSec: number;
@@ -26,12 +24,24 @@ export interface DirectorLimits {
     fps: number;
   };
   references: {
-    maxActiveSlots: number;
-    maxActiveCharacters: number;
-    requireCharacterOnAllShots: boolean;
-    requireWorldOnAllShots: boolean;
+    maxBibleAssets: number;
+    maxVideoGuides: number;
+    roleOrder: Asset['role'][];
+  };
+  klein: {
+    width1k: number;
+    height1k: number;
+    width2k: number;
+    height2k: number;
+    coverSize: number;
+    gridPx: number;
+    maxRefs: number;
+    bboxScale: number;
   };
 }
+
+const VALID_ROLES = new Set<Asset['role']>(['character', 'prop', 'world', 'style']);
+const DEFAULT_ROLE_ORDER: Asset['role'][] = ['character', 'prop', 'world', 'style'];
 
 const cache = new Map<string, string>();
 let limitsCache: DirectorLimits | null = null;
@@ -73,11 +83,14 @@ function numVal(sec: Record<string, string> | undefined, key: string, fallback: 
   return Number.isFinite(n) ? n : fallback;
 }
 
-function boolVal(sec: Record<string, string> | undefined, key: string, fallback: boolean): boolean {
-  const raw = sec?.[key]?.toLowerCase();
-  if (raw === 'true') return true;
-  if (raw === 'false') return false;
-  return fallback;
+function roleListVal(sec: Record<string, string> | undefined, key: string, fallback: Asset['role'][]): Asset['role'][] {
+  const raw = sec?.[key];
+  if (!raw) return [...fallback];
+  const roles = raw
+    .split(',')
+    .map((item) => item.trim() as Asset['role'])
+    .filter((role) => VALID_ROLES.has(role));
+  return roles.length === fallback.length ? roles : [...fallback];
 }
 
 export function getDirectorLimits(): DirectorLimits {
@@ -87,11 +100,8 @@ export function getDirectorLimits(): DirectorLimits {
     prompt: {
       minWords: numVal(parsed.prompt, 'min_words', 35),
       targetMinWords: numVal(parsed.prompt, 'target_min_words', 40),
-      targetMaxWords: numVal(parsed.prompt, 'target_max_words', 75),
-      hardMaxWords: numVal(parsed.prompt, 'hard_max_words', 105),
-      minSentences: numVal(parsed.prompt, 'min_sentences', 3),
-      maxSentences: numVal(parsed.prompt, 'max_sentences', 5),
-      maxWordsPerSentence: numVal(parsed.prompt, 'max_words_per_sentence', 18),
+      targetMaxWords: numVal(parsed.prompt, 'target_max_words', 85),
+      hardMaxWords: numVal(parsed.prompt, 'hard_max_words', 140),
     },
     shot: {
       preferredMinSec: numVal(parsed.shot, 'preferred_min_sec', 3.0),
@@ -103,37 +113,36 @@ export function getDirectorLimits(): DirectorLimits {
       fps: numVal(parsed.shot, 'fps', 24),
     },
     references: {
-      maxActiveSlots: numVal(parsed.references, 'max_active_slots', 4),
-      maxActiveCharacters: numVal(parsed.references, 'max_active_characters', 2),
-      requireCharacterOnAllShots: boolVal(parsed.references, 'require_character_on_all_shots', true),
-      requireWorldOnAllShots: boolVal(parsed.references, 'require_world_on_all_shots', true),
+      maxBibleAssets: numVal(parsed.references, 'max_bible_assets', 6),
+      maxVideoGuides: numVal(parsed.references, 'max_video_guides', 4),
+      roleOrder: roleListVal(parsed.references, 'role_order', DEFAULT_ROLE_ORDER),
+    },
+    klein: {
+      width1k: numVal(parsed.klein, 'width_1k', 1360),
+      height1k: numVal(parsed.klein, 'height_1k', 768),
+      width2k: numVal(parsed.klein, 'width_2k', 1920),
+      height2k: numVal(parsed.klein, 'height_2k', 1088),
+      coverSize: numVal(parsed.klein, 'cover_size', 1024),
+      gridPx: numVal(parsed.klein, 'grid_px', 16),
+      maxRefs: numVal(parsed.klein, 'max_refs', 6),
+      bboxScale: numVal(parsed.klein, 'bbox_scale', 1000),
     },
   };
   return limitsCache;
 }
 
-export function getWorldSkills(): string {
-  return [loadSkill('references'), loadSkill('sketches')].join('\n\n---\n\n');
+export function getFluxSkill(): string {
+  return loadSkill('flux');
+}
+
+export function getVideoSkill(): string {
+  return loadSkill('video');
 }
 
 export function getSectionSkills(): string {
-  return [
-    loadSkill('cinematography'),
-    loadSkill('physics'),
-    loadSkill('references'),
-    loadSkill('sketches'),
-  ].join('\n\n---\n\n');
+  return [loadSkill('flux'), loadSkill('video')].join('\n\n---\n\n');
 }
 
-export function getRevisionSkills(): string {
-  return [
-    loadSkill('cinematography'),
-    loadSkill('physics'),
-    loadSkill('references'),
-    loadSkill('sketches'),
-  ].join('\n\n---\n\n');
-}
-
-export function getRepairSkills(): string {
-  return [loadSkill('physics'), loadSkill('cinematography'), loadSkill('sketches')].join('\n\n---\n\n');
+export function getEditSkill(): string {
+  return loadSkill('flux');
 }

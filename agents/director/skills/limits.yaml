@@ -1,12 +1,9 @@
-# LTX-2.5 Director Physical & Prompting Constraints (Single Source of Truth)
+# Director Physical, LTX-2.5 & FLUX 3 Image Klein Constraints (Single Source of Truth)
 prompt:
   min_words: 35
   target_min_words: 40
-  target_max_words: 75
-  hard_max_words: 105
-  min_sentences: 3
-  max_sentences: 5
-  max_words_per_sentence: 18
+  target_max_words: 85
+  hard_max_words: 140
 
 shot:
   preferred_min_sec: 3.0
@@ -18,8 +15,16 @@ shot:
   fps: 24
 
 references:
-  max_active_slots: 4
-  max_active_characters: 2
-  require_character_on_all_shots: true
-  require_world_on_all_shots: true
-  slot_order: character, prop, style, world
+  max_bible_assets: 6
+  max_video_guides: 4
+  role_order: character, prop, world, style
+
+klein:
+  width_1k: 1360
+  height_1k: 768
+  width_2k: 1920
+  height_2k: 1088
+  cover_size: 1024
+  grid_px: 16
+  max_refs: 6
+  bbox_scale: 1000
