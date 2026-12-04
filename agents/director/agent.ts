@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { withJobLock } from '../../broker/valkey.js';
 import { deleteFromR2 } from '../../storage/r2.js';
 import {
   computeRenderSec,
@@ -13,29 +14,58 @@ import {
   editShotClip,
   formatUserError,
   desiredBurstForPlan,
+  prewarmRenderAssets,
   warmVideoFleet,
 } from './clips.js';
-import { createClient, generateAsset, generateFrame, readAssetBuffer } from './frames.js';
-import { getRepairSkills, getRevisionSkills, getSectionSkills, getWorldSkills } from './skills.js';
+import {
+  createClient,
+  generateAsset,
+  generateFrame,
+  generateSketchBatch,
+  ordinalRefLabel,
+  readAssetBuffer,
+  roleRank,
+  selectKleinRefs,
+  type FrameReference,
+} from './frames.js';
+import {
+  getFluxSkill,
+  getSectionSkills,
+  loadSkill,
+  type SkillName,
+} from './skills.js';
 import {
   allShots,
   CancelledError,
+  createCoalescedSaver,
+  deriveStage,
   findShot,
+  getWip,
   isAbortError,
   MAX_ASSETS,
+  MAX_CONCEPT_FREE_EDITS,
+  MAX_TAKES,
   pushTake,
   saveWip,
   withAbort,
   type Accent,
   type Asset,
+  type BBox,
+  type Board,
+  type Concept,
   type Continuity,
   type EditKind,
+  type Frame,
+  type Message,
   type Mode,
   type Plan,
+  type PlannedRef,
+  type Quality,
   type Review,
   type Score,
   type Section,
   type Shot,
+  type Take,
   type Track,
   type Transition,
   type Wip,
@@ -45,6 +75,175 @@ export const DIRECTOR_MODEL = 'gemini-4-hydrogen';
 const MAX_REACT_TURNS = 6;
 const MAX_VALIDATION_TURNS = 3;
 const SECTION_CONCURRENCY = 6;
+
+/**
+ * Short-duration state lock (~10ms) so concurrent writes never clobber fresh Valkey state.
+ */
+export async function mutateWip<T>(songId: string, fn: (wip: Wip | null) => Promise<T> | T): Promise<T> {
+  return withJobLock(`video:state:${songId}`, async () => {
+    const cur = await getWip(songId, { consistent: true });
+    return fn(cur);
+  });
+}
+
+function reviewRichness(review: Review | null | undefined): number {
+  if (!review) return 0;
+  if (review.gateBStatus === 'ok') return 3;
+  if (
+    typeof review.score === 'number' ||
+    typeof review.anatomyIntact === 'number' ||
+    typeof review.matchesReferences === 'number'
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+/**
+ * Prefer the richer QA review for the same take (e.g. Gate-B scorecard over Gate-A-only),
+ * ensuring late coalesced render saves never wipe background Gate-B scorecards.
+ */
+export function pickRicherReview(
+  existing: Review | null | undefined,
+  incoming: Review | null | undefined
+): Review | null {
+  if (!existing) return incoming ?? null;
+  if (!incoming) return existing;
+  return reviewRichness(existing) > reviewRichness(incoming) ? existing : incoming;
+}
+
+/**
+ * Merge shot takes monotonically by `take.id`, preserving richer QA (Gate-B over Gate-A) on existing takes
+ * and keeping the newest `MAX_TAKES` (3) takes chronologically so concurrent renders never overwrite prior cuts.
+ */
+export function mergeTakesById(existing: Take[] | undefined, incoming: Take[] | undefined): Take[] {
+  const byId = new Map<string, Take>();
+  for (const tk of Array.isArray(existing) ? existing : []) {
+    if (tk?.id) byId.set(tk.id, tk);
+  }
+  for (const tk of Array.isArray(incoming) ? incoming : []) {
+    if (!tk?.id) continue;
+    const prev = byId.get(tk.id);
+    byId.set(tk.id, prev ? { ...tk, qa: pickRicherReview(prev.qa, tk.qa) } : tk);
+  }
+  return [...byId.values()]
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    .slice(-MAX_TAKES);
+}
+
+export function mergeMessagesById(existing: Message[] | undefined, incoming: Message[] | undefined): Message[] {
+  const byId = new Map<string, Message>();
+  for (const m of Array.isArray(existing) ? existing : []) {
+    if (m?.id) byId.set(m.id, m);
+  }
+  for (const m of Array.isArray(incoming) ? incoming : []) {
+    if (m?.id) byId.set(m.id, m);
+  }
+  return [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+function mergeShotPreservingLiveMedia(dst: Shot, src: Shot): Shot {
+  const mergedTakes = mergeTakesById(dst.takes, src.takes);
+  const nextActiveTakeId = src.activeTakeId ?? dst.activeTakeId;
+  const sameActiveTake = !nextActiveTakeId || dst.activeTakeId === nextActiveTakeId;
+  const activeTakeQa = nextActiveTakeId ? mergedTakes.find((t) => t.id === nextActiveTakeId)?.qa : undefined;
+  return {
+    ...dst,
+    ...src,
+    startFrame: src.startFrame ?? dst.startFrame,
+    endFrame: src.endFrame ?? dst.endFrame,
+    clipUrl: src.clipUrl ?? dst.clipUrl,
+    clipKey: src.clipKey ?? dst.clipKey,
+    seed: src.seed ?? dst.seed,
+    qa:
+      activeTakeQa !== undefined
+        ? pickRicherReview(sameActiveTake ? dst.qa : null, activeTakeQa)
+        : sameActiveTake
+          ? pickRicherReview(dst.qa, src.qa)
+          : src.qa ?? null,
+    takes: mergedTakes.length > 0 ? mergedTakes : undefined,
+    activeTakeId: nextActiveTakeId,
+  };
+}
+
+/**
+ * Merge a Director turn's local `plan` mutations into the authoritative Valkey `latest` WIP
+ * without clobbering concurrent user reference uploads, takes, frames, clips, or active jobs.
+ */
+export function mergePlanIntoLatest(
+  latest: Wip,
+  local: Wip,
+  scope?: { sectionId?: string; shotId?: string; isFresh?: boolean }
+): void {
+  if (!local.plan) return;
+  const localPlan = local.plan;
+
+  if (!latest.plan) {
+    latest.plan = localPlan;
+    return;
+  }
+
+  const latestAssets = Array.isArray(latest.plan.bible.assets) ? latest.plan.bible.assets : [];
+  const localAssets = Array.isArray(localPlan.bible.assets) ? localPlan.bible.assets : [];
+  const seenAssetIds = new Set(localAssets.map((a) => a.id));
+  const mergedAssets: Asset[] = [...localAssets];
+  for (const a of latestAssets) {
+    if ((a.userProvided || a.source === 'uploaded') && !seenAssetIds.has(a.id) && mergedAssets.length < MAX_ASSETS) {
+      seenAssetIds.add(a.id);
+      mergedAssets.push(a);
+    }
+  }
+
+  latest.plan.bible = {
+    concept: localPlan.bible.concept || latest.plan.bible.concept,
+    look: localPlan.bible.look || latest.plan.bible.look,
+    palette: localPlan.bible.palette || latest.plan.bible.palette,
+    lens: localPlan.bible.lens || latest.plan.bible.lens,
+    lighting: localPlan.bible.lighting || latest.plan.bible.lighting,
+    motif: localPlan.bible.motif || latest.plan.bible.motif,
+    assets: mergedAssets,
+  };
+
+  if (scope?.shotId) {
+    const srcHit = findShot(localPlan, scope.shotId);
+    const dstHit = findShot(latest.plan, scope.shotId);
+    if (srcHit && dstHit) {
+      const idx = dstHit.section.shots.findIndex((s) => s.id === scope.shotId);
+      if (idx >= 0) {
+        dstHit.section.shots[idx] = mergeShotPreservingLiveMedia(dstHit.shot, srcHit.shot);
+      }
+    }
+    return;
+  }
+
+  if (scope?.sectionId) {
+    const srcSec = localPlan.sections.find((s) => s.id === scope.sectionId);
+    const dstSecIdx = latest.plan.sections.findIndex((s) => s.id === scope.sectionId);
+    if (srcSec && dstSecIdx >= 0) {
+      const existingById = new Map(latest.plan.sections[dstSecIdx].shots.map((s) => [s.id, s]));
+      latest.plan.sections[dstSecIdx] = {
+        ...srcSec,
+        shots: srcSec.shots.map((sh) => {
+          const prev = existingById.get(sh.id);
+          return prev ? mergeShotPreservingLiveMedia(prev, sh) : sh;
+        }),
+      };
+    }
+    return;
+  }
+
+  const existingShotsById = new Map<string, Shot>();
+  for (const sh of allShots(latest.plan)) {
+    existingShotsById.set(sh.id, sh);
+  }
+  latest.plan.sections = localPlan.sections.map((sec) => ({
+    ...sec,
+    shots: sec.shots.map((sh) => {
+      const prev = existingShotsById.get(sh.id);
+      return prev ? mergeShotPreservingLiveMedia(prev, sh) : sh;
+    }),
+  }));
+}
 const SKETCH_CONCURRENCY = 10;
 
 const WORLD_SYSTEM_INSTRUCTION = `You are a film director and visual architect collaborating with the artist inside Rawchunks.
