@@ -1134,6 +1134,55 @@ export class Service {
 
   private inFlightAutoStems = new Map<string, Promise<void>>();
 
+  private async readPendingStemRefreshes(songId: string, expectedMasterUrl?: string): Promise<StemRefresh[]> {
+    try {
+      const state = await getTaskContext<RefreshState>(stemRefreshKey(songId));
+      if (!state || !Array.isArray(state.tasks) || state.tasks.length === 0) return [];
+      if (Date.now() - state.startedAt > STEM_REFRESH_TTL_MS) return [];
+      if (expectedMasterUrl && canonicalAudioUrl(state.masterUrl) !== canonicalAudioUrl(expectedMasterUrl)) {
+        return [];
+      }
+      return state.tasks;
+    } catch {
+      return [];
+    }
+  }
+
+  private async clearStemRefreshTask(songId: string, taskId: string): Promise<void> {
+    try {
+      const current = await getTaskContext<RefreshState>(stemRefreshKey(songId));
+      if (!current?.tasks?.some((t) => t.taskId === taskId)) return;
+      await withJobLock(`stem-refresh:${songId}`, async () => {
+        const latest = await getTaskContext<RefreshState>(stemRefreshKey(songId));
+        if (!latest?.tasks?.length) return;
+        const remaining = latest.tasks.filter((t) => t.taskId !== taskId);
+        if (remaining.length === latest.tasks.length) return;
+        await setTaskContext(stemRefreshKey(songId), { ...latest, tasks: remaining }, { terminal: true });
+      });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  private async completeStemRefresh(songId: string, taskId: string, userAddress: string): Promise<void> {
+    try {
+      for (let attempt = 0; attempt < 90; attempt++) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const pending = await this.readPendingStemRefreshes(songId);
+        if (!pending.some((t) => t.taskId === taskId)) return;
+        const res = await this.finalizeEditResult({
+          taskId,
+          songId,
+          userAddress,
+          task: 'extract',
+        }).catch(() => null);
+        if (!res || res.status === 'ready' || res.status === 'error') break;
+      }
+    } finally {
+      await this.clearStemRefreshTask(songId, taskId);
+    }
+  }
+
   ensureSongStems(songId: string): void {
     if (process.env.VITEST || !songId) return;
     void this.awaitSongStems(songId);
