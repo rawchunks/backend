@@ -3163,3 +3163,490 @@ function collectConceptKeys(options: Concept[]): string[] {
   }
   return [...keys];
 }
+
+export async function proposeConcepts(opts: {
+  wip: Wip;
+  score: Score;
+  instruction?: string;
+  isFollowUp?: boolean;
+  emit: (event: AgentEvent) => void;
+  signal?: AbortSignal;
+}): Promise<{ wip: Wip; summary: string }> {
+  const { wip, score, instruction, isFollowUp = false, emit, signal } = opts;
+  if (signal?.aborted) throw new CancelledError();
+
+  const existingBoard = wip.concepts;
+  const previousKeys = existingBoard ? collectConceptKeys(existingBoard.options) : [];
+  const userAssets = collectUserProvidedAssets(wip);
+  const userAssetById = new Map(userAssets.map((a) => [a.id, a]));
+  const userMsgText =
+    instruction?.trim() ||
+    (isFollowUp
+      ? 'Propose 3 fresh, meaningfully different visual concepts for this song.'
+      : 'Propose 3 distinct visual styles and worlds for this music video.');
+
+  const boardMessages = [...(existingBoard?.messages ?? [])];
+  boardMessages.push({
+    id: `msg-${randomUUID().slice(0, 8)}`,
+    role: 'user',
+    text: userMsgText,
+    createdAt: Date.now(),
+  });
+
+  emit({
+    type: 'step',
+    stepId: 'concepts-design',
+    status: 'running',
+    label: 'Designing 3 visual concepts',
+    detail: score.synthetic
+      ? `${score.sections.length} sections`
+      : `${score.bpm} BPM · ${score.sections.length} sections`,
+  });
+
+  const inputBlocks: Array<Record<string, unknown>> = [];
+  const userBlocks = await Promise.all(
+    userAssets.map(async (a) => ({ asset: a, block: await buildInlineImageBlock(a.url, 'medium') }))
+  );
+  for (const { asset: a, block } of userBlocks) {
+    if (block) {
+      inputBlocks.push({
+        type: 'text',
+        text: `User-provided reference (id=${a.id}, label="${a.label}", role=${a.role}${a.prompt ? `, prompt="${a.prompt.slice(0, 220)}"` : ''}):\n`,
+      });
+      inputBlocks.push(block);
+    }
+  }
+  const previousSummary =
+    isFollowUp && existingBoard?.options.length
+      ? `\nPREVIOUS CONCEPTS TO EVOLVE OR REPLACE:\n${existingBoard.options
+          .map((c, i) => `${i + 1}. ${c.title}: ${c.tagline} (${c.bible.look}; ${c.bible.palette})`)
+          .join('\n')}\n`
+      : '';
+
+  inputBlocks.push({
+    type: 'text',
+    text: `SONG OVERVIEW:\n${serializeWorldOverview(score, userAssets)}${previousSummary}\nARTIST DIRECTION:\n${userMsgText}\n\nCall propose_concepts with 3 orthogonal concepts now.`,
+  });
+
+  const expectedSectionIds = score.sections.map((s) => s.id);
+  let rawOptions: any[] | null = null;
+  let directorSummary = 'Here are 3 distinct visual concepts to choose from.';
+  let prevId: string | undefined;
+  let nextInput: unknown = inputBlocks;
+
+  for (let turn = 0; turn < MAX_VALIDATION_TURNS; turn++) {
+    if (signal?.aborted) throw new CancelledError();
+    const payload: Record<string, unknown> = {
+      model: DIRECTOR_MODEL,
+      system_instruction: CONCEPTS_SYSTEM_INSTRUCTION,
+      tools: PROPOSE_CONCEPTS_TOOLS,
+      input: nextInput,
+      generation_config: {
+        thinking_level: 'low',
+        thinking_summaries: 'auto',
+        tool_choice: { allowed_tools: { mode: 'any', tools: ['propose_concepts'] } },
+      },
+    };
+    if (prevId) payload.previous_interaction_id = prevId;
+
+    const res = await streamInteraction(payload, (thought) => emit({ type: 'thought', text: thought }), signal);
+    if (signal?.aborted) throw new CancelledError();
+    if (res.id) prevId = res.id;
+
+    const call = res.calls.find((c) => c.name === 'propose_concepts');
+    if (!call) {
+      nextInput = 'Call propose_concepts with exactly 3 orthogonal concepts, planned references (up to 6 total including useExistingAssetIds), openingPrompt, and sectionArcs.';
+      continue;
+    }
+
+    const args = call.arguments ?? {};
+    const cands = Array.isArray(args.options) ? args.options : [];
+    const errors: string[] = [];
+    if (cands.length !== 3) {
+      errors.push(`Expected exactly 3 concepts, got ${cands.length}.`);
+    }
+    cands.forEach((cand: any, idx: number) => {
+      for (const f of ['title', 'tagline', 'concept', 'look', 'palette', 'lens', 'lighting', 'motif', 'openingPrompt'] as const) {
+        if (typeof cand?.[f] !== 'string' || !cand[f].trim()) {
+          errors.push(`Concept ${idx + 1} missing "${f}".`);
+        }
+      }
+      const rawUseIds: string[] = Array.isArray(cand?.useExistingAssetIds)
+        ? [...new Set<string>(cand.useExistingAssetIds.map((id: unknown) => String(id).trim()).filter(Boolean))]
+        : userAssets.map((a) => a.id);
+      const unknownUseIds = rawUseIds.filter((id) => !userAssetById.has(id));
+      if (unknownUseIds.length > 0) {
+        errors.push(
+          `Concept ${idx + 1} cited unknown useExistingAssetIds [${unknownUseIds.join(', ')}]. Valid: [${userAssets.map((a) => a.id).join(', ')}].`
+        );
+      }
+      const refs = Array.isArray(cand?.references) ? cand.references : [];
+      if (refs.some((r: any) => !r?.label || !r?.prompt)) {
+        errors.push(`Concept ${idx + 1} references must each include non-empty label and prompt.`);
+      }
+      if (rawUseIds.length + refs.length > MAX_ASSETS) {
+        errors.push(`Concept ${idx + 1} exceeds ${MAX_ASSETS} total reference slots (${rawUseIds.length} existing + ${refs.length} new).`);
+      }
+      const arcs = Array.isArray(cand?.sectionArcs) ? cand.sectionArcs : [];
+      const seen = new Set(arcs.map((a: any) => String(a?.sectionId || '')));
+      const missing = expectedSectionIds.filter((id) => !seen.has(id));
+      if (missing.length > 0) {
+        errors.push(`Concept ${idx + 1} missing sectionArcs for [${missing.join(', ')}].`);
+      }
+    });
+
+    if (errors.length === 0) {
+      rawOptions = cands;
+      if (typeof args.summary === 'string' && args.summary.trim()) {
+        directorSummary = args.summary.trim();
+      }
+      break;
+    }
+
+    nextInput = [
+      {
+        type: 'function_result',
+        name: 'propose_concepts',
+        call_id: call.id,
+        is_error: true,
+        result: [{ type: 'text', text: JSON.stringify({ ok: false, errors }) }],
+      },
+    ];
+  }
+
+  if (!rawOptions) {
+    throw new Error('Director could not produce 3 complete visual concepts');
+  }
+
+  emit({
+    type: 'step',
+    stepId: 'concepts-design',
+    status: 'done',
+    label: 'Designed 3 visual concepts',
+    detail: rawOptions.map((c: any) => String(c.title).trim()).join(' · '),
+  });
+
+  const usedUserAssetsByConcept: Asset[][] = [];
+  const refSpecs: Array<{
+    id: string;
+    conceptIdx: number;
+    refIdx: number;
+    label: string;
+    role: Asset['role'];
+    prompt: string;
+  }> = [];
+
+  const concepts: Concept[] = rawOptions.map((cand: any, idx: number) => {
+    const rawUseIds: string[] = Array.isArray(cand.useExistingAssetIds)
+      ? [...new Set<string>(cand.useExistingAssetIds.map((id: unknown) => String(id).trim()).filter((id: string) => userAssetById.has(id)))]
+      : userAssets.map((a) => a.id);
+    const usedUserAssets = rawUseIds.map((id) => userAssetById.get(id)!).filter(Boolean);
+    usedUserAssetsByConcept[idx] = usedUserAssets;
+
+    const remainingTotal = Math.max(0, MAX_ASSETS - usedUserAssets.length);
+    const allNewRefs: PlannedRef[] = (Array.isArray(cand.references) ? cand.references : [])
+      .filter((r: any) => r?.label && r?.prompt)
+      .slice(0, remainingTotal)
+      .map((r: any) => ({
+        label: String(r.label).trim(),
+        role: normalizeRole(r.role),
+        prompt: String(r.prompt).trim(),
+      }));
+
+    // Option A preview painting: paint at most 2 new preview references per concept at 2K;
+    // keep any remaining planned references (slots 3..6) to paint upon concept approval.
+    const previewLimit = Math.min(2, remainingTotal);
+    const previewRefs = allNewRefs.slice(0, previewLimit);
+    const plannedRefs = allNewRefs.slice(previewLimit);
+
+    previewRefs.forEach((ref, refIdx) => {
+      refSpecs.push({
+        id: `cref-${idx}-${refIdx}`,
+        conceptIdx: idx,
+        refIdx,
+        label: ref.label,
+        role: ref.role,
+        prompt: ref.prompt,
+      });
+    });
+
+    return {
+      id: `concept-${idx + 1}-${randomUUID().slice(0, 6)}`,
+      title: String(cand.title).trim(),
+      tagline: String(cand.tagline).trim(),
+      bible: {
+        concept: String(cand.concept).trim(),
+        look: String(cand.look).trim(),
+        palette: String(cand.palette).trim(),
+        lens: String(cand.lens).trim(),
+        lighting: String(cand.lighting).trim(),
+        motif: String(cand.motif).trim(),
+      },
+      sectionArcs: (cand.sectionArcs as any[])
+        .filter((a) => a?.sectionId && a?.arc)
+        .map((a) => ({
+          sectionId: String(a.sectionId),
+          arc: String(a.arc).trim(),
+          location: typeof a.location === 'string' && a.location.trim() ? a.location.trim() : undefined,
+        })),
+      assets: [...usedUserAssets],
+      ...(plannedRefs.length > 0 ? { plannedRefs } : {}),
+      ...(rawUseIds.length > 0 ? { useExistingAssetIds: rawUseIds } : {}),
+      openingPrompt: String(cand.openingPrompt).trim(),
+      ...(Array.isArray(cand.openingBboxes) && cand.openingBboxes.length > 0
+        ? { openingBboxes: cand.openingBboxes as BBox[] }
+        : {}),
+      openingFrame: null,
+    };
+  });
+
+  if (refSpecs.length > 0) {
+    emit({
+      type: 'step',
+      stepId: 'concepts-refs',
+      status: 'running',
+      label: `Painting ${refSpecs.length} concept references`,
+      detail: `0 / ${refSpecs.length}`,
+    });
+  }
+
+  // 1. Paint all concept preview references in ONE fleet-parallel /sketch-batch call
+  let refsDone = 0;
+  const assetsByConcept: Asset[][] = [[], [], []];
+  const refSpecById = new Map(refSpecs.map((s) => [s.id, s]));
+  const onRefReady = (spec: (typeof refSpecs)[number], asset: Asset) => {
+    assetsByConcept[spec.conceptIdx][spec.refIdx] = asset;
+    refsDone += 1;
+    emit({
+      type: 'step',
+      stepId: 'concepts-refs',
+      status: refsDone >= refSpecs.length ? 'done' : 'running',
+      label:
+        refsDone >= refSpecs.length
+          ? `Painted ${refsDone} concept references`
+          : `Painting concept references (${refsDone} / ${refSpecs.length})`,
+      detail: `${refsDone} / ${refSpecs.length}`,
+    });
+  };
+
+  if (refSpecs.length > 0) {
+    const batchRes = await generateSketchBatch({
+      songId: wip.songId,
+      folder: 'assets',
+      items: refSpecs.map((spec) => ({
+        id: spec.id,
+        prompt: spec.prompt,
+        imageSize: '2K' as const,
+        mode: 'compose' as const,
+      })),
+      signal,
+      onItem: (id, frame) => {
+        const spec = refSpecById.get(id);
+        if (!spec || signal?.aborted) return;
+        onRefReady(spec, {
+          id: `asset-${randomUUID().slice(0, 8)}`,
+          label: spec.label,
+          role: spec.role,
+          url: frame.url,
+          key: frame.key,
+          prompt: frame.prompt,
+          source: 'generated',
+        });
+      },
+    });
+    if (signal?.aborted) throw new CancelledError();
+
+    const missedRefs = refSpecs.filter((spec) => !batchRes.frames.has(spec.id));
+    if (missedRefs.length > 0) {
+      await runPool(
+        missedRefs,
+        Math.min(4, missedRefs.length),
+        async (spec) => {
+          if (signal?.aborted) throw new CancelledError();
+          const generated = await generateAsset({
+            songId: wip.songId,
+            label: spec.label,
+            role: spec.role,
+            prompt: spec.prompt,
+            imageSize: '2K',
+            mode: 'compose',
+            signal,
+          });
+          if (signal?.aborted) throw new CancelledError();
+          onRefReady(spec, generated);
+        },
+        signal
+      );
+    }
+  }
+
+  // Finalize canonical reference lists for all 3 concepts before batch-framing Shot-1 openers
+  const openerSpecs: Array<{
+    id: string;
+    conceptIdx: number;
+    prompt: string;
+    references: FrameReference[];
+    bboxes?: BBox[];
+  }> = [];
+
+  for (let i = 0; i < concepts.length; i++) {
+    const c = concepts[i];
+    const usedUserAssets = usedUserAssetsByConcept[i] ?? [];
+    const painted = assetsByConcept[i].filter(Boolean);
+    const seenIds = new Set<string>();
+    const combined: Asset[] = [];
+    for (const a of [...usedUserAssets, ...painted]) {
+      if (!seenIds.has(a.id)) {
+        seenIds.add(a.id);
+        combined.push(a);
+      }
+    }
+    c.assets = sortAssetsCanonical(combined).slice(0, MAX_ASSETS);
+    const refs = selectKleinRefs(
+      c.assets.map((a) => ({
+        id: a.id,
+        url: a.url,
+        label: a.label,
+        role: a.role,
+        description: a.prompt,
+      }))
+    );
+    const hasBboxes = Array.isArray(c.openingBboxes) && c.openingBboxes.length > 0;
+    openerSpecs.push({
+      id: `opener-${i}`,
+      conceptIdx: i,
+      prompt: c.openingPrompt,
+      references: refs,
+      bboxes: hasBboxes ? c.openingBboxes : undefined,
+    });
+  }
+
+  // 2. Batch all 3 Shot-1 opening scenes in ONE fleet-parallel /sketch-batch call
+  emit({
+    type: 'step',
+    stepId: 'concepts-openers',
+    status: 'running',
+    label: 'Framing Shot 1 for each concept',
+    detail: `0 / ${concepts.length}`,
+  });
+
+  let openersDone = 0;
+  const openerSpecById = new Map(openerSpecs.map((s) => [s.id, s]));
+  const onOpenerReady = (spec: (typeof openerSpecs)[number], frame: Frame) => {
+    const c = concepts[spec.conceptIdx];
+    frame.assetIds = spec.references.map((r) => r.id!).filter(Boolean).sort();
+    frame.promptHash = createHash('sha256').update(c.openingPrompt).digest('hex').slice(0, 16);
+    c.openingFrame = frame;
+    openersDone += 1;
+    emit({
+      type: 'step',
+      stepId: 'concepts-openers',
+      status: openersDone >= concepts.length ? 'done' : 'running',
+      label:
+        openersDone >= concepts.length
+          ? 'Framed all 3 opening scenes'
+          : `Framing Shot 1 (${openersDone} / ${concepts.length})`,
+      detail: `${openersDone} / ${concepts.length}`,
+    });
+  };
+
+  const openerBatch = await generateSketchBatch({
+    songId: wip.songId,
+    folder: 'frames',
+    items: openerSpecs.map((spec) => ({
+      id: spec.id,
+      prompt: spec.prompt,
+      references: spec.references.length > 0 ? spec.references : undefined,
+      imageSize: '1K' as const,
+      mode: 'compose' as const,
+      bboxes: spec.bboxes,
+    })),
+    signal,
+    onItem: (id, frame) => {
+      const spec = openerSpecById.get(id);
+      if (!spec || signal?.aborted) return;
+      onOpenerReady(spec, frame);
+    },
+  });
+  if (signal?.aborted) throw new CancelledError();
+
+  const missedOpeners = openerSpecs.filter((spec) => !openerBatch.frames.has(spec.id));
+  if (missedOpeners.length > 0) {
+    const sharedUploadCache = new Map<string, Promise<{ buffer: Buffer; mimeType: string }>>();
+    await runPool(
+      missedOpeners,
+      Math.min(3, missedOpeners.length),
+      async (spec) => {
+        if (signal?.aborted) throw new CancelledError();
+        const frame = await generateFrame({
+          songId: wip.songId,
+          prompt: spec.prompt,
+          references: spec.references.length > 0 ? spec.references : undefined,
+          imageSize: '1K',
+          folder: 'frames',
+          mode: 'compose',
+          bboxes: spec.bboxes,
+          refCache: sharedUploadCache,
+          signal,
+        });
+        if (signal?.aborted) throw new CancelledError();
+        onOpenerReady(spec, frame);
+      },
+      signal
+    );
+  }
+
+  const cleanSummary = directorSummary.replaceAll('**', '').replaceAll('`', '');
+  boardMessages.push({
+    id: `msg-${randomUUID().slice(0, 8)}`,
+    role: 'director',
+    text: cleanSummary,
+    createdAt: Date.now(),
+  });
+
+  const nextConceptsBoard: Board = {
+    options: concepts,
+    selectedId: concepts[0].id,
+    approvedId: undefined,
+    editsUsed: isFollowUp ? (existingBoard?.editsUsed ?? 0) + 1 : 0,
+    maxFreeEdits: existingBoard?.maxFreeEdits ?? MAX_CONCEPT_FREE_EDITS,
+    messages: boardMessages,
+  };
+  wip.concepts = nextConceptsBoard;
+  wip.stage = 'concepts';
+  wip.error = null;
+
+  const saved = await mutateWip(wip.songId, async (existing) => {
+    const latest = existing ?? wip;
+    latest.concepts = {
+      ...nextConceptsBoard,
+      messages: mergeMessagesById(latest.concepts?.messages, nextConceptsBoard.messages),
+    };
+    latest.error = null;
+    latest.stage = deriveStage(latest);
+    return saveWip(latest);
+  });
+  wip.rev = saved.rev;
+  wip.jobs = saved.jobs;
+  wip.stage = saved.stage;
+
+  // Clean up replaced unapproved concept R2 objects (never delete user assets or active plan assets)
+  const keepKeys = new Set(collectConceptKeys(concepts));
+  for (const u of collectUserProvidedAssets(saved)) if (u.key) keepKeys.add(u.key);
+  for (const u of userAssets) if (u.key) keepKeys.add(u.key);
+  if (saved.plan) {
+    for (const a of saved.plan.bible.assets) if (a.key) keepKeys.add(a.key);
+    for (const sh of allShots(saved.plan)) {
+      if (sh.startFrame?.key) keepKeys.add(sh.startFrame.key);
+    }
+  }
+  for (const key of previousKeys) {
+    if (!keepKeys.has(key)) {
+      void deleteFromR2('versions', key).catch(() => {});
+    }
+  }
+
+  emit({ type: 'wip', wip: saved });
+  emit({ type: 'done', summary: cleanSummary, wip: saved });
+  return { wip: saved, summary: cleanSummary };
+}
