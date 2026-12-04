@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import { PassThrough } from 'node:stream';
-import { requireSessionPayment, PRICING } from '../../broker/payment.js';
+import { deferPayment, finalizePayment, requireSessionPayment, PRICING } from '../../broker/payment.js';
 import { readUser } from '../../databases/users.js';
-import { generateCoverArt } from '../../generation/router.js';
+import { type Cover, coverSchema, generateCoverArt, resolveCoverContext } from '../../generation/cover.js';
 import { LYRICS_CANVAS_TAGS, LYRICS_SYSTEM_PROMPT } from './lyrics.js';
 import {
   GENRE_TAGS_LIBRARY,
@@ -29,7 +29,6 @@ import {
   runVibeAgentStream,
   streamSongLyrics,
   translateImageToSongPrompt,
-  type VibeStreamEvent,
 } from './service.js';
 
 export async function vibeRouter(fastify: FastifyInstance) {
@@ -47,38 +46,68 @@ export async function vibeRouter(fastify: FastifyInstance) {
       audio?: string;
       modelVariant?: 'turbo' | 'sft';
     };
-  }>('/', { preHandler: [requireSessionPayment(PRICING.vibe)] }, async (request, reply) => {
+  }>('/', {
+    preHandler: [
+      async (request, reply) => {
+        const prompt = request.body?.prompt?.trim() || '';
+        const image = request.body?.image?.trim() || '';
+        const audio = request.body?.audio?.trim() || '';
+        if (prompt.length < 2 && !image && !audio) {
+          return reply
+            .code(400)
+            .send({ error: 'Provide a text prompt (min 2 chars), attach an image, or record a voice/hum clip' });
+        }
+      },
+      requireSessionPayment(PRICING.vibe),
+    ],
+  }, async (request, reply) => {
     const prompt = request.body?.prompt?.trim() || '';
     const image = request.body?.image?.trim() || '';
     const audio = request.body?.audio?.trim() || '';
-    if (prompt.length < 2 && !image && !audio) {
-      return reply
-        .code(400)
-        .send({ error: 'Provide a text prompt (min 2 chars), attach an image, or record a voice/hum clip' });
-    }
 
+    deferPayment(request);
     const stream = new PassThrough();
-    const emit = (event: VibeStreamEvent) => {
+    const writeEvent = (event: Record<string, unknown>) => {
       if (!stream.destroyed) {
         stream.write(`${JSON.stringify(event)}\n`);
       }
     };
 
     void (async () => {
+      let emittedFields = 0;
+      let succeeded = false;
+      let errorMessage: string | null = null;
       try {
         await runVibeAgentStream({
           userPrompt: prompt,
           image: image || undefined,
           audio: audio || undefined,
-          emit,
+          emit: (event) => {
+            if (event.type === 'field') emittedFields += 1;
+            writeEvent(event as unknown as Record<string, unknown>);
+          },
         });
+        succeeded = emittedFields > 0;
+        if (!succeeded) {
+          errorMessage = 'Songwriter agent did not populate song details';
+          writeEvent({ type: 'error', message: errorMessage });
+        }
       } catch (err: any) {
         request.log.error(err, '[VibeRouter] Agent stream failed');
-        emit({ type: 'error', message: err?.message || 'Songwriter agent failed' });
+        errorMessage = err?.message || 'Songwriter agent failed';
+        writeEvent({ type: 'error', message: errorMessage });
       } finally {
         if (!stream.destroyed) {
           stream.end();
         }
+        // Settle or abort in the background so one-shot Vibe never blocks the client stream
+        void finalizePayment(
+          request,
+          succeeded,
+          errorMessage ? { reason: errorMessage } : undefined,
+        ).catch((err) => {
+          request.log.warn(err, '[VibeRouter] Background payment finalization failed');
+        });
       }
     })();
 
@@ -267,24 +296,17 @@ export async function vibeRouter(fastify: FastifyInstance) {
     };
   });
 
-  fastify.post<{
-    Body: {
-      prompt?: string;
-      title?: string;
-      style?: string;
-    };
-  }>('/cover', async (request, reply) => {
+  fastify.post<{ Body: Cover }>('/cover', async (request, reply) => {
     try {
       readUser(request);
-      const url = await generateCoverArt({
-        prompt: request.body?.prompt,
-        title: request.body?.title,
-        style: request.body?.style,
-      });
+      const parsed = coverSchema.parse(request.body);
+      const context = await resolveCoverContext(parsed, request);
+      const url = await generateCoverArt(context);
       return { url, status: 'ready' };
     } catch (err: any) {
       request.log.error(err, '[VibeRouter] Cover art generation failed');
-      return reply.code(502).send({ error: err?.message || 'Failed to generate cover art' });
+      const status = err?.name === 'ZodError' ? 400 : err?.statusCode || 502;
+      return reply.code(status).send({ error: err?.message || 'Failed to generate cover art' });
     }
   });
 }
