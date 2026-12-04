@@ -1524,8 +1524,9 @@ async function runPool<T>(
 }
 
 /**
- * Parallel Nano Banana 2.1 storyboard sketcher for any list of target shots.
- * Uses strictly `shot.assetIds` bound on the shot (100% deterministic with LTX render envelope).
+ * Fleet-parallel batched FLUX 3 Image Klein storyboard sketcher (`POST /sketch-batch`).
+ * Sends shared Bible references ONCE in `shared_refs`, streams each completed JPEG back
+ * live as it finishes across Burst GPUs, and retries any failed shots once cleanly.
  */
 export async function sketchShotsBatch(opts: {
   wip: Wip;
@@ -1539,92 +1540,124 @@ export async function sketchShotsBatch(opts: {
   if (!wip.plan || shots.length === 0) return { sketched: 0, failed: 0 };
   const plan = wip.plan;
 
+  const shotById = new Map<string, Shot>();
+  const promptBaseById = new Map<string, string>();
   let doneCount = 0;
   let sketched = 0;
   let failed = 0;
 
-  await runPool(
-    shots,
-    SKETCH_CONCURRENCY,
-    async (shot) => {
-      if (signal?.aborted) throw new CancelledError();
-      const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
-      if (!promptBase) {
-        doneCount += 1;
-        return;
-      }
+  const buildBatchItem = (shot: Shot) => {
+    const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
+    if (!promptBase) return null;
+    shotById.set(shot.id, shot);
+    promptBaseById.set(shot.id, promptBase);
 
-      const refs = plan.bible.assets
-        .filter((a) => shot.assetIds.includes(a.id))
-        .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
+    const refs: FrameReference[] =
+      shot.mode === 'text'
+        ? []
+        : selectKleinRefs(
+            plan.bible.assets
+              .filter((a) => shot.assetIds.includes(a.id))
+              .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }))
+          );
 
-      // Open-mouth mid-phrase framing for lip-sync shots so I2V/A2V never begins from sealed lips
-      const lipSyncPoseCue = shot.lipSync
-        ? ' Frame the vocalist mid-phrase with lips slightly parted in natural live singing expression and clear unobstructed face visibility.'
-        : '';
+    return {
+      id: shot.id,
+      prompt: promptBase,
+      references: refs,
+      imageSize: '1K' as const,
+      mode: 'compose' as const,
+      bboxes: shot.startFrameBboxes,
+    };
+  };
 
-      let frame: Awaited<ReturnType<typeof generateFrame>> | null = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (signal?.aborted) throw new CancelledError();
-        try {
-          frame = await generateFrame({
-            songId: wip.songId,
-            prompt: `${promptBase}.${lipSyncPoseCue} ${plan.bible.look} ${plan.bible.palette}`.trim(),
-            references: refs,
-            imageSize: '1K',
-            thinking: refs.length > 0 ? 'medium' : 'minimal',
-            folder: 'frames',
-            signal,
-          });
-          break;
-        } catch (err) {
-          if (isAbortError(err) || signal?.aborted) throw new CancelledError();
-          if (attempt === 0) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
-          }
-        }
-      }
+  const batchItems = shots
+    .map((sh) => buildBatchItem(sh))
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  doneCount += shots.length - batchItems.length;
+  if (batchItems.length === 0) return { sketched: 0, failed: 0 };
 
-      if (!frame) {
+  const handleSuccess = async (shotId: string, frame: Frame) => {
+    if (signal?.aborted) throw new CancelledError();
+    const shot = shotById.get(shotId);
+    if (!shot) return;
+    const promptBase = promptBaseById.get(shotId) || shot.prompt;
+    frame.assetIds = [...shot.assetIds].sort();
+    frame.promptHash = promptHash16(promptBase);
+    shot.startFrame = frame;
+    shot.startFramePrompt = promptBase;
+    sketched += 1;
+    doneCount += 1;
+    const latestWip = onShotSketched ? (await onShotSketched(shot)) ?? wip : (await persist(), wip);
+    emit({
+      type: 'sketch',
+      shotId: shot.id,
+      sectionId: shot.sectionId,
+      url: frame.url,
+      doneCount,
+      totalCount: shots.length,
+      wip: latestWip,
+    });
+  };
+
+  const firstPass = await generateSketchBatch({
+    songId: wip.songId,
+    items: batchItems,
+    folder: 'frames',
+    signal,
+    onItem: handleSuccess,
+  });
+
+  const retryItems = batchItems.filter((item) => !firstPass.frames.has(item.id));
+  if (retryItems.length > 0 && !signal?.aborted) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (signal?.aborted) throw new CancelledError();
+    const secondPass = await generateSketchBatch({
+      songId: wip.songId,
+      items: retryItems,
+      folder: 'frames',
+      signal,
+      onItem: handleSuccess,
+    }).catch(() => ({ frames: new Map<string, Frame>(), failed: new Map<string, string>() }));
+
+    for (const item of retryItems) {
+      if (!secondPass.frames.has(item.id)) {
         failed += 1;
         doneCount += 1;
-        return;
       }
-
-      if (signal?.aborted) throw new CancelledError();
-      frame.assetIds = [...shot.assetIds].sort();
-      frame.promptHash = promptHash16(promptBase);
-      shot.startFrame = frame;
-      shot.startFramePrompt = promptBase;
-      sketched += 1;
-      doneCount += 1;
-      const latestWip = onShotSketched ? (await onShotSketched(shot)) ?? wip : (await persist(), wip);
-      emit({
-        type: 'sketch',
-        shotId: shot.id,
-        sectionId: shot.sectionId,
-        url: frame.url,
-        doneCount,
-        totalCount: shots.length,
-        wip: latestWip,
-      });
-    },
-    signal
-  );
+    }
+  }
 
   return { sketched, failed };
 }
 
 /**
- * Replace a shared reference sheet in-place via Nano Banana 2.1 and clear stale sketches derived from it.
+ * Edit (`edit: true`, image-to-image preserving base identity/layout via `mode: 'edit'`) or
+ * freshly regenerate (`edit: false`, `mode: 'compose'`) a shared Bible reference plate at 2K,
+ * preserving `userProvided` & `source` flags and clearing stale draft sketches derived from it.
  */
 async function replaceSharedReferenceInPlace(opts: {
   wip: Wip;
   assetId: string;
   prompt: string;
+  edit?: boolean;
+  imageSize?: '1K' | '2K';
+  bboxes?: BBox[];
   signal?: AbortSignal;
-}): Promise<{ ok: true; assetId: string; label: string; url: string; invalidatedShots: number } | { ok: false; error: string }> {
-  const { wip, assetId, prompt, signal } = opts;
+}): Promise<
+  | {
+      ok: true;
+      assetId: string;
+      label: string;
+      url: string;
+      mode: 'compose' | 'edit';
+      invalidatedShots: number;
+      invalidatedShotIds: string[];
+      affectedRenderedShotIds: string[];
+    }
+  | { ok: false; error: string }
+> {
+  const { wip, assetId, prompt, edit = false, imageSize = '2K', bboxes, signal } = opts;
   if (!wip.plan) return { ok: false, error: 'No active plan' };
   const existing = wip.plan.bible.assets.find((a) => a.id === assetId);
   if (!existing) {
@@ -1636,45 +1669,83 @@ async function replaceSharedReferenceInPlace(opts: {
   const cleanPrompt = prompt.trim();
   if (!cleanPrompt) return { ok: false, error: 'Prompt is required to replace reference' };
 
+  const isEdit = Boolean(edit && existing.url);
   const edited = await generateFrame({
     songId: wip.songId,
-    prompt: `${cleanPrompt}. ${wip.plan.bible.look} ${wip.plan.bible.palette}`.trim(),
-    imageSize: '1K',
-    thinking: 'medium',
+    prompt: cleanPrompt,
+    references: isEdit
+      ? [{ id: existing.id, url: existing.url, label: existing.label, role: existing.role, description: existing.prompt }]
+      : undefined,
+    imageSize,
     folder: 'assets',
+    mode: isEdit ? 'edit' : 'compose',
+    pinFirst: isEdit,
+    bboxes,
     signal,
   });
 
-  if (existing.key) {
-    void deleteFromR2('versions', existing.key).catch(() => { });
-  }
+  const oldKey = existing.key;
   existing.url = edited.url;
   existing.key = edited.key;
   existing.prompt = cleanPrompt;
-  existing.interactionId = edited.interactionId;
-  existing.source = 'generated';
-
-  let invalidatedShots = 0;
-  for (const sh of allShots(wip.plan)) {
-    if (sh.assetIds.includes(assetId) && sh.status !== 'ready' && sh.startFrame) {
-      if (sh.startFrame.key) void deleteFromR2('versions', sh.startFrame.key).catch(() => { });
-      sh.startFrame = null;
-      invalidatedShots += 1;
+  if (wip.concepts?.options?.length) {
+    for (const opt of wip.concepts.options) {
+      for (const ca of opt.assets) {
+        if (ca.id === assetId) {
+          ca.url = existing.url;
+          ca.key = existing.key;
+          ca.prompt = existing.prompt;
+        }
+      }
+    }
+  }
+  if (oldKey && oldKey !== edited.key) {
+    const stillReferenced =
+      wip.plan.bible.assets.some((a) => a.key === oldKey) ||
+      Boolean(wip.concepts?.options?.some((opt) => opt.assets.some((a) => a.key === oldKey)));
+    if (!stillReferenced) {
+      void deleteFromR2('versions', oldKey).catch(() => {});
     }
   }
 
-  return { ok: true, assetId: existing.id, label: existing.label, url: existing.url, invalidatedShots };
+  const invalidatedShotIds: string[] = [];
+  const affectedRenderedShotIds: string[] = [];
+  for (const sh of allShots(wip.plan)) {
+    if (!sh.assetIds.includes(assetId)) continue;
+    if (sh.status === 'ready') {
+      affectedRenderedShotIds.push(sh.id);
+      continue;
+    }
+    if (sh.startFrame && sh.startFrame.source !== 'uploaded') {
+      if (sh.startFrame.key) void deleteFromR2('versions', sh.startFrame.key).catch(() => {});
+      sh.startFrame = null;
+      invalidatedShotIds.push(sh.id);
+    }
+  }
+
+  return {
+    ok: true,
+    assetId: existing.id,
+    label: existing.label,
+    url: existing.url,
+    mode: isEdit ? 'edit' : 'compose',
+    invalidatedShots: invalidatedShotIds.length,
+    invalidatedShotIds,
+    affectedRenderedShotIds,
+  };
 }
 
 /**
  * 1-turn Director QA repair when Gate A/B critic flags a rendered take (frozen, artifacted, weak lip-sync, etc.).
+ * When Gate B fails `anatomyIntact < 0.45` or `matchesReferences < 0.50`, persists the updated `startFramePrompt`
+ * AND re-sketches `shot.startFrame` on local FLUX 3 Image Klein before LTX-2.5 re-renders!
  */
 export async function reflectAndRepairTake(opts: {
   wip: Wip;
   shot: Shot;
   review: Review;
   emit: (event: AgentEvent) => void;
-  persist: () => Promise<void>;
+  persist: () => Promise<Wip | void>;
   signal?: AbortSignal;
 }): Promise<boolean> {
   const { wip, shot, review, emit, persist, signal } = opts;
@@ -1699,6 +1770,8 @@ export async function reflectAndRepairTake(opts: {
           shot: {
             shotId: shot.id,
             prompt: shot.prompt,
+            startFramePrompt: shot.startFramePrompt,
+            startFrameBboxes: shot.startFrameBboxes,
             camera: shot.camera,
             motion: shot.motion,
             mode: shot.mode,
@@ -1727,14 +1800,63 @@ export async function reflectAndRepairTake(opts: {
     const safeArgs = { ...(call.arguments ?? {}) };
     delete safeArgs.assetIds;
     applyShotFields(shot, safeArgs, validAssetIds);
-    await persist();
-    emit({ type: 'wip', wip });
+
+    // Fix root-cause Frame-0 defects on local Klein when Gate B flags anatomy or reference drift
+    const anatomyFail = typeof review.anatomyIntact === 'number' && review.anatomyIntact < 0.45;
+    const refDriftFail = typeof review.matchesReferences === 'number' && review.matchesReferences < 0.5;
+    const shouldResketch =
+      (anatomyFail || refDriftFail) &&
+      shot.mode !== 'text' &&
+      shot.startFrame?.source !== 'uploaded';
+
+    let sketchedUrl: string | null = null;
+    if (shouldResketch) {
+      const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
+      if (promptBase) {
+        const refs: FrameReference[] = selectKleinRefs(
+          wip.plan.bible.assets
+            .filter((a) => shot.assetIds.includes(a.id))
+            .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }))
+        );
+        const prevKey = shot.startFrame?.key;
+        const freshFrame = await generateFrame({
+          songId: wip.songId,
+          prompt: promptBase,
+          references: refs,
+          imageSize: '1K',
+          folder: 'frames',
+          mode: 'compose',
+          bboxes: shot.startFrameBboxes,
+          signal,
+        });
+        freshFrame.assetIds = [...shot.assetIds].sort();
+        freshFrame.promptHash = promptHash16(promptBase);
+        shot.startFrame = freshFrame;
+        shot.startFramePrompt = promptBase;
+        if (prevKey && prevKey !== freshFrame.key) {
+          void deleteFromR2('versions', prevKey).catch(() => {});
+        }
+        sketchedUrl = freshFrame.url;
+      }
+    }
+
+    const persistedWip = (await persist()) ?? wip;
+    if (sketchedUrl) {
+      emit({
+        type: 'sketch',
+        shotId: shot.id,
+        sectionId: shot.sectionId,
+        url: sketchedUrl,
+        wip: persistedWip,
+      });
+    }
+    emit({ type: 'wip', wip: persistedWip });
     emit({
       type: 'step',
       stepId,
       status: 'done',
       label: `Refined ${shot.id.toUpperCase()}`,
-      detail: 'Re-rendering take',
+      detail: shouldResketch ? 'Re-sketched frame & re-rendering take' : 'Re-rendering take',
     });
     return true;
   } catch (err) {
@@ -1852,9 +1974,23 @@ async function executeTool(
     return { statusLabel: `Updated ${hit.shot.id.toUpperCase()}`, result: { ok: true, shotId: hit.shot.id } };
   }
 
+  if (name === 'read_skill') {
+    const rawSkill = String(args.skill || '').trim() as SkillName;
+    const allowed: SkillName[] = ['flux', 'video'];
+    if (!allowed.includes(rawSkill)) {
+      return { isError: true, result: { ok: false, error: `Unknown skill "${rawSkill}". Available: ${allowed.join(', ')}` } };
+    }
+    return {
+      result: { ok: true, skill: rawSkill, content: loadSkill(rawSkill) },
+    };
+  }
+
   if (name === 'make_frame') {
     const target = String(args.target || '');
     const prompt = String(args.prompt || '').trim();
+    const edit = args.edit === true;
+    const imageSize: '1K' | '2K' | undefined = args.imageSize === '2K' ? '2K' : args.imageSize === '1K' ? '1K' : undefined;
+    const bboxes = Array.isArray(args.bboxes) ? (args.bboxes as BBox[]) : undefined;
     if (!prompt) return { isError: true, result: { ok: false, error: 'Prompt is required' } };
 
     if (target === 'asset') {
@@ -1863,17 +1999,23 @@ async function executeTool(
           wip,
           assetId: args.assetId.trim(),
           prompt,
+          edit,
+          imageSize: imageSize ?? '2K',
+          bboxes,
           signal,
         });
         if (!rep.ok) return { isError: true, result: rep };
         return {
-          statusLabel: `Replaced reference ${rep.label}`,
+          statusLabel: `${edit ? 'Edited' : 'Regenerated'} reference ${rep.label}`,
           result: rep,
         };
       }
 
       if (plan.bible.assets.length >= MAX_ASSETS) {
-        return { isError: true, result: { ok: false, error: `Reference limit reached (max ${MAX_ASSETS}); pass assetId to replace an existing reference.` } };
+        return {
+          isError: true,
+          result: { ok: false, error: `Reference limit reached (max ${MAX_ASSETS}); pass assetId to edit or regenerate an existing reference.` },
+        };
       }
       const role =
         args.role === 'character' || args.role === 'world' || args.role === 'style' || args.role === 'prop'
@@ -1883,45 +2025,80 @@ async function executeTool(
         songId: wip.songId,
         label: String(args.label || 'Reference'),
         role,
-        prompt: `${prompt}. ${plan.bible.look}`.trim(),
+        prompt,
+        imageSize: imageSize ?? '2K',
+        mode: 'compose',
+        bboxes,
         signal,
       });
       plan.bible.assets.push(asset);
-      return { statusLabel: `Generated reference ${asset.label}`, result: { ok: true, assetId: asset.id, url: asset.url } };
+      return {
+        statusLabel: `Generated reference ${asset.label}`,
+        result: { ok: true, assetId: asset.id, label: asset.label, role: asset.role, url: asset.url },
+      };
     }
 
     const hit = findShot(plan, String(args.shotId || ''));
     if (!hit) return { isError: true, result: { ok: false, error: `Unknown shotId: ${args.shotId}` } };
 
-    const refs = plan.bible.assets
-      .filter((a) => hit.shot.assetIds.includes(a.id))
-      .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
+    const shotRefs: FrameReference[] =
+      hit.shot.mode === 'text'
+        ? []
+        : plan.bible.assets
+            .filter((a) => hit.shot.assetIds.includes(a.id))
+            .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }));
+
+    const baseFrameUrl =
+      edit
+        ? target === 'end'
+          ? hit.shot.endFrame?.url || hit.shot.startFrame?.url
+          : hit.shot.startFrame?.url
+        : undefined;
+    const pinFirst = Boolean(edit && baseFrameUrl);
+    const mode = pinFirst ? 'edit' : 'compose';
+
+    const candidateRefs: FrameReference[] = pinFirst
+      ? [{ id: 'base-frame', url: baseFrameUrl!, label: target === 'end' ? 'Existing end frame' : 'Existing start frame' }, ...shotRefs]
+      : target === 'end' && hit.shot.startFrame?.url && hit.shot.mode !== 'text'
+        ? [{ id: 'start-frame', url: hit.shot.startFrame.url, label: 'Opening frame of this shot' }, ...shotRefs]
+        : shotRefs;
+    const refs = selectKleinRefs(candidateRefs, { pinFirst });
 
     const frame = await generateFrame({
       songId: wip.songId,
-      prompt: `${prompt}. ${plan.bible.look}`.trim(),
+      prompt,
       references: refs,
-      imageSize: '1K',
-      thinking: refs.length > 0 ? 'medium' : 'minimal',
+      imageSize: imageSize ?? '1K',
+      mode,
+      pinFirst,
+      bboxes,
       signal,
     });
-    frame.assetIds = [...hit.shot.assetIds].sort();
+    frame.assetIds = hit.shot.mode === 'text' ? [] : [...hit.shot.assetIds].sort();
     frame.promptHash = promptHash16(prompt);
 
     if (target === 'end') {
+      if (hit.shot.endFrame?.key && hit.shot.endFrame.key !== frame.key) {
+        void deleteFromR2('versions', hit.shot.endFrame.key).catch(() => {});
+      }
       hit.shot.endFrame = frame;
       hit.shot.endFramePrompt = prompt;
+      hit.shot.endFrameBboxes = bboxes && bboxes.length > 0 ? bboxes : undefined;
     } else {
+      if (hit.shot.startFrame?.key && hit.shot.startFrame.key !== frame.key) {
+        void deleteFromR2('versions', hit.shot.startFrame.key).catch(() => {});
+      }
       hit.shot.startFrame = frame;
       hit.shot.startFramePrompt = prompt;
+      hit.shot.startFrameBboxes = bboxes && bboxes.length > 0 ? bboxes : undefined;
     }
     hit.shot.renderSec = computeRenderSec(Math.max(0.4, hit.shot.endSec - hit.shot.startSec), {
       lipSync: Boolean(hit.shot.lipSync),
       hasEndFrame: Boolean(hit.shot.endFrame?.url || hit.shot.endFramePrompt),
     });
     return {
-      statusLabel: `Sketched ${hit.shot.id.toUpperCase()}`,
-      result: { ok: true, shotId: hit.shot.id, target, url: frame.url },
+      statusLabel: `${edit ? 'Edited' : 'Sketched'} ${hit.shot.id.toUpperCase()}`,
+      result: { ok: true, shotId: hit.shot.id, target, mode, url: frame.url },
     };
   }
 
@@ -1941,8 +2118,7 @@ async function executeTool(
       editKindRaw === 'clean_plate' ||
         editKindRaw === 'day_to_night' ||
         editKindRaw === 'refine' ||
-        editKindRaw === 'retake' ||
-        editKindRaw === 'inpaint'
+        editKindRaw === 'retake'
         ? editKindRaw
         : 'restyle';
 
@@ -1954,6 +2130,7 @@ async function executeTool(
       bibleLook: `${plan.bible.look} ${plan.bible.palette}`.trim(),
       assets: plan.bible.assets,
       editKind,
+      bboxes: Array.isArray(args.bboxes) ? (args.bboxes as BBox[]) : undefined,
       startTime: typeof args.startTime === 'number' ? args.startTime : undefined,
       endTime: typeof args.endTime === 'number' ? args.endTime : undefined,
       songAudioUrl,
