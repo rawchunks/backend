@@ -1183,6 +1183,121 @@ export class Service {
     }
   }
 
+  private async refreshExistingStems(
+    songId: string,
+    masterUrl: string,
+    userAddress: string,
+    existingStems: Array<{ id?: string | null; name?: string | null; url?: string | null }>,
+    skipCustomLayers?: ReadonlySet<string>,
+  ): Promise<StemRefresh[]> {
+    const separated = existingStems.filter(isSeparatedStem);
+    if (!separated.length || !masterUrl || !userAddress) return [];
+    const canonicalMaster = canonicalAudioUrl(masterUrl);
+    const demucsNames = new Set<string>();
+    const customNames = new Set<string>();
+    for (const stem of separated) {
+      const normalized = stem.name!.toLowerCase();
+      if (DEMUCS_STEMS.has(normalized) && normalized !== 'all') {
+        demucsNames.add(normalized);
+      } else if (!skipCustomLayers?.has(normalized)) {
+        customNames.add(normalized);
+      }
+    }
+    const targets: string[] = [];
+    if (demucsNames.size === 1) targets.push([...demucsNames][0]);
+    else if (demucsNames.size > 1) targets.push('all');
+    for (const customName of customNames) targets.push(customName);
+    if (!targets.length) return [];
+
+    const tasks = await withJobLock(`stem-refresh:${songId}`, async () => {
+      const existingPending = await this.readPendingStemRefreshes(songId, canonicalMaster);
+      if (existingPending.length > 0) return existingPending;
+
+      const dispatched: StemRefresh[] = [];
+      for (const stemType of targets) {
+        try {
+          const res = await this.separateStems({
+            songId,
+            stemType,
+            srcAudioUrl: canonicalMaster,
+            userAddress,
+            refresh: true,
+            refreshMasterUrl: canonicalMaster,
+          });
+          if (!res?.taskId) continue;
+          const entry: StemRefresh = {
+            taskId: res.taskId,
+            task: 'extract',
+            stemType,
+            status: res.status || 'pending',
+            userAddress,
+            ...(Array.isArray(res.stems) && res.stems.length ? { stems: res.stems } : {}),
+          };
+          dispatched.push(entry);
+        } catch {
+          // Non-fatal: Master merge already committed cleanly
+        }
+      }
+      const pendingTasks = dispatched.filter((entry) => entry.status !== 'ready' && entry.status !== 'error');
+      await setTaskContext(
+        stemRefreshKey(songId),
+        { masterUrl: canonicalMaster, tasks: pendingTasks, startedAt: Date.now() },
+        { terminal: true },
+      ).catch(() => {});
+      return dispatched;
+    });
+
+    if (!process.env.VITEST) {
+      for (const entry of tasks) {
+        if (entry.status !== 'ready' && entry.status !== 'error') {
+          void this.completeStemRefresh(songId, entry.taskId, entry.userAddress).catch(() => {});
+        }
+      }
+    }
+    return tasks;
+  }
+
+  private async reconcileStemsForHistory(
+    songId: string,
+    stems: any[],
+    takes: any[],
+  ): Promise<{ stems: any[]; takes: any[]; stemRefreshTasks: StemRefresh[] }> {
+    const masterStem = stems.find(isMasterStemRow);
+    const activeMasterTake = takes.find(
+      (t) =>
+        t?.is_active &&
+        (t.stem_id === masterStem?.id ||
+          t.stem_id == null ||
+          (typeof t.stem_id === 'string' && (t.stem_id.startsWith('stem-master') || t.stem_id.startsWith('stm-master')))),
+    );
+    const activeMasterUrl = activeMasterTake?.url || masterStem?.url || undefined;
+    const pendingRefreshes = await this.readPendingStemRefreshes(songId, activeMasterUrl);
+    if (pendingRefreshes.length > 0) {
+      return { stems, takes, stemRefreshTasks: pendingRefreshes };
+    }
+    const stale = findStaleSeparatedStems(stems, takes);
+    if (!stale) {
+      return { stems, takes, stemRefreshTasks: [] };
+    }
+    const song = await getSongById(songId).catch(() => null);
+    const refreshUser = song?.creator;
+    if (!refreshUser) {
+      return { stems, takes, stemRefreshTasks: [] };
+    }
+    const stemRefreshTasks = await this.refreshExistingStems(
+      songId,
+      stale.masterUrl,
+      refreshUser,
+      stale.staleStems,
+      stale.skipCustomLayers,
+    );
+    if (stemRefreshTasks.some((t) => t.status === 'ready')) {
+      const [nextStems, nextTakes] = await Promise.all([listStemsBySong(songId), listTakesBySong(songId)]);
+      return { stems: nextStems, takes: nextTakes, stemRefreshTasks };
+    }
+    return { stems, takes, stemRefreshTasks };
+  }
+
   ensureSongStems(songId: string): void {
     if (process.env.VITEST || !songId) return;
     void this.awaitSongStems(songId);
@@ -1203,15 +1318,65 @@ export class Service {
           if (!song?.url || !song.creator) return;
           const init = await this.separateStems({ songId, stemType: 'all', userAddress: song.creator });
           if (init?.status === 'ready' || !init?.taskId) return;
-          for (let attempt = 0; attempt < 45; attempt++) {
-            await new Promise((r) => setTimeout(r, 2000));
-            const res = await this.finalizeEditResult({
-              taskId: init.taskId,
-              songId,
-              userAddress: song.creator,
-              task: 'extract',
-            }).catch(() => null);
-            if (!res || res.status === 'ready' || res.status === 'error') break;
+          const { subscribeTask } = await import('../broker/valkey.js');
+          const taskId = init.taskId;
+          const creator = song.creator;
+          const deadline = Date.now() + 90_000;
+          let wake: (() => void) | null = null;
+          let stopSub: (() => Promise<void>) | null = null;
+          const triggerWake = () => {
+            const fn = wake;
+            wake = null;
+            fn?.();
+          };
+          try {
+            stopSub = await subscribeTask(
+              taskId,
+              (value) => {
+                if (value === 'reconnected') {
+                  triggerWake();
+                  return;
+                }
+                try {
+                  const ev = JSON.parse(value) as { status?: string };
+                  if (ev.status === 'succeeded' || ev.status === 'failed') {
+                    triggerWake();
+                  }
+                } catch {
+                  triggerWake();
+                }
+              },
+              () => {
+                triggerWake();
+              }
+            ).catch(() => null);
+
+            while (Date.now() < deadline) {
+              const res = await this.finalizeEditResult({
+                taskId,
+                songId,
+                userAddress: creator,
+                task: 'extract',
+              }).catch(() => null);
+              if (!res || res.status === 'ready' || res.status === 'error') break;
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) break;
+              await new Promise<void>((resolve) => {
+                let settled = false;
+                const finish = () => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(safetyTimer);
+                  if (wake === finish) wake = null;
+                  resolve();
+                };
+                wake = finish;
+                const safetyTimer = setTimeout(finish, Math.min(5000, remaining));
+                safetyTimer.unref?.();
+              });
+            }
+          } finally {
+            await stopSub?.().catch(() => {});
           }
         } catch {
           // Non-blocking background stem separation
