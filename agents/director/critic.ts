@@ -447,32 +447,6 @@ async function probeClipSinglePass(
   };
 }
 
-async function auditClipMotionFromPath(filePath: string, signal?: AbortSignal): Promise<MotionAudit> {
-  const [probe, { stdout }] = await Promise.all([
-    probeVideoStream(filePath, signal),
-    runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        filePath,
-        '-an',
-        '-vf',
-        `fps=${PROBE_FPS},scale=${PROBE_W}:${PROBE_H},format=gray`,
-        '-f',
-        'rawvideo',
-        'pipe:1',
-      ],
-      30_000,
-      signal
-    ),
-  ]);
-  return evaluateMotionFrames(stdout, probe.durationSec, PROBE_FPS);
-}
-
 /**
  * Gate A (Deterministic Programmatic Probe, $0, <200ms):
  * 1. Verifies exact video stream duration (`ffprobe -select_streams v:0`)
@@ -489,46 +463,6 @@ export async function auditClipMotion(mp4Buffer: Buffer, signal?: AbortSignal): 
       signal,
     });
     return res.motion;
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
-async function downscaleClipForCritic(mp4Buffer: Buffer, signal?: AbortSignal): Promise<Buffer> {
-  if (mp4Buffer.length <= 1_800_000) return mp4Buffer;
-  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qaclip-'));
-  const inPath = join(dir, 'in.mp4');
-  const outPath = join(dir, 'low.mp4');
-  try {
-    await writeFile(inPath, mp4Buffer);
-    await runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-i',
-        inPath,
-        '-vf',
-        'scale=640:360:force_original_aspect_ratio=decrease,fps=12',
-        '-c:v',
-        'libx264',
-        '-preset',
-        'ultrafast',
-        '-crf',
-        '25',
-        '-an',
-        outPath,
-      ],
-      20_000,
-      signal
-    );
-    return await readFile(outPath);
-  } catch (err) {
-    if (isAbortError(err) || signal?.aborted) throw new CancelledError();
-    return mp4Buffer;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -704,9 +638,8 @@ export async function evaluateGateA(opts: {
 
 /**
  * Gate B (Strictly Least-Privilege Blind Multimodal Critic via `gemini-decision-1`):
- * Skipped on 544p Draft previews for speed/cost; runs on downscaled proxy clips for 720p/1080p renders.
- * Accepts optional precomputed `precomputedGateA` so callers can deliver clips immediately after Gate A
- * and run Gate B asynchronously without re-running FFmpeg motion/vocal probes.
+ * Skipped on 544p Draft previews for speed/cost; reuses single-pass proxy + stills from `precomputedGateA`
+ * with ZERO redundant disk writes or FFmpeg spawns.
  */
 export async function evaluateClip(opts: {
   mp4Buffer: Buffer;
@@ -719,7 +652,8 @@ export async function evaluateClip(opts: {
   precomputedGateA?: GateAResult;
   signal?: AbortSignal;
 }): Promise<Review> {
-  const { gateA, vocalSync, review: gateAReview } = opts.precomputedGateA ?? (await evaluateGateA(opts));
+  const pre = opts.precomputedGateA ?? (await evaluateGateA(opts));
+  const { gateA, vocalSync, review: gateAReview } = pre;
 
   // Fast fail on true dead-freeze or corrupt stream
   if (!gateAReview.passed) {
@@ -728,49 +662,57 @@ export async function evaluateClip(opts: {
 
   // Draft tier (544p): skip multimodal Gate-B critic so artists review rough cuts fast & cheaply
   if (opts.quality === '544p') {
-    return gateAReview;
+    return { ...gateAReview, gateBStatus: 'skipped' };
   }
 
   try {
     const client = createClient();
     const input: Array<Record<string, unknown>> = [];
-    const [criticMp4, inspectionStills] = await Promise.all([
-      downscaleClipForCritic(opts.mp4Buffer, opts.signal),
-      extractInspectionStills(opts.mp4Buffer, gateA.durationSec, opts.signal),
+    const criticMp4 = pre.criticMp4 ?? opts.mp4Buffer;
+    const inspectionStills =
+      pre.inspectionStills ?? (await extractInspectionStills(opts.mp4Buffer, gateA.durationSec, opts.signal));
+
+    const refUrls = (opts.referenceUrls ?? []).slice(0, MAX_ASSETS);
+    const [loadedRefs, audioSlice] = await Promise.all([
+      Promise.all(
+        refUrls.map(async (url) => {
+          try {
+            return await readAssetBuffer(url);
+          } catch {
+            return null;
+          }
+        })
+      ),
+      opts.masterWavBuffer || opts.songAudioUrl
+        ? extractSongAudioSlice({
+            songAudioUrl: opts.songAudioUrl,
+            masterWavBuffer: opts.masterWavBuffer,
+            startSec: opts.shot.startSec,
+            endSec: opts.shot.endSec,
+            signal: opts.signal,
+          })
+        : Promise.resolve(null),
     ]);
 
-    const refUrls = (opts.referenceUrls ?? []).slice(0, 3);
-    for (let i = 0; i < refUrls.length; i++) {
-      try {
-        const { buffer, mimeType } = await readAssetBuffer(refUrls[i]);
-        input.push({ type: 'text', text: `Reference image ${i + 1}:\n` });
-        input.push({
-          type: 'image',
-          mime_type: mimeType === 'image/png' || mimeType === 'image/webp' ? mimeType : 'image/jpeg',
-          resolution: 'low',
-          data: buffer.toString('base64'),
-        });
-      } catch {
-        // Skip unreadable ref
-      }
+    for (let i = 0; i < loadedRefs.length; i++) {
+      const ref = loadedRefs[i];
+      if (!ref) continue;
+      input.push({ type: 'text', text: `Reference image ${i + 1}:\n` });
+      input.push({
+        type: 'image',
+        mime_type: ref.mimeType === 'image/png' || ref.mimeType === 'image/webp' ? ref.mimeType : 'image/jpeg',
+        resolution: 'low',
+        data: ref.buffer.toString('base64'),
+      });
     }
 
-    if (opts.masterWavBuffer || opts.songAudioUrl) {
-      const audioSlice = await extractSongAudioSlice({
-        songAudioUrl: opts.songAudioUrl,
-        masterWavBuffer: opts.masterWavBuffer,
-        startSec: opts.shot.startSec,
-        endSec: opts.shot.endSec,
-        signal: opts.signal,
+    if (audioSlice) {
+      input.push({ type: 'text', text: '\nAccompanying musical phrase:\n' });
+      input.push({
+        type: 'audio',
+        mime_type: 'audio/mp3',
+        data: audioSlice.toString('base64'),
       });
-      if (audioSlice) {
-        input.push({ type: 'text', text: '\nAccompanying musical phrase:\n' });
-        input.push({
-          type: 'audio',
-          mime_type: 'audio/mp3',
-          data: audioSlice.toString('base64'),
-        });
-      }
     }
 
     input.push({ type: 'text', text: '\nCandidate generated video clip:\n' });
@@ -808,12 +750,13 @@ export async function evaluateClip(opts: {
       },
       artifact_free: {
         type: 'noul',
-        instructions: 'Is the candidate video free from severe visual collapse, heavy flicker glitches, temporal warping, or garbled unintended text?',
+        instructions:
+          'Is the candidate video free from severe visual collapse, heavy flicker glitches, temporal warping, or garbled unintended text, watermarks, or gibberish signs?',
       },
       anatomy_intact: {
         type: 'noul',
         instructions:
-          'Inspect all visible hands, fingers, wrists, limbs, and faces across the video and high-resolution stills. Are hands, finger counts, joints, and facial features anatomically coherent and natural without fused or extra fingers, impossible bends, extra limbs, or melting faces?',
+          'Inspect all visible hands, fingers, wrists, limbs, heads, and faces across the video and high-resolution stills. Are subjects anatomically coherent and cleanly framed without fused or extra fingers, impossible bends, extra limbs, awkwardly cropped or severed limbs/heads at frame edges, or melting faces?',
       },
       physics_plausible: {
         type: 'noul',
@@ -858,36 +801,59 @@ export async function evaluateClip(opts: {
     );
 
     const answers = res?.answers ?? {};
-    const hasMotion = typeof answers.has_motion?.noul === 'number' ? answers.has_motion.noul : 0.8;
-    const followsDirection = typeof answers.follows_direction?.noul === 'number' ? answers.follows_direction.noul : 0.8;
-    const artifactFree = typeof answers.artifact_free?.noul === 'number' ? answers.artifact_free.noul : 0.8;
-    const anatomyIntact = typeof answers.anatomy_intact?.noul === 'number' ? answers.anatomy_intact.noul : 0.8;
-    const physicsPlausible = typeof answers.physics_plausible?.noul === 'number' ? answers.physics_plausible.noul : 0.8;
+    const hasMotion = typeof answers.has_motion?.noul === 'number' ? answers.has_motion.noul : undefined;
+    const followsDirection = typeof answers.follows_direction?.noul === 'number' ? answers.follows_direction.noul : undefined;
+    const artifactFree = typeof answers.artifact_free?.noul === 'number' ? answers.artifact_free.noul : undefined;
+    const anatomyIntact = typeof answers.anatomy_intact?.noul === 'number' ? answers.anatomy_intact.noul : undefined;
+    const physicsPlausible = typeof answers.physics_plausible?.noul === 'number' ? answers.physics_plausible.noul : undefined;
     const matchesReferences =
       typeof answers.matches_references?.noul === 'number' ? answers.matches_references.noul : undefined;
     const lipSyncScore = typeof answers.lip_sync?.noul === 'number' ? answers.lip_sync.noul : undefined;
-    const energyFit = typeof answers.energy_fit?.score === 'number' ? answers.energy_fit.score / 4 : 0.7;
+    const energyFit = typeof answers.energy_fit?.score === 'number' ? answers.energy_fit.score / 4 : undefined;
+
+    const scoreParts = [
+      hasMotion,
+      followsDirection,
+      artifactFree,
+      anatomyIntact,
+      physicsPlausible,
+      energyFit,
+      matchesReferences,
+      lipSyncScore,
+    ].filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+    if (scoreParts.length === 0) {
+      return {
+        passed: false,
+        frozen: false,
+        motionMean: gateA.motionMean,
+        motionPeakSec: gateA.motionPeakSec,
+        durationSec: gateA.durationSec,
+        alignedTrimSec: vocalSync?.alignedTrimSec,
+        syncOffsetMs: vocalSync?.syncOffsetMs,
+        notes: 'Visual quality verification returned incomplete scores',
+        gateBStatus: 'error',
+        gateBError: 'No numeric critic scores returned',
+      };
+    }
 
     const hardFail =
-      (hasMotion < 0.35 && (answers.has_motion?.confidence ?? 0) >= 0.7) ||
-      (artifactFree < 0.30 && (answers.artifact_free?.confidence ?? 0) >= 0.7) ||
-      (anatomyIntact < 0.45 && (answers.anatomy_intact?.confidence ?? 0) >= 0.7) ||
-      (physicsPlausible < 0.40 && (answers.physics_plausible?.confidence ?? 0) >= 0.7) ||
-      (followsDirection < 0.25 && (answers.follows_direction?.confidence ?? 0) >= 0.75) ||
+      (hasMotion !== undefined && hasMotion < 0.35 && (answers.has_motion?.confidence ?? 0) >= 0.7) ||
+      (artifactFree !== undefined && artifactFree < 0.30 && (answers.artifact_free?.confidence ?? 0) >= 0.7) ||
+      (anatomyIntact !== undefined && anatomyIntact < 0.45 && (answers.anatomy_intact?.confidence ?? 0) >= 0.7) ||
+      (physicsPlausible !== undefined && physicsPlausible < 0.40 && (answers.physics_plausible?.confidence ?? 0) >= 0.7) ||
+      (followsDirection !== undefined && followsDirection < 0.25 && (answers.follows_direction?.confidence ?? 0) >= 0.75) ||
       (lipSyncScore !== undefined && lipSyncScore < 0.45 && (answers.lip_sync?.confidence ?? 0) >= 0.7);
 
     const reasons: string[] = [];
-    if (hasMotion < 0.45) reasons.push('Low visual motion');
-    if (followsDirection < 0.45) reasons.push('Weak match to direction');
-    if (artifactFree < 0.45) reasons.push('Visual artifacts detected');
-    if (anatomyIntact < 0.55) reasons.push('Deformed hands, limbs, or facial anatomy detected');
-    if (physicsPlausible < 0.50) reasons.push('Unnatural physics, object merging, or gravity violation detected');
+    if (hasMotion !== undefined && hasMotion < 0.45) reasons.push('Low visual motion');
+    if (followsDirection !== undefined && followsDirection < 0.45) reasons.push('Weak match to direction');
+    if (artifactFree !== undefined && artifactFree < 0.45) reasons.push('Visual artifacts or unintended text detected');
+    if (anatomyIntact !== undefined && anatomyIntact < 0.55) reasons.push('Deformed hands, cropped limbs, or facial anatomy issue detected');
+    if (physicsPlausible !== undefined && physicsPlausible < 0.50) reasons.push('Unnatural physics, object merging, or gravity violation detected');
     if (matchesReferences !== undefined && matchesReferences < 0.45) reasons.push('Reference drift');
     if (lipSyncScore !== undefined && lipSyncScore < 0.55) reasons.push('Weak vocal lip-sync alignment');
 
-    const scoreParts = [hasMotion, followsDirection, artifactFree, anatomyIntact, physicsPlausible, energyFit];
-    if (matchesReferences !== undefined) scoreParts.push(matchesReferences);
-    if (lipSyncScore !== undefined) scoreParts.push(lipSyncScore);
     const compositeScore = Math.round((scoreParts.reduce((s, v) => s + v, 0) / scoreParts.length) * 1000) / 1000;
 
     return {
@@ -896,30 +862,35 @@ export async function evaluateClip(opts: {
       motionMean: gateA.motionMean,
       motionPeakSec: gateA.motionPeakSec,
       durationSec: gateA.durationSec,
-      hasMotion: Math.round(hasMotion * 1000) / 1000,
-      followsDirection: Math.round(followsDirection * 1000) / 1000,
+      hasMotion: hasMotion !== undefined ? Math.round(hasMotion * 1000) / 1000 : undefined,
+      followsDirection: followsDirection !== undefined ? Math.round(followsDirection * 1000) / 1000 : undefined,
       matchesReferences: matchesReferences !== undefined ? Math.round(matchesReferences * 1000) / 1000 : undefined,
-      artifactFree: Math.round(artifactFree * 1000) / 1000,
-      anatomyIntact: Math.round(anatomyIntact * 1000) / 1000,
-      physicsPlausible: Math.round(physicsPlausible * 1000) / 1000,
-      energyFit: Math.round(energyFit * 1000) / 1000,
+      artifactFree: artifactFree !== undefined ? Math.round(artifactFree * 1000) / 1000 : undefined,
+      anatomyIntact: anatomyIntact !== undefined ? Math.round(anatomyIntact * 1000) / 1000 : undefined,
+      physicsPlausible: physicsPlausible !== undefined ? Math.round(physicsPlausible * 1000) / 1000 : undefined,
+      energyFit: energyFit !== undefined ? Math.round(energyFit * 1000) / 1000 : undefined,
       lipSyncScore: lipSyncScore !== undefined ? Math.round(lipSyncScore * 1000) / 1000 : undefined,
       alignedTrimSec: vocalSync?.alignedTrimSec,
       syncOffsetMs: vocalSync?.syncOffsetMs,
       score: compositeScore,
       notes: reasons.length > 0 ? reasons.join('; ') : undefined,
+      gateBStatus: 'ok',
     };
   } catch (err) {
     if (isAbortError(err) || opts.signal?.aborted) throw new CancelledError();
-    // If Decisions API is transiently unavailable, Gate A deterministic verification still governs
+    const errMsg = err instanceof Error ? err.message : String(err);
+    console.warn(`[Director Critic] Gate B evaluation error for ${opts.shot.id}:`, errMsg.slice(0, 200));
     return {
-      passed: true,
+      passed: false,
       frozen: false,
       motionMean: gateA.motionMean,
       motionPeakSec: gateA.motionPeakSec,
       durationSec: gateA.durationSec,
       alignedTrimSec: vocalSync?.alignedTrimSec,
       syncOffsetMs: vocalSync?.syncOffsetMs,
+      notes: 'Visual quality verification unavailable',
+      gateBStatus: 'error',
+      gateBError: errMsg.slice(0, 180),
     };
   }
 }
