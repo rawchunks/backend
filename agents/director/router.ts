@@ -577,7 +577,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       await readSong(request, songId);
 
       const [existing, analyzed] = await Promise.all([
-        getWip(songId).catch(() => null),
+        getWip(songId, { consistent: true }).catch(() => null),
         analyzeSongFast(songId),
       ]);
       if (!analyzed) {
@@ -671,11 +671,13 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
     guardTimer = setInterval(() => {
       if (finished) return;
       void getWip(songId, { consistent: true })
-        .then((latest) => {
+        .then(async (latest) => {
           if (finished || !latest) return;
           if (activeFreshJobs(latest).length === 0) {
-            conn.send({ type: 'wip', wip: latest });
-            conn.send({ type: 'done', wip: latest });
+            const presentedLatest = await presentWipAsync(latest);
+            if (finished) return;
+            conn.send({ type: 'wip', wip: presentedLatest });
+            conn.send({ type: 'done', wip: presentedLatest });
             cleanup();
           }
         })
@@ -686,6 +688,375 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
     reply.raw.once('close', cleanup);
 
     return reply.send(conn.stream);
+  });
+
+  /**
+   * POST /video/plan
+   * Starts or iterates the Director loop (NDJSON stream, detached from socket close).
+   * Fresh storyboards acquire `video:plan:${songId}`; targeted revisions run concurrently with unrelated shots.
+   * Immediately kicks off non-blocking post-plan pre-warming (prompts + audio WAVs + burst GPUs).
+   */
+  const runConceptsStream = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    opts: { isFollowUp: boolean }
+  ) => {
+    const state = getDirectorState(request);
+    const { songId, instruction, quality } = state.input as z.infer<typeof conceptsBody>;
+
+    return (async () => {
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+
+      const fastCheck = await analyzeSongFast(songId);
+      if (!fastCheck) {
+        return reply.code(404).send({ error: 'Song not found' });
+      }
+
+      deferPayment(request);
+      const jobRec = createJobRecord(
+        'concepts',
+        opts.isFollowUp ? 'Regenerating 3 visual concepts' : 'Designing 3 visual concepts'
+      );
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      // Warm burst GPU fleet immediately in parallel with Gemini concept ideation
+      warmVideoFleet(songId, 6);
+
+      const job = createJobSignal(songId, jobRec.id);
+
+      void withJobLock(`video:plan:${songId}`, async () => {
+        if (await job.checkCancelled()) throw new CancelledError();
+        const wip = await mutateWip(songId, async (existing) => {
+          const next = existing ?? createIdleWip(songId, quality ?? '720p');
+          if (quality) next.quality = quality;
+          upsertJob(next, jobRec);
+          return saveWip(next);
+        });
+        await registerDirectorPayment(request, songId, jobRec.id);
+        emitBoth({ type: 'wip', wip });
+
+        // Warm full Demucs+Librosa+Scribe song context non-blocking in background;
+        // serializeWorldOverview omits synthetic 120 BPM values cleanly until DSP completes.
+        void awaitDirectorSongContext(songId, job.signal).catch(() => {});
+        if (await job.checkCancelled()) throw new CancelledError();
+
+        const res = await proposeConcepts({
+          wip,
+          score: fastCheck.score,
+          instruction,
+          isFollowUp: opts.isFollowUp && Boolean(wip.concepts?.options.length),
+          signal: job.signal,
+          emit: (ev: AgentEvent) => {
+            if (ev.type === 'done') return;
+            emitBoth(ev as unknown as Record<string, unknown>);
+          },
+        });
+
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? res.wip;
+              latest.concepts = res.wip.concepts;
+              latest.quality = res.wip.quality;
+              latest.error = null;
+              upsertJob(latest, { ...jobRec, status: 'done' });
+              return saveWip(latest);
+            });
+            emitBoth({ type: 'wip', wip: finalWip });
+            return { type: 'done', summary: res.summary, wip: finalWip };
+          },
+          true,
+        );
+      })
+        .catch(async (err: any) => {
+          if (isAbortError(err) || job.signal.aborted) {
+            await settleAndEmit(
+              request,
+              songId,
+              jobRec.id,
+              emitBoth,
+              async () => {
+                const cur = await mutateWip(songId, async (latest) => {
+                  if (!latest) return null;
+                  upsertJob(latest, { ...jobRec, status: 'cancelled' });
+                  latest.error = null;
+                  return saveWip(latest);
+                }).catch(() => null);
+                return { type: 'cancelled', wip: cur ?? undefined };
+              },
+              false,
+              { reason: 'Concept generation cancelled' },
+            );
+            return;
+          }
+          const message = formatUserError(err, 'Could not generate visual concepts. Please try again.');
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+                latest.error = message;
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'error', message, wip: cur ?? undefined };
+            },
+            false,
+            { reason: message },
+          );
+        })
+        .finally(async () => {
+          await finalizeDirectorPayment(request, songId, jobRec.id, false);
+          job.dispose();
+          conn.close();
+        });
+
+      return reply.send(conn.stream);
+    })();
+  };
+
+  /**
+   * POST /video/concepts
+   * Initial 3-concept visual proposal (2 references + Shot-1 opening frame per concept).
+   * Priced at 5 CR ($0.05 USDC). Initializes the 3 free follow-up allowance.
+   */
+  fastify.post(
+    '/concepts',
+    {
+      preHandler: [
+        prepareDirectorRoute(conceptsBody, 'Invalid concepts request'),
+        requireSessionPayment(PRICING.conceptsAll),
+      ],
+    },
+    (request, reply) => runConceptsStream(request, reply, { isFollowUp: false })
+  );
+
+  /**
+   * POST /video/concepts/all
+   * Regenerate all 3 concepts during follow-up.
+   * Free for the first 3 edits (`editsUsed < 3`), then 5 CR ($0.05 USDC).
+   */
+  fastify.post(
+    '/concepts/all',
+    {
+      preHandler: [
+        prepareDirectorRoute(conceptsBody, 'Invalid concepts request', async (input, request) => {
+          const state = getDirectorState(request);
+          state.wip = await getWip(input.songId, { consistent: true });
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const wip = getDirectorState(request).wip;
+          const board = wip?.concepts;
+          if (board && board.options.length > 0) {
+            const limit = board.maxFreeEdits ?? MAX_CONCEPT_FREE_EDITS;
+            if ((board.editsUsed ?? 0) < limit) return null;
+          }
+          return PRICING.conceptsAll;
+        }),
+      ],
+    },
+    (request, reply) => runConceptsStream(request, reply, { isFollowUp: true })
+  );
+
+  /**
+   * POST /video/concepts/single
+   * Refine one chosen concept (text, references, and/or Shot-1 opening frame).
+   * Free for the first 3 edits (`editsUsed < 3`), then 2 CR ($0.02 USDC).
+   */
+  fastify.post(
+    '/concepts/single',
+    {
+      preHandler: [
+        prepareDirectorRoute(conceptSingleBody, 'Invalid concept edit request', async (input, request, reply) => {
+          const state = getDirectorState(request);
+          const wip = await getWip(input.songId, { consistent: true });
+          state.wip = wip;
+          if (!wip?.concepts?.options.length) {
+            return reply.code(400).send({ error: 'Generate visual concepts before refining one' });
+          }
+          if (!wip.concepts.options.some((c) => c.id === input.conceptId)) {
+            return reply.code(404).send({ error: 'Selected concept not found' });
+          }
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const board = getDirectorState(request).wip?.concepts;
+          if (board && (board.editsUsed ?? 0) < (board.maxFreeEdits ?? MAX_CONCEPT_FREE_EDITS)) {
+            return null;
+          }
+          return PRICING.conceptsSingle;
+        }),
+      ],
+    },
+    async (request, reply) => {
+      const { songId, conceptId, instruction } = getDirectorState(request).input as z.infer<typeof conceptSingleBody>;
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+
+      const fastCheck = await analyzeSongFast(songId);
+      if (!fastCheck) return reply.code(404).send({ error: 'Song not found' });
+
+      deferPayment(request);
+      const jobRec = createJobRecord('concepts', 'Refining visual concept');
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      const job = createJobSignal(songId, jobRec.id);
+
+      void withJobLock(`video:plan:${songId}`, async () => {
+        if (await job.checkCancelled()) throw new CancelledError();
+        const wip = await mutateWip(songId, async (existing) => {
+          if (!existing?.concepts?.options.length) {
+            throw new Error('Generate visual concepts before refining one');
+          }
+          upsertJob(existing, jobRec);
+          return saveWip(existing);
+        });
+        await registerDirectorPayment(request, songId, jobRec.id);
+        emitBoth({ type: 'wip', wip });
+
+        // Unblock concept refinement immediately on metadata+lyrics while full audio context warms in background
+        void awaitDirectorSongContext(songId, job.signal).catch(() => {});
+        if (await job.checkCancelled()) throw new CancelledError();
+
+        const res = await refineConcept({
+          wip,
+          score: fastCheck.score,
+          conceptId,
+          instruction,
+          signal: job.signal,
+          emit: (ev: AgentEvent) => {
+            if (ev.type === 'done') return;
+            emitBoth(ev as unknown as Record<string, unknown>);
+          },
+        });
+
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? res.wip;
+              latest.concepts = res.wip.concepts;
+              latest.error = null;
+              upsertJob(latest, { ...jobRec, status: 'done' });
+              return saveWip(latest);
+            });
+            emitBoth({ type: 'wip', wip: finalWip });
+            return { type: 'done', summary: res.summary, wip: finalWip };
+          },
+          true,
+        );
+      })
+        .catch(async (err: any) => {
+          if (isAbortError(err) || job.signal.aborted) {
+            await settleAndEmit(
+              request,
+              songId,
+              jobRec.id,
+              emitBoth,
+              async () => {
+                const cur = await mutateWip(songId, async (latest) => {
+                  if (!latest) return null;
+                  upsertJob(latest, { ...jobRec, status: 'cancelled' });
+                  latest.error = null;
+                  return saveWip(latest);
+                }).catch(() => null);
+                return { type: 'cancelled', wip: cur ?? undefined };
+              },
+              false,
+              { reason: 'Concept refinement cancelled' },
+            );
+            return;
+          }
+          const message = formatUserError(err, 'Could not refine concept. Please try again.');
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+                latest.error = message;
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'error', message, wip: cur ?? undefined };
+            },
+            false,
+            { reason: message },
+          );
+        })
+        .finally(async () => {
+          await finalizeDirectorPayment(request, songId, jobRec.id, false);
+          job.dispose();
+          conn.close();
+        });
+
+      return reply.send(conn.stream);
+    }
+  );
+
+  /**
+   * POST /video/concepts/approve
+   * Free action: commits the selected concept's bible, 2 references, and Shot-1 frame into WIP
+   * and cleans up unchosen concept images in R2.
+   */
+  fastify.post('/concepts/approve', async (request, reply) => {
+    try {
+      const parsed = conceptApproveBody.safeParse(request.body ?? {});
+      if (!parsed.success) return reply.code(400).send({ error: 'Invalid concept approval request' });
+      const { songId, conceptId } = parsed.data;
+      await readSong(request, songId);
+
+      const analyzed = (await awaitDirectorSongContext(songId)) ?? (await analyzeSongFast(songId));
+      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+
+      const { wip, obsoleteKeys } = await mutateWip(songId, async (existing) => {
+        if (!existing?.concepts?.options.length) {
+          throw new RequestError('No visual concepts available to approve', 400);
+        }
+        const approved = approveConcept(existing, analyzed.score, conceptId);
+        const saved = await saveWip(existing);
+        return { wip: saved, obsoleteKeys: approved.obsoleteKeys };
+      });
+
+      for (const key of obsoleteKeys) {
+        void deleteFromR2('versions', key).catch(() => {});
+      }
+
+      return reply.send({ wip: await presentWipAsync(wip) });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(400).send({ error: formatUserError(err, 'Could not approve concept') });
+    }
   });
 
   /**
