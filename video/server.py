@@ -24,7 +24,7 @@ import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -55,6 +55,7 @@ from ltx_pipelines.utils.media_io import get_videostream_metadata
 from ltx_pipelines.utils.model_paths import ModelPaths
 from ltx_pipelines.utils.types import OffloadMode
 
+from flux import Klein
 from runner import (
     GenerationCancelledError,
     LtxSpRunner,
@@ -63,6 +64,8 @@ from runner import (
     _CancelFlag,
     _release_cuda_cache,
     create_cancel_flag_file,
+    export_megacache,
+    get_loaded_megacache_bytes,
     split_msr_visual_safetensors,
 )
 
@@ -91,10 +94,23 @@ BURST_PORT = int(os.environ.get("BURST_PORT", "8080"))
 BURST_DEPLOYMENT = os.environ.get("BURST_DEPLOYMENT", "").strip()
 BURST_NAMESPACE = os.environ.get("BURST_NAMESPACE", "video").strip()
 BURST_COOLDOWN_SEC = max(30.0, float(os.environ.get("BURST_COOLDOWN_SEC", "180")))
-MIN_BURST_REPLICAS = max(0, int(os.environ.get("MIN_BURST_REPLICAS", "1")))
+MIN_BURST_REPLICAS = max(0, int(os.environ.get("MIN_BURST_REPLICAS", "2")))
 MAX_BURST_REPLICAS = max(MIN_BURST_REPLICAS, int(os.environ.get("MAX_BURST_REPLICAS", "6")))
+KLEIN_ENABLED = os.environ.get("KLEIN_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
+KLEIN_GCS_PREFIX = os.environ.get("KLEIN_GCS_PREFIX", "flux-3-image-klein").strip().strip("/")
+KLEIN_MODELS_DIR = Path(os.environ.get("KLEIN_MODELS_DIR", str(MODELS_DIR / "flux-3-image-klein")))
+KLEIN_COMPILE = os.environ.get("KLEIN_COMPILE", "1").strip().lower() not in {"0", "false", "no"}
+KLEIN_CORE_FILES: tuple[str, ...] = ("model.safetensors", "config.json", "ae.safetensors")
+KLEIN_TE_PREFIX = "text_encoder"
+KLEIN_TE_SKIP = {"LICENSE", "README.md", "NOTICE.md", ".gitattributes"}
+MEGACACHE_UPLOAD = os.environ.get("LTX_MEGACACHE_UPLOAD", "1").strip().lower() not in {"0", "false", "no"}
 ALLOWED_FPS = {24.0, 25.0, 48.0, 50.0}
 CANCEL_FLAG_PATH = "/dev/shm/ltx_cancel_flag"
+
+GPU_PRIO_ENCODE = 0
+GPU_PRIO_IMAGE = 1
+GPU_PRIO_VIDEO = 2
+GPU_VIDEO_AGING_SEC = max(1.0, float(os.environ.get("LTX_GPU_VIDEO_AGING_SEC", "8.0")))
 
 REL_TRANSFORMER_DEV = "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors"
 REL_TRANSFORMER_DISTILLED = "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors"
@@ -112,7 +128,6 @@ LORA_RELS: dict[str, str] = {
     "refine": "loras/ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
     "clean_plate": "loras/ltx-2.5-22b-ic-lora-clean-plate-1.0.safetensors",
     "day_to_night": "loras/ltx-2.5-22b-ic-lora-day-to-night-0.9.safetensors",
-    "inpaint": "loras/ltx-2.3-22b-ic-lora-in-outpainting-0.9.safetensors",
 }
 
 DEV_TRANSFORMER_PATH = MODELS_DIR / REL_TRANSFORMER_DEV
@@ -126,8 +141,14 @@ SPATIAL_UPSAMPLER_PATH = MODELS_DIR / REL_SPATIAL_UPSAMPLER
 DURATION_HEAD_PATH = MODELS_DIR / REL_DURATION_HEAD
 LORAS: dict[str, Path] = {k: MODELS_DIR / rel for k, rel in LORA_RELS.items()}
 MSR_VISUAL_PATH = Path("/tmp/ltx-2.5-cache/ltx-2.5-licon-msr-v2-visual.safetensors")
-MEGACACHE_REL = os.environ.get("LTX_MEGACACHE_REL", "cache/ltx_sm120_megacache.bin").strip()
-MEGACACHE_LOCAL_PATH = Path(os.environ.get("LTX_MEGACACHE_PATH", "/tmp/ltx-2.5-cache/ltx_sm120_megacache.bin"))
+_DEFAULT_MEGACACHE_REL = "cache/ltx_sm120_klein_megacache.bin" if KLEIN_ENABLED else "cache/ltx_sm120_megacache.bin"
+_DEFAULT_MEGACACHE_LOCAL = (
+    "/tmp/ltx-2.5-cache/ltx_sm120_klein_megacache.bin"
+    if KLEIN_ENABLED
+    else "/tmp/ltx-2.5-cache/ltx_sm120_megacache.bin"
+)
+MEGACACHE_REL = os.environ.get("LTX_MEGACACHE_REL", _DEFAULT_MEGACACHE_REL).strip()
+MEGACACHE_LOCAL_PATH = Path(os.environ.get("LTX_MEGACACHE_PATH", _DEFAULT_MEGACACHE_LOCAL))
 
 draining_event = threading.Event()
 
@@ -381,7 +402,47 @@ class _GcsFetcher:
             raise RuntimeError(f"Empty GCS weight object: gs://{GCS_BUCKET}/{obj_name}")
         return total_size
 
-    def ensure_file(self, rel_path: str, dest: Path) -> Path:
+    def list_objects(self, prefix: str) -> list[str]:
+        if not GCS_BUCKET:
+            return []
+        norm_prefix = prefix.strip("/")
+        if norm_prefix:
+            norm_prefix += "/"
+        if GCS_TRANSPORT == "grpc":
+            from google.cloud import storage
+
+            return [
+                str(blob.name)
+                for blob in storage.Client().list_blobs(GCS_BUCKET, prefix=norm_prefix)
+                if blob.name and not str(blob.name).endswith("/") and (blob.size or 0) > 0
+            ]
+        names: list[str] = []
+        page_token: str | None = None
+        while True:
+            params: dict[str, str] = {"prefix": norm_prefix, "fields": "items(name,size),nextPageToken"}
+            if page_token:
+                params["pageToken"] = page_token
+            resp = httpx.get(
+                f"https://storage.googleapis.com/storage/v1/b/{GCS_BUCKET}/o",
+                params=params,
+                headers={"Authorization": f"Bearer {self._get_token()}"},
+                timeout=20.0,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            for item in payload.get("items") or []:
+                name = str(item.get("name") or "")
+                size = int(item.get("size") or 0)
+                if name and not name.endswith("/") and size > 0:
+                    names.append(name)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                break
+        return names
+
+    def ensure_file(self, rel_path: str, dest: Path, *, prefix: str | None = None) -> Path:
+        active_prefix = GCS_PREFIX if prefix is None else prefix.strip().strip("/")
+        lock_key = f"{active_prefix}/{rel_path}" if active_prefix else rel_path
         ready_marker = dest.with_name(dest.name + ".ready")
         part_path = dest.with_name(dest.name + ".part")
         if dest.exists() and (ready_marker.exists() or (not part_path.exists() and dest.stat().st_size > 0)):
@@ -391,12 +452,12 @@ class _GcsFetcher:
                 raise RuntimeError(f"Missing required local weight file (GCS_BUCKET unset): {dest}")
             return dest
 
-        with self._lock_for(rel_path):
+        with self._lock_for(lock_key):
             if dest.exists() and (ready_marker.exists() or (not part_path.exists() and dest.stat().st_size > 0)):
                 return dest
             t0 = time.monotonic()
             dest.parent.mkdir(parents=True, exist_ok=True)
-            obj_name = f"{GCS_PREFIX}/{rel_path}" if GCS_PREFIX else rel_path
+            obj_name = lock_key
             total_size = self._object_size(obj_name)
             try:
                 if GCS_TRANSPORT == "grpc":
@@ -412,12 +473,70 @@ class _GcsFetcher:
             logger.info(
                 "gcs[%s] downloaded %s (%.2f GiB) in %.2fs (%.0f MB/s)",
                 GCS_TRANSPORT,
-                rel_path,
+                obj_name,
                 total_size / (1024**3),
                 elapsed,
                 (total_size / 1e6) / elapsed,
             )
             return dest
+
+    def _upload_grpc(self, obj_name: str, src: Path) -> None:
+        import google_crc32c
+        from google.cloud.storage.asyncio.async_appendable_object_writer import AsyncAppendableObjectWriter
+        from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+
+        async def _run() -> None:
+            client = AsyncGrpcClient(attempt_direct_path=True)
+            writer = AsyncAppendableObjectWriter(
+                client,
+                bucket_name=GCS_BUCKET,
+                object_name=obj_name,
+            )
+            crc = google_crc32c.Checksum()
+            await writer.open()
+            try:
+                with open(src, "rb") as f:
+                    while chunk := f.read(16 * 1024 * 1024):
+                        crc.update(chunk)
+                        await writer.append(chunk)
+                await writer.finalize(full_object_checksum=int.from_bytes(crc.digest(), "big"))
+            except Exception:
+                if getattr(writer, "_is_stream_open", False):
+                    await writer.close()
+                raise
+
+        asyncio.run(_run())
+
+    def upload_file(self, rel_path: str, src: Path, *, prefix: str | None = None) -> bool:
+        """Persist updated Mega-Cache artifacts back to GCS (Anchor and Klein-Burst use separate cache objects)."""
+        if not GCS_BUCKET or not src.exists():
+            return False
+        local_size = src.stat().st_size
+        if local_size <= 0:
+            return False
+        active_prefix = GCS_PREFIX if prefix is None else prefix.strip().strip("/")
+        obj_name = f"{active_prefix}/{rel_path}" if active_prefix else rel_path
+        try:
+            t0 = time.monotonic()
+            if GCS_TRANSPORT == "grpc":
+                self._upload_grpc(obj_name, src)
+            else:
+                from google.cloud import storage
+
+                bucket = storage.Client().bucket(GCS_BUCKET)
+                bucket.blob(obj_name).upload_from_filename(str(src), content_type="application/octet-stream")
+            logger.info(
+                "gcs[%s] uploaded updated megacache gs://%s/%s (%.2f MB) in %.2fs",
+                GCS_TRANSPORT,
+                GCS_BUCKET,
+                obj_name,
+                local_size / 1e6,
+                time.monotonic() - t0,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("gcs megacache upload skipped (%s): %s", obj_name, exc)
+            return False
 
 
 gcs_fetcher = _GcsFetcher()
@@ -646,16 +765,95 @@ class EmbedCache:
 embed_cache = EmbedCache()
 
 
+class GpuScheduler:
+    """Cooperative priority GPU mutex (`P0: /encode` -> `P1: /image & /sketch-batch` -> `P2: /generate per-shot`)
+    with fair aging (`P2` waiting >= `video_aging_sec` promotes ahead of `P1` to prevent video starvation),
+    strict FIFO ordering within each effective tier, and clean cancellation while waiting."""
+
+    def __init__(self, *, video_aging_sec: float = GPU_VIDEO_AGING_SEC) -> None:
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._waiters: list[tuple[int, int, float]] = []
+        self._granted: tuple[int, int, float] | None = None
+        self._seq = 0
+        self._busy = False
+        self._video_aging_sec = max(0.0, float(video_aging_sec))
+
+    def _effective_key(self, entry: tuple[int, int, float], now: float) -> tuple[int, int]:
+        prio, seq, enqueued_at = entry
+        if prio <= GPU_PRIO_ENCODE:
+            return (0, seq)
+        if prio >= GPU_PRIO_VIDEO and (now - enqueued_at) >= self._video_aging_sec:
+            return (1, seq)
+        if prio == GPU_PRIO_IMAGE:
+            return (2, seq)
+        return (3, seq)
+
+    def _grant_next_locked(self) -> None:
+        if self._busy or self._granted is not None or not self._waiters:
+            return
+        now = time.monotonic()
+        self._granted = min(self._waiters, key=lambda e: self._effective_key(e, now))
+        self._cond.notify_all()
+
+    @contextmanager
+    def acquire(
+        self,
+        priority: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[None]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise HTTPException(status_code=499, detail="Request cancelled")
+        with self._cond:
+            self._seq += 1
+            entry = (int(priority), self._seq, time.monotonic())
+            self._waiters.append(entry)
+            self._grant_next_locked()
+            acquired = False
+            try:
+                while self._granted != entry:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise HTTPException(status_code=499, detail="Request cancelled")
+                    self._cond.wait(timeout=0.1 if cancel_event is not None else None)
+                self._waiters.remove(entry)
+                self._granted = None
+                self._busy = True
+                acquired = True
+            finally:
+                if not acquired:
+                    try:
+                        self._waiters.remove(entry)
+                    except ValueError:
+                        pass
+                    if self._granted == entry:
+                        self._granted = None
+                    self._grant_next_locked()
+        try:
+            yield
+        finally:
+            if acquired:
+                with self._cond:
+                    self._busy = False
+                    self._grant_next_locked()
+
+
 class FleetDispatcher:
     """Zero-collision strict-FIFO Blackwell fleet scheduler on Anchor (`WORKER_ROLE=all`):
     Resolves ready `video-burst` pod IPs via headless DNS, preserves strict chronological FIFO
-    stanza dispatch order, wakes cleanly in <=200ms on cancellation, and scales `video-burst`
-    across 3 independent zones whenever queued + in-flight > 1."""
+    stanza dispatch order, routes `/image` & `/sketch-batch` strictly to Klein-enabled burst pods,
+    wakes cleanly in <=200ms on cancellation, and scales `video-burst` across 3 zones on demand."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pod_busy: dict[str, int] = {}
+        self._image_in_flight: dict[str, int] = {}
+        self._image_waiting = 0
+        self._last_klein_ready_count = 0
+        self._last_image_demand = 0
+        self._klein_probe_cache: dict[str, tuple[bool, float]] = {}
+        self._klein_probe_lock = threading.Lock()
         self._pod_missing_since: dict[str, float] = {}
         self._anchor_busy = 0
         self._waiting = 0
@@ -670,6 +868,155 @@ class FleetDispatcher:
             return sorted({info[4][0] for info in infos})
         except Exception:
             return []
+
+    def invalidate_klein_probe(self, ip: str) -> None:
+        with self._klein_probe_lock:
+            self._klein_probe_cache.pop(ip, None)
+
+    def _probe_klein_ready(self, ip: str, *, force: bool = False) -> bool:
+        now = time.monotonic()
+        if not force:
+            with self._klein_probe_lock:
+                cached = self._klein_probe_cache.get(ip)
+                if cached is not None:
+                    ready_flag, ts = cached
+                    ttl = 10.0 if ready_flag else 2.0
+                    if (now - ts) < ttl:
+                        return ready_flag
+        ready_flag = False
+        try:
+            with httpx.Client(timeout=httpx.Timeout(connect=1.0, read=1.5, write=1.0, pool=1.0)) as cli:
+                resp = cli.get(f"http://{ip}:{BURST_PORT}/health")
+                if resp.status_code == 200:
+                    ready_flag = bool(resp.json().get("klein_ready"))
+        except Exception:
+            ready_flag = False
+        with self._klein_probe_lock:
+            self._klein_probe_cache[ip] = (ready_flag, time.monotonic())
+        return ready_flag
+
+    def discover_klein_burst_ips(self, *, force: bool = False) -> list[str]:
+        ips = self.discover_burst_ips()
+        if not ips:
+            with self._klein_probe_lock:
+                self._klein_probe_cache.clear()
+            with self._cond:
+                self._last_klein_ready_count = 0
+            return []
+        live_set = set(ips)
+        with self._klein_probe_lock:
+            for stale in [k for k in self._klein_probe_cache if k not in live_set]:
+                self._klein_probe_cache.pop(stale, None)
+        if len(ips) == 1:
+            ready = ips if self._probe_klein_ready(ips[0], force=force) else []
+            with self._cond:
+                self._last_klein_ready_count = len(ready)
+            return ready
+        ready_ips: list[str] = []
+        with ThreadPoolExecutor(max_workers=min(8, len(ips))) as pool:
+            futs = {pool.submit(self._probe_klein_ready, ip, force=force): ip for ip in ips}
+            for fut in as_completed(futs):
+                ip = futs[fut]
+                try:
+                    if fut.result():
+                        ready_ips.append(ip)
+                except Exception:
+                    pass
+        ready_ips.sort()
+        with self._cond:
+            self._last_klein_ready_count = len(ready_ips)
+        return ready_ips
+
+    def cached_klein_burst_ready(self) -> int:
+        live = set(self.discover_burst_ips())
+        with self._klein_probe_lock:
+            return sum(1 for ip, (flag, _ts) in self._klein_probe_cache.items() if ip in live and flag)
+
+    def _sync_image_demand(self, concurrent_images: int, ready_count: int) -> None:
+        if WORKER_ROLE != "all":
+            return
+        needed = min(MAX_BURST_REPLICAS, concurrent_images) if concurrent_images > ready_count else 0
+        with self._cond:
+            prev = self._last_image_demand
+            if needed == 0 and prev == 0:
+                return
+            self._last_image_demand = needed
+        total = demand_tracker.set_job("klein-image", needed, ttl_sec=120.0)
+        if burst_scaler.enabled():
+            threading.Thread(
+                target=burst_scaler.sync,
+                args=(total, self.active_burst_in_flight()),
+                daemon=True,
+            ).start()
+
+    def acquire_klein_burst(
+        self,
+        *,
+        timeout_sec: float = 180.0,
+        cancel_event: threading.Event | None = None,
+        demand_hint: int = 1,
+    ) -> str:
+        """Select the least-loaded Klein-ready burst pod IP (decoupled from video stanza reservations
+        so `/image` preempts on burst via P1 cooperative priority in <=1 shot). Tracks concurrent
+        `/image` demand and triggers BurstScaler whenever concurrent demand exceeds ready burst pods."""
+        deadline = time.monotonic() + timeout_sec
+        with self._cond:
+            self._image_waiting += 1
+        waiting = True
+        last_empty_signaled = 0
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise HTTPException(status_code=499, detail="Image generation cancelled")
+                ready_ips = self.discover_klein_burst_ips()
+                if ready_ips:
+                    with self._cond:
+                        chosen = min(
+                            ready_ips,
+                            key=lambda ip: (self._image_in_flight.get(ip, 0), self._pod_busy.get(ip, 0), ip),
+                        )
+                        self._image_waiting = max(0, self._image_waiting - 1)
+                        waiting = False
+                        self._image_in_flight[chosen] = self._image_in_flight.get(chosen, 0) + 1
+                        concurrent = sum(self._image_in_flight.values()) + self._image_waiting
+                    self._sync_image_demand(max(demand_hint, concurrent), len(ready_ips))
+                    return chosen
+                with self._cond:
+                    concurrent = max(demand_hint, sum(self._image_in_flight.values()) + self._image_waiting)
+                if concurrent > last_empty_signaled:
+                    last_empty_signaled = concurrent
+                    self._sync_image_demand(concurrent, 0)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise HTTPException(status_code=503, detail="No Klein-ready burst worker available")
+                time.sleep(min(0.5, remaining))
+        finally:
+            if waiting:
+                with self._cond:
+                    self._image_waiting = max(0, self._image_waiting - 1)
+                    remaining_images = sum(self._image_in_flight.values()) + self._image_waiting
+                    ready_count = self._last_klein_ready_count
+                self._sync_image_demand(remaining_images, ready_count)
+
+    def release_klein_burst(self, ip: str) -> None:
+        with self._cond:
+            cur = self._image_in_flight.get(ip, 0)
+            if cur <= 1:
+                self._image_in_flight.pop(ip, None)
+            else:
+                self._image_in_flight[ip] = cur - 1
+            remaining_images = sum(self._image_in_flight.values()) + self._image_waiting
+            ready_count = self._last_klein_ready_count
+        self._sync_image_demand(remaining_images, ready_count)
+
+    @contextmanager
+    def track_klein_in_flight(self, ip: str) -> Iterator[None]:
+        with self._cond:
+            self._image_in_flight[ip] = self._image_in_flight.get(ip, 0) + 1
+        try:
+            yield
+        finally:
+            self.release_klein_burst(ip)
 
     def reap_stale_burst_ips(self, grace_sec: float = 20.0) -> int:
         live = set(self.discover_burst_ips())
@@ -819,6 +1166,16 @@ class FleetDispatcher:
         with self._cond:
             return sum(v for v in self._pod_busy.values() if v > 0)
 
+    def klein_in_flight(self) -> int:
+        with self._cond:
+            return min(MAX_BURST_REPLICAS, sum(self._image_in_flight.values()) + self._image_waiting)
+
+    def active_burst_in_flight(self) -> int:
+        with self._cond:
+            video_busy = sum(v for v in self._pod_busy.values() if v > 0)
+            klein_busy = min(MAX_BURST_REPLICAS, sum(self._image_in_flight.values()) + self._image_waiting)
+            return max(video_busy, klein_busy)
+
     def total_in_flight(self) -> int:
         with self._cond:
             return self._anchor_busy + sum(v for v in self._pod_busy.values() if v > 0)
@@ -938,7 +1295,7 @@ class Engine:
 
     def __init__(self) -> None:
         self.init_lock = threading.Lock()
-        self.render_lock = threading.Lock()
+        self.gpu_scheduler = GpuScheduler()
         self.encode_lock = threading.Lock()
         self.gpu_count = torch.cuda.device_count() if torch.cuda.is_available() else 0
         self.encode_device = (
@@ -953,9 +1310,44 @@ class Engine:
         self.single_runner: SingleGpuRunner | None = None
         self._vae_queue: Any = None
         self.neg_embeds_b64: str | None = None
+        self.klein: Klein | None = None
+        self.klein_ready = False
         self.base_loaded = False
         self.warmed = False
         self.load_ms: int | None = None
+
+    def _fetch_klein_weights(self) -> None:
+        """Selectively fetch native unquantized BF16 FLUX 3 Image Klein files from GCS over DirectPath gRPC
+        (`model.safetensors`, `config.json`, `ae.safetensors`, `text_encoder/*`) asynchronously during LTX warmup."""
+        t0 = time.monotonic()
+        tasks: list[tuple[str, Path]] = [
+            (rel, KLEIN_MODELS_DIR / rel) for rel in KLEIN_CORE_FILES
+        ]
+        if GCS_BUCKET:
+            te_prefix = f"{KLEIN_GCS_PREFIX}/{KLEIN_TE_PREFIX}" if KLEIN_GCS_PREFIX else KLEIN_TE_PREFIX
+            te_objs = gcs_fetcher.list_objects(te_prefix)
+            if not te_objs:
+                raise RuntimeError(f"Missing FLUX 3 Image Klein text_encoder files in gs://{GCS_BUCKET}/{te_prefix}/")
+            prefix_strip = f"{KLEIN_GCS_PREFIX}/" if KLEIN_GCS_PREFIX else ""
+            for obj_name in te_objs:
+                rel = obj_name[len(prefix_strip) :] if prefix_strip and obj_name.startswith(prefix_strip) else obj_name
+                if Path(rel).name in KLEIN_TE_SKIP:
+                    continue
+                tasks.append((rel, KLEIN_MODELS_DIR / rel))
+        else:
+            if not (KLEIN_MODELS_DIR / KLEIN_TE_PREFIX).is_dir():
+                raise RuntimeError(f"Missing local FLUX 3 Image Klein text_encoder directory: {KLEIN_MODELS_DIR / KLEIN_TE_PREFIX}")
+
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(tasks)))) as pool:
+            futs = [pool.submit(gcs_fetcher.ensure_file, rel, dst, prefix=KLEIN_GCS_PREFIX) for rel, dst in tasks]
+            for fut in as_completed(futs):
+                fut.result()
+        logger.info(
+            "klein[%s] BF16 weights staged (%d files) in %.2fs",
+            GCS_TRANSPORT,
+            len(tasks),
+            time.monotonic() - t0,
+        )
 
     def _ensure_lora(self, lora_key: str) -> Path:
         rel = LORA_RELS.get(lora_key)
@@ -1079,6 +1471,14 @@ class Engine:
                 self.neg_embeds_b64 = self._fetch_anchor_negative_embed()
 
             # Phase 3: Launch GPU-resident Distilled Blackwell inference fleet (2+ GPUs -> SP, 1 GPU -> SingleGpuRunner)
+            # When KLEIN_ENABLED=true (video-burst), overlap BF16 Klein DirectPath gRPC fetch asynchronously
+            # with LTX-2.5's warmup (~17s fetch completely hidden inside LTX's ~52s warmup -> net cold start ~83s).
+            klein_fetch_pool: ThreadPoolExecutor | None = None
+            klein_fetch_fut: Any = None
+            if KLEIN_ENABLED:
+                klein_fetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klein-fetch")
+                klein_fetch_fut = klein_fetch_pool.submit(self._fetch_klein_weights)
+
             setup_kwargs: dict[str, Any] = {
                 "models_dir": str(MODELS_DIR),
                 "dev_path": str(DEV_TRANSFORMER_PATH),
@@ -1100,20 +1500,55 @@ class Engine:
                 "neg_embeds_b64": self.neg_embeds_b64,
             }
 
-            if self.gpu_count >= 2:
-                spawn_ctx = torch.multiprocessing.get_context("spawn")
-                self._vae_queue = spawn_ctx.SimpleQueue()
-                setup_kwargs["vae_queue"] = self._vae_queue
-                self.mgpu = MGPUController(LtxSpRunner, num_gpus=self.gpu_count, cpu_threads_per_rank=8)
-                self.mgpu.start(timeout=timedelta(seconds=300), **setup_kwargs)
-            else:
-                self.single_runner = SingleGpuRunner(**setup_kwargs)
+            try:
+                if self.gpu_count >= 2:
+                    spawn_ctx = torch.multiprocessing.get_context("spawn")
+                    self._vae_queue = spawn_ctx.SimpleQueue()
+                    setup_kwargs["vae_queue"] = self._vae_queue
+                    self.mgpu = MGPUController(LtxSpRunner, num_gpus=self.gpu_count, cpu_threads_per_rank=8)
+                    self.mgpu.start(timeout=timedelta(seconds=300), **setup_kwargs)
+                else:
+                    self.single_runner = SingleGpuRunner(**setup_kwargs)
+
+                if KLEIN_ENABLED and klein_fetch_fut is not None:
+                    klein_fetch_fut.result()
+                    klein_device = torch.device("cuda", 0) if self.gpu_count >= 1 else torch.device("cpu")
+                    klein = Klein(
+                        KLEIN_MODELS_DIR,
+                        device=klein_device,
+                        punch_fn=_punch_safetensors_weights,
+                        compile_dit=KLEIN_COMPILE,
+                    )
+                    klein.load()
+                    klein.warmup()
+                    self.klein = klein
+                    self.klein_ready = True
+            finally:
+                if klein_fetch_pool is not None:
+                    klein_fetch_pool.shutdown(wait=False)
+
+            # Export and asynchronously persist updated Mega-Cache back to GCS whenever cache artifact changed
+            mc_exported = export_megacache()
+            if (
+                mc_exported is not None
+                and MEGACACHE_UPLOAD
+                and GCS_BUCKET
+                and MEGACACHE_REL
+                and mc_exported[1] > 0
+                and mc_exported[1] != get_loaded_megacache_bytes()
+            ):
+                threading.Thread(
+                    target=gcs_fetcher.upload_file,
+                    args=(MEGACACHE_REL, mc_exported[0]),
+                    name="megacache-upload",
+                    daemon=True,
+                ).start()
 
             self.base_loaded = True
             self.warmed = True
             self.load_ms = int((time.monotonic() - t0) * 1000)
             logger.info(
-                "LTX-2.5 worker[%s] READY in %.2fs (gpus=%d, mode=%s, precision=%s, backend=%s, cudagraph=%s, diffvae=%s)",
+                "LTX-2.5 worker[%s] READY in %.2fs (gpus=%d, mode=%s, precision=%s, backend=%s, cudagraph=%s, diffvae=%s, klein=%s)",
                 WORKER_ROLE,
                 self.load_ms / 1000.0,
                 self.gpu_count,
@@ -1122,6 +1557,7 @@ class Engine:
                 COMPILE_BACKEND,
                 USE_CUDAGRAPH,
                 DIFFVAE_MODE_RAW,
+                self.klein_ready,
             )
             threading.Thread(target=self._bg_prefetch_secondary, name="ltx-secondary-fetch", daemon=True).start()
 
@@ -1145,13 +1581,47 @@ class Engine:
                 del raw_outputs
             return results
 
-        # Gemma 4 is already GPU-resident (~26 GB); serialize with render_lock on 1-GPU so peak DiffVAE
-        # activations never contend with Gemma 4 attention buffers.
+        # P0 cooperative priority on 1-GPU Anchor: executes immediately between individual video shots (~40ms).
         with self.encode_lock:
             if self.gpu_count <= 1:
-                with self.render_lock:
+                with self.gpu_scheduler.acquire(GPU_PRIO_ENCODE):
                     return _run_resident()
             return _run_resident()
+
+    def generate_image(
+        self,
+        *,
+        prompt: str,
+        width: int,
+        height: int,
+        refs: Sequence[bytes],
+        bboxes: list[dict[str, Any]] | None,
+        seed: int | None,
+        mode: Literal["compose", "edit"] = "compose",
+        steps: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bytes, int, int, int, int]:
+        """Run native BF16 FLUX 3 Image Klein under P1 cooperative GPU priority."""
+        self._ensure_base_loaded()
+        if not KLEIN_ENABLED or self.klein is None or not self.klein_ready:
+            raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is not enabled on this worker")
+        with self.gpu_scheduler.acquire(GPU_PRIO_IMAGE, cancel_event=cancel_event):
+            t0 = time.monotonic()
+            try:
+                jpeg_bytes, out_seed, out_w, out_h = self.klein.generate(
+                    prompt=prompt,
+                    width=width,
+                    height=height,
+                    refs=refs,
+                    bboxes=bboxes,
+                    seed=seed,
+                    mode=mode,
+                    steps=steps,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            infer_ms = int((time.monotonic() - t0) * 1000)
+            return jpeg_bytes, out_seed, out_w, out_h, infer_ms
 
     def ensure_job_weights(
         self,
@@ -1179,7 +1649,28 @@ class Engine:
         cancel_event: threading.Event,
     ) -> Iterator[dict[str, Any]]:
         self._ensure_base_loaded()
-        with self.render_lock:
+        if self.mgpu is None and kind == "stanza":
+            assert self.single_runner is not None
+
+            @contextmanager
+            def _per_shot_gpu_guard() -> Iterator[None]:
+                with self.gpu_scheduler.acquire(GPU_PRIO_VIDEO, cancel_event=cancel_event):
+                    if not cancellation_registry.set_active_local(request_id, job_id, song_id, cancel_event):
+                        raise HTTPException(status_code=499, detail="Render cancelled")
+                    try:
+                        yield
+                    finally:
+                        cancellation_registry.clear_active_local(request_id)
+
+            try:
+                for item in self.single_runner.stream(kind="stanza", job=job, shot_gpu_guard=_per_shot_gpu_guard):
+                    yield item
+            except GenerationCancelledError as exc:
+                logger.info("single-gpu stanza cancelled cleanly: req=%s", request_id)
+                raise HTTPException(status_code=499, detail="Render cancelled") from exc
+            return
+
+        with self.gpu_scheduler.acquire(GPU_PRIO_VIDEO, cancel_event=cancel_event):
             if not cancellation_registry.set_active_local(request_id, job_id, song_id, cancel_event):
                 raise HTTPException(status_code=499, detail="Render cancelled")
             try:
@@ -1221,6 +1712,8 @@ class Engine:
             "compile_backend": COMPILE_BACKEND,
             "cudagraph": USE_CUDAGRAPH,
             "diffvae": DIFFVAE_MODE_RAW,
+            "klein_enabled": KLEIN_ENABLED,
+            "klein_ready": self.klein_ready,
             "load_ms": self.load_ms,
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
@@ -1265,8 +1758,9 @@ async def _lifespan(_app: FastAPI):
             time.sleep(10.0)
             try:
                 fleet_dispatcher.reap_stale_burst_ips()
+                fleet_dispatcher.discover_klein_burst_ips()
                 desired, _ = demand_tracker.snapshot()
-                burst_scaler.sync(desired, fleet_dispatcher.burst_in_flight())
+                burst_scaler.sync(desired, fleet_dispatcher.active_burst_in_flight())
             except Exception:
                 logger.exception("burst scaler tick failed")
 
@@ -1533,7 +2027,7 @@ class EditRequest(BaseModel):
     request_id: str | None = Field(default=None, max_length=160)
     job_id: str | None = Field(default=None, max_length=160)
     song_id: str | None = Field(default=None, max_length=160)
-    edit_kind: Literal["retake", "inpaint", "clean_plate", "day_to_night", "refine"] = "retake"
+    edit_kind: Literal["retake", "clean_plate", "day_to_night", "refine"] = "retake"
     video_url: str
     prompt: str = Field(..., min_length=1, max_length=4000)
     prompt_embeds_b64: str | None = None
@@ -1547,6 +2041,36 @@ class EditRequest(BaseModel):
     audio_url: str | None = None
     audio_b64: str | None = None
     conditioning_strength: float = Field(1.0, ge=0.0, le=1.0)
+
+
+class ImageRequest(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    width: int = Field(1360, ge=64, le=4096)
+    height: int = Field(768, ge=64, le=4096)
+    refs: list[str] = Field(default_factory=list, max_length=10)
+    bboxes: list[dict[str, Any]] | None = None
+    mode: Literal["compose", "edit"] = "compose"
+    steps: int | None = Field(default=None, ge=4, le=16)
+    seed: int | None = None
+
+
+class SketchBatchItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=128)
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    width: int = Field(1360, ge=64, le=4096)
+    height: int = Field(768, ge=64, le=4096)
+    ref_ids: list[str] = Field(default_factory=list, max_length=10)
+    bboxes: list[dict[str, Any]] | None = None
+    mode: Literal["compose", "edit"] = "compose"
+    steps: int | None = Field(default=None, ge=4, le=16)
+    seed: int | None = None
+
+
+class SketchBatchRequest(BaseModel):
+    shared_refs: dict[str, str] = Field(default_factory=dict)
+    items: list[SketchBatchItem] = Field(..., min_length=1, max_length=128)
 
 
 class UpscaleRequest(BaseModel):
@@ -1576,6 +2100,13 @@ def health() -> dict[str, object]:
         "draining": draining_event.is_set(),
         "warmed": engine.warmed,
         "base_loaded": engine.base_loaded,
+        "klein_enabled": KLEIN_ENABLED,
+        "klein_ready": engine.klein_ready,
+        "klein_burst_ready": (
+            fleet_dispatcher.cached_klein_burst_ready()
+            if WORKER_ROLE == "all"
+            else (1 if engine.klein_ready else 0)
+        ),
         "load_ms": engine.load_ms,
         "cuda": torch.cuda.is_available(),
         "gpus": engine.gpu_count,
@@ -1607,6 +2138,8 @@ def ready() -> Response:
         return Response(content='{"ready":false,"draining":true}', media_type="application/json", status_code=503)
     if not engine.base_loaded:
         return Response(content='{"ready":false}', media_type="application/json", status_code=503)
+    if KLEIN_ENABLED and not engine.klein_ready:
+        return Response(content='{"ready":false,"klein_ready":false}', media_type="application/json", status_code=503)
     if engine.mgpu is not None and not engine.mgpu.is_alive:
         return Response(content='{"ready":false}', media_type="application/json", status_code=503)
     return Response(content='{"ready":true}', media_type="application/json", status_code=200)
@@ -1625,7 +2158,7 @@ def set_demand(req: DemandRequest, authorization: str | None = Header(default=No
     if burst_scaler.enabled():
         threading.Thread(
             target=burst_scaler.sync,
-            args=(total, fleet_dispatcher.burst_in_flight()),
+            args=(total, fleet_dispatcher.active_burst_in_flight()),
             daemon=True,
         ).start()
     return {"ok": True, "desired": total, "burst_ready": len(fleet_dispatcher.discover_burst_ips())}
@@ -1891,6 +2424,7 @@ async def generate(
         done_ev.set()
         watcher.cancel()
         cancellation_registry.unregister(req_id)
+
 
 
 def _execute_stanza_local_stream(
@@ -2199,12 +2733,11 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
                     audio_path = _pad_audio_to_duration(norm_src, tmp / "src_audio.wav", clip_sec)
             job_spec["audio_path"] = str(audio_path) if audio_path else None
 
-            if req.edit_kind == "inpaint":
+            if req.mask_url or req.mask_b64:
                 mask_src = _materialize_input(tmp, "mask.png", req.mask_url, req.mask_b64)
-                if not mask_src:
-                    raise HTTPException(status_code=400, detail="Inpaint edit requires mask_url or mask_b64")
-                mask_mp4 = _prepare_mask_video(mask_src, tmp / "mask.mp4", width // 2, height // 2, num_frames, fps)
-                job_spec["mask_mp4"] = str(mask_mp4)
+                if mask_src:
+                    mask_mp4 = _prepare_mask_video(mask_src, tmp / "mask.mp4", width // 2, height // 2, num_frames, fps)
+                    job_spec["mask_mp4"] = str(mask_mp4)
 
         for _ in engine.run_stream_job(
             kind="edit",
@@ -2283,6 +2816,7 @@ async def edit_clip(
         done_ev.set()
         watcher.cancel()
         cancellation_registry.unregister(req_id)
+
 
 
 def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: threading.Event) -> Response:
@@ -2388,3 +2922,385 @@ async def upscale_clip(
         done_ev.set()
         watcher.cancel()
         cancellation_registry.unregister(req_id)
+
+
+def _validate_image_dims(width: int, height: int) -> None:
+    if width < 64 or width > 4096 or height < 64 or height > 4096:
+        raise HTTPException(status_code=422, detail=f"width and height must be in [64, 4096], got {width}x{height}")
+    if width % 16 != 0 or height % 16 != 0:
+        raise HTTPException(status_code=422, detail=f"width and height must be multiples of 16, got {width}x{height}")
+
+
+def _decode_b64_image(raw: str, *, label: str) -> bytes:
+    payload = raw.strip()
+    if payload.startswith("data:") and "," in payload:
+        payload = payload.split(",", 1)[1]
+    try:
+        decoded = base64.b64decode(payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid base64 image in {label}") from exc
+    if not decoded:
+        raise HTTPException(status_code=422, detail=f"Empty image bytes in {label}")
+    return decoded
+
+
+@app.post("/image")
+async def generate_image_endpoint(
+    request: Request,
+    req: ImageRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> Response:
+    _check_auth(authorization)
+    if not req.prompt.strip():
+        raise HTTPException(status_code=422, detail="prompt must be non-empty")
+    _validate_image_dims(req.width, req.height)
+    req_id = req.request_id or f"img-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req.job_id)
+    done_ev = asyncio.Event()
+    assigned_burst_ip: list[str | None] = [None]
+    watcher = asyncio.create_task(_watch_disconnect(request, req_id, done_ev, assigned_burst_ip, authorization))
+
+    def _run_sync() -> Response:
+        if KLEIN_ENABLED:
+            refs = [_decode_b64_image(r, label=f"refs[{i}]") for i, r in enumerate(req.refs)]
+            jpeg_bytes, out_seed, out_w, out_h, infer_ms = engine.generate_image(
+                prompt=req.prompt,
+                width=req.width,
+                height=req.height,
+                refs=refs,
+                bboxes=req.bboxes,
+                seed=req.seed,
+                mode=req.mode,
+                steps=req.steps,
+                cancel_event=cancel_ev,
+            )
+            logger.info(
+                "image[%s] %dx%d mode=%s steps=%s refs=%d bboxes=%d infer=%dms bytes=%d",
+                WORKER_ROLE,
+                out_w,
+                out_h,
+                req.mode,
+                req.steps or "default",
+                len(refs),
+                len(req.bboxes or ()),
+                infer_ms,
+                len(jpeg_bytes),
+            )
+            return Response(
+                content=jpeg_bytes,
+                media_type="image/jpeg",
+                headers={
+                    "X-Seed": str(out_seed),
+                    "X-Infer-Ms": str(infer_ms),
+                    "X-Width": str(out_w),
+                    "X-Height": str(out_h),
+                },
+            )
+
+        if x_internal_direct == "1" or not BURST_HEADLESS_HOST:
+            raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is only enabled on burst workers")
+
+        ip = fleet_dispatcher.acquire_klein_burst(cancel_event=cancel_ev, demand_hint=1)
+        assigned_burst_ip[0] = ip
+        try:
+            payload = req.model_dump()
+            payload["request_id"] = req_id
+            payload["job_id"] = req.job_id
+            with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+                try:
+                    resp = cli.post(
+                        f"http://{ip}:{BURST_PORT}/image",
+                        json=payload,
+                        headers=_forward_headers(authorization),
+                    )
+                except httpx.TransportError as exc:
+                    fleet_dispatcher.invalidate_klein_probe(ip)
+                    raise HTTPException(status_code=502, detail=f"Burst Klein worker {ip} failed: {exc}") from exc
+            if resp.status_code == 503:
+                fleet_dispatcher.invalidate_klein_probe(ip)
+            if resp.status_code >= 400:
+                raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
+            header_canon = {
+                "x-seed": "X-Seed",
+                "x-infer-ms": "X-Infer-Ms",
+                "x-width": "X-Width",
+                "x-height": "X-Height",
+            }
+            return Response(
+                content=resp.content,
+                media_type="image/jpeg",
+                headers={
+                    header_canon[k.lower()]: v
+                    for k, v in resp.headers.items()
+                    if k.lower() in header_canon
+                },
+            )
+        finally:
+            fleet_dispatcher.release_klein_burst(ip)
+
+    try:
+        return await asyncio.to_thread(_run_sync)
+    finally:
+        done_ev.set()
+        watcher.cancel()
+        cancellation_registry.unregister(req_id)
+
+
+@app.post("/sketch-batch")
+async def sketch_batch_endpoint(
+    request: Request,
+    req: SketchBatchRequest,
+    authorization: str | None = Header(default=None),
+    x_internal_direct: str | None = Header(default=None),
+) -> StreamingResponse:
+    _check_auth(authorization)
+    for idx, item in enumerate(req.items):
+        if not item.prompt.strip():
+            raise HTTPException(status_code=422, detail=f"items[{idx}] ({item.id}) prompt must be non-empty")
+        _validate_image_dims(item.width, item.height)
+        for rid in item.ref_ids:
+            if rid not in req.shared_refs:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"items[{idx}] ({item.id}) references unknown ref_id={rid!r}",
+                )
+
+    if not KLEIN_ENABLED and (x_internal_direct == "1" or not BURST_HEADLESS_HOST):
+        raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is only enabled on burst workers")
+
+    decoded_shared: dict[str, bytes] = (
+        {rid: _decode_b64_image(b64, label=f"shared_refs[{rid}]") for rid, b64 in req.shared_refs.items()}
+        if KLEIN_ENABLED
+        else {}
+    )
+
+    req_id = f"sketch-{uuid.uuid4().hex[:12]}"
+    cancel_ev = cancellation_registry.register(req_id, req_id)
+    client_gone_ev = threading.Event()
+    out_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+
+    def _enqueue(chunk: bytes | None) -> bool:
+        while not client_gone_ev.is_set():
+            try:
+                out_q.put(chunk, timeout=0.5)
+                return True
+            except queue.Full:
+                if client_gone_ev.is_set() or (chunk is not None and cancel_ev.is_set()):
+                    return False
+        return False
+
+    def _emit_line(obj: dict[str, Any]) -> bool:
+        return _enqueue((json.dumps(obj) + "\n").encode("utf-8"))
+
+    def _producer() -> None:
+        demand_key = f"sketch-{req_id}"
+        demand_set = False
+        try:
+            if KLEIN_ENABLED:
+                for item in req.items:
+                    if cancel_ev.is_set() or client_gone_ev.is_set():
+                        return
+                    try:
+                        item_refs = [decoded_shared[rid] for rid in item.ref_ids]
+                        jpeg_bytes, out_seed, _w, _h, infer_ms = engine.generate_image(
+                            prompt=item.prompt,
+                            width=item.width,
+                            height=item.height,
+                            refs=item_refs,
+                            bboxes=item.bboxes,
+                            seed=item.seed,
+                            mode=item.mode,
+                            steps=item.steps,
+                            cancel_event=cancel_ev,
+                        )
+                        if not _emit_line(
+                            {
+                                "id": item.id,
+                                "ok": True,
+                                "jpeg_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
+                                "seed": out_seed,
+                                "infer_ms": infer_ms,
+                            }
+                        ):
+                            return
+                    except HTTPException as exc:
+                        if exc.status_code == 499:
+                            return
+                        if not _emit_line({"id": item.id, "ok": False, "error": str(exc.detail)[:300]}):
+                            return
+                    except Exception as exc:
+                        logger.exception("sketch-batch[%s] item=%s failed", WORKER_ROLE, item.id)
+                        if not _emit_line({"id": item.id, "ok": False, "error": str(exc)[:300]}):
+                            return
+                return
+
+            # Anchor fleet dispatch: signal BurstScaler demand on multi-item batches and fan out across
+            # all ready Klein-enabled burst workers (dynamically adding newly scaled workers mid-batch).
+            desired_burst = min(MAX_BURST_REPLICAS, max(MIN_BURST_REPLICAS, len(req.items)))
+            total_demand = demand_tracker.set_job(demand_key, desired_burst, ttl_sec=180.0)
+            demand_set = True
+            if burst_scaler.enabled():
+                threading.Thread(
+                    target=burst_scaler.sync,
+                    args=(total_demand, fleet_dispatcher.active_burst_in_flight()),
+                    daemon=True,
+                ).start()
+
+            work_q: queue.Queue[tuple[SketchBatchItem, int]] = queue.Queue()
+            for item in req.items:
+                work_q.put((item, 0))
+
+            pending_lock = threading.Lock()
+            pending_items = len(req.items)
+            worker_threads: dict[str, threading.Thread] = {}
+            ip_backoff_until: dict[str, float] = {}
+            headers = _forward_headers(authorization)
+
+            def _mark_done() -> None:
+                nonlocal pending_items
+                with pending_lock:
+                    pending_items = max(0, pending_items - 1)
+
+            def _remaining_items() -> int:
+                with pending_lock:
+                    return pending_items
+
+            def _burst_worker(ip: str) -> None:
+                with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+                    while not cancel_ev.is_set() and not client_gone_ev.is_set():
+                        try:
+                            item, attempt = work_q.get_nowait()
+                        except queue.Empty:
+                            return
+                        payload = {
+                            "request_id": f"{req_id}:{item.id}:{attempt}",
+                            "job_id": req_id,
+                            "prompt": item.prompt,
+                            "width": item.width,
+                            "height": item.height,
+                            "refs": [req.shared_refs[rid] for rid in item.ref_ids],
+                            "bboxes": item.bboxes,
+                            "mode": item.mode,
+                            "steps": item.steps,
+                            "seed": item.seed,
+                        }
+                        with fleet_dispatcher.track_klein_in_flight(ip):
+                            try:
+                                resp = cli.post(f"http://{ip}:{BURST_PORT}/image", json=payload, headers=headers)
+                            except httpx.TransportError as exc:
+                                fleet_dispatcher.invalidate_klein_probe(ip)
+                                ip_backoff_until[ip] = time.monotonic() + 5.0
+                                if attempt < 1 and not cancel_ev.is_set() and not client_gone_ev.is_set():
+                                    work_q.put((item, attempt + 1))
+                                else:
+                                    _emit_line({"id": item.id, "ok": False, "error": f"Burst worker {ip}: {exc}"[:300]})
+                                    _mark_done()
+                                return
+                        if resp.status_code == 503:
+                            fleet_dispatcher.invalidate_klein_probe(ip)
+                            ip_backoff_until[ip] = time.monotonic() + 5.0
+                            if attempt < 1 and not cancel_ev.is_set() and not client_gone_ev.is_set():
+                                work_q.put((item, attempt + 1))
+                            else:
+                                _emit_line({"id": item.id, "ok": False, "error": resp.text[:300] or "Burst worker unavailable"})
+                                _mark_done()
+                            return
+                        if resp.status_code >= 400:
+                            _emit_line({"id": item.id, "ok": False, "error": resp.text[:300]})
+                            _mark_done()
+                            continue
+                        seed_hdr = resp.headers.get("x-seed")
+                        ms_hdr = resp.headers.get("x-infer-ms")
+                        _emit_line(
+                            {
+                                "id": item.id,
+                                "ok": True,
+                                "jpeg_b64": base64.b64encode(resp.content).decode("ascii"),
+                                "seed": int(seed_hdr) if seed_hdr and seed_hdr.lstrip("-").isdigit() else (item.seed or 0),
+                                "infer_ms": int(ms_hdr) if ms_hdr and ms_hdr.isdigit() else 0,
+                            }
+                        )
+                        _mark_done()
+
+            wait_deadline = time.monotonic() + 180.0
+            while _remaining_items() > 0 and not cancel_ev.is_set() and not client_gone_ev.is_set():
+                now = time.monotonic()
+                if not work_q.empty():
+                    ready_ips = fleet_dispatcher.discover_klein_burst_ips()
+                    for ip in ready_ips:
+                        if ip_backoff_until.get(ip, 0.0) > now:
+                            continue
+                        existing = worker_threads.get(ip)
+                        if existing is None or not existing.is_alive():
+                            t = threading.Thread(target=_burst_worker, args=(ip,), name=f"sketch-{ip}", daemon=True)
+                            worker_threads[ip] = t
+                            t.start()
+                alive = any(t.is_alive() for t in worker_threads.values())
+                if not alive and time.monotonic() >= wait_deadline:
+                    while not work_q.empty():
+                        try:
+                            rem, _attempt = work_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        _emit_line({"id": rem.id, "ok": False, "error": "No Klein-ready burst worker available"})
+                        _mark_done()
+                    break
+                time.sleep(0.5 if not alive else 1.5)
+
+            for t in worker_threads.values():
+                t.join(timeout=2.0 if client_gone_ev.is_set() else None)
+        except Exception as exc:
+            logger.exception("sketch-batch producer failed")
+            _emit_line({"id": req_id, "ok": False, "error": str(exc)[:300]})
+        finally:
+            if demand_set:
+                total_after = demand_tracker.set_job(demand_key, 0)
+                if burst_scaler.enabled():
+                    threading.Thread(
+                        target=burst_scaler.sync,
+                        args=(total_after, fleet_dispatcher.active_burst_in_flight()),
+                        daemon=True,
+                    ).start()
+            _enqueue(None)
+
+    threading.Thread(target=_producer, name="sketch-batch-producer", daemon=True).start()
+
+    async def _watch_sketch_disconnect(done_ev: asyncio.Event) -> None:
+        while not done_ev.is_set():
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=0.25)
+                return
+            except asyncio.TimeoutError:
+                pass
+            try:
+                if await request.is_disconnected():
+                    logger.info("client disconnected -> cancelling sketch-batch req=%s", req_id)
+                    client_gone_ev.set()
+                    cancellation_registry.cancel(request_id=req_id, job_id=req_id)
+                    if not KLEIN_ENABLED and WORKER_ROLE == "all":
+                        _fanout_burst_cancel({"job_id": req_id}, authorization)
+                    return
+            except Exception:
+                return
+
+    async def _async_stream():
+        done_ev = asyncio.Event()
+        watcher = asyncio.create_task(_watch_sketch_disconnect(done_ev))
+        try:
+            while True:
+                item = await asyncio.to_thread(out_q.get)
+                if item is None:
+                    break
+                yield item
+        finally:
+            client_gone_ev.set()
+            done_ev.set()
+            watcher.cancel()
+            cancellation_registry.cancel(request_id=req_id, job_id=req_id)
+            if not KLEIN_ENABLED and WORKER_ROLE == "all":
+                _fanout_burst_cancel({"job_id": req_id}, authorization)
+            cancellation_registry.unregister(req_id)
+
+    return StreamingResponse(_async_stream(), media_type="application/x-ndjson")
+
