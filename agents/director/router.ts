@@ -1,17 +1,42 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { FastifyPluginAsync, FastifyReply } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { PassThrough } from 'node:stream';
 import { z } from 'zod';
-import { withJobLock } from '../../broker/valkey.js';
+import {
+  deferPayment,
+  extractSessionToken,
+  finalizeDirectorPayment,
+  parseComposeToken,
+  PRICING,
+  priceSketches,
+  priceVideoDuration,
+  registerDirectorPayment,
+  requireSessionPayment,
+  SKETCH_ATOMICS,
+  updateDirectorPayment,
+  type SessionPaymentConfig,
+} from '../../broker/payment.js';
+import { valkey, withJobLock } from '../../broker/valkey.js';
 import { projectSongs } from '../../databases/songs.js';
 import { readSong, RequestError } from '../../databases/users.js';
 import { deleteFromR2, filterInFlightUrls, getR2Url, playableUrl, serveMedia } from '../../storage/r2.js';
 import {
+  approveConcept,
   createEmptyPlan,
+  mergeMessagesById,
+  mergePlanIntoLatest,
+  mergeTakesById,
+  mutateWip,
+  pickRicherReview,
+  proposeConcepts,
+  refineConcept,
   reflectAndRepairTake,
   runDirectorTurn,
+  selectRenderTargets,
+  selectSketchTargets,
   sketchShotsBatch,
   type AgentEvent,
+  type SketchMode,
 } from './agent.js';
 import { assemblePreview, cleanupWipObjects, commitPreviewToSong, removeSavedVideo } from './assemble.js';
 import {
@@ -27,7 +52,7 @@ import {
   warmVideoFleet,
 } from './clips.js';
 import { planEdl } from './producer.js';
-import { generateAsset, generateFrame, normalizeAndStoreUpload } from './frames.js';
+import { expandManualCaption, generateAsset, generateFrame, normalizeAndStoreUpload, selectKleinRefs } from './frames.js';
 import { computeRenderSec, extractShotVocals, findPrimaryHit, snapToGrid } from './rhythm.js';
 import { analyzeSong, analyzeSongFast, awaitDirectorSongContext } from './song.js';
 import {
@@ -35,6 +60,7 @@ import {
   abortSongJobs,
   allShots,
   CancelledError,
+  createCoalescedSaver,
   createIdleWip,
   createJobSignal,
   deleteWip,
@@ -44,6 +70,7 @@ import {
   getWip,
   isAbortError,
   MAX_ASSETS,
+  MAX_CONCEPT_FREE_EDITS,
   publishJobEvent as rawPublishJobEvent,
   pushTake,
   saveWip,
@@ -51,6 +78,7 @@ import {
   subscribeJobEvents,
   upsertJob,
   type Asset,
+  type BBox,
   type EditKind,
   type Job,
   type Quality,
@@ -63,8 +91,35 @@ const HEARTBEAT_MS = 15_000;
 const STALE_JOB_MS = 10 * 60_000;
 
 const qualitySchema = z.enum(['544p', '720p', '1080p']);
-const editKindSchema = z.enum(['restyle', 'retake', 'day_to_night', 'clean_plate', 'refine', 'inpaint']);
+const editKindSchema = z.enum(['restyle', 'retake', 'day_to_night', 'clean_plate', 'refine']);
 const upscaleSchema = z.enum(['none', '1080p', '4k']);
+const upscaleTargetSchema = z.enum(['1080p', '4k']);
+const sketchModeSchema = z.enum(['none', 'half', 'all', 'section', 'shots']);
+
+const conceptsBody = z.object({
+  songId: z.string().min(1),
+  instruction: z.string().max(1500).optional(),
+  quality: qualitySchema.optional(),
+});
+
+const conceptSingleBody = z.object({
+  songId: z.string().min(1),
+  conceptId: z.string().min(1).max(64),
+  instruction: z.string().min(1).max(1500),
+});
+
+const conceptApproveBody = z.object({
+  songId: z.string().min(1),
+  conceptId: z.string().min(1).max(64),
+});
+
+const storyboardBody = z.object({
+  songId: z.string().min(1),
+  instruction: z.string().max(1500).optional(),
+  sectionId: z.string().max(64).optional(),
+  shotId: z.string().max(64).optional(),
+  quality: qualitySchema.optional(),
+});
 
 const planBody = z.object({
   songId: z.string().min(1),
@@ -86,7 +141,7 @@ const cancelBody = z.object({
 const shotPatchBody = z.object({
   songId: z.string().min(1),
   shotId: z.string().min(1).max(64),
-  prompt: z.string().max(1200).optional(),
+  prompt: z.string().max(4000).optional(),
   camera: z.string().max(300).optional(),
   motion: z.string().max(300).optional(),
   lipSync: z.boolean().optional(),
@@ -96,8 +151,8 @@ const shotPatchBody = z.object({
   mode: z.enum(['image', 'refs', 'text']).optional(),
   transition: z.enum(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']).optional(),
   accent: z.enum(['none', 'pulse', 'ramp', 'strobe']).optional(),
-  startFramePrompt: z.string().max(1200).optional(),
-  endFramePrompt: z.string().max(1200).optional(),
+  startFramePrompt: z.string().max(4000).optional(),
+  endFramePrompt: z.string().max(4000).optional(),
   assetIds: z.array(z.string().max(64)).max(MAX_ASSETS).optional(),
   splitAtSec: z.number().positive().optional(),
   approved: z.boolean().optional(),
@@ -110,7 +165,9 @@ const shotPatchBody = z.object({
 
 const sketchBody = z.object({
   songId: z.string().min(1),
+  mode: sketchModeSchema.optional(),
   sectionId: z.string().max(64).optional(),
+  shotIds: z.array(z.string().min(1).max(64)).max(200).optional(),
   onlyUnsketched: z.boolean().optional(),
 });
 
@@ -125,6 +182,22 @@ const biblePatchBody = z.object({
   quality: qualitySchema.optional(),
 });
 
+const bboxCoordsSchema = z.tuple([
+  z.number().min(0).max(1000),
+  z.number().min(0).max(1000),
+  z.number().min(0).max(1000),
+  z.number().min(0).max(1000),
+]);
+
+const bboxSchema = z.object({
+  id: z.string().min(1).max(64),
+  from: z.string().max(32).optional(),
+  bbox: bboxCoordsSchema.optional(),
+  src_bbox: bboxCoordsSchema.nullable().optional(),
+  tgt_bbox: bboxCoordsSchema.nullable().optional(),
+  desc: z.string().max(400).optional(),
+});
+
 const frameBody = z.object({
   songId: z.string().min(1),
   target: z.enum(['start', 'end', 'asset']),
@@ -132,9 +205,10 @@ const frameBody = z.object({
   assetId: z.string().max(64).optional(),
   label: z.string().max(80).optional(),
   role: z.enum(['character', 'world', 'style', 'prop']).optional(),
-  prompt: z.string().min(1).max(1200),
+  prompt: z.string().min(1).max(4000),
   edit: z.boolean().optional(),
   imageSize: z.enum(['1K', '2K']).optional(),
+  bboxes: z.array(bboxSchema).max(24).optional(),
 });
 
 const renderBody = z.object({
@@ -155,6 +229,7 @@ const editClipBody = z.object({
   endTime: z.number().min(0).max(20).optional(),
   maskUrl: z.string().url().optional(),
   maskB64: z.string().max(15_000_000).optional(),
+  bboxes: z.array(bboxSchema).max(24).optional(),
 });
 
 const assembleBody = z.object({
@@ -164,6 +239,71 @@ const assembleBody = z.object({
   upscale: upscaleSchema.optional(),
   saveAfter: z.boolean().optional(),
 });
+
+const upscaleBody = z.object({
+  songId: z.string().min(1),
+  target: upscaleTargetSchema,
+  saveAfter: z.boolean().optional(),
+});
+
+type DirectorRequestState = {
+  input?: any;
+  wip?: Wip | null;
+  sketchTargets?: Shot[];
+  renderTargets?: Shot[];
+  renderSkippedApproved?: number;
+  shotRenderLocked?: boolean;
+  editShot?: Shot;
+};
+
+function getDirectorState(request: FastifyRequest): DirectorRequestState {
+  const req = request as FastifyRequest & { directorState?: DirectorRequestState };
+  if (!req.directorState) req.directorState = {};
+  return req.directorState;
+}
+
+function hydrateSessionUserHeader(request: FastifyRequest): boolean {
+  if (typeof request.headers['x-session-user-address'] === 'string' && request.headers['x-session-user-address'].trim()) {
+    return true;
+  }
+  const token = extractSessionToken(request);
+  if (token) {
+    const payload = parseComposeToken(token);
+    if (payload?.sub) {
+      request.headers['x-session-user-address'] = payload.sub;
+      return true;
+    }
+  }
+  return false;
+}
+
+function prepareDirectorRoute<T extends { songId: string }>(
+  schema: z.ZodType<T>,
+  invalidMessage: string,
+  precheck?: (input: T, request: FastifyRequest, reply: FastifyReply) => Promise<void> | void
+) {
+  return async function directorPreHandler(request: FastifyRequest, reply: FastifyReply) {
+    const parsed = schema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: invalidMessage });
+    }
+    const state = getDirectorState(request);
+    state.input = parsed.data;
+
+    if (hydrateSessionUserHeader(request)) {
+      try {
+        await readSong(request, parsed.data.songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+    }
+
+    if (precheck) {
+      await precheck(parsed.data, request, reply);
+    }
+  };
+}
 
 function presentMediaUrl(
   url: string | null | undefined,
@@ -176,6 +316,14 @@ function presentMediaUrl(
 function collectWipUrls(wip: Wip): string[] {
   const urls: string[] = [];
   if (wip.previewUrl) urls.push(wip.previewUrl);
+  if (wip.concepts?.options) {
+    for (const opt of wip.concepts.options) {
+      for (const asset of opt.assets) {
+        if (asset.url) urls.push(asset.url);
+      }
+      if (opt.openingFrame?.url) urls.push(opt.openingFrame.url);
+    }
+  }
   if (!wip.plan) return urls;
   for (const asset of wip.plan.bible.assets) {
     if (asset.url) urls.push(asset.url);
@@ -197,12 +345,38 @@ function collectWipUrls(wip: Wip): string[] {
 
 function presentWip(wip: Wip, inFlight?: ReadonlySet<string>): Wip {
   const previewUrl = presentMediaUrl(wip.previewUrl, inFlight);
+  const presentedConcepts = wip.concepts
+    ? {
+        ...wip.concepts,
+        options: wip.concepts.options.map((opt) => {
+          const assets = opt.assets.map((asset) => {
+            const url = presentMediaUrl(asset.url, inFlight) || asset.url;
+            return url === asset.url ? asset : { ...asset, url };
+          });
+          const openingUrl = opt.openingFrame?.url
+            ? presentMediaUrl(opt.openingFrame.url, inFlight) || opt.openingFrame.url
+            : undefined;
+          const openingFrame =
+            opt.openingFrame && openingUrl !== undefined && openingUrl !== opt.openingFrame.url
+              ? { ...opt.openingFrame, url: openingUrl }
+              : opt.openingFrame;
+          return { ...opt, assets, openingFrame };
+        }),
+      }
+    : wip.concepts;
+
   if (!wip.plan) {
-    return previewUrl === wip.previewUrl ? wip : { ...wip, previewUrl };
+    if (previewUrl === wip.previewUrl && !wip.concepts) return wip;
+    return {
+      ...wip,
+      ...(wip.previewUrl !== undefined ? { previewUrl } : {}),
+      ...(wip.concepts ? { concepts: presentedConcepts } : {}),
+    };
   }
   return {
     ...wip,
     ...(wip.previewUrl !== undefined ? { previewUrl } : {}),
+    ...(wip.concepts ? { concepts: presentedConcepts } : {}),
     plan: {
       ...wip.plan,
       bible: {
