@@ -1,20 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
 beforeEach(() => {
   vi.stubGlobal('localStorage', { getItem: () => null, setItem: () => {}, removeItem: () => {} });
   vi.stubGlobal('window', { dispatchEvent: () => true, addEventListener: () => {} });
 });
+
 afterEach(() => { vi.unstubAllGlobals(); vi.resetModules(); });
 
 describe('Credits & Session action-aware routing', () => {
   it('revokes the captured session through the SDK after its active token is cleared', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, method: init.method, headers: new Headers(init.headers) }); return Response.json({ success: true }); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, method: init.method, headers: new Headers(init.headers) });
+      return Response.json({ success: true });
+    });
     const { compose } = await import('../../../app/src/lib/compose');
     const original = `0x${'a'.repeat(40)}`;
     compose.wallets.attach({ address: original, network: 'eip155:84532' });
     compose.keys.use('captured-key');
     compose.keys.clearToken();
-    await compose.fetch('/api/keys/captured-id', { method: 'DELETE', key: 'captured-key', paymentMode: 'key', userAddress: original, network: 'eip155:84532' });
+    await compose.fetch('/api/keys/captured-id', {
+      method: 'DELETE',
+      key: 'captured-key',
+      paymentMode: 'key',
+      userAddress: original,
+      network: 'eip155:84532',
+    });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe('https://api.compose.market/api/keys/captured-id');
     expect(calls[0].method).toBe('DELETE');
@@ -24,55 +35,94 @@ describe('Credits & Session action-aware routing', () => {
     expect(compose.keys.currentToken()).toBeNull();
   });
 
-  it('attributes a delayed playback budget response to its captured account', async () => {
+  it('attributes a delayed playback budget response to its captured account on api.rawchunks.space', async () => {
     let resolve!: (response: Response) => void;
-    vi.stubGlobal('fetch', () => new Promise<Response>(done => { resolve = done; }));
+    vi.stubGlobal('fetch', () => new Promise<Response>((done) => { resolve = done; }));
     const { compose } = await import('../../../app/src/lib/compose');
     const apiMod = await import('../../../app/src/lib/api');
     const original = `0x${'a'.repeat(40)}`;
     compose.wallets.attach({ address: original, network: 'eip155:84532' });
     compose.keys.use('captured-key');
-    const event = vi.fn(); compose.events.on('budget', event);
-    const pending = apiMod.api.fetch('/api/songs/song/stream/checkpoint', apiMod.streamOptions({ source: 'usdc', token: 'captured-key', account: original, network: 'eip155:84532', walletToken: null }));
+    const event = vi.fn();
+    compose.events.on('budget', event);
+    const pending = apiMod.api.fetch(
+      '/api/songs/song/stream/checkpoint',
+      apiMod.streamOptions({
+        source: 'usdc',
+        token: 'captured-key',
+        account: original,
+        network: 'eip155:84532',
+        walletToken: null,
+      }),
+    );
     compose.wallets.attach({ address: `0x${'b'.repeat(40)}`, network: 'eip155:8453' });
     compose.keys.use('current-key');
-    resolve(Response.json({}, { headers: { 'x-session-budget-limit': '50000', 'x-session-budget-used': '10000', 'x-session-budget-remaining': '40000' } }));
+    resolve(Response.json({}, {
+      headers: {
+        'x-session-budget-limit': '50000',
+        'x-session-budget-used': '10000',
+        'x-session-budget-remaining': '40000',
+      },
+    }));
     await pending;
     expect(event).toHaveBeenCalledWith(expect.objectContaining({ userAddress: original, network: 'eip155:84532' }));
     expect(compose.keys.currentToken()).toBe('current-key');
   });
-  it.each(['card', 'usdc'] as const)('keeps captured %s checkpoint credentials after the account and preference change', async source => {
+
+  it('keeps captured usdc checkpoint credentials and Authorization header after account and preference change', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, headers: new Headers(init.headers) }); return Response.json({ error: 'Rejected' }, { status: 402 }); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return Response.json({ error: 'Rejected' }, { status: 402 });
+    });
     const { compose } = await import('../../../app/src/lib/compose');
     const apiMod = await import('../../../app/src/lib/api');
     const account = `0x${'a'.repeat(40)}`;
     compose.wallets.attach({ address: account, network: 'eip155:84532' });
     compose.keys.use('captured-key');
-    apiMod.setCreditRequestContext({ userAddress: account, authToken: 'captured-wallet', preferredSource: source, promoAvailableAtomics: '0', cardAvailableAtomics: '1000000', usdcActive: true });
+    apiMod.setCreditRequestContext({
+      userAddress: account,
+      authToken: 'captured-wallet',
+      preferredSource: 'usdc',
+      promoAvailableAtomics: '0',
+      usdcActive: true,
+    });
     const captured = apiMod.captureStreamBilling(account)[0];
     compose.wallets.attach({ address: `0x${'b'.repeat(40)}`, network: 'eip155:8453' });
     compose.keys.use('current-key');
-    apiMod.setCreditRequestContext({ userAddress: `0x${'b'.repeat(40)}`, authToken: 'current-wallet', preferredSource: source === 'card' ? 'usdc' : 'card', promoAvailableAtomics: '0', cardAvailableAtomics: '1000000', usdcActive: true });
-    const result = await apiMod.api.fetch('/api/songs/song/stream/checkpoint', { ...apiMod.streamOptions(captured), method: 'POST', body: JSON.stringify({ paymentIntentId: 'intent', listenedSeconds: 2.003, terminal: true }) });
+    apiMod.setCreditRequestContext({
+      userAddress: `0x${'b'.repeat(40)}`,
+      authToken: 'current-wallet',
+      preferredSource: 'promo',
+      promoAvailableAtomics: '1000000',
+      usdcActive: true,
+    });
+    const result = await apiMod.api.fetch('/api/songs/song/stream/checkpoint', {
+      ...apiMod.streamOptions(captured),
+      method: 'POST',
+      body: JSON.stringify({ paymentIntentId: 'intent', listenedSeconds: 2.003, terminal: true }),
+    });
     expect(result.status).toBe(402);
     expect(calls).toHaveLength(1);
     expect(calls[0].headers.get('x-network-id')).toBe('eip155:84532');
     expect(calls[0].headers.get('x-session-user-address')).toBe(account);
     expect(calls[0].headers.get('x-wallet-auth-token')).toBe('captured-wallet');
-    expect(calls[0].headers.get('authorization')).toBe(source === 'card' ? null : 'Bearer captured-key');
-    expect(calls[0].headers.get('x-credit-source')).toBe(source === 'card' ? 'card' : null);
+    expect(calls[0].headers.get('authorization')).toBe('Bearer captured-key');
+    expect(calls[0].headers.get('x-credit-source')).toBeNull();
   });
+
   it('sends Credits balance requests to Rawchunks with verified wallet credentials', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, headers: new Headers(init.headers) }); return Response.json({}); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return Response.json({});
+    });
     const apiMod = await import('../../../app/src/lib/api');
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      cardAvailableAtomics: '0',
       usdcActive: false,
     });
     await apiMod.api.fetch('/api/credits/balance');
@@ -83,7 +133,10 @@ describe('Credits & Session action-aware routing', () => {
 
   it('never forwards wallet or credit source credentials to Compose Market (/api/session)', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, headers: new Headers(init.headers) }); return Response.json({}); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return Response.json({});
+    });
     const { compose } = await import('../../../app/src/lib/compose');
     const apiMod = await import('../../../app/src/lib/api');
     apiMod.setCreditRequestContext({
@@ -91,7 +144,6 @@ describe('Credits & Session action-aware routing', () => {
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      cardAvailableAtomics: '1000000',
       usdcActive: true,
     });
     await compose.fetch('/api/session', { headers: { 'x-wallet-auth-token': 'wallet-auth', 'x-credit-source': 'promo' } });
@@ -102,14 +154,16 @@ describe('Credits & Session action-aware routing', () => {
 
   it('routes studio generation to preferred promo pool without adding a Compose debit', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, headers: new Headers(init.headers) }); return Response.json({}); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return Response.json({});
+    });
     const apiMod = await import('../../../app/src/lib/api');
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      cardAvailableAtomics: '1000000',
       usdcActive: true,
     });
     await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
@@ -118,55 +172,63 @@ describe('Credits & Session action-aware routing', () => {
     expect(calls[0].headers.get('authorization')).toBeNull();
   });
 
-  it('never uses promo credits for streaming (/api/songs/:id/stream), routing automatically to card or usdc', async () => {
+  it('never uses promo credits for streaming (/api/songs/:id/stream), routing directly to usdc session', async () => {
     const calls: any[] = [];
-    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => { calls.push({ url, headers: new Headers(init.headers) }); return Response.json({}); });
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      calls.push({ url, headers: new Headers(init.headers) });
+      return Response.json({});
+    });
+    const { compose } = await import('../../../app/src/lib/compose');
     const apiMod = await import('../../../app/src/lib/api');
+    compose.wallets.attach({ address: `0x${'a'.repeat(40)}`, network: 'eip155:84532' });
+    compose.keys.use('active-session-key');
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      cardAvailableAtomics: '1000000',
       usdcActive: true,
     });
     await apiMod.api.fetch('/api/songs/song-123/stream');
-    expect(calls[0].headers.get('x-credit-source')).toBe('card');
-    expect(calls[0].headers.get('x-wallet-auth-token')).toBe('wallet-auth');
+    expect(calls[0].headers.get('x-credit-source')).toBeNull();
+    expect(calls[0].headers.get('authorization')).toBe('Bearer active-session-key');
   });
 
-  it('falls back from promo to card when a studio endpoint returns 402 on promo', async () => {
+  it('falls back from promo to usdc session when a studio endpoint returns 402 on promo', async () => {
     const calls: any[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
       const headers = new Headers(init.headers);
-      calls.push({ url, source: headers.get('x-credit-source') });
+      calls.push({ url, source: headers.get('x-credit-source'), auth: headers.get('authorization') });
       if (headers.get('x-credit-source') === 'promo') {
         return new Response(JSON.stringify({ error: 'Insufficient credits' }), { status: 402 });
       }
       return Response.json({ ok: true });
     });
+    const { compose } = await import('../../../app/src/lib/compose');
     const apiMod = await import('../../../app/src/lib/api');
+    compose.wallets.attach({ address: `0x${'a'.repeat(40)}`, network: 'eip155:84532' });
+    compose.keys.use('active-session-key');
     apiMod.setCreditRequestContext({
       userAddress: `0x${'a'.repeat(40)}`,
       authToken: 'wallet-auth',
       preferredSource: 'promo',
       promoAvailableAtomics: '1000000',
-      cardAvailableAtomics: '1000000',
-      usdcActive: false,
+      usdcActive: true,
     });
     const res = await apiMod.api.fetch('/api/generation/generate', { method: 'POST' });
     expect(res.status).toBe(200);
-    expect(calls.map(c => c.source)).toEqual(['promo', 'card']);
+    expect(calls.map((c) => c.source)).toEqual(['promo', null]);
+    expect(calls[1].auth).toBe('Bearer active-session-key');
   });
 
-  it('evicts unadmitted and rejected rawchunks:stream:* entries on restore without firing background /stream requests', async () => {
+  it('evicts unadmitted, rejected, and legacy card stream:* entries on restore while draining valid usdc entries', async () => {
     const storageMap = new Map<string, string>([
       [
-        'rawchunks:stream:dead-unadmitted',
+        'stream:dead-unadmitted',
         JSON.stringify({
           id: 'dead-unadmitted',
-          songId: 'sng-65891b7d-a32e-4ffe-b231-1b919033a3f2',
-          billing: { source: 'card', token: null, account: '0x1111111111111111111111111111111111111111', network: 'eip155:84532', walletToken: 'tok' },
+          songId: 'sng-1',
+          billing: { source: 'usdc', token: 'tok', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
           alternatives: [],
           intent: null,
           observedMs: 0,
@@ -178,29 +240,29 @@ describe('Credits & Session action-aware routing', () => {
         }),
       ],
       [
-        'rawchunks:stream:dead-rejected',
+        'stream:legacy-card',
         JSON.stringify({
-          id: 'dead-rejected',
-          songId: 'sng-f6e9ba93-d506-46f7-b0b8-1e134cd83f73',
-          billing: { source: 'card', token: null, account: '0x1111111111111111111111111111111111111111', network: 'eip155:84532', walletToken: 'tok' },
+          id: 'legacy-card',
+          songId: 'sng-2',
+          billing: { source: 'card', token: null, account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: 'tok' },
           alternatives: [],
-          intent: null,
-          observedMs: 0,
+          intent: 'crd:0x1111111111111111:legacy',
+          observedMs: 12000,
           acceptedMs: 0,
           durationMs: 180000,
-          terminal: true,
-          rejected: true,
+          terminal: false,
+          rejected: false,
           exempt: false,
         }),
       ],
       [
-        'rawchunks:stream:valid-admitted',
+        'stream:valid-usdc',
         JSON.stringify({
-          id: 'valid-admitted',
+          id: 'valid-usdc',
           songId: 'sng-valid-1',
-          billing: { source: 'card', token: null, account: '0x1111111111111111111111111111111111111111', network: 'eip155:84532', walletToken: 'tok' },
+          billing: { source: 'usdc', token: 'usdc-session-key', account: `0x${'1'.repeat(40)}`, network: 'eip155:84532', walletToken: null },
           alternatives: [],
-          intent: 'crd:0x1111111111111111:valid-admitted',
+          intent: 'pi-valid-1',
           observedMs: 12000,
           acceptedMs: 0,
           durationMs: 180000,
@@ -223,7 +285,7 @@ describe('Credits & Session action-aware routing', () => {
       return Response.json({
         success: true,
         result: {
-          status: 'credited',
+          status: 'confirmed',
           acceptedListenedSeconds: 12,
           billedWei: '6000',
           deltaWei: '6000',
@@ -232,16 +294,14 @@ describe('Credits & Session action-aware routing', () => {
     });
 
     const { store } = await import('../../../app/src/lib/store');
+    await Promise.resolve();
     await Promise.all(Array.from((store as any).playbacks.values()).map((l: any) => l.running));
 
-    // Both dead entries are evicted without calling /api/songs/:id/stream
-    expect(storageMap.has('rawchunks:stream:dead-unadmitted')).toBe(false);
-    expect(storageMap.has('rawchunks:stream:dead-rejected')).toBe(false);
-    expect(calls.some(u => u.endsWith('/stream'))).toBe(false);
-
-    // Valid admitted entry sent its terminal checkpoint and cleaned itself up
+    expect(storageMap.has('stream:dead-unadmitted')).toBe(false);
+    expect(storageMap.has('stream:legacy-card')).toBe(false);
+    expect(calls.some((u) => u.endsWith('/stream'))).toBe(false);
     expect(calls).toEqual(['https://api.rawchunks.space/api/songs/sng-valid-1/stream/checkpoint']);
-    expect(storageMap.has('rawchunks:stream:valid-admitted')).toBe(false);
+    expect(storageMap.has('stream:valid-usdc')).toBe(false);
     expect((store as any).playbacks.size).toBe(0);
   });
 });
