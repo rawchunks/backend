@@ -19,21 +19,134 @@ from pydantic import BaseModel
 from threading import RLock
 import torch
 import demucs.api
-from acestep.api.gpu import run_gpu
+from acestep.api.gpu import is_shared_gpu_busy, run_gpu
 from acestep.api.jobs.durable import QueueFull
 
 MAX_AUDIO_BYTES = 200 * 1024 * 1024  # Existing API audio upload boundary.
 DOWNLOAD_TIMEOUT_SECONDS = 90  # Network I/O bound, not a GPU job deadline.
 _DEMUCS_LOCK = RLock()
+_ROFORMER_LOCK = RLock()
 _demucs_separator = None
+_roformer_separator = None
+_roformer_model_key = None
+
+_HTDEMUCS_CHECKPOINT_NAME = '955717e8-8726e21a.th'
+
+
+def _resolve_htdemucs_cache():
+    """Locate GCS-staged htdemucs weights locally to avoid external dl.fbaipublicfiles.com fetches."""
+    import shutil
+
+    candidates = []
+    explicit = os.getenv('ACESTEP_DEMUCS_DIR', '').strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    for env_key in ('ACESTEP_CHECKPOINTS_DIR', 'CHECKPOINTS_DIR'):
+        root = os.getenv(env_key, '').strip()
+        if root:
+            base = Path(root)
+            candidates.append(base / 'demucs')
+            candidates.append(base / 'torch_hub' / 'checkpoints')
+            candidates.append(base / 'hub' / 'checkpoints')
+
+    seen = set()
+    for directory in candidates:
+        key = str(directory)
+        if key in seen or not directory.is_dir():
+            continue
+        seen.add(key)
+        if (directory / 'htdemucs.yaml').is_file() and any(directory.glob('*.th')):
+            return 'repo', directory
+        ckpt = directory / _HTDEMUCS_CHECKPOINT_NAME
+        if ckpt.is_file() and ckpt.stat().st_size > 0:
+            hub = getattr(torch, 'hub', None)
+            get_dir = getattr(hub, 'get_dir', None) if hub is not None else None
+            if callable(get_dir):
+                hub_ckpts = Path(get_dir()) / 'checkpoints'
+                hub_ckpts.mkdir(parents=True, exist_ok=True)
+                target = hub_ckpts / _HTDEMUCS_CHECKPOINT_NAME
+                if not target.exists():
+                    try:
+                        os.symlink(ckpt, target)
+                    except OSError:
+                        shutil.copy2(ckpt, target)
+                return 'torch_hub', target
+    return None, None
+
 
 def get_separator():
     global _demucs_separator
-    if _demucs_separator is None:
-        _demucs_separator = demucs.api.Separator(model='htdemucs',device='cuda' if torch.cuda.is_available() else 'cpu')
-        if hasattr(_demucs_separator, 'update_parameter'):
-            _demucs_separator.update_parameter(shifts=0, overlap=0.1)
-    return _demucs_separator
+    with _DEMUCS_LOCK:
+        if _demucs_separator is None:
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            cache_kind, cache_path = _resolve_htdemucs_cache()
+            if cache_kind == 'repo' and cache_path is not None:
+                _demucs_separator = demucs.api.Separator(model='htdemucs', repo=cache_path, device=device)
+            else:
+                _demucs_separator = demucs.api.Separator(model='htdemucs', device=device)
+            if hasattr(_demucs_separator, 'update_parameter'):
+                _demucs_separator.update_parameter(shifts=0, overlap=0.1)
+        return _demucs_separator
+
+
+def _default_roformer_dir() -> Path:
+    explicit = os.getenv('ACESTEP_ROFORMER_DIR', '').strip()
+    if explicit:
+        return Path(explicit)
+    ckpt_root = os.getenv('ACESTEP_CHECKPOINTS_DIR', '').strip()
+    if ckpt_root:
+        return Path(ckpt_root) / 'roformer'
+    return Path('/checkpoints/roformer')
+
+
+def get_roformer_separator(
+    model_dir: Optional[Path] = None,
+    model_file: Optional[str] = None,
+    work_dir: Optional[Path] = None,
+    single_stem: Optional[str] = None,
+):
+    """Return a GPU-resident BS-RoFormer separator singleton, loading weights only once per process."""
+    global _roformer_separator, _roformer_model_key
+    from audio_separator.separator import Separator
+
+    resolved_dir = Path(model_dir) if model_dir is not None else _default_roformer_dir()
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    resolved_file = str(model_file or os.getenv('ACESTEP_ROFORMER_MODEL', 'model_bs_roformer_ep_317_sdr_12.9755.ckpt'))
+    resolved_work_dir = Path(work_dir) if work_dir is not None else Path(os.getenv('ACESTEP_TMPDIR', '/tmp'))
+    key = (str(resolved_dir.resolve()), resolved_file)
+    with _ROFORMER_LOCK:
+        if _roformer_separator is None or _roformer_model_key != key:
+            cuda = bool(torch.cuda.is_available())
+            use_native_fp16 = cuda and os.getenv('ACESTEP_ROFORMER_FP16', 'true').strip().lower() in ('1', 'true', 'yes')
+            sep_kwargs = {
+                'model_file_dir': str(resolved_dir),
+                'output_dir': str(resolved_work_dir),
+                'output_format': 'WAV',
+                'output_single_stem': single_stem,
+                'sample_rate': 48000,
+                'use_autocast': bool(cuda and not use_native_fp16),
+                'use_native_fp16': use_native_fp16,
+            }
+            separator = Separator(**sep_kwargs)
+            separator.load_model(model_filename=resolved_file)
+            loaded_instance = getattr(separator, 'model_instance', None)
+            clear_gpu_fn = getattr(loaded_instance, 'clear_gpu_cache', None) if loaded_instance is not None else None
+            if callable(clear_gpu_fn) and not getattr(clear_gpu_fn, '_rawchunks_locked', False):
+                def safe_clear_gpu_cache(*args, **kwargs):
+                    if is_shared_gpu_busy():
+                        return None
+                    return clear_gpu_fn(*args, **kwargs)
+                safe_clear_gpu_cache._rawchunks_locked = True
+                loaded_instance.clear_gpu_cache = safe_clear_gpu_cache
+            _roformer_separator = separator
+            _roformer_model_key = key
+        _roformer_separator.output_dir = str(resolved_work_dir)
+        _roformer_separator.output_single_stem = single_stem
+        model_instance = getattr(_roformer_separator, 'model_instance', None)
+        if model_instance is not None:
+            model_instance.output_dir = str(resolved_work_dir)
+            model_instance.output_single_stem = single_stem
+        return _roformer_separator
 
 class IsolateRequest(BaseModel):
     src_audio_path: str
@@ -165,33 +278,22 @@ def _local_source(src,temp_dir,store=None):
     return candidate
 
 def _execute_bs_roformer(temp_dir, source, job_id, stem_type):
-    """Run BS-RoFormer ep.317 (12.98 dB vocal SDR) via audio-separator and immediately release VRAM."""
-    import gc
+    """Run GPU-resident BS-RoFormer ep.317 (12.98 dB vocal SDR) via audio-separator."""
     import shutil
     import tempfile
     import soundfile as sf
     import torchaudio
-    from audio_separator.separator import Separator
 
-    model_dir = Path(os.getenv('ACESTEP_ROFORMER_DIR', '/checkpoints/roformer'))
+    model_dir = _default_roformer_dir()
     model_dir.mkdir(parents=True, exist_ok=True)
     model_file = os.getenv('ACESTEP_ROFORMER_MODEL', 'model_bs_roformer_ep_317_sdr_12.9755.ckpt')
     single = 'Vocals' if stem_type == 'vocals' else ('Instrumental' if stem_type == 'instrumental' else None)
     work_dir = Path(tempfile.mkdtemp(prefix=f'roformer-{job_id}-', dir=str(temp_dir)))
-    separator = None
     stems = {}
     paths = []
     try:
-        with _DEMUCS_LOCK:
-            separator = Separator(
-                model_file_dir=str(model_dir),
-                output_dir=str(work_dir),
-                output_format='WAV',
-                output_single_stem=single,
-                sample_rate=48000,
-                use_autocast=torch.cuda.is_available(),
-            )
-            separator.load_model(model_filename=model_file)
+        with _ROFORMER_LOCK:
+            separator = get_roformer_separator(model_dir, model_file, work_dir, single)
             output_files = separator.separate(str(source))
         produced = [Path(p) if Path(p).is_absolute() else (work_dir / p) for p in output_files]
         target_names = ['vocals'] if stem_type == 'vocals' else (['instrumental'] if stem_type == 'instrumental' else ['vocals', 'instrumental'])
@@ -218,16 +320,6 @@ def _execute_bs_roformer(temp_dir, source, job_id, stem_type):
                 pass
         raise
     finally:
-        if separator is not None:
-            try:
-                if getattr(separator, 'model_instance', None) is not None:
-                    separator.model_instance = None
-            except Exception:
-                pass
-            del separator
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
