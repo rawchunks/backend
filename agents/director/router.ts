@@ -1060,6 +1060,201 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
+   * POST /video/storyboard
+   * Builds the full shot-by-shot storyboard from the approved concept (or applies targeted revisions).
+   * Priced at 2 CR ($0.02 USDC). Does NOT auto-generate sketches — prompts user via Sketch Modal.
+   */
+  fastify.post(
+    '/storyboard',
+    {
+      preHandler: [
+        prepareDirectorRoute(storyboardBody, 'Invalid storyboard request'),
+        requireSessionPayment(PRICING.storyboard),
+      ],
+    },
+    async (request, reply) => {
+      const { songId, instruction, sectionId, shotId, quality } = getDirectorState(request).input as z.infer<
+        typeof storyboardBody
+      >;
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+
+      const fastCheck = await analyzeSongFast(songId);
+      if (!fastCheck) {
+        return reply.code(404).send({ error: 'Song not found' });
+      }
+
+      deferPayment(request);
+      const jobLabel = shotId
+        ? `Revising ${shotId.toUpperCase()}`
+        : sectionId
+          ? 'Revising section'
+          : 'Building storyboard';
+      const jobRec = createJobRecord('plan', jobLabel, undefined, shotId ? [shotId] : undefined);
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      const job = createJobSignal(songId, jobRec.id);
+      const lockKey = shotId ? `video:shot:${songId}:${shotId}` : `video:plan:${songId}`;
+
+      void withJobLock(lockKey, async () => {
+        if (await job.checkCancelled()) {
+          throw new CancelledError();
+        }
+        const wip = await mutateWip(songId, async (existing) => {
+          const next = existing ?? createIdleWip(songId, quality ?? '720p');
+          if (quality) next.quality = quality;
+          upsertJob(next, jobRec);
+          return saveWip(next);
+        });
+        await registerDirectorPayment(request, songId, jobRec.id);
+        emitBoth({ type: 'wip', wip });
+
+        const fullContextPromise = awaitDirectorSongContext(songId, job.signal, (status) => {
+          emitBoth({
+            type: 'step',
+            stepId: 'sync-context',
+            status,
+            label:
+              status === 'running'
+                ? 'Syncing stems, rhythm & lyric timestamps'
+                : 'Synced stems, rhythm & lyric timestamps',
+          });
+        }).catch(() => null);
+
+        const isFreshPlan =
+          !sectionId &&
+          !shotId &&
+          (!wip.plan ||
+            wip.plan.sections.length === 0 ||
+            wip.plan.sections.every((s) => s.shots.length === 0 || s.shots.every((sh) => !sh.prompt)));
+
+        const initialAnalyzed = isFreshPlan ? fastCheck : ((await fullContextPromise) ?? fastCheck);
+        if (await job.checkCancelled()) {
+          throw new CancelledError();
+        }
+
+        warmVideoFleet(songId, Math.min(6, Math.max(3, initialAnalyzed.score.sections.length - 1)));
+
+        const turnWip = await runDirectorTurn({
+          wip,
+          score: initialAnalyzed.score,
+          songAudioUrl: initialAnalyzed.song.url,
+          ...(isFreshPlan
+            ? {
+                resolveFullScore: async () => {
+                  const full = await fullContextPromise;
+                  return full ? { score: full.score, songAudioUrl: full.song.url } : null;
+                },
+              }
+            : {}),
+          instruction,
+          sectionId,
+          shotId,
+          signal: job.signal,
+          emit: (ev: AgentEvent) => {
+            if (ev.type === 'done') return;
+            emitBoth(ev as unknown as Record<string, unknown>);
+          },
+        });
+
+        const analyzed = (await fullContextPromise) ?? initialAnalyzed;
+        const summary = wip.messages[wip.messages.length - 1]?.text || 'Storyboard ready.';
+
+        const completed: { wip: Wip | null } = { wip: null };
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? turnWip;
+              mergePlanIntoLatest(latest, wip, { sectionId, shotId, isFresh: isFreshPlan });
+              latest.messages = mergeMessagesById(latest.messages, wip.messages);
+              latest.quality = wip.quality;
+              latest.sketchPromptPending = wip.sketchPromptPending;
+              latest.error = null;
+              upsertJob(latest, { ...jobRec, status: 'done' });
+              return saveWip(latest);
+            });
+            completed.wip = finalWip;
+            emitBoth({ type: 'wip', wip: finalWip });
+            return { type: 'done', summary, wip: finalWip };
+          },
+          true,
+        );
+
+        if (!isFreshPlan && completed.wip?.plan) {
+          prewarmRenderAssets({
+            songId,
+            plan: completed.wip.plan,
+            songAudioUrl: analyzed.song.url,
+            vocalStemUrl: analyzed.score.vocalStemUrl,
+            stems: analyzed.score.stems,
+            bpm: analyzed.score.bpm,
+          });
+        }
+      })
+        .catch(async (err: any) => {
+          if (isAbortError(err) || job.signal.aborted) {
+            await settleAndEmit(
+              request,
+              songId,
+              jobRec.id,
+              emitBoth,
+              async () => {
+                const cur = await mutateWip(songId, async (latest) => {
+                  if (!latest) return null;
+                  upsertJob(latest, { ...jobRec, status: 'cancelled' });
+                  latest.error = null;
+                  return saveWip(latest);
+                }).catch(() => null);
+                return { type: 'cancelled', wip: cur ?? undefined };
+              },
+              false,
+              { reason: 'Storyboard cancelled' },
+            );
+            return;
+          }
+          const message = formatUserError(err, 'Could not update storyboard. Please try again.');
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+                latest.error = message;
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'error', message, wip: cur ?? undefined };
+            },
+            false,
+            { reason: message },
+          );
+        })
+        .finally(async () => {
+          await finalizeDirectorPayment(request, songId, jobRec.id, false);
+          job.dispose();
+          conn.close();
+        });
+
+      return reply.send(conn.stream);
+    }
+  );
+
+  /**
    * POST /video/plan
    * Starts or iterates the Director loop (NDJSON stream, detached from socket close).
    * Fresh storyboards acquire `video:plan:${songId}`; targeted revisions run concurrently with unrelated shots.
@@ -1226,7 +1421,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         return saveWip(cur);
       });
 
-      return reply.send({ wip });
+      return reply.send({ wip: await presentWipAsync(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(500).send({ error: err?.message || 'Failed to update visual bible' });
@@ -1439,9 +1634,6 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         }
         if (data.prompt !== undefined) {
           shot.prompt = data.prompt.trim();
-          if (data.startFramePrompt === undefined && shot.prompt) {
-            shot.startFramePrompt = shot.prompt;
-          }
         }
         if (data.camera !== undefined) shot.camera = data.camera.trim();
         if (data.motion !== undefined) shot.motion = data.motion.trim();
@@ -1462,8 +1654,20 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           shot.accent = data.accent;
           assemblyDirty = true;
         }
-        if (data.startFramePrompt !== undefined) shot.startFramePrompt = data.startFramePrompt.trim();
-        if (data.endFramePrompt !== undefined) shot.endFramePrompt = data.endFramePrompt.trim();
+        if (data.startFramePrompt !== undefined) {
+          const nextStart = data.startFramePrompt.trim();
+          if (nextStart !== shot.startFramePrompt) {
+            shot.startFrameBboxes = undefined;
+          }
+          shot.startFramePrompt = nextStart;
+        }
+        if (data.endFramePrompt !== undefined) {
+          const nextEnd = data.endFramePrompt.trim();
+          if (nextEnd !== shot.endFramePrompt) {
+            shot.endFrameBboxes = undefined;
+          }
+          shot.endFramePrompt = nextEnd;
+        }
         if (data.assetIds !== undefined) {
           // Snapshot previous assetIds on pre-existing generated startFrame so Option A detects the exact diff
           if (shot.startFrame && shot.startFrame.source !== 'uploaded' && !Array.isArray(shot.startFrame.assetIds)) {
@@ -1509,7 +1713,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         }
       }
 
-      return reply.send({ wip });
+      return reply.send({ wip: await presentWipAsync(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: err?.message || 'Failed to update shot' });
