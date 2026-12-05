@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, List, Optional
 from fastapi import Depends, FastAPI
 from pydantic import BaseModel, Field
 
+from acestep.api.gpu import ensure_all_handlers_threadsafe, run_gpu
 from acestep.api.http.model_init_service import initialize_models_for_request
 from acestep.constants import TASK_TYPES_BASE, TASK_TYPES_TURBO, VALID_LANGUAGES, VALID_KEYSCALES
 
@@ -213,23 +214,21 @@ def register_model_service_routes(
         """Initialize or switch DiT/LM models on demand."""
 
         async with app.state._init_lock:
-            loop = asyncio.get_running_loop()
-
             try:
-                result = await loop.run_in_executor(
-                    app.state.executor,
-                    lambda: initialize_models_for_request(
-                        app_state=app.state,
-                        model_name=request.model,
-                        slot=request.slot,
-                        init_llm=request.init_llm,
-                        requested_lm_model_path=request.lm_model_path,
-                        get_project_root=get_project_root,
-                        get_model_name=get_model_name,
-                        ensure_model_downloaded=ensure_model_downloaded,
-                        env_bool=env_bool,
-                    ),
+                result = await run_gpu(
+                    app.state,
+                    initialize_models_for_request,
+                    app_state=app.state,
+                    model_name=request.model,
+                    slot=request.slot,
+                    init_llm=request.init_llm,
+                    requested_lm_model_path=request.lm_model_path,
+                    get_project_root=get_project_root,
+                    get_model_name=get_model_name,
+                    ensure_model_downloaded=ensure_model_downloaded,
+                    env_bool=env_bool,
                 )
+                ensure_all_handlers_threadsafe(app.state)
                 inventory = _collect_model_inventory(app, get_project_root, get_model_name)
                 return wrap_response(
                     {

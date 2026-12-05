@@ -17,12 +17,12 @@ _ON_DEMAND_MODEL_RE = re.compile(r"^acestep-v15-[A-Za-z0-9_-]+$")
 _FAILED_FETCH_COOLDOWN_SEC = 300.0
 
 
-def _single_worker(env_name: str) -> bool:
+def _single_worker(env_name: str, default: str = "1") -> bool:
     """True when ``env_name`` resolves to one worker after the same
     ``max(1, …)`` normalization the runtime applies; unparsable values count
     as multiple so the feature stays off rather than guessing."""
     try:
-        return max(1, int(os.getenv(env_name, "1"))) == 1
+        return max(1, int(os.getenv(env_name, default))) == 1
     except (TypeError, ValueError):
         return False
 
@@ -32,13 +32,17 @@ def _on_demand_load_enabled() -> bool:
 
     Only safe when generations and API-triggered initializations are both
     serialized: one queue worker (the shared executor serializes generation
-    jobs) and one API executor thread (the ``/models`` init route can run
-    ``initialize_service`` on the same handler without taking a lock this
-    executor thread could share).
+    jobs), one API executor thread, and single-threaded HTTP execution.
     """
     enabled = os.getenv("ACESTEP_ON_DEMAND_MODEL_LOAD", "false").lower() in (
         "1", "true", "yes",
     )
+    http_execution = (
+        os.getenv("ACESTEP_HTTP_EXECUTION", "").strip().lower() in ("1", "true", "yes")
+        or bool(os.getenv("K_SERVICE"))
+    )
+    if http_execution and not _single_worker("ACESTEP_HTTP_WORKERS", "4"):
+        return False
     return (
         enabled
         and _single_worker("ACESTEP_QUEUE_WORKERS")
