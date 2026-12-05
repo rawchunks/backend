@@ -2482,122 +2482,188 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
   /**
    * POST /video/render
    * Phase 2 — Clip rendering (full song, section, or isolated shot).
-   * - Zero song-wide lock: independent shots/sections run & queue concurrently across the Blackwell fleet!
-   * - Single-shot Redos acquire ONLY `video:shot:${songId}:${shotId}` so concurrent Redos on other shots run in parallel.
-   * - Atomic `persist()` patches ONLY mutated fields of this job's `targetIds`, never clobbering concurrent sketches/refs/edits.
+   * Priced at 50 CR ($0.50 USDC) per generated minute based on exact target shot durations.
    */
-  fastify.post('/render', async (request, reply) => {
-    const parsed = renderBody.safeParse(request.body ?? {});
-    if (!parsed.success) return reply.code(400).send({ error: 'Invalid render request' });
-    const { songId } = parsed.data;
+  fastify.post(
+    '/render',
+    {
+      preHandler: [
+        prepareDirectorRoute(renderBody, 'Invalid render request', async (input, request, reply) => {
+          const cur = await getWip(input.songId, { consistent: true });
+          const state = getDirectorState(request);
+          state.wip = cur;
+          if (input.shotId) {
+            const lockHeld = Boolean(
+              await valkey.get(`lock:video:shot:${input.songId}:${input.shotId}`).catch(() => null)
+            );
+            if (lockHeld) {
+              state.shotRenderLocked = true;
+              state.renderTargets = [];
+              state.renderSkippedApproved = 0;
+              return;
+            }
+          }
+          const activeTargetSet = new Set(
+            activeFreshJobs(cur).flatMap((j) => (j.type === 'render' || j.type === 'edit' ? j.targetIds ?? [] : []))
+          );
+          const sel = selectRenderTargets(cur, input, activeTargetSet);
+          if (sel.error) {
+            return reply.code(sel.error.includes('not found') ? 404 : 400).send({ error: sel.error });
+          }
+          state.renderTargets = sel.targets;
+          state.renderSkippedApproved = sel.skippedApproved;
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const state = getDirectorState(request);
+          if (state.shotRenderLocked) return null;
+          const input = state.input as z.infer<typeof renderBody>;
+          const targets = state.renderTargets ?? [];
+          if (targets.length === 0) return null;
+          const totalSec = targets.reduce((sum, sh) => sum + Math.max(0.4, sh.endSec - sh.startSec), 0);
+          const action = input.shotId
+            ? 'video-render-shot'
+            : input.sectionId
+              ? 'video-render-section'
+              : 'video-render-all';
+          return priceVideoDuration(totalSec, action);
+        }),
+      ],
+    },
+    async (request, reply) => {
+      const state = getDirectorState(request);
+      const parsed = { data: state.input as z.infer<typeof renderBody> };
+      const { songId } = parsed.data;
 
-    try {
-      await readSong(request, songId);
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(403).send({ error: 'Unauthorized' });
-    }
-
-    const isSingleShot = Boolean(parsed.data.shotId);
-    const jobRec = createJobRecord(
-      'render',
-      isSingleShot
-        ? `Rendering ${parsed.data.shotId!.toUpperCase()}`
-        : parsed.data.sectionId
-          ? 'Rendering section'
-          : 'Rendering clips'
-    );
-    const conn = openNdjsonStream(reply);
-    const emitBoth = (ev: Record<string, unknown>) => {
-      const tagged = { ...ev, jobId: jobRec.id };
-      conn.send(tagged);
-      void publishJobEvent(songId, tagged);
-    };
-
-    const job = createJobSignal(songId, jobRec.id);
-    const targetIds = new Set<string>();
-
-    const runRenderOp = async () => {
-      if (await job.checkCancelled()) {
-        throw new CancelledError();
-      }
-      const [analyzed, cur] = await Promise.all([
-        awaitDirectorSongContext(songId, job.signal),
-        getWip(songId, { consistent: true }),
-      ]);
-      if (await job.checkCancelled()) {
-        throw new CancelledError();
-      }
-      if (!analyzed) {
-        emitBoth({ type: 'error', message: 'Song not found', wip: cur ?? undefined });
-        return;
-      }
-      if (!cur?.plan) {
-        emitBoth({ type: 'error', message: 'Create a storyboard before rendering', wip: cur ?? undefined });
-        return;
-      }
-
-      const quality: Quality = parsed.data.quality ?? cur.quality ?? '720p';
-      cur.quality = quality;
-
-      let targets: Shot[] = [];
-      if (parsed.data.shotId) {
-        const hit = findShot(cur.plan, parsed.data.shotId);
-        if (!hit) {
-          emitBoth({ type: 'error', message: 'Shot not found', wip: cur });
-          return;
-        }
-        targets = [hit.shot];
-      } else if (parsed.data.sectionId) {
-        const sec = cur.plan.sections.find((s) => s.id === parsed.data.sectionId);
-        if (!sec) {
-          emitBoth({ type: 'error', message: 'Section not found', wip: cur });
-          return;
-        }
-        targets = sec.shots;
-      } else {
-        targets = allShots(cur.plan);
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
       }
 
-      // Skip locked/approved shots during batch/section renders (explicit single-shot render still runs)
-      let skippedApproved = 0;
-      if (!isSingleShot) {
-        const before = targets.length;
-        targets = targets.filter((s) => !s.approved);
-        skippedApproved = before - targets.length;
-      }
-
-      if (parsed.data.onlyUnrendered) {
-        targets = targets.filter((s) => !s.clipUrl || s.resolution !== quality || s.status !== 'ready');
-      }
-
-      // In batch/section renders, skip shots already queued/rendering in another active concurrent job
-      if (!isSingleShot) {
-        const activeTargetSet = new Set(
-          activeFreshJobs(cur).flatMap((j) => (j.type === 'render' || j.type === 'edit' ? j.targetIds ?? [] : []))
-        );
-        targets = targets.filter((s) => !activeTargetSet.has(s.id));
-      }
-
-      if (targets.length === 0) {
-        emitBoth({ type: 'wip', wip: cur });
-        emitBoth({
-          type: 'done',
-          wip: cur,
-          completed: 0,
-          failed: 0,
-          cancelled: false,
-          skippedApproved,
+      if (state.shotRenderLocked) {
+        const cur = state.wip ?? (await getWip(songId, { consistent: true }));
+        const conn = openNdjsonStream(reply);
+        conn.send({
+          type: 'error',
+          message: 'This shot is already rendering. Wait for it to finish or cancel it first.',
+          wip: cur ?? undefined,
         });
-        return;
+        conn.close();
+        return reply.send(conn.stream);
       }
 
-      for (const sh of targets) {
-        targetIds.add(sh.id);
-        sh.status = 'queued';
-        sh.error = null;
-        if (isSingleShot) sh.approved = false;
+      const preTargets = state.renderTargets ?? [];
+      if (preTargets.length === 0) {
+        const cur = state.wip ?? (await getWip(songId, { consistent: true }));
+        const conn = openNdjsonStream(reply);
+        if (parsed.data.shotId) {
+          conn.send({
+            type: 'error',
+            message: 'Could not start rendering this shot. Refresh the storyboard and try again.',
+            wip: cur ?? undefined,
+          });
+        } else {
+          if (cur) conn.send({ type: 'wip', wip: cur });
+          conn.send({
+            type: 'done',
+            wip: cur ?? undefined,
+            completed: 0,
+            failed: 0,
+            cancelled: false,
+            skippedApproved: state.renderSkippedApproved ?? 0,
+          });
+        }
+        conn.close();
+        return reply.send(conn.stream);
       }
+
+      deferPayment(request);
+      const isSingleShot = Boolean(parsed.data.shotId);
+      const renderAction = isSingleShot
+        ? 'video-render-shot'
+        : parsed.data.sectionId
+          ? 'video-render-section'
+          : 'video-render-all';
+      const jobRec = createJobRecord(
+        'render',
+        isSingleShot
+          ? `Rendering ${parsed.data.shotId!.toUpperCase()}`
+          : parsed.data.sectionId
+            ? 'Rendering section'
+            : 'Rendering clips'
+      );
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      const job = createJobSignal(songId, jobRec.id);
+      const targetIds = new Set<string>();
+      const billedTargetIds = new Set(preTargets.map((sh) => sh.id));
+      const completedShotSec = new Map<string, number>();
+      const deliveredRenderWei = () => {
+        let totalSec = 0;
+        for (const sec of completedShotSec.values()) totalSec += sec;
+        if (totalSec <= 0) return '0';
+        return priceVideoDuration(totalSec, renderAction)?.amountWei ?? '0';
+      };
+
+      const runRenderOp = async () => {
+        if (await job.checkCancelled()) {
+          throw new CancelledError();
+        }
+        const [analyzed, cur] = await Promise.all([
+          awaitDirectorSongContext(songId, job.signal),
+          getWip(songId, { consistent: true }),
+        ]);
+        if (await job.checkCancelled()) {
+          throw new CancelledError();
+        }
+        if (!analyzed) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Song not found', wip: cur ?? undefined }, false, { reason: 'Song not found' });
+          return;
+        }
+        if (!cur?.plan) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Create a storyboard before rendering', wip: cur ?? undefined }, false, { reason: 'Missing storyboard' });
+          return;
+        }
+
+        const quality: Quality = parsed.data.quality ?? cur.quality ?? '720p';
+        cur.quality = quality;
+
+        const skippedApproved = state.renderSkippedApproved ?? 0;
+        const targets = allShots(cur.plan).filter((sh) => billedTargetIds.has(sh.id));
+
+        if (targets.length === 0) {
+          emitBoth({ type: 'wip', wip: cur });
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            {
+              type: 'done',
+              wip: cur,
+              completed: 0,
+              failed: 0,
+              cancelled: false,
+              skippedApproved,
+            },
+            false,
+            { finalAmountWei: '0', reason: 'No target clips to render' },
+          );
+          return;
+        }
+
+        for (const sh of targets) {
+          targetIds.add(sh.id);
+          sh.status = 'queued';
+          sh.error = null;
+          if (isSingleShot) sh.approved = false;
+        }
 
       const shotLabel = isSingleShot
         ? `Shot ${String(targets[0].index + 1).padStart(2, '0')}`
@@ -2607,14 +2673,11 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       jobRec.targetIds = [...targetIds];
 
       let completedCount = 0;
-      let saveChain = Promise.resolve();
-      const persist = (mutator?: (latest: Wip) => void): Promise<Wip> => {
-        let latestResult: Wip = cur;
-        saveChain = saveChain.then(async () => {
-          if (job.signal.aborted) {
-            throw new CancelledError();
-          }
-          latestResult = await mutateWip(songId, async (existing) => {
+      const pendingMutators: Array<(latest: Wip) => void> = [];
+      const renderSaver = createCoalescedSaver<Wip>(
+        async () => {
+          const mutators = pendingMutators.splice(0, pendingMutators.length);
+          const saved = await mutateWip(songId, async (existing) => {
             const latest = existing ?? cur;
             latest.quality = cur.quality;
             if (cur.assemblyStale) latest.assemblyStale = true;
@@ -2626,31 +2689,72 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
                 const hit = findShot(latest.plan, sh.id);
                 if (!hit) continue;
                 const dst = hit.shot;
+                dst.prompt = sh.prompt;
+                dst.camera = sh.camera;
+                dst.motion = sh.motion;
+                dst.mode = sh.mode;
+                dst.lipSync = sh.lipSync;
+                dst.vocalCue = sh.vocalCue;
+                if (sh.startFramePrompt !== undefined) dst.startFramePrompt = sh.startFramePrompt;
+                if (sh.startFrameBboxes !== undefined) dst.startFrameBboxes = sh.startFrameBboxes;
+                if (sh.startFrame) dst.startFrame = sh.startFrame;
                 dst.status = sh.status;
                 dst.resolution = sh.resolution;
                 dst.clipUrl = sh.clipUrl;
                 dst.clipKey = sh.clipKey;
                 dst.seed = sh.seed;
                 dst.editTurns = sh.editTurns;
-                dst.qa = sh.qa;
                 dst.motionPeakSec = sh.motionPeakSec;
                 dst.syncOffsetMs = sh.syncOffsetMs;
-                dst.takes = sh.takes;
-                dst.activeTakeId = sh.activeTakeId;
+                const prevActiveTakeId = dst.activeTakeId;
+                const mergedTakes = mergeTakesById(dst.takes, sh.takes);
+                if (mergedTakes.length > 0) {
+                  dst.takes = mergedTakes;
+                  sh.takes = mergedTakes;
+                }
+                const nextActiveTakeId = sh.activeTakeId ?? dst.activeTakeId;
+                dst.activeTakeId = nextActiveTakeId;
+                const sameActiveTake = !nextActiveTakeId || prevActiveTakeId === nextActiveTakeId;
+                const activeTakeQa = nextActiveTakeId
+                  ? mergedTakes.find((t) => t.id === nextActiveTakeId)?.qa
+                  : undefined;
+                dst.qa =
+                  activeTakeQa !== undefined
+                    ? pickRicherReview(sameActiveTake ? dst.qa : null, activeTakeQa)
+                    : sameActiveTake
+                      ? pickRicherReview(dst.qa, sh.qa)
+                      : sh.qa;
+                sh.qa = dst.qa;
                 dst.error = sh.error;
                 dst.chainedFromPrev = sh.chainedFromPrev;
                 if (sh.trimInSec !== undefined) dst.trimInSec = sh.trimInSec;
                 if (isSingleShot) dst.approved = sh.approved;
               }
             }
-            if (mutator) mutator(latest);
+            for (const fn of mutators) fn(latest);
             return saveWip(latest);
           });
-        });
-        return saveChain.then(() => latestResult);
+          cur.rev = saved.rev;
+          cur.jobs = saved.jobs;
+          cur.stage = saved.stage;
+          return saved;
+        },
+        { delayMs: 150, signal: job.signal }
+      );
+      const persist = (mutator?: (latest: Wip) => void): Promise<Wip> => {
+        if (mutator) {
+          pendingMutators.push(mutator);
+          return renderSaver.flush();
+        }
+        return renderSaver.schedule();
+      };
+      const flushPersist = (mutator?: (latest: Wip) => void): Promise<Wip> => {
+        if (mutator) pendingMutators.push(mutator);
+        return renderSaver.flush();
       };
 
-      const startedWip = await persist();
+      const startedWip = await flushPersist();
+      await registerDirectorPayment(request, songId, jobRec.id);
       emitBoth({ type: 'wip', wip: startedWip });
 
       const emitEvent = (ev: AgentEvent) => emitBoth(ev as unknown as Record<string, unknown>);
@@ -2678,8 +2782,12 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           jobRec.detail = isSingleShot
             ? 'Rendering'
             : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready · ${shotTag}`;
-          emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', wip: cur });
-          void persist().catch(() => {});
+          const snap = await persist().catch(() => null);
+          if (snap) {
+            emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', wip: snap });
+          } else {
+            emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering' });
+          }
         },
         onShotDone: async (shot, res) => {
           if (job.signal.aborted) return;
@@ -2692,6 +2800,8 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           shot.status = 'ready';
           shot.error = null;
           completedCount += 1;
+          completedShotSec.set(shot.id, Math.max(0.4, shot.endSec - shot.startSec));
+          void updateDirectorPayment(songId, jobRec.id, deliveredRenderWei());
           const secLabel = cur.plan?.sections.find((s) => s.id === shot.sectionId)?.label;
           jobRec.detail = isSingleShot
             ? 'Ready'
@@ -2704,13 +2814,13 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
           if (job.signal.aborted) return;
           shot.status = 'failed';
           shot.error = message;
-          const snap = await persist();
+          const snap = await flushPersist();
           emitBoth({ type: 'shot', shotId: shot.id, status: 'failed', message, wip: snap });
         },
         onFrameSynced: async (shot, frame) => {
           if (job.signal.aborted) return;
           shot.startFrame = frame;
-          const snap = await persist((latest) => {
+          const snap = await flushPersist((latest) => {
             const h = findShot(latest.plan, shot.id);
             if (h) h.shot.startFrame = frame;
           });
@@ -2728,8 +2838,8 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
             shot,
             review,
             emit: emitEvent,
-            persist: async () => {
-              await persist((latest) => {
+            persist: () =>
+              flushPersist((latest) => {
                 const hit = findShot(latest.plan, shot.id);
                 if (!hit) return;
                 hit.shot.prompt = shot.prompt;
@@ -2738,19 +2848,26 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
                 hit.shot.mode = shot.mode;
                 hit.shot.lipSync = shot.lipSync;
                 hit.shot.vocalCue = shot.vocalCue;
-              });
-            },
+                if (shot.startFramePrompt !== undefined) hit.shot.startFramePrompt = shot.startFramePrompt;
+                if (shot.startFrameBboxes !== undefined) hit.shot.startFrameBboxes = shot.startFrameBboxes;
+                if (shot.startFrame) hit.shot.startFrame = shot.startFrame;
+              }),
             signal: job.signal,
           }),
         onReviewReady: async (shot, takeId, review) => {
+          const localTk = shot.takes?.find((t) => t.id === takeId);
+          if (localTk) localTk.qa = pickRicherReview(localTk.qa, review);
+          if (!shot.activeTakeId || shot.activeTakeId === takeId) {
+            shot.qa = pickRicherReview(shot.qa, review);
+          }
           const updated = await mutateWip(songId, async (latest) => {
             if (!latest?.plan) return null;
             const hit = findShot(latest.plan, shot.id);
             if (!hit) return null;
             const tk = hit.shot.takes?.find((t) => t.id === takeId);
-            if (tk) tk.qa = review;
+            if (tk) tk.qa = pickRicherReview(tk.qa, review);
             if (!hit.shot.activeTakeId || hit.shot.activeTakeId === takeId) {
-              hit.shot.qa = review;
+              hit.shot.qa = pickRicherReview(hit.shot.qa, review);
             }
             return saveWip(latest);
           }).catch(() => null);
@@ -2762,31 +2879,56 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
 
       const wasCancelled = summary.cancelled || (await job.checkCancelled());
       if (wasCancelled) {
-        const finalWip = await mutateWip(songId, async (existing) => {
-          const latest = existing ?? cur;
-          for (const sh of allShots(latest.plan)) {
-            if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
-              sh.status = sh.clipUrl ? 'ready' : 'draft';
-            }
-          }
-          upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
-          return saveWip(latest);
-        });
-        emitBoth({ type: 'cancelled', wip: finalWip, ...summary, skippedApproved });
+        const partialWei = deliveredRenderWei();
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? cur;
+              for (const sh of allShots(latest.plan)) {
+                if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking')) {
+                  sh.status = sh.clipUrl ? 'ready' : 'draft';
+                }
+              }
+              upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+              return saveWip(latest);
+            });
+            return { type: 'cancelled', wip: finalWip, ...summary, skippedApproved };
+          },
+          BigInt(partialWei) > 0n,
+          { finalAmountWei: partialWei, reason: BigInt(partialWei) > 0n ? undefined : 'Render cancelled before any clips finished' },
+        );
         return;
       }
 
       const allFailed = summary.failed > 0 && summary.completed === 0;
-      jobRec.status = allFailed ? 'error' : 'done';
-      jobRec.detail = allFailed
-        ? `${summary.failed} failed`
-        : `${summary.completed}/${targets.length} ready`;
+      const finalWei = deliveredRenderWei();
       if (cur.previewUrl && summary.completed > 0) {
         cur.assemblyStale = true;
       }
-      const finalWip = await persist();
-      emitBoth({ type: 'wip', wip: finalWip });
-      emitBoth({ type: 'done', wip: finalWip, ...summary, skippedApproved });
+      // Persist rendered clip/take results while jobRec.status is still 'running', then settle atomically
+      // before flipping jobRec.status to 'done'/'error' so recoverPayments never double-settles or aborts.
+      await flushPersist();
+      await settleAndEmit(
+        request,
+        songId,
+        jobRec.id,
+        emitBoth,
+        async () => {
+          jobRec.status = allFailed ? 'error' : 'done';
+          jobRec.detail = allFailed
+            ? `${summary.failed} failed`
+            : `${summary.completed}/${targets.length} ready`;
+          const finalWip = await flushPersist();
+          emitBoth({ type: 'wip', wip: finalWip });
+          return { type: 'done', wip: finalWip, ...summary, skippedApproved };
+        },
+        BigInt(finalWei) > 0n,
+        { finalAmountWei: finalWei, reason: BigInt(finalWei) > 0n ? undefined : 'All shots failed to render' },
+      );
     };
 
     const runPromise = parsed.data.shotId
@@ -2795,34 +2937,57 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
 
     void runPromise
       .catch(async (err: any) => {
+        const partialWei = deliveredRenderWei();
         if (isAbortError(err) || job.signal.aborted) {
-          const cur = await mutateWip(songId, async (latest) => {
-            if (!latest) return null;
-            for (const sh of allShots(latest.plan)) {
-              if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
-                sh.status = sh.clipUrl ? 'ready' : 'draft';
-              }
-            }
-            upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
-            return saveWip(latest);
-          }).catch(() => null);
-          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                for (const sh of allShots(latest.plan)) {
+                  if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking')) {
+                    sh.status = sh.clipUrl ? 'ready' : 'draft';
+                  }
+                }
+                upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'cancelled', wip: cur ?? undefined };
+            },
+            BigInt(partialWei) > 0n,
+            { finalAmountWei: partialWei, reason: BigInt(partialWei) > 0n ? undefined : 'Render cancelled' },
+          );
           return;
         }
         const message = formatUserError(err, 'Render could not complete. Please retry.');
-        const cur = await mutateWip(songId, async (latest) => {
-          if (!latest) return null;
-          for (const sh of allShots(latest.plan)) {
-            if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering')) {
-              sh.status = sh.clipUrl ? 'ready' : 'draft';
-            }
-          }
-          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
-          return saveWip(latest);
-        }).catch(() => null);
-        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const cur = await mutateWip(songId, async (latest) => {
+              if (!latest) return null;
+              for (const sh of allShots(latest.plan)) {
+                if (targetIds.has(sh.id) && (sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking')) {
+                  sh.status = sh.clipUrl ? 'ready' : 'draft';
+                }
+              }
+              upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+              return saveWip(latest);
+            }).catch(() => null);
+            return { type: 'error', message, wip: cur ?? undefined };
+          },
+          BigInt(partialWei) > 0n,
+          { finalAmountWei: partialWei, reason: message },
+        );
       })
-      .finally(() => {
+      .finally(async () => {
+        const partialWei = deliveredRenderWei();
+        await finalizeDirectorPayment(request, songId, jobRec.id, BigInt(partialWei) > 0n, { finalAmountWei: partialWei });
         job.dispose();
         conn.close();
       });
@@ -2833,13 +2998,38 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
   /**
    * POST /video/edit
    * Surgical conversational edit on ONE already-rendered shot (per-shot lock only -> 100% concurrent across shots!).
+   * Priced at 50 CR ($0.50 USDC) per generated minute based on exact shot duration.
    */
-  fastify.post('/edit', async (request, reply) => {
-    try {
-      const parsed = editClipBody.safeParse(request.body);
-      if (!parsed.success) return reply.code(400).send({ error: 'Invalid edit request' });
-      const { songId, shotId } = parsed.data;
-      await readSong(request, songId);
+  fastify.post(
+    '/edit',
+    {
+      preHandler: [
+        prepareDirectorRoute(editClipBody, 'Invalid edit request', async (input, request, reply) => {
+          const cur = await getWip(input.songId, { consistent: true });
+          const state = getDirectorState(request);
+          state.wip = cur;
+          if (!cur?.plan) {
+            return reply.code(400).send({ error: 'No active storyboard' });
+          }
+          const hit = findShot(cur.plan, input.shotId);
+          if (!hit) {
+            return reply.code(404).send({ error: 'Shot not found' });
+          }
+          state.editShot = hit.shot;
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const shot = getDirectorState(request).editShot;
+          if (!shot) return null;
+          const durationSec = Math.max(0.4, shot.endSec - shot.startSec);
+          return priceVideoDuration(durationSec, 'video-edit');
+        }),
+      ],
+    },
+    async (request, reply) => {
+      try {
+        const parsed = { data: getDirectorState(request).input as z.infer<typeof editClipBody> };
+        const { songId, shotId } = parsed.data;
+        await readSong(request, songId);
 
       const analyzed = await analyzeSong(songId, { useCache: true });
       if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
@@ -2880,6 +3070,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
             bibleLook: `${cur.plan.bible.look} ${cur.plan.bible.palette}`.trim(),
             assets: cur.plan.bible.assets,
             editKind: (parsed.data.editKind as EditKind | undefined) ?? 'restyle',
+            bboxes: parsed.data.bboxes as BBox[] | undefined,
             startTime: parsed.data.startTime,
             endTime: parsed.data.endTime,
             maskUrl: parsed.data.maskUrl,
@@ -2944,7 +3135,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         }
       });
 
-      return reply.send({ wip: presentWip(wip) });
+      return reply.send({ wip: await presentWipAsync(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: formatUserError(err, 'Clip edit failed') });
