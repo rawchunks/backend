@@ -43,7 +43,7 @@ spec:
             sizeLimit: 16Gi
       containers:
         - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:ca43be25009018e491849735518fdc5decafe1d87b83352af5c60505de5e1120
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:ac8d920eca99432145e5ef2bd4dcee8fdd9c80d9e8067a8e0a98d90980617da1
           imagePullPolicy: IfNotPresent
           command:
             - uv
@@ -225,6 +225,6 @@ spec:
         passwordFromEnv: VALKEY_REQUESTS_PASSWORD
         username: default
         enableTLS: "true"
-        unsafeSsl: "true"
+        unsafeSsl: "false"
         listName: training:pending
         listLength: "1"
