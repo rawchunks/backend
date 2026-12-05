@@ -964,6 +964,14 @@ export async function cleanupWipObjects(wip: Wip | null): Promise<void> {
   if (!wip) return;
   const keys = new Set<string>();
   if (wip.previewKey) keys.add(wip.previewKey);
+  if (wip.concepts?.options) {
+    for (const opt of wip.concepts.options) {
+      for (const a of opt.assets) {
+        if (a.key) keys.add(a.key);
+      }
+      if (opt.openingFrame?.key) keys.add(opt.openingFrame.key);
+    }
+  }
   if (wip.plan) {
     for (const a of wip.plan.bible.assets) {
       if (a.key) keys.add(a.key);
