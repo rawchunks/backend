@@ -21,7 +21,7 @@ import {
   type Wip,
 } from './state.js';
 
-const NORMALIZE_CONCURRENCY = 6;
+const NORMALIZE_CONCURRENCY = 4;
 const XFADE_CHUNK_SIZE = 8;
 
 const RES_MAX_VIDEO_KBPS: Record<Resolution, number> = {
@@ -659,14 +659,21 @@ export async function assemblePreview(
           await downloadClipToDisk(shot.clipUrl!, shot.clipKey, rawPath, signal);
         }
         try {
-          const probe = await probeVideoStream(rawPath, signal);
+          const activeTake = !upscaledBuf
+            ? (shot.takes?.find((t) => t.id === shot.activeTakeId) ?? shot.takes?.find((t) => t.url === shot.clipUrl))
+            : undefined;
+          const cachedDur = activeTake?.durationSec;
+          const clipDurationSec =
+            typeof cachedDur === 'number' && Number.isFinite(cachedDur) && cachedDur > 0.2
+              ? cachedDur
+              : (await probeVideoStream(rawPath, signal)).durationSec;
           const neededSourceSec = neededDurSec * effectiveSpeed;
           const trimIn = shot.chainedFromPrev
             ? 0
             : cut && Number.isFinite(cut.trimInSec)
-              ? Math.max(0, Math.min(Math.max(0, probe.durationSec - 0.25), cut.trimInSec))
+              ? Math.max(0, Math.min(Math.max(0, clipDurationSec - 0.25), cut.trimInSec))
               : computeTrimInSec({
-                  clipDurationSec: probe.durationSec,
+                  clipDurationSec,
                   targetDurationSec: neededSourceSec,
                   shotStartSec: shot.startSec,
                   primaryHitSec: shot.primaryHitSec,
@@ -679,7 +686,7 @@ export async function assemblePreview(
                 });
           shot.trimInSec = Math.round(trimIn * 1000) / 1000;
 
-          const availableOutSec = Math.max(0, probe.durationSec - trimIn) / effectiveSpeed;
+          const availableOutSec = Math.max(0, clipDurationSec - trimIn) / effectiveSpeed;
           const padNeeded = Math.max(0, neededDurSec - availableOutSec + 0.15);
 
           const vfParts = [
