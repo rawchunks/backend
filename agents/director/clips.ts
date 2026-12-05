@@ -926,6 +926,52 @@ async function extractCarryVideoB64(
 }
 
 /**
+ * Extract the real visible frame from an existing rendered clip at `atSec` in-memory
+ * (zero R2 staging/re-read round-trip for reference-locked `restyle` edits).
+ */
+async function extractClipFrameBuffer(
+  clipUrl: string,
+  clipKey: string | null | undefined,
+  atSec: number,
+  signal?: AbortSignal
+): Promise<Buffer | null> {
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-eframe-'));
+  const inPath = join(dir, 'clip.mp4');
+  const outPath = join(dir, 'frame.jpg');
+  try {
+    await downloadClipToDisk(clipUrl, clipKey, inPath, signal);
+    await runProcess(
+      'ffmpeg',
+      [
+        '-nostdin',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-ss',
+        Math.max(0, atSec).toFixed(3),
+        '-i',
+        inPath,
+        '-frames:v',
+        '1',
+        '-q:v',
+        '2',
+        outPath,
+      ],
+      25_000,
+      signal
+    );
+    const jpg = await readFile(outPath);
+    return jpg.length >= 512 ? jpg : null;
+  } catch (err) {
+    if (isAbortError(err) || signal?.aborted) throw new CancelledError('Render cancelled');
+    return null;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
  * Extract the real visible frame from an existing rendered clip at `atSec` (for reference-locked `restyle` edits).
  */
 async function extractClipFrameToR2(
