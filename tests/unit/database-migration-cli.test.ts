@@ -13,7 +13,7 @@ describe('migration CLI entrypoint with intercepted exit and isolated SQL transp
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
     await import('../../databases/migrate.js');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-    expect(mocks.userSql).toHaveBeenCalledTimes(5); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(6);
+    expect(mocks.userSql).toHaveBeenCalledTimes(11); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(6);
   });
   it('logs failure and exits one on migration error', async () => {
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTableColumns, getTableName } from 'drizzle-orm';
 import { getTableConfig } from 'drizzle-orm/pg-core';
-import { walletPairs, songs, stems, takes, commits, voices, voiceAdapters } from '../../databases/schema/index.js';
+import { walletPairs, songs, stems, takes, commits, voices, voiceAdapters, albums, albumSongs } from '../../databases/schema/index.js';
 const mocks = vi.hoisted(() => ({ userSql: vi.fn(), songSql: vi.fn() }));
 vi.mock('../../databases/client.js', () => mocks);
 import { runMigrations } from '../../databases/migrate.js';
@@ -47,7 +47,22 @@ describe('all Drizzle table contracts', () => {
     expect(songs.version.default).toBe(1); expect(songs.licenses.default).toBe(0);
     expect(songs.stream_price.default).toBe(0.02); expect(songs.license_price.default).toBe(25);
     expect(songs.tags.default).toEqual([]); expect(songs.tags.notNull).toBe(true);
+    expect('album_id' in songs).toBe(false);
     expect(commits.timeline_snapshot.notNull).toBe(true);
+  });
+  it('declares many-to-many album_songs join table with cascade FKs and ordering indexes', () => {
+    const config = getTableConfig(albumSongs);
+    expect(config.primaryKeys).toHaveLength(1);
+    expect(config.primaryKeys[0].columns.map((c) => c.name)).toEqual(['album_id', 'song_id']);
+    expect(config.foreignKeys).toHaveLength(2);
+    for (const fk of config.foreignKeys) {
+      expect(fk.onDelete).toBe('cascade');
+    }
+    expect(config.foreignKeys.map((fk) => getTableName(fk.reference().foreignTable)).sort()).toEqual(['albums', 'songs']);
+    expect(config.indexes.map((idx) => idx.config.name).sort()).toEqual(['album_songs_album_position_idx', 'album_songs_song_idx']);
+    expect(albumSongs.position.default).toBe(0);
+    expect(albumSongs.added_at).toMatchObject({ notNull: true, hasDefault: true, withTimezone: true });
+    expect(getTableName(albums)).toBe('albums');
   });
 });
 
@@ -56,11 +71,13 @@ describe('actual migration SQL emitted to isolated transports', () => {
     await runMigrations();
     const userDdl = mocks.userSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
     const songDdl = mocks.songSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
-    expect(mocks.userSql).toHaveBeenCalledTimes(5); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(6);
+    expect(mocks.userSql).toHaveBeenCalledTimes(11); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(6);
     expect(userDdl).toContain('CREATE TABLE IF NOT EXISTS public.wallet_pairs');
     expect(userDdl).toContain('DROP TABLE IF EXISTS public.users');
-    for (const table of ['songs', 'stems', 'takes', 'commits', 'voices']) expect(songDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
-    expect(songDdl).toContain('ALTER TABLE songs ADD COLUMN IF NOT EXISTS metadata_cid TEXT');
+    for (const table of ['albums', 'songs', 'album_songs', 'stems', 'takes', 'commits', 'voices']) expect(songDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+    expect(songDdl).toContain('album_songs_album_position_idx');
+    expect(songDdl).toContain('album_songs_song_idx');
+    expect(songDdl).toContain('ALTER TABLE songs DROP COLUMN IF EXISTS album_id');
     expect(userDdl).not.toContain('CREATE TABLE IF NOT EXISTS songs');
   });
   it('repeated runs emit idempotent CREATE/ADD IF NOT EXISTS statements', async () => {
@@ -73,7 +90,8 @@ describe('actual migration SQL emitted to isolated transports', () => {
   it('preserves cascade and set-null actions in emitted DDL', async () => {
     await runMigrations();
     const ddl = mocks.songSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
-    expect(ddl.match(/REFERENCES songs\(id\) ON DELETE CASCADE/g)).toHaveLength(3);
+    expect(ddl.match(/REFERENCES songs\(id\) ON DELETE CASCADE/g)).toHaveLength(7);
+    expect(ddl).toContain('REFERENCES albums(id) ON DELETE CASCADE');
     expect(ddl).toContain('REFERENCES stems(id) ON DELETE SET NULL');
   });
   it('stops all subsequent migrations when the first user database call fails', async () => {
@@ -84,6 +102,6 @@ describe('actual migration SQL emitted to isolated transports', () => {
   it('propagates song migration failures and stops later table creation', async () => {
     mocks.songSql.mockRejectedValueOnce(new Error('song migration failed'));
     await expect(runMigrations()).rejects.toThrow('song migration failed');
-    expect(mocks.userSql).toHaveBeenCalledTimes(5); expect(mocks.songSql).toHaveBeenCalledTimes(1);
+    expect(mocks.userSql).toHaveBeenCalledTimes(11); expect(mocks.songSql).toHaveBeenCalledTimes(1);
   });
 });
