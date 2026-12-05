@@ -19,7 +19,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:f210ce01ffbf1205f820058c25d30a1da2589dfb4ebe1bffe289379ecfd95639
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:cbb8711fafa15855c3b64d0d2022f957116347d158e6dae958e41b52028707ee
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005

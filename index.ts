@@ -1,4 +1,4 @@
-import { getFacilitatorChains, getNetworkMode, recoverPayments } from './broker/payment.js';
+import { getFacilitatorChains, getNetworkMode, installPaymentLifecycle, recoverPayments } from './broker/payment.js';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
@@ -51,6 +51,7 @@ async function main() {
   void getFacilitatorChains().catch((err) => {
     app.log.warn(err, 'Failed to warm Compose facilitator chain cache at startup');
   });
+  installPaymentLifecycle(app);
   if (process.env.CREDITS_ENABLED === 'true') installCreditBilling(app);
   // Ensure database tables exist
   try {
@@ -65,6 +66,20 @@ async function main() {
     origin: true,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposedHeaders: [
+      'PAYMENT-REQUIRED',
+      'PAYMENT-RESPONSE',
+      'X-Receipt',
+      'X-Transaction-Hash',
+      'x-session-budget-limit',
+      'x-session-budget-used',
+      'x-session-budget-locked',
+      'x-session-budget-remaining',
+      'x-credit-hold-id',
+      'x-credit-charged-atomics',
+      'x-creator-exempt',
+      'x-session-invalid',
+    ],
     maxAge: 86400,
   });
 
