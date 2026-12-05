@@ -1439,6 +1439,7 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
         evaluateGateA({
           mp4Buffer: rendered.mp4,
           shot: evalShot,
+          quality,
           songAudioUrl,
           masterWavBuffer: audioSourceWav ?? masterWavBuffer,
           leadInSec: isCarried ? 0 : leadInSec,
@@ -1468,6 +1469,18 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
       continue;
     }
 
+    const gateA = await withAbort(
+      evaluateGateA({
+        mp4Buffer: rendered.mp4,
+        shot: evalShot,
+        quality,
+        songAudioUrl,
+        masterWavBuffer: audioSourceWav ?? masterWavBuffer,
+        leadInSec: isCarried ? 0 : leadInSec,
+        signal,
+      }),
+      signal
+    );
     const review = await withAbort(
       evaluateClip({
         mp4Buffer: rendered.mp4,
@@ -1477,6 +1490,7 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
         masterWavBuffer: audioSourceWav ?? masterWavBuffer,
         referenceUrls: refUrlsForQa,
         leadInSec: isCarried ? 0 : leadInSec,
+        precomputedGateA: gateA,
         signal,
       }),
       signal
@@ -1494,6 +1508,7 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
         audioSourceWav,
         refUrlsForQa,
         leadInSec: isCarried ? 0 : leadInSec,
+        gateA,
       };
     }
 
@@ -1530,6 +1545,9 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
     syncOffsetMs: bestResult.chained ? 0 : bestResult.review.syncOffsetMs,
     motionPeakSec: bestResult.review.motionPeakSec,
     durationSec: bestResult.review.durationSec,
+    meanLuma: bestResult.gateA?.meanLuma,
+    startThumbB64: bestResult.gateA?.startThumbB64,
+    midThumbB64: bestResult.gateA?.midThumbB64,
     qa: bestResult.review,
     createdAt: Date.now(),
   };
