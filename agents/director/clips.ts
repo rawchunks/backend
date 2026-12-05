@@ -6,8 +6,15 @@ import { decodeWave, readWave, sliceWave } from '../../editing/audio.js';
 import { readAudio, stageToR2 } from '../../storage/r2.js';
 import { downloadClipToDisk, probeVideoStream, runProcess } from './assemble.js';
 import { evaluateClip, evaluateGateA } from './critic.js';
-import { generateFrame, readAssetBuffer } from './frames.js';
-import { framesForDuration, partitionParallelChunks, resolveShotGuides } from './rhythm.js';
+import {
+  expandManualCaption,
+  generateFrame,
+  ordinalRefLabel,
+  readAssetBuffer,
+  selectKleinRefs,
+  type FrameReference,
+} from './frames.js';
+import { framesForDuration, partitionParallelChunks, resolveShotGuides, splitGroupsForGpus } from './rhythm.js';
 import { loadSongStems } from './song.js';
 import {
   abortAllDirectorJobs,
@@ -21,6 +28,7 @@ import {
   mergeCachedPromptEmbeds,
   withAbort,
   type Asset,
+  type BBox,
   type EditKind,
   type Frame,
   type Plan,
@@ -319,7 +327,9 @@ export async function encodePromptsBatch(prompts: string[], signal?: AbortSignal
 }
 
 export function shouldEscalateShotRetry(review: Review): boolean {
-  if (!review.passed || review.frozen || review.durationSec < 1.5) return true;
+  if (review.frozen || review.durationSec < 1.5) return true;
+  if (review.gateBStatus === 'error') return false;
+  if (!review.passed) return true;
   if (typeof review.anatomyIntact === 'number' && review.anatomyIntact < 0.55) return true;
   if (typeof review.physicsPlausible === 'number' && review.physicsPlausible < 0.55) return true;
   if (typeof review.matchesReferences === 'number' && review.matchesReferences < 0.5) return true;
@@ -329,6 +339,7 @@ export function shouldEscalateShotRetry(review: Review): boolean {
 /** Strict hard-defect gate for automatic post-wave batch repair (prevents subjective Vision Critic retry storms). */
 export function shouldEscalateBatchRepair(review: Review): boolean {
   if (review.frozen || review.durationSec < 1.5) return true;
+  if (review.gateBStatus === 'error') return false;
   if (typeof review.anatomyIntact === 'number' && review.anatomyIntact < 0.35) return true;
   if (typeof review.physicsPlausible === 'number' && review.physicsPlausible < 0.35) return true;
   if (!review.passed && reviewQualityScore(review) < 0.4) return true;
@@ -520,8 +531,8 @@ export function isStartFrameStaleForRefs(shot: Shot): boolean {
 /**
  * Option A Auto-Sync:
  * When the artist toggles references on a shot with a generated opening sketch and clicks
- * Render directly, refresh `shot.startFrame` via Nano Banana 2.1 (~2-3s) using the current
- * sketch + all labeled attached refs so Frame 0 and LTX-2.5 agree 100%.
+ * Render directly, refresh `shot.startFrame` on FLUX 3 Image Klein using the current
+ * sketch (`<ref_image_0>`) + prioritized attached refs (`<= 4` total) so Frame 0 and LTX-2.5 agree 100%.
  * Strictly preserves `source === 'uploaded'` frames untouched.
  */
 export async function syncStaleStartFrameIfNeeded(opts: {
@@ -532,40 +543,49 @@ export async function syncStaleStartFrameIfNeeded(opts: {
   signal?: AbortSignal;
   onFrameSynced?: (shot: Shot, frame: Frame) => Promise<void> | void;
 }): Promise<boolean> {
-  const { songId, shot, bibleLook, assets, signal, onFrameSynced } = opts;
+  const { songId, shot, assets, signal, onFrameSynced } = opts;
   if (!isStartFrameStaleForRefs(shot) || !shot.startFrame?.url) return false;
 
-  const guides = resolveShotGuides(shot, assets);
-  const refs = [
-    { url: shot.startFrame.url, label: 'Current shot opening frame to update' },
-    ...guides.map((g) => ({
-      url: g.asset.url,
-      label: g.asset.label,
-      role: g.asset.role,
-      description: g.asset.prompt,
-    })),
-  ];
+  const attachedRefs: FrameReference[] =
+    shot.mode === 'text'
+      ? []
+      : assets
+          .filter((a) => shot.assetIds.includes(a.id))
+          .map((a) => ({
+            id: a.id,
+            url: a.url,
+            label: a.label,
+            role: a.role,
+            description: a.prompt,
+          }));
+  const refs = selectKleinRefs(
+    [{ url: shot.startFrame.url, label: 'Current shot opening frame to update' }, ...attachedRefs],
+    { pinFirst: true }
+  );
 
   const promptBase = (shot.startFramePrompt || shot.prompt || '').trim();
-  const lipSyncCue = shot.lipSync
-    ? ' Keep the vocalist framed mid-phrase with lips slightly parted in natural singing expression.'
-    : '';
+  const refBindings = refs
+    .slice(1)
+    .map((r, i) => `${ordinalRefLabel(i + 1)} (${r.label || r.role || 'reference'})`)
+    .join(', ');
   const syncPrompt =
-    `Update the opening shot frame so it incorporates all labeled reference subjects, props, and location continuity while preserving the shot composition and clean five-finger hand anatomy. ${promptBase}.${lipSyncCue} ${bibleLook}`.trim();
+    `In the first image, update the visible subjects, props, and environment to match ${refBindings || 'the attached references'} cleanly while preserving the existing camera angle, framing, lighting direction, and spatial layout.${promptBase ? ` ${promptBase}` : ''}`.trim();
 
   const updated = await generateFrame({
     songId,
     prompt: syncPrompt,
     references: refs,
     imageSize: '1K',
-    thinking: 'medium',
     folder: 'frames',
+    mode: 'edit',
+    pinFirst: true,
     signal,
   });
 
-  updated.assetIds = [...shot.assetIds].sort();
+  updated.assetIds = shot.mode === 'text' ? [] : [...shot.assetIds].sort();
   updated.promptHash = sha16(promptBase);
   shot.startFrame = updated;
+  shot.startFrameBboxes = undefined;
   await onFrameSynced?.(shot, updated);
   return true;
 }
