@@ -10,6 +10,11 @@ from typing import Any, Callable, Optional
 try:
     import torch
     import torch.nn.functional as F
+    try:
+        from acestep.api.gpu import install_fx_trace_thread_safety
+        install_fx_trace_thread_safety()
+    except Exception:
+        pass
     _compile_dynamic = torch.compile(dynamic=True)
 except ImportError:
     torch = None  # type: ignore[assignment]
@@ -305,7 +310,14 @@ def _install_fused_dit_kernels(model: Any) -> None:
     if not layers:
         return
     try:
+        from acestep.api.gpu import install_fx_trace_thread_safety
+        install_fx_trace_thread_safety()
+    except Exception:
+        pass
+    try:
         torch._dynamo.config.capture_scalar_outputs = True
+        if hasattr(torch._dynamo.config, "automatic_dynamic_shapes"):
+            torch._dynamo.config.automatic_dynamic_shapes = True
         torch._dynamo.config.cache_size_limit = 256
         if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
             torch._dynamo.config.accumulated_cache_size_limit = 1024
@@ -345,10 +357,24 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
         device, dtype = param.device, param.dtype
         text_dim = int(getattr(model.config, "text_hidden_dim", 1024))
         is_turbo = bool(getattr(model.config, "is_turbo", False))
+        # Cover both seq_len > sliding_window (128 -> t_len > 256) and seq_len <= 128
+        # (t_len=250, 10s clip) so FlashAttention-2's sliding-window branch never recompiles at runtime.
         warmup_shapes = (
-            ((1, 4500, 128, 512, True), (2, 4500, 128, 512, True), (1, 1500, 64, 32, False), (2, 1500, 64, 32, False))
+            (
+                (1, 4500, 128, 512, True),
+                (2, 4500, 128, 512, True),
+                (1, 1500, 64, 32, False),
+                (2, 1500, 64, 32, False),
+                (1, 250, 64, 32, False),
+                (2, 250, 64, 32, False),
+            )
             if is_turbo
-            else ((1, 4500, 128, 512, True), (2, 4500, 128, 512, True), (1, 1500, 64, 32, False))
+            else (
+                (1, 4500, 128, 512, True),
+                (2, 4500, 128, 512, True),
+                (1, 1500, 64, 32, False),
+                (1, 250, 64, 32, False),
+            )
         )
         with torch.inference_mode():
             for bsz, t_len, text_len, lyric_len, with_lm_hints in warmup_shapes:
@@ -381,11 +407,12 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
                 if is_turbo:
                     warmup_kwargs["diffusion_guidance_scale"] = 1.0
                 else:
-                    # Step 1 (t=1.0 > 0.9) warms the non-CFG branch (bsz=1,2); step 2 (t=0.5 in [0.1,0.9]) warms CFG (2*bsz=2,4).
-                    warmup_kwargs["timesteps"] = torch.tensor([1.0, 0.5, 0.0], device=device, dtype=dtype)
+                    # Match production backend/generation & backend/editing calls (cfg_interval=[0.0, 1.0],
+                    # default float schedule from infer_steps without synthetic timesteps) so Request #1
+                    # hits 100% cache with zero runtime Dynamo/FX recompilation.
                     warmup_kwargs["diffusion_guidance_scale"] = 7.0
-                    warmup_kwargs["cfg_interval_start"] = 0.1
-                    warmup_kwargs["cfg_interval_end"] = 0.9
+                    warmup_kwargs["cfg_interval_start"] = 0.0
+                    warmup_kwargs["cfg_interval_end"] = 1.0
                     warmup_kwargs["use_adg"] = False
                 _ = model.generate_audio(**warmup_kwargs)
                 del text_hs, lyric_hs, src_latents, chunk_masks
@@ -393,8 +420,8 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
             if slot is not None and not is_turbo:
                 slot.warm_active()
                 try:
-                    for bsz in (1, 2):
-                        t_len, text_len, lyric_len = 1500, 64, 32
+                    for bsz, t_len in ((1, 1500), (2, 1500), (1, 250)):
+                        text_len, lyric_len = 64, 32
                         text_hs = torch.zeros((bsz, text_len, text_dim), device=device, dtype=dtype)
                         lyric_hs = torch.zeros((bsz, lyric_len, text_dim), device=device, dtype=dtype)
                         src_latents = silence_latent[:, :t_len, :].expand(bsz, t_len, -1).to(device=device, dtype=dtype).contiguous()
@@ -415,10 +442,9 @@ def _warmup_handler_pipeline(slot_handler: Any) -> None:
                             infer_method="ode",
                             dcw_enabled=False,
                             use_progress_bar=False,
-                            timesteps=torch.tensor([1.0, 0.5, 0.0], device=device, dtype=dtype),
                             diffusion_guidance_scale=7.0,
-                            cfg_interval_start=0.1,
-                            cfg_interval_end=0.9,
+                            cfg_interval_start=0.0,
+                            cfg_interval_end=1.0,
                             use_adg=False,
                         )
                         del text_hs, lyric_hs, src_latents, chunk_masks
@@ -451,6 +477,11 @@ def _compile_and_warmup_vae_decoder(slot_handler: Any) -> None:
             vae.decode = types.MethodType(_contiguous_vae_decode, vae)
             vae._contiguous_decode_wrapped = True
         if not hasattr(vae.decoder, "_orig_mod"):
+            try:
+                from acestep.api.gpu import install_fx_trace_thread_safety
+                install_fx_trace_thread_safety()
+            except Exception:
+                pass
             vae.decoder = torch.compile(vae.decoder, dynamic=True)
         vae_param = next(vae.parameters())
         chunk_size = int(os.getenv("ACESTEP_VAE_DECODE_CHUNK_SIZE", "768"))
@@ -886,87 +917,141 @@ def do_model_initialization(
         "offload_dit_to_cpu": offload_dit_to_cpu,
     }
     gcs_bucket = os.getenv("ACESTEP_GCS_BUCKET", "").strip()
+    active_slots = [
+        (slot_handler, slot_config, suffix, get_model_name(slot_config))
+        for slot_handler, slot_config, suffix in (
+            (handler, config_path, ""),
+            (handler2, config_path2, "2"),
+            (handler3, config_path3, "3"),
+        )
+        if slot_config
+    ]
+    staged_models: set[str] = set()
+    stage_gcs_prefixes = None
+    evict_staged_weights = None
     if gcs_bucket:
-        from acestep.api.lifespan_runtime import stage_gcs_prefixes, evict_staged_weights
+        from acestep.api.lifespan_runtime import stage_gcs_prefixes as _stage_gcs, evict_staged_weights as _evict_staged
+        stage_gcs_prefixes = _stage_gcs
+        evict_staged_weights = _evict_staged
         os.makedirs(checkpoint_dir, exist_ok=True)
         lm_name = get_model_name(os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")) or "acestep-5Hz-lm-1.7B"
-        shared_prefixes = ["vae", "scragvae", "Qwen3-Embedding-0.6B", lm_name, "roformer", "modules", "hub"]
+        shared_prefixes = ["vae", "scragvae", "Qwen3-Embedding-0.6B", lm_name, "roformer", "demucs", "modules", "hub"]
+        first_model = active_slots[0][3] if active_slots else ""
+        if first_model and first_model not in shared_prefixes:
+            shared_prefixes.append(first_model)
+            staged_models.add(first_model)
         stage_gcs_prefixes(gcs_bucket, shared_prefixes, checkpoint_dir)
 
-    slots = [(handler, config_path, ""), (handler2, config_path2, "2"), (handler3, config_path3, "3")]
-    for slot_handler, slot_config, suffix in slots:
-        if not slot_config:
-            continue
-        initialized_attr = f"_initialized{suffix}"
-        error_attr = f"_init_error{suffix}"
-        setattr(app.state, initialized_attr, False)
-        setattr(app.state, error_attr, None)
-        model_name = get_model_name(slot_config)
-        print(f"[API Server] Loading DiT slot {suffix or '1'}: {model_name}", flush=True)
-        try:
-            if slot_handler is None:
-                raise RuntimeError(f"No handler for configured model {slot_config}")
-            if gcs_bucket and model_name:
-                stage_gcs_prefixes(gcs_bucket, [model_name], checkpoint_dir)
-            if model_name:
-                ensure_model_downloaded(model_name, checkpoint_dir)
-            if not suffix:
-                ensure_model_downloaded("vae", checkpoint_dir)
-            status_msg, ok = slot_handler.initialize_service(config_path=slot_config, **init_kwargs)
-            if not ok:
-                raise RuntimeError(status_msg)
-            if gcs_bucket and model_name:
-                from acestep.api.adapters import checkpoint_fingerprint
-                from pathlib import Path
-                fps = getattr(app.state, "checkpoint_fingerprints", None)
-                if not isinstance(fps, dict):
-                    fps = {}
-                    app.state.checkpoint_fingerprints = fps
-                fp = checkpoint_fingerprint(Path(checkpoint_dir) / model_name)
-                fps[slot_config] = fp
-                fps[model_name] = fp
-                evict_staged_weights(os.path.join(checkpoint_dir, model_name))
-            slot_handler._lora_hot_cache_enabled = env_bool("ACESTEP_LORA_HOT_CACHE", True)
-            if getattr(slot_handler, "gpu_config", None) is not None:
-                slot_handler.gpu_config.save_memory_mode = env_bool("ACESTEP_SAVE_MEMORY", True)
-            if suffix and handler is not None:
-                if getattr(handler, "vae", None) is not None and getattr(slot_handler, "vae", None) is not None:
-                    slot_handler.vae = handler.vae
-                if getattr(handler, "text_encoder", None) is not None and getattr(slot_handler, "text_encoder", None) is not None:
-                    slot_handler.text_encoder = handler.text_encoder
-                if getattr(handler, "text_tokenizer", None) is not None and getattr(slot_handler, "text_tokenizer", None) is not None:
-                    slot_handler.text_tokenizer = handler.text_tokenizer
-                import gc
-                gc.collect()
-                if torch is not None and torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            if getattr(slot_handler, "model", None) is not None:
-                if hasattr(slot_handler.model, "_orig_mod"):
-                    slot_handler.model = slot_handler.model._orig_mod
-                if model_name in ("acestep-v15-xl-sft", "acestep-v15-xl-base"):
-                    from acestep.core.generation.handler.lora.adapter import attach_static_lora_slot
-                    attached_slot = attach_static_lora_slot(slot_handler, slot_model=model_name)
-                    if attached_slot is not None:
-                        print(
-                            f"[API Server] StaticLoRASlot attached to {model_name} "
-                            f"({len(attached_slot.modules)} projections, max_rank={attached_slot.max_rank})",
-                            flush=True,
+    from concurrent.futures import ThreadPoolExecutor
+    prefetch_pool = ThreadPoolExecutor(max_workers=1) if (gcs_bucket and len(active_slots) > 1) else None
+    prefetch_future = None
+    prefetch_model = ""
+    try:
+        for idx, (slot_handler, slot_config, suffix, model_name) in enumerate(active_slots):
+            initialized_attr = f"_initialized{suffix}"
+            error_attr = f"_init_error{suffix}"
+            setattr(app.state, initialized_attr, False)
+            setattr(app.state, error_attr, None)
+            print(f"[API Server] Loading DiT slot {suffix or '1'}: {model_name}", flush=True)
+            try:
+                if slot_handler is None:
+                    raise RuntimeError(f"No handler for configured model {slot_config}")
+                if prefetch_future is not None and prefetch_model == model_name:
+                    prefetch_future.result()
+                    staged_models.add(model_name)
+                    prefetch_future = None
+                    prefetch_model = ""
+                elif gcs_bucket and model_name and model_name not in staged_models and stage_gcs_prefixes is not None:
+                    stage_gcs_prefixes(gcs_bucket, [model_name], checkpoint_dir)
+                    staged_models.add(model_name)
+                if model_name:
+                    ensure_model_downloaded(model_name, checkpoint_dir)
+                if not suffix:
+                    ensure_model_downloaded("vae", checkpoint_dir)
+                slot_init_kwargs = dict(init_kwargs)
+                if suffix and handler is not None and hasattr(handler, "__dict__"):
+                    primary_vars = vars(handler)
+                    if primary_vars.get("vae") is not None:
+                        slot_init_kwargs["shared_vae"] = primary_vars["vae"]
+                    if primary_vars.get("text_encoder") is not None and primary_vars.get("text_tokenizer") is not None:
+                        slot_init_kwargs["shared_text_encoder"] = primary_vars["text_encoder"]
+                        slot_init_kwargs["shared_text_tokenizer"] = primary_vars["text_tokenizer"]
+                status_msg, ok = slot_handler.initialize_service(config_path=slot_config, **slot_init_kwargs)
+                if not ok:
+                    raise RuntimeError(status_msg)
+                if gcs_bucket and model_name and evict_staged_weights is not None:
+                    from acestep.api.adapters import checkpoint_fingerprint
+                    from pathlib import Path
+                    fps = getattr(app.state, "checkpoint_fingerprints", None)
+                    if not isinstance(fps, dict):
+                        fps = {}
+                        app.state.checkpoint_fingerprints = fps
+                    fp = checkpoint_fingerprint(Path(checkpoint_dir) / model_name)
+                    fps[slot_config] = fp
+                    fps[model_name] = fp
+                    evict_staged_weights(os.path.join(checkpoint_dir, model_name))
+                    staged_models.discard(model_name)
+                # Overlap GCS download of Slot N+1 with Slot N warmup now that Slot N's 18.58 GiB shards are evicted.
+                if (
+                    prefetch_pool is not None
+                    and stage_gcs_prefixes is not None
+                    and idx + 1 < len(active_slots)
+                ):
+                    next_model = active_slots[idx + 1][3]
+                    if next_model and next_model not in staged_models:
+                        prefetch_model = next_model
+                        prefetch_future = prefetch_pool.submit(
+                            stage_gcs_prefixes, gcs_bucket, [next_model], checkpoint_dir
                         )
-                _install_windowed_cfg_acceleration(slot_handler.model)
-                if env_bool("ACESTEP_COMPILE_MODEL", True):
-                    _install_fused_dit_kernels(slot_handler.model)
-                _warmup_handler_pipeline(slot_handler)
-            if not suffix:
-                _compile_and_warmup_vae_decoder(slot_handler)
-            elif suffix == "3" and gpu_memory_gb < 64.0:
-                _install_cpu_parked_decoder(slot_handler)
-            elif suffix == "3":
-                print(f"[API Server] Slot 3 ({model_name}) kept fully GPU-resident ({gpu_memory_gb:.1f} GB VRAM)", flush=True)
-        except Exception as exc:
-            setattr(app.state, error_attr, str(exc))
-            raise
-        setattr(app.state, initialized_attr, True)
-        print(f"[API Server] DiT slot {suffix or '1'} loaded: {model_name}", flush=True)
+                slot_handler._lora_hot_cache_enabled = env_bool("ACESTEP_LORA_HOT_CACHE", True)
+                if getattr(slot_handler, "gpu_config", None) is not None:
+                    slot_handler.gpu_config.save_memory_mode = env_bool("ACESTEP_SAVE_MEMORY", True)
+                if suffix and handler is not None:
+                    reassigned = False
+                    if getattr(handler, "vae", None) is not None and getattr(slot_handler, "vae", None) is not handler.vae:
+                        slot_handler.vae = handler.vae
+                        reassigned = True
+                    if getattr(handler, "text_encoder", None) is not None and getattr(slot_handler, "text_encoder", None) is not handler.text_encoder:
+                        slot_handler.text_encoder = handler.text_encoder
+                        reassigned = True
+                    if getattr(handler, "text_tokenizer", None) is not None and getattr(slot_handler, "text_tokenizer", None) is not handler.text_tokenizer:
+                        slot_handler.text_tokenizer = handler.text_tokenizer
+                        reassigned = True
+                    if reassigned:
+                        import gc
+                        gc.collect()
+                        if torch is not None and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                if getattr(slot_handler, "model", None) is not None:
+                    if hasattr(slot_handler.model, "_orig_mod"):
+                        slot_handler.model = slot_handler.model._orig_mod
+                    if torch is not None and model_name in ("acestep-v15-xl-sft", "acestep-v15-xl-base"):
+                        from acestep.core.generation.handler.lora.adapter import attach_static_lora_slot
+                        attached_slot = attach_static_lora_slot(slot_handler, slot_model=model_name)
+                        if attached_slot is not None:
+                            print(
+                                f"[API Server] StaticLoRASlot attached to {model_name} "
+                                f"({len(attached_slot.modules)} projections, max_rank={attached_slot.max_rank})",
+                                flush=True,
+                            )
+                    _install_windowed_cfg_acceleration(slot_handler.model)
+                    if env_bool("ACESTEP_COMPILE_MODEL", True):
+                        _install_fused_dit_kernels(slot_handler.model)
+                    _warmup_handler_pipeline(slot_handler)
+                if not suffix:
+                    _compile_and_warmup_vae_decoder(slot_handler)
+                elif suffix == "3" and gpu_memory_gb < 64.0:
+                    _install_cpu_parked_decoder(slot_handler)
+                elif suffix == "3":
+                    print(f"[API Server] Slot 3 ({model_name}) kept fully GPU-resident ({gpu_memory_gb:.1f} GB VRAM)", flush=True)
+            except Exception as exc:
+                setattr(app.state, error_attr, str(exc))
+                raise
+            setattr(app.state, initialized_attr, True)
+            print(f"[API Server] DiT slot {suffix or '1'} loaded: {model_name}", flush=True)
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=True, cancel_futures=True)
 
     app.state._service_init_kwargs = init_kwargs
     app.state._checkpoint_dir = checkpoint_dir
@@ -1005,13 +1090,42 @@ def do_model_initialization(
         except Exception as exc:
             print(f"[API Server] Warning: Demucs warm-load skipped: {exc}")
 
+    if env_bool("ACESTEP_INIT_ROFORMER", True):
+        roformer_dir = os.getenv("ACESTEP_ROFORMER_DIR", "").strip() or os.path.join(checkpoint_dir, "roformer")
+        roformer_model = os.getenv("ACESTEP_ROFORMER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
+        if os.path.isfile(os.path.join(roformer_dir, roformer_model)):
+            try:
+                from pathlib import Path
+                from acestep.api.http.separate import get_roformer_separator
+                os.environ.setdefault("ACESTEP_ROFORMER_DIR", roformer_dir)
+                get_roformer_separator(model_dir=Path(roformer_dir), model_file=roformer_model)
+                print("[API Server] BS-RoFormer ep.317 separator warm-loaded on GPU")
+            except Exception as exc:
+                print(f"[API Server] Warning: BS-RoFormer warm-load skipped: {exc}")
+
+    try:
+        from acestep.api.gpu import ensure_all_handlers_threadsafe
+        ensure_all_handlers_threadsafe(app.state)
+    except Exception:
+        pass
+
     print("[API Server] All models initialized successfully!")
     if compile_root and os.getenv("ACESTEP_COMPILE_CACHE_GCS"):
         compile_files_after = sum(len(f) for _, _, f in os.walk(compile_root)) if os.path.isdir(compile_root) else 0
-        if not getattr(app.state, "_compile_cache_hydrated", False) or compile_files_after > compile_files_before:
+        if (
+            not getattr(app.state, "_compile_cache_hydrated", False)
+            or not getattr(app.state, "_megacache_hydrated", False)
+            or compile_files_after > compile_files_before
+        ):
             import threading
-            from acestep.api.lifespan_runtime import publish_compile_cache_to_gcs
-            threading.Thread(target=publish_compile_cache_to_gcs, args=(compile_root,), daemon=True).start()
+            from acestep.api.lifespan_runtime import publish_compile_cache_to_gcs, save_megacache_artifacts
+            save_megacache_artifacts(compile_root)
+            threading.Thread(
+                target=publish_compile_cache_to_gcs,
+                args=(compile_root,),
+                kwargs={"save_megacache": False},
+                daemon=True,
+            ).start()
 
 
 def initialize_models_at_startup(
