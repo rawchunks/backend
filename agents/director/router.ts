@@ -1721,6 +1721,267 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
+   * POST /video/sketch/frame
+   * Generate, redo, or conversationally edit one shot keyframe (start/end) or shared Bible reference sheet.
+   * Priced at 0.5 CR ($0.005 USDC).
+   */
+  fastify.post(
+    '/sketch/frame',
+    {
+      preHandler: [
+        prepareDirectorRoute(frameBody, 'Invalid frame request', async (input, request, reply) => {
+          const snapshot = await getWip(input.songId, { consistent: true });
+          getDirectorState(request).wip = snapshot;
+          if (input.target === 'asset') {
+            if (input.assetId) {
+              if (!snapshot?.plan?.bible.assets.some((a) => a.id === input.assetId)) {
+                return reply.code(404).send({ error: 'Reference asset not found' });
+              }
+            } else if ((snapshot?.plan?.bible.assets.length ?? 0) >= MAX_ASSETS) {
+              return reply.code(400).send({ error: `Maximum ${MAX_ASSETS} reference assets allowed` });
+            }
+            return;
+          }
+          if (!input.shotId) {
+            return reply.code(400).send({ error: 'shotId is required for shot keyframes' });
+          }
+          if (!snapshot?.plan) {
+            return reply.code(400).send({ error: 'No active storyboard' });
+          }
+          if (!findShot(snapshot.plan, input.shotId)) {
+            return reply.code(404).send({ error: 'Shot not found' });
+          }
+        }),
+        requireSessionPayment(PRICING.sketch),
+      ],
+    },
+    async (request, reply) => {
+      try {
+        const { songId, target, shotId, assetId, label, role, prompt, edit, imageSize, bboxes } =
+          getDirectorState(request).input as z.infer<typeof frameBody>;
+        await readSong(request, songId);
+        const cleanPrompt = prompt.trim();
+
+        if (target === 'asset') {
+          const snapshot = (await getWip(songId, { consistent: true })) ?? createIdleWip(songId);
+          if (!snapshot.plan) {
+            const analyzed = await analyzeSong(songId, { useCache: true });
+            if (!analyzed) throw new Error('Song not found');
+            snapshot.plan = createEmptyPlan(analyzed.score);
+          }
+          const bibleLook = `${snapshot.plan.bible.look} ${snapshot.plan.bible.palette}`.trim();
+
+          if (assetId) {
+            const existing = snapshot.plan.bible.assets.find((a) => a.id === assetId);
+            if (!existing) throw new Error('Reference asset not found');
+            const isEdit = Boolean(edit && existing.url);
+            const mode = isEdit ? 'edit' : 'compose';
+            const editRefs = isEdit
+              ? [
+                  {
+                    id: existing.id,
+                    url: existing.url,
+                    label: existing.label,
+                    role: existing.role,
+                    description: existing.prompt,
+                  },
+                ]
+              : undefined;
+            const untouchedAssetPrompt =
+              !isEdit && Boolean(existing.prompt?.trim()) && cleanPrompt === existing.prompt!.trim();
+            const expanded = await expandManualCaption({
+              instruction: cleanPrompt,
+              mode,
+              baseImage: isEdit ? { url: existing.url } : undefined,
+              existingPrompt: existing.prompt,
+              bibleLook,
+              rawL3: untouchedAssetPrompt,
+            });
+            const updated = await generateFrame({
+              songId,
+              prompt: expanded.prompt,
+              references: editRefs,
+              mode,
+              pinFirst: isEdit,
+              bboxes: (bboxes as BBox[] | undefined) ?? expanded.bboxes,
+              imageSize: imageSize ?? '2K',
+              folder: 'assets',
+            });
+            const wip = await mutateWip(songId, async (latest) => {
+              const cur = latest ?? snapshot;
+              if (!cur.plan) throw new Error('No active storyboard');
+              const dst = cur.plan.bible.assets.find((a) => a.id === assetId);
+              if (!dst) throw new Error('Reference asset not found');
+              const oldKey = dst.key;
+              dst.url = updated.url;
+              dst.key = updated.key;
+              dst.prompt = cleanPrompt;
+              if (label?.trim()) dst.label = label.trim();
+              if (role) dst.role = role;
+              if (cur.concepts?.options?.length) {
+                for (const opt of cur.concepts.options) {
+                  for (const ca of opt.assets) {
+                    if (ca.id === assetId) {
+                      ca.url = dst.url;
+                      ca.key = dst.key;
+                      ca.prompt = dst.prompt;
+                      ca.label = dst.label;
+                      ca.role = dst.role;
+                    }
+                  }
+                }
+              }
+              if (oldKey && oldKey !== updated.key) {
+                const stillReferenced =
+                  cur.plan.bible.assets.some((a) => a.key === oldKey) ||
+                  Boolean(cur.concepts?.options?.some((opt) => opt.assets.some((a) => a.key === oldKey)));
+                if (!stillReferenced) {
+                  void deleteFromR2('versions', oldKey).catch(() => {});
+                }
+              }
+              return saveWip(cur);
+            });
+            return reply.send({ wip: await presentWipAsync(wip) });
+          }
+
+          if (snapshot.plan.bible.assets.length >= MAX_ASSETS) {
+            throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
+          }
+          const expanded = await expandManualCaption({
+            instruction: cleanPrompt,
+            mode: 'compose',
+            bibleLook,
+          });
+          const created = await generateAsset({
+            songId,
+            label: label || 'Reference',
+            role: role || 'character',
+            prompt: expanded.prompt,
+            imageSize: imageSize ?? '2K',
+            mode: 'compose',
+            bboxes: (bboxes as BBox[] | undefined) ?? expanded.bboxes,
+            userProvided: true,
+          });
+          created.prompt = cleanPrompt;
+          const wip = await mutateWip(songId, async (latest) => {
+            const cur = latest ?? snapshot;
+            if (!cur.plan) {
+              const analyzed = await analyzeSong(songId, { useCache: true });
+              if (!analyzed) throw new Error('Song not found');
+              cur.plan = createEmptyPlan(analyzed.score);
+            }
+            if (cur.plan.bible.assets.length >= MAX_ASSETS) {
+              void deleteFromR2('versions', created.key).catch(() => {});
+              throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
+            }
+            cur.plan.bible.assets.push(created);
+            return saveWip(cur);
+          });
+          return reply.send({ wip: await presentWipAsync(wip) });
+        }
+
+        if (!shotId) throw new Error('shotId is required for shot keyframes');
+
+        // Run caption expansion, FLUX generation, and R2 staging OUTSIDE any long-held per-shot lock so
+        // concurrent sketch clicks run in parallel and never block POST /video/render; commit via atomic mutateWip.
+        const snapshot = await getWip(songId, { consistent: true });
+        if (!snapshot?.plan) throw new Error('No active storyboard');
+        const hit = findShot(snapshot.plan, shotId);
+        if (!hit) throw new Error('Shot not found');
+
+        const existingFrame = target === 'end' ? hit.shot.endFrame : hit.shot.startFrame;
+        const shotRefs =
+          hit.shot.mode === 'text'
+            ? []
+            : snapshot.plan.bible.assets
+                .filter((a) => hit.shot.assetIds.includes(a.id))
+                .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }));
+
+        const isEdit = Boolean(edit && existingFrame?.url);
+        const pinFirst = isEdit;
+        const mode = isEdit ? 'edit' : 'compose';
+        const candidateRefs = isEdit
+          ? [{ id: 'base-frame', url: existingFrame!.url, label: 'Current shot frame to edit' }, ...shotRefs]
+          : target === 'end' && hit.shot.startFrame?.url && hit.shot.mode !== 'text'
+            ? [
+                {
+                  id: 'start-frame',
+                  url: hit.shot.startFrame.url,
+                  label: 'Opening frame of this shot for visual continuity',
+                },
+                ...shotRefs,
+              ]
+            : shotRefs;
+        const references = selectKleinRefs(candidateRefs, { pinFirst });
+
+        const bibleLook = `${snapshot.plan.bible.look} ${snapshot.plan.bible.palette}`.trim();
+        const authoredFramePrompt = (target === 'end' ? hit.shot.endFramePrompt : hit.shot.startFramePrompt)?.trim();
+        const untouchedShotPrompt =
+          !isEdit &&
+          (cleanPrompt === authoredFramePrompt || cleanPrompt === existingFrame?.prompt?.trim());
+        const expanded = await expandManualCaption({
+          instruction: cleanPrompt,
+          mode,
+          baseImage: isEdit ? { url: existingFrame!.url } : undefined,
+          references: isEdit ? references.slice(1) : references,
+          bibleLook,
+          existingPrompt: isEdit
+            ? existingFrame?.prompt || authoredFramePrompt || hit.shot.prompt
+            : authoredFramePrompt || existingFrame?.prompt,
+          lipSync: Boolean(hit.shot.lipSync),
+          rawL3: untouchedShotPrompt,
+        });
+        const finalPrompt = expanded.prompt;
+        const finalBboxes: BBox[] | undefined = (bboxes as BBox[] | undefined) ?? expanded.bboxes;
+
+        const nextFrame = await generateFrame({
+          songId,
+          prompt: finalPrompt,
+          references: references.length > 0 ? references : undefined,
+          mode,
+          pinFirst,
+          bboxes: finalBboxes,
+          imageSize: imageSize ?? '1K',
+          folder: 'frames',
+        });
+        nextFrame.prompt = cleanPrompt;
+        nextFrame.assetIds = hit.shot.mode === 'text' ? [] : [...hit.shot.assetIds].sort();
+        nextFrame.promptHash = createHash('sha256').update(cleanPrompt).digest('hex').slice(0, 16);
+
+        const wip = await mutateWip(songId, async (latest) => {
+          const cur = latest ?? snapshot;
+          if (!cur.plan) throw new Error('No active storyboard');
+          const curHit = findShot(cur.plan, shotId);
+          if (!curHit) throw new Error('Shot not found');
+          const prev = target === 'end' ? curHit.shot.endFrame : curHit.shot.startFrame;
+          if (prev?.key && prev.key !== nextFrame.key) {
+            void deleteFromR2('versions', prev.key).catch(() => {});
+          }
+          if (target === 'end') {
+            curHit.shot.endFrame = nextFrame;
+            curHit.shot.endFramePrompt = cleanPrompt;
+            curHit.shot.endFrameBboxes = isEdit ? undefined : finalBboxes;
+          } else {
+            curHit.shot.startFrame = nextFrame;
+            curHit.shot.startFramePrompt = cleanPrompt;
+            curHit.shot.startFrameBboxes = isEdit ? undefined : finalBboxes;
+          }
+          curHit.shot.renderSec = computeRenderSec(Math.max(0.4, curHit.shot.endSec - curHit.shot.startSec), {
+            lipSync: Boolean(curHit.shot.lipSync),
+            hasEndFrame: Boolean(curHit.shot.endFrame?.url || curHit.shot.endFramePrompt),
+          });
+          return saveWip(cur);
+        });
+
+        return reply.send({ wip: await presentWipAsync(wip) });
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(400).send({ error: formatUserError(err, 'Keyframe generation failed') });
+      }
+    }
+  );
+
+  /**
    * POST /video/frame
    * Generate or conversationally edit a keyframe (start/end) or shared Bible reference sheet.
    * Zero song-wide lock: asset creation runs fully concurrently; shot keyframes lock ONLY that shot.
@@ -1914,6 +2175,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
             url: stored.url,
             key: stored.key,
             source: 'uploaded',
+            userProvided: true,
           };
           cur.plan.bible.assets.push(asset);
           return saveWip(cur);
@@ -1944,7 +2206,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         return saveWip(cur);
       });
 
-      return reply.send({ wip: presentWip(wip) });
+      return reply.send({ wip: await presentWipAsync(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: err?.message || 'Upload failed' });
@@ -1972,7 +2234,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         return saveWip(cur);
       });
 
-      return reply.send({ wip });
+      return reply.send({ wip: await presentWipAsync(wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: err?.message || 'Failed to remove reference' });
@@ -1981,135 +2243,241 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
 
   /**
    * POST /video/sketch
-   * Parallel storyboard sketching for one section or all unsketched shots (detached & fully concurrent).
+   * Parallel storyboard sketching (`none` | `half` | `all` | `section` | `shots`).
+   * Priced at 0.5 CR ($0.005 USDC) per target sketch; `none` or 0 targets is free (0 CR).
    */
-  fastify.post('/sketch', async (request, reply) => {
-    const parsed = sketchBody.safeParse(request.body ?? {});
-    if (!parsed.success) return reply.code(400).send({ error: 'Invalid sketch request' });
-    const { songId } = parsed.data;
-
-    try {
-      await readSong(request, songId);
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(403).send({ error: 'Unauthorized' });
-    }
-
-    const jobRec = createJobRecord('sketch', 'Sketching storyboard frames');
-    const conn = openNdjsonStream(reply);
-    const emitBoth = (ev: Record<string, unknown>) => {
-      const tagged = { ...ev, jobId: jobRec.id };
-      conn.send(tagged);
-      void publishJobEvent(songId, tagged);
-    };
-
-    const job = createJobSignal(songId, jobRec.id);
-
-    void (async () => {
-      if (await job.checkCancelled()) {
-        throw new CancelledError();
-      }
-      const cur = await getWip(songId, { consistent: true });
-      if (!cur?.plan) {
-        emitBoth({ type: 'error', message: 'Create a storyboard before sketching', wip: cur ?? undefined });
-        return;
-      }
-
-      const pool = parsed.data.sectionId
-        ? cur.plan.sections.find((s) => s.id === parsed.data.sectionId)?.shots ?? []
-        : allShots(cur.plan);
-      const onlyUnsketched = parsed.data.onlyUnsketched !== false;
-      const targets = onlyUnsketched ? pool.filter((sh) => !sh.startFrame?.url) : pool;
-
-      if (targets.length === 0) {
-        emitBoth({ type: 'done', wip: cur, sketched: 0 });
-        return;
-      }
-
-      jobRec.label = `Sketching ${targets.length} frame${targets.length === 1 ? '' : 's'}`;
-      jobRec.targetIds = targets.map((t) => t.id);
-
-      const startedWip = await mutateWip(songId, async (existing) => {
-        const latest = existing ?? cur;
-        upsertJob(latest, jobRec);
-        return saveWip(latest);
-      });
-      emitBoth({ type: 'wip', wip: startedWip });
-      warmVideoFleet(songId, desiredBurstForPlan(cur.plan));
-
-      emitBoth({
-        type: 'step',
-        stepId: `sketch-${jobRec.id}`,
-        status: 'running',
-        label: jobRec.label,
-        detail: `0 / ${targets.length}`,
-      });
-
-      let sketchedSoFar = 0;
-      const res = await sketchShotsBatch({
-        wip: cur,
-        shots: targets,
-        persist: async () => {},
-        onShotSketched: async (shot) => {
-          sketchedSoFar += 1;
-          return mutateWip(songId, async (existing) => {
-            const latest = existing ?? cur;
-            const hit = findShot(latest.plan, shot.id);
-            if (hit && shot.startFrame) {
-              hit.shot.startFrame = shot.startFrame;
-              hit.shot.startFramePrompt = shot.startFramePrompt;
-            }
-            upsertJob(latest, { ...jobRec, detail: `${sketchedSoFar} / ${targets.length}` });
-            return saveWip(latest);
+  fastify.post(
+    '/sketch',
+    {
+      preHandler: [
+        prepareDirectorRoute(sketchBody, 'Invalid sketch request', async (input, request, reply) => {
+          const cur = await getWip(input.songId, { consistent: true });
+          const state = getDirectorState(request);
+          state.wip = cur;
+          if (!cur?.plan) {
+            return reply.code(400).send({ error: 'Create a storyboard before sketching' });
+          }
+          state.sketchTargets = selectSketchTargets(cur.plan, {
+            mode: input.mode as SketchMode | undefined,
+            sectionId: input.sectionId,
+            shotIds: input.shotIds,
+            onlyUnsketched: input.onlyUnsketched,
           });
-        },
-        signal: job.signal,
-        emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
-      });
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const targets = getDirectorState(request).sketchTargets ?? [];
+          return priceSketches(targets.length, 'video-sketch');
+        }),
+      ],
+    },
+    async (request, reply) => {
+      const state = getDirectorState(request);
+      const parsed = state.input as z.infer<typeof sketchBody>;
+      const { songId } = parsed;
 
-      const finalWip = await mutateWip(songId, async (existing) => {
-        const latest = existing ?? cur;
-        upsertJob(latest, {
-          ...jobRec,
-          status: 'done',
-          detail: `${res.sketched} sketched`,
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+
+      const preTargets = state.sketchTargets ?? [];
+      if (parsed.mode === 'none' || preTargets.length === 0) {
+        const cur = await mutateWip(songId, async (existing) => {
+          if (!existing) return null;
+          if (existing.sketchPromptPending) {
+            existing.sketchPromptPending = false;
+            return saveWip(existing);
+          }
+          return existing;
         });
-        return saveWip(latest);
-      });
+        const conn = openNdjsonStream(reply);
+        conn.send({ type: 'done', wip: cur ?? state.wip ?? undefined, sketched: 0 });
+        conn.close();
+        return reply.send(conn.stream);
+      }
 
-      emitBoth({
-        type: 'step',
-        stepId: `sketch-${jobRec.id}`,
-        status: 'done',
-        label: `Sketched ${res.sketched} frame${res.sketched === 1 ? '' : 's'}`,
-      });
-      emitBoth({ type: 'done', wip: finalWip, ...res });
-    })()
-      .catch(async (err: any) => {
-        if (isAbortError(err) || job.signal.aborted) {
-          const cur = await mutateWip(songId, async (latest) => {
-            if (!latest) return null;
-            upsertJob(latest, { ...jobRec, status: 'cancelled' });
-            return saveWip(latest);
-          }).catch(() => null);
-          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+      deferPayment(request);
+      const jobRec = createJobRecord('sketch', `Sketching ${preTargets.length} frame${preTargets.length === 1 ? '' : 's'}`);
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      const job = createJobSignal(songId, jobRec.id);
+      let sketchedSoFar = 0;
+      const deliveredSketchWei = (count = sketchedSoFar) => String(BigInt(Math.max(0, count)) * SKETCH_ATOMICS);
+
+      void (async () => {
+        if (await job.checkCancelled()) {
+          throw new CancelledError();
+        }
+        const cur = await getWip(songId, { consistent: true });
+        if (!cur?.plan) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Create a storyboard before sketching', wip: cur ?? undefined }, false, { reason: 'Missing storyboard' });
           return;
         }
-        const message = formatUserError(err, 'Sketching failed');
-        const cur = await mutateWip(songId, async (latest) => {
-          if (!latest) return null;
-          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
-          return saveWip(latest);
-        }).catch(() => null);
-        emitBoth({ type: 'error', message, wip: cur ?? undefined });
-      })
-      .finally(() => {
-        job.dispose();
-        conn.close();
-      });
 
-    return reply.send(conn.stream);
-  });
+        const wantedIds = new Set(preTargets.map((t) => t.id));
+        const targets = allShots(cur.plan).filter((sh) => wantedIds.has(sh.id));
+
+        if (targets.length === 0) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'done', wip: cur, sketched: 0 }, false, { finalAmountWei: '0', reason: 'No target sketches to generate' });
+          return;
+        }
+
+        jobRec.label = `Sketching ${targets.length} frame${targets.length === 1 ? '' : 's'}`;
+        jobRec.targetIds = targets.map((t) => t.id);
+
+        const startedWip = await mutateWip(songId, async (existing) => {
+          const latest = existing ?? cur;
+          latest.sketchPromptPending = false;
+          upsertJob(latest, jobRec);
+          return saveWip(latest);
+        });
+        await registerDirectorPayment(request, songId, jobRec.id);
+        cur.rev = startedWip.rev;
+        cur.sketchPromptPending = false;
+        cur.jobs = startedWip.jobs;
+        cur.stage = startedWip.stage;
+        emitBoth({ type: 'wip', wip: startedWip });
+        warmVideoFleet(songId, desiredBurstForPlan(cur.plan));
+
+        emitBoth({
+          type: 'step',
+          stepId: `sketch-${jobRec.id}`,
+          status: 'running',
+          label: jobRec.label,
+          detail: `0 / ${targets.length}`,
+        });
+
+        let lastSavedWip: Wip = startedWip;
+        const pendingSketched = new Map<string, Shot>();
+        const sketchSaver = createCoalescedSaver<Wip>(
+          async () => {
+            const batch = new Map(pendingSketched);
+            pendingSketched.clear();
+            if (batch.size === 0) return lastSavedWip;
+            const saved = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? cur;
+              for (const shot of batch.values()) {
+                const hit = findShot(latest.plan, shot.id);
+                if (hit && shot.startFrame) {
+                  hit.shot.startFrame = shot.startFrame;
+                  hit.shot.startFramePrompt = shot.startFramePrompt;
+                }
+              }
+              upsertJob(latest, { ...jobRec, detail: `${sketchedSoFar} / ${targets.length}` });
+              return saveWip(latest);
+            });
+            lastSavedWip = saved;
+            cur.rev = saved.rev;
+            cur.jobs = saved.jobs;
+            cur.stage = saved.stage;
+            return saved;
+          },
+          { delayMs: 150, signal: job.signal }
+        );
+
+        const res = await sketchShotsBatch({
+          wip: cur,
+          shots: targets,
+          persist: async () => {},
+          onShotSketched: async (shot) => {
+            sketchedSoFar += 1;
+            pendingSketched.set(shot.id, shot);
+            void updateDirectorPayment(songId, jobRec.id, deliveredSketchWei(sketchedSoFar));
+            return sketchSaver.schedule();
+          },
+          signal: job.signal,
+          emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
+        });
+
+        await sketchSaver.flush();
+
+        const actualSketched = Math.max(res.sketched, sketchedSoFar);
+        const finalWei = deliveredSketchWei(actualSketched);
+
+        emitBoth({
+          type: 'step',
+          stepId: `sketch-${jobRec.id}`,
+          status: 'done',
+          label: `Sketched ${res.sketched} frame${res.sketched === 1 ? '' : 's'}`,
+        });
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? cur;
+              latest.sketchPromptPending = false;
+              upsertJob(latest, {
+                ...jobRec,
+                status: 'done',
+                detail: `${res.sketched} sketched`,
+              });
+              return saveWip(latest);
+            });
+            return { type: 'done', wip: finalWip, ...res };
+          },
+          actualSketched > 0,
+          { finalAmountWei: finalWei, reason: actualSketched > 0 ? undefined : 'No sketches generated' },
+        );
+      })()
+        .catch(async (err: any) => {
+          const partialWei = deliveredSketchWei(sketchedSoFar);
+          if (isAbortError(err) || job.signal.aborted) {
+            await settleAndEmit(
+              request,
+              songId,
+              jobRec.id,
+              emitBoth,
+              async () => {
+                const cur = await mutateWip(songId, async (latest) => {
+                  if (!latest) return null;
+                  upsertJob(latest, { ...jobRec, status: 'cancelled' });
+                  return saveWip(latest);
+                }).catch(() => null);
+                return { type: 'cancelled', wip: cur ?? undefined };
+              },
+              sketchedSoFar > 0,
+              { finalAmountWei: partialWei, reason: sketchedSoFar > 0 ? undefined : 'Sketching cancelled' },
+            );
+            return;
+          }
+          const message = formatUserError(err, 'Sketching failed');
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'error', message, wip: cur ?? undefined };
+            },
+            sketchedSoFar > 0,
+            { finalAmountWei: partialWei, reason: message },
+          );
+        })
+        .finally(async () => {
+          const partialWei = deliveredSketchWei(sketchedSoFar);
+          await finalizeDirectorPayment(request, songId, jobRec.id, sketchedSoFar > 0, { finalAmountWei: partialWei });
+          job.dispose();
+          conn.close();
+        });
+
+      return reply.send(conn.stream);
+    }
+  );
 
   /**
    * POST /video/render
