@@ -1,11 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fastify from 'fastify';
 import {
   requireSessionPayment,
+  installPaymentLifecycle,
   parseComposeToken,
-  buildPaymentRequiredHeader,
   extractSessionToken,
-  settleSessionPaymentAsync,
 } from '../../broker/payment.js';
 
 function createMockJwt(payload: Record<string, unknown>): string {
@@ -15,32 +14,88 @@ function createMockJwt(payload: Record<string, unknown>): string {
   return `compose-${header}.${body}.${sig}`;
 }
 
-describe('Session Gate (Zero Latency Payment Wrapper)', () => {
+const EVM_USER = '0x1111111111111111111111111111111111111111';
+const EVM_CREATOR = '0x2222222222222222222222222222222222222222';
+const EVM_TREASURY = '0x974A6e338a397e52E69A50dAEa131F7FDFED4332';
+const SOL_USER = '7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU';
+const SOL_TREASURY = '139ckThCRxYDDFXgfRjH4TCiaTJETbb1UMLwACvWJ1fq';
+
+function mockComposeFetch(options?: {
+  prepareStatus?: number;
+  prepareBody?: Record<string, unknown>;
+  prepareHeaders?: Record<string, string>;
+  settleHeaders?: Record<string, string>;
+  settleStatus?: number;
+}) {
+  const calls: Array<{ url: string; body: any; headers: Headers }> = [];
+  const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: any, init: any) => {
+    const url = String(input);
+    const headers = new Headers(init?.headers);
+    const body = init?.body ? JSON.parse(String(init.body)) : {};
+    calls.push({ url, body, headers });
+
+    if (url.endsWith('/api/payments/prepare')) {
+      const status = options?.prepareStatus ?? 200;
+      return new Response(
+        JSON.stringify(options?.prepareBody ?? { paymentIntentId: 'pi-test-1' }),
+        {
+          status,
+          headers: {
+            'content-type': 'application/json',
+            ...(options?.prepareHeaders ?? {}),
+          },
+        },
+      );
+    }
+    if (url.endsWith('/api/payments/settle')) {
+      const status = options?.settleStatus ?? 200;
+      return new Response(
+        JSON.stringify({ status: 'confirmed', txHash: '0xabc123' }),
+        {
+          status,
+          headers: {
+            'content-type': 'application/json',
+            'PAYMENT-RESPONSE': 'eyJzdGF0dXMiOiJjb25maXJtZWQifQ==',
+            ...(options?.settleHeaders ?? {}),
+          },
+        },
+      );
+    }
+    if (url.endsWith('/api/payments/abort')) {
+      return new Response(JSON.stringify({ status: 'aborted' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ error: 'unexpected endpoint' }), { status: 404 });
+  });
+  return { spy, calls };
+}
+
+describe('Session Gate (Synchronous Compose SDK Payment Wrapper)', () => {
   beforeEach(() => {
     process.env.NETWORK_MODE = 'mainnet';
-    process.env.RAWCHUNKS_TREASURY_ADDRESS = '0x974A6e338a397e52E69A50dAEa131F7FDFED4332';
-    process.env.RAWCHUNKS_SOLANA_TREASURY_ADDRESS = '139ckThCRxYDDFXgfRjH4TCiaTJETbb1UMLwACvWJ1fq';
+    process.env.RAWCHUNKS_TREASURY_ADDRESS = EVM_TREASURY;
+    process.env.RAWCHUNKS_SOLANA_TREASURY_ADDRESS = SOL_TREASURY;
     process.env.COMPOSE_API_URL = 'https://api.compose.market';
   });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   it('extracts session token from Bearer authorization or x-key-token', () => {
-    const token = createMockJwt({ sub: '0x123', keyId: 'k1' });
+    const token = createMockJwt({ sub: EVM_USER, keyId: 'k1' });
 
-    const req1: any = { headers: { authorization: `Bearer ${token}` } };
-    expect(extractSessionToken(req1)).toBe(token);
-
-    const req2: any = { headers: { authorization: token } };
-    expect(extractSessionToken(req2)).toBe(token);
-
-    const req3: any = { headers: { 'x-key-token': token } };
-    expect(extractSessionToken(req3)).toBe(token);
-
-    const req4: any = { headers: {} };
-    expect(extractSessionToken(req4)).toBeNull();
+    expect(extractSessionToken({ headers: { authorization: `Bearer ${token}` } } as any)).toBe(token);
+    expect(extractSessionToken({ headers: { authorization: token } } as any)).toBe(token);
+    expect(extractSessionToken({ headers: { 'x-key-token': token } } as any)).toBe(token);
+    expect(extractSessionToken({ headers: {} } as any)).toBeNull();
   });
 
   it('parses compose token in memory with zero network latency', () => {
     const payload = {
-      sub: '0x1234567890abcdef1234567890abcdef12345678',
+      sub: EVM_USER,
       keyId: 'key-test-uuid',
       network: 'eip155:8453',
       budgetLimit: 100000,
@@ -59,9 +114,10 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
   it('rejects a session from another network before allowing a Tempo endpoint request', async () => {
     process.env.NETWORK_MODE = 'testnet';
     const app = fastify();
+    installPaymentLifecycle(app);
     const run = vi.fn(async () => ({ ok: true }));
     app.post('/generate', { preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'generate' })] }, run);
-    const token = createMockJwt({ sub: '0x2222222222222222222222222222222222222222', keyId: 'wrong-network', network: 'eip155:84532', budgetLimit: 1000000, budgetUsed: 0 });
+    const token = createMockJwt({ sub: EVM_CREATOR, keyId: 'wrong-network', network: 'eip155:84532', budgetLimit: 1000000, budgetUsed: 0 });
     const res = await app.inject({ method: 'POST', url: '/generate', headers: { authorization: `Bearer ${token}`, 'x-network-id': 'eip155:42431' } });
     expect(res.statusCode).toBe(401);
     expect(run).not.toHaveBeenCalled();
@@ -70,12 +126,13 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
 
   it('rejects cross-mode Compose keys and x-network-id headers synchronously fail-closed', async () => {
     const app = fastify();
+    installPaymentLifecycle(app);
     const run = vi.fn(async () => ({ ok: true }));
     app.post('/generate', { preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'generate' })] }, run);
 
     process.env.NETWORK_MODE = 'mainnet';
     for (const inactive of ['eip155:84532', 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1', 'eip155:42431', 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp']) {
-      const badToken = createMockJwt({ sub: '0x2222222222222222222222222222222222222222', keyId: 'bad', network: inactive, budgetLimit: 1000000, budgetUsed: 0 });
+      const badToken = createMockJwt({ sub: EVM_CREATOR, keyId: 'bad', network: inactive, budgetLimit: 1000000, budgetUsed: 0 });
       expect(parseComposeToken(badToken)).toBeNull();
       const keyRes = await app.inject({ method: 'POST', url: '/generate', headers: { authorization: `Bearer ${badToken}` } });
       expect(keyRes.statusCode).toBe(401);
@@ -84,7 +141,7 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     }
 
     process.env.NETWORK_MODE = 'testnet';
-    const mainnetToken = createMockJwt({ sub: '0x2222222222222222222222222222222222222222', keyId: 'main', network: 'eip155:8453', budgetLimit: 1000000, budgetUsed: 0 });
+    const mainnetToken = createMockJwt({ sub: EVM_CREATOR, keyId: 'main', network: 'eip155:8453', budgetLimit: 1000000, budgetUsed: 0 });
     expect(parseComposeToken(mainnetToken)).toBeNull();
     const mainKeyRes = await app.inject({ method: 'POST', url: '/generate', headers: { authorization: `Bearer ${mainnetToken}` } });
     expect(mainKeyRes.statusCode).toBe(401);
@@ -95,25 +152,47 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     await app.close();
   });
 
-  it('carries the Moderato session and universal address through Rawchunks prepare and settle', async () => {
+  it('carries the Moderato session and universal address through synchronous prepare and onSend settle', async () => {
     process.env.NETWORK_MODE = 'testnet';
-    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      const body = JSON.parse(String(init?.body));
-      return new Response(JSON.stringify(body.paymentIntentId ? { status: 'confirmed', txHash: '0x01' } : { paymentIntentId: 'tempo-intent' }));
+    const { calls } = mockComposeFetch({
+      settleHeaders: {
+        'x-session-budget-limit': '1000000',
+        'x-session-budget-used': '50000',
+        'x-session-budget-remaining': '950000',
+      },
     });
-    try {
-      const address = '0x2222222222222222222222222222222222222222';
-      const token = createMockJwt({ sub: address, keyId: 'tempo-session', network: 'eip155:42431', budgetLimit: 1000000, budgetUsed: 0 });
-      await settleSessionPaymentAsync({ token, network: 'eip155:42431', userAddress: address, amountWei: '50000', action: 'generate', resource: '/api/generation/generate', method: 'POST' });
-      expect(fetch).toHaveBeenCalledTimes(2);
-      for (const call of fetch.mock.calls) expect(call[1]?.headers).toMatchObject({ Authorization: `Bearer ${token}`, 'x-network-id': 'eip155:42431', 'x-session-user-address': address });
-      expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({ service: 'rawchunks', maxAmountWei: '50000', payTo: process.env.RAWCHUNKS_TREASURY_ADDRESS });
-      expect(JSON.parse(String(fetch.mock.calls[1][1]?.body))).toMatchObject({ paymentIntentId: 'tempo-intent', finalAmountWei: '50000', executeImmediately: true });
-    } finally { fetch.mockRestore(); }
+    const app = fastify();
+    installPaymentLifecycle(app);
+    app.post('/api/generation/generate', {
+      preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'generate' })],
+    }, async () => ({ ok: true }));
+
+    const token = createMockJwt({ sub: EVM_CREATOR, keyId: 'tempo-session', network: 'eip155:42431', budgetLimit: 1000000, budgetUsed: 0 });
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/generation/generate',
+      headers: { authorization: `Bearer ${token}`, 'x-network-id': 'eip155:42431' },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].url).toContain('/api/payments/prepare');
+    expect(calls[1].url).toContain('/api/payments/settle');
+    for (const call of calls) {
+      expect(call.headers.get('authorization')).toBe(`Bearer ${token}`);
+      expect(call.headers.get('x-network-id')).toBe('eip155:42431');
+      expect(call.headers.get('x-session-user-address')).toBe(EVM_CREATOR);
+    }
+    expect(calls[0].body).toMatchObject({ service: 'rawchunks', maxAmountWei: '50000', payTo: EVM_TREASURY });
+    expect(calls[1].body).toMatchObject({ paymentIntentId: 'pi-test-1', finalAmountWei: '50000', executeImmediately: true });
+    expect(res.headers['payment-response']).toBe('eyJzdGF0dXMiOiJjb25maXJtZWQifQ==');
+    expect(res.headers['x-session-budget-remaining']).toBe('950000');
+    await app.close();
   });
 
   it('returns 402 with PAYMENT-REQUIRED header when token is missing', async () => {
     const app = fastify();
+    installPaymentLifecycle(app);
     app.post('/api/generation/generate', {
       preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' })],
     }, async () => ({ status: 'ok' }));
@@ -131,10 +210,19 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     expect(decodedHeader.x402Version).toBe(2);
     expect(decodedHeader.accepts[0].amount).toBe('50000');
     expect(decodedHeader.accepts[0].network).toBe('eip155:8453');
+    await app.close();
   });
 
-  it('charges $0.05 (50000 wei) for Fast (Turbo) generation and updates budget headers', async () => {
+  it('charges $0.05 (50000 wei) for Fast (Turbo) generation and forwards Compose budget headers', async () => {
+    const { calls } = mockComposeFetch({
+      settleHeaders: {
+        'x-session-budget-limit': '100000',
+        'x-session-budget-used': '50000',
+        'x-session-budget-remaining': '50000',
+      },
+    });
     const app = fastify();
+    installPaymentLifecycle(app);
     const generationPricing = (req: any) => req.body?.modelVariant === 'sft'
       ? { amountWei: '100000', priceUsd: 0.1, action: 'generation-master' }
       : { amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' };
@@ -147,7 +235,7 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     }));
 
     const token = createMockJwt({
-      sub: '0xUserTurboWalletAddress',
+      sub: EVM_USER,
       keyId: 'turbo-key-1',
       network: 'eip155:8453',
       budgetLimit: 100000,
@@ -155,43 +243,43 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
       exp: Math.floor(Date.now() / 1000) + 3600,
     });
 
-    const start = performance.now();
     const res = await app.inject({
       method: 'POST',
       url: '/generate',
-      headers: {
-        authorization: `Bearer ${token}`,
-      },
-      payload: {
-        modelVariant: 'turbo',
-        prompt: 'acid techno synthwave',
-      },
+      headers: { authorization: `Bearer ${token}` },
+      payload: { modelVariant: 'turbo', prompt: 'acid techno synthwave' },
     });
-    const duration = performance.now() - start;
 
     expect(res.statusCode).toBe(200);
-    // In-memory verification adds virtually zero latency
-    expect(duration).toBeLessThan(100);
+    expect(calls[0].body.maxAmountWei).toBe('50000');
+    expect(calls[1].body.finalAmountWei).toBe('50000');
     expect(res.headers['x-session-budget-limit']).toBe('100000');
     expect(res.headers['x-session-budget-used']).toBe('50000');
     expect(res.headers['x-session-budget-remaining']).toBe('50000');
-
-    const body = JSON.parse(res.body);
-    expect(body.user).toBe('0xUserTurboWalletAddress');
+    expect(JSON.parse(res.body).user).toBe(EVM_USER);
+    await app.close();
   });
 
-  it('charges $0.1 (100000 wei) for Master (SFT) generation', async () => {
+  it('charges $0.10 (100000 wei) for Master (SFT) generation', async () => {
+    const { calls } = mockComposeFetch({
+      settleHeaders: {
+        'x-session-budget-limit': '100000',
+        'x-session-budget-used': '100000',
+        'x-session-budget-remaining': '0',
+      },
+    });
     const app = fastify();
+    installPaymentLifecycle(app);
     const generationPricing = (req: any) => req.body?.modelVariant === 'sft'
       ? { amountWei: '100000', priceUsd: 0.1, action: 'generation-master' }
       : { amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' };
 
     app.post('/generate', {
       preHandler: [requireSessionPayment(generationPricing)],
-    }, async (req) => ({ status: 'accepted' }));
+    }, async () => ({ status: 'accepted' }));
 
     const token = createMockJwt({
-      sub: '0xUserSftWalletAddress',
+      sub: EVM_USER,
       keyId: 'sft-key-1',
       network: 'eip155:8453',
       budgetLimit: 100000,
@@ -203,28 +291,26 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
       method: 'POST',
       url: '/generate',
       headers: { authorization: `Bearer ${token}` },
-      payload: {
-        modelVariant: 'sft',
-        prompt: 'master orchestral score',
-      },
+      payload: { modelVariant: 'sft', prompt: 'master orchestral score' },
     });
 
     expect(res.statusCode).toBe(200);
-    expect(res.headers['x-session-budget-limit']).toBe('100000');
-    expect(res.headers['x-session-budget-used']).toBe('100000');
+    expect(calls[0].body.maxAmountWei).toBe('100000');
+    expect(calls[1].body.finalAmountWei).toBe('100000');
     expect(res.headers['x-session-budget-remaining']).toBe('0');
+    await app.close();
   });
 
-  it('charges $0.05 (50000 wei) for voice clone / upload', async () => {
+  it('charges $0.05 (50000 wei) for voice clone and aborts Compose intent when handler fails', async () => {
+    const { calls } = mockComposeFetch();
     const app = fastify();
-    const voicePrice = { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' };
-
+    installPaymentLifecycle(app);
     app.post('/api/voices', {
-      preHandler: [requireSessionPayment(voicePrice)],
-    }, async () => ({ status: 'cloned' }));
+      preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'voice-train' })],
+    }, async (_req, reply) => reply.status(400).send({ error: 'bad input' }));
 
     const token = createMockJwt({
-      sub: '0xVoiceUser',
+      sub: EVM_USER,
       keyId: 'voice-key-1',
       network: 'eip155:8453',
       budgetLimit: 100000,
@@ -236,25 +322,30 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
       method: 'POST',
       url: '/api/voices',
       headers: { authorization: `Bearer ${token}` },
-      payload: { songId: 's1', creator: '0xVoiceUser' },
+      payload: { songId: 's1', creator: EVM_USER },
     });
 
-    expect(res.statusCode).toBe(200);
-    expect(res.headers['x-session-budget-used']).toBe('60000');
-    expect(res.headers['x-session-budget-remaining']).toBe('40000');
+    expect(res.statusCode).toBe(400);
+    expect(calls.map((c) => c.url.split('/').at(-1))).toEqual(['prepare', 'abort']);
+    await app.close();
   });
 
-  it('charges $0.02 (20000 wei) for individual editing actions', async () => {
+  it('charges $0.02 (20000 wei) on Solana Devnet and routes to Solana treasury', async () => {
     process.env.NETWORK_MODE = 'testnet';
+    const { calls } = mockComposeFetch({
+      settleHeaders: {
+        'x-session-budget-used': '20000',
+        'x-session-budget-remaining': '30000',
+      },
+    });
     const app = fastify();
-    const editPrice = { amountWei: '20000', priceUsd: 0.02, action: 'edit-edit' };
-
+    installPaymentLifecycle(app);
     app.post('/api/editing/edit', {
-      preHandler: [requireSessionPayment(editPrice)],
+      preHandler: [requireSessionPayment({ amountWei: '20000', priceUsd: 0.02, action: 'edit-edit' })],
     }, async () => ({ status: 'edited' }));
 
     const token = createMockJwt({
-      sub: '0xEditUser',
+      sub: SOL_USER,
       keyId: 'edit-key-1',
       network: 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1',
       budgetLimit: 50000,
@@ -270,22 +361,32 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     });
 
     expect(res.statusCode).toBe(200);
+    expect(calls[0].body.payTo).toBe(SOL_TREASURY);
+    expect(calls[0].headers.get('x-network-id')).toBe('solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1');
     expect(res.headers['x-session-budget-used']).toBe('20000');
     expect(res.headers['x-session-budget-remaining']).toBe('30000');
+    await app.close();
   });
 
-  it('rejects when budget is exhausted', async () => {
+  it('blocks handler synchronously with 402 when Compose prepare rejects insufficient budget', async () => {
+    mockComposeFetch({
+      prepareStatus: 402,
+      prepareBody: { error: 'Insufficient session budget', code: 'insufficient_budget' },
+      prepareHeaders: { 'x-session-budget-remaining': '0' },
+    });
+    const handler = vi.fn(async () => ({ status: 'should-not-run' }));
     const app = fastify();
+    installPaymentLifecycle(app);
     app.post('/generate', {
       preHandler: [requireSessionPayment({ amountWei: '20000', priceUsd: 0.02, action: 'generation-master' })],
-    }, async () => ({ status: 'ok' }));
+    }, handler);
 
     const token = createMockJwt({
-      sub: '0xExhaustedUser',
+      sub: EVM_USER,
       keyId: 'exhausted-key',
       network: 'eip155:8453',
-      budgetLimit: 10000, // Only 10000 available
-      budgetUsed: 0,
+      budgetLimit: 10000,
+      budgetUsed: 10000,
       exp: Math.floor(Date.now() / 1000) + 3600,
     });
 
@@ -296,23 +397,28 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     });
 
     expect(res.statusCode).toBe(402);
-    const body = JSON.parse(res.body);
-    expect(body.error).toBe('Insufficient session budget');
+    expect(handler).not.toHaveBeenCalled();
+    expect(res.headers['x-session-budget-remaining']).toBe('0');
+    expect(JSON.parse(res.body).error).toBe('Insufficient session budget');
+    await app.close();
   });
 
-  it('rejects expired session tokens with 401', async () => {
+  it('rejects expired session tokens with 401 before calling Compose or route handler', async () => {
+    const { spy } = mockComposeFetch();
+    const handler = vi.fn(async () => ({ status: 'ok' }));
     const app = fastify();
+    installPaymentLifecycle(app);
     app.post('/generate', {
       preHandler: [requireSessionPayment({ amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' })],
-    }, async () => ({ status: 'ok' }));
+    }, handler);
 
     const token = createMockJwt({
-      sub: '0xExpiredUser',
+      sub: EVM_USER,
       keyId: 'expired-key',
       network: 'eip155:8453',
       budgetLimit: 100000,
       budgetUsed: 0,
-      exp: Math.floor(Date.now() / 1000) - 60, // expired 1 min ago
+      exp: Math.floor(Date.now() / 1000) - 60,
     });
 
     const res = await app.inject({
@@ -322,67 +428,47 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     });
 
     expect(res.statusCode).toBe(401);
-    const body = JSON.parse(res.body);
-    expect(body.error).toBe('Compose session has expired');
+    expect(handler).not.toHaveBeenCalled();
+    expect(spy).not.toHaveBeenCalled();
+    expect(JSON.parse(res.body).error).toBe('Compose session has expired');
+    await app.close();
   });
 
-  it('settleSessionPaymentAsync dispatches prepare with payTo and settle with executeImmediately', async () => {
-    process.env.RAWCHUNKS_TREASURY_ADDRESS = '0x974A6e338a397e52E69A50dAEa131F7FDFED4332';
-    const fetchCalls: Array<{ url: string; body: any }> = [];
+  it('cannot bypass editing payment via query string or trailing slash while /extract and /isolate stay free', async () => {
+    const { editingRouter } = await import('../../editing/router.js');
+    const app = fastify({ routerOptions: { ignoreTrailingSlash: true } });
+    installPaymentLifecycle(app);
+    await app.register(editingRouter, { prefix: '/api/editing' });
 
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = vi.fn(async (url: any, init: any) => {
-      const parsedBody = JSON.parse(init.body);
-      fetchCalls.push({ url: String(url), body: parsedBody });
-      if (String(url).endsWith('/api/payments/prepare')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ paymentIntentId: 'pi-12345' }),
-        } as any;
-      }
-      if (String(url).endsWith('/api/payments/settle')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ status: 'confirmed', txHash: '0xabc123' }),
-        } as any;
-      }
-      return { ok: false, status: 500 } as any;
-    });
-
-    try {
-      process.env.COMPOSE_API_URL = 'https://api.compose.market';
-      await settleSessionPaymentAsync({
-        token: 'test-token',
-        network: 'eip155:8453',
-        userAddress: '0xUserAddress',
-        amountWei: '10000',
-        action: 'generate',
-        resource: 'https://api.rawchunks.space/v1/generate',
+    for (const url of ['/api/editing/edit?bypass=1', '/api/editing/edit/?bypass=1', '/api/editing/remix?foo=bar']) {
+      const res = await app.inject({
         method: 'POST',
+        url,
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+        payload: { songId: 'song-1', userAddress: EVM_USER, start: 0, end: 5, prompt: 'test' },
       });
-
-      expect(fetchCalls.length).toBe(2);
-      expect(fetchCalls[0].url).toContain('/api/payments/prepare');
-      expect(fetchCalls[0].body.payTo).toBe('0x974A6e338a397e52E69A50dAEa131F7FDFED4332');
-      expect(fetchCalls[0].body.maxAmountWei).toBe('10000');
-
-      expect(fetchCalls[1].url).toContain('/api/payments/settle');
-      expect(fetchCalls[1].body.paymentIntentId).toBe('pi-12345');
-      expect(fetchCalls[1].body.finalAmountWei).toBe('10000');
-      expect(fetchCalls[1].body.executeImmediately).toBe(true);
-    } finally {
-      globalThis.fetch = originalFetch;
+      expect(res.statusCode).toBe(402);
     }
+
+    for (const freeUrl of ['/api/editing/extract', '/api/editing/isolate']) {
+      const res = await app.inject({
+        method: 'POST',
+        url: freeUrl,
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+        payload: {},
+      });
+      // Free routes reach body validation (400) rather than payment challenge (402)
+      expect(res.statusCode).not.toBe(402);
+    }
+    await app.close();
   });
 
   describe('Streaming Playback (x402 with Creator Exemption)', () => {
     const mockSong = {
       id: 'sng-acid-test',
       title: 'Acid Odyssey',
-      creator: '0xCreatorAddress1111111111111111111111111111',
-      stream_price: 0.03, // $0.03 / min => 30000 wei
+      creator: EVM_CREATOR,
+      stream_price: 0.03,
       url: 'https://r2.rawchunks.space/audio/acid.mp3',
       duration: 180,
     };
@@ -391,12 +477,9 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
       const token = extractSessionToken(req);
       const payload = token ? parseComposeToken(token) : null;
       const user = req.headers['x-session-user-address'] || payload?.sub;
-
-      // Creator check
       if (user && user.toLowerCase() === mockSong.creator.toLowerCase()) {
-        return null; // Exempt!
+        return null;
       }
-
       return {
         amountWei: Math.round(mockSong.stream_price * 1_000_000).toString(),
         priceUsd: mockSong.stream_price,
@@ -406,15 +489,13 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
     };
 
     it('exempts creator from payment for streaming their own song', async () => {
+      const { spy } = mockComposeFetch();
       const app = fastify();
+      installPaymentLifecycle(app);
       app.get('/songs/:id/stream', {
         preHandler: [requireSessionPayment(streamResolver)],
-      }, async (req, reply) => {
-        const isExempt = reply.getHeader('x-creator-exempt') === 'true';
-        return reply.send({ exempt: isExempt, url: mockSong.url });
-      });
+      }, async (_req, reply) => reply.send({ exempt: reply.getHeader('x-creator-exempt') === 'true', url: mockSong.url }));
 
-      // Creator calls with their session token
       const creatorToken = createMockJwt({
         sub: mockSong.creator,
         keyId: 'creator-key',
@@ -431,54 +512,50 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
 
       expect(res.statusCode).toBe(200);
       expect(res.headers['x-creator-exempt']).toBe('true');
-      // No budget deducted for creator!
-      expect(res.headers['x-session-budget-used']).toBeUndefined();
-      const body = JSON.parse(res.body);
-      expect(body.exempt).toBe(true);
-      expect(body.url).toBe(mockSong.url);
+      expect(spy).not.toHaveBeenCalled();
+      expect(JSON.parse(res.body)).toEqual({ exempt: true, url: mockSong.url });
+      await app.close();
     });
 
     it('requires payment and returns 402 with dynamic price for non-creator without session', async () => {
-      process.env.RAWCHUNKS_TREASURY_ADDRESS = '0x974A6e338a397e52E69A50dAEa131F7FDFED4332';
       const app = fastify();
+      installPaymentLifecycle(app);
       app.get('/songs/:id/stream', {
         preHandler: [requireSessionPayment(streamResolver)],
-      }, async (req, reply) => reply.send({ ok: true }));
+      }, async (_req, reply) => reply.send({ ok: true }));
 
       const res = await app.inject({
         method: 'GET',
         url: '/songs/sng-acid-test/stream',
-        headers: {
-          'x-network-id': 'eip155:8453',
-          'x-test-require-session': 'true',
-        },
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
       });
 
       expect(res.statusCode).toBe(402);
-      expect(res.headers['payment-required']).toBeDefined();
-
       const decoded = JSON.parse(Buffer.from(res.headers['payment-required'] as string, 'base64').toString());
       expect(decoded.x402Version).toBe(2);
-      // Dynamic price from song.stream_price ($0.03 = 30000 wei)
       expect(decoded.accepts[0].amount).toBe('30000');
       expect(decoded.accepts[0].network).toBe('eip155:8453');
-      expect(decoded.accepts[0].payTo).toBe('0x974A6e338a397e52E69A50dAEa131F7FDFED4332');
-
-      const body = JSON.parse(res.body);
-      expect(body.pricing.creatorAddress).toBe(mockSong.creator);
-      expect(body.pricing.amountWei).toBe('30000');
+      expect(decoded.accepts[0].payTo).toBe(EVM_TREASURY);
+      expect(JSON.parse(res.body).pricing.creatorAddress).toBe(mockSong.creator);
+      await app.close();
     });
 
-    it('charges non-creator dynamic stream_price and updates budget headers', async () => {
+    it('charges non-creator dynamic stream_price and forwards Compose budget headers', async () => {
+      mockComposeFetch({
+        settleHeaders: {
+          'x-session-budget-limit': '100000',
+          'x-session-budget-used': '30000',
+          'x-session-budget-remaining': '70000',
+        },
+      });
       const app = fastify();
+      installPaymentLifecycle(app);
       app.get('/songs/:id/stream', {
         preHandler: [requireSessionPayment(streamResolver)],
-      }, async (req, reply) => {
-        return reply.send({ url: mockSong.url });
-      });
+      }, async (_req, reply) => reply.send({ url: mockSong.url }));
 
       const listenerToken = createMockJwt({
-        sub: '0xNonCreatorListenerAddress',
+        sub: EVM_USER,
         keyId: 'listener-key-1',
         network: 'eip155:8453',
         budgetLimit: 100000,
@@ -493,48 +570,48 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
 
       expect(res.statusCode).toBe(200);
       expect(res.headers['x-session-budget-limit']).toBe('100000');
-      expect(res.headers['x-session-budget-used']).toBe('30000'); // 30000 wei charged
+      expect(res.headers['x-session-budget-used']).toBe('30000');
       expect(res.headers['x-session-budget-remaining']).toBe('70000');
+      await app.close();
     });
 
     it('rejects with 400 when network is missing and no fallback is used', async () => {
       const app = fastify();
+      installPaymentLifecycle(app);
       app.get('/songs/:id/stream', {
         preHandler: [requireSessionPayment(streamResolver)],
-      }, async (req, reply) => reply.send({ ok: true }));
+      }, async (_req, reply) => reply.send({ ok: true }));
 
       const res = await app.inject({
         method: 'GET',
         url: '/songs/sng-acid-test/stream',
-        headers: {
-          'x-test-require-session': 'true',
-          // intentionally omit x-network-id
-        },
+        headers: { 'x-test-require-session': 'true' },
       });
 
       expect(res.statusCode).toBe(400);
-      const body = JSON.parse(res.body);
-      expect(body.error).toContain('x-network-id header is required');
+      expect(JSON.parse(res.body).error).toContain('x-network-id header is required');
+      await app.close();
     });
 
     it('enforces payment on /stream/:id alias identically to /songs/:id/stream', async () => {
+      mockComposeFetch({
+        settleHeaders: { 'x-session-budget-used': '30000' },
+      });
       const app = fastify();
+      installPaymentLifecycle(app);
       app.get('/stream/:id', {
         preHandler: [requireSessionPayment(streamResolver)],
-      }, async (req, reply) => reply.send({ ok: true, url: mockSong.url }));
+      }, async (_req, reply) => reply.send({ ok: true, url: mockSong.url }));
 
       const unauthRes = await app.inject({
         method: 'GET',
         url: '/stream/sng-acid-test',
-        headers: {
-          'x-network-id': 'eip155:8453',
-          'x-test-require-session': 'true',
-        },
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
       });
       expect(unauthRes.statusCode).toBe(402);
 
       const listenerToken = createMockJwt({
-        sub: '0xNonCreatorListenerAddress',
+        sub: EVM_USER,
         keyId: 'listener-key-2',
         network: 'eip155:8453',
         budgetLimit: 100000,
@@ -548,15 +625,11 @@ describe('Session Gate (Zero Latency Payment Wrapper)', () => {
       });
       expect(authRes.statusCode).toBe(200);
       expect(authRes.headers['x-session-budget-used']).toBe('30000');
+      await app.close();
     });
 
-    it('protects public song catalog from leaking naked storage URLs', async () => {
-      const rawSongs = [mockSong];
-      const protectedCatalog = rawSongs.map(song => ({
-        ...song,
-        url: `/api/songs/${song.id}/stream`,
-      }));
-
+    it('protects public song catalog from leaking naked storage URLs', () => {
+      const protectedCatalog = [mockSong].map((song) => ({ ...song, url: `/api/songs/${song.id}/stream` }));
       expect(protectedCatalog[0].url).toBe('/api/songs/sng-acid-test/stream');
       expect(protectedCatalog[0].url).not.toContain('r2.dev');
     });
