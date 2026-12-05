@@ -1584,11 +1584,12 @@ export async function renderShot(opts: RenderShotOptions): Promise<RenderShotRes
 }
 
 /**
- * Reference-locked surgical single-shot video edit via Nano Banana 2.1 + LTX-2.5:
- * - `restyle` (DEFAULT): extracts the real rendered clip frame, attaches ALL shot + Lead/World references
- *   to Nano Banana 2.1 so identity/lighting/location stay 100% locked, then re-animates via LTX-2.5 I2V/A2V + `-1` Lead guide.
+ * Reference-locked surgical single-shot video edit via FLUX 3 Image Klein + LTX-2.5:
+ * - `restyle` (DEFAULT): overlaps audio WAV loading with in-memory clip frame extraction + Klein i2i edit
+ *   (strictly capped <= 4 refs in canonical `[baseFrame, leadChar, world, prop/style]` order + structured caption rewrite),
+ *   then re-animates via LTX-2.5 I2V/A2V + MSR guides.
  * - `retake`: partial temporal retake preserving >= 1.0s unmasked anchor context + full compiled shot prose.
- * - `day_to_night`, `clean_plate`, `refine`, `inpaint`: native LTX-2.5 IC-LoRAs with full compiled shot prose & stem audio.
+ * - `day_to_night`, `clean_plate`, `refine`: native LTX-2.5 IC-LoRAs with full compiled shot prose & stem audio.
  */
 export async function editShotClip(opts: {
   songId: string;
@@ -1598,6 +1599,7 @@ export async function editShotClip(opts: {
   bibleLook?: string;
   assets?: Asset[];
   editKind?: EditKind;
+  bboxes?: BBox[];
   startTime?: number;
   endTime?: number;
   maskUrl?: string;
@@ -1619,6 +1621,7 @@ export async function editShotClip(opts: {
     bibleLook = '',
     assets = [],
     editKind = 'restyle',
+    bboxes,
     startTime,
     endTime,
     maskUrl,
@@ -1643,99 +1646,134 @@ export async function editShotClip(opts: {
   const slotDur = Math.max(0.4, shot.endSec - shot.startSec);
   const leadInSec = shot.lipSync && clipDurationSec - slotDur >= 0.45 ? LIP_SYNC_LEAD_SEC : 0;
 
-  // Resolve real song stems from Song DB / Song R2 (vocals for lipSync, matching instrument stem or mix otherwise)
-  const stemsWav = new Map<string, Buffer>();
-  let masterWav: Buffer | null = null;
-  const dbStems = await loadSongStems(songId);
-  const stemUrls: Record<string, string> = { ...dbStems, ...(stems ?? {}) };
-  if (vocalStemUrl && !stemUrls.vocals) stemUrls.vocals = vocalStemUrl;
-
-  const track = shot.lipSync ? 'vocals' : (shot.audioTrack || 'mix').toLowerCase();
-  const stemKey = track === 'guitar' ? (stemUrls.guitar ? 'guitar' : 'other') : track === 'piano' ? (stemUrls.piano ? 'piano' : 'other') : track;
-  const chosenUrl = track === 'none' ? null : (stemUrls[stemKey] || songAudioUrl || null);
-
-  if (chosenUrl) {
-    const decoded = await readOrWarmAudioWav(chosenUrl, signal);
-    if (decoded) {
-      if (stemUrls[stemKey]) stemsWav.set(stemKey, decoded);
-      else masterWav = decoded;
-    }
-  }
-
-  const { wav: resolvedWav, isVocal } = resolveShotAudioWav(shot, stemsWav, masterWav);
   const editGuides = shot.mode !== 'text' ? resolveShotGuides(shot, assets) : [];
-  const fullCompiledPrompt = buildShotPrompt(shot, bibleLook, {
-    clipDurationSec,
-    leadInSec,
-    bpm,
-    attachedAssets: editGuides.map((g) => g.asset),
-    useMsrSlots: editKind === 'restyle' && editGuides.length > 0,
-  });
-  const editPrompt = `${instruction.trim().replace(/\.+$/, '')}. ${fullCompiledPrompt}`.trim().slice(0, 2600);
-
-  let audioB64: string | undefined;
-  if (resolvedWav) {
-    const sliceStart = Math.max(0, shot.startSec - leadInSec);
-    let audioSlice = sliceAudioWindow(resolvedWav, sliceStart, sliceStart + clipDurationSec + 0.25);
-    if (audioSlice) {
-      if (isVocal && shot.lipSync) {
-        audioSlice = await prepareVocalAudioForA2V(audioSlice, signal);
-      }
-      audioB64 = audioSlice.toString('base64');
+  let cleanInstr = instruction.trim();
+  while (cleanInstr.endsWith('.')) cleanInstr = cleanInstr.slice(0, -1).trim();
+  const editPrompt = buildShotPrompt(
+    { ...shot, prompt: cleanInstr || shot.prompt },
+    '',
+    {
+      clipDurationSec,
+      leadInSec,
+      bpm,
+      attachedAssets: editGuides.map((g) => g.asset),
+      useMsrSlots: editKind === 'restyle' && editGuides.length > 0,
     }
-  }
+  ).slice(0, 2600);
+
+  // Overlap stem/master WAV load + vocal prep concurrently with frame extraction & Klein restyle!
+  const audioPrepTask = (async () => {
+    const stemsWav = new Map<string, Buffer>();
+    let masterWav: Buffer | null = null;
+    const dbStems = await loadSongStems(songId);
+    const stemUrls: Record<string, string> = { ...dbStems, ...(stems ?? {}) };
+    if (vocalStemUrl && !stemUrls.vocals) stemUrls.vocals = vocalStemUrl;
+
+    const track = shot.lipSync ? 'vocals' : (shot.audioTrack || 'mix').toLowerCase();
+    const stemKey =
+      track === 'guitar'
+        ? stemUrls.guitar
+          ? 'guitar'
+          : 'other'
+        : track === 'piano'
+          ? stemUrls.piano
+            ? 'piano'
+            : 'other'
+          : track;
+    const chosenUrl = track === 'none' ? null : (stemUrls[stemKey] || songAudioUrl || null);
+
+    if (chosenUrl) {
+      const decoded = await readOrWarmAudioWav(chosenUrl, signal);
+      if (decoded) {
+        if (stemUrls[stemKey]) stemsWav.set(stemKey, decoded);
+        else masterWav = decoded;
+      }
+    }
+
+    const { wav: resolvedWav, isVocal } = resolveShotAudioWav(shot, stemsWav, masterWav);
+    let audioB64: string | undefined;
+    if (resolvedWav) {
+      const sliceStart = Math.max(0, shot.startSec - leadInSec);
+      let audioSlice = sliceAudioWindow(resolvedWav, sliceStart, sliceStart + clipDurationSec + 0.25);
+      if (audioSlice) {
+        if (isVocal && shot.lipSync) {
+          audioSlice = await prepareVocalAudioForA2V(audioSlice, signal);
+        }
+        audioB64 = audioSlice.toString('base64');
+      }
+    }
+    return { resolvedWav, masterWav, audioB64 };
+  })();
+  audioPrepTask.catch(() => {});
 
   let rendered: { mp4: Buffer; seed?: number };
+  let resolvedWav: Buffer | null = null;
+  let masterWav: Buffer | null = null;
 
   if (editKind === 'restyle') {
-    // 1. Extract the REAL current frame from the rendered clip (or fall back to startFrame if unrendered)
-    const clipFrameUrl = shot.clipUrl
-      ? await extractClipFrameToR2(songId, shot.clipUrl, shot.clipKey, shot.trimInSec ?? 0, signal)
+    // 1. Extract current rendered clip frame directly in memory (zero R2 staging round-trip!)
+    const clipFrameBuf = shot.clipUrl
+      ? await extractClipFrameBuffer(shot.clipUrl, shot.clipKey, shot.trimInSec ?? 0, signal)
       : null;
-    const baseFrameUrl = clipFrameUrl || shot.startFrame?.url || null;
 
-    // 2. Attach STRICTLY the shot's attached references (`shot.assetIds`) with full labels/roles/descriptions
-    const refList: Array<{ url: string; label: string; role?: Asset['role']; description?: string }> = [];
-    const seen = new Set<string>();
-    const addRef = (
-      url: string | undefined | null,
-      label: string,
-      role?: Asset['role'],
-      description?: string
-    ) => {
-      if (!url || seen.has(url)) return;
-      seen.add(url);
-      refList.push({ url, label, role, description });
-    };
+    const baseRef: FrameReference | null = clipFrameBuf
+      ? { id: 'base-frame', buffer: clipFrameBuf, mimeType: 'image/jpeg', label: 'Current rendered shot frame to edit' }
+      : shot.startFrame?.url
+        ? { id: 'base-frame', url: shot.startFrame.url, label: 'Current shot frame to edit' }
+        : null;
 
-    addRef(baseFrameUrl, 'Current rendered shot frame to edit');
-    const guides = editGuides;
-    for (const a of assets.filter((x) => shot.assetIds.includes(x.id))) {
-      addRef(a.url, a.label, a.role, a.prompt);
-    }
+    // 2. Select attached donor refs in canonical order (character -> prop -> world -> style, max 6)
+    const donorRefs: FrameReference[] =
+      shot.mode === 'text'
+        ? []
+        : assets
+            .filter((x) => shot.assetIds.includes(x.id))
+            .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }));
+    const isEdit = Boolean(baseRef);
+    const cappedRefs = selectKleinRefs(baseRef ? [baseRef, ...donorRefs] : donorRefs, {
+      pinFirst: isEdit,
+    });
 
-    const lipSyncCue = shot.lipSync
-      ? ' Keep the vocalist framed mid-phrase with lips slightly parted in natural singing expression.'
-      : '';
-    const updatedFrame = await generateFrame({
-      songId,
-      prompt: `${instruction.trim().replace(/\.+$/, '')}. Edit the current rendered shot frame while strictly preserving the exact actor facial identity, hair, tattoos, wardrobe, lighting direction, camera angle, and location continuity shown in the reference images.${lipSyncCue} ${bibleLook}`.trim(),
-      references: refList.slice(0, 6),
-      imageSize: '1K',
-      thinking: 'medium',
-      folder: 'frames',
+    // 3. Expand artist restyle instruction into a clean BFL L3 caption via gemini-4-hydrogen + flux.md
+    const baseImageForRewrite = clipFrameBuf
+      ? { buffer: clipFrameBuf, mimeType: 'image/jpeg' }
+      : shot.startFrame?.url
+        ? { url: shot.startFrame.url }
+        : undefined;
+    const expanded = await expandManualCaption({
+      instruction: cleanInstr || instruction,
+      mode: isEdit ? 'edit' : 'compose',
+      baseImage: baseImageForRewrite,
+      references: isEdit ? cappedRefs.slice(1) : cappedRefs,
+      bibleLook,
+      existingPrompt: shot.startFramePrompt || shot.prompt,
+      lipSync: shot.lipSync,
       signal,
     });
-    updatedFrame.assetIds = [...shot.assetIds].sort();
-    updatedFrame.promptHash = sha16(instruction);
+
+    const effectiveBboxes = bboxes && bboxes.length > 0 ? bboxes : expanded.bboxes;
+    const updatedFrame = await generateFrame({
+      songId,
+      prompt: expanded.prompt,
+      references: cappedRefs,
+      imageSize: '1K',
+      folder: 'frames',
+      mode: isEdit ? 'edit' : 'compose',
+      pinFirst: isEdit,
+      bboxes: effectiveBboxes,
+      signal,
+    });
+    updatedFrame.assetIds = shot.mode === 'text' ? [] : [...shot.assetIds].sort();
+    updatedFrame.promptHash = sha16(cleanInstr || instruction);
     shot.startFrame = updatedFrame;
 
     const effectiveEndUrl = shot.endFrame?.url || endImageUrl || null;
-    const [frameBuf, endBuf, loadedGuides] = await Promise.all([
+    const [audioPrep, frameBuf, endBuf, loadedGuides] = await Promise.all([
+      audioPrepTask,
       readAssetBuffer(updatedFrame.url),
       effectiveEndUrl ? readAssetBuffer(effectiveEndUrl) : Promise.resolve(null),
       Promise.all(
-        guides.map(async (g) => {
+        editGuides.map(async (g) => {
           const buf = await readAssetBuffer(g.asset.url);
           return {
             image_b64: buf.buffer.toString('base64'),
@@ -1745,6 +1783,8 @@ export async function editShotClip(opts: {
         })
       ),
     ]);
+    resolvedWav = audioPrep.resolvedWav;
+    masterWav = audioPrep.masterWav;
 
     const body: Record<string, unknown> = {
       request_id: `${songId}:edit:${shot.id}-${randomUUID().slice(0, 6)}`,
@@ -1771,12 +1811,15 @@ export async function editShotClip(opts: {
       body.end_frame_idx = Math.max(1, exactCutFrameIdx - 1);
       body.end_strength = 0.75;
     }
-    if (audioB64) {
-      body.audio_b64 = audioB64;
+    if (audioPrep.audioB64) {
+      body.audio_b64 = audioPrep.audioB64;
       body.audio_start_sec = 0;
     }
     rendered = await callVideoWorker('/generate', body, signal);
   } else {
+    const audioPrep = await audioPrepTask;
+    resolvedWav = audioPrep.resolvedWav;
+    masterWav = audioPrep.masterWav;
     const body: Record<string, unknown> = {
       edit_kind: editKind,
       video_url: shot.clipUrl,
@@ -1789,7 +1832,7 @@ export async function editShotClip(opts: {
     if (typeof endTime === 'number' && Number.isFinite(endTime)) body.end_time = endTime;
     if (maskUrl) body.mask_url = maskUrl;
     if (maskB64) body.mask_b64 = maskB64;
-    if (audioB64) body.audio_b64 = audioB64;
+    if (audioPrep.audioB64) body.audio_b64 = audioPrep.audioB64;
     rendered = await callVideoWorker('/edit', body, signal);
   }
 
@@ -1799,6 +1842,7 @@ export async function editShotClip(opts: {
     evaluateGateA({
       mp4Buffer: rendered.mp4,
       shot: evalShot,
+      quality,
       songAudioUrl,
       masterWavBuffer: resolvedWav ?? masterWav,
       leadInSec,
@@ -1837,6 +1881,9 @@ export async function editShotClip(opts: {
     syncOffsetMs: review.syncOffsetMs,
     motionPeakSec: review.motionPeakSec,
     durationSec: review.durationSec,
+    meanLuma: gateA.meanLuma,
+    startThumbB64: gateA.startThumbB64,
+    midThumbB64: gateA.midThumbB64,
     qa: review,
     createdAt: Date.now(),
   };
