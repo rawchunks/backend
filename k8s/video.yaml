@@ -108,7 +108,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:b1fb86cea5dc62c333cc590ffcbbe7e5da92a6dfbc5fbc0239d7ac0cf23b9e05
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:7872da92311dd5f2788d48bc5298e2ca04ea9f7dad0e49e54a1d1ebdf86c7d80
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -118,6 +118,8 @@ spec:
               value: "8080"
             - name: WORKER_ROLE
               value: "all"
+            - name: KLEIN_ENABLED
+              value: "false"
             - name: LTX_PRECISION
               value: "nvfp4"
             - name: LTX_COMPILE_BACKEND
@@ -130,6 +132,8 @@ spec:
               value: "euler_ancestral"
             - name: LTX_MSR_REF_FRAMES_S1
               value: "1"
+            - name: LTX_WARMUP_FRAMES
+              value: "49,81,105,113,129,137,153"
             - name: LTX_EXPORT_MEGACACHE_PATH
               value: "/tmp/ltx-2.5-cache/ltx_sm120_megacache.bin"
             - name: GCS_BUCKET
@@ -151,7 +155,7 @@ spec:
             - name: BURST_COOLDOWN_SEC
               value: "180"
             - name: MIN_BURST_REPLICAS
-              value: "1"
+              value: "2"
             - name: MAX_BURST_REPLICAS
               value: "6"
             - name: VIDEO_API_KEY
@@ -162,11 +166,11 @@ spec:
           resources:
             requests:
               cpu: "24"
-              memory: "110Gi"
+              memory: "72Gi"
               nvidia.com/gpu: "1"
             limits:
               cpu: "44"
-              memory: "168Gi"
+              memory: "112Gi"
               nvidia.com/gpu: "1"
           volumeMounts:
             - name: models-ram
@@ -201,11 +205,11 @@ spec:
         - name: models-ram
           emptyDir:
             medium: Memory
-            sizeLimit: 115Gi
+            sizeLimit: 80Gi
         - name: cache-ram
           emptyDir:
             medium: Memory
-            sizeLimit: 2Gi
+            sizeLimit: 4Gi
         - name: dshm
           emptyDir:
             medium: Memory
@@ -255,7 +259,7 @@ metadata:
   labels:
     app: video-burst
 spec:
-  replicas: 1
+  replicas: 2
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -301,7 +305,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:b1fb86cea5dc62c333cc590ffcbbe7e5da92a6dfbc5fbc0239d7ac0cf23b9e05
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:7872da92311dd5f2788d48bc5298e2ca04ea9f7dad0e49e54a1d1ebdf86c7d80
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -323,6 +327,10 @@ spec:
               value: "euler_ancestral"
             - name: LTX_MSR_REF_FRAMES_S1
               value: "1"
+            - name: LTX_WARMUP_FRAMES
+              value: "49,81,105,113,129,137,153"
+            - name: LTX_EXPORT_MEGACACHE_PATH
+              value: "/tmp/ltx-2.5-cache/ltx_sm120_klein_megacache.bin"
             - name: ANCHOR_INTERNAL_URL
               value: "http://video-anchor-internal:8080"
             - name: GCS_BUCKET
@@ -333,6 +341,10 @@ spec:
               value: "grpc"
             - name: MODELS_DIR
               value: "/tmp/ltx-2.5"
+            - name: KLEIN_ENABLED
+              value: "true"
+            - name: KLEIN_GCS_PREFIX
+              value: "flux-3-image-klein"
             - name: VIDEO_API_KEY
               valueFrom:
                 secretKeyRef:
@@ -341,11 +353,11 @@ spec:
           resources:
             requests:
               cpu: "20"
-              memory: "100Gi"
+              memory: "64Gi"
               nvidia.com/gpu: "1"
             limits:
               cpu: "44"
-              memory: "168Gi"
+              memory: "112Gi"
               nvidia.com/gpu: "1"
           volumeMounts:
             - name: models-ram
@@ -359,7 +371,7 @@ spec:
               path: /ready
               port: http
             initialDelaySeconds: 15
-            periodSeconds: 3
+            periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 96
           readinessProbe:
@@ -380,11 +392,11 @@ spec:
         - name: models-ram
           emptyDir:
             medium: Memory
-            sizeLimit: 105Gi
+            sizeLimit: 80Gi
         - name: cache-ram
           emptyDir:
             medium: Memory
-            sizeLimit: 2Gi
+            sizeLimit: 4Gi
         - name: dshm
           emptyDir:
             medium: Memory

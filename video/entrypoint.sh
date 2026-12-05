@@ -13,6 +13,14 @@ if command -v nvidia-smi >/dev/null 2>&1; then
 fi
 
 export GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS="${GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS:-true}"
+export GCS_TRANSPORT="${GCS_TRANSPORT:-grpc}"
+export KLEIN_ENABLED="${KLEIN_ENABLED:-false}"
+export KLEIN_GCS_PREFIX="${KLEIN_GCS_PREFIX:-flux-3-image-klein}"
+export KLEIN_MODELS_DIR="${KLEIN_MODELS_DIR:-${MODELS_DIR:-/tmp/ltx-2.5}/flux-3-image-klein}"
+
+if [[ "${KLEIN_ENABLED}" == "true" || "${KLEIN_ENABLED}" == "1" ]]; then
+  mkdir -p "${KLEIN_MODELS_DIR}"
+fi
 
 exec uvicorn server:app \
   --host 0.0.0.0 \
