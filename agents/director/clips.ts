@@ -971,54 +971,6 @@ async function extractClipFrameBuffer(
   }
 }
 
-/**
- * Extract the real visible frame from an existing rendered clip at `atSec` (for reference-locked `restyle` edits).
- */
-async function extractClipFrameToR2(
-  songId: string,
-  clipUrl: string,
-  clipKey: string | null | undefined,
-  atSec: number,
-  signal?: AbortSignal
-): Promise<string | null> {
-  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-eframe-'));
-  const inPath = join(dir, 'clip.mp4');
-  const outPath = join(dir, 'frame.jpg');
-  try {
-    await downloadClipToDisk(clipUrl, clipKey, inPath, signal);
-    await runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-ss',
-        Math.max(0, atSec).toFixed(3),
-        '-i',
-        inPath,
-        '-frames:v',
-        '1',
-        '-q:v',
-        '2',
-        outPath,
-      ],
-      25_000,
-      signal
-    );
-    const jpg = await readFile(outPath);
-    if (jpg.length < 512) return null;
-    const key = `videos/wip/${songId}/frames/src-${randomUUID().slice(0, 8)}.jpg`;
-    return await stageToR2('versions', key, jpg, 'image/jpeg', { cacheControl: 'public, max-age=3600' });
-  } catch (err) {
-    if (isAbortError(err) || signal?.aborted) throw new CancelledError('Render cancelled');
-    return null;
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 async function callVideoWorker(
   path: '/generate' | '/edit' | '/upscale',
   body: Record<string, unknown>,
@@ -2042,18 +1994,27 @@ export async function renderBatch(opts: {
     shots: Shot[];
   }
   const multiSection = sectionOrder.length >= 2;
-  const renderGroups: RenderGroup[] = [];
+  const rawGroups: Shot[][] = [];
   for (const secId of sectionOrder) {
     const list = shotsBySection.get(secId) ?? [];
     const subChunks = partitionParallelChunks(list, { groupByStanza: multiSection, maxStanzaSize: 5 });
-    subChunks.forEach((chunkShots, subIdx) => {
-      renderGroups.push({
-        id: subChunks.length > 1 ? `${secId}#${subIdx + 1}` : secId,
-        sectionId: secId,
-        shots: chunkShots,
-      });
-    });
+    for (const chunkShots of subChunks) {
+      rawGroups.push(chunkShots);
+    }
   }
+  const availableGpus = Math.min(INITIAL_CONCURRENCY, MAX_BURST_WORKERS + 1);
+  const balancedGroups = splitGroupsForGpus(rawGroups, availableGpus);
+  const subCountBySec = new Map<string, number>();
+  const renderGroups: RenderGroup[] = balancedGroups.map((chunkShots) => {
+    const secId = chunkShots[0].sectionId;
+    const idx = (subCountBySec.get(secId) ?? 0) + 1;
+    subCountBySec.set(secId, idx);
+    return {
+      id: idx > 1 ? `${secId}#${idx}` : secId,
+      sectionId: secId,
+      shots: chunkShots,
+    };
+  });
 
   const demandJobId = `render-${opts.songId}-${opId}`;
   const desiredBurst = Math.min(MAX_BURST_WORKERS, Math.max(0, renderGroups.length - 1));
@@ -2189,20 +2150,30 @@ export async function renderBatch(opts: {
       }
     })();
 
-    // Option A auto-sync: refresh any stale generated startFrames concurrently with audio & prompt encode
+    // Option A auto-sync: refresh stale generated startFrames via bounded concurrency pool (<= 4)
     const staleShots = allTargetShots.filter((sh) => isStartFrameStaleForRefs(sh));
-    const staleSyncTask = Promise.all(
-      staleShots.map((sh) =>
-        syncStaleStartFrameIfNeeded({
-          songId: opts.songId,
-          shot: sh,
-          bibleLook: opts.bibleLook,
-          assets: getAssets(),
-          signal,
-          onFrameSynced: opts.onFrameSynced,
+    const staleSyncTask = (async () => {
+      if (staleShots.length === 0) return;
+      let staleCursor = 0;
+      const staleWorkers = Math.min(4, staleShots.length);
+      await Promise.all(
+        Array.from({ length: staleWorkers }, async () => {
+          while (true) {
+            if (signal.aborted) throw new CancelledError('Render cancelled');
+            const idx = staleCursor++;
+            if (idx >= staleShots.length) return;
+            await syncStaleStartFrameIfNeeded({
+              songId: opts.songId,
+              shot: staleShots[idx],
+              bibleLook: opts.bibleLook,
+              assets: getAssets(),
+              signal,
+              onFrameSynced: opts.onFrameSynced,
+            });
+          }
         })
-      )
-    );
+      );
+    })();
 
     // Prefetch all Bible reference & keyframe URLs concurrently while audio/encode finish
     const prefetchUrls = new Set<string>();
@@ -2455,6 +2426,7 @@ export async function renderBatch(opts: {
               evaluateGateA({
                 mp4Buffer: ev.mp4,
                 shot: sh,
+                quality: opts.quality,
                 songAudioUrl: opts.songAudioUrl,
                 masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
                 leadInSec,
@@ -2477,6 +2449,9 @@ export async function renderBatch(opts: {
               syncOffsetMs: isCarried ? 0 : review.syncOffsetMs,
               motionPeakSec: review.motionPeakSec,
               durationSec: review.durationSec,
+              meanLuma: gateA.meanLuma,
+              startThumbB64: gateA.startThumbB64,
+              midThumbB64: gateA.midThumbB64,
               qa: review,
               createdAt: Date.now(),
             };
@@ -2620,6 +2595,7 @@ export async function renderBatch(opts: {
                 carryVideoB64: retryCarry,
                 endImageUrl: null,
                 bpm: opts.bpm,
+                onFrameSynced: opts.onFrameSynced,
                 signal,
               });
               if (reviewQualityScore(retryRes.review) >= item.prevScore) {
