@@ -3146,32 +3146,54 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
    * POST /video/assemble
    * Phase 3 — Explicit user-triggered Assembly via Dedicated Producer Sub-Agent (`producer.ts`)
    * + optional 1080p/4K Master Upscale + EDL-driven chunked FFmpeg mount with synchronized master audio (`AAC 192k`).
-   * Streams NDJSON progress and detaches cleanly from socket disconnect.
+   * Priced at 5 CR ($0.05 USDC), or 10 CR ($0.10 USDC) when combined with 1080p/4K upscale.
    */
-  fastify.post('/assemble', async (request, reply) => {
-    const parsed = assembleBody.safeParse(request.body ?? {});
-    if (!parsed.success) return reply.code(400).send({ error: 'Invalid assembly request' });
-    const { songId } = parsed.data;
+  fastify.post(
+    '/assemble',
+    {
+      preHandler: [
+        prepareDirectorRoute(assembleBody, 'Invalid assembly request', async (input, request, reply) => {
+          const cur = await getWip(input.songId, { consistent: true });
+          const state = getDirectorState(request);
+          state.wip = cur;
+          if (!cur?.plan) {
+            return reply.code(400).send({ error: 'Create a storyboard before assembling' });
+          }
+          const readyCount = allShots(cur.plan).filter((s) => Boolean(s.clipUrl)).length;
+          if (readyCount === 0) {
+            return reply.code(400).send({ error: 'Render at least one clip before assembling' });
+          }
+        }),
+        requireSessionPayment(async (request): Promise<SessionPaymentConfig | null> => {
+          const input = getDirectorState(request).input as z.infer<typeof assembleBody>;
+          return input.upscale && input.upscale !== 'none' ? PRICING.assembleUpscale : PRICING.assemble;
+        }),
+      ],
+    },
+    async (request, reply) => {
+      const parsed = { data: getDirectorState(request).input as z.infer<typeof assembleBody> };
+      const { songId } = parsed.data;
 
-    try {
-      await readSong(request, songId);
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(403).send({ error: 'Unauthorized' });
-    }
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
 
-    const analyzed = await awaitDirectorSongContext(songId);
-    if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+      const analyzed = await awaitDirectorSongContext(songId);
+      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
 
-    const jobRec = createJobRecord('assemble', 'Assembling master video', 'Preparing');
-    const conn = openNdjsonStream(reply);
-    const emitBoth = (ev: Record<string, unknown>) => {
-      const tagged = { ...ev, jobId: jobRec.id };
-      conn.send(tagged);
-      void publishJobEvent(songId, tagged);
-    };
+      deferPayment(request);
+      const jobRec = createJobRecord('assemble', 'Assembling master video', 'Preparing');
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
 
-    const job = createJobSignal(songId, jobRec.id);
+      const job = createJobSignal(songId, jobRec.id);
 
     void withJobLock(`video:assemble:${songId}`, async () => {
       if (await job.checkCancelled()) {
@@ -3179,12 +3201,12 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       }
       const cur = await getWip(songId, { consistent: true });
       if (!cur?.plan) {
-        emitBoth({ type: 'error', message: 'Create a storyboard before assembling', wip: cur ?? undefined });
+        await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Create a storyboard before assembling', wip: cur ?? undefined }, false, { reason: 'Missing storyboard' });
         return;
       }
       const readyCount = allShots(cur.plan).filter((s) => Boolean(s.clipUrl)).length;
       if (readyCount === 0) {
-        emitBoth({ type: 'error', message: 'Render at least one clip before assembling', wip: cur });
+        await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Render at least one clip before assembling', wip: cur }, false, { reason: 'No rendered clips' });
         return;
       }
 
@@ -3199,47 +3221,48 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         upsertJob(latest, jobRec);
         return saveWip(latest);
       });
+      await registerDirectorPayment(request, songId, jobRec.id);
       emitBoth({ type: 'wip', wip: startedWip });
 
-      let upscaledClips: Map<string, Buffer> | undefined;
-      if (upscaleTarget) {
-        const planShots = allShots(cur.plan);
+      // Run neural super-resolution and Producer EDL planning in parallel (EDL inspects cached Take metadata & existing cuts)
+      const upscalePromise = (async (): Promise<Map<string, Buffer> | undefined> => {
+        if (!upscaleTarget) return undefined;
+        const planShots = allShots(cur.plan!);
         const toUpscale = planShots.filter(
           (s) => Boolean(s.clipUrl) && resolutionRank(s.resolution) < resolutionRank(upscaleTarget)
         );
-        if (toUpscale.length > 0) {
-          emitBoth({
-            type: 'step',
-            stepId: 'assemble-upscale',
-            status: 'running',
-            label: `Super-resolving ${toUpscale.length} cuts to ${upscaleTarget.toUpperCase()}`,
-            detail: `0 / ${toUpscale.length}`,
-          });
-          // Strictly non-destructive neural super-resolution: NEVER replaces or mutates storyboard shots!
-          const upRes = await upscaleBatch({
-            songId,
-            shots: toUpscale,
-            target: upscaleTarget,
-            signal: job.signal,
-            onShotDone: async (_shot, doneCount, totalCount) => {
-              jobRec.detail = `Super-resolving ${doneCount}/${totalCount} (${upscaleTarget.toUpperCase()})`;
-              emitBoth({
-                type: 'step',
-                stepId: 'assemble-upscale',
-                status: doneCount >= totalCount ? 'done' : 'running',
-                label:
-                  doneCount >= totalCount
-                    ? `Super-resolved ${doneCount} cuts to ${upscaleTarget.toUpperCase()}`
-                    : `Super-resolving cuts to ${upscaleTarget.toUpperCase()}`,
-                detail: `${doneCount} / ${totalCount}`,
-              });
-            },
-          });
-          upscaledClips = upRes.clips;
-        }
-      }
+        if (toUpscale.length === 0) return undefined;
+        emitBoth({
+          type: 'step',
+          stepId: 'assemble-upscale',
+          status: 'running',
+          label: `Super-resolving ${toUpscale.length} cuts to ${upscaleTarget.toUpperCase()}`,
+          detail: `0 / ${toUpscale.length}`,
+        });
+        // Strictly non-destructive neural super-resolution: NEVER replaces or mutates storyboard shots!
+        const upRes = await upscaleBatch({
+          songId,
+          shots: toUpscale,
+          target: upscaleTarget,
+          signal: job.signal,
+          onShotDone: async (_shot, doneCount, totalCount) => {
+            jobRec.detail = `Super-resolving ${doneCount}/${totalCount} (${upscaleTarget.toUpperCase()})`;
+            emitBoth({
+              type: 'step',
+              stepId: 'assemble-upscale',
+              status: doneCount >= totalCount ? 'done' : 'running',
+              label:
+                doneCount >= totalCount
+                  ? `Super-resolved ${doneCount} cuts to ${upscaleTarget.toUpperCase()}`
+                  : `Super-resolving cuts to ${upscaleTarget.toUpperCase()}`,
+              detail: `${doneCount} / ${totalCount}`,
+            });
+          },
+        });
+        return upRes.clips;
+      })();
 
-      const { edl } = await planEdl({
+      const edlPromise = planEdl({
         wip: cur,
         score: analyzed.score,
         instruction: parsed.data.instruction,
@@ -3247,6 +3270,8 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
         signal: job.signal,
       });
+
+      const [upscaledClips, { edl }] = await Promise.all([upscalePromise, edlPromise]);
 
       if (await job.checkCancelled()) {
         throw new CancelledError();
@@ -3295,7 +3320,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       }
 
       let savedVideoUrl: string | undefined;
-      let finalWip = await mutateWip(songId, async (existing) => {
+      let stagedWip = await mutateWip(songId, async (existing) => {
         const latest = existing ?? cur;
         latest.edl = edl;
         latest.previewUrl = assembled.previewUrl;
@@ -3305,18 +3330,12 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         latest.durationSec = assembled.durationSec;
         latest.assemblyStale = false;
         latest.error = null;
-        upsertJob(latest, { ...jobRec, status: 'done', detail: 'Master ready' });
         return saveWip(latest);
       });
 
       if (saveAfter) {
-        const committed = await commitPreviewToSong(finalWip);
+        const committed = await commitPreviewToSong(stagedWip);
         savedVideoUrl = committed.video;
-        finalWip = await mutateWip(songId, async (existing) => {
-          const latest = existing ?? finalWip;
-          latest.stage = 'saved';
-          return saveWip(latest);
-        });
       }
 
       emitBoth({
@@ -3325,36 +3344,315 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         status: 'done',
         label: saveAfter ? 'Master saved to song' : 'Master video ready',
       });
-      emitBoth({ type: 'wip', wip: finalWip });
-      emitBoth({ type: 'done', wip: finalWip, edl, ...(savedVideoUrl ? { video: savedVideoUrl } : {}) });
+      await settleAndEmit(
+        request,
+        songId,
+        jobRec.id,
+        emitBoth,
+        async () => {
+          const finalWip = await mutateWip(songId, async (existing) => {
+            const latest = existing ?? stagedWip;
+            if (saveAfter) latest.stage = 'saved';
+            upsertJob(latest, { ...jobRec, status: 'done', detail: 'Master ready' });
+            return saveWip(latest);
+          });
+          emitBoth({ type: 'wip', wip: finalWip });
+          return { type: 'done', wip: finalWip, edl, ...(savedVideoUrl ? { video: savedVideoUrl } : {}) };
+        },
+        true,
+      );
     })
       .catch(async (err: any) => {
         if (isAbortError(err) || job.signal.aborted) {
-          const cur = await mutateWip(songId, async (latest) => {
-            if (!latest) return null;
-            upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
-            latest.error = null;
-            return saveWip(latest);
-          }).catch(() => null);
-          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+                latest.error = null;
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'cancelled', wip: cur ?? undefined };
+            },
+            false,
+            { reason: 'Assembly cancelled' },
+          );
           return;
         }
         const message = formatUserError(err, 'Assembly could not complete. Please retry.');
-        const cur = await mutateWip(songId, async (latest) => {
-          if (!latest) return null;
-          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
-          latest.error = message;
-          return saveWip(latest);
-        }).catch(() => null);
-        emitBoth({ type: 'error', message, wip: cur ?? undefined });
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const cur = await mutateWip(songId, async (latest) => {
+              if (!latest) return null;
+              upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+              latest.error = message;
+              return saveWip(latest);
+            }).catch(() => null);
+            return { type: 'error', message, wip: cur ?? undefined };
+          },
+          false,
+          { reason: message },
+        );
       })
-      .finally(() => {
+      .finally(async () => {
+        await finalizeDirectorPayment(request, songId, jobRec.id, false);
         job.dispose();
         conn.close();
       });
 
     return reply.send(conn.stream);
   });
+
+  /**
+   * POST /video/upscale
+   * Non-destructive 1080p / 4K super-resolution of rendered clips + master remount using existing EDL.
+   * Priced at 5 CR ($0.05 USDC). Supports optional `saveAfter: true` to save directly to the song record.
+   */
+  fastify.post(
+    '/upscale',
+    {
+      preHandler: [
+        prepareDirectorRoute(upscaleBody, 'Invalid upscale request', async (input, request, reply) => {
+          const cur = await getWip(input.songId, { consistent: true });
+          const state = getDirectorState(request);
+          state.wip = cur;
+          if (!cur?.plan) {
+            return reply.code(400).send({ error: 'Create a storyboard before upscaling' });
+          }
+          const readyCount = allShots(cur.plan).filter((s) => Boolean(s.clipUrl)).length;
+          if (readyCount === 0) {
+            return reply.code(400).send({ error: 'Render at least one clip before upscaling' });
+          }
+        }),
+        requireSessionPayment(PRICING.upscale),
+      ],
+    },
+    async (request, reply) => {
+      const { songId, target: upscaleTarget, saveAfter } = getDirectorState(request).input as z.infer<
+        typeof upscaleBody
+      >;
+
+      try {
+        await readSong(request, songId);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(403).send({ error: 'Unauthorized' });
+      }
+
+      const analyzed = await awaitDirectorSongContext(songId);
+      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+
+      deferPayment(request);
+      const jobRec = createJobRecord(
+        'upscale',
+        `Upscaling master (${upscaleTarget.toUpperCase()})`,
+        `Upscaling to ${upscaleTarget.toUpperCase()}`
+      );
+      const conn = openNdjsonStream(reply);
+      const emitBoth = (ev: Record<string, unknown>) => {
+        const tagged = { ...ev, jobId: jobRec.id };
+        conn.send(tagged);
+        void publishJobEvent(songId, tagged);
+      };
+
+      const job = createJobSignal(songId, jobRec.id);
+
+      void withJobLock(`video:assemble:${songId}`, async () => {
+        if (await job.checkCancelled()) throw new CancelledError();
+        const cur = await getWip(songId, { consistent: true });
+        if (!cur?.plan) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Create a storyboard before upscaling', wip: cur ?? undefined }, false, { reason: 'Missing storyboard' });
+          return;
+        }
+        const planShots = allShots(cur.plan);
+        const readyShots = planShots.filter((s) => Boolean(s.clipUrl));
+        if (readyShots.length === 0) {
+          await settleAndEmit(request, songId, jobRec.id, emitBoth, { type: 'error', message: 'Render at least one clip before upscaling', wip: cur }, false, { reason: 'No rendered clips' });
+          return;
+        }
+
+        const startedWip = await mutateWip(songId, async (existing) => {
+          const latest = existing ?? cur;
+          upsertJob(latest, jobRec);
+          return saveWip(latest);
+        });
+        await registerDirectorPayment(request, songId, jobRec.id);
+        emitBoth({ type: 'wip', wip: startedWip });
+
+        let upscaledClips: Map<string, Buffer> | undefined;
+        const toUpscale = readyShots.filter((s) => resolutionRank(s.resolution) < resolutionRank(upscaleTarget));
+        if (toUpscale.length > 0) {
+          emitBoth({
+            type: 'step',
+            stepId: 'upscale-clips',
+            status: 'running',
+            label: `Super-resolving ${toUpscale.length} cuts to ${upscaleTarget.toUpperCase()}`,
+            detail: `0 / ${toUpscale.length}`,
+          });
+          const upRes = await upscaleBatch({
+            songId,
+            shots: toUpscale,
+            target: upscaleTarget,
+            signal: job.signal,
+            onShotDone: async (_shot, doneCount, totalCount) => {
+              jobRec.detail = `Super-resolving ${doneCount}/${totalCount} (${upscaleTarget.toUpperCase()})`;
+              emitBoth({
+                type: 'step',
+                stepId: 'upscale-clips',
+                status: doneCount >= totalCount ? 'done' : 'running',
+                label:
+                  doneCount >= totalCount
+                    ? `Super-resolved ${doneCount} cuts to ${upscaleTarget.toUpperCase()}`
+                    : `Super-resolving cuts to ${upscaleTarget.toUpperCase()}`,
+                detail: `${doneCount} / ${totalCount}`,
+              });
+            },
+          });
+          upscaledClips = upRes.clips;
+        }
+
+        if (await job.checkCancelled()) throw new CancelledError();
+
+        const edl =
+          cur.edl ??
+          (
+            await planEdl({
+              wip: cur,
+              score: analyzed.score,
+              useProducer: false,
+              emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
+              signal: job.signal,
+            })
+          ).edl;
+        jobRec.detail = `Mounting ${upscaleTarget.toUpperCase()} master`;
+        emitBoth({
+          type: 'step',
+          stepId: 'upscale-mount',
+          status: 'running',
+          label: `Mounting ${upscaleTarget.toUpperCase()} master`,
+        });
+
+        const assembled = await assemblePreview(cur, analyzed.score, {
+          edl,
+          songAudioUrl: analyzed.song.url,
+          outputResolution: upscaleTarget,
+          upscaledClips,
+          onProgress: (done, total) => {
+            emitBoth({
+              type: 'step',
+              stepId: 'upscale-mount',
+              status: 'running',
+              label: `Mounting ${upscaleTarget.toUpperCase()} master`,
+              detail: `${done} / ${total} cuts`,
+            });
+          },
+          signal: job.signal,
+        });
+
+        if (await job.checkCancelled()) throw new CancelledError();
+
+        let savedVideoUrl: string | undefined;
+        const stagedWip = await mutateWip(songId, async (existing) => {
+          const latest = existing ?? cur;
+          latest.edl = edl;
+          latest.previewUrl = assembled.previewUrl;
+          latest.previewKey = assembled.previewKey;
+          latest.previewRev = (latest.previewRev || 0) + 1;
+          latest.masterResolution = upscaleTarget;
+          latest.durationSec = assembled.durationSec;
+          latest.assemblyStale = false;
+          latest.error = null;
+          return saveWip(latest);
+        });
+
+        if (saveAfter) {
+          const committed = await commitPreviewToSong(stagedWip);
+          savedVideoUrl = committed.video;
+        }
+
+        emitBoth({
+          type: 'step',
+          stepId: 'upscale-mount',
+          status: 'done',
+          label: saveAfter
+            ? `${upscaleTarget.toUpperCase()} master saved to song`
+            : `${upscaleTarget.toUpperCase()} master ready`,
+        });
+        await settleAndEmit(
+          request,
+          songId,
+          jobRec.id,
+          emitBoth,
+          async () => {
+            const finalWip = await mutateWip(songId, async (existing) => {
+              const latest = existing ?? stagedWip;
+              if (saveAfter) latest.stage = 'saved';
+              upsertJob(latest, { ...jobRec, status: 'done', detail: `${upscaleTarget.toUpperCase()} master ready` });
+              return saveWip(latest);
+            });
+            emitBoth({ type: 'wip', wip: finalWip });
+            return { type: 'done', wip: finalWip, edl, ...(savedVideoUrl ? { video: savedVideoUrl } : {}) };
+          },
+          true,
+        );
+      })
+        .catch(async (err: any) => {
+          if (isAbortError(err) || job.signal.aborted) {
+            await settleAndEmit(
+              request,
+              songId,
+              jobRec.id,
+              emitBoth,
+              async () => {
+                const cur = await mutateWip(songId, async (latest) => {
+                  if (!latest) return null;
+                  upsertJob(latest, { ...jobRec, status: 'cancelled', detail: 'Stopped' });
+                  latest.error = null;
+                  return saveWip(latest);
+                }).catch(() => null);
+                return { type: 'cancelled', wip: cur ?? undefined };
+              },
+              false,
+              { reason: 'Upscaling cancelled' },
+            );
+            return;
+          }
+          const message = formatUserError(err, 'Upscaling could not complete. Please retry.');
+          await settleAndEmit(
+            request,
+            songId,
+            jobRec.id,
+            emitBoth,
+            async () => {
+              const cur = await mutateWip(songId, async (latest) => {
+                if (!latest) return null;
+                upsertJob(latest, { ...jobRec, status: 'error', detail: message });
+                latest.error = message;
+                return saveWip(latest);
+              }).catch(() => null);
+              return { type: 'error', message, wip: cur ?? undefined };
+            },
+            false,
+            { reason: message },
+          );
+        })
+        .finally(async () => {
+          await finalizeDirectorPayment(request, songId, jobRec.id, false);
+          job.dispose();
+          conn.close();
+        });
+
+      return reply.send(conn.stream);
+    }
+  );
 
   /**
    * POST /video/cancel
