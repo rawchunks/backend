@@ -484,6 +484,25 @@ function openNdjsonStream(reply: FastifyReply): {
   };
 }
 
+async function settleAndEmit(
+  request: FastifyRequest,
+  songId: string,
+  jobId: string,
+  emitBoth: (ev: Record<string, unknown>) => void,
+  terminalEvent:
+    | Record<string, unknown>
+    | (() => Promise<Record<string, unknown>>),
+  succeeded: boolean,
+  options?: { finalAmountWei?: string; reason?: string },
+): Promise<void> {
+  const payment = await finalizeDirectorPayment(request, songId, jobId, succeeded, options);
+  const resolvedEvent = typeof terminalEvent === 'function' ? await terminalEvent() : terminalEvent;
+  if (payment) {
+    emitBoth({ type: 'payment', ...payment });
+  }
+  emitBoth(resolvedEvent);
+}
+
 function createJobRecord(
   type: Job['type'],
   label: string,
