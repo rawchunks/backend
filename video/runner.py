@@ -12,6 +12,7 @@ import wave
 import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -49,6 +50,7 @@ from ltx_core.loader.simple_builder import SimpleBuilder
 from ltx_core.model.audio_vae import encode_audio as vae_encode_audio
 from ltx_core.model.transformer import LTXV_MODEL_COMFY_RENAMING_MAP, LTXModelConfigurator
 from ltx_core.model.transformer.compiling import CompilationConfig
+from ltx_core.model.transformer.cudagraph_capture import CudaGraphRunner
 from ltx_core.model.video_vae import AUTO_TILING
 from ltx_core.model.video_vae.transformer import DiffVAEMode
 from ltx_core.multigpu.transformer.attention import AttentionManager
@@ -139,7 +141,6 @@ MSR_REF_FRAMES_STAGE1 = max(1, int(os.environ.get("LTX_MSR_REF_FRAMES_S1", "1"))
 MSR_REF_FRAMES_STAGE2 = 1
 MSR_SLOT_PREFIX = "diffusion_model.reference_slot_embedding."
 MSR_REQUIRED_SLOT_KEYS = ("frequencies", "net.0.weight", "net.0.bias", "net.2.weight", "net.2.bias")
-INPAINT_STAGE_2_SIGMAS = (0.725, 0.4219, 0.0)
 DISTILLED_LORA_S1_HQ = 0.30
 DISTILLED_LORA_S1_DRAFT = 0.40
 DISTILLED_LORA_S2 = 0.50
@@ -149,11 +150,15 @@ DEFAULT_SAMPLER = os.environ.get("LTX_DEFAULT_SAMPLER", "euler_ancestral").strip
 LTX_PRECISION = os.environ.get("LTX_PRECISION", "nvfp4").strip().lower()
 MEGACACHE_PATH = os.environ.get("LTX_MEGACACHE_PATH", "").strip()
 EXPORT_MEGACACHE_PATH = os.environ.get("LTX_EXPORT_MEGACACHE_PATH", "").strip()
+WARMUP_FRAMES_RAW = os.environ.get("LTX_WARMUP_FRAMES", "49,81,105,113,129,137,153").strip()
+WARMUP_REFS = max(1, min(4, int(os.environ.get("LTX_WARMUP_REFS", "2"))))
 SP_MAX_TOKENS = 131072
 CUDAGRAPH_MAX_VIDEO_TOKENS = max(16384, int(os.environ.get("LTX_CUDAGRAPH_MAX_VIDEO_TOKENS", "49152")))
 CUDAGRAPH_MAX_AUDIO_TOKENS = max(512, int(os.environ.get("LTX_CUDAGRAPH_MAX_AUDIO_TOKENS", "1024")))
+CUDAGRAPH_TRIM_FREE_BYTES = max(0, int(os.environ.get("LTX_CUDAGRAPH_TRIM_FREE_BYTES", str(52_000_000_000))))
 MSR_CACHE_MAX_ITEMS = 64
 DRIVER_RANK = 0
+_LOADED_MEGACACHE_BYTES = 0
 
 TIER_DIMENSIONS: dict[str, tuple[int, int]] = {
     "draft": (1024, 576),
@@ -215,6 +220,31 @@ def _release_cuda_cache() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
+
+
+def get_loaded_megacache_bytes() -> int:
+    return _LOADED_MEGACACHE_BYTES
+
+
+def export_megacache(export_path: str | Path | None = None) -> tuple[Path, int] | None:
+    raw = str(export_path) if export_path is not None else os.environ.get("LTX_EXPORT_MEGACACHE_PATH", EXPORT_MEGACACHE_PATH).strip()
+    if not raw or not hasattr(torch.compiler, "save_cache_artifacts"):
+        return None
+    try:
+        res = torch.compiler.save_cache_artifacts()
+        if res is None:
+            return None
+        artifact_bytes, _info = res
+        out = Path(raw)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(out.suffix + ".part")
+        tmp.write_bytes(artifact_bytes)
+        os.replace(tmp, out)
+        logger.info("exported PyTorch Mega-Cache -> %s (%.2f MB)", out, len(artifact_bytes) / 1e6)
+        return out, len(artifact_bytes)
+    except Exception as exc:
+        logger.warning("PyTorch Mega-Cache export failed: %s", exc)
+        return None
 
 
 def decode_embeds_b64(
@@ -750,9 +780,9 @@ class _SuperResUpscaler:
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
-        self._model: _SRVGGNetCompact | None = None
+        self._model: nn.Module | None = None
 
-    def _ensure_model(self) -> _SRVGGNetCompact:
+    def _ensure_model(self) -> nn.Module:
         if self._model is not None:
             return self._model
         if not SR_WEIGHTS_MAIN.exists() or not SR_WEIGHTS_WDN.exists():
@@ -762,8 +792,8 @@ class _SuperResUpscaler:
         blended = {k: 0.80 * sd_main[k] + 0.20 * sd_wdn[k] for k in sd_main}
         model = _SRVGGNetCompact().to(device=self.device, dtype=torch.float16).eval()
         model.load_state_dict(blended, strict=True)
-        self._model = model
-        return model
+        self._model = torch.compile(model, dynamic=True)
+        return self._model
 
     @torch.inference_mode()
     def upscale_video(
@@ -893,7 +923,7 @@ class _LtxWorkerCore:
       Spatial Upsample + 3 Stage-2 Euler ancestral steps (`11` total passes vs `26-32` Guided Dev passes).
     - Unified LiconStudio MSR V2 with LRU reference-latent caching (encodes each ref ONCE per song/stanza).
     - `CudaGraphRunner(capture=True)` + `ltx_kernels_inductor` + PyTorch 2.13 Mega-Cache + `DiffVAEMode.COMBINED_COMPILE`.
-    - All `/edit` modes (`retake`, `inpaint`, `clean_plate`, `day_to_night`, `refine`) share the SAME resident distilled
+    - All `/edit` modes (`retake`, `clean_plate`, `day_to_night`, `refine`) share the SAME resident distilled
       backbone (0 extra VRAM); optional lazy CPU-pinned `hq_dev` stage only when explicitly requested.
     """
 
@@ -1097,6 +1127,7 @@ class _LtxWorkerCore:
             self._dist_vae_tiling = None
             self.video_decoder_diff = raw_video_decoder_diff
 
+        self.video_decoder_diff_chunked: VideoDecoder | None = None
         self.video_decoder_diff_eager: VideoDecoder | None = None
         self.image_cond_conv: ImageConditioner | None = None
         self.video_decoder_conv: VideoDecoder | None = None
@@ -1133,6 +1164,7 @@ class _LtxWorkerCore:
 
     @staticmethod
     def _load_megacache() -> None:
+        global _LOADED_MEGACACHE_BYTES
         mc_path = os.environ.get("LTX_MEGACACHE_PATH", MEGACACHE_PATH).strip()
         if not mc_path:
             return
@@ -1143,28 +1175,14 @@ class _LtxWorkerCore:
         try:
             blob = p.read_bytes()
             torch.compiler.load_cache_artifacts(blob)
+            _LOADED_MEGACACHE_BYTES = len(blob)
             logger.info("loaded PyTorch Mega-Cache %s (%.2f MB) in %.2fs", p.name, len(blob) / 1e6, time.monotonic() - t0)
         except Exception as exc:
             logger.warning("PyTorch Mega-Cache load skipped (%s): %s", p, exc)
 
     @staticmethod
-    def _save_megacache() -> None:
-        export_path = os.environ.get("LTX_EXPORT_MEGACACHE_PATH", EXPORT_MEGACACHE_PATH).strip()
-        if not export_path or not hasattr(torch.compiler, "save_cache_artifacts"):
-            return
-        try:
-            res = torch.compiler.save_cache_artifacts()
-            if res is None:
-                return
-            artifact_bytes, _info = res
-            out = Path(export_path)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            tmp = out.with_suffix(out.suffix + ".part")
-            tmp.write_bytes(artifact_bytes)
-            os.replace(tmp, out)
-            logger.info("exported PyTorch Mega-Cache -> %s (%.2f MB)", out, len(artifact_bytes) / 1e6)
-        except Exception as exc:
-            logger.warning("PyTorch Mega-Cache export failed: %s", exc)
+    def _save_megacache() -> tuple[Path, int] | None:
+        return export_megacache()
 
     @staticmethod
     def _parse_diffvae_mode(raw: str) -> DiffVAEMode:
@@ -1173,9 +1191,66 @@ class _LtxWorkerCore:
             return DiffVAEMode.COMBINED_COMPILE
         if low == "chunked_compile":
             return DiffVAEMode.CHUNKED_COMPILE
-        if low == "blackwell_dsl":
-            return DiffVAEMode.BLACKWELL_DSL
-        return DiffVAEMode.CHUNKED_EAGER
+        if low == "chunked_eager":
+            return DiffVAEMode.CHUNKED_EAGER
+        raise ValueError(
+            f"Unsupported LTX_DIFFVAE_MODE={raw!r} on sm_120 (0 TMEM); expected combined_compile, chunked_compile, or chunked_eager"
+        )
+
+    @staticmethod
+    def _parse_warmup_frames() -> tuple[int, ...]:
+        raw = os.environ.get("LTX_WARMUP_FRAMES", WARMUP_FRAMES_RAW).strip()
+        parsed: list[int] = []
+        for tok in raw.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                val = snap_frames_to_grid(max(49, min(361, int(tok))))
+                if val not in parsed:
+                    parsed.append(val)
+        return tuple(parsed) if parsed else (49, 81, 105, 113, 129, 137, 153)
+
+    def _reset_cudagraph_captures(self) -> int:
+        """Clear all per-shape CUDA Graph captures across cached transformer shells and reset
+        `CudaGraphRunner._shared_pool = None` before releasing CUDA cache so PyTorch's caching
+        allocator never retains a dead private pool handle (which would assert `use_count > 0`
+        on the next capture). Preserves all compiled TorchInductor kernels in Mega-Cache."""
+        if not self.use_cudagraph or not torch.cuda.is_available():
+            return 0
+        runners: dict[int, CudaGraphRunner] = {}
+        shells = getattr(self.registry, "_shells", None)
+        if isinstance(shells, dict):
+            for entry in list(shells.values()):
+                shell = getattr(entry, "shell", None)
+                runner = getattr(shell, "_process_transformer_blocks", None)
+                if isinstance(runner, CudaGraphRunner):
+                    runners[id(runner)] = runner
+        wrapper = getattr(self.distilled_stage, "_model_wrapper", None)
+        if wrapper is not None:
+            model = getattr(wrapper, "model", None)
+            runner = getattr(model, "_process_transformer_blocks", None)
+            if isinstance(runner, CudaGraphRunner):
+                runners[id(runner)] = runner
+
+        evicted = 0
+        for runner in runners.values():
+            captures = getattr(runner, "_captures", None)
+            if isinstance(captures, dict) and captures:
+                evicted += len(captures)
+                captures.clear()
+
+        if evicted > 0 or CudaGraphRunner._shared_pool is not None:
+            CudaGraphRunner._shared_pool = None
+            _release_cuda_cache()
+            free_b, total_b = torch.cuda.mem_get_info(self.device)
+            logger.info(
+                "rank[%d/%d] reset %d CUDA Graph capture(s) + shared graph pool (free=%.2f/%.2f GB)",
+                self.rank,
+                self.world_size,
+                evicted,
+                free_b / 1e9,
+                total_b / 1e9,
+            )
+        return evicted
 
     @torch.inference_mode()
     def _startup_compile_warmup(self) -> None:
@@ -1192,15 +1267,23 @@ class _LtxWorkerCore:
             warmup_loras = (LoraPathStrengthAndSDOps(str(self.msr_visual_path), 0.85, LTXV_LORA_COMFY_RENAMING_MAP),)
             sigmas_s1 = torch.tensor([1.0, 0.0], dtype=torch.float32, device=self.device)
             sigmas_s2 = torch.tensor([0.725, 0.0], dtype=torch.float32, device=self.device)
+            num_refs = WARMUP_REFS
 
-            # Warmup distilled batch=1 Stage 1 + Stage 2 + DiffVAE across (49f, 105f) with unified 0.85 MSR LoRA
-            # so Dynamo/Inductor compiles symbolic dynamic dims & 112f tile once during boot (0 first-shot compile spike).
-            warmup_frame_list = (49, 105) if self.diffvae_mode in {DiffVAEMode.COMBINED_COMPILE, DiffVAEMode.CHUNKED_COMPILE} else (49,)
-            for wf in warmup_frame_list:
-                target_s1 = VideoPixelShape(batch=1, frames=wf, height=352, width=640, fps=fps)
-                chunk_cfg = ChunkConfig(chunk_pixel_frames=wf, next_video_carry_frames=0)
+            # Phase 1: Compile all 3 live `(use_msr, freeze_audio)` TorchInductor paths on a single
+            # compact 49f shape (`seq_dim_dynamic=True` generalizes across all shot durations) so live
+            # shots never incur +17-19s runtime GatedAttentionPass/SDPASelectPass recompilations.
+            # Ends on `(True, True)` so MSR LoRA weights remain active in GPU memory for first live shot.
+            warmup_modes: tuple[tuple[bool, bool], ...] = (
+                (False, False),
+                (True, False),
+                (True, True),
+            )
+            if self.compilation_config is not None:
+                dit_wf = 49
+                target_s1 = VideoPixelShape(batch=1, frames=dit_wf, height=352, width=640, fps=fps)
+                chunk_cfg_dit = ChunkConfig(chunk_pixel_frames=dit_wf, next_video_carry_frames=0)
                 warmup_audio_lat = torch.zeros(
-                    (1, 8, AudioLatentShape.from_duration(batch=1, duration=wf / fps).frames + 1, 16),
+                    (1, 8, AudioLatentShape.from_duration(batch=1, duration=dit_wf / fps).frames + 1, 16),
                     device=self.device,
                     dtype=self.dtype,
                 )
@@ -1208,71 +1291,119 @@ class _LtxWorkerCore:
                 warmup_ref_s1 = torch.zeros((1, 128, ref_t_lat, 11, 20), device=self.device, dtype=self.dtype)
                 warmup_ref_s2 = torch.zeros((1, 128, 1, 22, 40), device=self.device, dtype=self.dtype)
 
-                chunks = list(
+                for use_msr, freeze_audio in warmup_modes:
+                    mode_loras = warmup_loras if use_msr else ()
+                    chunks = list(
+                        generate_uniform_chunks(
+                            target=target_s1,
+                            context=VideoAudio(video=pos_v, audio=pos_a),
+                            device=self.device,
+                            dtype=self.dtype,
+                            config=chunk_cfg_dit,
+                            video_scale_factors=self.distilled_stage.video_scale_factors,
+                            audio_latent=warmup_audio_lat if freeze_audio else None,
+                            generated_keyframes=0,
+                        )
+                    )
+                    if use_msr:
+                        chunks = list(
+                            replace_video_conditionings(
+                                iter(chunks),
+                                lambda _c, r=warmup_ref_s1, n=num_refs: [
+                                    VideoConditionByMsrSlot(ref_latent=r, frame_offset=-(n - i)) for i in range(n)
+                                ],
+                            )
+                        )
+                    loop_s1 = (
+                        ancestral_sampler_kwargs(42, self.dtype, ANCESTRAL_NOISE_SEED_OFFSET)["loop"]
+                        if self.use_ancestral
+                        else None
+                    )
+                    chunks = list(
+                        denoise_chunks(
+                            iter(chunks),
+                            self.distilled_stage.with_loras(mode_loras),
+                            sigmas=sigmas_s1,
+                            noiser=noiser,
+                            fps=fps,
+                            noise_scale=1.0,
+                            audio_noise_scale=0.0 if freeze_audio else None,
+                            loop=loop_s1,
+                            max_batch_size=1,
+                            denoiser=SimpleDenoiser(),
+                            freeze_audio=freeze_audio,
+                        )
+                    )
+                    chunks = list(spatially_upsample_chunks(iter(chunks), self.upsampler))
+                    if use_msr:
+                        chunks = list(
+                            replace_video_conditionings(
+                                iter(chunks),
+                                lambda _c, r=warmup_ref_s2, n=num_refs: [
+                                    VideoConditionByMsrSlot(ref_latent=r, frame_offset=-(n - i)) for i in range(n)
+                                ],
+                            )
+                        )
+                    loop_s2 = (
+                        ancestral_sampler_kwargs(42, self.dtype, ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET)["loop"]
+                        if self.use_ancestral
+                        else None
+                    )
+                    s2_chunks = list(
+                        denoise_chunks(
+                            iter(chunks),
+                            self.distilled_stage.with_loras(mode_loras),
+                            sigmas=sigmas_s2,
+                            noiser=noiser,
+                            fps=fps,
+                            noise_scale=None,
+                            audio_noise_scale=0.0 if freeze_audio else None,
+                            loop=loop_s2,
+                            max_batch_size=1,
+                            denoiser=SimpleDenoiser(),
+                            freeze_audio=freeze_audio,
+                        )
+                    )
+                    del chunks, s2_chunks
+
+                del warmup_audio_lat, warmup_ref_s1, warmup_ref_s2
+                _release_cuda_cache()
+                if torch.cuda.is_available() and CUDAGRAPH_TRIM_FREE_BYTES > 0:
+                    free_b, _ = torch.cuda.mem_get_info(self.device)
+                    if free_b < CUDAGRAPH_TRIM_FREE_BYTES + 4_000_000_000:
+                        # Reset temporary 49f warmup CUDA Graph pool on low-headroom workers (Anchor)
+                        # so DiffVAE warmup & live shots keep full untiled 704x1280 headroom (>54 GB free).
+                        self._reset_cudagraph_captures()
+
+            # Phase 2: Warm DiffVAE `COMBINED_COMPILE` / `CHUNKED_COMPILE` across all live shot frame
+            # buckets (`49..153f`) directly from zero latents (0 extra DiT CUDA Graph VRAM) so 153f
+            # shots never incur +11.7s runtime DiffVAE compilation.
+            warmup_frame_list = (
+                self._parse_warmup_frames()
+                if self.diffvae_mode in {DiffVAEMode.COMBINED_COMPILE, DiffVAEMode.CHUNKED_COMPILE}
+                else ()
+            )
+            for wf in warmup_frame_list:
+                target_vae = VideoPixelShape(batch=1, frames=wf, height=704, width=1280, fps=fps)
+                diff_chunks = list(
                     generate_uniform_chunks(
-                        target=target_s1,
+                        target=target_vae,
                         context=VideoAudio(video=pos_v, audio=pos_a),
                         device=self.device,
                         dtype=self.dtype,
-                        config=chunk_cfg,
+                        config=ChunkConfig(chunk_pixel_frames=wf, next_video_carry_frames=0),
                         video_scale_factors=self.distilled_stage.video_scale_factors,
-                        audio_latent=warmup_audio_lat,
+                        audio_latent=None,
                         generated_keyframes=0,
-                    )
-                )
-                chunks = list(
-                    replace_video_conditionings(
-                        iter(chunks),
-                        lambda _c, r=warmup_ref_s1: [VideoConditionByMsrSlot(ref_latent=r, frame_offset=-1)],
-                    )
-                )
-                loop_s1 = ancestral_sampler_kwargs(42, self.dtype, ANCESTRAL_NOISE_SEED_OFFSET)["loop"] if self.use_ancestral else None
-                chunks = list(
-                    denoise_chunks(
-                        iter(chunks),
-                        self.distilled_stage.with_loras(warmup_loras),
-                        sigmas=sigmas_s1,
-                        noiser=noiser,
-                        fps=fps,
-                        noise_scale=1.0,
-                        audio_noise_scale=0.0,
-                        loop=loop_s1,
-                        max_batch_size=1,
-                        denoiser=SimpleDenoiser(),
-                        freeze_audio=True,
-                    )
-                )
-
-                chunks = list(spatially_upsample_chunks(iter(chunks), self.upsampler))
-                chunks = list(
-                    replace_video_conditionings(
-                        iter(chunks),
-                        lambda _c, r=warmup_ref_s2: [VideoConditionByMsrSlot(ref_latent=r, frame_offset=-1)],
-                    )
-                )
-                loop_s2 = ancestral_sampler_kwargs(42, self.dtype, ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET)["loop"] if self.use_ancestral else None
-                s2_chunks = list(
-                    denoise_chunks(
-                        iter(chunks),
-                        self.distilled_stage.with_loras(warmup_loras),
-                        sigmas=sigmas_s2,
-                        noiser=noiser,
-                        fps=fps,
-                        noise_scale=None,
-                        audio_noise_scale=0.0,
-                        loop=loop_s2,
-                        max_batch_size=1,
-                        denoiser=SimpleDenoiser(),
-                        freeze_audio=True,
                     )
                 )
                 active_dec, tiling_cfg = self._resolve_decode_tiling(
                     self.video_decoder_diff,
-                    VideoPixelShape(batch=1, frames=wf, height=704, width=1280, fps=fps),
+                    target_vae,
                     keyframes=False,
                 )
                 for _ in decode_chunks(
-                    iter(s2_chunks),
+                    iter(diff_chunks),
                     active_dec,
                     None,
                     fps=fps,
@@ -1282,17 +1413,20 @@ class _LtxWorkerCore:
                     keyframes=False,
                 ):
                     pass
-                del chunks, s2_chunks
+                del diff_chunks
 
             if self.is_driver:
                 self._save_megacache()
             _release_cuda_cache()
             free_b, total_b = torch.cuda.mem_get_info(self.device)
             logger.info(
-                "rank[%d/%d] startup Distilled+%s warmup DONE in %.2fs (vram=%.2f/%.2f GB)",
+                "rank[%d/%d] startup Distilled+%s warmup (modes=%d, frames=%s, refs=%d) DONE in %.2fs (vram=%.2f/%.2f GB)",
                 self.rank,
                 self.world_size,
                 self.diffvae_mode.value,
+                len(warmup_modes) if self.compilation_config is not None else 0,
+                warmup_frame_list,
+                num_refs,
                 time.monotonic() - t0,
                 (total_b - free_b) / 1e9,
                 total_b / 1e9,
@@ -1434,6 +1568,18 @@ class _LtxWorkerCore:
             source=Audio(waveform=decoded.waveform.squeeze(0), sampling_rate=decoded.sampling_rate),
         )
 
+    def _ensure_diff_chunked_decoder(self) -> VideoDecoder:
+        if self.video_decoder_diff_chunked is None:
+            self.video_decoder_diff_chunked = VideoDecoder(
+                str(self.diff_vae_path),
+                self.dtype,
+                self.device,
+                registry=self.registry,
+                alloc_trim_strategy=AllocatorTrimStrategy.DEFER,
+                diffvae_optimization=DiffVAEMode.CHUNKED_COMPILE,
+            )
+        return self.video_decoder_diff_chunked
+
     def _resolve_decode_tiling(
         self,
         vid_dec: VideoDecoder,
@@ -1443,7 +1589,25 @@ class _LtxWorkerCore:
     ) -> tuple[VideoDecoder, Any]:
         if self.world_size >= 2 and vid_dec is self.video_decoder_diff:
             return vid_dec, None
+        # For 1080p+ keyframe-aware DiffVAE decode, `CHUNKED_COMPILE` drops `coef_keyframes` 15 -> 5
+        # (3x lower peak DiffVAE VRAM) while staying compiled on NATTEN; 720p stays on `COMBINED_COMPILE`.
+        if (
+            keyframes
+            and (video_shape.width * video_shape.height >= 1920 * 1080)
+            and vid_dec is self.video_decoder_diff
+            and vid_dec.diffvae_optimization == DiffVAEMode.COMBINED_COMPILE
+        ):
+            vid_dec = self._ensure_diff_chunked_decoder()
         _release_cuda_cache()
+        if (
+            self.use_cudagraph
+            and CUDAGRAPH_TRIM_FREE_BYTES > 0
+            and torch.cuda.is_available()
+            and vid_dec is self.video_decoder_diff
+        ):
+            free_b, _ = torch.cuda.mem_get_info(self.device)
+            if free_b < CUDAGRAPH_TRIM_FREE_BYTES:
+                self._reset_cudagraph_captures()
         try:
             tiling_cfg = ensure_tiling_config(
                 AUTO_TILING,
@@ -1511,7 +1675,6 @@ class _LtxWorkerCore:
         conditioning_attention_mask: torch.Tensor | None = None,
         stage_2_ic_lora: bool = False,
         tiled_4k: bool = False,
-        inpaint_mode: bool = False,
         carry_rgb: torch.Tensor | None = None,
         collect_carry_frames: bool = False,
         out_path: Path,
@@ -1543,7 +1706,7 @@ class _LtxWorkerCore:
         keep_source_audio = encoded_audio is not None
 
         vcond = video_conditioning or []
-        is_edit_or_upscale = bool(lora_key or vcond or tiled_4k or inpaint_mode)
+        is_edit_or_upscale = bool(lora_key or vcond or tiled_4k)
         use_guided_dev = bool(hq_dev and not is_edit_or_upscale and self.dev_path.exists())
 
         use_msr = bool(msr_ref_entries and not is_edit_or_upscale)
@@ -1607,7 +1770,7 @@ class _LtxWorkerCore:
                 ),
             )
         else:
-            s2_sigmas = INPAINT_STAGE_2_SIGMAS if inpaint_mode else tuple(STAGE_2_DISTILLED_SIGMAS.tolist())
+            s2_sigmas = tuple(STAGE_2_DISTILLED_SIGMAS.tolist())
             active_stages = (
                 ICLoraStageConfig(
                     resolution_divisor=2,
@@ -1780,8 +1943,7 @@ class _LtxWorkerCore:
                     if st_cfg.apply_ic_lora and task_ic_lora is not None:
                         stage_loras.append(task_ic_lora)
                     sigmas = torch.tensor(st_cfg.sigmas, dtype=torch.float32, device=self.device)
-                    use_stage_ancestral = self.use_ancestral and not (inpaint_mode and stage_idx > 0)
-                    if use_stage_ancestral:
+                    if self.use_ancestral:
                         offset = ANCESTRAL_NOISE_SEED_OFFSET if is_stage_1 else ANCESTRAL_STAGE_2_NOISE_SEED_OFFSET
                         loop_fn = ancestral_sampler_kwargs(seed, self.dtype, offset)["loop"]
                 elif use_guided_dev:
@@ -1920,16 +2082,19 @@ class _LtxWorkerCore:
                 src.close()
             _release_cuda_cache()
 
-    def execute_stanza_job(self, job: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    def execute_stanza_job(
+        self,
+        job: dict[str, Any],
+        *,
+        shot_gpu_guard: Callable[[], Any] | None = None,
+    ) -> Iterator[dict[str, Any]]:
         """Execute 1 or more shots (single-shot `/generate` or chained `/generate-stanza`),
-        yielding per-shot completion dicts from driver rank while keeping carry pixels in RAM."""
+        acquiring/releasing `shot_gpu_guard` around EACH individual shot so high-priority `/encode`
+        and `/image` work never waits behind multi-shot stanzas while keeping carry pixels in CPU RAM."""
         tier = job["tier"]
         fps = float(job["fps"])
         width, height = TIER_DIMENSIONS[tier]
         neg_b64 = job.get("neg_prompt_embeds_b64")
-        neg_v, neg_a = (
-            decode_embeds_b64(neg_b64, self.device, self.dtype) if neg_b64 else (self._neg_v_ctx, self._neg_a_ctx)
-        )
         shared_refs = {k: Path(v) for k, v in (job.get("shared_refs") or {}).items()}
         shots = job["shots"]
 
@@ -1938,7 +2103,6 @@ class _LtxWorkerCore:
 
         for idx, sh in enumerate(shots):
             self.check_cancelled()
-            t0 = time.monotonic()
             shot_id = str(sh["shot_id"])
             seed = int(sh["seed"])
             num_frames = snap_frames_to_grid(int(sh["num_frames"]))
@@ -1947,9 +2111,6 @@ class _LtxWorkerCore:
             sampler = sh.get("sampler")
             num_steps = sh.get("num_steps")
             out_path = Path(sh["out_path"])
-
-            if self.is_driver:
-                yield {"type": "started", "shot_id": shot_id}
 
             start_img = Path(sh["start_img"]) if sh.get("start_img") else None
             end_img = Path(sh["end_img"]) if sh.get("end_img") else None
@@ -1979,7 +2140,22 @@ class _LtxWorkerCore:
                     else:
                         carry_rgb = raw_tail.contiguous()
                     carry_frames = int(carry_rgb.shape[0])
-                if self.world_size >= 2 and self.transformer_group is not None:
+
+            next_needs_carry = idx + 1 < len(shots) and bool(shots[idx + 1].get("carry_from_prev"))
+
+            if self.is_driver:
+                yield {"type": "started", "shot_id": shot_id}
+
+            guard_cm = shot_gpu_guard() if shot_gpu_guard is not None else nullcontext()
+            with guard_cm:
+                t0 = time.monotonic()
+                self.check_cancelled()
+                if (
+                    sh.get("carry_from_prev")
+                    and start_img is None
+                    and self.world_size >= 2
+                    and self.transformer_group is not None
+                ):
                     meta_t = torch.tensor([carry_frames], dtype=torch.int32, device=self.device)
                     dist.broadcast(meta_t, src=DRIVER_RANK, group=self.transformer_group)
                     carry_frames = int(meta_t.item())
@@ -1991,51 +2167,59 @@ class _LtxWorkerCore:
                         dist.broadcast(buf, src=DRIVER_RANK, group=self.transformer_group)
                         carry_rgb = buf.to("cpu")
 
-            total_frames = snap_frames_to_grid(carry_frames + num_frames)
-            audio_input = (
-                AudioInput(Path(sh["audio_path"]), start_time=float(sh.get("audio_start_sec", 0.0)))
-                if sh.get("audio_path")
-                else None
-            )
-            s1_imgs, s2_imgs = _build_image_bindings(
-                start_img=start_img,
-                start_strength=float(sh.get("start_strength", 0.85)),
-                end_img=end_img,
-                end_frame_idx=sh.get("end_frame_idx"),
-                end_strength=float(sh.get("end_strength", 0.75)),
-                total_frames=total_frames,
-                carry_frames=carry_frames,
-            )
+                total_frames = snap_frames_to_grid(carry_frames + num_frames)
+                audio_input = (
+                    AudioInput(Path(sh["audio_path"]), start_time=float(sh.get("audio_start_sec", 0.0)))
+                    if sh.get("audio_path")
+                    else None
+                )
+                s1_imgs, s2_imgs = _build_image_bindings(
+                    start_img=start_img,
+                    start_strength=float(sh.get("start_strength", 0.85)),
+                    end_img=end_img,
+                    end_frame_idx=sh.get("end_frame_idx"),
+                    end_strength=float(sh.get("end_strength", 0.75)),
+                    total_frames=total_frames,
+                    carry_frames=carry_frames,
+                )
 
-            next_needs_carry = idx + 1 < len(shots) and bool(shots[idx + 1].get("carry_from_prev"))
-            video_ctx, audio_ctx = decode_embeds_b64(sh["prompt_embeds_b64"], self.device, self.dtype)
-            decoded_frames = self.run_av_pipeline(
-                video_context=video_ctx,
-                audio_context=audio_ctx,
-                seed=seed,
-                width=width,
-                height=height,
-                num_frames=num_frames,
-                fps=fps,
-                stage1_images=s1_imgs,
-                stage2_images=s2_imgs,
-                has_start_img=(start_img is not None and carry_frames == 0),
-                tier=tier,
-                sampler=sampler,
-                num_steps=num_steps,
-                hq_dev=hq_dev,
-                lip_sync=lip_sync,
-                ref_guides=ref_guides,
-                neg_video_context=neg_v,
-                neg_audio_context=neg_a,
-                audio_input=audio_input,
-                conv_vae=(tier == "draft"),
-                single_stage=False,
-                use_generated_keyframes=bool(sh.get("use_generated_keyframes", False)),
-                carry_rgb=carry_rgb,
-                collect_carry_frames=next_needs_carry,
-                out_path=out_path,
-            )
+                neg_v, neg_a = (
+                    decode_embeds_b64(neg_b64, self.device, self.dtype) if neg_b64 else (self._neg_v_ctx, self._neg_a_ctx)
+                )
+                video_ctx, audio_ctx = decode_embeds_b64(sh["prompt_embeds_b64"], self.device, self.dtype)
+                try:
+                    decoded_frames = self.run_av_pipeline(
+                        video_context=video_ctx,
+                        audio_context=audio_ctx,
+                        seed=seed,
+                        width=width,
+                        height=height,
+                        num_frames=num_frames,
+                        fps=fps,
+                        stage1_images=s1_imgs,
+                        stage2_images=s2_imgs,
+                        has_start_img=(start_img is not None and carry_frames == 0),
+                        tier=tier,
+                        sampler=sampler,
+                        num_steps=num_steps,
+                        hq_dev=hq_dev,
+                        lip_sync=lip_sync,
+                        ref_guides=ref_guides,
+                        neg_video_context=neg_v,
+                        neg_audio_context=neg_a,
+                        audio_input=audio_input,
+                        conv_vae=(tier == "draft"),
+                        single_stage=False,
+                        use_generated_keyframes=bool(sh.get("use_generated_keyframes", False)),
+                        carry_rgb=carry_rgb,
+                        collect_carry_frames=next_needs_carry,
+                        out_path=out_path,
+                    )
+                finally:
+                    del video_ctx, audio_ctx
+                    if neg_b64:
+                        del neg_v, neg_a
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
 
             if self.is_driver:
                 prev_frames = decoded_frames
@@ -2044,7 +2228,6 @@ class _LtxWorkerCore:
                     if sh.get("exact_cut_frame_idx") is not None
                     else (int(decoded_frames.shape[0]) if decoded_frames is not None else num_frames)
                 )
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
                 yield {
                     "type": "shot",
                     "shot_id": shot_id,
@@ -2161,6 +2344,10 @@ class _LtxWorkerCore:
                 segs = (PlaybackSegment(video=chunk, audio=None) for chunk in decoded_video)
                 _encode_segments_nvenc(segs, fps=float(output_shape.fps), out_path=out_path, source_audio=decoded_audio)
         else:
+            if edit_kind not in self.lora_paths:
+                raise ValueError(
+                    f"Unsupported LTX-2.5 edit_kind={edit_kind!r}; supported kinds are 'retake' and {sorted(k for k in self.lora_paths if k not in {'distilled', 'msr'})}"
+                )
             video_ctx, audio_ctx = decode_embeds_b64(job["prompt_embeds_b64"], self.device, self.dtype)
             audio_input = AudioInput(Path(job["audio_path"]), start_time=0.0) if job.get("audio_path") else None
             mask_tensor = (
@@ -2186,7 +2373,6 @@ class _LtxWorkerCore:
                 video_conditioning=[(job["norm_src"], float(job.get("conditioning_strength", 1.0)))],
                 conditioning_attention_strength=float(job.get("conditioning_strength", 1.0)),
                 conditioning_attention_mask=mask_tensor,
-                inpaint_mode=(edit_kind == "inpaint"),
                 out_path=out_path,
             )
 
@@ -2315,9 +2501,15 @@ class SingleGpuRunner:
         setup_kwargs.pop("vae_queue", None)
         self._core = _LtxWorkerCore(device=get_device(), **setup_kwargs)
 
-    def stream(self, *, kind: str, job: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    def stream(
+        self,
+        *,
+        kind: str,
+        job: dict[str, Any],
+        shot_gpu_guard: Callable[[], Any] | None = None,
+    ) -> Iterator[dict[str, Any]]:
         if kind == "stanza":
-            return self._core.execute_stanza_job(job)
+            return self._core.execute_stanza_job(job, shot_gpu_guard=shot_gpu_guard)
         if kind == "edit":
             return self._core.execute_edit_job(job)
         if kind == "upscale":
