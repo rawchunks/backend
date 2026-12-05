@@ -609,17 +609,25 @@ async function extractSongAudioSlice(opts: {
 
 export interface GateAResult {
   gateA: MotionAudit;
+  meanLuma: number;
+  startThumbB64?: string;
+  midThumbB64?: string;
+  criticMp4?: Buffer;
+  inspectionStills?: Array<{ label: string; jpeg: Buffer }>;
   vocalSync: { alignedTrimSec: number; syncOffsetMs: number; correlation: number } | null;
   review: Review;
 }
 
 /**
- * Fast synchronous Gate A (<180ms, $0):
- * Verifies valid stream duration, detects dead-frozen frames, and aligns vocal envelope for lipSync shots.
+ * Fast synchronous Gate A (<250ms, $0, single MP4 write + single combined FFmpeg pass):
+ * Verifies valid stream duration, detects dead-frozen frames, computes midpoint luma + Producer
+ * 320x180 thumbnails, pre-extracts Gate-B stills & proxy when quality !== '544p', and aligns
+ * vocal envelope for lipSync shots.
  */
 export async function evaluateGateA(opts: {
   mp4Buffer: Buffer;
   shot: Shot;
+  quality?: Quality;
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   leadInSec?: number;
@@ -627,13 +635,18 @@ export async function evaluateGateA(opts: {
 }): Promise<GateAResult> {
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gatea-'));
   const mp4Path = join(dir, 'shot.mp4');
-  let gateA: MotionAudit;
+  let singlePass: SinglePassProbeResult;
   let vocalSync: { alignedTrimSec: number; syncOffsetMs: number; correlation: number } | null = null;
   try {
     await writeFile(mp4Path, opts.mp4Buffer);
     const needsVocalSync = !opts.shot.chainedFromPrev && Boolean(opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl));
-    const [motionAudit, aligned] = await Promise.all([
-      auditClipMotionFromPath(mp4Path, opts.signal),
+    const includeGateB = opts.quality !== '544p';
+    const [probeRes, aligned] = await Promise.all([
+      probeClipSinglePass(mp4Path, dir, {
+        mp4Bytes: opts.mp4Buffer.length,
+        includeGateB,
+        signal: opts.signal,
+      }),
       needsVocalSync
         ? alignVocalEnvelope({
             mp4Buffer: opts.mp4Buffer,
@@ -648,12 +661,12 @@ export async function evaluateGateA(opts: {
           })
         : Promise.resolve(null),
     ]);
-    gateA = motionAudit;
+    singlePass = probeRes;
     if (opts.shot.chainedFromPrev) {
       vocalSync = { alignedTrimSec: 0, syncOffsetMs: 0, correlation: 1 };
     } else if (aligned) {
       const slotDurSec = Math.max(0.5, opts.shot.endSec - opts.shot.startSec);
-      const maxSlack = Math.max(0, gateA.durationSec - slotDurSec);
+      const maxSlack = Math.max(0, singlePass.motion.durationSec - slotDurSec);
       vocalSync = {
         ...aligned,
         alignedTrimSec: Math.round(Math.max(0, Math.min(maxSlack, aligned.alignedTrimSec)) * 1000) / 1000,
@@ -663,6 +676,7 @@ export async function evaluateGateA(opts: {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 
+  const gateA = singlePass.motion;
   const failed = gateA.frozen || gateA.durationSec < 1.5;
   const review: Review = {
     passed: !failed,
@@ -674,8 +688,18 @@ export async function evaluateGateA(opts: {
     syncOffsetMs: vocalSync?.syncOffsetMs,
     score: failed ? 0.05 : 0.85,
     notes: failed ? (gateA.frozen ? 'Static or frozen frames detected' : 'Clip shorter than minimum duration') : undefined,
+    gateBStatus: opts.quality === '544p' ? 'skipped' : undefined,
   };
-  return { gateA, vocalSync, review };
+  return {
+    gateA,
+    meanLuma: singlePass.meanLuma,
+    startThumbB64: singlePass.startThumbB64,
+    midThumbB64: singlePass.midThumbB64,
+    criticMp4: singlePass.criticMp4,
+    inspectionStills: singlePass.inspectionStills,
+    vocalSync,
+    review,
+  };
 }
 
 /**
