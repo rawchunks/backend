@@ -483,7 +483,12 @@ export async function auditClipMotion(mp4Buffer: Buffer, signal?: AbortSignal): 
   const filePath = join(dir, 'shot.mp4');
   try {
     await writeFile(filePath, mp4Buffer);
-    return await auditClipMotionFromPath(filePath, signal);
+    const res = await probeClipSinglePass(filePath, dir, {
+      mp4Bytes: mp4Buffer.length,
+      includeGateB: false,
+      signal,
+    });
+    return res.motion;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -537,51 +542,14 @@ export async function extractInspectionStills(
   if (!Number.isFinite(durationSec) || durationSec < 0.4) return [];
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qastills-'));
   const inPath = join(dir, 'in.mp4');
-  const points = [
-    { frac: 0.2, label: 'early (20%)' },
-    { frac: 0.5, label: 'middle (50%)' },
-    { frac: 0.8, label: 'late (80%)' },
-  ];
   try {
     await writeFile(inPath, mp4Buffer);
-    const results: Array<{ label: string; jpeg: Buffer }> = [];
-    for (let i = 0; i < points.length; i++) {
-      if (signal?.aborted) throw new CancelledError();
-      const ts = Math.max(0.05, Math.min(Math.max(0.1, durationSec - 0.08), durationSec * points[i].frac));
-      const outPath = join(dir, `still_${i}.jpg`);
-      try {
-        await runProcess(
-          'ffmpeg',
-          [
-            '-nostdin',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-y',
-            '-ss',
-            ts.toFixed(3),
-            '-i',
-            inPath,
-            '-frames:v',
-            '1',
-            '-vf',
-            'scale=min(960\\,iw):-2',
-            '-q:v',
-            '2',
-            outPath,
-          ],
-          15_000,
-          signal
-        );
-        const jpeg = await readFile(outPath);
-        if (jpeg.length > 512) {
-          results.push({ label: points[i].label, jpeg });
-        }
-      } catch (err) {
-        if (isAbortError(err) || signal?.aborted) throw new CancelledError();
-      }
-    }
-    return results;
+    const res = await probeClipSinglePass(inPath, dir, {
+      mp4Bytes: 0,
+      includeGateB: true,
+      signal,
+    });
+    return res.inspectionStills ?? [];
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
