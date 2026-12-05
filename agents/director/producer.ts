@@ -369,7 +369,36 @@ export async function sampleClipFrames(
           continue;
         }
 
+        const needVisual = visualSet.has(i);
+        const activeTake =
+          (shot.activeTakeId ? shot.takes?.find((t) => t.id === shot.activeTakeId) : undefined) ??
+          shot.takes?.find((t) => t.url === shot.clipUrl);
+        const cachedDur = activeTake?.durationSec ?? shot.qa?.durationSec;
+        const cachedLuma = activeTake?.meanLuma;
+        const hasCachedThumbs = Boolean(activeTake?.startThumbB64 && activeTake?.midThumbB64);
+
+        // Zero R2 download / zero FFmpeg when Gate A already cached duration, luma, and Producer thumbnails on Take!
+        if (
+          typeof cachedDur === 'number' &&
+          Number.isFinite(cachedDur) &&
+          cachedDur > 0 &&
+          typeof cachedLuma === 'number' &&
+          Number.isFinite(cachedLuma) &&
+          (!needVisual || hasCachedThumbs)
+        ) {
+          results[i] = {
+            shotId: shot.id,
+            durationSec: round3(cachedDur),
+            slotDurSec: round3(slotDurSec),
+            meanLuma: round3(cachedLuma),
+            startJpeg: needVisual && activeTake?.startThumbB64 ? Buffer.from(activeTake.startThumbB64, 'base64') : undefined,
+            midJpeg: needVisual && activeTake?.midThumbB64 ? Buffer.from(activeTake.midThumbB64, 'base64') : undefined,
+          };
+          continue;
+        }
+
         const rawPath = join(dir, `clip_${i}.mp4`);
+        const grayPath = join(dir, `g_${i}.raw`);
         const startJpgPath = join(dir, `s_${i}.jpg`);
         const midJpgPath = join(dir, `m_${i}.jpg`);
 
@@ -377,102 +406,74 @@ export async function sampleClipFrames(
           await downloadClipToDisk(shot.clipUrl, shot.clipKey, rawPath, signal);
           const probe = await probeVideoStream(rawPath, signal);
           const dur = probe.durationSec > 0 ? probe.durationSec : shot.qa?.durationSec ?? slotDurSec;
+          const tStart = Math.max(0, Math.min(Math.max(0, dur - 0.08), Math.min(0.25, dur * 0.15)));
+          const tMid = Math.max(tStart + 0.05, Math.min(Math.max(0.05, dur - 0.08), dur * 0.5));
 
-          // Fast single-frame luma measure at midpoint (64x36 gray)
           let meanLuma = 0.5;
+          let startJpeg: Buffer | undefined;
+          let midJpeg: Buffer | undefined;
+
           try {
-            const { stdout: grayBuf } = await runProcess(
-              'ffmpeg',
-              [
-                '-nostdin',
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-ss',
-                (dur * 0.5).toFixed(3),
-                '-i',
-                rawPath,
+            const fc = needVisual
+              ? `[0:v]split=3[vg][vs][vm];[vg]select='gte(t\\,${tMid.toFixed(3)})',scale=64:36,format=gray[og];[vs]select='gte(t\\,${tStart.toFixed(3)})',scale=320:180:force_original_aspect_ratio=decrease[os];[vm]select='gte(t\\,${tMid.toFixed(3)})',scale=320:180:force_original_aspect_ratio=decrease[om]`
+              : `[0:v]select='gte(t\\,${tMid.toFixed(3)})',scale=64:36,format=gray[og]`;
+            const args = [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-y',
+              '-i',
+              rawPath,
+              '-filter_complex',
+              fc,
+              '-map',
+              '[og]',
+              '-fps_mode',
+              'vfr',
+              '-frames:v',
+              '1',
+              '-f',
+              'rawvideo',
+              grayPath,
+            ];
+            if (needVisual) {
+              args.push(
+                '-map',
+                '[os]',
+                '-fps_mode',
+                'vfr',
                 '-frames:v',
                 '1',
-                '-vf',
-                'scale=64:36,format=gray',
-                '-f',
-                'rawvideo',
-                'pipe:1',
-              ],
-              15_000,
-              signal
-            );
-            if (grayBuf.length > 0) {
+                '-q:v',
+                '6',
+                startJpgPath,
+                '-map',
+                '[om]',
+                '-fps_mode',
+                'vfr',
+                '-frames:v',
+                '1',
+                '-q:v',
+                '6',
+                midJpgPath
+              );
+            }
+            await runProcess('ffmpeg', args, 20_000, signal);
+            const [grayBuf, sBuf, mBuf] = await Promise.all([
+              readFile(grayPath).catch(() => null),
+              needVisual ? readFile(startJpgPath).catch(() => null) : Promise.resolve(null),
+              needVisual ? readFile(midJpgPath).catch(() => null) : Promise.resolve(null),
+            ]);
+            if (grayBuf && grayBuf.length > 0) {
               let sum = 0;
               for (let p = 0; p < grayBuf.length; p++) sum += grayBuf[p];
               meanLuma = round3(sum / (grayBuf.length * 255));
             }
+            if (sBuf && sBuf.length > 256) startJpeg = sBuf;
+            if (mBuf && mBuf.length > 256) midJpeg = mBuf;
           } catch {
-            // keep neutral 0.5 luma if probe frame fails
-          }
-
-          let startJpeg: Buffer | undefined;
-          let midJpeg: Buffer | undefined;
-          if (visualSet.has(i)) {
-            const tStart = Math.min(0.25, dur * 0.15);
-            const tMid = Math.max(tStart + 0.1, dur * 0.5);
-            await Promise.all([
-              runProcess(
-                'ffmpeg',
-                [
-                  '-nostdin',
-                  '-hide_banner',
-                  '-loglevel',
-                  'error',
-                  '-y',
-                  '-ss',
-                  tStart.toFixed(3),
-                  '-i',
-                  rawPath,
-                  '-frames:v',
-                  '1',
-                  '-vf',
-                  'scale=320:180:force_original_aspect_ratio=decrease',
-                  '-q:v',
-                  '6',
-                  startJpgPath,
-                ],
-                15_000,
-                signal
-              )
-                .then(async () => {
-                  startJpeg = await readFile(startJpgPath);
-                })
-                .catch(() => { }),
-              runProcess(
-                'ffmpeg',
-                [
-                  '-nostdin',
-                  '-hide_banner',
-                  '-loglevel',
-                  'error',
-                  '-y',
-                  '-ss',
-                  tMid.toFixed(3),
-                  '-i',
-                  rawPath,
-                  '-frames:v',
-                  '1',
-                  '-vf',
-                  'scale=320:180:force_original_aspect_ratio=decrease',
-                  '-q:v',
-                  '6',
-                  midJpgPath,
-                ],
-                15_000,
-                signal
-              )
-                .then(async () => {
-                  midJpeg = await readFile(midJpgPath);
-                })
-                .catch(() => { }),
-            ]);
+            // keep neutral 0.5 luma if single-pass probe fails
           }
 
           results[i] = {
@@ -485,6 +486,7 @@ export async function sampleClipFrames(
           };
         } finally {
           await rm(rawPath, { force: true }).catch(() => { });
+          await rm(grayPath, { force: true }).catch(() => { });
           await rm(startJpgPath, { force: true }).catch(() => { });
           await rm(midJpgPath, { force: true }).catch(() => { });
         }
