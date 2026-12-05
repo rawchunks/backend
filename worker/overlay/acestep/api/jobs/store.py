@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -110,6 +111,40 @@ for i=1,#all,2 do
 end
 return count
 """
+_TRANSIENT_PING_ERRORS = (redis.RedisError, OSError, TimeoutError, ConnectionError)
+_NON_RETRYABLE_PING_ERRORS = tuple(
+    err
+    for err in (
+        getattr(redis.exceptions, 'AuthenticationError', None),
+        getattr(redis.exceptions, 'AuthorizationError', None),
+    )
+    if isinstance(err, type)
+)
+
+
+def _ping_with_retry(client) -> None:
+    attempts = max(1, int(os.getenv('ACESTEP_VALKEY_CONNECT_ATTEMPTS', '5')))
+    base_delay = max(0.0, float(os.getenv('ACESTEP_VALKEY_CONNECT_BASE_DELAY', '0.5')))
+    max_delay = max(base_delay, float(os.getenv('ACESTEP_VALKEY_CONNECT_MAX_DELAY', '4.0')))
+    for attempt in range(1, attempts + 1):
+        try:
+            client.ping()
+            return
+        except _TRANSIENT_PING_ERRORS as exc:
+            if _NON_RETRYABLE_PING_ERRORS and isinstance(exc, _NON_RETRYABLE_PING_ERRORS):
+                raise
+            if attempt >= attempts:
+                raise
+            delay = min(max_delay, base_delay * (2 ** (attempt - 1)))
+            print(
+                f"[JobStore] Transient Valkey ping failure (attempt {attempt}/{attempts}), retrying in {delay:.2f}s: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+
 class _JobStore:
     """Durable facade; mutable records retain local observers but refresh on get."""
     def __init__(self,max_age_seconds=None,*,client=None,namespace=None):
@@ -124,7 +159,7 @@ class _JobStore:
             health_check_interval=30,
             retry_on_timeout=True,
         )
-        self.client.ping()
+        _ping_with_retry(self.client)
         self.namespace = namespace if namespace is not None else os.getenv('ACESTEP_QUEUE_NAMESPACE', 'worker')
         self._max_age = int(os.getenv('ACESTEP_JOB_RETENTION_SECONDS', '86400')) if max_age_seconds is None else max_age_seconds
         self._lock = Lock(); self._records = {}; self.claims = {}
