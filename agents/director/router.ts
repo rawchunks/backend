@@ -121,14 +121,6 @@ const storyboardBody = z.object({
   quality: qualitySchema.optional(),
 });
 
-const planBody = z.object({
-  songId: z.string().min(1),
-  instruction: z.string().max(1500).optional(),
-  sectionId: z.string().max(64).optional(),
-  shotId: z.string().max(64).optional(),
-  quality: qualitySchema.optional(),
-});
-
 const songIdBody = z.object({
   songId: z.string().min(1),
 });
@@ -552,17 +544,6 @@ function reindexPlan(wip: Wip): void {
       sh.sectionId = sec.id;
     }
   }
-}
-
-/**
- * Short-duration state lock (~10ms) so quick metadata edits (`PATCH /shot`, `PATCH /bible`)
- * never block behind multi-minute background renders and never get clobbered by render saves.
- */
-async function mutateWip<T>(songId: string, fn: (wip: Wip | null) => Promise<T> | T): Promise<T> {
-  return withJobLock(`video:state:${songId}`, async () => {
-    const cur = await getWip(songId, { consistent: true });
-    return fn(cur);
-  });
 }
 
 export const directorRouter: FastifyPluginAsync = async (fastify) => {
@@ -1255,147 +1236,6 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
   );
 
   /**
-   * POST /video/plan
-   * Starts or iterates the Director loop (NDJSON stream, detached from socket close).
-   * Fresh storyboards acquire `video:plan:${songId}`; targeted revisions run concurrently with unrelated shots.
-   * Immediately kicks off non-blocking post-plan pre-warming (prompts + audio WAVs + burst GPUs).
-   */
-  fastify.post('/plan', async (request, reply) => {
-    const parsed = planBody.safeParse(request.body);
-    if (!parsed.success) {
-      return reply.code(400).send({ error: 'Invalid planning request' });
-    }
-
-    const { songId, instruction, sectionId, shotId, quality } = parsed.data;
-    try {
-      await readSong(request, songId);
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(403).send({ error: 'Unauthorized' });
-    }
-
-    const fastCheck = await analyzeSongFast(songId);
-    if (!fastCheck) {
-      return reply.code(404).send({ error: 'Song not found' });
-    }
-
-    const jobLabel = shotId
-      ? `Revising ${shotId.toUpperCase()}`
-      : sectionId
-        ? 'Revising section'
-        : 'Planning storyboard';
-    const jobRec = createJobRecord('plan', jobLabel, undefined, shotId ? [shotId] : undefined);
-    const conn = openNdjsonStream(reply);
-    const emitBoth = (ev: Record<string, unknown>) => {
-      const tagged = { ...ev, jobId: jobRec.id };
-      conn.send(tagged);
-      void publishJobEvent(songId, tagged);
-    };
-
-    const job = createJobSignal(songId, jobRec.id);
-    const lockKey = shotId ? `video:shot:${songId}:${shotId}` : `video:plan:${songId}`;
-
-    void withJobLock(lockKey, async () => {
-      if (await job.checkCancelled()) {
-        throw new CancelledError();
-      }
-      const wip = await mutateWip(songId, async (existing) => {
-        const next = existing ?? createIdleWip(songId, quality ?? '720p');
-        if (quality) next.quality = quality;
-        upsertJob(next, jobRec);
-        return saveWip(next);
-      });
-      emitBoth({ type: 'wip', wip });
-
-      // Ensure background stem isolation, Scribe word timestamps & full WAV DSP rhythm are 100% ready before Director plans
-      const analyzed =
-        (await awaitDirectorSongContext(songId, job.signal, (status) => {
-          emitBoth({
-            type: 'step',
-            stepId: 'sync-context',
-            status,
-            label:
-              status === 'running'
-                ? 'Syncing stems, rhythm & lyric timestamps'
-                : 'Synced stems, rhythm & lyric timestamps',
-          });
-        })) ?? fastCheck;
-      if (await job.checkCancelled()) {
-        throw new CancelledError();
-      }
-
-      // Pre-warm burst Blackwell GPUs immediately while Director plans & sketches
-      warmVideoFleet(songId, Math.min(6, Math.max(3, analyzed.score.sections.length - 1)));
-
-      await runDirectorTurn({
-        wip,
-        score: analyzed.score,
-        songAudioUrl: analyzed.song.url,
-        instruction,
-        sectionId,
-        shotId,
-        signal: job.signal,
-        emit: (ev: AgentEvent) => {
-          if (ev.type === 'done') return;
-          emitBoth(ev as unknown as Record<string, unknown>);
-        },
-      });
-
-      const finalWip = await mutateWip(songId, async (existing) => {
-        const latest = existing ?? wip;
-        latest.plan = wip.plan;
-        latest.messages = wip.messages;
-        latest.quality = wip.quality;
-        latest.error = null;
-        upsertJob(latest, { ...jobRec, status: 'done' });
-        return saveWip(latest);
-      });
-
-      const summary = wip.messages[wip.messages.length - 1]?.text || 'Storyboard ready.';
-      emitBoth({ type: 'wip', wip: finalWip });
-      emitBoth({ type: 'done', summary, wip: finalWip });
-
-      // Non-blocking background pre-warm: encode all prompts on Anchor + warm master/stems WAV cache + burst GPUs
-      if (finalWip.plan) {
-        prewarmRenderAssets({
-          songId,
-          plan: finalWip.plan,
-          songAudioUrl: analyzed.song.url,
-          vocalStemUrl: analyzed.score.vocalStemUrl,
-          stems: analyzed.score.stems,
-          bpm: analyzed.score.bpm,
-        });
-      }
-    })
-      .catch(async (err: any) => {
-        if (isAbortError(err) || job.signal.aborted) {
-          const cur = await mutateWip(songId, async (latest) => {
-            if (!latest) return null;
-            upsertJob(latest, { ...jobRec, status: 'cancelled' });
-            latest.error = null;
-            return saveWip(latest);
-          }).catch(() => null);
-          emitBoth({ type: 'cancelled', wip: cur ?? undefined });
-          return;
-        }
-        const message = formatUserError(err, 'Could not update storyboard. Please try again.');
-        const cur = await mutateWip(songId, async (latest) => {
-          if (!latest) return null;
-          upsertJob(latest, { ...jobRec, status: 'error', detail: message });
-          latest.error = message;
-          return saveWip(latest);
-        }).catch(() => null);
-        emitBoth({ type: 'error', message, wip: cur ?? undefined });
-      })
-      .finally(() => {
-        job.dispose();
-        conn.close();
-      });
-
-    return reply.send(conn.stream);
-  });
-
-  /**
    * PATCH /video/bible
    * Direct edit of visual bible fields or default render quality (fast state lock).
    */
@@ -1980,153 +1820,6 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       }
     }
   );
-
-  /**
-   * POST /video/frame
-   * Generate or conversationally edit a keyframe (start/end) or shared Bible reference sheet.
-   * Zero song-wide lock: asset creation runs fully concurrently; shot keyframes lock ONLY that shot.
-   */
-  fastify.post('/frame', async (request, reply) => {
-    try {
-      const parsed = frameBody.safeParse(request.body);
-      if (!parsed.success) return reply.code(400).send({ error: 'Invalid frame request' });
-
-      const { songId, target, shotId, assetId, label, role, prompt, edit, imageSize } = parsed.data;
-      await readSong(request, songId);
-
-      if (target === 'asset') {
-        const snapshot = (await getWip(songId, { consistent: true })) ?? createIdleWip(songId);
-        if (!snapshot.plan) {
-          const analyzed = await analyzeSong(songId, { useCache: true });
-          if (!analyzed) throw new Error('Song not found');
-          snapshot.plan = createEmptyPlan(analyzed.score);
-        }
-
-        if (edit && assetId) {
-          const existing = snapshot.plan.bible.assets.find((a) => a.id === assetId);
-          if (!existing) throw new Error('Reference asset not found');
-          const updated = await generateFrame({
-            songId,
-            prompt,
-            previousInteractionId: existing.interactionId,
-            references: existing.interactionId ? undefined : [{ url: existing.url, label: existing.label }],
-            imageSize: imageSize ?? '1K',
-            thinking: 'medium',
-            folder: 'assets',
-          });
-          const wip = await mutateWip(songId, async (latest) => {
-            const cur = latest ?? snapshot;
-            if (!cur.plan) throw new Error('No active storyboard');
-            const dst = cur.plan.bible.assets.find((a) => a.id === assetId);
-            if (!dst) throw new Error('Reference asset not found');
-            if (dst.key) void deleteFromR2('versions', dst.key).catch(() => { });
-            dst.url = updated.url;
-            dst.key = updated.key;
-            dst.prompt = updated.prompt;
-            dst.interactionId = updated.interactionId;
-            dst.source = 'generated';
-            return saveWip(cur);
-          });
-          return reply.send({ wip: presentWip(wip) });
-        }
-
-        if (snapshot.plan.bible.assets.length >= MAX_ASSETS) {
-          throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
-        }
-        const created = await generateAsset({
-          songId,
-          label: label || 'Reference',
-          role: role || 'character',
-          prompt: `${prompt}. ${snapshot.plan.bible.look}`.trim(),
-        });
-        const wip = await mutateWip(songId, async (latest) => {
-          const cur = latest ?? snapshot;
-          if (!cur.plan) {
-            const analyzed = await analyzeSong(songId, { useCache: true });
-            if (!analyzed) throw new Error('Song not found');
-            cur.plan = createEmptyPlan(analyzed.score);
-          }
-          if (cur.plan.bible.assets.length >= MAX_ASSETS) {
-            void deleteFromR2('versions', created.key).catch(() => { });
-            throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
-          }
-          cur.plan.bible.assets.push(created);
-          return saveWip(cur);
-        });
-        return reply.send({ wip: presentWip(wip) });
-      }
-
-      if (!shotId) throw new Error('shotId is required for shot keyframes');
-
-      const wip = await withJobLock(`video:shot:${songId}:${shotId}`, async () => {
-        const snapshot = await getWip(songId, { consistent: true });
-        if (!snapshot?.plan) throw new Error('No active storyboard');
-        const hit = findShot(snapshot.plan, shotId);
-        if (!hit) throw new Error('Shot not found');
-
-        const existingFrame = target === 'end' ? hit.shot.endFrame : hit.shot.startFrame;
-        const shotRefs = snapshot.plan.bible.assets
-          .filter((a) => hit.shot.assetIds.includes(a.id))
-          .map((a) => ({ url: a.url, label: a.label, role: a.role, description: a.prompt }));
-
-        // Always pass the current frame (on edit) OR opening frame (when generating an end frame)
-        // + EVERY attached shot reference explicitly so End Frames preserve exact location & lighting.
-        const references =
-          edit && existingFrame?.url
-            ? [{ url: existingFrame.url, label: 'Current shot frame to edit' }, ...shotRefs]
-            : target === 'end' && hit.shot.startFrame?.url
-              ? [
-                  {
-                    url: hit.shot.startFrame.url,
-                    label: 'Opening frame of this exact shot — preserve same location, lighting, and actors',
-                  },
-                  ...shotRefs,
-                ]
-              : shotRefs;
-        const usePrevChain = Boolean(edit && existingFrame?.interactionId && references.length === 0);
-
-        const nextFrame = await generateFrame({
-          songId,
-          prompt: usePrevChain ? prompt : `${prompt}. ${snapshot.plan.bible.look}`.trim(),
-          previousInteractionId: usePrevChain ? existingFrame!.interactionId : undefined,
-          references: references.length > 0 ? references : undefined,
-          imageSize: imageSize ?? '1K',
-          thinking: references.length > 0 ? 'medium' : 'minimal',
-          folder: 'frames',
-        });
-        nextFrame.assetIds = [...hit.shot.assetIds].sort();
-        nextFrame.promptHash = createHash('sha256').update(prompt.trim()).digest('hex').slice(0, 16);
-
-        return mutateWip(songId, async (latest) => {
-          const cur = latest ?? snapshot;
-          if (!cur.plan) throw new Error('No active storyboard');
-          const curHit = findShot(cur.plan, shotId);
-          if (!curHit) throw new Error('Shot not found');
-          const prev = target === 'end' ? curHit.shot.endFrame : curHit.shot.startFrame;
-          if (prev?.key && prev.key !== nextFrame.key) {
-            void deleteFromR2('versions', prev.key).catch(() => { });
-          }
-          if (target === 'end') {
-            curHit.shot.endFrame = nextFrame;
-            curHit.shot.endFramePrompt = prompt;
-          } else {
-            curHit.shot.startFrame = nextFrame;
-            curHit.shot.startFramePrompt = prompt;
-          }
-          curHit.shot.renderSec = computeRenderSec(Math.max(0.4, curHit.shot.endSec - curHit.shot.startSec), {
-            lipSync: Boolean(curHit.shot.lipSync),
-            hasEndFrame: Boolean(curHit.shot.endFrame?.url || curHit.shot.endFramePrompt),
-          });
-          return saveWip(cur);
-        });
-      });
-
-      return reply.send({ wip: presentWip(wip) });
-    } catch (err: any) {
-      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-      return reply.code(400).send({ error: formatUserError(err, 'Keyframe generation failed') });
-    }
-  });
 
   /**
    * POST /video/upload?songId=...&target=asset|start|end&shotId=...&label=...&role=...
@@ -3685,7 +3378,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         });
         latest.jobs = nextJobs;
         for (const sh of allShots(latest.plan)) {
-          if (sh.status === 'queued' || sh.status === 'rendering') {
+          if (sh.status === 'queued' || sh.status === 'rendering' || sh.status === 'checking') {
             if (!jobId || targetShotSet.has(sh.id)) {
               sh.status = sh.clipUrl ? 'ready' : 'draft';
             }
@@ -3698,7 +3391,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
       if (cur) {
         void publishJobEvent(songId, { type: 'cancelled', ...(jobId ? { jobId } : {}), wip: cur });
       }
-      return reply.send({ ok: true, wip: cur });
+      return reply.send({ ok: true, wip: cur ? await presentWipAsync(cur) : cur });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(500).send({ error: err?.message || 'Cancel failed' });
@@ -3728,7 +3421,7 @@ export const directorRouter: FastifyPluginAsync = async (fastify) => {
         return { video, wip: saved };
       });
 
-      return reply.send(result);
+      return reply.send({ ...result, wip: await presentWipAsync(result.wip) });
     } catch (err: any) {
       if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
       return reply.code(400).send({ error: err?.message || 'Failed to save video' });
