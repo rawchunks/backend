@@ -159,12 +159,11 @@ export function verifyCachedTokenAddress(token: string, userAddress: string): bo
 }
 
 export async function resolveCreditOwner(request: FastifyRequest): Promise<CreditIdentity> {
-  const userAddress = readUser(request);
   const walletToken = request.headers['x-wallet-auth-token'];
   if (typeof walletToken === 'string' && walletToken.length > 0 && walletToken.length <= 8192 && !/\s/.test(walletToken)) {
-    const cached = getCachedTokenIdentity(walletToken, userAddress);
-    if (cached) return cached;
+    return authenticate(request);
   }
+  const userAddress = readUser(request);
   const pair = await getWalletPair(userAddress).catch(() => null);
   if (pair) {
     const evm = pair.evmAddress ? pair.evmAddress.toLowerCase() : '';
