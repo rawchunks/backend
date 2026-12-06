@@ -2,6 +2,8 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PassThrough } from 'node:stream';
 import { z } from 'zod';
 import { deferPayment, finalizePayment, PRICING, requireSessionPayment } from '../../broker/payment.js';
+import { getSongById, isPublicInMode } from '../../databases/songs.js';
+import { readSong } from '../../databases/users.js';
 import {
   DRUMS_LIBRARY,
   HARMONY_LIBRARY,
@@ -227,6 +229,12 @@ export async function strudelRouter(fastify: FastifyInstance) {
   fastify.post('/graph', async (request, reply) => {
     try {
       const p = strudelComposeSchema.parse(request.body);
+      if (p.songId) {
+        const song = await getSongById(p.songId);
+        if (song && !isPublicInMode(song)) {
+          await readSong(request, p.songId);
+        }
+      }
       const resolvedContext = (p.songContext || p.musicalContext || p.musical_context || '').trim();
       const windowStart = p.selection?.start ?? p.playhead ?? 0;
       const windowEnd =
