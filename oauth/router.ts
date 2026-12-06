@@ -466,6 +466,32 @@ async function exchangeXCode(params: {
   };
 }
 
+const TRUSTED_OAUTH_ORIGINS = new Set([
+  'https://rawchunks.space',
+  'https://www.rawchunks.space',
+  'https://app.rawchunks.space',
+  'https://docs.rawchunks.space',
+]);
+
+function resolveTrustedPopupOrigin(origin?: string | null): string {
+  if (typeof origin === 'string') {
+    const trimmed = origin.trim();
+    if (TRUSTED_OAUTH_ORIGINS.has(trimmed) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return 'https://app.rawchunks.space';
+}
+
+function safeScriptJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 function renderPopupResultHtml(params: {
   success: boolean;
   authResult?: any;
