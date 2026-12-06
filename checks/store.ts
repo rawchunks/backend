@@ -105,3 +105,13 @@ export async function listActiveChecks(olderThanMs = 0, limit = 25): Promise<Che
     .orderBy(asc(checks.created_at))
     .limit(limit);
 }
+
+export async function insertCheck(data: NewCheck): Promise<Check> {
+  const [row] = await songDb.insert(checks).values(data).returning();
+  return row;
+}
+
+export async function updateCheck(id: string, patch: CheckUpdate): Promise<Check | null> {
+  const [row] = await songDb.update(checks).set(patch).where(eq(checks.id, id)).returning();
+  return row ?? null;
+}
