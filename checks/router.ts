@@ -61,3 +61,45 @@ function sendError(reply: FastifyReply, err: any, fallback: string) {
     ...(err?.check ? { check: err.check } : {}),
   });
 }
+
+export const checksRouter: FastifyPluginAsync = async (app) => {
+  const streamState = stateStreams(app);
+
+  // Strictly owner-only NDJSON event stream for a check
+  app.get<{ Params: { id: string } }>('/events/:id', async (req, reply) => {
+    try {
+      const userAddress = resolveRequestUser(req);
+      const initial = await checksService.getCheck(req.params.id);
+      if (!initial) return reply.status(404).send({ error: 'Check not found' });
+      await checkUserOrPair(userAddress, initial.creator);
+
+      return streamState(req, reply, {
+        read: async () => {
+          let current = await checksService.getCheck(req.params.id);
+          if (!current) throw new RequestError('Check not found', 404);
+          await checkUserOrPair(userAddress, current.creator);
+          if (current.status === 'pending' || current.status === 'processing') {
+            const createdMs =
+              current.created_at instanceof Date
+                ? current.created_at.getTime()
+                : Date.parse(String(current.created_at));
+            if (Number.isFinite(createdMs) && Date.now() - createdMs >= 4000) {
+              current = (await checksService.reconcileCheck(req.params.id).catch(() => null)) ?? current;
+            }
+          }
+          const type = current.status === 'ready' ? 'complete' : current.status === 'error' ? 'error' : 'status';
+          return {
+            type,
+            check: current,
+            ...(current.error ? { error: current.error } : {}),
+          };
+        },
+        terminal: (event) => event.check.status === 'ready' || event.check.status === 'error',
+        subscribe: (message, error) => subscribeCheck(req.params.id, message, error),
+        intervalMs: 5000,
+      });
+    } catch (err) {
+      return sendError(reply, err, 'Failed to stream check status');
+    }
+  });
+};
