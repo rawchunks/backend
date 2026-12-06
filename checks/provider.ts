@@ -702,3 +702,27 @@ export function interpretScan(payload: { state?: unknown; duration?: unknown; re
   }
   return { state: 0, matches: [], score: null, risk: null, ...(durationMs !== undefined ? { durationMs } : {}) };
 }
+
+export async function fetchJobResult(providerJobId: string, deps?: ProviderDependencies): Promise<Scan> {
+  const fetchFn = deps?.fetch ?? fetch;
+  const token = readPat();
+  const container = await resolveContainer(fetchFn);
+  const url = `https://api-${container.region}.acrcloud.com/api/fs-containers/${container.id}/files/${encodeURIComponent(providerJobId)}`;
+  const res = await fetchFn(url, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw Object.assign(new Error(`Scan status lookup failed (${res.status})`), { statusCode: 502 });
+  }
+  const json = (await res.json().catch(() => null)) as { data?: unknown } | null;
+  const entry = Array.isArray(json?.data) ? json.data[0] : json?.data;
+  if (!entry || typeof entry !== 'object') {
+    throw Object.assign(new Error('Scan status payload was empty'), { statusCode: 502 });
+  }
+  return interpretScan(entry as { state?: unknown; duration?: unknown; results?: unknown });
+}
