@@ -236,3 +236,46 @@ export async function resolveContainer(fetchFn: typeof fetch = fetch): Promise<C
 
   return containerFlight;
 }
+
+export async function submitAudio(
+  buffer: Buffer,
+  contentType: string,
+  checkId: string,
+  deps?: ProviderDependencies,
+): Promise<Submission> {
+  const fetchFn = deps?.fetch ?? fetch;
+  const transcode = deps?.transcode ?? transcodeToMp3;
+  const token = readPat();
+  const container = await resolveContainer(fetchFn);
+  const mp3 = await transcode(buffer, contentType, checkId);
+
+  const form = new FormData();
+  const filename = `${checkId}.mp3`;
+  form.append('data_type', 'audio');
+  form.append('name', filename);
+  form.append('file', new Blob([new Uint8Array(mp3)], { type: 'audio/mpeg' }), filename);
+
+  const url = `https://api-${container.region}.acrcloud.com/api/fs-containers/${container.id}/files`;
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/json',
+    },
+    body: form,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw Object.assign(new Error(`Scan submission failed (${res.status})`), { statusCode: 502 });
+  }
+  const json = (await res.json().catch(() => null)) as { data?: { id?: unknown; file_id?: unknown; duration?: unknown } } | null;
+  const providerJobId = cleanText(json?.data?.id) ?? cleanText(json?.data?.file_id);
+  if (!providerJobId) {
+    throw Object.assign(new Error('Scan provider did not return a job identifier'), { statusCode: 502 });
+  }
+  const durationSec = finiteNumber(json?.data?.duration);
+  return {
+    providerJobId,
+    ...(durationSec !== null && durationSec > 0 ? { durationMs: Math.round(durationSec * 1000) } : {}),
+  };
+}
