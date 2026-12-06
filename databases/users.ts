@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { userSql, songSql } from './client.js';
 import type { FastifyRequest } from 'fastify';
 import { getSongById } from './songs.js';
-import { verifyCachedTokenAddress } from '../credits/auth.js';
+import { verifyCachedTokenAddress, getCachedTokenIdentity } from '../credits/auth.js';
+import { readSignedSessionToken, type SessionPayload } from '../blog/session.js';
 import { cacheGet, cacheMGet, cacheSet, cacheDel, singleFlight } from './cache.js';
 
 export const STARTER_SONG_ID = 'sng-95ee3b8a-e8a0-4f6d-bef4-69bac7528e35';
@@ -445,8 +446,32 @@ export async function updateProfile(input: UpdateProfileInput): Promise<WalletPa
   }
 
   if (existing) {
-    const nextSvm = input.svmAddress && !existing.svmAddress ? parseAddress(input.svmAddress).value : null;
-    const nextEvm = input.evmAddress && !existing.evmAddress ? parseAddress(input.evmAddress).value : null;
+    let nextSvm: string | null = null;
+    if (input.svmAddress && !existing.svmAddress) {
+      const parsedSvm = parseAddress(input.svmAddress);
+      if (parsedSvm.kind !== 'svm') throw new RequestError('svmAddress must be Solana base58', 400);
+      if (existing.isAdmin || existing.isWriter) {
+        throw new RequestError('Verified authentication is required to link wallets to this account', 403);
+      }
+      const conflict = await getWalletPair(parsedSvm.value);
+      if (conflict && conflict.evmAddress && conflict.evmAddress !== existing.evmAddress) {
+        throw new RequestError('Wallet address is already linked to a different account', 409);
+      }
+      nextSvm = parsedSvm.value;
+    }
+    let nextEvm: string | null = null;
+    if (input.evmAddress && !existing.evmAddress) {
+      const parsedEvm = parseAddress(input.evmAddress);
+      if (parsedEvm.kind !== 'evm') throw new RequestError('evmAddress must be EVM (0x...)', 400);
+      if (existing.isAdmin || existing.isWriter) {
+        throw new RequestError('Verified authentication is required to link wallets to this account', 403);
+      }
+      const conflict = await getWalletPair(parsedEvm.value);
+      if (conflict && conflict.svmAddress && conflict.svmAddress !== existing.svmAddress) {
+        throw new RequestError('Wallet address is already linked to a different account', 409);
+      }
+      nextEvm = parsedEvm.value;
+    }
     const rows = existing.evmAddress
       ? await userSql`
           UPDATE public.wallet_pairs
@@ -479,7 +504,16 @@ export async function updateProfile(input: UpdateProfileInput): Promise<WalletPa
   }
 
   if (parsed.kind === 'evm') {
-    const svm = input.svmAddress ? parseAddress(input.svmAddress).value : null;
+    let svm: string | null = null;
+    if (input.svmAddress) {
+      const parsedSvm = parseAddress(input.svmAddress);
+      if (parsedSvm.kind !== 'svm') throw new RequestError('svmAddress must be Solana base58', 400);
+      const conflict = await getWalletPair(parsedSvm.value);
+      if (conflict && conflict.evmAddress && conflict.evmAddress !== parsed.value) {
+        throw new RequestError('Wallet address is already linked to a different account', 409);
+      }
+      svm = parsedSvm.value;
+    }
     const rows = await userSql`
       INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar, bio, banner, socials)
       VALUES (${parsed.value}, ${svm}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
@@ -498,7 +532,16 @@ export async function updateProfile(input: UpdateProfileInput): Promise<WalletPa
     await seedStarterSongForNewUser(pair.evmAddress);
     return pair;
   } else {
-    const evm = input.evmAddress ? parseAddress(input.evmAddress).value : null;
+    let evm: string | null = null;
+    if (input.evmAddress) {
+      const parsedEvm = parseAddress(input.evmAddress);
+      if (parsedEvm.kind !== 'evm') throw new RequestError('evmAddress must be EVM (0x...)', 400);
+      const conflict = await getWalletPair(parsedEvm.value);
+      if (conflict && conflict.svmAddress && conflict.svmAddress !== parsed.value) {
+        throw new RequestError('Wallet address is already linked to a different account', 409);
+      }
+      evm = parsedEvm.value;
+    }
     const rows = await userSql`
       INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar, bio, banner, socials)
       VALUES (${evm}, ${parsed.value}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
