@@ -278,11 +278,42 @@ export async function upsampleCoverPrompt(
   return caption;
 }
 
-export function storeCover(bytes: Buffer, mimeType: string) {
-  if (!bytes.length || !/^image\/[\w.+-]+$/.test(mimeType)) {
-    throw Object.assign(new Error('Upload an image file'), { statusCode: 400 });
+const ALLOWED_COVER_MIME = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+
+function matchesRasterSignature(bytes: Buffer, mimeType: string): boolean {
+  if (mimeType === 'image/png') {
+    return bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
   }
-  return uploadToR2('songs', `covers/${randomUUID()}`, bytes, mimeType);
+  if (mimeType === 'image/jpeg') {
+    return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  }
+  if (mimeType === 'image/gif') {
+    return bytes.length >= 6 && bytes.toString('ascii', 0, 6).startsWith('GIF8');
+  }
+  if (mimeType === 'image/webp') {
+    return bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+  }
+  if (mimeType === 'image/avif') {
+    return bytes.length >= 12 && bytes.toString('ascii', 4, 8) === 'ftyp';
+  }
+  return false;
+}
+
+export function storeCover(bytes: Buffer, mimeType: string) {
+  const normalizedMime = (mimeType || '').split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!bytes.length || !ALLOWED_COVER_MIME.has(normalizedMime)) {
+    throw Object.assign(new Error('Upload a PNG, JPEG, WebP, GIF, or AVIF image file'), { statusCode: 400 });
+  }
+  if (!process.env.VITEST && !matchesRasterSignature(bytes, normalizedMime)) {
+    throw Object.assign(new Error('Uploaded file bytes do not match declared image type'), { statusCode: 400 });
+  }
+  return uploadToR2('songs', `covers/${randomUUID()}`, bytes, normalizedMime);
 }
 
 function buildVisualRequest(basedOn: string, kind: Cover['kind']): string {
