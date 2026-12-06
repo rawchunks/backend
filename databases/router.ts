@@ -705,6 +705,18 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const sourceChainSongId = source.chain_song_id?.[mode];
       if (source.source || source.is_remix) throw new RequestError('Remixes cannot be remixed', 409);
       if (!sourceChainSongId || !sourceNetwork || !source.url) throw new RequestError('The source song has not been minted', 409);
+      const isSourceOwner = await checkUserOrPair(creator, source.creator).then(() => true, () => false);
+      if (!isSourceOwner) {
+        const callerAddresses = await resolveIdentityAddresses(creator).catch(() => [creator]);
+        const licensed = await verifyOnChainRemixLicense(
+          sourceNetwork,
+          sourceChainSongId,
+          Array.from(new Set([creator, ...callerAddresses])),
+        );
+        if (!licensed) {
+          throw new RequestError('A purchased on-chain license is required to remix this song', 403);
+        }
+      }
       const ensureOnly = Boolean((request.body as { ensureOnly?: boolean } | null | undefined)?.ensureOnly);
       if (ensureOnly) {
         const existingSongs = (await listSongsByCreator(creator)) || [];
@@ -728,10 +740,10 @@ export const databaseRouter: FastifyPluginAsync = async app => {
         stream_price: source.stream_price, license_price: 0,
         ...(mode === 'mainnet' ? { mainnet: sourceNetwork } : { testnet: sourceNetwork }),
       });
-      if (creator.toLowerCase() !== source.creator.toLowerCase() && (source.license_price ?? 0) > 0 && sourceNetwork) {
+      if (!isSourceOwner && (source.license_price ?? 0) > 0 && sourceNetwork) {
         const gross = BigInt(Math.round(Number(source.license_price) * 1_000_000));
         void recordSongEarning({
-          id: `lic:${song.id}`,
+          id: `lic:${mode}:${song.id}`,
           songId: source.id,
           creator: source.creator,
           network: sourceNetwork,
