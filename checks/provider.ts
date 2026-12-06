@@ -67,3 +67,75 @@ export function resetProviderCache(): void {
   cachedContainer = null;
   containerFlight = null;
 }
+
+function roundSeconds(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function finiteNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function cleanText(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function extensionForMime(contentType: string): string {
+  const base = contentType.split(';')[0].trim().toLowerCase();
+  if (base === 'audio/mpeg' || base === 'audio/mp3') return 'mp3';
+  if (base === 'audio/wav' || base === 'audio/x-wav' || base === 'audio/wave') return 'wav';
+  if (base === 'audio/flac' || base === 'audio/x-flac') return 'flac';
+  if (base === 'audio/ogg') return 'ogg';
+  if (base === 'audio/mp4' || base === 'audio/m4a' || base === 'audio/aac') return 'm4a';
+  if (base === 'audio/webm') return 'webm';
+  return 'bin';
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const proc = spawn('ffmpeg', ['-nostdin', '-hide_banner', '-loglevel', 'error', ...args], {
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      proc.kill('SIGKILL');
+      reject(new Error('Audio transcoding timed out'));
+    }, FFMPEG_TIMEOUT_MS);
+    proc.stderr.on('data', (chunk) => {
+      stderr = (stderr + String(chunk)).slice(-1024);
+    });
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(new Error(`Audio transcoder unavailable: ${err.message}`));
+    });
+    proc.on('exit', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(`Audio transcoding failed (${code}): ${stderr.trim()}`));
+    });
+  });
+}
+
+export async function transcodeToMp3(buffer: Buffer, contentType: string, checkId: string): Promise<Buffer> {
+  const nonce = randomUUID();
+  const safeId = checkId.split('/').join('_').split('..').join('_');
+  const inputPath = join('/tmp', `check-in-${safeId}-${nonce}.${extensionForMime(contentType)}`);
+  const outputPath = join('/tmp', `check-out-${safeId}-${nonce}.mp3`);
+  try {
+    await writeFile(inputPath, buffer);
+    await runFfmpeg(['-y', '-i', inputPath, '-vn', '-ar', '44100', '-ac', '2', '-b:a', '128k', outputPath]);
+    return await readFile(outputPath);
+  } finally {
+    await Promise.all([
+      unlink(inputPath).catch(() => {}),
+      unlink(outputPath).catch(() => {}),
+    ]);
+  }
+}
