@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoogleGenAI } from '@google/genai';
-import { parseR2Url, readFromR2, stageToR2 } from '../../storage/r2.js';
+import { fetchPublicMedia, parseR2Url, readFromR2, stageToR2 } from '../../storage/r2.js';
 import { getDirectorLimits, getFluxSkill } from './skills.js';
 import { CancelledError, isAbortError, withAbort, type Asset, type BBox, type Frame } from './state.js';
 
@@ -110,13 +110,12 @@ export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffe
     const res = await readFromR2(parsed.bucket, parsed.key);
     return { buffer: res.buffer, mimeType: res.contentType || 'image/jpeg' };
   }
-  const resp = await fetch(urlOrKey);
-  if (!resp.ok) {
-    throw new Error(`Failed to fetch reference asset (${resp.status})`);
-  }
-  const arr = await resp.arrayBuffer();
-  const mimeType = resp.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
-  return { buffer: Buffer.from(arr), mimeType };
+  const loaded = await fetchPublicMedia(urlOrKey, {
+    maxBytes: 32 * 1024 * 1024,
+    timeoutMs: 30_000,
+    defaultContentType: 'image/jpeg',
+  });
+  return { buffer: loaded.buffer, mimeType: loaded.contentType };
 }
 
 function runFfmpeg(args: string[], timeoutMs = 30_000): Promise<void> {

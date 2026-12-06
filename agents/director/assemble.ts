@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache, getSongById, updateSong } from '../../databases/songs.js';
-import { deleteFromR2, parseR2Url, readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
+import { deleteFromR2, fetchPublicMedia, parseR2Url, readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
 import {
   CancelledError,
   FPS,
@@ -407,9 +407,13 @@ export async function downloadClipToDisk(
     await writeFile(outPath, res.buffer);
     return;
   }
-  const resp = await fetch(clipUrl, { signal });
-  if (!resp.ok) throw new Error(`Failed to fetch shot clip (${resp.status})`);
-  await writeFile(outPath, Buffer.from(await resp.arrayBuffer()));
+  const loaded = await fetchPublicMedia(clipUrl, {
+    maxBytes: 256 * 1024 * 1024,
+    timeoutMs: 120_000,
+    signal,
+    defaultContentType: 'video/mp4',
+  });
+  await writeFile(outPath, loaded.buffer);
 }
 
 async function downloadMasterAudio(
