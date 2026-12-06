@@ -26,3 +26,20 @@ export async function findExistingCheck(songId: string, audioHash: string, scope
     .limit(1);
   return row ?? null;
 }
+
+export async function findLatestCheckForSong(songId: string, audioUrl: string, scope: Scope = 'audio'): Promise<Check | null> {
+  const [row] = await songDb
+    .select()
+    .from(checks)
+    .where(
+      and(
+        eq(checks.song_id, songId),
+        eq(checks.audio_url, audioUrl),
+        eq(checks.scope, scope),
+        inArray(checks.status, [...ACTIVE_STATUSES]),
+      ),
+    )
+    .orderBy(desc(checks.created_at))
+    .limit(1);
+  return row ?? null;
+}
