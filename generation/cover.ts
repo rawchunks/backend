@@ -348,6 +348,7 @@ export async function generateCoverArt(input: Cover): Promise<string> {
 
   const response = await fetch(`${baseUrl}/image`, {
     method: 'POST',
+    signal: AbortSignal.timeout(120_000),
     headers,
     body: JSON.stringify({
       prompt: upsampledPrompt,
