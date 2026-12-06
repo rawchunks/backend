@@ -1,5 +1,5 @@
 import { createPublicClient, http } from 'viem';
-import { address as svmAddress, getAddressDecoder, getProgramDerivedAddress } from '@solana/kit';
+import { address as svmAddress, getAddressDecoder, getAddressEncoder, getProgramDerivedAddress } from '@solana/kit';
 import type { FacilitatorChain } from '@compose-market/sdk/chains';
 import { songSql } from './client.js';
 import { resolveIdentityAddresses } from './users.js';
@@ -14,12 +14,12 @@ const CREATOR_SHARE_BPS = 8000n;
 const BPS_DENOMINATOR = 10000n;
 
 function resolveEvmFactoryAddress(network: string): `0x${string}` {
+  const defaultAddr = (process.env.LICENSE_FACTORY_ADDRESS || process.env.FACTORY_ADDRESS || process.env.VITE_FACTORY_ADDRESS || '0x4Ac838b970D44AB9056b4201e9ED3c1Ce271545e').trim();
   if (network === 'eip155:42431') {
     const tempoAddr = process.env.TEMPO_TESTNET_FACTORY_ADDRESS?.trim();
-    return (tempoAddr || '0x76ab653224be0e5fb7ab6f8ba7fd23c0fb5e29e7') as `0x${string}`;
+    return (tempoAddr || defaultAddr) as `0x${string}`;
   }
-  const addr = (process.env.LICENSE_FACTORY_ADDRESS || process.env.FACTORY_ADDRESS || process.env.VITE_FACTORY_ADDRESS || '0x4Ac838b970D44AB9056b4201e9ED3c1Ce271545e').trim();
-  return addr as `0x${string}`;
+  return defaultAddr as `0x${string}`;
 }
 
 function resolveSolanaFactoryProgramId(): string | null {
@@ -55,7 +55,92 @@ const FACTORY_GET_SONG_ABI = [
     ],
     stateMutability: 'view',
   },
+  {
+    type: 'function',
+    name: 'hasLicense',
+    inputs: [
+      { name: 'songId', type: 'uint256', internalType: 'uint256' },
+      { name: 'licensee', type: 'address', internalType: 'address' },
+    ],
+    outputs: [{ name: '', type: 'bool', internalType: 'bool' }],
+    stateMutability: 'view',
+  },
 ] as const;
+
+export async function verifyOnChainRemixLicense(
+  network: string,
+  chainSongId: string,
+  candidateAddresses: string[],
+): Promise<boolean> {
+  if (!network || !chainSongId || !candidateAddresses.length) return false;
+  const chains = await getFacilitatorChains().catch(() => []);
+  const rpcUrl = chains.find((c) => c.network === network)?.rpcUrl ?? null;
+  if (!rpcUrl) return false;
+
+  if (network.startsWith('solana:')) {
+    const rawProgramId = resolveSolanaFactoryProgramId();
+    if (!rawProgramId) return false;
+    const programId = svmAddress(rawProgramId);
+    const enc = getAddressEncoder();
+    const songIdBig = BigInt(chainSongId);
+    for (const addr of candidateAddresses) {
+      if (addr.startsWith('0x')) continue;
+      try {
+        const userSvm = svmAddress(addr);
+        const [pda] = await getProgramDerivedAddress({
+          programAddress: programId,
+          seeds: [new TextEncoder().encode('license'), encodeU64Le(songIdBig), enc.encode(userSvm)],
+        });
+        const res = await fetch(rpcUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getAccountInfo',
+            params: [pda, { encoding: 'base64' }],
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok) continue;
+        const payload = (await res.json()) as {
+          result?: { value?: { data?: [string, string]; owner?: string } | null };
+        };
+        const value = payload?.result?.value;
+        if (!value || value.owner !== rawProgramId || !value.data?.[0]) continue;
+        const raw = Buffer.from(value.data[0], 'base64');
+        if (raw.byteLength !== 48 || raw[0] !== 4) continue;
+        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        const acctSongId = view.getBigUint64(8, true);
+        const acctUser = getAddressDecoder().decode(raw.subarray(16, 48));
+        if (acctSongId === songIdBig && acctUser === addr) return true;
+      } catch {
+        continue;
+      }
+    }
+    return false;
+  }
+
+  const factoryAddress = resolveEvmFactoryAddress(network);
+  if (!factoryAddress) return false;
+  const client = createPublicClient({ transport: http(rpcUrl, { timeout: 5000 }) });
+  const songIdBig = BigInt(chainSongId);
+  for (const addr of candidateAddresses) {
+    if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) continue;
+    try {
+      const owned = await client.readContract({
+        address: factoryAddress,
+        abi: FACTORY_GET_SONG_ABI,
+        functionName: 'hasLicense',
+        args: [songIdBig, addr as `0x${string}`],
+      });
+      if (owned) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
 
 export interface RecordSongEarningInput {
   id: string;
