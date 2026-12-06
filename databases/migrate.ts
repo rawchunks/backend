@@ -547,7 +547,32 @@ export async function runMigrations() {
       END IF;
     END $$;
   `;
-  console.log('✓ Song database schema verified (songs, stems, takes, commits, voices).');
+  await songSql`
+    CREATE TABLE IF NOT EXISTS checks (
+      id TEXT PRIMARY KEY,
+      song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
+      creator TEXT NOT NULL,
+      audio_url TEXT NOT NULL,
+      audio_hash TEXT NOT NULL,
+      scope TEXT DEFAULT 'audio' NOT NULL,
+      status TEXT DEFAULT 'pending' NOT NULL,
+      risk TEXT,
+      score REAL,
+      matches JSONB DEFAULT '[]'::jsonb NOT NULL,
+      provider_job_id TEXT,
+      error TEXT,
+      duration_ms INTEGER,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      completed_at TIMESTAMPTZ,
+      CONSTRAINT checks_hash_check CHECK (audio_hash ~ '^[a-f0-9]{64}$'),
+      CONSTRAINT checks_score_check CHECK (score IS NULL OR (score >= 0 AND score <= 100)),
+      CONSTRAINT checks_status_check CHECK (status IN ('pending', 'processing', 'ready', 'error'))
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS checks_song_created_idx ON checks (song_id, created_at DESC);`;
+  await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_song_hash_scope_active_idx ON checks (song_id, audio_hash, scope) WHERE status IN ('pending', 'processing', 'ready');`;
+  await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_provider_job_idx ON checks (provider_job_id) WHERE provider_job_id IS NOT NULL;`;
+  console.log('✓ Song database schema verified (songs, stems, takes, commits, voices, checks).');
   console.log('--- All Neon Databases successfully migrated ---');
 }
 
