@@ -7,3 +7,4 @@ export * from './voices.js';
 export * from './albums.js';
 export * from './playlists.js';
 export * from './genres.js';
+export * from './checks.js';
