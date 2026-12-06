@@ -178,6 +178,26 @@ describe('cross-subdomain auth & blog RBAC', () => {
     });
     expect(meBearer.statusCode).toBe(200);
     expect(meBearer.json().authorized).toBe(true);
+
+    // Works via GET /api/auth/session cookie probe & x-session-token header
+    state.userSql.mockResolvedValueOnce([makePairRow()]);
+    const sessionProbe = await app.inject({
+      method: 'GET',
+      url: '/api/auth/session',
+      headers: { cookie: cookieHeader },
+    });
+    expect(sessionProbe.statusCode).toBe(200);
+    expect(sessionProbe.json().authenticated).toBe(true);
+    expect(typeof sessionProbe.json().token).toBe('string');
+
+    state.userSql.mockResolvedValueOnce([makePairRow()]);
+    const meSessionHeader = await app.inject({
+      method: 'GET',
+      url: '/api/blog/admin/me',
+      headers: { 'x-session-token': body.token },
+    });
+    expect(meSessionHeader.statusCode).toBe(200);
+    expect(meSessionHeader.json().authorized).toBe(true);
     await app.close();
   });
 

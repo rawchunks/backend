@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createWalletAuthenticator, resolveCreditOwner } from '../../credits/auth.js';
+import { createSessionToken } from '../../blog/session.js';
 
 const admin = '0x1111111111111111111111111111111111111111';
 const smart = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
@@ -81,12 +82,15 @@ describe('Credits wallet ownership', () => {
     expect((await request({ 'x-wallet-auth-token': token })).statusCode).toBe(400);
   });
   it('resolves single-account EVM and Solana browser wallets directly when no wallet_pairs row exists', async () => {
+    process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     const app = Fastify();
     app.get('/credits/owner', async req => resolveCreditOwner(req));
+    const evmToken = createSessionToken({ evmAddress: stranger, svmAddress: '' });
+    const svmToken = createSessionToken({ evmAddress: '', svmAddress: svm });
     const evmRes = await app.inject({
       method: 'GET',
       url: '/credits/owner',
-      headers: { 'x-session-user-address': stranger.toUpperCase().replace('0X', '0x') },
+      headers: { 'x-session-user-address': stranger.toUpperCase().replace('0X', '0x'), 'x-session-token': evmToken },
     });
     expect(evmRes.statusCode).toBe(200);
     expect(evmRes.json()).toEqual({ owner: stranger, userAddress: stranger, addresses: [stranger] });
@@ -94,10 +98,17 @@ describe('Credits wallet ownership', () => {
     const svmRes = await app.inject({
       method: 'GET',
       url: '/credits/owner',
-      headers: { 'x-session-user-address': svm },
+      headers: { 'x-session-user-address': svm, 'x-session-token': svmToken },
     });
     expect(svmRes.statusCode).toBe(200);
     expect(svmRes.json()).toEqual({ owner: svm, userAddress: svm, addresses: [svm] });
+
+    const unsignedRes = await app.inject({
+      method: 'GET',
+      url: '/credits/owner',
+      headers: { 'x-session-user-address': stranger },
+    });
+    expect(unsignedRes.statusCode).toBe(401);
     await app.close();
   });
 });
