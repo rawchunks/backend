@@ -92,3 +92,16 @@ export async function findCheckByProviderJob(providerJobId: string): Promise<Che
     .limit(1);
   return row ?? null;
 }
+
+export async function listActiveChecks(olderThanMs = 0, limit = 25): Promise<Check[]> {
+  const conditions = [inArray(checks.status, [...IN_FLIGHT_STATUSES])];
+  if (olderThanMs > 0) {
+    conditions.push(lte(checks.created_at, new Date(Date.now() - olderThanMs)));
+  }
+  return songDb
+    .select()
+    .from(checks)
+    .where(and(...conditions))
+    .orderBy(asc(checks.created_at))
+    .limit(limit);
+}
