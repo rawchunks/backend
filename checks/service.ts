@@ -194,4 +194,52 @@ export class ChecksService {
   async getCheck(checkId: string): Promise<Check | null> {
     return this.d.store.findCheckById(checkId);
   }
+
+  private async finalizeError(check: Check, message: string): Promise<Check> {
+    const failed =
+      (await this.d.store.updateCheck(check.id, {
+        status: 'error',
+        error: message,
+        completed_at: new Date(this.d.now()),
+      })) ?? { ...check, status: 'error' as const, error: message };
+    await this.d.settlePayment(check.id, false, { reason: message });
+    await this.emit(failed, message);
+    return failed;
+  }
+
+  async applyScanResult(check: Check, scan: provider.Scan): Promise<Check> {
+    return this.d.lock(`check:finalize:${check.id}`, async () => {
+      const current = (await this.d.store.findCheckById(check.id)) ?? check;
+      if (current.status === 'ready' || current.status === 'error') {
+        return current;
+      }
+      if (scan.state === 0) {
+        return current;
+      }
+      if (scan.state === 1 || scan.state === -1) {
+        const matches =
+          scan.matches.length > 0 && typeof this.d.provider.enrichMatches === 'function'
+            ? await this.d.provider.enrichMatches(scan.matches).catch(() => scan.matches)
+            : scan.matches;
+        const updated =
+          (await this.d.store.updateCheck(current.id, {
+            status: 'ready',
+            risk: scan.risk ?? 'clear',
+            score: scan.score,
+            matches,
+            error: null,
+            ...(scan.durationMs !== undefined ? { duration_ms: scan.durationMs } : {}),
+            completed_at: new Date(this.d.now()),
+          })) ?? current;
+        await this.d.settlePayment(current.id, true);
+        await this.emit(updated);
+        return updated;
+      }
+      const message =
+        scan.state === -2
+          ? 'Audio could not be decoded for scanning'
+          : 'Audio file could not be fetched for scanning';
+      return this.finalizeError(current, message);
+    });
+  }
 }
