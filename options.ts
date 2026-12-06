@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { client } from './generation/client.js';
+import { PRICING } from './broker/payment.js';
+import { isChecksConfigured, THRESHOLDS } from './checks/provider.js';
 
 export interface TagItem {
   id: string;
@@ -787,6 +789,19 @@ export function musicOptions(source: Record<string, any>) {
           options: TRACK_OPTIONS,
         },
       },
+    },
+    checks: {
+      enabled: isChecksConfigured(),
+      scopes: [
+        {
+          id: 'audio' as const,
+          label: 'AUDIO & MELODY',
+          credits: Math.round(Number(PRICING.check.amountWei) / 10_000),
+          atomics: PRICING.check.amountWei,
+          description: 'Check audio and melody against commercial releases.',
+        },
+      ],
+      thresholds: { ...THRESHOLDS },
     },
   };
 }
