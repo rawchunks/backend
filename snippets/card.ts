@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { isIP } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import satori from 'satori';
 import { Resvg } from '@resvg/resvg-js';
+import { fetchPublicMedia } from '../storage/r2.js';
 
 export interface Artwork {
   title: string;
@@ -67,37 +67,6 @@ async function loadAssets(): Promise<Assets> {
     logo: `data:image/png;base64,${logoBytes.toString('base64')}`,
   };
   return cachedAssets;
-}
-
-function isPrivateHost(host: string): boolean {
-  const plain = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  if (
-    plain === 'localhost' ||
-    plain.endsWith('.localhost') ||
-    plain.endsWith('.local') ||
-    plain.endsWith('.internal') ||
-    plain.endsWith('.svc') ||
-    plain.endsWith('.cluster.local')
-  ) {
-    return true;
-  }
-  if (isIP(plain) === 4) {
-    const [a, b] = plain.split('.').map(Number);
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      a >= 224 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    );
-  }
-  if (isIP(plain) === 6) {
-    return plain === '::' || plain === '::1' || /^(fc|fd|fe[89ab])/.test(plain) || plain.startsWith('::ffff:');
-  }
-  return false;
 }
 
 function detectMime(bytes: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'other' {
@@ -180,22 +149,11 @@ async function resolveCoverDataUri(cover?: string | null): Promise<string | null
     return normalizeCoverToPng(raw);
   }
 
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
-  } catch {
-    return null;
-  }
-  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || isPrivateHost(parsed.hostname)) {
-    return null;
-  }
-
-  try {
-    const res = await fetch(parsed.toString(), { signal: AbortSignal.timeout(8_000) });
-    if (!res.ok) return null;
-    const len = Number(res.headers.get('content-length') || '0');
-    if (len > 10 * 1024 * 1024) return null;
-    const raw = Buffer.from(await res.arrayBuffer());
+    const { buffer: raw } = await fetchPublicMedia(trimmed, {
+      maxBytes: 10 * 1024 * 1024,
+      timeoutMs: 8_000,
+    });
     if (!raw.length || raw.length > 10 * 1024 * 1024) return null;
     return normalizeCoverToPng(raw);
   } catch {
