@@ -684,3 +684,21 @@ export async function enrichMatches(matches: Match[], fetchFn: typeof fetch = fe
 
   return enriched;
 }
+
+export function interpretScan(payload: { state?: unknown; duration?: unknown; results?: unknown }): Scan {
+  const state = finiteNumber(payload.state);
+  const durationSec = finiteNumber(payload.duration);
+  const durationMs = durationSec !== null && durationSec > 0 ? Math.round(durationSec * 1000) : undefined;
+
+  if (state === -1) {
+    return { state: -1, matches: [], score: null, risk: 'clear', ...(durationMs !== undefined ? { durationMs } : {}) };
+  }
+  if (state === 1) {
+    const parsed = parseResults(payload.results);
+    return { state: 1, ...parsed, ...(durationMs !== undefined ? { durationMs } : {}) };
+  }
+  if (state === -2 || state === -3) {
+    return { state, matches: [], score: null, risk: null, ...(durationMs !== undefined ? { durationMs } : {}) };
+  }
+  return { state: 0, matches: [], score: null, risk: null, ...(durationMs !== undefined ? { durationMs } : {}) };
+}
