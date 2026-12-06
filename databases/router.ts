@@ -1028,15 +1028,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   app.post('/playlists', async (request, reply) => {
     try {
       const body = playlistCreate.parse(request.body);
-      const hasAuthHeader = Boolean(
-        request.headers['x-user-address'] ||
-        request.headers['x-session-user-address'] ||
-        request.headers['x-account-address'] ||
-        request.headers.authorization
-      );
-      if (hasAuthHeader) {
-        await checkUserOrPair(readUser(request), body.creator);
-      }
+      await checkUserOrPair(readUser(request), body.creator);
       const id = `pl_${randomUUID()}`;
       const playlist = await createPlaylist({
         id,
@@ -1058,15 +1050,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id } = request.params as { id: string };
       const existing = await getPlaylistById(id);
       if (!existing) return reply.status(404).send({ error: 'Playlist not found' });
-      const hasAuthHeader = Boolean(
-        request.headers['x-user-address'] ||
-        request.headers['x-session-user-address'] ||
-        request.headers['x-account-address'] ||
-        request.headers.authorization
-      );
-      if (hasAuthHeader) {
-        await checkUserOrPair(readUser(request), existing.creator);
-      }
+      await checkUserOrPair(readUser(request), existing.creator);
       const updates = playlistPatch.parse(request.body);
       const updated = await updatePlaylist(id, updates);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
@@ -1083,15 +1067,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id } = request.params as { id: string };
       const existing = await getPlaylistById(id);
       if (!existing) return reply.status(404).send({ error: 'Playlist not found' });
-      const hasAuthHeader = Boolean(
-        request.headers['x-user-address'] ||
-        request.headers['x-session-user-address'] ||
-        request.headers['x-account-address'] ||
-        request.headers.authorization
-      );
-      if (hasAuthHeader) {
-        await checkUserOrPair(readUser(request), existing.creator);
-      }
+      await checkUserOrPair(readUser(request), existing.creator);
       const { songId } = z.object({ songId: text }).parse(request.body);
       const updated = await addSongToPlaylist(id, songId);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
@@ -1106,15 +1082,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id, songId } = request.params as { id: string; songId: string };
       const existing = await getPlaylistById(id);
       if (!existing) return reply.status(404).send({ error: 'Playlist not found' });
-      const hasAuthHeader = Boolean(
-        request.headers['x-user-address'] ||
-        request.headers['x-session-user-address'] ||
-        request.headers['x-account-address'] ||
-        request.headers.authorization
-      );
-      if (hasAuthHeader) {
-        await checkUserOrPair(readUser(request), existing.creator);
-      }
+      await checkUserOrPair(readUser(request), existing.creator);
       const updated = await removeSongFromPlaylist(id, songId);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
       return reply.send(updated);
@@ -1139,15 +1107,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id } = request.params as { id: string };
       const existing = await getPlaylistById(id);
       if (!existing) return reply.status(404).send({ error: 'Playlist not found' });
-      const hasAuthHeader = Boolean(
-        request.headers['x-user-address'] ||
-        request.headers['x-session-user-address'] ||
-        request.headers['x-account-address'] ||
-        request.headers.authorization
-      );
-      if (hasAuthHeader) {
-        await checkUserOrPair(readUser(request), existing.creator);
-      }
+      await checkUserOrPair(readUser(request), existing.creator);
       const deleted = await deletePlaylist(id);
       if (!deleted) return reply.status(404).send({ error: 'Playlist not found' });
       return reply.send({ success: true, id });
