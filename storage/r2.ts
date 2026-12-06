@@ -530,6 +530,9 @@ export async function readAudio(sourceUrl: string, fallbackContentType = 'audio/
     }
     let redirectCount = 0;
     const download = async (): Promise<{ buffer: Buffer; contentType: string }> => {
+      if (!useR2Api && !allowedWorkerOrigins().has(url.origin)) {
+        await assertPublicUrl(url.toString());
+      }
       const headers: Record<string, string> = {};
       if (useR2Api) {
         headers.Authorization = `Bearer ${cfToken()}`;
