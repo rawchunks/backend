@@ -169,6 +169,61 @@ export async function assertPublicUrl(rawUrl: string): Promise<URL> {
   }
   return parsed;
 }
+export async function fetchPublicMedia(
+  rawUrl: string,
+  options?: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal; defaultContentType?: string },
+): Promise<{ buffer: Buffer; contentType: string }> {
+  const maxBytes = options?.maxBytes ?? 64 * 1024 * 1024;
+  const timeoutMs = options?.timeoutMs ?? 15_000;
+  let current = await assertPublicUrl(rawUrl);
+  for (let hop = 0; hop <= 3; hop++) {
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const signal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+    const resp = await fetch(current.toString(), { redirect: 'manual', signal });
+    if ([301, 302, 303, 307, 308].includes(resp.status)) {
+      const loc = resp.headers.get('location');
+      void resp.body?.cancel().catch(() => {});
+      if (!loc || hop === 3) throw Object.assign(new Error('Invalid or excessive redirect'), { statusCode: 400 });
+      current = await assertPublicUrl(new URL(loc, current).toString());
+      continue;
+    }
+    if (!resp.ok) {
+      throw Object.assign(new Error(`Failed to fetch media (${resp.status})`), { statusCode: resp.status });
+    }
+    const len = Number(resp.headers.get('content-length') || '0');
+    if (Number.isFinite(len) && len > maxBytes) {
+      void resp.body?.cancel().catch(() => {});
+      throw Object.assign(new Error('Remote media exceeds size limit'), { statusCode: 413 });
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (resp.body) {
+      const reader = resp.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          size += value.byteLength;
+          if (size > maxBytes) {
+            await reader.cancel();
+            throw Object.assign(new Error('Remote media exceeds size limit'), { statusCode: 413 });
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    } else {
+      const arr = new Uint8Array(await resp.arrayBuffer());
+      size = arr.byteLength;
+      if (size > maxBytes) throw Object.assign(new Error('Remote media exceeds size limit'), { statusCode: 413 });
+      chunks.push(arr);
+    }
+    const contentType = resp.headers.get('content-type')?.split(';')[0]?.trim() || options?.defaultContentType || 'application/octet-stream';
+    return { buffer: Buffer.concat(chunks), contentType };
+  }
+  throw Object.assign(new Error('Excessive redirects'), { statusCode: 400 });
+}
 function allowedWorkerOrigins(): Set<string> {
   const origins = new Set<string>();
   for (const raw of [
