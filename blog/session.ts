@@ -231,7 +231,7 @@ export function createChallenge(rawAddress: string): { message: string; challeng
   const issuedAt = new Date().toISOString();
   const exp = Date.now() + CHALLENGE_TTL_MS;
   const message = [
-    'Rawchunks Editorial Sign-In',
+    'Rawchunks Sign-In',
     `Address: ${parsed.value}`,
     `Nonce: ${nonce}`,
     `Issued: ${issuedAt}`,
