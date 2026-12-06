@@ -1,36 +1,16 @@
-import type { FastifyPluginAsync } from 'fastify';
-import { client } from './generation/client.js';
-import { PRICING } from './broker/payment.js';
-import { isChecksConfigured, THRESHOLDS } from './checks/provider.js';
-
-export interface TagItem {
+export interface Tag {
   id: string;
   label: string;
   desc: string;
 }
 
-export interface TagCategory {
+export interface Category {
   id: string;
   label: string;
   desc: string;
   max?: number;
-  tags: TagItem[];
+  tags: Tag[];
 }
-
-const modes = {
-  turbo: { id: 'turbo', label: 'Fast' },
-  sft: { id: 'sft', label: 'Detailed' },
-  base: { id: 'base', label: 'Flexible' },
-};
-const tasks = {
-  edit: { id: 'edit', label: 'Edit', description: 'Change a selected section.' },
-  lego: { id: 'lego', label: 'Layer', description: 'Add an instrument alongside the source.' },
-  extend: { id: 'extend', label: 'Extend', description: 'Continue the song beyond its ending.' },
-  complete: { id: 'complete', label: 'Accompany', description: 'Create accompaniment for the source.' },
-  remix: { id: 'remix', label: 'Remix', description: 'Remix the song in a different style.' },
-  extract: { id: 'extract', label: 'Extract', description: 'Extract the recording into tracks.' },
-};
-const number = (label: string, min: number, max: number, extra: Record<string, unknown> = {}) => ({ label, type: 'number', min, max, ...extra });
 
 export const TRACK_OPTIONS = [
   { id: 'vocals', label: 'Vocals' },
@@ -46,6 +26,25 @@ export const TRACK_OPTIONS = [
   { id: 'brass', label: 'Brass' },
   { id: 'woodwinds', label: 'Woodwinds' },
 ];
+
+export const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
+
+export const SEPARATED_STEMS = ['vocals', 'drums', 'bass', 'other'] as const;
+
+export const STATIC_GENRE_COVERS: Record<string, string> = {
+  'acid-techno': '/genres/acid-techno.jpeg',
+  'airy-lead-vocals': '/genres/airy-lead-vocals.jpeg',
+  'cinematic-strings': '/genres/cinematic-strings.jpeg',
+  'crisp-acoustic-drums': '/genres/crisp-acoustic-drums.jpeg',
+  'electronic': '/genres/electronic.jpeg',
+  'funky-electric-guitar': '/genres/funky-electric-guitar.jpeg',
+  'lo-fi-tape-saturation': '/genres/lo-fi-tape-saturation.jpeg',
+  'lush-backing-harmonies': '/genres/lush-backing-harmonies.jpeg',
+  'neural-glitch': '/genres/neural-glitch.jpeg',
+  'punchy-808-bass': '/genres/punchy-808-bass.jpeg',
+  'rock': '/genres/rock.jpeg',
+  'warm-analog-synth': '/genres/warm-analog-synth.jpeg',
+};
 
 export const EDIT_PRESETS = [
   { id: 'subtle', mode: 'conservative' as const, strength: 0, label: 'Subtle (0%)', shortLabel: 'Subtle', desc: 'Preserves original melody, timing & structure closely' },
@@ -80,7 +79,7 @@ export const MAX_PRODUCTION_TAGS = 4;
 export const MAX_MOOD_TAGS = 3;
 export const MAX_VOCAL_TAGS = 4;
 
-export const GENRE_CATEGORIES: TagCategory[] = [
+export const GENRE_CATEGORIES: Category[] = [
   {
     id: 'pop',
     label: 'Pop',
@@ -216,7 +215,7 @@ export const GENRE_CATEGORIES: TagCategory[] = [
   },
 ];
 
-export const PRODUCTION_CATEGORIES: TagCategory[] = [
+export const PRODUCTION_CATEGORIES: Category[] = [
   {
     id: 'timbre',
     label: 'Timbre',
@@ -287,7 +286,7 @@ export const PRODUCTION_CATEGORIES: TagCategory[] = [
   },
 ];
 
-export const MOOD_CATEGORIES: TagCategory[] = [
+export const MOOD_CATEGORIES: Category[] = [
   {
     id: 'upbeat',
     label: 'Uplifting',
@@ -404,7 +403,7 @@ export const MOOD_CATEGORIES: TagCategory[] = [
   },
 ];
 
-export const VOCAL_CATEGORIES: TagCategory[] = [
+export const VOCAL_CATEGORIES: Category[] = [
   {
     id: 'voice',
     label: 'Type',
@@ -487,7 +486,7 @@ export const VOCAL_CATEGORIES: TagCategory[] = [
   },
 ];
 
-export const STYLE_CATEGORIES: TagCategory[] = [...GENRE_CATEGORIES, ...PRODUCTION_CATEGORIES];
+export const STYLE_CATEGORIES: Category[] = [...GENRE_CATEGORIES, ...PRODUCTION_CATEGORIES];
 
 export const GENRE_TAGS = GENRE_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
 export const PRODUCTION_TAGS = PRODUCTION_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
@@ -495,164 +494,6 @@ export const STYLE_TAGS = [...GENRE_TAGS, ...PRODUCTION_TAGS];
 export const MOOD_TAGS = MOOD_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
 export const VOCAL_TAGS = VOCAL_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
 export const PROMPT_TAGS = STYLE_TAGS;
-
-export function toTagSlug(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
-}
-
-const PRODUCTION_SLUG_MAP = new Map<string, string>(
-  PRODUCTION_TAGS.map(tag => [toTagSlug(tag), tag]),
-);
-const MOOD_SLUG_MAP = new Map<string, string>(
-  MOOD_TAGS.map(tag => [toTagSlug(tag), tag]),
-);
-const VOCAL_SLUG_MAP = new Map<string, string>(
-  VOCAL_TAGS.map(tag => [toTagSlug(tag), tag]),
-);
-const GENRE_SLUG_MAP = new Map<string, string>(
-  GENRE_TAGS.map(tag => [toTagSlug(tag), tag]),
-);
-
-export const NON_GENRE_SLUGS = new Set<string>([
-  ...PRODUCTION_SLUG_MAP.keys(),
-  ...MOOD_SLUG_MAP.keys(),
-  ...VOCAL_SLUG_MAP.keys(),
-  'alt-mix',
-  'uncategorized',
-  'all',
-]);
-
-export function isNonGenreTag(raw: string): boolean {
-  const slug = toTagSlug(raw);
-  return !slug || NON_GENRE_SLUGS.has(slug);
-}
-
-export interface PartitionedSongTags {
-  genres: string[];
-  production: string[];
-  mood: string[];
-  vocal: string[];
-  allConditioningTags: string[];
-}
-
-export function partitionSongTags(input: {
-  genres?: readonly string[] | null;
-  production?: readonly string[] | null;
-  mood?: readonly string[] | null;
-  vocal?: readonly string[] | null;
-  tags?: readonly string[] | null;
-  instrumental?: boolean;
-}): PartitionedSongTags {
-  const genres: string[] = [];
-  const production: string[] = [];
-  const mood: string[] = [];
-  const vocal: string[] = [];
-
-  const seenGenres = new Set<string>();
-  const seenProduction = new Set<string>();
-  const seenMood = new Set<string>();
-  const seenVocal = new Set<string>();
-
-  const addGenre = (raw: string) => {
-    const trimmed = raw.trim();
-    const slug = toTagSlug(trimmed);
-    if (!slug || seenGenres.has(slug)) return;
-    seenGenres.add(slug);
-    genres.push(GENRE_SLUG_MAP.get(slug) ?? trimmed);
-  };
-
-  const addProduction = (raw: string) => {
-    const trimmed = raw.trim();
-    const slug = toTagSlug(trimmed);
-    if (!slug || seenProduction.has(slug)) return;
-    seenProduction.add(slug);
-    production.push(PRODUCTION_SLUG_MAP.get(slug) ?? trimmed);
-  };
-
-  const addMood = (raw: string) => {
-    const trimmed = raw.trim();
-    const slug = toTagSlug(trimmed);
-    if (!slug || seenMood.has(slug)) return;
-    seenMood.add(slug);
-    mood.push(MOOD_SLUG_MAP.get(slug) ?? trimmed);
-  };
-
-  const addVocal = (raw: string) => {
-    if (input.instrumental) return;
-    const trimmed = raw.trim();
-    const slug = toTagSlug(trimmed);
-    if (!slug || seenVocal.has(slug)) return;
-    seenVocal.add(slug);
-    vocal.push(VOCAL_SLUG_MAP.get(slug) ?? trimmed);
-  };
-
-  const classifyAndAdd = (raw: unknown, preferredCategory?: 'genres' | 'production' | 'mood' | 'vocal') => {
-    if (typeof raw !== 'string') return;
-    const trimmed = raw.trim();
-    const slug = toTagSlug(trimmed);
-    if (!slug || slug === 'alt-mix' || slug === 'uncategorized' || slug === 'all') return;
-
-    if (PRODUCTION_SLUG_MAP.has(slug)) {
-      addProduction(trimmed);
-      return;
-    }
-    if (MOOD_SLUG_MAP.has(slug)) {
-      addMood(trimmed);
-      return;
-    }
-    if (VOCAL_SLUG_MAP.has(slug)) {
-      addVocal(trimmed);
-      return;
-    }
-    if (GENRE_SLUG_MAP.has(slug)) {
-      addGenre(trimmed);
-      return;
-    }
-
-    if (preferredCategory === 'production') {
-      addProduction(trimmed);
-    } else if (preferredCategory === 'mood') {
-      addMood(trimmed);
-    } else if (preferredCategory === 'vocal') {
-      addVocal(trimmed);
-    } else {
-      addGenre(trimmed);
-    }
-  };
-
-  if (Array.isArray(input.genres)) {
-    for (const item of input.genres) classifyAndAdd(item, 'genres');
-  }
-  if (Array.isArray(input.production)) {
-    for (const item of input.production) classifyAndAdd(item, 'production');
-  }
-  if (Array.isArray(input.mood)) {
-    for (const item of input.mood) classifyAndAdd(item, 'mood');
-  }
-  if (!input.instrumental && Array.isArray(input.vocal)) {
-    for (const item of input.vocal) classifyAndAdd(item, 'vocal');
-  }
-  if (Array.isArray(input.tags)) {
-    for (const item of input.tags) classifyAndAdd(item);
-  }
-
-  const allConditioningTags: string[] = [];
-  const seenAll = new Set<string>();
-  for (const list of [genres, production, mood, vocal]) {
-    for (const tag of list) {
-      const slug = toTagSlug(tag);
-      if (!slug || seenAll.has(slug)) continue;
-      seenAll.add(slug);
-      allConditioningTags.push(tag);
-    }
-  }
-
-  return { genres, production, mood, vocal, allConditioningTags };
-}
 
 export const ROOT_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
 
@@ -691,127 +532,3 @@ export const SCULPT_MODES = [
   { id: 'peak', label: 'Peak Sculpt', axis: 'Y', description: 'Pull up/down to sculpt regional extremes, transient crest, and harmonic drive.' },
   { id: 'design', label: 'Wave Design', axis: 'X', description: 'Pull left/right to warp local tempo progression and RMS sustain texture.' },
 ];
-
-export function musicOptions(source: Record<string, any>) {
-  if (!Array.isArray(source.models) || !Array.isArray(source.languages) || !Array.isArray(source.keys)) throw new Error('Invalid music options');
-  const available = source.models.filter((model: any) => typeof model?.name === 'string' && /^acestep-v15-xl-(turbo|sft|base)$/.test(model.name) && Array.isArray(model.supported_task_types));
-  const BASE_FIRST_ORDER: Record<string, number> = { base: 0, sft: 1, turbo: 2 };
-  const REMIX_ORDER: Record<string, number> = { sft: 0, base: 1, turbo: 2 };
-  const supported = (workerTask: string, order: Record<string, number> = BASE_FIRST_ORDER) =>
-    available
-      .filter((model: any) => model.supported_task_types.includes(workerTask))
-      .map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)
-      .sort((a: string, b: string) => (order[a] ?? 99) - (order[b] ?? 99));
-  const generation = supported('text2music', REMIX_ORDER).filter((id: string) => id !== 'base');
-  if (!generation.length || source.languages.some((language: unknown) => typeof language !== 'string') || source.keys.some((key: unknown) => typeof key !== 'string')) throw new Error('Music options are unavailable');
-  const languages = new Intl.DisplayNames(['en'], { type: 'language' });
-  const workerTaskFor = (task: string) => (task === 'edit' || task === 'extend' ? 'repaint' : task === 'remix' ? 'cover' : task);
-  const taskModes = Object.fromEntries(
-    Object.keys(tasks).map(task => [
-      task,
-      supported(workerTaskFor(task), task === 'remix' ? REMIX_ORDER : BASE_FIRST_ORDER),
-    ]),
-  );
-  const orderedEditModes = Array.from(new Set(available.map((model: any) => model.name.split('-').at(-1) as keyof typeof modes)))
-    .sort((a, b) => (BASE_FIRST_ORDER[a] ?? 99) - (BASE_FIRST_ORDER[b] ?? 99))
-    .map(id => modes[id]);
-  return {
-    generation: {
-      variations: 2,
-      modes: Object.values(modes)
-        .filter(mode => generation.some(id => id === mode.id))
-        .map(mode => (mode.id === 'turbo'
-          ? { id: mode.id, label: 'FAST (5 CR)', description: 'Rapid synthesis for fast sketching and iteration.' }
-          : { id: mode.id, label: 'MASTER (10 CR)', description: 'Full-fidelity studio synthesis.' })),
-      languages: source.languages.filter((id: string) => id !== 'unknown').map((id: string) => ({ id, label: languages.of(id) })),
-      duration: { min: 5, max: 300 },
-      genres: GENRE_CATEGORIES,
-      production: PRODUCTION_CATEGORIES,
-      moods: MOOD_CATEGORIES,
-      vocals: VOCAL_CATEGORIES,
-      styles: STYLE_CATEGORIES,
-      tags: STYLE_TAGS,
-      moodTags: MOOD_TAGS,
-      vocalTags: VOCAL_TAGS,
-      roots: ROOT_NOTES,
-      scales: SCALE_MODES,
-      timeSignatures: TIME_SIGNATURES,
-      tempoPresets: TEMPO_PRESETS,
-      durationPresets: DURATION_PRESETS,
-      parameters: {
-        bpm: number('Tempo', 30, 300, { step: 1 }),
-        timeSignature: { label: 'Meter', type: 'select', options: TIME_SIGNATURES },
-        keyScale: { label: 'Key', type: 'select', options: source.keys.map((id: string) => ({ id, label: id })) },
-        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05 }),
-      },
-    },
-    editing: {
-      modes: orderedEditModes,
-      tasks: Object.values(tasks).filter(task => task.id === 'extract' || taskModes[task.id].length).map(task => ({ ...task, modes: taskModes[task.id] })),
-      editModes: [{ id: 'conservative', label: 'Conservative' }, { id: 'balanced', label: 'Balanced' }, { id: 'aggressive', label: 'Aggressive' }],
-      stems: ['all', 'vocals', 'drums', 'bass', 'other', 'instrumental'].map(id => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
-      tracks: TRACK_OPTIONS,
-      editPresets: EDIT_PRESETS,
-      remixPresets: REMIX_PRESETS,
-      remixModes: REMIX_MODES,
-      completePresets: COMPLETE_PRESETS,
-      promptTags: PROMPT_TAGS,
-      sculptModes: SCULPT_MODES,
-      duration: { min: 5, max: 300 },
-      parameters: {
-        remixStrength: number('Source preservation', 0.05, 1, { step: 0.05, tasks: ['remix'] }),
-        remixMode: { label: 'Remix mode', type: 'select', tasks: ['remix'], options: REMIX_MODES },
-        editCrossfadeSec: number('Transition length (seconds)', 0.02, 0.50, { step: 0.01, tasks: ['edit', 'extend'] }),
-        bpm: number('Tempo', 30, 300, { step: 1, tasks: ['edit', 'extend', 'lego', 'complete', 'remix'] }),
-        keyScale: { label: 'Key', type: 'select', tasks: ['edit', 'extend', 'lego', 'complete', 'remix'], options: source.keys.map((id: string) => ({ id, label: id })) },
-        timeSignature: { label: 'Meter', type: 'select', tasks: ['edit', 'extend', 'lego', 'complete', 'remix'], options: TIME_SIGNATURES },
-        voiceMode: {
-          label: 'Voice mode',
-          type: 'select',
-          tasks: ['edit', 'extend', 'remix', 'lego'],
-          options: [
-            { id: 'trained', label: 'Trained' },
-            { id: 'reference', label: 'Reference' },
-          ],
-        },
-        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05, tasks: ['edit', 'extend', 'remix', 'lego'] }),
-        refAudioUrl: { label: 'Reference audio', type: 'text', tasks: ['edit', 'extend', 'remix'] },
-        trackName: {
-          label: 'Instrument',
-          type: 'select',
-          tasks: ['lego', 'extract'],
-          options: TRACK_OPTIONS,
-        },
-        trackClasses: {
-          label: 'Instrument groups',
-          type: 'multiselect',
-          tasks: ['complete'],
-          options: TRACK_OPTIONS,
-        },
-      },
-    },
-    checks: {
-      enabled: isChecksConfigured(),
-      scopes: [
-        {
-          id: 'audio' as const,
-          label: 'AUDIO & MELODY',
-          credits: Math.round(Number(PRICING.check.amountWei) / 10_000),
-          atomics: PRICING.check.amountWei,
-          description: 'Check audio and melody against commercial releases.',
-        },
-      ],
-      thresholds: { ...THRESHOLDS },
-    },
-  };
-}
-
-export const optionsRouter: FastifyPluginAsync = async app => {
-  app.get('/options', async (request, reply) => {
-    try {
-      reply.header('Cache-Control', 'no-store');
-      return musicOptions(await client.options());
-    }
-    catch (error) { request.log.error(error); return reply.code(503).send({ error: 'Music options are unavailable' }); }
-  });
-};

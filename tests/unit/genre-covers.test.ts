@@ -6,7 +6,7 @@ const mocks = vi.hoisted(() => ({
     insert: vi.fn(),
     update: vi.fn(),
   },
-  cacheDel: vi.fn().mockResolvedValue(undefined),
+  invalidateMarketSongCache: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('../../databases/client.js', () => ({
@@ -14,22 +14,22 @@ vi.mock('../../databases/client.js', () => ({
 }));
 
 vi.mock('../../databases/cache.js', () => ({
-  cacheDel: mocks.cacheDel,
+  invalidateMarketSongCache: mocks.invalidateMarketSongCache,
 }));
 
 import {
   ensureGenreCovers,
   extractGenreLabels,
   normalizeGenreSlug,
-  STATIC_GENRE_COVERS,
   __resetGenreCoverMemoryForTests,
 } from '../../databases/genres.js';
-import { partitionSongTags } from '../../options.js';
+import { STATIC_GENRE_COVERS } from '../../options/catalog.js';
+import { partitionSongTags } from '../../options/tags.js';
 
 describe('Genre Cover Art Pipeline', () => {
   beforeEach(() => {
     __resetGenreCoverMemoryForTests();
-    mocks.cacheDel.mockClear();
+    mocks.invalidateMarketSongCache.mockClear();
     mocks.songDb.select.mockReset().mockReturnValue({
       from: () => ({
         where: vi.fn().mockResolvedValue([]),
@@ -109,7 +109,7 @@ describe('Genre Cover Art Pipeline', () => {
       imageUrl: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/covers/dark-synthwave.png',
       status: 'ready',
     });
-    expect(mocks.cacheDel).toHaveBeenCalled();
+    expect(mocks.invalidateMarketSongCache).toHaveBeenCalled();
   });
 
   it('partitions mixed legacy tags into genres, production, mood, and vocal on the backend', () => {

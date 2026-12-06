@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { musicOptions } from '../../options.js';
+import { musicOptions } from '../../options/router.js';
 
 const workerOptions = {
   models: [
