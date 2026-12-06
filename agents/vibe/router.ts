@@ -187,10 +187,17 @@ export async function vibeRouter(fastify: FastifyInstance) {
       prompt?: string;
     };
   }>('/vision', async (request, reply) => {
-    try { readUser(request); } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
+    let user: string;
+    try {
+      user = readUser(request);
+      await enforceVibeRateLimit('vision', user, 20);
+    } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
     const image = request.body?.image?.trim();
     if (!image) {
       return reply.code(400).send({ error: 'image is required' });
+    }
+    if (image.length > 15 * 1024 * 1024) {
+      return reply.code(413).send({ error: 'image payload exceeds 15 MB limit' });
     }
     try {
       const prompt = await translateImageToSongPrompt({
