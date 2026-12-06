@@ -505,17 +505,24 @@ export async function resolveSession(request: FastifyRequest): Promise<Session |
     if (fromCookie) return fromCookie;
   }
 
-  // 2. Bearer session token (localhost dev & cross-origin fallback)
+  // 2. Explicit x-session-token header
+  const sessionHeader = request.headers['x-session-token'];
+  if (typeof sessionHeader === 'string' && sessionHeader.trim().length > 0) {
+    const fromHeader = await resolveFromSignedToken(sessionHeader.trim(), 'bearer');
+    if (fromHeader) return fromHeader;
+  }
+
+  // 3. Bearer session token (localhost dev & cross-origin fallback)
   const authHeader = request.headers.authorization;
   if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
     const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (bearer) {
+    if (bearer && !bearer.startsWith('compose-')) {
       const fromBearer = await resolveFromSignedToken(bearer, 'bearer');
       if (fromBearer) return fromBearer;
     }
   }
 
-  // 3. Direct Thirdweb embedded wallet token
+  // 4. Direct Thirdweb embedded wallet token
   const walletToken = request.headers['x-wallet-auth-token'];
   if (typeof walletToken === 'string' && walletToken.trim().length > 0) {
     const reqAddr = typeof request.headers['x-session-user-address'] === 'string'
