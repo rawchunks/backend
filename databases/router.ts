@@ -348,7 +348,7 @@ export const databaseRouter: FastifyPluginAsync = async app => {
   const requireSongReader = async (request: FastifyRequest, id: string) => {
     const song = await getSongById(id);
     if (!song) throw new RequestError('Song not found', 404);
-    if (!song.public) await readSong(request, id);
+    if (!isPublicInMode(song)) await readSong(request, id);
     return song;
   };
   app.put('/user', async (request, reply) => {
