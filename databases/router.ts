@@ -991,7 +991,14 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     try {
       const { creator, limit, offset } = request.query as { creator?: string; limit?: string; offset?: string };
       if (creator) {
-        return reply.send(await getPlaylistsByCreator(creator));
+        const all = await getPlaylistsByCreator(creator);
+        const viewerIsOwner = await isAuthenticatedOwner(request, creator);
+        if (viewerIsOwner) {
+          reply.header('Vary', OWNER_VARY_HEADER);
+          reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+          return reply.send(all);
+        }
+        return reply.send(all.filter(p => p.public));
       }
       reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       return reply.send(await getPublicPlaylists(limit ? Number(limit) : 50, offset ? Number(offset) : 0));
@@ -1005,7 +1012,14 @@ export const databaseRouter: FastifyPluginAsync = async app => {
       const { id } = request.params as { id: string };
       const result = await getPlaylistWithSongs(id);
       if (!result.playlist) return reply.status(404).send({ error: 'Playlist not found' });
-      return reply.send({ ...result.playlist, songs: await projectSongs(result.songs) });
+      const viewerIsOwner = await isAuthenticatedOwner(request, result.playlist.creator);
+      if (!result.playlist.public && !viewerIsOwner) {
+        return reply.status(404).send({ error: 'Playlist not found' });
+      }
+      const visibleSongs = viewerIsOwner ? result.songs : result.songs.filter(s => isPublicInMode(s));
+      reply.header('Vary', OWNER_VARY_HEADER);
+      if (viewerIsOwner) reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+      return reply.send({ ...result.playlist, songs: await projectSongs(visibleSongs) });
     } catch (error) {
       return failure(request, reply, error, 'Failed to retrieve playlist');
     }
