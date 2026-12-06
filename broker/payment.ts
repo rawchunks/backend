@@ -389,7 +389,8 @@ export interface PaymentSettlementResult {
 export type TaskPaymentSpec =
   | { kind: 'generate'; taskId: string; songId: string }
   | { kind: 'edit'; taskId: string; params: Record<string, unknown> }
-  | { kind: 'voice'; taskId: string };
+  | { kind: 'voice'; taskId: string }
+  | { kind: 'check'; taskId: string };
 
 interface PendingSettlement {
   kind: 'settlement';
@@ -1185,6 +1186,12 @@ export async function recoverPayments() {
             if (!voice) terminal = 'error';
             else if (voice.status === 'saved' || voice.status === 'ready') terminal = 'ready';
             else if (voice.status === 'error') terminal = 'error';
+          } else if (peek.task.kind === 'check') {
+            const { checksService } = await import('../checks/service.js');
+            const check = await checksService.reconcileCheck(peek.task.taskId);
+            if (!check) terminal = 'error';
+            else if (check.status === 'ready') terminal = 'ready';
+            else if (check.status === 'error') terminal = 'error';
           }
         } catch (err: any) {
           if (err?.statusCode === 404 && Date.now() - peek.createdAt > 15 * 60_000) {
