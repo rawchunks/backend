@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { getWalletPair, getWalletPairByAddressOrNickname, getWalletPairsByAddresses, putWalletPair, getUserConsent, putUserConsent, getUserGuides, putUserGuides, parseAddress, updateProfile, getFollowedCreators, getCreatorFollowStats, toggleCreatorFollow } from './users.js';
+import { getWalletPair, getWalletPairByAddressOrNickname, getWalletPairsByAddresses, putWalletPair, getUserConsent, putUserConsent, getUserGuides, putUserGuides, parseAddress, updateProfile, getFollowedCreators, getCreatorFollowStats, toggleCreatorFollow, resolveIdentityAddresses } from './users.js';
 import { listSongsByCreator, listAllSongs, getFullSongProject, updateSong, deleteSong, getSongById, createSong, copySong, queryPublicSongs, getMarketFolds, incrementSongPlay, getSongComments, addSongComment, deleteSongComment, getUserLikedSongIds, toggleSongLike, isPublicInMode, projectSongs, type MarketFoldsResponse } from './songs.js';
 import type { NewSong } from './schema/songs.js';
 import * as songsModule from './songs.js';
@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { listStemsBySong } from './stems.js';
 import { listTakesBySong, deleteTake } from './takes.js';
 import { RequestError, readUser, readSong, readTake, checkUser, checkUserOrPair } from './users.js';
-import { requireSessionPayment, extractSessionToken, parseComposeToken, PaymentError, settleStreamCheckpoint, getNetworkMode, type SessionPaymentConfig } from '../broker/payment.js';
+import { requireSessionPayment, extractSessionToken, parseComposeToken, verifyComposeToken, PaymentError, settleStreamCheckpoint, getNetworkMode, type SessionPaymentConfig } from '../broker/payment.js';
 import { waitForInFlightAudio } from '../storage/r2.js';
 import {
   createAlbum,
@@ -36,7 +36,8 @@ import {
   deletePlaylist,
 } from './playlists.js';
 import { ensureGenreCovers } from './genres.js';
-import { getCreatorEarnings, recordSongEarning } from './earnings.js';
+import { getCreatorEarnings, recordSongEarning, verifyOnChainRemixLicense } from './earnings.js';
+import { readSignedSessionToken } from '../blog/session.js';
 
 const text = z.string().refine(value => value.trim().length > 0, 'Value must not be empty');
 const address = text.refine(value => { try { parseAddress(value); return true; } catch { return false; } }, 'Invalid wallet address');
@@ -201,9 +202,8 @@ async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress: strin
   }
   const token = extractSessionToken(request);
   if (token) {
-    const payload = parseComposeToken(token);
-    const now = Math.floor(Date.now() / 1000);
-    if (payload?.sub && (!payload.exp || payload.exp >= now)) {
+    const payload = await verifyComposeToken(token);
+    if (payload?.sub) {
       try {
         const parsedSub = parseAddress(payload.sub).value;
         await checkUserOrPair(parsedSub, ownerAddress);
@@ -214,6 +214,15 @@ async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress: strin
         }
         throw error;
       }
+    }
+  }
+  const signedSession = readSignedSessionToken(request);
+  if (signedSession?.sub) {
+    try {
+      await checkUserOrPair(parseAddress(signedSession.sub).value, ownerAddress);
+      return true;
+    } catch {
+      return false;
     }
   }
   return false;
