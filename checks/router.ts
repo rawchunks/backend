@@ -114,4 +114,57 @@ export const checksRouter: FastifyPluginAsync = async (app) => {
       return sendError(reply, err, 'Failed to retrieve check');
     }
   });
+
+  // Start or deduplicate an originality check (0 CR when cached or already in-flight)
+  app.post(
+    '/',
+    {
+      preHandler: [
+        async (req, reply) => {
+          try {
+            const parsed = createSchema.parse(req.body ?? {});
+            const { song, userAddress } = await requireOwnedSong(req, parsed.songId);
+            if (!isChecksConfigured()) {
+              return reply.status(503).send({ error: 'Audio originality checking is not configured' });
+            }
+            const prep = await checksService.prepareCheck(song, userAddress, {
+              scope: parsed.scope ?? 'audio',
+              sourceUrl: parsed.sourceUrl,
+            });
+            (req as any).checkPrep = prep;
+          } catch (err) {
+            return sendError(reply, err, 'Failed to prepare check');
+          }
+        },
+        requireSessionPayment(async (req) => {
+          const prep = (req as any).checkPrep as Prepared | undefined;
+          if (!prep || prep.existing) return null;
+          return PRICING.check;
+        }),
+      ],
+    },
+    async (req, reply) => {
+      try {
+        const prep = (req as any).checkPrep as Prepared | undefined;
+        if (!prep) return reply.status(400).send({ error: 'Invalid check request' });
+
+        if (prep.existing) {
+          if (prep.existing.status === 'ready') {
+            return reply.status(200).send({ check: prep.existing, cached: true });
+          }
+          return reply.status(202).send({ check: prep.existing, cached: false, active: true });
+        }
+
+        deferPayment(req);
+        const result = await checksService.startCheck(prep, req);
+        if (result.cached) {
+          return reply.status(200).send({ check: result.check, cached: true });
+        }
+        return reply.status(202).send({ check: result.check, cached: false, active: true });
+      } catch (err) {
+        req.log.error(err, '[Checks] Failed to start check');
+        return sendError(reply, err, 'Failed to start check');
+      }
+    },
+  );
 };
