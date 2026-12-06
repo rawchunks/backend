@@ -475,7 +475,9 @@ async function readSolanaSongState(rpcUrl: string, chainSongId: string): Promise
     const payload = (await res.json()) as {
       result?: { value?: { data?: [string, string]; owner?: string } | null };
     };
-    const base64Data = payload?.result?.value?.data?.[0];
+    const value = payload?.result?.value;
+    if (!value || value.owner !== rawProgramId) return null;
+    const base64Data = value.data?.[0];
     if (!base64Data) return null;
     const raw = Buffer.from(base64Data, 'base64');
     if (raw.byteLength < 80 || raw[0] !== 2) return null;
