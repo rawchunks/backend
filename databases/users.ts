@@ -925,17 +925,45 @@ export function parseSessionAddressHeader(request: FastifyRequest): string {
 }
 
 export function readUser(request: FastifyRequest): string {
+  const req = request as FastifyRequest & { verifiedSession?: SessionPayload };
+  const verified = req.verifiedSession ?? readSignedSessionToken(request);
   const value = request.headers['x-session-user-address'];
-  if (value === undefined) throw new RequestError('userAddress header is required');
+
+  if (value === undefined) {
+    if (verified?.sub) {
+      return parseAddress(verified.sub).value;
+    }
+    throw new RequestError('Verified session authentication is required', 401);
+  }
   if (typeof value !== 'string') throw new RequestError('Invalid userAddress header');
   let parsed: string;
   try { parsed = parseAddress(value).value; }
   catch { throw new RequestError('Invalid userAddress header'); }
+
   const walletToken = request.headers['x-wallet-auth-token'];
   if (typeof walletToken === 'string' && walletToken.length > 0 && !verifyCachedTokenAddress(walletToken, parsed)) {
     throw new RequestError('userAddress does not belong to authenticated wallet', 403);
   }
-  return parsed;
+
+  if (verified?.sub) {
+    const allowed = [verified.sub, verified.evm, verified.svm]
+      .filter((a): a is string => typeof a === 'string' && a.length > 0)
+      .map((a) => (a.startsWith('0x') ? a.toLowerCase() : a));
+    if (!allowed.includes(parsed)) {
+      throw new RequestError('userAddress does not belong to authenticated session', 403);
+    }
+    return parsed;
+  }
+
+  const hasVerifiedWalletToken =
+    typeof walletToken === 'string' &&
+    walletToken.length > 0 &&
+    Boolean(getCachedTokenIdentity(walletToken, parsed));
+  if (hasVerifiedWalletToken) {
+    return parsed;
+  }
+
+  throw new RequestError('Verified session authentication is required', 401);
 }
 
 export function checkUser(userAddress: string, raw: string): void {
