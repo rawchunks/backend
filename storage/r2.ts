@@ -1,5 +1,6 @@
 import * as dotenv from 'dotenv';
 import { resolve } from 'path';
+import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
@@ -123,15 +124,50 @@ export function parseR2Url(source: string): { bucket: R2Bucket; key: string } | 
   objectKey(`/${key}`);
   return { bucket, key };
 }
-function isPrivateHost(host: string): boolean {
-  const plain = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
-  if (plain === 'localhost' || plain.endsWith('.localhost') || plain.endsWith('.local') || plain.endsWith('.internal') || plain.endsWith('.svc') || plain.endsWith('.cluster.local')) return true;
+function isPrivateIp(raw: string): boolean {
+  const plain = raw.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
   if (isIP(plain) === 4) {
     const [a, b] = plain.split('.').map(Number);
     return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
   }
-  if (isIP(plain) === 6) return plain === '::' || plain === '::1' || /^(fc|fd|fe[89ab])/.test(plain) || plain.startsWith('::ffff:');
+  if (isIP(plain) === 6) {
+    if (plain === '::' || plain === '::1' || /^(fc|fd|fe[89ab])/.test(plain)) return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(plain);
+    if (mapped) return isPrivateIp(mapped[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(plain);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      return isPrivateIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+    }
+    if (plain.startsWith('::ffff:')) return true;
+  }
   return false;
+}
+function isPrivateHost(host: string): boolean {
+  const plain = host.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+  if (!plain || plain === 'localhost' || plain.endsWith('.localhost') || plain.endsWith('.local') || plain.endsWith('.internal') || plain.endsWith('.svc') || plain.endsWith('.cluster.local')) return true;
+  if (isIP(plain) !== 0) return isPrivateIp(plain);
+  return false;
+}
+export async function assertPublicUrl(rawUrl: string): Promise<URL> {
+  let parsed: URL;
+  try { parsed = new URL(rawUrl); } catch { throw Object.assign(new Error('Invalid URL'), { statusCode: 400 }); }
+  if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || isPrivateHost(parsed.hostname)) {
+    throw Object.assign(new Error('URL host is not permitted'), { statusCode: 400 });
+  }
+  if (isIP(parsed.hostname.replace(/^\[|\]$/g, '')) === 0 && !process.env.VITEST) {
+    let records: Array<{ address: string }>;
+    try {
+      records = await lookup(parsed.hostname, { all: true, verbatim: true });
+    } catch {
+      throw Object.assign(new Error('Unable to resolve URL host'), { statusCode: 400 });
+    }
+    if (!records.length || records.some(r => isPrivateIp(r.address))) {
+      throw Object.assign(new Error('URL resolves to a private or non-routable address'), { statusCode: 403 });
+    }
+  }
+  return parsed;
 }
 function allowedWorkerOrigins(): Set<string> {
   const origins = new Set<string>();
