@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { normalizeUrlSlug, shortAddress } from '../databases/address.js';
 import { userSql } from '../databases/client.js';
+import { RequestError } from '../databases/error.js';
 import {
   getWalletPairByAddressOrNickname,
-  normalizeUrlSlug,
-  RequestError,
   type SocialLinkRecord,
   type WalletPair,
 } from '../databases/users.js';
@@ -53,11 +53,11 @@ export interface Topic {
   count: number;
 }
 
-export interface AuthorSummary extends Author {
+export interface Summary extends Author {
   postCount: number;
 }
 
-export interface DraftInput {
+export interface Draft {
   slug?: string;
   title: string;
   description: string;
@@ -122,6 +122,18 @@ export function cleanTags(raw?: string[]): string[] {
   return out;
 }
 
+function cleanFaqs(raw?: unknown): Faq[] {
+  if (!Array.isArray(raw)) return [];
+  const out: Faq[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const q = typeof (item as any).q === 'string' ? (item as any).q.trim() : '';
+    const a = typeof (item as any).a === 'string' ? (item as any).a.trim() : '';
+    if (q && a) out.push({ q, a });
+  }
+  return out;
+}
+
 export function readingMinutes(body = ''): number {
   const words = body
     .replace(/```[\s\S]*?```/g, ' ')
@@ -130,13 +142,6 @@ export function readingMinutes(body = ''): number {
     .split(/\s+/)
     .filter(Boolean).length;
   return Math.max(1, Math.ceil(words / 220));
-}
-
-function shortAddress(address: string): string {
-  const clean = address.trim();
-  if (clean.startsWith('0x') && clean.length >= 12) return `${clean.slice(0, 6)}…${clean.slice(-4)}`;
-  if (clean.length >= 12) return `${clean.slice(0, 4)}…${clean.slice(-4)}`;
-  return clean || 'Rawchunks';
 }
 
 function sanitizeNickname(nickname?: string | null, address?: string | null): string | null {
@@ -148,48 +153,60 @@ function sanitizeNickname(nickname?: string | null, address?: string | null): st
   return n;
 }
 
-export function authorFromPair(pair: WalletPair | null, fallbackAddress: string): Author {
-  const address = pair?.evmAddress || pair?.svmAddress || fallbackAddress;
-  const cleanName = sanitizeNickname(pair?.nickname, address);
+function buildAuthor(fields: {
+  evm?: string | null;
+  svm?: string | null;
+  fallback?: string | null;
+  nickname?: string | null;
+  avatar?: string | null;
+  bio?: string | null;
+  banner?: string | null;
+  socials?: unknown;
+}): Author {
+  const address = fields.evm || fields.svm || fields.fallback || '';
+  const cleanName = sanitizeNickname(fields.nickname, address);
   const handle = cleanName ? normalizeUrlSlug(cleanName) : address;
   return {
     address,
     handle,
-    name: cleanName || shortAddress(address),
-    avatar: pair?.avatar ?? null,
-    bio: pair?.bio ?? null,
-    banner: pair?.banner ?? null,
-    socials: Array.isArray(pair?.socials) ? pair!.socials : [],
+    name: cleanName || shortAddress(address, 'Rawchunks'),
+    avatar: fields.avatar ?? null,
+    bio: fields.bio ?? null,
+    banner: fields.banner ?? null,
+    socials: Array.isArray(fields.socials) ? (fields.socials as SocialLinkRecord[]) : [],
     url: `${APP_ORIGIN}/${encodeURIComponent(handle)}`,
   };
 }
 
+export function authorFromPair(pair: WalletPair | null, fallbackAddress: string): Author {
+  return buildAuthor({
+    evm: pair?.evmAddress,
+    svm: pair?.svmAddress,
+    fallback: fallbackAddress,
+    nickname: pair?.nickname,
+    avatar: pair?.avatar,
+    bio: pair?.bio,
+    banner: pair?.banner,
+    socials: pair?.socials,
+  });
+}
+
 function authorFromJoinedRow(row: any): Author {
-  const address = row.author_evm || row.author_svm || row.author_address || '';
-  const cleanName = sanitizeNickname(row.author_nickname, address);
-  const handle = cleanName ? normalizeUrlSlug(cleanName) : address;
-  const socials = Array.isArray(row.author_socials) ? (row.author_socials as SocialLinkRecord[]) : [];
-  return {
-    address,
-    handle,
-    name: cleanName || shortAddress(address),
-    avatar: row.author_avatar ?? null,
-    bio: row.author_bio ?? null,
-    banner: row.author_banner ?? null,
-    socials,
-    url: `${APP_ORIGIN}/${encodeURIComponent(handle)}`,
-  };
+  return buildAuthor({
+    evm: row.author_evm,
+    svm: row.author_svm,
+    fallback: row.author_address,
+    nickname: row.author_nickname,
+    avatar: row.author_avatar,
+    bio: row.author_bio,
+    banner: row.author_banner,
+    socials: row.author_socials,
+  });
 }
 
 function postFromRow(row: any): Post {
   const tags = Array.isArray(row.tags)
     ? row.tags.filter((t: unknown): t is string => typeof t === 'string' && t.trim().length > 0)
-    : [];
-  const faqs = Array.isArray(row.faqs)
-    ? row.faqs.filter(
-        (f: any): f is Faq =>
-          Boolean(f && typeof f === 'object' && typeof f.q === 'string' && typeof f.a === 'string' && f.q.trim() && f.a.trim()),
-      )
     : [];
   const body = typeof row.body === 'string' ? row.body : '';
   return {
@@ -204,7 +221,7 @@ function postFromRow(row: any): Post {
     tags,
     featured: Boolean(row.featured),
     track: row.track ?? null,
-    faqs,
+    faqs: cleanFaqs(row.faqs),
     canonical: row.canonical ?? null,
     status: row.status === 'published' ? 'published' : 'draft',
     readingMinutes: readingMinutes(body),
@@ -216,38 +233,51 @@ function postFromRow(row: any): Post {
   };
 }
 
-let tableEnsured: Promise<void> | null = null;
-async function ensureBlogTable(): Promise<void> {
-  if (typeof userSql !== 'function') return;
-  if (!tableEnsured) {
-    tableEnsured = userSql`
-      CREATE TABLE IF NOT EXISTS public.blog_posts (
-        id TEXT PRIMARY KEY,
-        slug TEXT UNIQUE NOT NULL,
-        title TEXT NOT NULL,
-        description TEXT NOT NULL,
-        tldr TEXT DEFAULT '' NOT NULL,
-        body TEXT DEFAULT '' NOT NULL,
-        cover TEXT,
-        cover_alt TEXT,
-        tags JSONB DEFAULT '[]'::jsonb NOT NULL,
-        featured BOOLEAN DEFAULT FALSE NOT NULL,
-        track TEXT,
-        faqs JSONB DEFAULT '[]'::jsonb NOT NULL,
-        canonical TEXT,
-        status TEXT DEFAULT 'draft' NOT NULL CHECK (status IN ('draft', 'published')),
-        author_address TEXT NOT NULL,
-        published_at TIMESTAMPTZ,
-        updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-        created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+async function selectPosts(opts: {
+  publishedOnly?: boolean;
+  slug?: string | null;
+  idOrSlug?: string | null;
+  authorAddresses?: string[] | null;
+  order?: 'published' | 'archive' | 'admin';
+  limit?: number | null;
+}): Promise<Post[]> {
+  const publishedOnly = Boolean(opts.publishedOnly);
+  const slug = opts.slug ?? null;
+  const idOrSlug = opts.idOrSlug ?? null;
+  const authorAddresses = opts.authorAddresses ?? null;
+  const authorLower = authorAddresses ? authorAddresses.map((a) => a.toLowerCase()) : [];
+  const order = opts.order ?? 'admin';
+  const limit = opts.limit ?? 10000;
+
+  const rows = await userSql`
+    SELECT
+      p.*,
+      w.evm_address AS author_evm,
+      w.svm_address AS author_svm,
+      w.nickname AS author_nickname,
+      w.avatar AS author_avatar,
+      w.bio AS author_bio,
+      w.banner AS author_banner,
+      w.socials AS author_socials
+    FROM public.blog_posts p
+    LEFT JOIN public.wallet_pairs w
+      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
+      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
+    WHERE (${!publishedOnly} OR p.status = 'published')
+      AND (${slug === null} OR p.slug = ${slug})
+      AND (${idOrSlug === null} OR p.id = ${idOrSlug} OR p.slug = ${idOrSlug})
+      AND (
+        ${authorAddresses === null}
+        OR LOWER(p.author_address) = ANY(${authorLower}::text[])
+        OR p.author_address = ANY(${authorAddresses ?? []}::text[])
       )
-    `
-      .then(() => undefined)
-      .catch(() => {
-        tableEnsured = null;
-      });
-  }
-  await tableEnsured;
+    ORDER BY
+      CASE WHEN ${order === 'published'} THEN p.featured ELSE FALSE END DESC,
+      CASE WHEN ${order === 'admin'} THEN p.updated_at ELSE COALESCE(p.published_at, p.created_at) END DESC,
+      p.created_at DESC
+    LIMIT ${limit}
+  `;
+  return rows.map(postFromRow);
 }
 
 export function validateSlug(raw: string): string {
@@ -275,8 +305,8 @@ export function aggregateTopics(posts: Post[]): Topic[] {
   return [...map.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 }
 
-export function aggregateAuthors(posts: Post[]): AuthorSummary[] {
-  const map = new Map<string, AuthorSummary>();
+export function aggregateAuthors(posts: Post[]): Summary[] {
+  const map = new Map<string, Summary>();
   for (const post of posts) {
     const key = post.author.handle.toLowerCase();
     const existing = map.get(key);
@@ -291,27 +321,8 @@ export async function listPublishedPosts(filters?: {
   author?: string;
   q?: string;
   sort?: 'latest' | 'oldest' | 'quick';
-}): Promise<{ posts: Post[]; tags: Topic[]; authors: AuthorSummary[] }> {
-  await ensureBlogTable();
-  const rows = await userSql`
-    SELECT
-      p.*,
-      w.evm_address AS author_evm,
-      w.svm_address AS author_svm,
-      w.nickname AS author_nickname,
-      w.avatar AS author_avatar,
-      w.bio AS author_bio,
-      w.banner AS author_banner,
-      w.socials AS author_socials
-    FROM public.blog_posts p
-    LEFT JOIN public.wallet_pairs w
-      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
-      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE p.status = 'published'
-    ORDER BY p.featured DESC, COALESCE(p.published_at, p.created_at) DESC
-  `;
-
-  const allPublished = rows.map(postFromRow);
+}): Promise<{ posts: Post[]; tags: Topic[]; authors: Summary[] }> {
+  const allPublished = await selectPosts({ publishedOnly: true, order: 'published' });
   const tags = aggregateTopics(allPublished);
   const authors = aggregateAuthors(allPublished);
 
@@ -360,99 +371,30 @@ export async function listPublishedPosts(filters?: {
 }
 
 export async function getPublishedPost(slug: string): Promise<Post | null> {
-  await ensureBlogTable();
   const clean = slugify(slug);
   if (!clean) return null;
-  const rows = await userSql`
-    SELECT
-      p.*,
-      w.evm_address AS author_evm,
-      w.svm_address AS author_svm,
-      w.nickname AS author_nickname,
-      w.avatar AS author_avatar,
-      w.bio AS author_bio,
-      w.banner AS author_banner,
-      w.socials AS author_socials
-    FROM public.blog_posts p
-    LEFT JOIN public.wallet_pairs w
-      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
-      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE p.slug = ${clean} AND p.status = 'published'
-    LIMIT 1
-  `;
-  return rows[0] ? postFromRow(rows[0]) : null;
+  const rows = await selectPosts({ publishedOnly: true, slug: clean, limit: 1 });
+  return rows[0] ?? null;
 }
 
 export async function getAuthorArchive(handle: string): Promise<{ author: Author; posts: Post[] } | null> {
-  await ensureBlogTable();
   const pair = await getWalletPairByAddressOrNickname(handle);
   if (!pair) return null;
   const addresses = [pair.evmAddress, pair.svmAddress].filter(Boolean);
-  const rows = await userSql`
-    SELECT
-      p.*,
-      w.evm_address AS author_evm,
-      w.svm_address AS author_svm,
-      w.nickname AS author_nickname,
-      w.avatar AS author_avatar,
-      w.bio AS author_bio,
-      w.banner AS author_banner,
-      w.socials AS author_socials
-    FROM public.blog_posts p
-    LEFT JOIN public.wallet_pairs w
-      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
-      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE p.status = 'published'
-      AND (LOWER(p.author_address) = ANY(${addresses.map((a) => a.toLowerCase())}) OR p.author_address = ANY(${addresses}))
-    ORDER BY COALESCE(p.published_at, p.created_at) DESC
-  `;
+  const posts = await selectPosts({ publishedOnly: true, authorAddresses: addresses, order: 'archive' });
   return {
     author: authorFromPair(pair, pair.evmAddress || pair.svmAddress),
-    posts: rows.map(postFromRow),
+    posts,
   };
 }
 
 export async function listAdminPosts(): Promise<Post[]> {
-  await ensureBlogTable();
-  const rows = await userSql`
-    SELECT
-      p.*,
-      w.evm_address AS author_evm,
-      w.svm_address AS author_svm,
-      w.nickname AS author_nickname,
-      w.avatar AS author_avatar,
-      w.bio AS author_bio,
-      w.banner AS author_banner,
-      w.socials AS author_socials
-    FROM public.blog_posts p
-    LEFT JOIN public.wallet_pairs w
-      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
-      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    ORDER BY p.updated_at DESC, p.created_at DESC
-  `;
-  return rows.map(postFromRow);
+  return selectPosts({ order: 'admin' });
 }
 
 export async function getAdminPost(idOrSlug: string): Promise<Post | null> {
-  await ensureBlogTable();
-  const rows = await userSql`
-    SELECT
-      p.*,
-      w.evm_address AS author_evm,
-      w.svm_address AS author_svm,
-      w.nickname AS author_nickname,
-      w.avatar AS author_avatar,
-      w.bio AS author_bio,
-      w.banner AS author_banner,
-      w.socials AS author_socials
-    FROM public.blog_posts p
-    LEFT JOIN public.wallet_pairs w
-      ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
-      OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE p.id = ${idOrSlug} OR p.slug = ${idOrSlug}
-    LIMIT 1
-  `;
-  return rows[0] ? postFromRow(rows[0]) : null;
+  const rows = await selectPosts({ idOrSlug, limit: 1 });
+  return rows[0] ?? null;
 }
 
 function sameAuthor(postAuthorAddress: string, actor: WalletPair): boolean {
@@ -463,8 +405,7 @@ function sameAuthor(postAuthorAddress: string, actor: WalletPair): boolean {
   );
 }
 
-export async function createPost(input: DraftInput, authorAddress: string): Promise<Post> {
-  await ensureBlogTable();
+export async function createPost(input: Draft, authorAddress: string): Promise<Post> {
   const slug = validateSlug(input.slug || input.title);
   const status = input.status === 'published' ? 'published' : 'draft';
   const tags = cleanTags(input.tags);
@@ -472,9 +413,7 @@ export async function createPost(input: DraftInput, authorAddress: string): Prom
     throw new RequestError('Add at least one tag before publishing', 400);
   }
   const id = `pst-${randomUUID()}`;
-  const faqs = Array.isArray(input.faqs)
-    ? input.faqs.filter((f) => f.q.trim() && f.a.trim()).map((f) => ({ q: f.q.trim(), a: f.a.trim() }))
-    : [];
+  const faqs = cleanFaqs(input.faqs);
 
   await userSql`
     INSERT INTO public.blog_posts (
@@ -509,10 +448,9 @@ export async function createPost(input: DraftInput, authorAddress: string): Prom
 
 export async function updatePost(
   id: string,
-  input: Partial<DraftInput>,
+  input: Partial<Draft>,
   actor: WalletPair,
 ): Promise<Post> {
-  await ensureBlogTable();
   const existing = await getAdminPost(id);
   if (!existing) throw new RequestError('Article not found', 404);
   if (!actor.isAdmin && !sameAuthor(existing.authorAddress, actor)) {
@@ -529,9 +467,7 @@ export async function updatePost(
   const nextTags = input.tags !== undefined ? cleanTags(input.tags) : existing.tags;
   const nextFeatured = input.featured !== undefined ? Boolean(input.featured) : existing.featured;
   const nextTrack = input.track !== undefined ? (input.track?.trim() || null) : existing.track;
-  const nextFaqs = input.faqs !== undefined
-    ? input.faqs.filter((f) => f.q.trim() && f.a.trim()).map((f) => ({ q: f.q.trim(), a: f.a.trim() }))
-    : existing.faqs;
+  const nextFaqs = input.faqs !== undefined ? cleanFaqs(input.faqs) : existing.faqs;
   const nextCanonical = input.canonical !== undefined ? (input.canonical?.trim() || null) : existing.canonical;
   const nextStatus = input.status !== undefined ? (input.status === 'published' ? 'published' : 'draft') : existing.status;
 
@@ -571,7 +507,6 @@ export async function updatePost(
 }
 
 export async function deletePost(id: string, actor: WalletPair): Promise<boolean> {
-  await ensureBlogTable();
   const existing = await getAdminPost(id);
   if (!existing) return false;
   if (!actor.isAdmin && !sameAuthor(existing.authorAddress, actor)) {

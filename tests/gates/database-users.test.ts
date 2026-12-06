@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const sql = vi.hoisted(() => vi.fn());
 vi.mock('../../databases/client.js', () => ({ userSql: sql }));
-import { checkUserConsent, getUserConsent, parseAddress, putUserConsent, putWalletPair } from '../../databases/users.js';
+import { checkUserConsent, getUserConsent, putUserConsent, putWalletPair } from '../../databases/users.js';
+import { parseAddress } from '../../databases/address.js';
 const evm = `0x${'a'.repeat(40)}`;
 const svm = 'So11111111111111111111111111111111111111112';
 const row = (overrides: Record<string, unknown> = {}) => ({ evm_address: evm, svm_address: svm, consented_at: '2026-10-08T12:00:00.000Z', consent_version: '1.0.0', consent_signature: 'invalid-fixture-signature', consent_message: 'terms', ...overrides });

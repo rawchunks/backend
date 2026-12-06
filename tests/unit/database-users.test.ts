@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 const sql = vi.hoisted(() => vi.fn());
 vi.mock('../../databases/client.js', () => ({ userSql: sql, songSql: vi.fn() }));
-import { checkUserConsent, getUserConsent, getWalletPair, getWalletPairByAddressOrNickname, normalizeUrlSlug, parseAddress, putUserConsent, putWalletPair } from '../../databases/users.js';
+import { checkUserConsent, getUserConsent, getWalletPair, getWalletPairByAddressOrNickname, putUserConsent, putWalletPair } from '../../databases/users.js';
+import { normalizeUrlSlug, parseAddress } from '../../databases/address.js';
 
 const evm = `0x${'aB'.repeat(20)}`, normalized = evm.toLowerCase();
 const svm = 'So11111111111111111111111111111111111111112';

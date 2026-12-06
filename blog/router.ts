@@ -1,25 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import type {} from '@fastify/multipart';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { requireBlogRole, resolveSession } from '../auth/session.js';
+import { setSessionCookies } from '../auth/token.js';
+import { RequestError } from '../databases/error.js';
 import {
-  getWalletPair,
   listRoleMembers,
-  parseAddress,
-  putWalletPair,
-  RequestError,
   setWalletRoles,
+  socialLinkSchema,
   updateProfile,
 } from '../databases/users.js';
 import { uploadToR2 } from '../storage/r2.js';
-import {
-  clearSessionCookies,
-  createChallenge,
-  requireBlogRole,
-  resolveEmbeddedWalletToken,
-  resolveSession,
-  setSessionCookies,
-  verifySignedChallenge,
-} from './session.js';
 import {
   createPost,
   deletePost,
@@ -40,15 +32,6 @@ const ALLOWED_IMAGE_MIME: Record<string, string> = {
   'image/gif': 'gif',
   'image/avif': 'avif',
 };
-
-const addressSchema = z.string().refine((val) => {
-  try {
-    parseAddress(val);
-    return true;
-  } catch {
-    return false;
-  }
-}, 'Invalid wallet address');
 
 const faqSchema = z.object({
   q: z.string().min(1).max(300),
@@ -73,28 +56,6 @@ const createPostSchema = z.object({
 
 const patchPostSchema = createPostSchema.partial();
 
-const socialLinkSchema = z.object({
-  platform: z.enum([
-    'x',
-    'instagram',
-    'tiktok',
-    'farcaster',
-    'spotify',
-    'soundcloud',
-    'youtube',
-    'discord',
-    'telegram',
-    'github',
-    'twitch',
-    'google',
-    'apple',
-  ]),
-  handle: z.string().max(120),
-  url: z.string().max(512),
-  verified: z.boolean().optional(),
-  providerId: z.string().max(160).optional(),
-});
-
 const profilePatchSchema = z.object({
   nickname: z.string().max(50).nullable().optional(),
   avatar: z.string().max(2048).nullable().optional(),
@@ -103,29 +64,27 @@ const profilePatchSchema = z.object({
   socials: z.array(socialLinkSchema).max(16).nullable().optional(),
 });
 
-const rolePatchSchema = z.object({
-  identifier: z.string().trim().min(1).max(120),
-  isAdmin: z.boolean().optional(),
-  isWriter: z.boolean().optional(),
-}).refine((data) => data.isAdmin !== undefined || data.isWriter !== undefined, 'Provide isAdmin or isWriter');
-
-const challengeBodySchema = z.object({
-  address: addressSchema,
-});
-
-const sessionBodySchema = z.object({
-  address: addressSchema.optional(),
-  message: z.string().optional(),
-  signature: z.string().optional(),
-  challengeToken: z.string().optional(),
-}).optional();
+const rolePatchSchema = z
+  .object({
+    identifier: z.string().trim().min(1).max(120),
+    isAdmin: z.boolean().optional(),
+    isWriter: z.boolean().optional(),
+  })
+  .refine((data) => data.isAdmin !== undefined || data.isWriter !== undefined, 'Provide isAdmin or isWriter');
 
 function fail(request: FastifyRequest, reply: FastifyReply, error: unknown, fallback: string) {
   if (error instanceof RequestError) {
     return reply.status(error.statusCode).send({ error: error.message });
   }
-  if (error && typeof error === 'object' && 'statusCode' in error && typeof (error as any).statusCode === 'number') {
-    return reply.status((error as any).statusCode).send({ error: error instanceof Error ? error.message : fallback });
+  if (
+    error &&
+    typeof error === 'object' &&
+    'statusCode' in error &&
+    typeof (error as any).statusCode === 'number'
+  ) {
+    return reply
+      .status((error as any).statusCode)
+      .send({ error: error instanceof Error ? error.message : fallback });
   }
   if (error instanceof z.ZodError) {
     return reply.status(400).send({ error: error.issues[0]?.message || 'Invalid request' });
@@ -138,104 +97,20 @@ function fail(request: FastifyRequest, reply: FastifyReply, error: unknown, fall
   return reply.status(500).send({ error: fallback });
 }
 
-export const authRouter: FastifyPluginAsync = async (app) => {
-  app.get('/session', async (request, reply) => {
-    try {
-      const session = await resolveSession(request);
-      if (!session) {
-        return reply.status(401).send({ authenticated: false });
-      }
-      const token = setSessionCookies(request, reply, session.pair);
-      return reply.send({
-        authenticated: true,
-        authorized: Boolean(session.pair.isAdmin || session.pair.isWriter),
-        user: session.pair,
-        token,
-      });
-    } catch (error) {
-      return fail(request, reply, error, 'Failed to read session');
-    }
-  });
-
-  app.post('/challenge', async (request, reply) => {
-    try {
-      const { address } = challengeBodySchema.parse(request.body || {});
-      return reply.send(createChallenge(address));
-    } catch (error) {
-      return fail(request, reply, error, 'Failed to create sign-in challenge');
-    }
-  });
-
-  app.post('/session', async (request, reply) => {
-    try {
-      const walletToken = request.headers['x-wallet-auth-token'];
-      let pair = null;
-
-      if (typeof walletToken === 'string' && walletToken.trim().length > 0) {
-        const reqAddr = typeof request.headers['x-session-user-address'] === 'string'
-          ? request.headers['x-session-user-address']
-          : null;
-        const identity = await resolveEmbeddedWalletToken(walletToken, reqAddr);
-        pair =
-          (await getWalletPair(identity.owner).catch(() => null)) ||
-          (identity.addresses[1] ? await getWalletPair(identity.addresses[1]).catch(() => null) : null);
-        if (!pair) {
-          pair = await putWalletPair({
-            evmAddress: identity.addresses[0] ?? null,
-            svmAddress: identity.addresses[1] ?? null,
-          });
-        }
-      } else {
-        const body = sessionBodySchema.parse(request.body);
-        if (!body?.address || !body?.message || !body?.signature || !body?.challengeToken) {
-          throw new RequestError('Wallet authentication token or signed challenge is required', 401);
-        }
-        const verifiedAddress = await verifySignedChallenge({
-          address: body.address,
-          message: body.message,
-          signature: body.signature,
-          challengeToken: body.challengeToken,
-        });
-        pair = await getWalletPair(verifiedAddress);
-        if (!pair) {
-          const parsed = parseAddress(verifiedAddress);
-          pair = await putWalletPair(
-            parsed.kind === 'evm' ? { evmAddress: parsed.value } : { svmAddress: parsed.value },
-          );
-        }
-      }
-
-      const token = setSessionCookies(request, reply, pair);
-      return reply.send({
-        authenticated: true,
-        authorized: Boolean(pair.isAdmin || pair.isWriter),
-        user: pair,
-        token,
-      });
-    } catch (error) {
-      return fail(request, reply, error, 'Failed to establish session');
-    }
-  });
-
-  app.post('/logout', async (request, reply) => {
-    clearSessionCookies(request, reply);
-    return reply.send({ ok: true });
-  });
-};
-
 export const blogRouter: FastifyPluginAsync = async (app) => {
-  // Public publication endpoints
   app.get('/posts', async (request, reply) => {
     try {
       const q = request.query as { tag?: string; author?: string; q?: string; sort?: string };
       const sort = q.sort === 'oldest' || q.sort === 'quick' ? q.sort : 'latest';
       reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
-      return reply.send(await listPublishedPosts({
-        tag: q.tag,
-        author: q.author,
-        q: q.q,
-        sort,
-      }));
+      return reply.send(
+        await listPublishedPosts({
+          tag: q.tag,
+          author: q.author,
+          q: q.q,
+          sort,
+        }),
+      );
     } catch (error) {
       return fail(request, reply, error, 'Failed to list articles');
     }
@@ -265,7 +140,6 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
     }
   });
 
-  // Admin & writer studio endpoints
   app.get('/admin/me', async (request, reply) => {
     try {
       const thirdwebClientId = (process.env.THIRDWEB_CLIENT_ID || '').trim();
@@ -370,7 +244,9 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
       }
       const ext = ALLOWED_IMAGE_MIME[file.mime];
       if (!ext) {
-        return reply.status(400).send({ error: 'Unsupported image format (use PNG, JPEG, WebP, GIF, or AVIF)' });
+        return reply
+          .status(400)
+          .send({ error: 'Unsupported image format (use PNG, JPEG, WebP, GIF, or AVIF)' });
       }
       const url = await uploadToR2(
         'songs',
