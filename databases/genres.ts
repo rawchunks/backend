@@ -143,7 +143,7 @@ async function generateAndPersistGenreCover(
       });
 
       const now = new Date();
-      memoryGenreCovers.set(slug, {
+      setMemoryGenreCover(slug, {
         slug,
         label,
         imageUrl,
@@ -178,7 +178,7 @@ async function generateAndPersistGenreCover(
       return imageUrl;
     } catch (err) {
       const now = new Date();
-      memoryGenreCovers.set(slug, {
+      setMemoryGenreCover(slug, {
         slug,
         label,
         imageUrl: null,
