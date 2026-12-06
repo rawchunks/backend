@@ -849,7 +849,7 @@ export async function oauthRouter(app: FastifyInstance) {
             authResult?.storedToken?.authDetails?.authIdentifier || null;
           return reply
             .type('text/html; charset=utf-8')
-            .send(renderPopupResultHtml({ success: true, authResult, socialProfile }));
+            .send(renderPopupResultHtml({ success: true, authResult, socialProfile, targetOrigin: statePayload.origin }));
         } catch (err: any) {
           return reply
             .code(400)
@@ -858,11 +858,12 @@ export async function oauthRouter(app: FastifyInstance) {
               renderPopupResultHtml({
                 success: false,
                 errorString: err instanceof Error ? err.message : 'Telegram authentication failed',
+                targetOrigin: statePayload.origin,
               })
             );
         }
       }
-      return reply.type('text/html; charset=utf-8').send(renderTelegramCallbackHtml(query.state!));
+      return reply.type('text/html; charset=utf-8').send(renderTelegramCallbackHtml(query.state!, statePayload.origin));
     }
 
     const code = (query.code || '').trim();
@@ -927,7 +928,7 @@ export async function oauthRouter(app: FastifyInstance) {
 
       return reply
         .type('text/html; charset=utf-8')
-        .send(renderPopupResultHtml({ success: true, authResult, socialProfile }));
+        .send(renderPopupResultHtml({ success: true, authResult, socialProfile, targetOrigin: statePayload.origin }));
     } catch (err: any) {
       return reply
         .code(400)
@@ -936,6 +937,7 @@ export async function oauthRouter(app: FastifyInstance) {
           renderPopupResultHtml({
             success: false,
             errorString: err instanceof Error ? err.message : 'OAuth exchange failed',
+            targetOrigin: statePayload.origin,
           })
         );
     }
