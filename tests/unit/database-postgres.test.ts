@@ -22,7 +22,7 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     const userTables = (await postgres.user.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     const songTables = (await postgres.song.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     expect(userTables.sort()).toEqual(['blog_posts', 'follows', 'wallet_pairs']);
-    expect(songTables.sort()).toEqual(['album_songs', 'albums', 'comments', 'commits', 'genre_covers', 'likes', 'playlists', 'song_earnings', 'songs', 'stems', 'takes', 'voice_adapters', 'voices']);
+    expect(songTables.sort()).toEqual(['album_songs', 'albums', 'checks', 'comments', 'commits', 'genre_covers', 'likes', 'playlists', 'song_earnings', 'songs', 'stems', 'takes', 'voice_adapters', 'voices']);
   });
   it('repairs stale active flags by matching the persisted lane URL without changing any audio', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake({ ...f.take, url: f.stem.url });
@@ -164,7 +164,8 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     await putWalletPair({ evmAddress: f.evm, svmAddress: f.svm });
     await putUserConsent({ address: f.evm, signature: 'isolated-fixture', message: 'Original signed policy' });
     const replacement = '11111111111111111111111111111111';
-    await putWalletPair({ evmAddress: f.evm, svmAddress: replacement });
+    await expect(putWalletPair({ evmAddress: f.evm, svmAddress: replacement })).rejects.toMatchObject({ statusCode: 409 });
+    await putWalletPair({ evmAddress: f.evm, svmAddress: replacement }, { allowRebind: true });
     expect(await getUserConsent(f.evm)).toBeNull();
     expect(await getUserConsent(replacement)).toBeNull();
     expect(await getUserConsent(f.svm)).toBeNull();

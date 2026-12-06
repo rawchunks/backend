@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { getTableColumns, getTableName } from 'drizzle-orm';
 import { getTableConfig } from 'drizzle-orm/pg-core';
-import { walletPairs, songs, stems, takes, commits, voices, voiceAdapters, albums, albumSongs } from '../../databases/schema/index.js';
+import { walletPairs, songs, stems, takes, commits, voices, voiceAdapters, albums, albumSongs, checks } from '../../databases/schema/index.js';
 const mocks = vi.hoisted(() => ({ userSql: vi.fn(), songSql: vi.fn() }));
 vi.mock('../../databases/client.js', () => mocks);
 import { runMigrations } from '../../databases/migrate.js';
@@ -12,7 +12,7 @@ describe('all Drizzle table contracts', () => {
     const api = await import('../../databases/index.js');
     expect(Object.keys(api)).toEqual(expect.arrayContaining(['createSong', 'getFullSongProject', 'putUserConsent', 'createTake', 'activateTake', 'createStem', 'createCommit', 'walletPairs', 'voices']));
   });
-  it.each([songs, stems, takes, commits, voices])('has a primary key and timezone creation timestamp', (table) => {
+  it.each([songs, stems, takes, commits, voices, checks])('has a primary key and timezone creation timestamp', (table) => {
     const columns = getTableColumns(table);
     expect(Object.values(columns).filter((column) => column.primary)).toHaveLength(1);
     expect(columns.created_at).toMatchObject({ notNull: true, hasDefault: true, withTimezone: true });
@@ -74,7 +74,7 @@ describe('actual migration SQL emitted to isolated transports', () => {
     expect(mocks.userSql).toHaveBeenCalledTimes(11); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(6);
     expect(userDdl).toContain('CREATE TABLE IF NOT EXISTS public.wallet_pairs');
     expect(userDdl).toContain('DROP TABLE IF EXISTS public.users');
-    for (const table of ['albums', 'songs', 'album_songs', 'stems', 'takes', 'commits', 'voices']) expect(songDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
+    for (const table of ['albums', 'songs', 'album_songs', 'stems', 'takes', 'commits', 'voices', 'checks']) expect(songDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     expect(songDdl).toContain('album_songs_album_position_idx');
     expect(songDdl).toContain('album_songs_song_idx');
     expect(songDdl).toContain('ALTER TABLE songs DROP COLUMN IF EXISTS album_id');
@@ -90,7 +90,7 @@ describe('actual migration SQL emitted to isolated transports', () => {
   it('preserves cascade and set-null actions in emitted DDL', async () => {
     await runMigrations();
     const ddl = mocks.songSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
-    expect(ddl.match(/REFERENCES songs\(id\) ON DELETE CASCADE/g)).toHaveLength(7);
+    expect(ddl.match(/REFERENCES songs\(id\) ON DELETE CASCADE/g)).toHaveLength(8);
     expect(ddl).toContain('REFERENCES albums(id) ON DELETE CASCADE');
     expect(ddl).toContain('REFERENCES stems(id) ON DELETE SET NULL');
   });
