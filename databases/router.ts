@@ -530,12 +530,12 @@ export const databaseRouter: FastifyPluginAsync = async app => {
     try {
       reply.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
       const { genres } = request.query as { genres?: string | string[] };
-      const rawList = Array.isArray(genres)
+      const rawList = (Array.isArray(genres)
         ? genres
         : typeof genres === 'string'
           ? genres.split(',')
-          : [];
-      const covers = await ensureGenreCovers(rawList);
+          : []).slice(0, 24);
+      const covers = await ensureGenreCovers(rawList, { restrictGenerationToKnown: true });
       return reply.send({ covers });
     } catch (error) { return failure(request, reply, error, 'Failed to load genre covers'); }
   });
