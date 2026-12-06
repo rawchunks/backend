@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { PassThrough } from 'node:stream';
 import { deferPayment, finalizePayment, requireSessionPayment, PRICING } from '../../broker/payment.js';
+import { valkeyCache } from '../../broker/valkey.js';
 import { readUser } from '../../databases/users.js';
 import { type Cover, coverSchema, generateCoverArt, resolveCoverContext } from '../../generation/cover.js';
 import { LYRICS_CANVAS_TAGS, LYRICS_SYSTEM_PROMPT } from './lyrics.js';
@@ -32,6 +33,35 @@ import {
 } from './service.js';
 
 export async function vibeRouter(fastify: FastifyInstance) {
+  const localRateLimits = new Map<string, { count: number; resetAt: number }>();
+  const enforceVibeRateLimit = async (action: string, userAddress: string, maxRequests: number, windowSec = 600) => {
+    if (process.env.VITEST) return;
+    const key = `rl:vibe:${action}:${userAddress.toLowerCase()}`;
+    try {
+      const count = await valkeyCache.incr(key);
+      if (count === 1) await valkeyCache.expire(key, windowSec);
+      if (count > maxRequests) {
+        throw Object.assign(new Error('Rate limit exceeded. Please wait before retrying.'), { statusCode: 429 });
+      }
+      return;
+    } catch (err: any) {
+      if (err?.statusCode === 429) throw err;
+    }
+    const now = Date.now();
+    const existing = localRateLimits.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (localRateLimits.size >= 4096) {
+        const oldest = localRateLimits.keys().next().value;
+        if (oldest !== undefined) localRateLimits.delete(oldest);
+      }
+      localRateLimits.set(key, { count: 1, resetAt: now + windowSec * 1000 });
+      return;
+    }
+    existing.count += 1;
+    if (existing.count > maxRequests) {
+      throw Object.assign(new Error('Rate limit exceeded. Please wait before retrying.'), { statusCode: 429 });
+    }
+  };
   /**
    * POST /vibe (or /api/vibe)
    * General Songwriter Agent endpoint — gated by x402 ($0.02 USDC / 2 Credits).
