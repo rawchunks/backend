@@ -18,6 +18,8 @@ import { directorRouter } from './agents/director/router.js';
 import { stopDirectorWorkers } from './agents/director/clips.js';
 import voiceRoutes from './voice/index.js';
 import { voiceService } from './voice/service.js';
+import { checksRouter } from './checks/router.js';
+import { checksService } from './checks/service.js';
 import { runMigrations } from './databases/migrate.js';
 import { optionsRouter } from './options.js';
 import { valkey, closeSubscriptions } from './broker/valkey.js';
@@ -28,6 +30,7 @@ import { Thirdweb } from './credits/thirdweb.js';
 import { installCreditBilling, recoverCreditServices } from './credits/billing.js';
 import { oauthRouter } from './oauth/router.js';
 import { authRouter, blogRouter } from './blog/router.js';
+import { hydrateVerifiedSession } from './blog/session.js';
 import { snippetRouter } from './snippets/router.js';
 import { snippetQueue } from './snippets/service.js';
 
@@ -61,26 +64,43 @@ async function main() {
     app.log.error(err, 'Failed to run database migrations at startup');
   }
 
-  // Register CORS
+  // Register CORS: exact first-party allowlist gets credentialed reflection; public/SDK origins get wildcard without credentials
+  const ALLOWED_CREDENTIAL_ORIGINS = new Set([
+    'https://rawchunks.space',
+    'https://www.rawchunks.space',
+    'https://app.rawchunks.space',
+    'https://docs.rawchunks.space',
+  ]);
+  const isTrustedCredentialOrigin = (origin?: string): boolean => {
+    if (!origin) return false;
+    if (ALLOWED_CREDENTIAL_ORIGINS.has(origin)) return true;
+    return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
+  };
   await app.register(cors, {
-    origin: true,
-    credentials: true,
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    exposedHeaders: [
-      'PAYMENT-REQUIRED',
-      'PAYMENT-RESPONSE',
-      'X-Receipt',
-      'X-Transaction-Hash',
-      'x-session-budget-limit',
-      'x-session-budget-used',
-      'x-session-budget-locked',
-      'x-session-budget-remaining',
-      'x-credit-hold-id',
-      'x-credit-charged-atomics',
-      'x-creator-exempt',
-      'x-session-invalid',
-    ],
-    maxAge: 86400,
+    delegator: (req, callback) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const trusted = isTrustedCredentialOrigin(origin);
+      callback(null, {
+        origin: trusted ? true : '*',
+        credentials: trusted,
+        methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+        exposedHeaders: [
+          'PAYMENT-REQUIRED',
+          'PAYMENT-RESPONSE',
+          'X-Receipt',
+          'X-Transaction-Hash',
+          'x-session-budget-limit',
+          'x-session-budget-used',
+          'x-session-budget-locked',
+          'x-session-budget-remaining',
+          'x-credit-hold-id',
+          'x-credit-charged-atomics',
+          'x-creator-exempt',
+          'x-session-invalid',
+        ],
+        maxAge: 86400,
+      });
+    },
   });
 
   // Register Multipart for Audio & File Uploads (up to 250MB)
@@ -89,6 +109,9 @@ async function main() {
       fileSize: 250 * 1024 * 1024,
     },
   });
+
+  // Hydrate verified session identity once per request (~0.01ms local HMAC fast path; cached Thirdweb/Compose fallback)
+  app.addHook('preHandler', hydrateVerifiedSession);
 
   // Register Swagger Documentation
   await app.register(fastifySwagger, {
@@ -155,10 +178,13 @@ async function main() {
       if (recovering) return;
       recovering = true;
       try {
-        const pending = await credits.tx(c => c.query("SELECT id FROM credit_operations WHERE environment=$1 AND kind='purchase' AND status='pending' AND created_at>now()-interval '3 days' ORDER BY created_at LIMIT 20", [credits.environment]));
+        const pending = await credits.tx(c => c.query("SELECT id FROM credit_operations WHERE environment=$1 AND kind='purchase' AND status='pending' AND created_at>now()-interval '3 days' ORDER BY updated_at ASC, created_at ASC LIMIT 20", [credits.environment]));
         for (const row of pending.rows) {
           try { await provider.reconcile(row.id); }
           catch { app.log.warn({ operationId: row.id }, 'Payment reconciliation will retry'); }
+          finally {
+            await credits.tx(c => c.query("UPDATE credit_operations SET updated_at=now() WHERE environment=$1 AND id=$2 AND status='pending'", [credits.environment, row.id])).catch(() => {});
+          }
         }
         await recoverCreditServices();
       } catch { app.log.error('Credit recovery unavailable'); }
@@ -190,6 +216,8 @@ async function main() {
   await app.register(scribeRouter, { prefix: '/lyrics' });
   await app.register(voiceRoutes, { prefix: '/api/voices' });
   await app.register(voiceRoutes, { prefix: '/voices' });
+  await app.register(checksRouter, { prefix: '/api/checks' });
+  await app.register(checksRouter, { prefix: '/checks' });
   await app.register(oauthRouter, { prefix: '/api/oauth' });
   await app.register(oauthRouter, { prefix: '/oauth' });
   await app.register(authRouter, { prefix: '/api/auth' });
@@ -242,7 +270,7 @@ async function main() {
     return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
   });
 
-  app.addHook('onClose', async () => { await stopDirectorWorkers(); await snippetQueue.stop(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
+  app.addHook('onClose', async () => { await stopDirectorWorkers(); await checksService.stop(); await snippetQueue.stop(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
   const shutdown = () => {
     void app.close().catch(error => {
       app.log.error(error, 'Failed to drain API connections');
@@ -260,6 +288,7 @@ async function main() {
     await app.listen({ port: PORT, host: HOST });
     if (databaseReady) {
       voiceService.start();
+      checksService.start();
       scribeQueue.start();
       snippetQueue.start();
     }
