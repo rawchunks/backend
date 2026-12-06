@@ -4,7 +4,7 @@ import type { FastifyRequest } from 'fastify';
 const data = vi.hoisted(() => ({ songSql: vi.fn(), userSql: vi.fn(), getSongById: vi.fn() }));
 vi.mock('../../databases/client.js', () => ({ songSql: data.songSql, userSql: data.userSql }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: data.getSongById }));
-import { readUser, checkUser, readSong, readTake } from '../../databases/users.js';
+import { readUser, checkUser, readSong, readTake } from '../../databases/guard.js';
 
 const evm = `0x${'ab'.repeat(20)}`;
 const svm = 'So11111111111111111111111111111111111111112';

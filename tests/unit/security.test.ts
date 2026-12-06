@@ -32,11 +32,11 @@ vi.mock('../../databases/albums.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   getAlbumIdsBySongIds: vi.fn().mockResolvedValue(new Map()),
 }));
-vi.mock('../../databases/earnings.js', async (importOriginal) => ({
+vi.mock('../../databases/chain.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   verifyOnChainRemixLicense: mocks.verifyOnChainRemixLicense,
 }));
-vi.mock('../../broker/valkey.js', async (importOriginal) => ({
+vi.mock('../../broker/wip.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   getWipState: mocks.getWipState,
   setWipState: mocks.setWipState,
@@ -47,11 +47,11 @@ import { databaseRouter } from '../../databases/router.js';
 import { editingRouter } from '../../editing/router.js';
 import { strudelRouter } from '../../agents/composer/router.js';
 import { storeCover } from '../../generation/cover.js';
-import { signOAuthState, verifyOAuthState } from '../../oauth/router.js';
-import { assertPublicUrl } from '../../storage/r2.js';
-import { verifyComposeToken } from '../../broker/payment.js';
-import { createSessionToken } from '../../blog/session.js';
-import { readUser } from '../../databases/users.js';
+import { signOAuthState, verifyOAuthState } from '../../oauth/session.js';
+import { assertPublicUrl } from '../../storage/http.js';
+import { verifyComposeToken } from '../../broker/compose.js';
+import { createSessionToken } from '../../auth/token.js';
+import { readUser } from '../../databases/guard.js';
 
 const ownerEvm = `0x${'a'.repeat(40)}`;
 const attackerEvm = `0x${'b'.repeat(40)}`;

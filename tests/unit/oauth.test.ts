@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deriveDeterministicSessionId, type RawchunksOAuthProvider } from '../../oauth/router.js';
+import { deriveDeterministicSessionId, signOAuthState, verifyOAuthState } from '../../oauth/session.js';
+import type { Provider } from '../../oauth/config.js';
 
 const REQUIRED_OAUTH_ENV: Record<string, string> = {
   API_BASE_URL: 'https://api.rawchunks.space',
@@ -22,7 +23,7 @@ const REQUIRED_OAUTH_ENV: Record<string, string> = {
   OAUTH_TELEGRAM_BOT_NAME: 'rawchunks_bot',
 };
 
-const PROVIDER_SECRET_ENV: Record<RawchunksOAuthProvider, string> = {
+const PROVIDER_SECRET_ENV: Record<Provider, string> = {
   google: 'OAUTH_GCLOUD_CLIENT_SECRET',
   github: 'OAUTH_GITHUB_CLIENT_SECRET',
   discord: 'OAUTH_DISCORD_CLIENT_SECRET',
@@ -48,7 +49,7 @@ describe('deriveDeterministicSessionId', () => {
   });
 
   it('pins the immutable rawchunks:oauth:<provider>:<id> HMAC-SHA256 preimage for all providers', () => {
-    const providers: RawchunksOAuthProvider[] = ['google', 'github', 'discord', 'x', 'telegram'];
+    const providers: Provider[] = ['google', 'github', 'discord', 'x', 'telegram'];
     for (const provider of providers) {
       const secret = REQUIRED_OAUTH_ENV[PROVIDER_SECRET_ENV[provider]];
       const expected = createHmac('sha256', secret)
@@ -66,5 +67,14 @@ describe('deriveDeterministicSessionId', () => {
 
   it('rejects empty provider user identifiers', () => {
     expect(() => deriveDeterministicSessionId('google', '   ')).toThrow('Missing user identifier for google');
+  });
+
+  it('signs and verifies OAuth state with strict 2-segment, provider, and TTL checks', () => {
+    const token = signOAuthState({ provider: 'google', clientId: 'cid-1', origin: 'https://app.rawchunks.space', iat: Date.now() });
+    expect(verifyOAuthState(token, 'google')).toMatchObject({ provider: 'google', clientId: 'cid-1' });
+    expect(verifyOAuthState(token, 'github')).toBeNull();
+    expect(verifyOAuthState(`${token}.extra`, 'google')).toBeNull();
+    const expired = signOAuthState({ provider: 'google', clientId: 'cid-1', iat: Date.now() - 16 * 60_000 });
+    expect(verifyOAuthState(expired, 'google')).toBeNull();
   });
 });
