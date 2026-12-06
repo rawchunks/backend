@@ -349,6 +349,14 @@ export async function publishVoice(voiceId: string): Promise<void> {
   assertId(voiceId);
   await valkey.publish(`voice:events:${voiceId}`, JSON.stringify({ voice_id: voiceId }));
 }
+export async function subscribeCheck(checkId: string, message: (value: string) => void, error: (error: Error) => void): Promise<() => Promise<void>> {
+  assertId(checkId);
+  return subscribeChannel(`check:events:${checkId}`, message, error);
+}
+export async function publishCheck(checkId: string, payload?: Record<string, unknown>): Promise<void> {
+  assertId(checkId);
+  await valkey.publish(`check:events:${checkId}`, JSON.stringify(payload ?? { check_id: checkId }));
+}
 const CACHE_EVICT_CHANNEL = 'cache:evict';
 const CACHE_POD_ID = randomUUID();
 export async function subscribeCacheInvalidation(
