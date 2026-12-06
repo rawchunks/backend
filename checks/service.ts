@@ -177,4 +177,21 @@ export class ChecksService {
       }
     });
   }
+
+  async getLatestCheck(songId: string, audioUrl: string, scope: Scope = 'audio'): Promise<Check | null> {
+    if (!audioUrl) return null;
+    return this.d.store.findLatestCheckForSong(songId, audioUrl, scope);
+  }
+
+  async getPreviousCheck(
+    song: Pick<Song, 'id' | 'family'>,
+    current: Check | null,
+    scope: Scope = 'audio',
+  ): Promise<Check | null> {
+    return this.d.store.findPreviousReadyCheck(song.id, song.family, current?.audio_hash ?? null, scope);
+  }
+
+  async getCheck(checkId: string): Promise<Check | null> {
+    return this.d.store.findCheckById(checkId);
+  }
 }
