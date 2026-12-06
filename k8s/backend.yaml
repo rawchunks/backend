@@ -19,7 +19,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:cbb8711fafa15855c3b64d0d2022f957116347d158e6dae958e41b52028707ee
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:e1e13b7aab60bf9c1b7041ed26572cd990f503862d75c41809c9b22743b129c8
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -38,7 +38,7 @@ spec:
             - name: ACESTEP_BASE_API_URL
               value: "https://acestep-619505462454.us-central1.run.app"
             - name: ANALYZE_API_URL
-              value: "https://analyze-619505462454.us-central1.run.app"
+              value: "http://analyze:8002"
             - name: VIDEO_API_URL
               value: "http://10.128.0.97"
             - name: ACESTEP_TRAINING_URL
