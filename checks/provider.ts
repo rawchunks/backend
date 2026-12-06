@@ -439,3 +439,166 @@ function extractLinks(res: RawHitResult, sourceStart?: number): Links | undefine
   }
   return Object.keys(links).length > 0 ? links : undefined;
 }
+
+export function parseResults(rawResults: unknown): { matches: Match[]; score: number | null; risk: Risk } {
+  const envelope =
+    rawResults && typeof rawResults === 'object' && !Array.isArray(rawResults)
+      ? (rawResults as RawResultsEnvelope)
+      : {};
+  const musicItems = Array.isArray(envelope.music) ? (envelope.music as RawHitItem[]) : [];
+  const coverItems = [
+    ...(Array.isArray(envelope.cover_songs) ? (envelope.cover_songs as RawHitItem[]) : []),
+    ...(Array.isArray(envelope.cover_files) ? (envelope.cover_files as RawHitItem[]) : []),
+  ];
+
+  interface Group {
+    kind: Match['kind'];
+    title: string;
+    artists: string[];
+    artistSet: Set<string>;
+    album: string | null;
+    label: string | null;
+    owner: string | null;
+    released: string | null;
+    duration: number | null;
+    isrc: string | null;
+    score: number | null;
+    links: Links;
+    segments: Map<string, Segment>;
+  }
+
+  const groups: Group[] = [];
+  const byIsrc = new Map<string, Group>();
+  const byMeta = new Map<string, Group>();
+
+  const ingest = (item: RawHitItem, source: 'music' | 'cover') => {
+    if (!item || typeof item !== 'object') return;
+    const res = item.result;
+    if (!res || typeof res !== 'object') return;
+    const title = cleanText(res.title);
+    if (!title) return;
+
+    const artists = extractArtists(res.artists);
+    const album = cleanText(res.album?.name);
+    const label = cleanText(res.label);
+    const owner = extractOwner(res);
+    const released = cleanText(res.release_date);
+    const durationMs = finiteNumber(res.duration_ms);
+    const duration = durationMs !== null && durationMs > 0 ? roundSeconds(durationMs / 1000) : null;
+    const rawIsrc = cleanText(res.external_ids?.isrc);
+    const isrc = rawIsrc ? rawIsrc.toUpperCase() : null;
+    const rawScore = finiteNumber(res.score) ?? finiteNumber(item.score);
+    const score = rawScore !== null ? Math.max(0, Math.min(100, Math.round(rawScore))) : null;
+    const kind: Match['kind'] = source === 'cover' ? 'melody' : resolveMusicKind(item, res);
+    const segment = extractSegment(item, res);
+    const links = extractLinks(res, segment.sourceStart) ?? {};
+    const segKey = `${segment.start}:${segment.end}:${segment.sourceStart ?? ''}:${segment.sourceEnd ?? ''}`;
+
+    const metaKey = metadataIdentityKey(title, artists);
+    let group = (isrc ? byIsrc.get(isrc) : undefined) ?? byMeta.get(metaKey);
+    if (!group) {
+      group = {
+        kind,
+        title,
+        artists: [...artists],
+        artistSet: new Set(artists.map((a) => a.toLowerCase())),
+        album,
+        label,
+        owner,
+        released,
+        duration,
+        isrc,
+        score,
+        links: { ...links },
+        segments: new Map([[segKey, segment]]),
+      };
+      groups.push(group);
+    } else {
+      if (KIND_PRIORITY[kind] > KIND_PRIORITY[group.kind]) {
+        group.kind = kind;
+      }
+      if (score !== null && (group.score === null || score > group.score)) {
+        group.score = score;
+      }
+      if (!group.album && album) group.album = album;
+      if (!group.label && label) group.label = label;
+      if (!group.owner && owner) group.owner = owner;
+      if (!group.released && released) group.released = released;
+      if (!group.duration && duration) group.duration = duration;
+      if (!group.isrc && isrc) group.isrc = isrc;
+      if (!group.links.spotify && links.spotify) group.links.spotify = links.spotify;
+      if (!group.links.apple && links.apple) group.links.apple = links.apple;
+      if (!group.links.deezer && links.deezer) group.links.deezer = links.deezer;
+      if (!group.links.youtube && links.youtube) group.links.youtube = links.youtube;
+      for (const artist of artists) {
+        const lower = artist.toLowerCase();
+        if (!group.artistSet.has(lower)) {
+          group.artistSet.add(lower);
+          group.artists.push(artist);
+        }
+      }
+      if (!group.segments.has(segKey)) {
+        group.segments.set(segKey, segment);
+      }
+    }
+
+    byMeta.set(metaKey, group);
+    if (group.isrc) byIsrc.set(group.isrc, group);
+  };
+
+  for (const item of musicItems) ingest(item, 'music');
+  for (const item of coverItems) ingest(item, 'cover');
+
+  const matches: Match[] = groups
+    .map((group) => {
+      const sortedSegments = [...group.segments.values()].sort((a, b) => a.start - b.start || a.end - b.end);
+      const start = sortedSegments[0]?.start ?? 0;
+      const end = sortedSegments.reduce((max, seg) => (seg.end > max ? seg.end : max), start);
+      const firstSource = sortedSegments.find((s) => s.sourceStart !== undefined);
+      const hasLinks = Object.keys(group.links).length > 0;
+      return {
+        kind: group.kind,
+        title: group.title,
+        artists: group.artists,
+        album: group.album,
+        label: group.label,
+        owner: group.owner,
+        released: group.released,
+        duration: group.duration,
+        isrc: group.isrc,
+        score: group.score,
+        start,
+        end,
+        ...(firstSource?.sourceStart !== undefined ? { sourceStart: firstSource.sourceStart } : {}),
+        ...(firstSource?.sourceEnd !== undefined ? { sourceEnd: firstSource.sourceEnd } : {}),
+        ...(hasLinks ? { links: group.links } : {}),
+        segments: sortedSegments,
+      };
+    })
+    .sort((a, b) => {
+      const scoreDiff = (b.score ?? -1) - (a.score ?? -1);
+      if (scoreDiff !== 0) return scoreDiff;
+      const kindDiff = KIND_PRIORITY[b.kind] - KIND_PRIORITY[a.kind];
+      if (kindDiff !== 0) return kindDiff;
+      const spanDiff = (b.end - b.start) - (a.end - a.start);
+      if (spanDiff !== 0) return spanDiff;
+      return a.start - b.start;
+    });
+
+  const numericScores = matches.map((m) => m.score).filter((s): s is number => typeof s === 'number');
+  const topScore = numericScores.length > 0 ? Math.max(...numericScores) : null;
+
+  let risk: Risk = 'clear';
+  if (matches.length > 0) {
+    if (topScore !== null && topScore >= THRESHOLDS.match) {
+      risk = 'match';
+    } else if (
+      (topScore !== null && topScore >= THRESHOLDS.caution) ||
+      matches.some((m) => m.kind === 'melody' || m.kind === 'derivative')
+    ) {
+      risk = 'caution';
+    }
+  }
+
+  return { matches, score: topScore, risk };
+}
