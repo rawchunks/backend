@@ -544,7 +544,9 @@ gcs_fetcher = _GcsFetcher()
 
 def _check_auth(authorization: str | None) -> None:
     if not API_KEY:
-        return
+        if os.environ.get("VIDEO_ALLOW_UNAUTHENTICATED") == "1":
+            return
+        raise HTTPException(status_code=503, detail="Video worker authentication is not configured")
     expected = f"Bearer {API_KEY}"
     if not authorization or not hmac.compare_digest(authorization.strip(), expected):
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -854,20 +856,30 @@ class FleetDispatcher:
         self._last_image_demand = 0
         self._klein_probe_cache: dict[str, tuple[bool, float]] = {}
         self._klein_probe_lock = threading.Lock()
+        self._burst_ips_cache: tuple[list[str], float] = ([], 0.0)
+        self._burst_ips_lock = threading.Lock()
         self._pod_missing_since: dict[str, float] = {}
         self._anchor_busy = 0
         self._waiting = 0
         self._queue: deque[int] = deque()
         self._next_ticket = 0
 
-    def discover_burst_ips(self) -> list[str]:
+    def discover_burst_ips(self, *, max_age: float = 1.0) -> list[str]:
         if not BURST_HEADLESS_HOST:
             return []
+        now = time.monotonic()
+        with self._burst_ips_lock:
+            cached_ips, ts = self._burst_ips_cache
+            if max_age > 0 and (now - ts) < max_age:
+                return list(cached_ips)
         try:
             infos = socket.getaddrinfo(BURST_HEADLESS_HOST, BURST_PORT, socket.AF_INET, socket.SOCK_STREAM)
-            return sorted({info[4][0] for info in infos})
+            ips = sorted({info[4][0] for info in infos})
         except Exception:
-            return []
+            ips = []
+        with self._burst_ips_lock:
+            self._burst_ips_cache = (ips, time.monotonic())
+        return list(ips)
 
     def invalidate_klein_probe(self, ip: str) -> None:
         with self._klein_probe_lock:
@@ -1090,7 +1102,15 @@ class FleetDispatcher:
                         break
 
                     if self._queue and self._queue[0] == ticket:
-                        ips = self.discover_burst_ips()
+                        self._cond.release()
+                        try:
+                            ips = self.discover_burst_ips()
+                        finally:
+                            self._cond.acquire()
+                        if cancel_event is not None and cancel_event.is_set():
+                            continue
+                        if not self._queue or self._queue[0] != ticket:
+                            continue
                         for old in list(self._pod_busy.keys()):
                             if old not in ips and self._pod_busy[old] <= 0:
                                 self._pod_busy.pop(old, None)
@@ -1776,18 +1796,71 @@ async def _lifespan(_app: FastAPI):
 app = FastAPI(title="Rawchunks LTX-2.5 Blackwell Video Worker", lifespan=_lifespan)
 
 
+MAX_INPUT_BYTES = 256 * 1024 * 1024
+
+
+def _assert_public_input_url(url: str) -> None:
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Invalid media input URL")
+    host = parsed.hostname.lower().rstrip(".")
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".svc", ".cluster.local")):
+        raise HTTPException(status_code=400, detail="Input URL host is not permitted")
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise HTTPException(status_code=400, detail="Input URL IP is not permitted")
+        return
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not resolve input URL host: {exc}")
+    if not infos:
+        raise HTTPException(status_code=400, detail="Could not resolve input URL host")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise HTTPException(status_code=403, detail="Input URL resolves to a private address")
+
+
 def _materialize_input(tmp: Path, name: str, url: str | None, b64: str | None) -> Path | None:
     if b64:
+        raw = base64.b64decode(b64)
+        if len(raw) > MAX_INPUT_BYTES:
+            raise HTTPException(status_code=413, detail="Base64 input exceeds size limit")
         p = tmp / name
-        p.write_bytes(base64.b64decode(b64))
+        p.write_bytes(raw)
         return p
     if url:
+        from urllib.parse import urljoin
+
+        _assert_public_input_url(url)
         p = tmp / name
-        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
-            resp = client.get(url)
-            resp.raise_for_status()
-            p.write_bytes(resp.content)
-        return p
+        current = url
+        with httpx.Client(timeout=60.0, follow_redirects=False) as client:
+            for hop in range(4):
+                with client.stream("GET", current) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        loc = resp.headers.get("location")
+                        if not loc or hop == 3:
+                            raise HTTPException(status_code=400, detail="Invalid or excessive input URL redirect")
+                        current = urljoin(current, loc)
+                        _assert_public_input_url(current)
+                        continue
+                    resp.raise_for_status()
+                    size = 0
+                    with p.open("wb") as handle:
+                        for chunk in resp.iter_bytes():
+                            size += len(chunk)
+                            if size > MAX_INPUT_BYTES:
+                                raise HTTPException(status_code=413, detail="Input media exceeds 256 MiB limit")
+                            handle.write(chunk)
+                    return p
     return None
 
 
@@ -2396,7 +2469,7 @@ async def generate(
                         payload["neg_prompt_embeds_b64"] = engine.neg_embeds_b64
                     if cancel_ev.is_set():
                         raise HTTPException(status_code=499, detail="Render cancelled")
-                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=540.0, write=60.0, pool=10.0)) as cli:
                         resp = cli.post(
                             f"http://{ip}:{BURST_PORT}/generate",
                             json=payload,
@@ -2608,7 +2681,7 @@ async def generate_stanza(
                     if cancel_ev.is_set() or client_gone_ev.is_set():
                         _enqueue((json.dumps({"type": "cancelled"}) + "\n").encode("utf-8"))
                         return
-                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=120.0, pool=10.0)) as cli:
+                    with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=540.0, write=120.0, pool=10.0)) as cli:
                         with cli.stream(
                             "POST",
                             f"http://{ip}:{BURST_PORT}/generate-stanza",
@@ -3007,7 +3080,7 @@ async def generate_image_endpoint(
             payload = req.model_dump()
             payload["request_id"] = req_id
             payload["job_id"] = req.job_id
-            with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+            with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=540.0, write=60.0, pool=10.0)) as cli:
                 try:
                     resp = cli.post(
                         f"http://{ip}:{BURST_PORT}/image",
@@ -3167,7 +3240,7 @@ async def sketch_batch_endpoint(
                     return pending_items
 
             def _burst_worker(ip: str) -> None:
-                with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=180.0, write=60.0, pool=10.0)) as cli:
+                with httpx.Client(timeout=httpx.Timeout(connect=10.0, read=540.0, write=60.0, pool=10.0)) as cli:
                     while not cancel_ev.is_set() and not client_gone_ev.is_set():
                         try:
                             item, attempt = work_q.get_nowait()
