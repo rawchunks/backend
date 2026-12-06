@@ -419,6 +419,84 @@ export function readSignedSessionToken(request: FastifyRequest): SessionPayload 
   return null;
 }
 
+/**
+ * Root Fastify preHandler hook that hydrates `request.verifiedSession` from:
+ * 1. HMAC-signed `rc_session` cookie / `x-session-token` / `Bearer` token (~0.01ms, zero I/O),
+ * 2. Thirdweb `x-wallet-auth-token` (L1/Valkey cached 15m, verified on cold miss), or
+ * 3. Compose SDK `compose-*` API key (`Authorization` / `x-key-token` / `x-api-key`, L1/Valkey cached).
+ * Never throws so public routes stay unaffected; protected routes enforce it via `readUser()`.
+ */
+export async function hydrateVerifiedSession(request: FastifyRequest): Promise<void> {
+  const req = request as FastifyRequest & { verifiedSession?: SessionPayload };
+  if (req.verifiedSession?.sub) return;
+
+  // 1. Fast path: local HMAC verification (~0.01ms, zero I/O)
+  const signed = readSignedSessionToken(request);
+  if (signed?.sub) {
+    req.verifiedSession = signed;
+    return;
+  }
+
+  // 2. Thirdweb embedded wallet token
+  const walletToken = request.headers['x-wallet-auth-token'];
+  if (typeof walletToken === 'string' && walletToken.trim().length > 0 && walletToken.length <= 8192 && !/\s/.test(walletToken)) {
+    const reqAddr = typeof request.headers['x-session-user-address'] === 'string'
+      ? request.headers['x-session-user-address'].trim()
+      : null;
+    try {
+      if (reqAddr) {
+        const parsedReq = parseAddress(reqAddr).value;
+        const cached = await getCachedTokenIdentityAsync(walletToken, parsedReq);
+        if (cached) {
+          req.verifiedSession = {
+            sub: cached.owner,
+            evm: cached.addresses[0],
+            svm: cached.addresses[1],
+            iat: 0,
+            exp: Number.MAX_SAFE_INTEGER,
+          };
+          return;
+        }
+      }
+      const identity = await resolveEmbeddedWalletToken(walletToken, reqAddr);
+      req.verifiedSession = {
+        sub: identity.owner,
+        evm: identity.addresses[0],
+        svm: identity.addresses[1],
+        iat: 0,
+        exp: Number.MAX_SAFE_INTEGER,
+      };
+      return;
+    } catch {
+      // Leave unhydrated; protected routes will reject via readUser()
+    }
+  }
+
+  // 3. Compose SDK key (`Authorization: Bearer compose-*`, `x-key-token`, or `x-api-key`)
+  const apiKeyHeader = request.headers['x-api-key'];
+  const composeRaw =
+    extractSessionToken(request) ||
+    (typeof apiKeyHeader === 'string' && apiKeyHeader.trim().startsWith('compose-') ? apiKeyHeader.trim() : null);
+  if (composeRaw && composeRaw.startsWith('compose-')) {
+    try {
+      const payload = await verifyComposeToken(composeRaw);
+      if (payload?.sub) {
+        const parsedSub = parseAddress(payload.sub);
+        const pair = await getWalletPair(parsedSub.value).catch(() => null);
+        req.verifiedSession = {
+          sub: parsedSub.value,
+          ...(pair?.evmAddress ? { evm: pair.evmAddress } : parsedSub.kind === 'evm' ? { evm: parsedSub.value } : {}),
+          ...(pair?.svmAddress ? { svm: pair.svmAddress } : parsedSub.kind === 'svm' ? { svm: parsedSub.value } : {}),
+          iat: 0,
+          exp: payload.exp ?? Number.MAX_SAFE_INTEGER,
+        };
+      }
+    } catch {
+      // Leave unhydrated; protected routes will reject via readUser()
+    }
+  }
+}
+
 export async function resolveSession(request: FastifyRequest): Promise<Session | null> {
   // 1. First-party HttpOnly cross-subdomain cookie (.rawchunks.space SSO)
   const cookies = parseCookies(request.headers.cookie);
