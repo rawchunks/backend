@@ -279,3 +279,69 @@ export async function submitAudio(
     ...(durationSec !== null && durationSec > 0 ? { durationMs: Math.round(durationSec * 1000) } : {}),
   };
 }
+
+interface RawArtist {
+  name?: unknown;
+}
+
+interface RawRightsClaim {
+  distributor?: { name?: unknown } | null;
+  rights_owners?: Array<{ name?: unknown; share_percentage?: unknown }> | null;
+}
+
+interface RawExternalMetadata {
+  spotify?: { track?: { id?: unknown } | null } | null;
+  apple?: { track?: { id?: unknown } | null } | null;
+  deezer?: { track?: { id?: unknown } | null } | null;
+  youtube?: { vid?: unknown } | null;
+}
+
+interface RawHitResult {
+  title?: unknown;
+  artists?: unknown;
+  album?: { name?: unknown } | null;
+  label?: unknown;
+  release_date?: unknown;
+  duration_ms?: unknown;
+  distributors?: unknown;
+  rights_claim?: RawRightsClaim[] | null;
+  score?: unknown;
+  sample_begin_time_offset_ms?: unknown;
+  sample_end_time_offset_ms?: unknown;
+  db_begin_time_offset_ms?: unknown;
+  db_end_time_offset_ms?: unknown;
+  time_skew?: unknown;
+  frequency_skew?: unknown;
+  external_ids?: { isrc?: unknown } | null;
+  external_metadata?: RawExternalMetadata | null;
+}
+
+interface RawHitItem {
+  offset?: unknown;
+  played_duration?: unknown;
+  type?: unknown;
+  engine_type?: unknown;
+  score?: unknown;
+  result?: RawHitResult | null;
+}
+
+interface RawResultsEnvelope {
+  music?: unknown;
+  cover_songs?: unknown;
+  cover_files?: unknown;
+}
+
+function extractArtists(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const names: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const name = cleanText((item as RawArtist | null)?.name);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    names.push(name);
+  }
+  return names;
+}
