@@ -243,6 +243,7 @@ export async function upsampleCoverPrompt(
   const isAlbum = kind === 'album';
   const response = await fetch(NEBIUS_API_URL, {
     method: 'POST',
+    signal: AbortSignal.timeout(30_000),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${nebiusKey}`,
