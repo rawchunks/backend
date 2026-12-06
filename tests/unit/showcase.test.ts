@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { readWave } from '../../editing/audio.js';
-import { buildWaveSlice, extractWindow, parseWaveHeader } from '../../databases/showcase.js';
+import { encodeWave, readWave } from '../../editing/audio.js';
+import { extractWindow, parseWaveHeader } from '../../databases/showcase.js';
 
 function makeTestWav(rate: number, seconds: number, withListChunk = false): Buffer {
   const channels = 2;
@@ -76,7 +76,7 @@ describe('showcase WAV extract helpers', () => {
     const wav = makeTestWav(48000, 2, true);
     const header = parseWaveHeader(wav.subarray(0, 4096))!;
     const slicePcm = wav.subarray(header.dataOffset, header.dataOffset + 48000 * header.blockAlign);
-    const out = buildWaveSlice(header, slicePcm);
+    const out = encodeWave(header, slicePcm);
     const parsed = readWave(out);
     expect(parsed.rate).toBe(48000);
     expect(parsed.channels).toBe(2);

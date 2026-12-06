@@ -2,46 +2,32 @@ import { eq, inArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
 import { genreCovers } from './schema/genres.js';
 import { generateCoverArt } from '../generation/cover.js';
-import { cacheDel } from './cache.js';
-import { GENRE_TAGS, NON_GENRE_SLUGS } from '../options.js';
-import { getNetworkMode } from '../broker/payment.js';
+import { invalidateMarketSongCache } from './cache.js';
+import { GENRE_TAGS, STATIC_GENRE_COVERS } from '../options/catalog.js';
+import { NON_GENRE_SLUGS } from '../options/tags.js';
 
-export interface GenreCoverInfo {
+export interface Cover {
   slug: string;
   label: string;
   imageUrl: string | null;
   status: 'pending' | 'ready' | 'failed';
 }
 
-/**
- * Exact 1:1 static genre covers shipped in /public/genres/*.jpeg.
- * No related-genre aliases or keyword fallbacks—any other genre is generated
- * dynamically by the cover-art agent and persisted in `genre_covers`.
- */
-export const STATIC_GENRE_COVERS: Record<string, string> = {
-  'acid-techno': '/genres/acid-techno.jpeg',
-  'airy-lead-vocals': '/genres/airy-lead-vocals.jpeg',
-  'cinematic-strings': '/genres/cinematic-strings.jpeg',
-  'crisp-acoustic-drums': '/genres/crisp-acoustic-drums.jpeg',
-  'electronic': '/genres/electronic.jpeg',
-  'funky-electric-guitar': '/genres/funky-electric-guitar.jpeg',
-  'lo-fi-tape-saturation': '/genres/lo-fi-tape-saturation.jpeg',
-  'lush-backing-harmonies': '/genres/lush-backing-harmonies.jpeg',
-  'neural-glitch': '/genres/neural-glitch.jpeg',
-  'punchy-808-bass': '/genres/punchy-808-bass.jpeg',
-  'rock': '/genres/rock.jpeg',
-  'warm-analog-synth': '/genres/warm-analog-synth.jpeg',
-};
-
 const FAILED_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const STALE_PENDING_TIMEOUT_MS = 3 * 60 * 1000;
 const MAX_MEMORY_GENRE_COVERS = 500;
 const KNOWN_GENRE_SLUGS = new Set(
-  [...Object.keys(STATIC_GENRE_COVERS), ...GENRE_TAGS.map((g) => g.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''))].filter(Boolean),
+  [
+    ...Object.keys(STATIC_GENRE_COVERS),
+    ...GENRE_TAGS.map((g) => g.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')),
+  ].filter(Boolean),
 );
 
 const inFlightGenreGenerations = new Map<string, Promise<string | null>>();
-const memoryGenreCovers = new Map<string, { slug: string; label: string; imageUrl: string | null; status: 'pending' | 'ready' | 'failed'; updatedAt: number }>();
+const memoryGenreCovers = new Map<
+  string,
+  { slug: string; label: string; imageUrl: string | null; status: 'pending' | 'ready' | 'failed'; updatedAt: number }
+>();
 
 function setMemoryGenreCover(
   slug: string,
@@ -58,12 +44,11 @@ function setMemoryGenreCover(
 
 export function cleanGenreLabel(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
-  const stripped = raw
+  return raw
     .trim()
     .replace(/^#+/, '')
     .replace(/^genre:\s*/i, '')
     .trim();
-  return stripped;
 }
 
 export function normalizeGenreSlug(raw?: string | null): string {
@@ -105,27 +90,6 @@ export function extractGenreLabels(rawInputs?: (string | null | undefined)[] | n
   return result;
 }
 
-async function invalidateMarketFoldsCache(): Promise<void> {
-  try {
-    let mode: string | null = null;
-    try { mode = getNetworkMode(); } catch { mode = null; }
-    const modes = mode ? [mode] : ['testnet', 'mainnet'];
-    const keys = ['songs:all'];
-    for (const m of modes) {
-      keys.push(`songs:all:${m}`);
-      for (const limit of [12, 20, 50]) {
-        keys.push(`songs:market:folds:${m}:${limit}`);
-        for (const win of [15, 30, 60]) {
-          keys.push(`songs:market:folds:${m}:${limit}:${win}`);
-        }
-      }
-    }
-    await Promise.all(keys.map((k) => cacheDel(k)));
-  } catch {
-    // Ignore cache invalidation errors in background worker
-  }
-}
-
 async function generateAndPersistGenreCover(
   slug: string,
   label: string,
@@ -136,7 +100,6 @@ async function generateAndPersistGenreCover(
 
   const task = (async () => {
     try {
-      // Prompt the cover-art generator with the clean genre label (no duplicate title)
       const imageUrl = await generateFn({
         prompt: label,
         kind: 'genre',
@@ -174,7 +137,7 @@ async function generateAndPersistGenreCover(
         console.warn(`[GenreCoverPipeline] Failed to persist ready genre cover for "${slug}":`, dbErr);
       }
 
-      await invalidateMarketFoldsCache();
+      await invalidateMarketSongCache().catch(() => {});
       return imageUrl;
     } catch (err) {
       const now = new Date();
@@ -211,14 +174,14 @@ async function generateAndPersistGenreCover(
 /**
  * Verifies whether each genre already has an associated image (static or in `genre_covers`).
  * If a genre does not have an image yet, marks it `pending` and triggers the cover-art agent
- * in the background (parallel and non-blocking) with `prompt = genre` and `title = genre`.
+ * in the background (parallel and non-blocking).
  */
 export async function ensureGenreCovers(
   rawGenres?: (string | null | undefined)[] | null,
   options?: { generateFn?: typeof generateCoverArt; restrictGenerationToKnown?: boolean },
-): Promise<Record<string, GenreCoverInfo>> {
+): Promise<Record<string, Cover>> {
   const entries = extractGenreLabels(rawGenres).slice(0, 48);
-  const out: Record<string, GenreCoverInfo> = {};
+  const out: Record<string, Cover> = {};
   if (entries.length === 0) return out;
 
   const dynamicEntries: Array<{ slug: string; label: string }> = [];
@@ -263,7 +226,6 @@ export async function ensureGenreCovers(
     const dbRow = dbRowsBySlug.get(slug);
     const memRow = memoryGenreCovers.get(slug);
 
-    // 1. Already ready in DB or memory
     if (dbRow?.status === 'ready' && dbRow.image_url) {
       out[slug] = {
         slug,
@@ -283,7 +245,6 @@ export async function ensureGenreCovers(
       continue;
     }
 
-    // 2. Currently in-flight in this process
     if (inFlightGenreGenerations.has(slug)) {
       out[slug] = {
         slug,
@@ -294,7 +255,6 @@ export async function ensureGenreCovers(
       continue;
     }
 
-    // 3. Recently marked pending in DB (e.g. another worker instance)
     const dbUpdatedMs = dbRow?.updated_at ? new Date(dbRow.updated_at).getTime() : 0;
     if (dbRow?.status === 'pending' && nowMs - dbUpdatedMs < STALE_PENDING_TIMEOUT_MS) {
       out[slug] = {
@@ -306,7 +266,6 @@ export async function ensureGenreCovers(
       continue;
     }
 
-    // 4. Recently failed — wait for cooldown before re-triggering
     const lastFailedMs = Math.max(
       dbRow?.status === 'failed' ? dbUpdatedMs : 0,
       memRow?.status === 'failed' ? memRow.updatedAt : 0,
@@ -321,7 +280,6 @@ export async function ensureGenreCovers(
       continue;
     }
 
-    // 5. New genre (or stale pending/failed ready for retry): mark pending & dispatch non-blocking agent job
     if (options?.restrictGenerationToKnown && !KNOWN_GENRE_SLUGS.has(slug)) {
       continue;
     }
@@ -364,7 +322,6 @@ export async function ensureGenreCovers(
       status: 'pending',
     };
 
-    // Fire-and-forget so caller is never blocked
     void generateAndPersistGenreCover(slug, label, generateFn);
   }
 

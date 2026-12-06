@@ -1,9 +1,12 @@
 import type { FastifyPluginAsync } from 'fastify';
-import { getNetworkMode } from '../broker/payment.js';
-import { getR2Url, parseR2Url, readAudio, uploadToR2 } from '../storage/r2.js';
-import { sliceWave } from '../editing/audio.js';
+import { getNetworkMode } from '../broker/chains.js';
+import { getR2Url, parseR2Url } from '../storage/bucket.js';
+import { readAudio, uploadToR2 } from '../storage/r2.js';
+import { encodeWave, sliceWave } from '../editing/audio.js';
+import { SEPARATED_STEMS } from '../options/catalog.js';
 import { cacheGet, cacheSet, cached, singleFlight } from './cache.js';
-import { getSongById, isPublicInMode, projectSongs, queryPublicSongs } from './songs.js';
+import { getSongById } from './songs.js';
+import { isPublicInMode, projectSongs, queryPublicSongs } from './market.js';
 import type { Snippet } from './schema/songs.js';
 import { listStemsBySong } from './stems.js';
 import { getWalletPairsByAddresses } from './users.js';
@@ -12,12 +15,12 @@ import { ensureSnippet } from '../snippets/service.js';
 const EXTRACT_SECONDS = 16;
 const EXTRACT_OFFSET = 20;
 const EXTRACT_STALE_TTL = 86_400;
-const STEMS = ['master', 'vocals', 'drums', 'bass', 'other'] as const;
-export type StemKind = (typeof STEMS)[number];
-export type SeparatedStem = Exclude<StemKind, 'master'>;
+const STEMS = ['master', ...SEPARATED_STEMS] as const;
+export type Stem = (typeof STEMS)[number];
+export type Separated = (typeof SEPARATED_STEMS)[number];
 
 const STEM_SET = new Set<string>(STEMS);
-const SEPARATED_SET = new Set<string>(['vocals', 'drums', 'bass', 'other']);
+const SEPARATED_SET = new Set<string>(SEPARATED_STEMS);
 
 export interface Track {
   id: string;
@@ -31,7 +34,7 @@ export interface Track {
   likes: number;
   licensePrice: number;
   licenses: number;
-  stems: SeparatedStem[];
+  stems: Separated[];
   extractSeconds: number;
   snippetStart?: number;
   peaks?: number[];
@@ -42,7 +45,7 @@ export interface Catalog {
   tracks: Track[];
 }
 
-export interface WaveHeader {
+export interface Header {
   formatChunk: Buffer;
   channels: number;
   rate: number;
@@ -53,7 +56,7 @@ export interface WaveHeader {
   dataSize: number;
 }
 
-export function parseWaveHeader(head: Buffer): WaveHeader | null {
+export function parseWaveHeader(head: Buffer): Header | null {
   if (head.length < 44 || head.toString('ascii', 0, 4) !== 'RIFF' || head.toString('ascii', 8, 12) !== 'WAVE') {
     return null;
   }
@@ -114,21 +117,6 @@ export function extractWindow(
   return { start, end: Math.min(totalSeconds, start + EXTRACT_SECONDS) };
 }
 
-export function buildWaveSlice(header: WaveHeader, pcm: Buffer): Buffer {
-  const fmtLen = header.formatChunk.length;
-  const fmtPad = fmtLen & 1;
-  const out = Buffer.alloc(28 + fmtLen + fmtPad);
-  out.write('RIFF', 0, 'ascii');
-  out.writeUInt32LE(out.length + pcm.length - 8, 4);
-  out.write('WAVE', 8, 'ascii');
-  out.write('fmt ', 12, 'ascii');
-  out.writeUInt32LE(fmtLen, 16);
-  header.formatChunk.copy(out, 20);
-  out.write('data', 20 + fmtLen + fmtPad, 'ascii');
-  out.writeUInt32LE(pcm.length, 24 + fmtLen + fmtPad);
-  return Buffer.concat([out, pcm]);
-}
-
 async function fetchRange(url: string, start: number, end: number): Promise<Buffer | null> {
   const res = await fetch(url, { headers: { Range: `bytes=${start}-${end}` } });
   if (res.status !== 206 && res.status !== 200) return null;
@@ -156,20 +144,20 @@ async function sliceRemoteExtract(
     const pcm = await fetchRange(sourceUrl, byteStart, byteStart + byteLen - 1);
     if (pcm && pcm.length >= parsed.blockAlign) {
       const alignedLen = pcm.length - (pcm.length % parsed.blockAlign);
-      return buildWaveSlice(parsed, pcm.subarray(0, alignedLen));
+      return encodeWave(parsed, pcm.subarray(0, alignedLen));
     }
   }
   const { buffer } = await readAudio(sourceUrl, 'audio/wav');
   const fullHead = parseWaveHeader(buffer);
-  const totalSec = fullHead ? (fullHead.dataSize / fullHead.blockAlign) / fullHead.rate : 180;
+  const totalSec = fullHead ? fullHead.dataSize / fullHead.blockAlign / fullHead.rate : 180;
   const win = extractWindow(totalSec, snippet);
   return sliceWave(buffer, win);
 }
 
-function normalizeStemName(raw?: string | null): StemKind | null {
+function normalizeStemName(raw?: string | null): Stem | null {
   const clean = (raw || '').trim().toLowerCase();
   if (clean === 'master') return 'master';
-  if (SEPARATED_SET.has(clean)) return clean as SeparatedStem;
+  if (SEPARATED_SET.has(clean)) return clean as Separated;
   return null;
 }
 
@@ -200,15 +188,17 @@ async function buildCatalog(): Promise<Catalog> {
 
   const tracks: Track[] = withAudio.map((song, i) => {
     const rows = stemLists[i] || [];
-    const available = new Set<SeparatedStem>();
+    const available = new Set<Separated>();
     for (const row of rows) {
       const kind = normalizeStemName(row.name);
       if (kind && kind !== 'master' && row.url && parseR2Url(row.url)) {
         available.add(kind);
       }
     }
-    const orderedStems: SeparatedStem[] = (['vocals', 'drums', 'bass', 'other'] as const).filter((k) => available.has(k));
-    const tags = Array.isArray(song.tags) ? song.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).slice(0, 4) : [];
+    const orderedStems: Separated[] = SEPARATED_STEMS.filter((k) => available.has(k));
+    const tags = Array.isArray(song.tags)
+      ? song.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0).slice(0, 4)
+      : [];
 
     return {
       id: song.id,
@@ -228,7 +218,6 @@ async function buildCatalog(): Promise<Catalog> {
     };
   });
 
-  // Prioritize tracks with all 4 real separated stems, cover art, and active remix licenses
   tracks.sort((a, b) => {
     const score = (t: Track) =>
       (t.stems.length === 4 ? 1000 : t.stems.length * 100) +
@@ -258,17 +247,15 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
     if (!STEM_SET.has(rawStem)) {
       return reply.status(400).send({ error: 'Invalid stem name' });
     }
-    const stem = rawStem as StemKind;
+    const stem = rawStem as Stem;
 
     const song = await getSongById(id);
     if (!song || !isPublicInMode(song)) {
       return reply.status(404).send({ error: 'Track not found' });
     }
 
-    // Resolve smart snippet window so master & separated stems remain sample-accurate phase-locked
     const smartSnippet = song.snippet?.url ? song.snippet : await ensureSnippet(song).catch(() => null);
 
-    // Master showcase audio directly serves the smart compressed MP3 snippet when available
     if (stem === 'master' && smartSnippet?.url) {
       reply.header('Cache-Control', 'public, max-age=86400');
       return reply.redirect(smartSnippet.url, 302);
@@ -287,7 +274,6 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       return reply.redirect(knownUrl, 302);
     }
 
-    // Check if the isolated smart-window extract already exists on R2
     try {
       const head = await fetch(extractUrl, { method: 'HEAD' });
       if (head.ok) {
@@ -299,7 +285,6 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       // Proceed to slice and store
     }
 
-    // Resolve source URL server-side (never exposed to client)
     let sourceUrl: string | null = null;
     if (stem === 'master') {
       sourceUrl = song.url || null;
