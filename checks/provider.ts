@@ -378,3 +378,64 @@ function extractSegment(item: RawHitItem, result: RawHitResult): Segment {
     ...(sourceEnd !== undefined ? { sourceEnd } : {}),
   };
 }
+
+function resolveMusicKind(_item: RawHitItem, result: RawHitResult): Match['kind'] {
+  const timeSkew = finiteNumber(result.time_skew);
+  const freqSkew = finiteNumber(result.frequency_skew);
+  if ((timeSkew !== null && timeSkew !== 0) || (freqSkew !== null && freqSkew !== 0)) {
+    return 'derivative';
+  }
+  return 'audio';
+}
+
+function metadataIdentityKey(title: string, artists: string[]): string {
+  const normTitle = title.trim().toLowerCase();
+  const normArtists = [...artists].map((a) => a.trim().toLowerCase()).sort().join(',');
+  return `${normTitle}|${normArtists}`;
+}
+
+function extractOwner(res: RawHitResult): string | null {
+  if (Array.isArray(res.rights_claim)) {
+    for (const claim of res.rights_claim) {
+      if (Array.isArray(claim?.rights_owners)) {
+        for (const owner of claim.rights_owners) {
+          const name = cleanText(owner?.name);
+          if (name) return name;
+        }
+      }
+      const distName = cleanText(claim?.distributor?.name);
+      if (distName) return distName;
+    }
+  }
+  if (Array.isArray(res.distributors)) {
+    for (const dist of res.distributors) {
+      const name = cleanText(dist);
+      if (name) return name;
+    }
+  }
+  return cleanText(res.label);
+}
+
+function extractId(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (typeof value === 'number' && Number.isFinite(value)) return String(Math.trunc(value));
+  return null;
+}
+
+function extractLinks(res: RawHitResult, sourceStart?: number): Links | undefined {
+  const ext = res.external_metadata;
+  if (!ext || typeof ext !== 'object') return undefined;
+  const links: Links = {};
+  const spotifyId = extractId(ext.spotify?.track?.id);
+  if (spotifyId) links.spotify = `https://open.spotify.com/track/${encodeURIComponent(spotifyId)}`;
+  const appleId = extractId(ext.apple?.track?.id);
+  if (appleId) links.apple = `https://music.apple.com/song/${encodeURIComponent(appleId)}`;
+  const deezerId = extractId(ext.deezer?.track?.id);
+  if (deezerId) links.deezer = `https://www.deezer.com/track/${encodeURIComponent(deezerId)}`;
+  const ytId = extractId(ext.youtube?.vid);
+  if (ytId) {
+    const t = sourceStart !== undefined && sourceStart > 0 ? `&t=${Math.floor(sourceStart)}s` : '';
+    links.youtube = `https://www.youtube.com/watch?v=${encodeURIComponent(ytId)}${t}`;
+  }
+  return Object.keys(links).length > 0 ? links : undefined;
+}
