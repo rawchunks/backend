@@ -152,8 +152,10 @@ function isRevokedToken(token: string): boolean {
 }
 
 function revokeToken(token: string): void {
-  const hash = createHash('sha256').update(token).digest('hex');
+  const clean = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  const hash = createHash('sha256').update(clean).digest('hex');
   revokedSessionTokens.set(hash, Date.now() + 30 * 60 * 1000);
+  void cacheDel(`id:cmp:${hash}`).catch(() => {});
 }
 
 export function extractSessionToken(req: FastifyRequest): string | null {
@@ -195,6 +197,69 @@ export function parseComposeToken(token: string): KeyPayload | null {
   } catch {
     return null;
   }
+}
+
+const COMPOSE_TOKEN_MAX_TTL_SEC = 300;
+const COMPOSE_TOKEN_L1_TTL_MS = 60_000;
+
+/**
+ * Cryptographically verifies a `compose-*` session token against Compose (`GET /api/keys/:keyId`),
+ * caching verified active payloads briefly in L1+Valkey to avoid per-request latency while
+ * closing unsigned JWT spoofing when no local signing secret is configured.
+ */
+export async function verifyComposeToken(token: string): Promise<KeyPayload | null> {
+  if (!token || typeof token !== 'string') return null;
+  const clean = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
+  const payload = parseComposeToken(clean);
+  if (!payload || !payload.network) return null;
+  const network = payload.network;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.exp && payload.exp < nowSec) return null;
+
+  // If a local signing secret is configured, parseComposeToken already verified HMAC-SHA256.
+  if (process.env.COMPOSE_JWT_SECRET || process.env.COMPOSE_SESSION_SECRET) {
+    return payload;
+  }
+
+  const hash = createHash('sha256').update(clean).digest('hex');
+  const cacheKey = `id:cmp:${hash}`;
+  const cached = await cacheGet<KeyPayload | false>(cacheKey, COMPOSE_TOKEN_L1_TTL_MS);
+  if (cached !== undefined) {
+    if (!cached) return null;
+    if (cached.exp && cached.exp < Math.floor(Date.now() / 1000)) return null;
+    return cached;
+  }
+
+  return singleFlight(`sf:${cacheKey}`, async () => {
+    try {
+      const client = createComposeClient({
+        token: clean,
+        userAddress: payload.sub,
+        network,
+      });
+      const record = await client.keys.get(payload.keyId);
+      if (
+        !record ||
+        record.keyId !== payload.keyId ||
+        Boolean(record.revokedAt) ||
+        (typeof record.expiresAt === 'number' && record.expiresAt <= Date.now())
+      ) {
+        await cacheSet<false>(cacheKey, false, 30, 15_000);
+        return null;
+      }
+      const remainingSec = typeof record.expiresAt === 'number'
+        ? Math.max(1, Math.floor((record.expiresAt - Date.now()) / 1000))
+        : COMPOSE_TOKEN_MAX_TTL_SEC;
+      const ttlSec = Math.min(COMPOSE_TOKEN_MAX_TTL_SEC, remainingSec);
+      await cacheSet(cacheKey, payload, ttlSec, Math.min(COMPOSE_TOKEN_L1_TTL_MS, ttlSec * 1000));
+      return payload;
+    } catch (error) {
+      if (error instanceof APIError && (error.status === 401 || error.status === 403 || error.status === 404)) {
+        await cacheSet<false>(cacheKey, false, 30, 15_000);
+      }
+      return null;
+    }
+  });
 }
 
 export function getPlatformTreasury(network: string): string {
