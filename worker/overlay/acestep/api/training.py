@@ -733,26 +733,73 @@ def _slice_vocal_chunks(
     return out_samples
 
 
+def _assert_public_source_url(url: str, *, allow_cloudflare_api: bool = False) -> None:
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Unsupported source audio URL")
+    host = parsed.hostname.lower().rstrip(".")
+    if allow_cloudflare_api and host == "api.cloudflare.com" and parsed.scheme == "https":
+        return
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".svc", ".cluster.local")):
+        raise ValueError("Source audio host is not permitted")
+    try:
+        ip = ipaddress.ip_address(host)
+        if not ip.is_global:
+            raise ValueError("Source audio IP is not permitted")
+        return
+    except ValueError as exc:
+        if "not permitted" in str(exc):
+            raise
+    infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    if not infos:
+        raise ValueError("Could not resolve source audio host")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise ValueError("Source audio resolves to a private address")
+
+
 async def download_source(url: str, destination: Path):
     import httpx
+    from urllib.parse import urljoin
+
     req_url = url
     req_headers: dict[str, str] = {}
+    is_r2_auth = False
     try:
         from acestep.api.adapters import r2_authenticated_request
         req_url, req_headers = r2_authenticated_request(url)
+        is_r2_auth = bool(req_headers)
     except Exception:
         req_url = url
         req_headers = {}
-    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=10), follow_redirects=True) as client:
-        async with client.stream("GET", req_url, headers=req_headers) as response:
-            response.raise_for_status()
-            with destination.open("wb") as handle:
-                size = 0
-                async for chunk in response.aiter_bytes():
-                    size += len(chunk)
-                    if size > 256 * 1024 * 1024:
-                        raise ValueError("Source audio exceeds 256 MiB")
-                    handle.write(chunk)
+    _assert_public_source_url(req_url, allow_cloudflare_api=is_r2_auth)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(300, connect=10), follow_redirects=False) as client:
+        current_url = req_url
+        current_headers = req_headers
+        for hop in range(4):
+            async with client.stream("GET", current_url, headers=current_headers) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location or hop == 3:
+                        raise ValueError("Invalid or excessive redirect while fetching source audio")
+                    current_url = urljoin(current_url, location)
+                    current_headers = {}
+                    _assert_public_source_url(current_url, allow_cloudflare_api=False)
+                    continue
+                response.raise_for_status()
+                with destination.open("wb") as handle:
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > 256 * 1024 * 1024:
+                            raise ValueError("Source audio exceeds 256 MiB")
+                        handle.write(chunk)
+                break
     if not destination.stat().st_size:
         raise ValueError("Source audio is empty")
 
