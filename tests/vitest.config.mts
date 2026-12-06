@@ -18,7 +18,7 @@ export default defineConfig({
     maxWorkers: 4,
     coverage: {
       provider: 'v8',
-      include: ['index.ts', 'broker/**/*.ts', 'databases/**/*.ts', 'generation/**/*.ts', 'editing/**/*.ts', 'voice/**/*.ts', 'storage/**/*.ts'],
+      include: ['index.ts', 'broker/**/*.ts', 'checks/**/*.ts', 'databases/**/*.ts', 'generation/**/*.ts', 'editing/**/*.ts', 'voice/**/*.ts', 'storage/**/*.ts'],
       exclude: ['**/*.d.ts', '**/*.test.ts'],
       reportsDirectory: 'tests/coverage',
       reporter: ['text', 'json-summary', 'html'],
