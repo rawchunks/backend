@@ -390,6 +390,35 @@ async function resolveFromSignedToken(rawToken: string, via: 'cookie' | 'bearer'
   return { address: pair.evmAddress || pair.svmAddress, pair, via };
 }
 
+export function readSignedSessionToken(request: FastifyRequest): SessionPayload | null {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cookies = parseCookies(request.headers.cookie);
+  if (cookies[SESSION_COOKIE]) {
+    const payload = verifyToken<SessionPayload>(cookies[SESSION_COOKIE]);
+    if (payload && typeof payload.sub === 'string' && (!payload.exp || payload.exp >= nowSec)) {
+      return payload;
+    }
+  }
+  const sessionHeader = request.headers['x-session-token'];
+  if (typeof sessionHeader === 'string' && sessionHeader.trim().length > 0) {
+    const payload = verifyToken<SessionPayload>(sessionHeader.trim());
+    if (payload && typeof payload.sub === 'string' && (!payload.exp || payload.exp >= nowSec)) {
+      return payload;
+    }
+  }
+  const authHeader = request.headers.authorization;
+  if (typeof authHeader === 'string' && /^Bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+    if (bearer && !bearer.startsWith('compose-')) {
+      const payload = verifyToken<SessionPayload>(bearer);
+      if (payload && typeof payload.sub === 'string' && (!payload.exp || payload.exp >= nowSec)) {
+        return payload;
+      }
+    }
+  }
+  return null;
+}
+
 export async function resolveSession(request: FastifyRequest): Promise<Session | null> {
   // 1. First-party HttpOnly cross-subdomain cookie (.rawchunks.space SSO)
   const cookies = parseCookies(request.headers.cookie);
