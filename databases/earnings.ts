@@ -972,9 +972,9 @@ export async function getCreatorEarnings(
             ? computedLicenseGrossAtomics
             : licenseEntry.grossAtomics;
 
-        // If on-chain shows more licenses sold than recorded in song_earnings, persist the on-chain license sale
+        // If on-chain shows more licenses sold than recorded in song_earnings, persist the on-chain license sale (bounded per sync)
         if (licensesSold > licenseEntry.count && licensePriceAtomics > 0n && network) {
-          const missingCount = licensesSold - licenseEntry.count;
+          const missingCount = Math.min(licensesSold - licenseEntry.count, 100);
           const unitGross = licensePriceAtomics;
           const unitCreator = (unitGross * CREATOR_SHARE_BPS) / BPS_DENOMINATOR;
           for (let idx = 0; idx < missingCount; idx++) {
