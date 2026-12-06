@@ -3,7 +3,8 @@ import { songDb } from './client.js';
 import { genreCovers } from './schema/genres.js';
 import { generateCoverArt } from '../generation/cover.js';
 import { cacheDel } from './cache.js';
-import { NON_GENRE_SLUGS } from '../options.js';
+import { GENRE_TAGS, NON_GENRE_SLUGS } from '../options.js';
+import { getNetworkMode } from '../broker/payment.js';
 
 export interface GenreCoverInfo {
   slug: string;
@@ -34,9 +35,26 @@ export const STATIC_GENRE_COVERS: Record<string, string> = {
 
 const FAILED_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const STALE_PENDING_TIMEOUT_MS = 3 * 60 * 1000;
+const MAX_MEMORY_GENRE_COVERS = 500;
+const KNOWN_GENRE_SLUGS = new Set(
+  [...Object.keys(STATIC_GENRE_COVERS), ...GENRE_TAGS.map((g) => g.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''))].filter(Boolean),
+);
 
 const inFlightGenreGenerations = new Map<string, Promise<string | null>>();
 const memoryGenreCovers = new Map<string, { slug: string; label: string; imageUrl: string | null; status: 'pending' | 'ready' | 'failed'; updatedAt: number }>();
+
+function setMemoryGenreCover(
+  slug: string,
+  entry: { slug: string; label: string; imageUrl: string | null; status: 'pending' | 'ready' | 'failed'; updatedAt: number },
+): void {
+  if (memoryGenreCovers.has(slug)) memoryGenreCovers.delete(slug);
+  while (memoryGenreCovers.size >= MAX_MEMORY_GENRE_COVERS) {
+    const oldest = memoryGenreCovers.keys().next().value;
+    if (oldest === undefined) break;
+    memoryGenreCovers.delete(oldest);
+  }
+  memoryGenreCovers.set(slug, entry);
+}
 
 export function cleanGenreLabel(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
