@@ -1,0 +1,600 @@
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import { RequestError } from '../error.js';
+import { normalizeAddress, parseAddress } from '../address.js';
+import { checkUserOrPair, readSong, readTake, readUser } from '../guard.js';
+import { resolveIdentityAddresses } from '../users.js';
+import {
+  buildRemixDraft,
+  copySong,
+  createSong,
+  deleteSong,
+  getFullSongProject,
+  getSongById,
+  listSongsByCreator,
+  updateSong,
+} from '../songs.js';
+import * as songsModule from '../songs.js';
+import {
+  getMarketFolds,
+  isPublicInMode,
+  listAllSongs,
+  projectSongs,
+  queryPublicSongs,
+  type Folds,
+} from '../market.js';
+import * as marketModule from '../market.js';
+import { incrementSongPlay } from '../social.js';
+import { listStemsBySong } from '../stems.js';
+import { deleteTake, listTakesBySong } from '../takes.js';
+import { ensureGenreCovers } from '../genres.js';
+import { verifyOnChainRemixLicense } from '../chain.js';
+import { recordSongEarning } from '../earnings/ledger.js';
+import type { NewSong } from '../schema/songs.js';
+import { getNetworkMode } from '../../broker/chains.js';
+import { computeCreatorShare, type Config } from '../../broker/pricing.js';
+import { extractSessionToken, verifyComposeToken } from '../../broker/compose.js';
+import { requireSessionPayment } from '../../broker/payment.js';
+import { settleStreamCheckpoint } from '../../broker/playback.js';
+import { readSignedSessionToken } from '../../auth/token.js';
+import { waitForInFlightAudio } from '../../storage/r2.js';
+import {
+  OWNER_CACHE_CONTROL,
+  OWNER_VARY_HEADER,
+  PUBLIC_CACHE_CONTROL,
+  address,
+  failure,
+  isAuthenticatedOwner,
+  isPrivateWorkspacePlaybackContext,
+  projectOne,
+  requireSongReader,
+  resolveViewerAddresses,
+  text,
+} from './shared.js';
+
+const integerQuery = (minimum: number) =>
+  z
+    .string()
+    .regex(/^\d+$/)
+    .transform(Number)
+    .refine((value) => Number.isSafeInteger(value) && value >= minimum);
+
+const listQuery = z.object({
+  creator: z.string().optional(),
+  limit: integerQuery(1).optional(),
+  offset: integerQuery(0).optional(),
+  sort: z.enum(['new', 'popular']).optional(),
+  genre: z.string().optional(),
+  search: z.string().optional(),
+  sinceMinutes: integerQuery(1).optional(),
+  paginated: z.string().optional(),
+});
+
+const songPatch = z
+  .object({
+    title: text.optional(),
+    version: z.number().int().positive().optional(),
+    source: text.nullable().optional(),
+    is_remix: z.boolean().optional(),
+    url: text.optional(),
+    licenses: z.number().int().nonnegative().optional(),
+    stream_price: z.number().finite().nonnegative().optional(),
+    license_price: z.number().finite().nonnegative().optional(),
+    duration: z.number().finite().nonnegative().nullable().optional(),
+    tags: z.array(z.string()).optional(),
+    genres: z.array(z.string()).optional(),
+    production: z.array(z.string()).optional(),
+    mood: z.array(z.string()).optional(),
+    vocal: z.array(z.string()).optional(),
+    metadata_cid: z.string().nullable().optional(),
+    image: z.string().nullable().optional(),
+    video: z.string().nullable().optional(),
+    public: z.boolean().optional(),
+    network: text.nullable().optional(),
+    chain_song_id: text.nullable().optional(),
+    tx_hash: text.nullable().optional(),
+  })
+  .strict()
+  .refine((data) => Object.keys(data).length > 0, 'At least one song field is required');
+
+async function projectFolds(folds: Folds) {
+  const [newReleasesSongs, popularSongs, genres, creators] = await Promise.all([
+    projectSongs(folds.newReleases.songs),
+    projectSongs(folds.popular.songs),
+    Promise.all(folds.genres.map(async (group) => ({ ...group, songs: await projectSongs(group.songs) }))),
+    Promise.all(folds.creators.map(async (group) => ({ ...group, songs: await projectSongs(group.songs) }))),
+  ]);
+  return {
+    ...folds,
+    newReleases: { ...folds.newReleases, songs: newReleasesSongs },
+    popular: { ...folds.popular, songs: popularSongs },
+    genres,
+    creators,
+  };
+}
+
+export async function resolveSongStreamPayment(request: FastifyRequest): Promise<Config | null> {
+  const { id } = request.params as { id: string };
+  const song = await getSongById(id);
+  if (!song) {
+    throw new RequestError('Song not found', 404);
+  }
+  (request as any).song = song;
+
+  const creator = normalizeAddress(song.creator);
+  const publicInMode = isPublicInMode(song);
+  let verifiedCreator = false;
+  if (typeof request.headers['x-wallet-auth-token'] === 'string' && request.headers['x-wallet-auth-token'].trim().length > 0) {
+    const { authenticate } = await import('../../credits/auth.js');
+    const identity = await authenticate(request);
+    if (identity.addresses.includes(creator)) verifiedCreator = true;
+  } else {
+    const token = extractSessionToken(request);
+    const payload = token ? await verifyComposeToken(token) : null;
+    if (payload?.sub) {
+      const sub = normalizeAddress(payload.sub);
+      const isCreator =
+        sub === creator ||
+        (await checkUserOrPair(sub, song.creator).then(
+          () => true,
+          () => false,
+        ));
+      if (isCreator) {
+        request.headers['x-session-user-address'] = payload.sub;
+        verifiedCreator = true;
+      }
+    } else {
+      const signedSession = readSignedSessionToken(request, song.creator);
+      if (signedSession?.sub) {
+        const isCreator = await checkUserOrPair(parseAddress(signedSession.sub).value, song.creator).then(
+          () => true,
+          () => false,
+        );
+        if (isCreator) verifiedCreator = true;
+      }
+    }
+  }
+  if (verifiedCreator) return null;
+  if (!publicInMode) {
+    await readSong(request, song.id);
+    return null;
+  }
+  const rate = Math.round(song.stream_price * 1000000);
+  const durationSec = song.duration && song.duration > 0 ? song.duration : 180;
+  const durationMs = Math.ceil(durationSec * 1000);
+  if (!Number.isSafeInteger(rate) || rate < 0 || !Number.isSafeInteger(durationMs) || durationMs <= 0) {
+    throw new RequestError('Streaming price or duration unavailable', 503);
+  }
+  if (!rate) return null;
+  return {
+    amountWei: String((BigInt(rate) * BigInt(durationMs) + 59999n) / 60000n),
+    priceUsd: song.stream_price,
+    durationMs,
+    action: 'stream-playback',
+    creatorAddress: song.creator,
+  };
+}
+
+export const songRoutes: FastifyPluginAsync = async (app) => {
+  app.get('/songs', async (request, reply) => {
+    try {
+      const query = listQuery.parse(request.query);
+      if (query.creator && !query.paginated && !query.sort && !query.genre && !query.search) {
+        address.parse(query.creator);
+        await checkUserOrPair(readUser(request), query.creator);
+        const rows =
+          query.limit === undefined && query.offset === undefined
+            ? await listSongsByCreator(query.creator)
+            : await listSongsByCreator(query.creator, query.limit, query.offset);
+        return reply.send(await projectSongs(rows, { includePrivateAlbums: true }));
+      }
+      if (query.paginated === 'true' || query.sort || query.genre || query.search || query.sinceMinutes) {
+        reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+        const result = await queryPublicSongs({
+          sort: query.sort,
+          limit: query.limit,
+          offset: query.offset,
+          creator: query.creator,
+          genre: query.genre,
+          search: query.search,
+          sinceMinutes: query.sinceMinutes,
+        });
+        const items = await projectSongs(result.items);
+        return reply.send(query.paginated === 'true' ? { ...result, items } : items);
+      }
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      const rows =
+        query.limit === undefined && query.offset === undefined
+          ? await listAllSongs()
+          : await listAllSongs(query.limit, query.offset);
+      return reply.send(await projectSongs(rows));
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to list songs');
+    }
+  });
+
+  app.get('/songs/new', async (request, reply) => {
+    try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      const query = listQuery.parse(request.query);
+      const result = await queryPublicSongs({
+        sort: 'new',
+        limit: query.limit ?? 20,
+        offset: query.offset ?? 0,
+        creator: query.creator,
+        genre: query.genre,
+        search: query.search,
+        sinceMinutes: query.sinceMinutes,
+      });
+      return reply.send({ ...result, items: await projectSongs(result.items) });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to list new songs');
+    }
+  });
+
+  app.get('/songs/popular', async (request, reply) => {
+    try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      const query = listQuery.parse(request.query);
+      const result = await queryPublicSongs({
+        sort: 'popular',
+        limit: query.limit ?? 20,
+        offset: query.offset ?? 0,
+        creator: query.creator,
+        genre: query.genre,
+        search: query.search,
+      });
+      return reply.send({ ...result, items: await projectSongs(result.items) });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to list popular songs');
+    }
+  });
+
+  app.get('/market/folds', async (request, reply) => {
+    try {
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      const { limit, windowMinutes } = request.query as { limit?: string; windowMinutes?: string };
+      const foldLimit = limit ? Math.min(Math.max(Number(limit) || 50, 4), 100) : 50;
+      const winMin = windowMinutes ? Number(windowMinutes) || 60 : 60;
+      const folds = await getMarketFolds(foldLimit, winMin);
+      return reply.send(await projectFolds(folds));
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to load market folds');
+    }
+  });
+
+  app.get('/genres/covers', async (request, reply) => {
+    try {
+      reply.header('Cache-Control', 'public, max-age=300, stale-while-revalidate=3600');
+      const { genres } = request.query as { genres?: string | string[] };
+      const rawList = (
+        Array.isArray(genres) ? genres : typeof genres === 'string' ? genres.split(',') : []
+      ).slice(0, 24);
+      const covers = await ensureGenreCovers(rawList, { restrictGenerationToKnown: true });
+      return reply.send({ covers });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to load genre covers');
+    }
+  });
+
+  app.post('/songs/:id/play', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      if (isPrivateWorkspacePlaybackContext(request)) {
+        const existing = await getSongById(id);
+        if (!existing) return reply.status(404).send({ error: 'Song not found' });
+        return reply.send({
+          id: existing.id,
+          plays: existing.plays ?? 0,
+          last_played_at: existing.last_played_at,
+          skipped: true,
+        });
+      }
+      const viewerAddresses = resolveViewerAddresses(request);
+      const fallbackViewer =
+        (request.headers['cf-connecting-ip'] as string | undefined) || request.ip || undefined;
+      const updated = await incrementSongPlay(
+        id,
+        viewerAddresses.length > 0 ? viewerAddresses : fallbackViewer,
+      );
+      if (!updated) return reply.status(404).send({ error: 'Song not found' });
+      return reply.send({
+        id: updated.id,
+        plays: updated.plays ?? 0,
+        last_played_at: updated.last_played_at,
+      });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to record song play');
+    }
+  });
+
+  app.get('/songs/:id', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const creator =
+        typeof (request.query as { creator?: string })?.creator === 'string'
+          ? (request.query as { creator?: string }).creator!.trim()
+          : undefined;
+      let existing = await getSongById(id);
+      if (!existing && typeof marketModule.getSongByTitleSlug === 'function') {
+        existing = await marketModule.getSongByTitleSlug(id, creator);
+      }
+      if (!existing) return reply.status(404).send({ error: 'Song not found' });
+      let viewerIsOwner = false;
+      if (!isPublicInMode(existing)) {
+        await readSong(request, existing.id);
+        viewerIsOwner = true;
+      } else {
+        viewerIsOwner = await isAuthenticatedOwner(request, existing.creator);
+      }
+      reply.header('Vary', OWNER_VARY_HEADER);
+      if (viewerIsOwner) {
+        reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+      }
+      const project = await getFullSongProject(existing.id);
+      if (!project?.song) return reply.status(404).send({ error: 'Song not found' });
+      return reply.send({
+        ...project,
+        song: await projectOne(project.song, { includePrivateAlbums: viewerIsOwner }),
+      });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to retrieve song');
+    }
+  });
+
+  const streamSongHandler = async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const song = (request as any).song || (await getSongById(id));
+      if (!song) return reply.status(404).send({ error: 'Song not found' });
+
+      const isCreator = reply.getHeader('x-creator-exempt') === 'true';
+      const paymentIntentId = (request as any).paymentIntentId || null;
+
+      if (typeof waitForInFlightAudio === 'function' && song.url) {
+        await waitForInFlightAudio(song.url);
+      }
+
+      if (request.headers.accept?.includes('application/json')) {
+        return reply.send({
+          id: song.id,
+          title: song.title,
+          url: song.url,
+          duration: song.duration,
+          creator: song.creator,
+          isCreator,
+          paymentIntentId,
+          streamPriceUsd: isCreator ? 0 : song.stream_price,
+          streamPriceWei: isCreator ? '0' : Math.round(song.stream_price * 1_000_000).toString(),
+        });
+      }
+
+      return reply.redirect(song.url);
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to stream song');
+    }
+  };
+
+  const streamCheckpointHandler = async (request: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const listenedSeconds = (request.body as any)?.listenedSeconds;
+      if (
+        typeof listenedSeconds !== 'number' ||
+        !Number.isFinite(listenedSeconds) ||
+        listenedSeconds < 0 ||
+        ((request.body as any)?.terminal !== undefined && typeof (request.body as any)?.terminal !== 'boolean')
+      ) {
+        throw new RequestError('Invalid playback checkpoint', 400);
+      }
+      const isPrivateWorkspacePlayback = isPrivateWorkspacePlaybackContext(request);
+      const viewerAddresses = resolveViewerAddresses(request);
+      const viewer =
+        (request.headers['x-user-address'] as string | undefined) ||
+        (request.headers['x-session-user-address'] as string | undefined) ||
+        request.ip;
+
+      const intentId = String((request.body as any)?.paymentIntentId || '');
+      if (request.headers['x-credit-source'] || intentId.startsWith('crd:')) {
+        return reply.status(402).send({ error: 'Streaming requires an active wallet session' });
+      }
+      const song = await getSongById(id);
+      if (!song) return reply.status(404).send({ error: 'Song not found' });
+
+      const body = request.body as { paymentIntentId?: string; listenedSeconds?: number } | undefined;
+      const paymentIntentId = body?.paymentIntentId;
+      if (!paymentIntentId) {
+        return reply.status(400).send({ error: 'paymentIntentId is required for stream checkpoint' });
+      }
+
+      const network = request.headers['x-network-id'] as string;
+      if (!network) throw new RequestError('x-network-id is required', 400);
+
+      const result = await settleStreamCheckpoint({
+        paymentIntentId,
+        network,
+        listenedSeconds,
+        token: extractSessionToken(request) || undefined,
+        songId: id,
+        terminal: (request.body as any)?.terminal === true,
+      });
+
+      if (listenedSeconds >= 10 && !isPrivateWorkspacePlayback) {
+        await incrementSongPlay(id, viewerAddresses.length > 0 ? viewerAddresses : viewer || paymentIntentId).catch(
+          () => {},
+        );
+      }
+
+      for (const [name, value] of Object.entries(result.headers || {})) reply.header(name, value);
+      reply.header('access-control-expose-headers', Object.keys(result.headers || {}).join(', '));
+      return reply
+        .status(result.status === 'queued' || result.status === 'submitted' ? 202 : 200)
+        .send({ success: true, result });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to settle stream checkpoint');
+    }
+  };
+
+  app.get('/songs/:id/stream', { preHandler: [requireSessionPayment(resolveSongStreamPayment, { metered: true })] }, streamSongHandler);
+  app.get('/stream/:id', { preHandler: [requireSessionPayment(resolveSongStreamPayment, { metered: true })] }, streamSongHandler);
+  app.post('/songs/:id/stream/checkpoint', streamCheckpointHandler);
+  app.post('/stream/:id/checkpoint', streamCheckpointHandler);
+
+  app.get('/songs/:id/stems', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      await requireSongReader(request, id);
+      return reply.send(await listStemsBySong(id));
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to retrieve stems');
+    }
+  });
+
+  app.patch('/songs/:id', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      await readSong(request, id);
+      const { network, chain_song_id, tx_hash, ...rest } = songPatch.parse(request.body);
+      const mode = getNetworkMode();
+      const patch: Partial<NewSong> = {
+        ...rest,
+        ...(network !== undefined ? { [mode]: network } : {}),
+        ...(chain_song_id !== undefined ? { chain_song_id: chain_song_id ? { [mode]: chain_song_id } : null } : {}),
+        ...(tx_hash !== undefined ? { tx_hash: tx_hash ? { [mode]: tx_hash } : null } : {}),
+      };
+      const updated = await updateSong(id, patch);
+      return updated
+        ? reply.send(await projectOne(updated, { includePrivateAlbums: true }))
+        : reply.status(404).send({ error: 'Song not found' });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to update song');
+    }
+  });
+
+  app.post('/songs/:id/remix', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const creator = readUser(request);
+      const source = await requireSongReader(request, id);
+      const mode = getNetworkMode();
+      const sourceNetwork = source[mode];
+      const sourceChainSongId = source.chain_song_id?.[mode];
+      if (source.source || source.is_remix) throw new RequestError('Remixes cannot be remixed', 409);
+      if (!sourceChainSongId || !sourceNetwork || !source.url) {
+        throw new RequestError('The source song has not been minted', 409);
+      }
+      const isSourceOwner = await checkUserOrPair(creator, source.creator).then(
+        () => true,
+        () => false,
+      );
+      if (!isSourceOwner) {
+        const callerAddresses = await resolveIdentityAddresses(creator).catch(() => [creator]);
+        const licensed = await verifyOnChainRemixLicense(
+          sourceNetwork,
+          sourceChainSongId,
+          Array.from(new Set([creator, ...callerAddresses])),
+        );
+        if (!licensed) {
+          throw new RequestError('A purchased on-chain license is required to remix this song', 403);
+        }
+      }
+      const ensureOnly = Boolean((request.body as { ensureOnly?: boolean } | null | undefined)?.ensureOnly);
+      if (ensureOnly) {
+        const existingSongs = (await listSongsByCreator(creator)) || [];
+        const existing = existingSongs.find((s) => s.source === source.id);
+        if (existing) {
+          return reply.status(200).send(await projectOne(existing, { includePrivateAlbums: true }));
+        }
+      }
+      const song = await createSong(
+        buildRemixDraft(source, creator, {
+          parentChainSongId: sourceChainSongId,
+          mode,
+          network: sourceNetwork,
+        }),
+      );
+      if (!isSourceOwner && (source.license_price ?? 0) > 0 && sourceNetwork) {
+        const gross = BigInt(Math.round(Number(source.license_price) * 1_000_000));
+        void recordSongEarning({
+          id: `lic:${mode}:${song.id}`,
+          songId: source.id,
+          creator: source.creator,
+          network: sourceNetwork,
+          kind: 'license',
+          grossAtomics: gross,
+          creatorAtomics: computeCreatorShare(gross),
+          streamedMs: 0n,
+          txHash: source.tx_hash?.[mode] || null,
+          payer: creator,
+        }).catch(() => {});
+      }
+      return reply.status(201).send(await projectOne(song, { includePrivateAlbums: true }));
+    } catch (error) {
+      return failure(request, reply, error, 'Could not create remix');
+    }
+  });
+
+  app.delete('/songs/:id', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      await readSong(request, id);
+      const licensees = Array.isArray((request.body as { licensees?: string[] } | null | undefined)?.licensees)
+        ? (request.body as { licensees: string[] }).licensees
+        : undefined;
+      if (!licensees && typeof songsModule.preserveLicensedRemixesBeforeDelete === 'function') {
+        await songsModule.preserveLicensedRemixesBeforeDelete(id);
+      }
+      return (await (licensees ? deleteSong(id, licensees) : deleteSong(id)))
+        ? reply.send({ success: true, id })
+        : reply.status(404).send({ error: 'Song not found' });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to delete song');
+    }
+  });
+
+  app.post('/songs/:id/version', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      await readSong(request, id);
+      return reply.status(201).send(await projectOne(await copySong(id), { includePrivateAlbums: true }));
+    } catch (error) {
+      return failure(request, reply, error, 'Could not open a song version');
+    }
+  });
+
+  app.get('/songs/:id/takes', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      await requireSongReader(request, id);
+      return reply.send(await listTakesBySong(id));
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to retrieve takes');
+    }
+  });
+
+  app.delete('/songs/:id/takes/:takeId', async (request, reply) => {
+    try {
+      const { id, takeId } = request.params as { id: string; takeId: string };
+      const { song } = await readTake(request, takeId, id);
+      if (song?.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
+      return (await deleteTake(takeId, id))
+        ? reply.send({ success: true, id: takeId })
+        : reply.status(404).send({ error: 'Take not found' });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to delete take');
+    }
+  });
+
+  app.delete('/takes/:id', async (request, reply) => {
+    try {
+      const { id } = request.params as { id: string };
+      const { song } = await readTake(request, id);
+      if (song.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
+      return (await deleteTake(id, song.id))
+        ? reply.send({ success: true, id })
+        : reply.status(404).send({ error: 'Take not found' });
+    } catch (error) {
+      return failure(request, reply, error, 'Failed to delete take');
+    }
+  });
+};

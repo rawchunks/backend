@@ -8,14 +8,17 @@ const mocks = vi.hoisted(() => ({
   getAlbumIdsBySongIds: vi.fn(),
   verifyOnChainRemixLicense: vi.fn(),
 }));
-vi.mock('../../databases/users.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks, readTake: scope.readTake }));
+vi.mock('../../databases/users.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks }));
+vi.mock('../../databases/guard.js', async importOriginal => ({ ...await importOriginal<any>(), readTake: scope.readTake }));
 vi.mock('../../databases/songs.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks }));
+vi.mock('../../databases/market.js', async importOriginal => ({ ...await importOriginal<any>(), listAllSongs: mocks.listAllSongs }));
 vi.mock('../../databases/albums.js', async importOriginal => ({ ...await importOriginal<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
-vi.mock('../../databases/earnings.js', async importOriginal => ({ ...await importOriginal<any>(), verifyOnChainRemixLicense: mocks.verifyOnChainRemixLicense }));
+vi.mock('../../databases/chain.js', async importOriginal => ({ ...await importOriginal<any>(), verifyOnChainRemixLicense: mocks.verifyOnChainRemixLicense }));
+vi.mock('../../databases/earnings/ledger.js', async importOriginal => ({ ...await importOriginal<any>(), recordSongEarning: vi.fn(async () => undefined) }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
-import { createSessionToken } from '../../blog/session.js';
+import { createSessionToken } from '../../auth/token.js';
 const evm = `0x${'a'.repeat(40)}`;
 const svm = 'So11111111111111111111111111111111111111112';
 const authHeaders = (addr: string) => ({
@@ -27,7 +30,7 @@ beforeEach(async () => {
   process.env.NETWORK_MODE = 'testnet';
   process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
   for (const fn of Object.values(mocks)) fn.mockReset();
-  const { RequestError } = await import('../../databases/users.js');
+  const { RequestError } = await import('../../databases/error.js');
   scope.readTake.mockReset().mockRejectedValue(new RequestError('Verified session authentication is required', 401));
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm }); mocks.putUserConsent.mockResolvedValue({ evmAddress: evm });
   mocks.updateSong.mockResolvedValue({ id: 'victim-song', creator: 'victim' }); mocks.deleteSong.mockResolvedValue(true); mocks.deleteTake.mockResolvedValue(true);

@@ -1,0 +1,137 @@
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import { RequestError } from '../error.js';
+import { parseAddress } from '../address.js';
+import { checkUserOrPair, readSong, readUser } from '../guard.js';
+import { getSongById } from '../songs.js';
+import { isPublicInMode, projectSongs } from '../market.js';
+import type { NewSong } from '../schema/songs.js';
+import {
+  PaymentError,
+  extractSessionToken,
+  parseComposeToken,
+  verifyComposeToken,
+} from '../../broker/compose.js';
+import { readSignedSessionToken } from '../../auth/token.js';
+
+export const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
+export const OWNER_CACHE_CONTROL = 'private, no-store';
+export const OWNER_VARY_HEADER = 'x-session-user-address, x-wallet-auth-token, authorization';
+
+export const text = z.string().refine((value) => value.trim().length > 0, 'Value must not be empty');
+export const address = text.refine((value) => {
+  try {
+    parseAddress(value);
+    return true;
+  } catch {
+    return false;
+  }
+}, 'Invalid wallet address');
+export const songIdBody = z.object({ songId: text });
+
+export function isPrivateWorkspacePlaybackContext(request: FastifyRequest): boolean {
+  const playbackContext = String(request.headers['x-playback-context'] || '').trim().toLowerCase();
+  return playbackContext.startsWith('profile') || playbackContext.startsWith('dashboard');
+}
+
+export async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress: string): Promise<boolean> {
+  if (request.headers['x-session-user-address'] !== undefined) {
+    try {
+      const userAddress = readUser(request);
+      await checkUserOrPair(userAddress, ownerAddress);
+      return true;
+    } catch (error) {
+      if (error instanceof RequestError) return false;
+      throw error;
+    }
+  }
+  const token = extractSessionToken(request);
+  if (token) {
+    const payload = await verifyComposeToken(token);
+    if (payload?.sub) {
+      try {
+        const parsedSub = parseAddress(payload.sub).value;
+        await checkUserOrPair(parsedSub, ownerAddress);
+        return true;
+      } catch (error) {
+        if (error instanceof RequestError || (error instanceof Error && error.message === 'Invalid wallet address')) {
+          return false;
+        }
+        throw error;
+      }
+    }
+  }
+  const signedSession = readSignedSessionToken(request, ownerAddress);
+  if (signedSession?.sub) {
+    try {
+      await checkUserOrPair(parseAddress(signedSession.sub).value, ownerAddress);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+export function resolveViewerAddresses(request: FastifyRequest): string[] {
+  const raw = [
+    request.headers['x-user-address'],
+    request.headers['x-paired-svm-address'],
+    request.headers['x-account-address'],
+    request.headers['x-session-user-address'],
+  ];
+  const token = extractSessionToken(request);
+  if (token) {
+    const parsed = parseComposeToken(token);
+    if (parsed?.sub) raw.push(parsed.sub);
+  }
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry === 'string') {
+      for (const part of entry.split(',')) {
+        const trimmed = part.trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return Array.from(new Set(out));
+}
+
+export async function requireSongReader(request: FastifyRequest, id: string) {
+  const song = await getSongById(id);
+  if (!song) throw new RequestError('Song not found', 404);
+  if (!isPublicInMode(song)) await readSong(request, id);
+  return song;
+}
+
+export async function projectOne<T extends Partial<NewSong>>(
+  song: T,
+  options?: { includePrivateAlbums?: boolean },
+) {
+  return (await projectSongs([song], options))[0];
+}
+
+export function failure(request: FastifyRequest, reply: FastifyReply, error: unknown, message: string) {
+  if (error instanceof PaymentError) {
+    for (const [name, value] of Object.entries(error.headers)) reply.header(name, value);
+    reply.header('access-control-expose-headers', Object.keys(error.headers).join(', '));
+    return reply.status(error.statusCode).send(error.body);
+  }
+  if (error && typeof error === 'object' && 'statusCode' in error && typeof error.statusCode === 'number') {
+    return reply.status(error.statusCode).send({ error: error instanceof Error ? error.message : 'Payment request failed' });
+  }
+  if (error instanceof RequestError) return reply.status(error.statusCode).send({ error: error.message });
+  request.log.error(error);
+  let cause: any = error;
+  while (cause?.cause) cause = cause.cause;
+  const invalid =
+    error instanceof z.ZodError ||
+    cause?.code === '23514' ||
+    cause?.code === '23502' ||
+    cause?.code === '23503' ||
+    /^(Invalid wallet address|Wallet pair not found|EVM address must|SVM address must)/.test(cause?.message || '');
+  const status = cause?.code === '23505' ? 409 : invalid ? 400 : 500;
+  return reply.status(status).send({
+    error: status === 409 ? 'Record conflicts with existing data' : invalid ? 'Invalid request' : message,
+  });
+}

@@ -6,8 +6,11 @@ const mocks = vi.hoisted(() => ({
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
 }));
-vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks, readTake: async () => ({ song: { id: 'song-1' } }) }));
+vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks }));
+vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), readTake: async () => ({ song: { id: 'song-1' } }) }));
 vi.mock('../../databases/songs.js', async original => ({ ...await original<any>(), ...mocks }));
+vi.mock('../../databases/market.js', async original => ({ ...await original<any>(), listAllSongs: mocks.listAllSongs }));
+vi.mock('../../databases/social.js', async original => ({ ...await original<any>(), incrementSongPlay: mocks.incrementSongPlay }));
 vi.mock('../../databases/albums.js', async original => ({ ...await original<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
