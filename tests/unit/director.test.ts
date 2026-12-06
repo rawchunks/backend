@@ -1,5 +1,16 @@
-import { describe, expect, it } from 'vitest';
-import { createEmptyPlan, enforceShotRefs } from '../../agents/director/agent.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  applyShotFields,
+  approveConcept,
+  collectUserProvidedAssets,
+  createEmptyPlan,
+  enforceShotRefs,
+  mergePlanIntoLatest,
+  mergeTakesById,
+  pickRicherReview,
+  selectRenderTargets,
+  STORYBOARD_TOOLS,
+} from '../../agents/director/agent.js';
 import { buildUniformH264Args, computeTrimInSec } from '../../agents/director/assemble.js';
 import {
   buildShotPrompt,
@@ -15,12 +26,26 @@ import {
 } from '../../agents/director/clips.js';
 import {
   getDirectorLimits,
-  getRepairSkills,
-  getRevisionSkills,
+  getEditSkill,
+  getFluxSkill,
   getSectionSkills,
-  getWorldSkills,
+  getVideoSkill,
+  loadSkill,
 } from '../../agents/director/skills.js';
-import { computeCrossCorrelationLag, evaluateMotionFrames } from '../../agents/director/critic.js';
+import {
+  defaultKleinSteps,
+  expandManualCaption,
+  generateSketchBatch,
+  normalizeKleinBBoxes,
+  prepareKleinRequest,
+  selectKleinRefs,
+  shouldSkipManualCaptionExpansion,
+} from '../../agents/director/frames.js';
+import {
+  computeCrossCorrelationLag,
+  computeMeanLumaFromGray,
+  evaluateMotionFrames,
+} from '../../agents/director/critic.js';
 import { buildDefaultEdl, validateEdl } from '../../agents/director/producer.js';
 import {
   analyzeRhythm,
@@ -30,6 +55,7 @@ import {
   partitionParallelChunks,
   resolveShotGuides,
   snapToGrid,
+  splitGroupsForGpus,
   validateSectionShots,
 } from '../../agents/director/rhythm.js';
 import { buildSections } from '../../agents/director/song.js';
@@ -39,6 +65,7 @@ import {
   assertTransition,
   CancelledError,
   canTransition,
+  createCoalescedSaver,
   createIdleWip,
   createJobSignal,
   FPS,
@@ -957,28 +984,36 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     }
   });
 
-  it('loads modular Director LTX-2.5 skills + limits.yaml, enforces unconditional world+character refs, rejects verbose/colon prompts, compiles unified MSR slot headers for sketched & unsketched shots, and scores anatomy/physics', async () => {
+  it('loads lean flux & video skills + limits.yaml, sanitizes shot refs without forced injection, rejects >140w motion essays, compiles MSR slot headers, and scores anatomy/physics', async () => {
     // 1. Modular Director skills & limits.yaml load cleanly from disk
     const limits = getDirectorLimits();
     expect(limits.prompt.targetMinWords).toBe(40);
-    expect(limits.prompt.targetMaxWords).toBe(75);
-    expect(limits.prompt.hardMaxWords).toBe(105);
+    expect(limits.prompt.targetMaxWords).toBe(85);
+    expect(limits.prompt.hardMaxWords).toBe(140);
     expect(limits.shot.preferredMaxSec).toBe(5.5);
-    expect(limits.references.requireCharacterOnAllShots).toBe(true);
-    expect(limits.references.requireWorldOnAllShots).toBe(true);
+    expect(limits.references.maxBibleAssets).toBe(6);
+    expect(limits.references.maxVideoGuides).toBe(4);
+    expect(limits.references.roleOrder).toEqual(['character', 'prop', 'world', 'style']);
 
-    expect(getWorldSkills()).toContain('Reference Propagation');
-    expect(getWorldSkills()).toContain('Opening Sketch');
-    expect(getSectionSkills()).toContain('40 to 75 words');
-    expect(getSectionSkills()).toContain('five-finger');
-    expect(getRevisionSkills()).toContain('Strict In-Frame-Only');
-    expect(getRepairSkills()).toContain('Anatomy');
+    expect(getFluxSkill()).toContain('Generation-Request Voice');
+    expect(getFluxSkill()).toContain('Editing Voice');
+    expect(getFluxSkill()).toContain('the first image');
+    expect(getFluxSkill()).toContain('1/6 Background Budget');
+    expect(getVideoSkill()).toContain('40–85 words');
+    expect(getVideoSkill()).toContain('lipSync: true');
+    expect(getSectionSkills()).toContain('Generation-Request Voice');
+    expect(getSectionSkills()).toContain('lipSync: true');
+    expect(getEditSkill()).toContain('Editing Voice');
 
-    // 2. Post-plan enforceShotRefs attaches BOTH leadCharAsset AND matchedWorld even when prop+world already attached!
+    // 2. Post-plan enforceShotRefs is a pure structural sanitizer: strips invalid IDs, deduplicates,
+    //    sorts canonically (character -> prop -> world -> style), caps at 6, and NEVER injects forced refs!
     const assets = [
-      { id: 'world-1', label: 'Neon Cafe', role: 'world' as const, url: 'https://cdn/cafe.jpg', key: 'w1', prompt: 'Late-night neon diner counter with rain on glass', source: 'generated' as const },
-      { id: 'char-1', label: 'Lead Vocalist', role: 'character' as const, url: 'https://cdn/lead.jpg', key: 'c1', prompt: 'Young woman in cropped olive leather jacket', source: 'generated' as const },
-      { id: 'prop-1', label: 'Espresso Cup', role: 'prop' as const, url: 'https://cdn/cup.jpg', key: 'p1', prompt: 'Heavy white ceramic demitasse cup', source: 'generated' as const },
+      { id: 'world-1', label: 'Neon Cafe', role: 'world' as const, url: 'https://cdn/cafe.jpg', key: 'w1', prompt: 'Late-night diner counter', source: 'generated' as const },
+      { id: 'char-1', label: 'Lead Vocalist', role: 'character' as const, url: 'https://cdn/lead.jpg', key: 'c1', prompt: 'Lead vocalist portrait', source: 'generated' as const },
+      { id: 'prop-1', label: 'Espresso Cup', role: 'prop' as const, url: 'https://cdn/cup.jpg', key: 'p1', prompt: 'White ceramic cup', source: 'generated' as const },
+      { id: 'style-1', label: 'Grain', role: 'style' as const, url: 'https://cdn/grain.jpg', key: 's1', prompt: 'Film texture', source: 'generated' as const },
+      { id: 'char-2', label: 'Bassist', role: 'character' as const, url: 'https://cdn/bass.jpg', key: 'c2', prompt: 'Bassist portrait', source: 'generated' as const },
+      { id: 'world-2', label: 'Alley', role: 'world' as const, url: 'https://cdn/alley.jpg', key: 'w2', prompt: 'Brick alley', source: 'generated' as const },
     ];
     const plan = {
       bible: { concept: 'c', look: '35mm Kodak Vision3', palette: 'amber and teal', lens: '50mm', lighting: 'tungsten', motif: 'rain', assets },
@@ -988,7 +1023,7 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
           label: 'Verse 1',
           tags: [],
           startSec: 0,
-          endSec: 8,
+          endSec: 12,
           energy: 0.5,
           location: 'Neon Cafe at 3 AM',
           notes: '',
@@ -1002,9 +1037,9 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
               startFrameIdx: 0,
               endFrameIdx: 96,
               renderSec: 4,
-              prompt: 'She sets the espresso cup on the counter.',
+              prompt: 'Rain drips down an empty window.',
               camera: 'Medium close-up, locked tripod.',
-              motion: 'Slow hand release.',
+              motion: 'Drops slide down glass.',
               vocals: [],
               lipSync: false,
               continuity: 'cut' as const,
@@ -1038,8 +1073,33 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
               mode: 'image' as const,
               transition: 'cut' as const,
               accent: 'none' as const,
-              // Even with prop + world already attached (length 2), lead character MUST still be propagated!
-              assetIds: ['prop-1', 'world-1'],
+              assetIds: ['world-1', 'prop-1', 'missing-id', 'prop-1'],
+              status: 'draft' as const,
+              resolution: '720p' as const,
+              editTurns: 0,
+              qa: null,
+              error: null,
+            },
+            {
+              id: 'shot-03',
+              sectionId: 'sec-1',
+              index: 2,
+              startSec: 8,
+              endSec: 12,
+              startFrameIdx: 192,
+              endFrameIdx: 288,
+              renderSec: 4,
+              prompt: 'Full ensemble gathers in the alley.',
+              camera: 'Wide tracking shot.',
+              motion: 'Camera tracks across the ensemble.',
+              vocals: [],
+              lipSync: false,
+              continuity: 'cut' as const,
+              audioTrack: 'mix' as const,
+              mode: 'image' as const,
+              transition: 'cut' as const,
+              accent: 'none' as const,
+              assetIds: ['style-1', 'world-2', 'prop-1', 'char-2', 'world-1', 'char-1'],
               status: 'draft' as const,
               resolution: '720p' as const,
               editTurns: 0,
@@ -1051,11 +1111,14 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
       ],
     };
     enforceShotRefs(plan);
-    expect(plan.sections[0].shots[0].assetIds).toEqual(['char-1', 'world-1']);
-    expect(plan.sections[0].shots[1].assetIds).toEqual(['char-1', 'prop-1', 'world-1']);
+    // Cutaway stays 0 refs; prop+world shot does NOT get forced lead character; 6-ref shot sorts canonically
+    expect(plan.sections[0].shots[0].assetIds).toEqual([]);
+    expect(plan.sections[0].shots[1].assetIds).toEqual(['prop-1', 'world-1']);
+    expect(plan.sections[0].shots[2].assetIds).toEqual(['char-2', 'char-1', 'prop-1', 'world-2', 'world-1', 'style-1']);
 
     // 3. Option A staleness check flags changed generated frames and NEVER flags user-uploaded frames
     const shot = plan.sections[0].shots[0];
+    shot.assetIds = ['char-1', 'world-1'];
     shot.startFrame = { url: 'https://cdn/f0.jpg', key: 'f0', prompt: 'p', source: 'generated', assetIds: ['char-1', 'world-1'] };
     expect(isStartFrameStaleForRefs(shot)).toBe(false);
     shot.assetIds = ['char-1', 'prop-1', 'world-1'];
@@ -1064,6 +1127,7 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     expect(isStartFrameStaleForRefs(shot)).toBe(false);
 
     // 4. Unified MSR slot prompt header compilation works on BOTH sketched (startFrame present!) AND unsketched shots
+    //    and resolveShotGuides caps video guides at 4 in unified character -> prop -> world -> style order
     const guides = resolveShotGuides(shot, assets);
     const compiled = buildShotPrompt(shot, '35mm Kodak Vision3 amber and teal', {
       attachedAssets: guides.map((g) => g.asset),
@@ -1078,10 +1142,13 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     expect(compiledSketched).toContain('Image 2: Espresso Cup.');
     expect(compiledSketched).toContain('Image 3: Scene, Neon Cafe.');
 
-    // 4b. validateSectionShots rejects verbose >105-word essays and forbidden colon tags
+    const sixRefGuides = resolveShotGuides(plan.sections[0].shots[2], assets);
+    expect(sixRefGuides.map((g) => g.asset.id)).toEqual(['char-2', 'char-1', 'prop-1', 'world-2']);
+
+    // 4b. validateSectionShots rejects verbose >140-word essays without brittle label substring heuristics
     const wav = makeSyntheticBeatWav(120, 8);
     const rhythm = await analyzeRhythm(wav, { bpm: 120, meter: 4 });
-    const verbosePrompt = Array.from({ length: 120 }, () => 'cinematic').join(' ');
+    const verbosePrompt = Array.from({ length: 150 }, () => 'motion').join(' ');
     const badPrompts = validateSectionShots({
       section: {
         id: 'sec-1',
@@ -1097,7 +1164,7 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
       },
       rawShots: [
         { startSec: 0, endSec: 4, prompt: verbosePrompt, assetIds: ['char-1', 'world-1'] },
-        { startSec: 4, endSec: 8, prompt: 'Camera: 50mm close-up. She sings softly.', assetIds: ['char-1', 'world-1'] },
+        { startSec: 4, endSec: 8, prompt: 'She leans forward and sings softly into the open room.', assetIds: ['char-1', 'world-1'] },
       ],
       rhythm,
       validAssetIds: new Set(['char-1', 'world-1']),
@@ -1107,7 +1174,6 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     expect(badPrompts.ok).toBe(false);
     if (!badPrompts.ok) {
       expect(badPrompts.errors.some((e) => e.includes('too verbose'))).toBe(true);
-      expect(badPrompts.errors.some((e) => e.includes('forbidden label'))).toBe(true);
     }
 
     // 5. reviewQualityScore factors in anatomyIntact & physicsPlausible
@@ -1138,5 +1204,790 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
       energyFit: 0.9,
     });
     expect(cleanScore).toBeGreaterThan(deformedScore + 0.2);
+  });
+
+  it('loads FLUX 3 Image Klein 1360x768/1920x1088 limits & 6-ref canonical selection, prepares clean BFL L3 requests without anchor prefixes/boilerplate, enforces bbox invariants, splits cut stanzas, preserves user refs, exposes make_frame in STORYBOARD_TOOLS, and protects startFramePrompt', async () => {
+    // 1. Klein limits.yaml & lean flux/video skills
+    const limits = getDirectorLimits();
+    expect(limits.klein.width1k).toBe(1360);
+    expect(limits.klein.height1k).toBe(768);
+    expect(limits.klein.width2k).toBe(1920);
+    expect(limits.klein.height2k).toBe(1088);
+    expect(limits.klein.coverSize).toBe(1024);
+    expect(limits.klein.gridPx).toBe(16);
+    expect(limits.klein.maxRefs).toBe(6);
+    expect(limits.klein.bboxScale).toBe(1000);
+    expect(loadSkill('flux')).toContain('src_bbox');
+    expect(loadSkill('video')).toContain('40–85 words');
+
+    // 2. Unified per-shot ref selection: deduplicates, caps at 6 by default, uses canonical character->prop->world->style for both sketches and pinFirst edits
+    const rawCandidateRefs = [
+      { id: 'base', url: 'https://r2/base.jpg', label: 'Base Frame' },
+      { id: 's1', url: 'https://r2/style.jpg', label: 'Grain', role: 'style' as const },
+      { id: 'w1', url: 'https://r2/world.jpg', label: 'Neon Street', role: 'world' as const },
+      { id: 'c1', url: 'https://r2/char.jpg', label: 'Lead Singer', role: 'character' as const },
+      { id: 'p1', url: 'https://r2/prop.jpg', label: 'Synth', role: 'prop' as const },
+      { id: 'c1-dup', url: 'https://r2/char.jpg', label: 'Duplicate Singer', role: 'character' as const },
+      { id: 'c2', url: 'https://r2/char2.jpg', label: 'Drummer', role: 'character' as const },
+    ];
+    const sketchSelected = selectKleinRefs(rawCandidateRefs.slice(1));
+    expect(sketchSelected).toHaveLength(5);
+    expect(sketchSelected.map((r) => r.id)).toEqual(['c1', 'c2', 'p1', 'w1', 's1']);
+
+    const selected = selectKleinRefs(rawCandidateRefs, { pinFirst: true });
+    expect(selected).toHaveLength(6);
+    expect(selected.map((r) => r.id)).toEqual(['base', 'c1', 'c2', 'p1', 'w1', 's1']);
+
+    // 3. prepareKleinRequest sends clean ordinal prose directly — ZERO Reference anchors header, ZERO boilerplate suffix,
+    //    and strips orphaned <id> tokens when invalid bbox rows are rejected
+    const cleanReq = prepareKleinRequest(
+      'Create a 35mm medium shot of the singer from the first image walking down the wet avenue in the second image.',
+      selected.slice(0, 2)
+    );
+    expect(cleanReq.prompt).toBe(
+      'Create a 35mm medium shot of the singer from the first image walking down the wet avenue in the second image.'
+    );
+    expect(cleanReq.prompt).not.toContain('Reference anchors:');
+    expect(cleanReq.prompt).not.toContain('<ref_image_0>');
+    expect(cleanReq.prompt).not.toContain('sharp focus throughout');
+    expect(cleanReq.bboxes).toBeUndefined();
+
+    const hybridReq = prepareKleinRequest(
+      'Keep <singer> framed left while ignoring <oob_ref> and <bad_target>.',
+      selected.slice(0, 2),
+      [
+        { id: 'singer', from: 'ref_image_0', src_bbox: [100, 120, 880, 480], tgt_bbox: [100, 100, 880, 460], desc: 'Lead singer' },
+        { id: 'oob_ref', from: 'ref_image_9', src_bbox: [0, 0, 100, 100], tgt_bbox: [0, 0, 100, 100], desc: 'OOB' },
+        { id: 'bad_target', from: 'target', src_bbox: [0, 0, 100, 100], tgt_bbox: [0, 0, 100, 100], desc: 'Invalid' },
+      ]
+    );
+    expect(hybridReq.bboxes?.map((b) => b.id)).toEqual(['singer']);
+    expect(hybridReq.prompt).toContain('<singer>');
+    expect(hybridReq.prompt).not.toContain('<oob_ref>');
+    expect(hybridReq.prompt).not.toContain('<bad_target>');
+
+    // 4. BFL src/flux3/bbox.py invariants (T2I vs I2I, inline <id> check, removal tgt_bbox: null, (from==='target')===(src_bbox===null))
+    const i2iPrompt = 'Keep <singer> framed left, remove <logo>, place <lantern> overhead, ignore <bad_target> <bad_ref> <oob_ref>.';
+    const normalizedI2I = normalizeKleinBBoxes(
+      [
+        { id: 'singer', from: 'ref_image_0', src_bbox: [100, 120, 880, 480], tgt_bbox: [100, 100, 880, 460], desc: 'Lead singer' },
+        { id: 'logo', from: 'ref_image_0', src_bbox: [20, 800, 120, 960], tgt_bbox: null, desc: 'Remove watermark' },
+        { id: 'lantern', from: 'target', src_bbox: null, tgt_bbox: [80, 620, 280, 780], desc: 'Warm paper lantern' },
+        // Invalid: from target with non-null src_bbox -> dropped
+        { id: 'bad_target', from: 'target', src_bbox: [0, 0, 100, 100], tgt_bbox: [0, 0, 100, 100], desc: 'Invalid' },
+        // Invalid: from ref_image_0 with null src_bbox -> dropped
+        { id: 'bad_ref', from: 'ref_image_0', src_bbox: null, tgt_bbox: [0, 0, 100, 100], desc: 'Invalid' },
+        // Invalid: ref_image_9 out of bounds for refCount=2 -> dropped
+        { id: 'oob_ref', from: 'ref_image_9', src_bbox: [0, 0, 100, 100], tgt_bbox: [0, 0, 100, 100], desc: 'OOB' },
+        // Invalid: not cited inline in caption -> dropped
+        { id: 'uncited', from: 'target', src_bbox: null, tgt_bbox: [0, 0, 100, 100], desc: 'Uncited' },
+      ],
+      2,
+      i2iPrompt
+    );
+    expect(normalizedI2I?.map((b) => b.id)).toEqual(['singer', 'logo', 'lantern']);
+    expect(normalizedI2I?.[1].tgt_bbox).toBeNull();
+    expect(normalizedI2I?.[2].src_bbox).toBeNull();
+
+    const t2iNormalized = normalizeKleinBBoxes(
+      [
+        { id: 'hero', bbox: [120, 200, 900, 700], desc: 'Hero silhouette' },
+        // Invalid on 0-ref T2I: ref_image_0 origin -> dropped
+        { id: 'ghost', from: 'ref_image_0', src_bbox: [0, 0, 100, 100], tgt_bbox: [0, 0, 100, 100], desc: 'OOB T2I' },
+      ],
+      0,
+      'Center <hero> and <ghost> under sodium lamps.'
+    );
+    expect(t2iNormalized).toEqual([{ id: 'hero', bbox: [120, 200, 900, 700], desc: 'Hero silhouette' }]);
+
+    // 5. GPU-aware stanza splitting splits sketched cut shots to saturate GPUs while NEVER breaking unsketched continue chains
+    const baseShot = (id: string, index: number, continuity: 'cut' | 'continue', hasSketch: boolean): Shot => ({
+      id,
+      sectionId: 'sec-1',
+      index,
+      startSec: index * 3,
+      endSec: (index + 1) * 3,
+      startFrameIdx: index * 72,
+      endFrameIdx: (index + 1) * 72,
+      renderSec: 3,
+      prompt: `Shot ${id}`,
+      camera: '50mm',
+      motion: 'dolly',
+      vocals: [],
+      lipSync: false,
+      continuity,
+      audioTrack: 'mix',
+      mode: 'image',
+      transition: 'cut',
+      accent: 'none',
+      assetIds: [],
+      startFrame: hasSketch ? { url: `https://r2/${id}.jpg`, key: id, prompt: id, source: 'generated' } : null,
+      status: 'draft',
+      resolution: '720p',
+      editTurns: 0,
+      qa: null,
+      error: null,
+    });
+    const stanzas = [
+      [
+        baseShot('s1', 0, 'cut', true),
+        baseShot('s2', 1, 'continue', false), // MUST stay attached to s1!
+        baseShot('s3', 2, 'cut', true), // Sketched cut -> safe split boundary!
+        baseShot('s4', 3, 'cut', true), // Sketched cut -> safe split boundary!
+      ],
+    ];
+    const split = splitGroupsForGpus(stanzas, 3);
+    expect(split.map((g) => g.map((s) => s.id))).toEqual([['s1', 's2'], ['s3'], ['s4']]);
+
+    // 6. Mean luma from gray frames & Gate-B error does NOT silently pass OR trigger retry storms
+    const midGray = Buffer.alloc(64 * 36 * 2, 128);
+    expect(computeMeanLumaFromGray(midGray)).toBeCloseTo(128 / 255, 2);
+    expect(
+      shouldEscalateShotRetry({
+        passed: false,
+        frozen: false,
+        motionMean: 0.04,
+        motionPeakSec: 1.2,
+        durationSec: 3,
+        gateBStatus: 'error',
+        gateBError: 'Decisions API unavailable',
+        notes: 'Gate B inspection unavailable',
+      })
+    ).toBe(false);
+
+    // 7. createCoalescedSaver collapses rapid writes AND flush() during an in-flight write captures new mutations via trailing write
+    let writes = 0;
+    const saver = createCoalescedSaver(
+      async () => {
+        writes += 1;
+        return writes;
+      },
+      { delayMs: 40 }
+    );
+    const p1 = saver.schedule();
+    const p2 = saver.schedule();
+    const p3 = saver.schedule();
+    const results = await Promise.all([p1, p2, p3]);
+    expect(writes).toBe(1);
+    expect(results).toEqual([1, 1, 1]);
+    const flushed = await saver.flush();
+    expect(flushed).toBe(2);
+    expect(writes).toBe(2);
+
+    // Regression: flush() invoked while an earlier write is inFlight must NOT drop mutations made after write #1 started
+    let latestState = 'v1';
+    let releaseFirstWrite!: () => void;
+    let firstWriteStarted!: () => void;
+    const firstStartedPromise = new Promise<void>((r) => { firstWriteStarted = r; });
+    const persistedSnapshots: string[] = [];
+    const inFlightSaver = createCoalescedSaver(
+      async () => {
+        const snap = latestState;
+        if (persistedSnapshots.length === 0) {
+          firstWriteStarted();
+          await new Promise<void>((r) => { releaseFirstWrite = r; });
+        }
+        persistedSnapshots.push(snap);
+        return snap;
+      },
+      { delayMs: 1 }
+    );
+    const schedPromise = inFlightSaver.schedule();
+    await firstStartedPromise;
+    latestState = 'v2-final';
+    const flushPromise = inFlightSaver.flush();
+    releaseFirstWrite();
+    expect(await schedPromise).toBe('v1');
+    expect(await flushPromise).toBe('v2-final');
+    expect(persistedSnapshots).toEqual(['v1', 'v2-final']);
+
+    // 8. enforceShotRefs deterministically remaps <ref_image_i> tokens and bbox origins when sorting canonically
+    const remapPlan = createEmptyPlan(
+      {
+        songId: 'song-remap',
+        title: 'Remap',
+        prompt: '',
+        genres: [],
+        mood: [],
+        production: [],
+        vocal: [],
+        bpm: 120,
+        pulseBpm: 120,
+        meter: 4,
+        keyScale: '',
+        vocalLanguage: '',
+        durationSec: 12,
+        sections: [
+          {
+            id: 'sec-1',
+            label: 'Intro',
+            tags: [],
+            cues: [],
+            startSec: 0,
+            endSec: 12,
+            startBar: 0,
+            endBar: 5,
+            energy: 0.5,
+            lyrics: [],
+          },
+        ],
+        beats: [],
+        bars: [],
+        hits: [],
+        segments: [],
+        tags: [],
+        vocalStemUrl: null,
+      },
+      [
+        { id: 'char-1', label: 'Vocalist', role: 'character', url: 'https://r2/char.jpg', key: 'c1', prompt: 'Singer', source: 'generated' },
+        { id: 'world-1', label: 'Plaza', role: 'world', url: 'https://r2/world.jpg', key: 'w1', prompt: 'Rain plaza', source: 'generated' },
+      ]
+    );
+    remapPlan.sections[0].shots.push({
+      ...baseShot('sh-remap', 0, 'cut', false),
+      assetIds: ['world-1', 'char-1'],
+      startFramePrompt: 'Wide establishing still of <ref_image_0> glowing in twilight <plaza> with <ref_image_1>.',
+      startFrameBboxes: [
+        { id: 'plaza', from: 'ref_image_0', src_bbox: [0, 0, 1000, 1000], tgt_bbox: [100, 100, 900, 900], desc: 'Plaza' },
+      ],
+    });
+    enforceShotRefs(remapPlan);
+    const remappedShot = remapPlan.sections[0].shots[0];
+    expect(remappedShot.assetIds).toEqual(['char-1', 'world-1']);
+    expect(remappedShot.startFramePrompt).toContain('<ref_image_1>');
+    expect(remappedShot.startFramePrompt).toContain('<ref_image_0>');
+    expect(remappedShot.startFrameBboxes?.[0].from).toBe('ref_image_1');
+
+    // 8b. STORYBOARD_TOOLS includes make_frame (with edit & imageSize) and omits edit_clip
+    const makeFrameTool = STORYBOARD_TOOLS.find((t) => t.name === 'make_frame');
+    expect(makeFrameTool).toBeDefined();
+    expect((makeFrameTool?.parameters as any)?.properties?.edit).toBeDefined();
+    expect((makeFrameTool?.parameters as any)?.properties?.imageSize).toBeDefined();
+    expect(STORYBOARD_TOOLS.some((t) => t.name === 'edit_clip')).toBe(false);
+
+    // 8c. applyShotFields NEVER overwrites startFramePrompt when only motion prompt changes,
+    //     and clears stale startFrameBboxes when startFramePrompt explicitly changes
+    const targetShot: Shot = {
+      ...baseShot('sh-fields', 0, 'cut', false),
+      prompt: 'Original motion prompt.',
+      startFramePrompt: 'Dedicated detailed Frame-0 still caption.',
+      startFrameBboxes: [{ id: 'hero', from: 'ref_image_0', src_bbox: [10, 10, 500, 500], tgt_bbox: [10, 10, 500, 500], desc: 'Hero' }],
+    };
+    applyShotFields(targetShot, { prompt: 'Updated kinetic camera dolly motion.' }, new Set(['char-1']));
+    expect(targetShot.prompt).toBe('Updated kinetic camera dolly motion.');
+    expect(targetShot.startFramePrompt).toBe('Dedicated detailed Frame-0 still caption.');
+    expect(targetShot.startFrameBboxes).toHaveLength(1);
+
+    applyShotFields(targetShot, { startFramePrompt: 'Brand-new Frame-0 still caption.' }, new Set(['char-1']));
+    expect(targetShot.startFramePrompt).toBe('Brand-new Frame-0 still caption.');
+    expect(targetShot.startFrameBboxes).toBeUndefined();
+
+    // 8d. Pre-concept user refs (both uploaded AND user-generated) are preserved across collectUserProvidedAssets & approveConcept
+    //     and their R2 keys are NEVER deleted in obsoleteKeys even when shared across unchosen concepts!
+    const preConceptWip = createIdleWip('song-user-refs');
+    const uploadedRef = {
+      id: 'u-up',
+      label: 'Artist Photo',
+      role: 'character' as const,
+      url: 'https://r2/u-up.jpg',
+      key: 'k-user-up',
+      source: 'uploaded' as const,
+      userProvided: true,
+    };
+    const generatedUserRef = {
+      id: 'u-gen',
+      label: 'Custom Stage',
+      role: 'world' as const,
+      url: 'https://r2/u-gen.jpg',
+      key: 'k-user-gen',
+      prompt: 'Sunlit concrete amphitheater',
+      source: 'generated' as const,
+      userProvided: true,
+    };
+    preConceptWip.plan = createEmptyPlan(
+      {
+        songId: 'song-user-refs',
+        title: 'User Refs',
+        prompt: '',
+        genres: [],
+        mood: [],
+        production: [],
+        vocal: [],
+        bpm: 120,
+        pulseBpm: 120,
+        meter: 4,
+        keyScale: '',
+        vocalLanguage: '',
+        durationSec: 20,
+        beats: [],
+        bars: [],
+        hits: [],
+        segments: [],
+        sections: [
+          { id: 'sec-1', label: 'Intro', tags: [], cues: [], startSec: 0, endSec: 20, startBar: 0, endBar: 8, energy: 0.6, lyrics: [] },
+        ],
+        tags: [],
+      },
+      [uploadedRef, generatedUserRef]
+    );
+    expect(collectUserProvidedAssets(preConceptWip).map((a) => a.id)).toEqual(['u-up', 'u-gen']);
+
+    const editedUploadedRef = {
+      ...uploadedRef,
+      url: 'https://r2/u-up-edited.jpg',
+      key: 'k-user-up-edited',
+      prompt: 'Updated wardrobe lighting edit',
+    };
+    preConceptWip.concepts = {
+      options: [
+        {
+          id: 'c-1',
+          title: 'Concept 1',
+          tagline: 'T1',
+          bible: { concept: 'C1', look: 'L1', palette: 'P1', lens: '35mm', lighting: 'Day', motif: 'M1' },
+          sectionArcs: [{ sectionId: 'sec-1', arc: 'A1', location: 'Stage' }],
+          assets: [
+            editedUploadedRef,
+            generatedUserRef,
+            { id: 'c1-prop', label: 'Prop 1', role: 'prop', url: 'https://r2/c1-prop.jpg', key: 'k-c1-prop', source: 'generated' },
+          ],
+          plannedRefs: [{ label: 'Backstage', role: 'world', prompt: 'Dim corridor' }],
+          useExistingAssetIds: ['u-up', 'u-gen'],
+          openingPrompt: 'Opening 1',
+          openingFrame: { url: 'https://r2/c1-f0.jpg', key: 'k-c1-f0', prompt: 'Opening 1', source: 'generated' },
+        },
+        {
+          id: 'c-2',
+          title: 'Concept 2',
+          tagline: 'T2',
+          bible: { concept: 'C2', look: 'L2', palette: 'P2', lens: '50mm', lighting: 'Dusk', motif: 'M2' },
+          sectionArcs: [{ sectionId: 'sec-1', arc: 'A2', location: 'Roof' }],
+          assets: [
+            generatedUserRef,
+            { id: 'c2-prop', label: 'Prop 2', role: 'prop', url: 'https://r2/c2-prop.jpg', key: 'k-c2-prop', source: 'generated' },
+          ],
+          openingPrompt: 'Opening 2',
+          openingFrame: { url: 'https://r2/c2-f0.jpg', key: 'k-c2-f0', prompt: 'Opening 2', source: 'generated' },
+        },
+      ],
+      selectedId: 'c-1',
+      editsUsed: 0,
+      maxFreeEdits: 3,
+      messages: [],
+    };
+    const approvedRes = approveConcept(
+      preConceptWip,
+      {
+        songId: 'song-user-refs',
+        title: 'User Refs',
+        prompt: '',
+        genres: [],
+        mood: [],
+        production: [],
+        vocal: [],
+        bpm: 120,
+        pulseBpm: 120,
+        meter: 4,
+        keyScale: '',
+        vocalLanguage: '',
+        durationSec: 20,
+        beats: [],
+        bars: [],
+        hits: [],
+        segments: [],
+        sections: [
+          { id: 'sec-1', label: 'Intro', tags: [], cues: [], startSec: 0, endSec: 20, startBar: 0, endBar: 8, energy: 0.6, lyrics: [] },
+        ],
+        tags: [],
+      },
+      'c-1'
+    );
+    // Canonical order (character -> prop -> world) + prefers refined user-ref copy from chosen.assets!
+    expect(preConceptWip.plan?.bible.assets.map((a) => a.id)).toEqual(['u-up', 'c1-prop', 'u-gen']);
+    expect(preConceptWip.plan?.bible.assets[0].url).toBe('https://r2/u-up-edited.jpg');
+    expect(preConceptWip.plan?.bible.assets[0].key).toBe('k-user-up-edited');
+    expect(approvedRes.concept.plannedRefs).toHaveLength(1);
+    expect(approvedRes.obsoleteKeys.sort()).toEqual(['k-c2-f0', 'k-c2-prop']);
+    expect(approvedRes.obsoleteKeys).not.toContain('k-user-up-edited');
+    expect(approvedRes.obsoleteKeys).not.toContain('k-user-gen');
+
+    // 9. generateSketchBatch isolates per-item R2/callback failures in `failed` instead of rejecting the entire batch
+    const prevVideoUrl = process.env.VIDEO_API_URL;
+    process.env.VIDEO_API_URL = 'https://video.unit.test';
+    const ndjson = [
+      JSON.stringify({ id: 'item-1', ok: true, jpeg_b64: Buffer.from('fake-jpg-1').toString('base64') }),
+      JSON.stringify({ id: 'item-2', ok: false, error: 'GPU OOM' }),
+    ].join('\n');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(ndjson, { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+    );
+    try {
+      const batchResult = await generateSketchBatch({
+        songId: 'song-batch-iso',
+        items: [
+          { id: 'item-1', prompt: 'Neon rooftop silhouette' },
+          { id: 'item-2', prompt: 'Subway platform rain' },
+        ],
+      });
+      // item-1 fails R2 staging (no R2 credentials in unit test), item-2 returns ok:false — batch must resolve cleanly with both in `failed`
+      expect(batchResult.failed.has('item-1')).toBe(true);
+      expect(batchResult.failed.get('item-2')).toBe('GPU OOM');
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevVideoUrl === undefined) delete process.env.VIDEO_API_URL;
+      else process.env.VIDEO_API_URL = prevVideoUrl;
+    }
+
+    // 10. Progressive sketch streaming keeps emitted wip.rev strictly >= startedWip.rev across coalesced saves and avoids empty flush writes
+    const baseWip = createIdleWip('song-sketch-rev');
+    baseWip.rev = 3;
+    baseWip.sketchPromptPending = true;
+    baseWip.plan = {
+      bible: { concept: 'c', look: 'l', palette: 'p', lens: '50mm', lighting: 'tungsten', motif: 'rain', assets: [] },
+      sections: [
+        {
+          id: 'sec-1',
+          label: 'Intro',
+          tags: [],
+          startSec: 0,
+          endSec: 12,
+          energy: 0.5,
+          notes: '',
+          shots: [
+            baseShot('sk-1', 0, 'cut', false),
+            baseShot('sk-2', 1, 'cut', false),
+            baseShot('sk-3', 2, 'cut', false),
+          ],
+        },
+      ],
+    };
+    const startedWip = { ...baseWip, rev: baseWip.rev + 1, sketchPromptPending: false };
+    baseWip.rev = startedWip.rev;
+    baseWip.sketchPromptPending = false;
+
+    let persistedRev = startedWip.rev;
+    let valkeyWrites = 0;
+    let lastSavedWip = startedWip;
+    const pendingSketched = new Map<string, Shot>();
+    const sketchSaver = createCoalescedSaver(
+      async () => {
+        const batch = new Map(pendingSketched);
+        pendingSketched.clear();
+        if (batch.size === 0) return lastSavedWip;
+        valkeyWrites += 1;
+        persistedRev += 1;
+        const saved = {
+          ...lastSavedWip,
+          rev: persistedRev,
+          plan: {
+            ...lastSavedWip.plan!,
+            sections: lastSavedWip.plan!.sections.map((sec) => ({
+              ...sec,
+              shots: sec.shots.map((sh) => batch.get(sh.id) ?? sh),
+            })),
+          },
+        };
+        lastSavedWip = saved;
+        baseWip.rev = saved.rev;
+        return saved;
+      },
+      { delayMs: 25 }
+    );
+
+    const onShotSketched = async (sh: Shot) => {
+      pendingSketched.set(sh.id, sh);
+      return sketchSaver.schedule();
+    };
+
+    const s1 = { ...baseWip.plan.sections[0].shots[0], startFrame: { url: 'https://api/media/sk-1.jpg', key: 'k1', prompt: 'p1', source: 'generated' as const } };
+    const s2 = { ...baseWip.plan.sections[0].shots[1], startFrame: { url: 'https://api/media/sk-2.jpg', key: 'k2', prompt: 'p2', source: 'generated' as const } };
+    const s3 = { ...baseWip.plan.sections[0].shots[2], startFrame: { url: 'https://api/media/sk-3.jpg', key: 'k3', prompt: 'p3', source: 'generated' as const } };
+
+    // First two shots arrive within coalescing window -> 1 write, BOTH emit rev > startedWip.rev with both frames present
+    const [w1, w2] = await Promise.all([onShotSketched(s1), onShotSketched(s2)]);
+    expect(w1.rev).toBe(5);
+    expect(w2.rev).toBe(5);
+    expect(w1.rev).toBeGreaterThan(startedWip.rev);
+    expect(w1.sketchPromptPending).toBe(false);
+    expect(w1.plan?.sections[0].shots[0].startFrame?.url).toBe('https://api/media/sk-1.jpg');
+    expect(w2.plan?.sections[0].shots[1].startFrame?.url).toBe('https://api/media/sk-2.jpg');
+    expect(valkeyWrites).toBe(1);
+
+    // Third shot arrives later -> advances rev strictly to 6
+    const w3 = await onShotSketched(s3);
+    expect(w3.rev).toBe(6);
+    expect(baseWip.rev).toBe(6);
+    expect(w3.plan?.sections[0].shots[2].startFrame?.url).toBe('https://api/media/sk-3.jpg');
+    expect(valkeyWrites).toBe(2);
+
+    // Trailing flush with empty pendingSketched skips redundant Valkey write
+    const wFlush = await sketchSaver.flush();
+    expect(wFlush.rev).toBe(6);
+    expect(valkeyWrites).toBe(2);
+  });
+
+  it('dispatches steps 8 (1K) vs 12 (2K), fast-skips full L3 prompts in expandManualCaption, merges takes by id, preserves concurrent uploads, and unlocks single-shot re-render', async () => {
+    // 1. defaultKleinSteps & wire dispatch in generateSketchBatch
+    expect(defaultKleinSteps('1K')).toBe(8);
+    expect(defaultKleinSteps('2K')).toBe(12);
+
+    const prevVideoUrl = process.env.VIDEO_API_URL;
+    process.env.VIDEO_API_URL = 'http://video-worker.test';
+    let capturedBatchBody: any = null;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      capturedBatchBody = JSON.parse(String(init?.body ?? '{}'));
+      const lines = [
+        JSON.stringify({ id: 'sk-1k', ok: false, error: 'dry-run' }),
+        JSON.stringify({ id: 'ref-2k', ok: false, error: 'dry-run' }),
+        JSON.stringify({ id: 'custom-steps', ok: false, error: 'dry-run' }),
+      ].join('\n');
+      return new Response(lines, { status: 200, headers: { 'content-type': 'application/x-ndjson' } });
+    });
+    try {
+      await generateSketchBatch({
+        songId: 'song-steps-test',
+        folder: 'frames',
+        items: [
+          { id: 'sk-1k', prompt: '1K shot sketch', imageSize: '1K' },
+          { id: 'ref-2k', prompt: '2K hero plate', imageSize: '2K' },
+          { id: 'custom-steps', prompt: 'Explicit override', imageSize: '1K', steps: 10 },
+        ],
+      });
+      expect(capturedBatchBody.items.find((i: any) => i.id === 'sk-1k').steps).toBe(8);
+      expect(capturedBatchBody.items.find((i: any) => i.id === 'ref-2k').steps).toBe(12);
+      expect(capturedBatchBody.items.find((i: any) => i.id === 'custom-steps').steps).toBe(10);
+    } finally {
+      fetchSpy.mockRestore();
+      if (prevVideoUrl === undefined) delete process.env.VIDEO_API_URL;
+      else process.env.VIDEO_API_URL = prevVideoUrl;
+    }
+
+    // 2. expandManualCaption fast-skip rules (0s LLM overhead on full/untouched L3 compose prompts)
+    const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i}`).join(' ');
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: 'Short human note',
+        mode: 'compose',
+        refCount: 2,
+        existingPrompt: 'Short human note',
+      })
+    ).toBe(true);
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: words(75),
+        mode: 'compose',
+        refCount: 1,
+      })
+    ).toBe(true);
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: words(74),
+        mode: 'compose',
+        refCount: 1,
+      })
+    ).toBe(false);
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: words(120),
+        mode: 'compose',
+        refCount: 0,
+      })
+    ).toBe(true);
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: words(119),
+        mode: 'compose',
+        refCount: 0,
+      })
+    ).toBe(false);
+    // Surgical edits ALWAYS expand (unless rawL3: true)
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: words(150),
+        mode: 'edit',
+        refCount: 2,
+        existingPrompt: words(150),
+      })
+    ).toBe(false);
+    expect(
+      shouldSkipManualCaptionExpansion({
+        instruction: 'Short prompt',
+        mode: 'edit',
+        refCount: 1,
+        rawL3: true,
+      })
+    ).toBe(true);
+
+    // Calling expandManualCaption directly on a full L3 compose caption never touches GoogleGenAI even if API key is set
+    const prevKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'test-key-must-not-be-called';
+    try {
+      const fullPrompt = words(80);
+      const res = await expandManualCaption({
+        instruction: fullPrompt,
+        mode: 'compose',
+        references: [{ id: 'a1', url: 'https://r2.test/a1.jpg', label: 'Hero' }],
+      });
+      expect(res.prompt).toBe(fullPrompt);
+    } finally {
+      if (prevKey === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
+      else process.env.GOOGLE_GENERATIVE_AI_API_KEY = prevKey;
+    }
+
+    // 3. mergeTakesById + pickRicherReview preserve Gate-B scorecards over Gate-A-only reviews and cap chronologically at MAX_TAKES (3)
+    const gateAOnly = {
+      passed: true,
+      frozen: false,
+      motionMean: 0.05,
+      motionPeakSec: 1.2,
+      durationSec: 4,
+    };
+    const gateBFull = {
+      ...gateAOnly,
+      gateBStatus: 'ok' as const,
+      score: 0.91,
+      anatomyIntact: 0.95,
+      matchesReferences: 0.88,
+      notes: 'Clean Gate-B pass',
+    };
+    expect(pickRicherReview(gateBFull, gateAOnly)).toEqual(gateBFull);
+    expect(pickRicherReview(gateAOnly, gateBFull)).toEqual(gateBFull);
+
+    const t1: Take = {
+      id: 'take-1',
+      url: 'https://r2.test/t1.mp4',
+      key: 'k1',
+      resolution: '720p',
+      createdAt: 100,
+      qa: gateBFull,
+    };
+    const t2: Take = { id: 'take-2', url: 'https://r2.test/t2.mp4', key: 'k2', resolution: '720p', createdAt: 200 };
+    const t3: Take = { id: 'take-3', url: 'https://r2.test/t3.mp4', key: 'k3', resolution: '720p', createdAt: 300 };
+    const t4: Take = { id: 'take-4', url: 'https://r2.test/t4.mp4', key: 'k4', resolution: '720p', createdAt: 400 };
+
+    // Stale Gate-A incoming review for take-1 MUST NOT wipe existing Gate-B scorecard
+    const merged2 = mergeTakesById([t1, t2], [{ ...t1, qa: gateAOnly }, t3]);
+    expect(merged2.map((t) => t.id)).toEqual(['take-1', 'take-2', 'take-3']);
+    expect(merged2[0].qa?.gateBStatus).toBe('ok');
+    expect(merged2[0].qa?.score).toBe(0.91);
+    expect(merged2[0].qa?.anatomyIntact).toBe(0.95);
+
+    const mergedCap = mergeTakesById([t1, t2, t3], [t4]);
+    expect(mergedCap.map((t) => t.id)).toEqual(['take-2', 'take-3', 'take-4']);
+    expect(mergedCap.length).toBe(MAX_TAKES);
+
+    // 4. mergePlanIntoLatest preserves concurrent user-uploaded refs & shot takes/frames
+    const latestWip = createIdleWip('song-merge');
+    latestWip.plan = {
+      bible: {
+        concept: 'old',
+        look: 'old',
+        palette: 'old',
+        lens: '50mm',
+        lighting: 'day',
+        motif: 'm',
+        assets: [
+          {
+            id: 'user-up-1',
+            label: 'Uploaded Lead',
+            role: 'character',
+            url: 'https://r2.test/up.jpg',
+            key: 'up',
+            source: 'uploaded',
+            userProvided: true,
+          },
+        ],
+      },
+      sections: [
+        {
+          id: 'sec-1',
+          label: 'Verse',
+          tags: [],
+          startSec: 0,
+          endSec: 4,
+          energy: 0.6,
+          notes: '',
+          shots: [
+            {
+              id: 'shot-01',
+              sectionId: 'sec-1',
+              index: 0,
+              startSec: 0,
+              endSec: 4,
+              startFrameIdx: 0,
+              endFrameIdx: 96,
+              renderSec: 4,
+              prompt: 'Old prompt',
+              camera: 'wide',
+              motion: 'slow',
+              vocals: [],
+              lipSync: false,
+              continuity: 'cut',
+              mode: 'image',
+              transition: 'cut',
+              accent: 'none',
+              assetIds: [],
+              status: 'ready',
+              resolution: '720p',
+              editTurns: 0,
+              clipUrl: 'https://r2.test/t2.mp4',
+              clipKey: 'k2',
+              takes: [t1, t2],
+              activeTakeId: 'take-2',
+              qa: null,
+              error: null,
+            },
+          ],
+        },
+      ],
+    };
+    const localWip = createIdleWip('song-merge');
+    localWip.plan = {
+      bible: {
+        concept: 'new',
+        look: 'new look',
+        palette: 'amber',
+        lens: '35mm',
+        lighting: 'sunset',
+        motif: 'dust',
+        assets: [
+          {
+            id: 'gen-1',
+            label: 'Generated World',
+            role: 'world',
+            url: 'https://r2.test/gen.jpg',
+            key: 'gen',
+            source: 'generated',
+          },
+        ],
+      },
+      sections: [
+        {
+          ...latestWip.plan.sections[0],
+          shots: [
+            {
+              ...latestWip.plan.sections[0].shots[0],
+              prompt: 'Updated prompt',
+              takes: [t1],
+              clipUrl: null,
+            },
+          ],
+        },
+      ],
+    };
+    mergePlanIntoLatest(latestWip, localWip);
+    expect(latestWip.plan.bible.assets.map((a) => a.id)).toEqual(['gen-1', 'user-up-1']);
+    expect(latestWip.plan.sections[0].shots[0].prompt).toBe('Updated prompt');
+    expect(latestWip.plan.sections[0].shots[0].takes?.map((t) => t.id)).toEqual(['take-1', 'take-2']);
+    expect(latestWip.plan.sections[0].shots[0].clipUrl).toBe('https://r2.test/t2.mp4');
+
+    // 5. selectRenderTargets explicit single-shot ignores approved, onlyUnrendered, and stale activeJobTargetIds
+    latestWip.plan.sections[0].shots[0].approved = true;
+    const singleSel = selectRenderTargets(
+      latestWip,
+      { shotId: 'shot-01', onlyUnrendered: true, quality: '720p' },
+      new Set(['shot-01'])
+    );
+    expect(singleSel.targets.map((s) => s.id)).toEqual(['shot-01']);
   });
 });
