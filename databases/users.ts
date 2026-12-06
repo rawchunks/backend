@@ -900,7 +900,7 @@ export async function putUserGuides(input: {
 }
 
 const syncedSessionPairs = new Set<string>();
-export function ensureSessionPairLinked(addrs: string[]): void {
+export function ensureSessionPairLinked(addrs: string[], allowRebind = false): void {
   if (process.env.VITEST) return;
   const evm = addrs.find(a => /^0x[0-9a-fA-F]{40}$/.test(a))?.toLowerCase();
   const svm = addrs.find(a => !a.startsWith('0x') && a.length >= 32);
@@ -908,9 +908,20 @@ export function ensureSessionPairLinked(addrs: string[]): void {
   const key = `${evm ?? ''}:${svm ?? ''}`;
   if (syncedSessionPairs.has(key)) return;
   syncedSessionPairs.add(key);
-  void putWalletPair({ evmAddress: evm ?? null, svmAddress: svm ?? null }).catch(() => {
+  void putWalletPair({ evmAddress: evm ?? null, svmAddress: svm ?? null }, { allowRebind }).catch(() => {
     syncedSessionPairs.delete(key);
   });
+}
+
+export function parseSessionAddressHeader(request: FastifyRequest): string {
+  const value = request.headers['x-session-user-address'];
+  if (value === undefined) throw new RequestError('userAddress header is required');
+  if (typeof value !== 'string') throw new RequestError('Invalid userAddress header');
+  try {
+    return parseAddress(value).value;
+  } catch {
+    throw new RequestError('Invalid userAddress header');
+  }
 }
 
 export function readUser(request: FastifyRequest): string {
