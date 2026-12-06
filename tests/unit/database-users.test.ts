@@ -21,13 +21,13 @@ describe('wallet address and pair persistence', () => {
     await expect(putWalletPair(input)).rejects.toThrow('must be EVM');
     expect(sql).not.toHaveBeenCalled();
   });
-  it('binds pair addresses as SQL parameters and clears consent when the pair changes', async () => {
-    sql.mockResolvedValueOnce([row()]);
-    expect(await putWalletPair({ evmAddress: evm, svmAddress: svm })).toMatchObject({ evmAddress: normalized, svmAddress: svm });
-    expect(sql.mock.calls[0].slice(1)).toEqual([normalized, svm, null, null]);
-    expect(query()).toContain('wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address');
-    expect(query()).toContain('consented_at = CASE');
-    expect(query()).not.toContain(normalized);
+  it('binds pair addresses as SQL parameters and clears consent when verified rebind changes the pair', async () => {
+    sql.mockResolvedValueOnce([row()]).mockResolvedValueOnce([row()]);
+    expect(await putWalletPair({ evmAddress: evm, svmAddress: svm }, { allowRebind: true })).toMatchObject({ evmAddress: normalized, svmAddress: svm });
+    expect(sql.mock.calls[1].slice(1)).toEqual([normalized, svm, null, null]);
+    expect(query(1)).toContain('wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address');
+    expect(query(1)).toContain('consented_at = CASE');
+    expect(query(1)).not.toContain(normalized);
   });
   it('propagates unique conflicts and missing insertion failures', async () => {
     sql.mockRejectedValueOnce(Object.assign(new Error('unique'), { code: '23505' }));

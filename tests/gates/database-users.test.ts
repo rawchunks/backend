@@ -39,11 +39,17 @@ describe('wallet pairs and consent persistence', () => {
     await expect(putUserConsent({ address: `0xaaaaaaaa${'2'.repeat(32)}`, signature: 'invalid-fixture-signature' })).rejects.toThrow();
     expect(sql).not.toHaveBeenCalled();
   });
-  it('changing the paired identity invalidates prior consent through conditional SQL', async () => {
+  it('rejects unverified cross-account wallet pair overwrite with 409', async () => {
     const replacement = 'so11111111111111111111111111111111111111112';
+    sql.mockResolvedValueOnce([]).mockResolvedValueOnce([row()]);
+    await expect(putWalletPair({ evmAddress: evm, svmAddress: replacement })).rejects.toMatchObject({ statusCode: 409 });
+  });
+  it('verified rebind invalidates prior consent through conditional SQL', async () => {
+    const replacement = 'so11111111111111111111111111111111111111112';
+    sql.mockResolvedValueOnce([row()]);
     sql.mockResolvedValueOnce([row({ svm_address: replacement, consented_at: null, consent_signature: null })]);
-    const pair = await putWalletPair({ evmAddress: evm, svmAddress: replacement });
+    const pair = await putWalletPair({ evmAddress: evm, svmAddress: replacement }, { allowRebind: true });
     expect(pair.consentedAt).toBeNull(); expect(pair.consentSignature).toBeNull();
-    expect(sql.mock.calls[0][0].join('')).toContain('IS DISTINCT FROM EXCLUDED.svm_address');
+    expect(sql.mock.calls[1][0].join('')).toContain('IS DISTINCT FROM EXCLUDED.svm_address');
   });
 });
