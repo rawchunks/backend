@@ -383,11 +383,13 @@ export class PayPal {
   }
 
   private async tokenizeSandboxCard(apiKey: string): Promise<string> {
+    const basisTheoryKey = process.env.BASISTHEORY_TEST_API_KEY?.trim();
+    if (!basisTheoryKey) throw fail('BasisTheory test API key is not configured', 503);
     const btRes = await this.transport('https://api.test.basistheory.com/tokens', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'BT-API-KEY': process.env.BASISTHEORY_TEST_API_KEY || 'key_test_us_pub_9dHTSnq4U88b42p354zPqq',
+        'BT-API-KEY': basisTheoryKey,
       },
       body: JSON.stringify({
         id: "{{ data.number | alias_card: 'true', 'true' }}_bt",
