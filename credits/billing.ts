@@ -241,6 +241,17 @@ export async function recoverCreditServices() {
       }
       continue;
     }
+    if (hold.context.kind === 'check' && hold.context.taskId) {
+      const { checksService } = await import('../checks/service.js');
+      const check = await checksService.reconcileCheck(hold.context.taskId).catch(() => null);
+      if (check?.status === 'ready') {
+        await store.commit(hold.owner, hold.id, BigInt(hold.maximum));
+        await store.release(hold.owner, hold.id);
+      } else if (!check || check.status === 'error') {
+        await store.release(hold.owner, hold.id);
+      }
+      continue;
+    }
     const { getTaskContext } = await import('../broker/valkey.js');
     let task = await getTaskContext<any>(hold.context.taskId);
     if (!task?.result && task) {
@@ -257,6 +268,9 @@ export async function recoverCreditServices() {
       await store.commit(hold.owner, hold.id, BigInt(hold.maximum));
       await store.release(hold.owner, hold.id);
     } else if (task?.result?.status === 'error') {
+      await store.release(hold.owner, hold.id);
+    } else if (!task && Date.now() - new Date(hold.created_at).getTime() > 20 * 60_000) {
+      // Valkey task state already expired without finalizing; release stale hold so recovery never deadlocks
       await store.release(hold.owner, hold.id);
     }
   }
