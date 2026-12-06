@@ -345,3 +345,36 @@ function extractArtists(raw: unknown): string[] {
   }
   return names;
 }
+
+function extractSegment(item: RawHitItem, result: RawHitResult): Segment {
+  const offset = finiteNumber(item.offset);
+  const playedDuration = finiteNumber(item.played_duration);
+  const sampleBeginMs = finiteNumber(result.sample_begin_time_offset_ms);
+  const sampleEndMs = finiteNumber(result.sample_end_time_offset_ms);
+
+  let start = 0;
+  let end = 0;
+  if (offset !== null && playedDuration !== null && playedDuration > 0) {
+    start = roundSeconds(Math.max(0, offset));
+    end = roundSeconds(Math.max(start, offset + playedDuration));
+  } else if (sampleBeginMs !== null && sampleEndMs !== null) {
+    start = roundSeconds(Math.max(0, sampleBeginMs / 1000));
+    end = roundSeconds(Math.max(start, sampleEndMs / 1000));
+  } else if (offset !== null) {
+    start = roundSeconds(Math.max(0, offset));
+    end = start;
+  }
+
+  const dbBeginMs = finiteNumber(result.db_begin_time_offset_ms);
+  const dbEndMs = finiteNumber(result.db_end_time_offset_ms);
+  const sourceStart = dbBeginMs !== null ? roundSeconds(Math.max(0, dbBeginMs / 1000)) : undefined;
+  const sourceEnd =
+    dbEndMs !== null ? roundSeconds(Math.max(sourceStart ?? 0, dbEndMs / 1000)) : undefined;
+
+  return {
+    start,
+    end,
+    ...(sourceStart !== undefined ? { sourceStart } : {}),
+    ...(sourceEnd !== undefined ? { sourceEnd } : {}),
+  };
+}
