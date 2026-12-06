@@ -5,17 +5,17 @@ import { creditStore } from './store.js';
 import { PayPal, packs } from './paypal.js';
 import { Thirdweb } from './thirdweb.js';
 import { getNetworkMode, type NetworkMode } from '../broker/payment.js';
+import { valkeyCache } from '../broker/valkey.js';
 
 const id = z.string().min(1).max(128);
 const amount = z.string().regex(/^[1-9][0-9]{0,17}$/);
-const PROMO_SUBNET_WINDOW_MS = 24 * 60 * 60 * 1000;
+const PROMO_SUBNET_WINDOW_SEC = 24 * 60 * 60;
 const PROMO_SUBNET_MAX_CLAIMS = 3;
+const PROMO_SUBNET_FALLBACK_MAX_KEYS = 2048;
 const promoSubnetClaims = new Map<string, number[]>();
 
-function clientSubnetKey(req: { headers: Record<string, unknown>; ip?: string }): string {
-  const cf = typeof req.headers['cf-connecting-ip'] === 'string' ? req.headers['cf-connecting-ip'].trim() : '';
-  const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'].split(',')[0]?.trim() ?? '' : '';
-  const raw = (cf || xff || req.ip || 'unknown').replace(/^::ffff:/i, '');
+function clientSubnetKey(req: { ip?: string }): string {
+  const raw = (req.ip || 'unknown').trim().replace(/^::ffff:/i, '');
   const ipv4 = raw.split('.');
   if (ipv4.length === 4 && ipv4.every(part => /^\d+$/.test(part))) {
     return `${ipv4[0]}.${ipv4[1]}.${ipv4[2]}.0/24`;
@@ -27,13 +27,40 @@ function clientSubnetKey(req: { headers: Record<string, unknown>; ip?: string })
   return raw;
 }
 
-function checkPromoSubnetLimit(subnet: string): number[] {
+async function checkPromoSubnetLimit(subnet: string): Promise<void> {
+  const key = `promo:subnet:${subnet}`;
+  try {
+    const current = Number((await valkeyCache.get(key)) ?? '0');
+    if (Number.isFinite(current) && current >= PROMO_SUBNET_MAX_CLAIMS) {
+      throw Object.assign(new Error('Too many campaign claims from this network. Please try again later.'), { statusCode: 429 });
+    }
+    return;
+  } catch (err: any) {
+    if (err?.statusCode === 429) throw err;
+  }
   const now = Date.now();
-  const active = (promoSubnetClaims.get(subnet) ?? []).filter(ts => now - ts < PROMO_SUBNET_WINDOW_MS);
+  const active = (promoSubnetClaims.get(subnet) ?? []).filter(ts => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
   if (active.length >= PROMO_SUBNET_MAX_CLAIMS) {
     throw Object.assign(new Error('Too many campaign claims from this network. Please try again later.'), { statusCode: 429 });
   }
-  return active;
+}
+
+async function recordPromoSubnetClaim(subnet: string): Promise<void> {
+  const key = `promo:subnet:${subnet}`;
+  try {
+    const count = await valkeyCache.incr(key);
+    if (count === 1) await valkeyCache.expire(key, PROMO_SUBNET_WINDOW_SEC);
+    return;
+  } catch {
+    // Process-local bounded backup when Valkey is unreachable in unit tests
+  }
+  const now = Date.now();
+  const active = (promoSubnetClaims.get(subnet) ?? []).filter(ts => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
+  if (!promoSubnetClaims.has(subnet) && promoSubnetClaims.size >= PROMO_SUBNET_FALLBACK_MAX_KEYS) {
+    const oldest = promoSubnetClaims.keys().next().value;
+    if (oldest !== undefined) promoSubnetClaims.delete(oldest);
+  }
+  promoSubnetClaims.set(subnet, [...active, now]);
 }
 
 function body<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {
@@ -92,9 +119,9 @@ export const creditsRouter: FastifyPluginAsync = async app => {
     const { store } = providers();
     const identity = await authenticate(req);
     const subnet = clientSubnetKey(req);
-    const activeClaims = checkPromoSubnetLimit(subnet);
+    await checkPromoSubnetLimit(subnet);
     const bal = await store.claimPromo(identity.owner, identity.promoIdentityHash, key(req.headers));
-    promoSubnetClaims.set(subnet, [...activeClaims, Date.now()]);
+    await recordPromoSubnetClaim(subnet);
     return {
       userAddress: identity.userAddress,
       ...bal,
