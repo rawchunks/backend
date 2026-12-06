@@ -110,4 +110,71 @@ export class ChecksService {
       existing,
     };
   }
+
+  async startCheck(prep: Prepared, request: FastifyRequest): Promise<Dispatch> {
+    if (prep.existing) {
+      const ready = prep.existing.status === 'ready';
+      return { check: prep.existing, cached: ready, active: !ready };
+    }
+
+    const lockKey = `check:${prep.song.id}:${prep.audioHash}:${prep.scope}`;
+    return this.d.lock(lockKey, async () => {
+      const raced = await this.d.store.findExistingCheck(prep.song.id, prep.audioHash, prep.scope);
+      if (raced) {
+        await this.d.finalizePayment(request, false, { reason: 'Duplicate check deduplicated' });
+        const ready = raced.status === 'ready';
+        return { check: raced, cached: ready, active: !ready };
+      }
+
+      const id = `chk-${randomUUID()}`;
+      let created: Check;
+      try {
+        created = await this.d.store.insertCheck({
+          id,
+          song_id: prep.song.id,
+          creator: prep.song.creator,
+          audio_url: prep.audioUrl,
+          audio_hash: prep.audioHash,
+          scope: prep.scope,
+          status: 'pending',
+          matches: [],
+        });
+      } catch (err) {
+        if (postgresCode(err) === '23505') {
+          await this.d.finalizePayment(request, false, { reason: 'Duplicate check deduplicated' });
+          const winner = await this.d.store.findExistingCheck(prep.song.id, prep.audioHash, prep.scope);
+          if (winner) {
+            const ready = winner.status === 'ready';
+            return { check: winner, cached: ready, active: !ready };
+          }
+        }
+        throw err;
+      }
+
+      await this.d.bindPayment(request, { kind: 'check', taskId: created.id });
+
+      try {
+        const submission = await this.d.provider.submitAudio(prep.buffer, prep.contentType, created.id);
+        const processing =
+          (await this.d.store.updateCheck(created.id, {
+            status: 'processing',
+            provider_job_id: submission.providerJobId,
+            ...(submission.durationMs !== undefined ? { duration_ms: submission.durationMs } : {}),
+          })) ?? created;
+        await this.emit(processing);
+        return { check: processing, cached: false, active: true };
+      } catch (err: any) {
+        const message = err instanceof Error && err.message ? err.message : 'Originality scan submission failed';
+        const failed =
+          (await this.d.store.updateCheck(created.id, {
+            status: 'error',
+            error: message,
+            completed_at: new Date(this.d.now()),
+          })) ?? { ...created, status: 'error' as const, error: message };
+        await this.d.settlePayment(created.id, false, { reason: message });
+        await this.emit(failed, message);
+        throw Object.assign(new Error(message), { statusCode: 502, check: failed });
+      }
+    });
+  }
 }
