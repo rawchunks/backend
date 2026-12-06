@@ -78,3 +78,17 @@ export async function findPreviousReadyCheck(
     .limit(1);
   return row ?? null;
 }
+
+export async function findCheckById(id: string): Promise<Check | null> {
+  const [row] = await songDb.select().from(checks).where(eq(checks.id, id)).limit(1);
+  return row ?? null;
+}
+
+export async function findCheckByProviderJob(providerJobId: string): Promise<Check | null> {
+  const [row] = await songDb
+    .select()
+    .from(checks)
+    .where(eq(checks.provider_job_id, providerJobId))
+    .limit(1);
+  return row ?? null;
+}
