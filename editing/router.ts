@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { service } from './service.js';
 import { readSong, readTake, readUser, checkUser } from '../databases/users.js';
 import { songSql } from '../databases/client.js';
-import { getR2Url, uploadToR2, readAudio, serveMedia } from '../storage/r2.js';
+import { getR2Url, uploadToR2, readAudio, serveMedia, fetchPublicMedia } from '../storage/r2.js';
 import { readWave, extractWavBipolarPeaks, getInMemoryPeaks, setInMemoryPeaks } from './audio.js';
 import { analyzeRhythm } from './analysis.js';
 import { randomUUID } from 'node:crypto';
@@ -380,6 +380,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.get('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
+      await readSong(request, songId);
       const wip = await getWipState(songId);
       return reply.send({ wip, ttlSeconds: WIP_TTL_SECONDS });
     } catch (err: any) {
@@ -390,6 +391,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.put('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
+      await readSong(request, songId);
       const rawBody = (request.body ?? {}) as Record<string, any>;
       const candidate = rawBody.wip && typeof rawBody.wip === 'object' ? rawBody.wip : rawBody;
       const payload = wipPayloadSchema.parse(candidate);
@@ -403,6 +405,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.delete('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
+      await readSong(request, songId);
       const cleared = await deleteWipState(songId);
       return reply.send({ success: true, cleared });
     } catch (err: any) {
@@ -461,13 +464,12 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
             const loaded = await readAudio(url);
             buf = loaded.buffer;
           } catch {
-            const resp = await fetch(url);
-            if (!resp.ok) {
-              const err: any = new Error(`Failed to fetch audio (${resp.status})`);
-              err.statusCode = resp.status;
-              throw err;
-            }
-            buf = Buffer.from(await resp.arrayBuffer());
+            const loaded = await fetchPublicMedia(url, {
+              maxBytes: 64 * 1024 * 1024,
+              timeoutMs: 15_000,
+              defaultContentType: 'audio/wav',
+            });
+            buf = loaded.buffer;
           }
           const computed = extractWavBipolarPeaks(buf, targetBins);
           setInMemoryPeaks(cacheKey, computed);
