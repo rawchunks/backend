@@ -70,7 +70,7 @@ describe('Genre Cover Art Pipeline', () => {
     expect(generateFn).not.toHaveBeenCalled();
   });
 
-  it('prompts the cover-art agent with prompt=genre and title=genre non-blockingly for unseen genres', async () => {
+  it('prompts the cover-art agent with prompt=genre and kind=genre non-blockingly for unseen genres', async () => {
     let resolveGeneration!: (url: string) => void;
     const generateFn = vi.fn().mockImplementation(
       () =>
@@ -90,7 +90,7 @@ describe('Genre Cover Art Pipeline', () => {
     expect(generateFn).toHaveBeenCalledTimes(1);
     expect(generateFn).toHaveBeenCalledWith({
       prompt: 'Dark Synthwave',
-      title: 'Dark Synthwave',
+      kind: 'genre',
     });
 
     // 2. Concurrent poll while still generating does not duplicate agent invocation
