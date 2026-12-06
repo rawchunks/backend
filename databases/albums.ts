@@ -2,13 +2,15 @@ import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
 import { albums, albumSongs, type Album, type NewAlbum } from './schema/albums.js';
 import { songs, type Song } from './schema/songs.js';
-import { RequestError, resolveIdentityAddresses } from './users.js';
+import { RequestError } from './error.js';
+import { normalizeAddress } from './address.js';
+import { resolveIdentityAddresses } from './users.js';
 import { cacheGet, cacheSet, invalidateAlbumCache } from './cache.js';
-import { getActiveNetworkSet, getNetworkMode } from '../broker/payment.js';
+import { getActiveNetworkSet, getNetworkMode } from '../broker/chains.js';
 
 const ALBUM_CACHE_TTL = 90;
 
-export interface AlbumSummary extends Album {
+export interface Summary extends Album {
   song_ids: string[];
   song_count: number;
   public_song_count: number;
@@ -35,7 +37,7 @@ export function isPublicSongInActiveMode(song: Partial<Song>): boolean {
 export async function attachAlbumMetrics(
   albumRows: Album[],
   options: { includePrivateSongs: boolean },
-): Promise<AlbumSummary[]> {
+): Promise<Summary[]> {
   if (albumRows.length === 0) return [];
   const albumIds = albumRows.map((row) => row.id);
   const memberships = await songDb
@@ -117,8 +119,8 @@ export async function getAlbumIdsBySongIds(
   return result;
 }
 
-export async function createAlbum(data: NewAlbum): Promise<AlbumSummary> {
-  const creator = /^0x/i.test(data.creator) ? data.creator.toLowerCase() : data.creator;
+export async function createAlbum(data: NewAlbum): Promise<Summary> {
+  const creator = normalizeAddress(data.creator);
   const [album] = await songDb
     .insert(albums)
     .values({ ...data, creator })
@@ -143,7 +145,7 @@ export async function getAlbumById(id: string): Promise<Album | null> {
 export async function listAlbumsByCreator(
   creator: string,
   options?: { publicOnly?: boolean },
-): Promise<AlbumSummary[]> {
+): Promise<Summary[]> {
   const addresses = await resolveIdentityAddresses(creator);
   if (addresses.length === 0) return [];
   const publicOnly = options?.publicOnly === true;
@@ -158,10 +160,10 @@ export async function listAlbumsByCreator(
   return attachAlbumMetrics(rows, { includePrivateSongs: !publicOnly });
 }
 
-export async function listPublicAlbums(): Promise<AlbumSummary[]> {
+export async function listPublicAlbums(): Promise<Summary[]> {
   const mode = getNetworkMode();
   const cacheKey = `albums:public:${mode}`;
-  const cached = await cacheGet<AlbumSummary[]>(cacheKey);
+  const cached = await cacheGet<Summary[]>(cacheKey);
   if (cached) return cached;
   const rows = await songDb
     .select()
@@ -176,7 +178,7 @@ export async function listPublicAlbums(): Promise<AlbumSummary[]> {
 export async function updateAlbum(
   id: string,
   data: Partial<Omit<NewAlbum, 'id' | 'created_at'>>,
-): Promise<AlbumSummary | null> {
+): Promise<Summary | null> {
   const [updated] = await songDb
     .update(albums)
     .set(data)

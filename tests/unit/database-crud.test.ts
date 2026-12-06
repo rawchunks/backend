@@ -6,7 +6,8 @@ vi.mock('../../databases/client.js', async () => {
   const { drizzle } = await import('drizzle-orm/neon-http');
   return { songDb: drizzle(mocks.driver as any), userSql: mocks.userSql };
 });
-import { createSong, deleteSong, getFullSongProject, getSongById, listAllSongs, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { createSong, deleteSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { listAllSongs } from '../../databases/market.js';
 import { createVoice, getVoiceById, listVoicesByCreator, updateVoice } from '../../databases/voices.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, deleteTake, listTakesBySong, listTakesByStem } from '../../databases/takes.js';

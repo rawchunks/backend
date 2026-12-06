@@ -4,7 +4,7 @@ import { takes, type Take, type NewTake } from './schema/takes.js';
 import { songs } from './schema/songs.js';
 import { stems, type NewStem } from './schema/stems.js';
 import { commits, type NewCommit } from './schema/commits.js';
-import { enqueueSnippet } from '../broker/valkey.js';
+import { enqueueSnippet } from '../broker/queues.js';
 import { cached, cacheDel } from './cache.js';
 
 const TAKES_L2_TTL = 120;

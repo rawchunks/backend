@@ -2,13 +2,15 @@ import { eq, desc, inArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
 import { playlists, type Playlist, type NewPlaylist } from './schema/playlists.js';
 import { songs, type Song } from './schema/songs.js';
-import { resolveIdentityAddresses, RequestError } from './users.js';
+import { RequestError } from './error.js';
+import { normalizeAddress } from './address.js';
+import { resolveIdentityAddresses } from './users.js';
 import { cacheGet, cacheSet, cacheDel } from './cache.js';
 
 const PLAYLIST_CACHE_TTL = 90;
 
 export async function createPlaylist(data: NewPlaylist): Promise<Playlist> {
-  const creator = /^0x/i.test(data.creator) ? data.creator.toLowerCase() : data.creator;
+  const creator = normalizeAddress(data.creator);
   const cleanIds = Array.isArray(data.song_ids)
     ? Array.from(new Set(data.song_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)))
     : [];

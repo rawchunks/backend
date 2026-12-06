@@ -45,6 +45,9 @@ vi.mock('../../broker/valkey.js', () => ({
   },
   publishCacheInvalidation: valkeyState.publishCacheInvalidation,
   subscribeCacheInvalidation: valkeyState.subscribeCacheInvalidation,
+}));
+
+vi.mock('../../broker/queues.js', () => ({
   enqueueScribe: vi.fn(async () => undefined),
   enqueueSnippet: vi.fn(async () => undefined),
 }));
