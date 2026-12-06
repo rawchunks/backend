@@ -108,7 +108,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:7872da92311dd5f2788d48bc5298e2ca04ea9f7dad0e49e54a1d1ebdf86c7d80
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:5c77fdfd0656773eed0d83bba4dd7e15f1203b7bf99639d86bd5c3ed075bd947
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -155,7 +155,7 @@ spec:
             - name: BURST_COOLDOWN_SEC
               value: "180"
             - name: MIN_BURST_REPLICAS
-              value: "2"
+              value: "1"
             - name: MAX_BURST_REPLICAS
               value: "6"
             - name: VIDEO_API_KEY
@@ -259,7 +259,7 @@ metadata:
   labels:
     app: video-burst
 spec:
-  replicas: 2
+  replicas: 1
   strategy:
     type: RollingUpdate
     rollingUpdate:
@@ -305,7 +305,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:7872da92311dd5f2788d48bc5298e2ca04ea9f7dad0e49e54a1d1ebdf86c7d80
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:5c77fdfd0656773eed0d83bba4dd7e15f1203b7bf99639d86bd5c3ed075bd947
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
