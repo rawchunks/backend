@@ -6,7 +6,7 @@ import {
   deferPayment,
   extractSessionToken,
   finalizeDirectorPayment,
-  parseComposeToken,
+  verifyComposeToken,
   PRICING,
   priceSketches,
   priceVideoDuration,
@@ -254,13 +254,18 @@ function getDirectorState(request: FastifyRequest): DirectorRequestState {
   return req.directorState;
 }
 
-function hydrateSessionUserHeader(request: FastifyRequest): boolean {
+async function hydrateSessionUserHeader(request: FastifyRequest): Promise<boolean> {
   if (typeof request.headers['x-session-user-address'] === 'string' && request.headers['x-session-user-address'].trim()) {
+    return true;
+  }
+  const verified = (request as FastifyRequest & { verifiedSession?: { sub?: string } }).verifiedSession;
+  if (verified?.sub) {
+    request.headers['x-session-user-address'] = verified.sub;
     return true;
   }
   const token = extractSessionToken(request);
   if (token) {
-    const payload = parseComposeToken(token);
+    const payload = await verifyComposeToken(token);
     if (payload?.sub) {
       request.headers['x-session-user-address'] = payload.sub;
       return true;
@@ -282,7 +287,7 @@ function prepareDirectorRoute<T extends { songId: string }>(
     const state = getDirectorState(request);
     state.input = parsed.data;
 
-    if (hydrateSessionUserHeader(request)) {
+    if (await hydrateSessionUserHeader(request)) {
       try {
         await readSong(request, parsed.data.songId);
       } catch (err: any) {
