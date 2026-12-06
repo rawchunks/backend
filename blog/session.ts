@@ -108,10 +108,22 @@ export function parseCookies(header?: string): Record<string, string> {
   return out;
 }
 
+function isRawchunksHost(rawHost: string): boolean {
+  const host = rawHost.trim().toLowerCase().split(',')[0]?.trim().replace(/:\d+$/, '') ?? '';
+  return host === 'rawchunks.space' || host.endsWith('.rawchunks.space');
+}
+
 function isProductionDomain(request: FastifyRequest): boolean {
-  const host = String(request.headers['x-forwarded-host'] || request.headers.host || '').toLowerCase();
-  const origin = String(request.headers.origin || '').toLowerCase();
-  return host.includes('rawchunks.space') || origin.includes('rawchunks.space');
+  const host = String(request.headers['x-forwarded-host'] || request.headers.host || '');
+  if (isRawchunksHost(host)) return true;
+  const origin = String(request.headers.origin || '').trim();
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    return parsed.protocol === 'https:' && isRawchunksHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 function isLocalOrigin(request: FastifyRequest): boolean {
