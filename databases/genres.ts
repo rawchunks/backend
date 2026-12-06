@@ -107,11 +107,17 @@ export function extractGenreLabels(rawInputs?: (string | null | undefined)[] | n
 
 async function invalidateMarketFoldsCache(): Promise<void> {
   try {
+    let mode: string | null = null;
+    try { mode = getNetworkMode(); } catch { mode = null; }
+    const modes = mode ? [mode] : ['testnet', 'mainnet'];
     const keys = ['songs:all'];
-    for (const limit of [12, 20, 50]) {
-      keys.push(`songs:market:folds:${limit}`);
-      for (const win of [15, 30, 60]) {
-        keys.push(`songs:market:folds:${limit}:${win}`);
+    for (const m of modes) {
+      keys.push(`songs:all:${m}`);
+      for (const limit of [12, 20, 50]) {
+        keys.push(`songs:market:folds:${m}:${limit}`);
+        for (const win of [15, 30, 60]) {
+          keys.push(`songs:market:folds:${m}:${limit}:${win}`);
+        }
       }
     }
     await Promise.all(keys.map((k) => cacheDel(k)));
