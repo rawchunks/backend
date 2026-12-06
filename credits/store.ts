@@ -275,7 +275,7 @@ export class CreditStore {
           await c.query('DELETE FROM credit_postings WHERE environment=$1 AND id=$2', [this.environment, `release:${id}`]);
           await c.query('DELETE FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id]);
         } else {
-          return existing;
+          return { ...existing, created: false };
         }
       }
 
@@ -307,7 +307,7 @@ export class CreditStore {
       }
 
       await c.query('UPDATE credit_accounts SET available=available-$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(maximum)]);
-      return holdRow;
+      return { ...holdRow, created: true };
     });
     await this.invalidateOwner(owner);
     return hold;
