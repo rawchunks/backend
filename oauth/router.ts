@@ -123,7 +123,9 @@ export function verifyOAuthState(
   expectedProvider: RawchunksOAuthProvider
 ): OAuthStatePayload | null {
   if (!stateToken || !stateToken.includes('.')) return null;
-  const [encoded, sig] = stateToken.split('.');
+  const parts = stateToken.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
   if (!encoded || !sig) return null;
   const secret = getProviderSecret(expectedProvider);
   const expectedSig = createHmac('sha256', secret).update(encoded).digest('base64url');
