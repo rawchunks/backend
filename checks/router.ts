@@ -167,4 +167,32 @@ export const checksRouter: FastifyPluginAsync = async (app) => {
       }
     },
   );
+
+  // Provider webhook protected strictly by constant-time HMAC verification
+  await app.register(async (rawScope) => {
+    rawScope.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, raw, done) => {
+      done(null, raw);
+    });
+    rawScope.post('/webhook', async (req, reply) => {
+      const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+      if (!isChecksConfigured() || !verifyWebhookSignature(rawBody, req.headers)) {
+        req.log.warn(
+          { headerNames: Object.keys(req.headers), sigShape: describeSignatureShape(req.headers) },
+          '[Checks] Rejected webhook signature',
+        );
+        return reply.status(401).send({ error: 'Invalid webhook signature' });
+      }
+      let payload: unknown;
+      try {
+        payload = rawBody ? JSON.parse(rawBody) : null;
+      } catch {
+        return reply.status(400).send({ error: 'Malformed webhook payload' });
+      }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+        return reply.status(400).send({ error: 'Invalid webhook payload' });
+      }
+      await checksService.handleWebhook(payload as Record<string, unknown>);
+      return reply.status(200).send({ received: true });
+    });
+  });
 };
