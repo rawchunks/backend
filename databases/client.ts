@@ -10,6 +10,7 @@ import * as commitSchema from './schema/commits.js';
 import * as albumSchema from './schema/albums.js';
 import * as playlistSchema from './schema/playlists.js';
 import * as genreSchema from './schema/genres.js';
+import * as checksSchema from './schema/checks.js';
 
 // Load .env from backend directory
 dotenv.config({ path: resolve(process.cwd(), '.env') });
@@ -41,6 +42,7 @@ export const songDb = drizzle(songSql, {
     ...albumSchema,
     ...playlistSchema,
     ...genreSchema,
+    ...checksSchema,
   },
 });
 
