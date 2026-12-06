@@ -2,11 +2,13 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
-  getSongById: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(), preserveLicensedRemixesBeforeDelete: vi.fn(),
+  getSongById: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(), preserveLicensedRemixesBeforeDelete: vi.fn(), incrementSongPlay: vi.fn(),
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
+  getAlbumIdsBySongIds: vi.fn(),
 }));
 vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks, readTake: async () => ({ song: { id: 'song-1' } }) }));
 vi.mock('../../databases/songs.js', async original => ({ ...await original<any>(), ...mocks }));
+vi.mock('../../databases/albums.js', async original => ({ ...await original<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
@@ -24,6 +26,8 @@ beforeEach(async () => {
   mocks.getSongById.mockImplementation(async id => ({ id, creator: evm, public: true }));
   mocks.getFullSongProject.mockResolvedValue({ song: { id: 'song-1' }, stems: [], takes: [] });
   mocks.updateSong.mockResolvedValue({ id: 'song-1' }); mocks.deleteSong.mockResolvedValue(true);
+  mocks.incrementSongPlay.mockResolvedValue({ id: 'song-1', plays: 1, last_played_at: null });
+  mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
   mocks.listStemsBySong.mockResolvedValue([]); mocks.listTakesBySong.mockResolvedValue([]); mocks.deleteTake.mockResolvedValue(true);
   app = Fastify({ logger: false }); app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= evm; }); await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
 });
@@ -145,7 +149,7 @@ describe('song/project/take HTTP route coverage', () => {
     expect((await app.inject({ method: 'DELETE', url })).statusCode).toBe(404);
   });
   it('gets a project including child stems and takes', async () => {
-    expect((await app.inject('/api/songs/song-1')).json()).toEqual({ song: { id: 'song-1' }, stems: [], takes: [] });
+    expect((await app.inject('/api/songs/song-1')).json()).toEqual({ song: { id: 'song-1', album_ids: [] }, stems: [], takes: [] });
     expect(mocks.getFullSongProject).toHaveBeenCalledWith('song-1');
   });
   it('returns 404 for a missing song project', async () => {
@@ -159,6 +163,17 @@ describe('song/project/take HTTP route coverage', () => {
     const changes = { title: 'Updated', tags: ['fixture'] };
     expect((await app.inject({ method: 'PATCH', url: '/api/songs/song-1', payload: changes })).statusCode).toBe(200);
     expect(mocks.updateSong).toHaveBeenCalledWith('song-1', changes);
+  });
+  it.each([{ album_id: 'alb-1' }, { album_id: null }])('rejects deprecated album_id %j on PATCH /api/songs/:id', async (payload) => {
+    const response = await app.inject({ method: 'PATCH', url: '/api/songs/song-1', payload });
+    expect(response.statusCode).toBe(400);
+    expect(mocks.updateSong).not.toHaveBeenCalled();
+  });
+  it.each(['profile', 'profile-songs', 'dashboard', 'dashboard-albums', 'DASHBOARD'])('skips play increment for private workspace playback context %s', async (context) => {
+    const response = await app.inject({ method: 'POST', url: '/api/songs/song-1/play', headers: { 'x-playback-context': context } });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({ id: 'song-1', skipped: true });
+    expect(mocks.incrementSongPlay).not.toHaveBeenCalled();
   });
   it('returns 404 when patch returns no matching song', async () => {
     mocks.updateSong.mockResolvedValueOnce(null);

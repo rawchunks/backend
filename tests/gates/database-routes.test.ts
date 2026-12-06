@@ -5,9 +5,11 @@ const mocks = vi.hoisted(() => ({
   getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
   getSongById: vi.fn(), createSong: vi.fn(), copySong: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(),
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
+  getAlbumIdsBySongIds: vi.fn(),
 }));
 vi.mock('../../databases/users.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks, readTake: scope.readTake }));
 vi.mock('../../databases/songs.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks }));
+vi.mock('../../databases/albums.js', async importOriginal => ({ ...await importOriginal<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
@@ -24,6 +26,7 @@ beforeEach(async () => {
   mocks.getUserConsent.mockResolvedValue(null);
   mocks.getSongById.mockImplementation(async id => ({ id, creator: evm, public: false }));
   mocks.listAllSongs.mockResolvedValue([]); mocks.listSongsByCreator.mockResolvedValue([]);
+  mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
   app = Fastify({ logger: false }); await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
 });
 afterEach(async () => app.close());
@@ -61,7 +64,7 @@ describe('userAddress header and resource scope', () => {
     mocks.listAllSongs.mockResolvedValueOnce(songs);
     const response = await app.inject('/api/songs');
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toEqual(songs);
+    expect(response.json()).toEqual(songs.map(song => ({ ...song, album_ids: [] })));
     expect(mocks.listAllSongs).toHaveBeenCalledWith();
     expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
     expect(mocks.getWalletPair).not.toHaveBeenCalled();
@@ -100,6 +103,7 @@ describe('userAddress header and resource scope', () => {
 describe('HTTP validation, query semantics and diagnostic hygiene', () => {
   it.each([
     { creator: 'attacker' }, { id: 'replacement-id' }, { created_at: '2000-01-01T00:00:00Z' },
+    { album_id: 'alb-1' }, { album_id: null },
     { license_price: -1 }, { stream_price: -1 }, { duration: -1 }, { licenses: -1 }, { version: 0 },
     { tags: 'invalid-array' }, { title: '' }, { unknownColumn: 'fixture' }, {}, ['invalid-array'],
   ])('rejects unsafe song patch %j before update', async (payload) => {

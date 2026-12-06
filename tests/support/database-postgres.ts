@@ -19,8 +19,8 @@ export async function closePostgres() {
   await Promise.all([postgres.user.close(), postgres.song.close()]);
 }
 export async function clearPostgres() {
-  await postgres.user.exec('TRUNCATE public.wallet_pairs CASCADE');
-  await postgres.song.exec('TRUNCATE songs, stems, takes, commits, voices CASCADE');
+  await postgres.user.exec('TRUNCATE public.wallet_pairs, public.follows, public.blog_posts CASCADE');
+  await postgres.song.exec('TRUNCATE albums, album_songs, songs, stems, takes, commits, voices, song_earnings, comments, likes, playlists CASCADE');
 }
 export function sqlTag(database: 'user' | 'song') {
   return async (chunks: TemplateStringsArray, ...values: unknown[]) => {
