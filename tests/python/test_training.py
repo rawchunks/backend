@@ -236,9 +236,20 @@ def test_role_startup_reuses_namespace_without_generation_handlers(training,monk
     monkeypatch.delitem(sys.modules,"acestep.api.lifespan_runtime",raising=False)
     module=importlib.import_module("acestep.api.lifespan_runtime")
     handler=Mock();lm=Mock();app=FastAPI();store=Mock()
-    runtime=module.initialize_lifespan_runtime(app=app,store=store,queue_maxsize=10,avg_window=4,
-        initial_avg_job_seconds=1,get_project_root=lambda:str(tmp_path),initialize_training_state_fn=lambda _:None,
-        ace_handler_cls=handler,llm_handler_cls=lm)
+    async def _init_runtime():
+        return module.initialize_lifespan_runtime(
+            app=app,
+            store=store,
+            queue_maxsize=10,
+            avg_window=4,
+            initial_avg_job_seconds=1,
+            get_project_root=lambda: str(tmp_path),
+            initialize_training_state_fn=lambda _: None,
+            ace_handler_cls=handler,
+            llm_handler_cls=lm,
+        )
+
+    runtime = asyncio.run(_init_runtime())
     try:
         handler.assert_not_called()
         assert runtime.handler is None and runtime.handler2 is None and runtime.handler3 is None

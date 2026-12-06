@@ -1515,7 +1515,7 @@ def test_heartbeat_survives_transient_valkey_timeout():
 
 def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypatch):
     from types import SimpleNamespace
-    import torch
+    torch = pytest.importorskip("torch")
     downloader = types.ModuleType("acestep.model_downloader")
     downloader.get_checkpoints_dir = lambda: Path("/tmp")
     monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
@@ -1560,7 +1560,7 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
 
 def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch, tmp_path):
     from types import SimpleNamespace
-    import torch
+    torch = pytest.importorskip("torch")
     downloader = types.ModuleType("acestep.model_downloader")
     downloader.get_checkpoints_dir = lambda: tmp_path
     monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
@@ -1612,4 +1612,874 @@ def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch
         orig_set_default_device(None)
 
 
+def test_http_execution_decouples_executor_workers_and_disables_on_demand_load(monkeypatch, tmp_path):
+    from acestep.api import job_model_selection, lifespan_runtime
 
+    monkeypatch.setenv("ACESTEP_API_WORKERS", "1")
+    monkeypatch.setenv("ACESTEP_QUEUE_WORKERS", "1")
+    monkeypatch.delenv("ACESTEP_HTTP_EXECUTION", raising=False)
+    monkeypatch.delenv("ACESTEP_HTTP_WORKERS", raising=False)
+    monkeypatch.delenv("K_SERVICE", raising=False)
+    monkeypatch.setenv("ACESTEP_ON_DEMAND_MODEL_LOAD", "true")
+    monkeypatch.setenv("ACESTEP_COMPILE_CACHE_GCS", "")
+
+    async def _build():
+        app = FastAPI()
+        return app, lifespan_runtime.initialize_lifespan_runtime(
+            app=app,
+            store=Mock(),
+            queue_maxsize=10,
+            avg_window=4,
+            initial_avg_job_seconds=1.0,
+            get_project_root=lambda: str(tmp_path),
+            initialize_training_state_fn=lambda _: None,
+            ace_handler_cls=Mock,
+            llm_handler_cls=Mock,
+        )
+
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+    monkeypatch.delenv("ACESTEP_CHECKPOINTS_DIR", raising=False)
+    monkeypatch.delenv("CHECKPOINTS_DIR", raising=False)
+    app_q, rt_q = asyncio.run(_build())
+    try:
+        assert app_q.state.executor_workers == 1
+        assert rt_q.executor._max_workers == 1
+        assert job_model_selection._on_demand_load_enabled() is True
+        assert os.path.basename(os.environ["TORCHINDUCTOR_CACHE_DIR"]) == "inductor"
+        assert os.path.basename(os.environ["TRITON_CACHE_DIR"]) == "triton"
+    finally:
+        rt_q.executor.shutdown()
+
+    monkeypatch.setenv("ACESTEP_HTTP_EXECUTION", "true")
+    app_http, rt_http = asyncio.run(_build())
+    try:
+        assert app_http.state.executor_workers == 4
+        assert rt_http.executor._max_workers == 4
+        assert job_model_selection._on_demand_load_enabled() is False
+    finally:
+        rt_http.executor.shutdown()
+
+    monkeypatch.setenv("ACESTEP_HTTP_WORKERS", "6")
+    app_http6, rt_http6 = asyncio.run(_build())
+    try:
+        assert app_http6.state.executor_workers == 6
+        assert rt_http6.executor._max_workers == 6
+    finally:
+        rt_http6.executor.shutdown()
+
+    monkeypatch.delenv("ACESTEP_HTTP_EXECUTION", raising=False)
+    monkeypatch.delenv("ACESTEP_HTTP_WORKERS", raising=False)
+    monkeypatch.setenv("K_SERVICE", "acestep")
+    app_cr, rt_cr = asyncio.run(_build())
+    try:
+        assert app_cr.state.executor_workers == 4
+        assert job_model_selection._on_demand_load_enabled() is False
+    finally:
+        rt_cr.executor.shutdown()
+
+    monkeypatch.setenv("ACESTEP_API_WORKERS", "2")
+    with pytest.raises(RuntimeError, match="One GPU executor is required"):
+        asyncio.run(_build())
+
+
+def test_gpu_ensure_all_handlers_threadsafe_serializes_shared_components_and_allows_parallel_slots():
+    from acestep.api import gpu
+
+    counters = {"llm": 0, "tok": 0, "vae": 0, "dit": 0}
+    max_seen = {"llm": 0, "tok": 0, "vae": 0, "dit": 0}
+    guard = threading.Lock()
+    dit_barrier = threading.Barrier(2, timeout=2.0)
+
+    def _track(kind: str, delay: float = 0.03, wait_barrier: bool = False):
+        with guard:
+            counters[kind] += 1
+            if counters[kind] > max_seen[kind]:
+                max_seen[kind] = counters[kind]
+        try:
+            if wait_barrier:
+                dit_barrier.wait()
+            else:
+                time.sleep(delay)
+        finally:
+            with guard:
+                counters[kind] -= 1
+
+    class FakeLLM:
+        def __init__(self):
+            self.cache_clears = 0
+
+        def generate_with_stop_condition(self):
+            _track("llm")
+
+        def understand_audio_from_codes(self):
+            _track("llm")
+
+        def create_sample_from_query(self):
+            _track("llm")
+
+        def format_sample_from_input(self):
+            _track("llm")
+
+        def _clear_accelerator_cache(self):
+            self.cache_clears += 1
+
+    class FakeHandler:
+        def infer_text_embeddings(self):
+            _track("tok")
+
+        def infer_lyric_embeddings(self):
+            _track("tok")
+
+        def infer_refer_latent(self):
+            _track("vae")
+
+        def tiled_encode(self):
+            _track("vae")
+
+        def tiled_decode(self):
+            _track("vae")
+
+        def convert_src_audio_to_codes(self):
+            _track("vae")
+
+        def _execute_service_generate_diffusion(self):
+            _track("dit", wait_barrier=True)
+
+    state = types.SimpleNamespace(
+        llm_handler=FakeLLM(),
+        handler=FakeHandler(),
+        handler2=FakeHandler(),
+        handler3=FakeHandler(),
+    )
+    gpu.ensure_all_handlers_threadsafe(state)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(state.llm_handler.generate_with_stop_condition),
+            pool.submit(state.llm_handler.understand_audio_from_codes),
+            pool.submit(state.llm_handler.create_sample_from_query),
+            pool.submit(state.llm_handler.format_sample_from_input),
+            pool.submit(state.handler.infer_text_embeddings),
+            pool.submit(state.handler2.infer_lyric_embeddings),
+            pool.submit(state.handler.infer_refer_latent),
+            pool.submit(state.handler2.tiled_decode),
+            pool.submit(state.handler3.convert_src_audio_to_codes),
+        ]
+        for f in futs:
+            f.result()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(state.handler._execute_service_generate_diffusion)
+        f2 = pool.submit(state.handler2._execute_service_generate_diffusion)
+        f1.result()
+        f2.result()
+
+    assert max_seen["llm"] == 1
+    assert max_seen["tok"] == 1
+    assert max_seen["vae"] == 1
+    assert max_seen["dit"] == 2
+
+    prev_shared = gpu._shared_active
+    try:
+        gpu._shared_active = 2
+        state.llm_handler._clear_accelerator_cache()
+        assert state.llm_handler.cache_clears == 0
+        gpu._shared_active = 0
+        state.llm_handler._clear_accelerator_cache()
+        assert state.llm_handler.cache_clears == 1
+    finally:
+        gpu._shared_active = prev_shared
+
+
+def test_valkey_startup_ping_retries_transient_errors_with_backoff(monkeypatch):
+    from acestep.api.jobs import store as store_mod
+
+    monkeypatch.setenv("ACESTEP_VALKEY_CONNECT_ATTEMPTS", "4")
+    monkeypatch.setenv("ACESTEP_VALKEY_CONNECT_BASE_DELAY", "0.01")
+    monkeypatch.setenv("ACESTEP_VALKEY_CONNECT_MAX_DELAY", "0.03")
+
+    sleeps = []
+    monkeypatch.setattr(store_mod.time, "sleep", lambda sec: sleeps.append(sec))
+
+    attempts = {"n": 0}
+    client = Mock()
+
+    def flaky_ping():
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise redis.exceptions.TimeoutError("transient timeout")
+        return True
+
+    client.ping.side_effect = flaky_ping
+
+    js = store_mod._JobStore(client=client, namespace="test-retry")
+    assert js.namespace == "test-retry"
+    assert attempts["n"] == 3
+    assert sleeps == [0.01, 0.02]
+
+    always_down = Mock()
+    always_down.ping.side_effect = redis.exceptions.ConnectionError("refused")
+    sleeps.clear()
+    with pytest.raises(redis.exceptions.ConnectionError, match="refused"):
+        store_mod._JobStore(client=always_down, namespace="test-fail")
+    assert always_down.ping.call_count == 4
+    assert sleeps == [0.01, 0.02, 0.03]
+
+    for auth_exc in (
+        redis.exceptions.AuthenticationError("bad password"),
+        redis.exceptions.AuthorizationError("acl denied"),
+    ):
+        bad_auth = Mock()
+        bad_auth.ping.side_effect = auth_exc
+        sleeps.clear()
+        with pytest.raises(type(auth_exc)):
+            store_mod._JobStore(client=bad_auth, namespace="test-auth-fail")
+        assert bad_auth.ping.call_count == 1
+        assert sleeps == []
+
+
+def test_gcs_object_filter_excludes_gguf_cache_and_unrequested_legacy_turbo(monkeypatch):
+    from acestep.api.lifespan_runtime import _should_skip_gcs_object
+
+    monkeypatch.setenv("ACESTEP_CONFIG_PATH", "acestep-v15-xl-turbo")
+    monkeypatch.setenv("ACESTEP_CONFIG_PATH2", "acestep-v15-xl-sft")
+    monkeypatch.setenv("ACESTEP_CONFIG_PATH3", "acestep-v15-xl-base")
+
+    assert _should_skip_gcs_object("scragvae/scragvae-BF16.gguf", {"scragvae"}) is True
+    assert _should_skip_gcs_object("scragvae/diffusion_pytorch_model.safetensors", {"scragvae"}) is False
+    assert _should_skip_gcs_object("scragvae/.cache/huggingface/meta", {"scragvae"}) is True
+    assert _should_skip_gcs_object("acestep-v15-turbo/model.safetensors", {"acestep-v15-xl-turbo"}) is True
+    assert _should_skip_gcs_object("acestep-v15-turbo/model.safetensors", {"acestep-v15-turbo"}) is False
+    assert _should_skip_gcs_object(
+        "modules/transformers_modules/acestep_hyphen_v15_hyphen_turbo/modeling.py",
+        {"modules"},
+    ) is True
+
+    monkeypatch.setenv("ACESTEP_CONFIG_PATH", "acestep-v15-turbo")
+    assert _should_skip_gcs_object(
+        "modules/transformers_modules/acestep_hyphen_v15_hyphen_turbo/modeling.py",
+        {"modules"},
+    ) is False
+
+
+def test_megacache_save_and_load_roundtrip(monkeypatch, tmp_path):
+    from acestep.api.lifespan_runtime import load_megacache_artifacts, save_megacache_artifacts
+
+    loaded_blobs = []
+
+    def fake_load(blob):
+        loaded_blobs.append(blob)
+        return {"entries": 3}
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.compiler = types.SimpleNamespace(
+        save_cache_artifacts=lambda: (b"MEGACACHE-BYTES-V1", {"entries": 3}),
+        load_cache_artifacts=fake_load,
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    assert load_megacache_artifacts(str(tmp_path)) is False
+    assert save_megacache_artifacts(str(tmp_path)) is True
+    assert (tmp_path / "megacache.bin").read_bytes() == b"MEGACACHE-BYTES-V1"
+    assert load_megacache_artifacts(str(tmp_path)) is True
+    assert loaded_blobs == [b"MEGACACHE-BYTES-V1"]
+
+    fake_torch.compiler = types.SimpleNamespace(
+        save_cache_artifacts=lambda: (b"MEGACACHE-BYTES-V1", {"entries": 3}),
+        load_cache_artifacts=lambda blob: None,
+    )
+    assert load_megacache_artifacts(str(tmp_path)) is False
+
+
+def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(startup, monkeypatch, tmp_path):
+    from acestep.api import lifespan_runtime
+
+    events = []
+    shared_vae = object()
+    shared_encoder = object()
+    shared_tokenizer = object()
+
+    class SlotHandler:
+        def __init__(self, idx):
+            self.idx = idx
+            self.calls = []
+            self.vae = None
+            self.text_encoder = None
+            self.text_tokenizer = None
+            self.model = None
+
+        def initialize_service(self, **kwargs):
+            self.calls.append(kwargs)
+            events.append(("init", self.idx, kwargs.get("config_path")))
+            if self.idx == 0:
+                self.vae = shared_vae
+                self.text_encoder = shared_encoder
+                self.text_tokenizer = shared_tokenizer
+            else:
+                self.vae = kwargs.get("shared_vae")
+                self.text_encoder = kwargs.get("shared_text_encoder")
+                self.text_tokenizer = kwargs.get("shared_text_tokenizer")
+            return ("ok", True)
+
+    slots = [SlotHandler(0), SlotHandler(1), SlotHandler(2)]
+    startup.kwargs["handler"], startup.kwargs["handler2"], startup.kwargs["handler3"] = slots
+
+    def fake_stage(bucket, prefixes, dest_root):
+        events.append(("stage", tuple(prefixes)))
+
+    def fake_evict(model_dir):
+        events.append(("evict", Path(model_dir).name))
+
+    adapters = types.ModuleType("acestep.api.adapters")
+    adapters.checkpoint_fingerprint = lambda path: f"fp:{Path(path).name}"
+    monkeypatch.setitem(sys.modules, "acestep.api.adapters", adapters)
+    monkeypatch.setattr(lifespan_runtime, "stage_gcs_prefixes", fake_stage)
+    monkeypatch.setattr(lifespan_runtime, "evict_staged_weights", fake_evict)
+    monkeypatch.setenv("ACESTEP_GCS_BUCKET", "rawchunks-test-bucket")
+    monkeypatch.setenv("ACESTEP_INIT_DEMUCS", "false")
+    monkeypatch.setenv("ACESTEP_INIT_ROFORMER", "false")
+
+    startup.module.do_model_initialization(**startup.kwargs)
+
+    first_stage = events[0]
+    assert first_stage[0] == "stage"
+    assert "demucs" in first_stage[1]
+    assert "acestep-v15-xl-turbo" in first_stage[1]
+
+    assert "shared_vae" not in slots[0].calls[0]
+    for sec in (slots[1], slots[2]):
+        assert sec.calls[0]["shared_vae"] is shared_vae
+        assert sec.calls[0]["shared_text_encoder"] is shared_encoder
+        assert sec.calls[0]["shared_text_tokenizer"] is shared_tokenizer
+
+    idx_evict_1 = events.index(("evict", "acestep-v15-xl-turbo"))
+    idx_stage_2 = events.index(("stage", ("acestep-v15-xl-sft",)))
+    idx_evict_2 = events.index(("evict", "acestep-v15-xl-sft"))
+    idx_stage_3 = events.index(("stage", ("acestep-v15-xl-base",)))
+    assert idx_evict_1 < idx_stage_2
+    assert idx_evict_2 < idx_stage_3
+
+
+def test_init_service_downloads_and_orchestrator_skip_legacy_turbo_and_redundant_loads(monkeypatch, tmp_path):
+    fake_loguru = types.ModuleType("loguru")
+    fake_loguru.logger = types.SimpleNamespace(
+        info=lambda *a, **k: None,
+        warning=lambda *a, **k: None,
+        exception=lambda *a, **k: None,
+        debug=lambda *a, **k: None,
+    )
+    monkeypatch.setitem(sys.modules, "loguru", fake_loguru)
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.dtype = object
+    fake_torch.float32 = "fp32"
+    fake_torch.float16 = "fp16"
+    fake_torch.bfloat16 = "bf16"
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    fake_gpu_cfg = types.ModuleType("acestep.gpu_config")
+    fake_gpu_cfg.is_rocm_available = lambda: False
+    fake_gpu_cfg.cuda_supports_bfloat16 = lambda: True
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", fake_gpu_cfg)
+
+    ensure_main = Mock(return_value=(True, "downloaded"))
+    ensure_dit = Mock(return_value=(True, "downloaded"))
+    ensure_vae = Mock(return_value=(True, "downloaded"))
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.DEFAULT_VAE_VARIANT = "official"
+    downloader.check_main_model_exists = lambda root: False
+    downloader.check_model_exists = lambda name, root: name in ("acestep-v15-xl-turbo", "acestep-v15-xl-sft", "Qwen3-Embedding-0.6B")
+    downloader.check_vae_exists = lambda variant, root: variant == "scragvae"
+    downloader.ensure_main_model = ensure_main
+    downloader.ensure_dit_model = ensure_dit
+    downloader.ensure_vae_model = ensure_vae
+    downloader.get_checkpoints_dir = lambda: tmp_path
+    downloader.resolve_vae_path = lambda root, variant: Path(root) / str(variant)
+    downloader._check_code_mismatch = lambda cfg, root: []
+    downloader._sync_model_code_files = lambda cfg, root: None
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+
+    for pkg_name, pkg_path in [
+        ("acestep.core", OVERLAY / "acestep/core"),
+        ("acestep.core.generation", OVERLAY / "acestep/core/generation"),
+        ("acestep.core.generation.handler", OVERLAY / "acestep/core/generation/handler"),
+    ]:
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_path)]
+        monkeypatch.setitem(sys.modules, pkg_name, pkg)
+
+    from acestep.core.generation.handler.init_service_downloads import InitServiceDownloadsMixin
+    from acestep.core.generation.handler.init_service_orchestrator import InitServiceOrchestratorMixin
+
+    class TestHandler(InitServiceOrchestratorMixin, InitServiceDownloadsMixin):
+        def __init__(self):
+            self.load_vae_calls = 0
+            self.load_text_calls = 0
+            self.config = types.SimpleNamespace(_attn_implementation="flash_attention_2")
+
+        def _resolve_initialize_device(self, device):
+            return "cuda"
+
+        def _configure_initialize_runtime(self, *, device, compile_model, quantization):
+            return compile_model, quantization, False
+
+        def _validate_quantization_setup(self, *, quantization, compile_model):
+            return None
+
+        def _load_main_model_from_checkpoint(self, **kwargs):
+            self.model = object()
+            return "flash_attention_2"
+
+        def _load_vae_model(self, **kwargs):
+            self.load_vae_calls += 1
+            self.vae = object()
+            return str(tmp_path / "scragvae")
+
+        def _load_text_encoder_and_tokenizer(self, **kwargs):
+            self.load_text_calls += 1
+            self.text_encoder = object()
+            self.text_tokenizer = object()
+            return str(tmp_path / "Qwen3-Embedding-0.6B")
+
+        def _initialize_mlx_backends(self, **kwargs):
+            return "disabled", "disabled"
+
+        def _build_initialize_status_message(self, **kwargs):
+            return "initialized"
+
+    h1 = TestHandler()
+    msg, ok = h1.initialize_service(str(tmp_path), "acestep-v15-xl-turbo", vae_checkpoint="scragvae")
+    assert ok and msg == "initialized"
+    ensure_main.assert_not_called()
+    assert h1.load_vae_calls == 1
+    assert h1.load_text_calls == 1
+
+    h2 = TestHandler()
+    msg2, ok2 = h2.initialize_service(
+        str(tmp_path),
+        "acestep-v15-xl-sft",
+        vae_checkpoint="scragvae",
+        shared_vae=h1.vae,
+        shared_text_encoder=h1.text_encoder,
+        shared_text_tokenizer=h1.text_tokenizer,
+    )
+    assert ok2 and msg2 == "initialized"
+    ensure_main.assert_not_called()
+    assert h2.load_vae_calls == 0
+    assert h2.load_text_calls == 0
+    assert h2.vae is h1.vae
+    assert h2.text_encoder is h1.text_encoder
+    assert h2.text_tokenizer is h1.text_tokenizer
+
+
+def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypatch, tmp_path):
+    empty_cache = Mock()
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        empty_cache=empty_cache,
+    )
+    hub_dir = tmp_path / "torch_hub_home"
+    fake_torch.hub = types.SimpleNamespace(get_dir=lambda: str(hub_dir))
+    fake_demucs = types.ModuleType("demucs")
+    fake_demucs_api = types.ModuleType("demucs.api")
+    fake_demucs_api.Separator = Mock(return_value=Mock())
+    fake_demucs.api = fake_demucs_api
+
+    sep_inits = []
+    load_calls = []
+    clear_gpu_calls = []
+
+    class FakeModelInstance:
+        def __init__(self, output_dir, output_single_stem):
+            self.output_dir = output_dir
+            self.output_single_stem = output_single_stem
+
+        def clear_gpu_cache(self):
+            clear_gpu_calls.append(True)
+
+    class FakeSeparator:
+        def __init__(self, **kwargs):
+            sep_inits.append(kwargs)
+            self.output_dir = kwargs["output_dir"]
+            self.output_single_stem = kwargs["output_single_stem"]
+            self.model_instance = None
+
+        def load_model(self, model_filename):
+            load_calls.append(model_filename)
+            self.model_instance = FakeModelInstance(self.output_dir, self.output_single_stem)
+
+        def separate(self, src):
+            stem = self.output_single_stem or "Vocals"
+            out = Path(self.output_dir) / f"track_({stem}).wav"
+            out.write_bytes(b"wav")
+            return [str(out)]
+
+    audio_sep_pkg = types.ModuleType("audio_separator")
+    audio_sep_mod = types.ModuleType("audio_separator.separator")
+    audio_sep_mod.Separator = FakeSeparator
+    audio_sep_pkg.separator = audio_sep_mod
+
+    fake_sf = types.ModuleType("soundfile")
+
+    class FakeArray:
+        def clip(self, lo, hi):
+            return self
+
+    fake_sf.read = lambda path, dtype=None, always_2d=False: (FakeArray(), 48000)
+    fake_sf.write = lambda path, data, sr, subtype=None: Path(path).write_bytes(b"pcm")
+    fake_ta = types.ModuleType("torchaudio")
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
+    monkeypatch.setitem(sys.modules, "demucs.api", fake_demucs_api)
+    monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_mod)
+    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
+    monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
+    monkeypatch.delitem(sys.modules, "acestep.api.http.separate", raising=False)
+
+    from acestep.api import gpu
+    from acestep.api.http import separate
+
+    roformer_dir = tmp_path / "roformer"
+    roformer_dir.mkdir()
+    monkeypatch.setenv("ACESTEP_ROFORMER_DIR", str(roformer_dir))
+    monkeypatch.setenv("ACESTEP_ROFORMER_FP16", "true")
+
+    warm = separate.get_roformer_separator(model_dir=roformer_dir)
+    src = tmp_path / "mix.wav"
+    src.write_bytes(b"mix")
+    r1 = separate._execute_bs_roformer(tmp_path, src, "job1", "vocals")
+    r2 = separate._execute_bs_roformer(tmp_path, src, "job2", "instrumental")
+
+    assert r1["status"] == "ready" and "vocals" in r1["stems"]
+    assert r2["status"] == "ready" and "instrumental" in r2["stems"]
+    assert separate._roformer_separator is warm
+    assert warm.model_instance.output_single_stem == "Instrumental"
+    assert len(sep_inits) == 1
+    assert len(load_calls) == 1
+    assert sep_inits[0]["use_native_fp16"] is True
+    assert sep_inits[0]["use_autocast"] is False
+    empty_cache.assert_not_called()
+
+    monkeypatch.setattr(gpu, "_shared_active", 2)
+    separate._roformer_separator.model_instance.clear_gpu_cache()
+    assert clear_gpu_calls == []
+    monkeypatch.setattr(gpu, "_shared_active", 0)
+    separate._roformer_separator.model_instance.clear_gpu_cache()
+    assert clear_gpu_calls == [True]
+
+    demucs_dir = tmp_path / "demucs_ckpt"
+    demucs_dir.mkdir()
+    (demucs_dir / "955717e8-8726e21a.th").write_bytes(b"weights")
+    monkeypatch.setenv("ACESTEP_DEMUCS_DIR", str(demucs_dir))
+    kind, target = separate._resolve_htdemucs_cache()
+    assert kind == "torch_hub"
+    assert target == hub_dir / "checkpoints" / "955717e8-8726e21a.th"
+    assert target.exists()
+
+    (demucs_dir / "htdemucs.yaml").write_text("models: ['955717e8']")
+    separate._demucs_separator = None
+    separate.get_separator()
+    fake_demucs_api.Separator.assert_called_once_with(model="htdemucs", repo=demucs_dir, device="cuda")
+
+
+def test_fx_trace_thread_safety_isolates_patcher_and_flag_across_threads():
+    from acestep.api import gpu
+
+    class DummyModule:
+        def __call__(self, x):
+            return ("orig_call", x)
+
+    shared_globals = {"helper": lambda x: ("orig_global", x)}
+    flag_state = {"tracing": False}
+
+    class FakePatcher:
+        def __init__(self):
+            self.reverts = []
+
+        def patch_method(self, cls, name, new_fn, deduplicate=True):
+            setattr(new_fn, "__fx_already_patched", deduplicate)
+            orig = getattr(cls, name)
+            setattr(cls, name, new_fn)
+            self.reverts.append(lambda: setattr(cls, name, orig))
+
+        def patch(self, frame_dict, name, new_fn, deduplicate=True):
+            setattr(new_fn, "__fx_already_patched", deduplicate)
+            orig = frame_dict[name]
+            frame_dict[name] = new_fn
+            self.reverts.append(lambda: frame_dict.__setitem__(name, orig))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_val, exc_tb):
+            while self.reverts:
+                self.reverts.pop()()
+
+    trace_entered = threading.Event()
+    allow_trace_exit = threading.Event()
+    trace_results = []
+
+    class FakeTracer:
+        def trace(self, mod):
+            flag_state["tracing"] = True
+            try:
+                with FakePatcher() as patcher:
+                    patcher.patch_method(
+                        DummyModule,
+                        "__call__",
+                        lambda self_m, x: ("traced_call", x),
+                        deduplicate=False,
+                    )
+                    patcher.patch(
+                        shared_globals,
+                        "helper",
+                        lambda x: ("traced_global", x),
+                        deduplicate=False,
+                    )
+                    trace_results.append((
+                        mod("in_trace"),
+                        shared_globals["helper"]("in_trace"),
+                        fake_st.is_fx_tracing(),
+                        fake_st.is_fx_symbolic_tracing(),
+                    ))
+                    trace_entered.set()
+                    assert allow_trace_exit.wait(timeout=3.0)
+            finally:
+                flag_state["tracing"] = False
+            return "graph"
+
+    fake_st = types.SimpleNamespace(
+        Tracer=FakeTracer,
+        _Patcher=FakePatcher,
+        is_fx_tracing=lambda: flag_state["tracing"],
+        is_fx_symbolic_tracing=lambda: flag_state["tracing"],
+    )
+    fake_fx = types.SimpleNamespace(is_fx_tracing=fake_st.is_fx_tracing)
+
+    assert gpu.install_fx_trace_thread_safety(fake_st, fake_fx) is True
+    assert gpu.install_fx_trace_thread_safety(fake_st, fake_fx) is True
+    assert fake_fx.is_fx_tracing is fake_st.is_fx_tracing
+
+    mod = DummyModule()
+    tracer_thread = threading.Thread(target=lambda: FakeTracer().trace(mod))
+    tracer_thread.start()
+    assert trace_entered.wait(timeout=3.0)
+
+    worker_results = []
+
+    def _concurrent_worker(idx: int):
+        worker_results.append((
+            mod(idx),
+            shared_globals["helper"](idx),
+            fake_st.is_fx_tracing(),
+            fake_st.is_fx_symbolic_tracing(),
+            fake_fx.is_fx_tracing(),
+        ))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(_concurrent_worker, i) for i in range(3)]
+        for f in futs:
+            f.result()
+
+    allow_trace_exit.set()
+    tracer_thread.join(timeout=3.0)
+
+    assert trace_results == [(("traced_call", "in_trace"), ("traced_global", "in_trace"), True, True)]
+    assert len(worker_results) == 3
+    for idx, (call_res, glob_res, f1, f2, f3) in enumerate(sorted(worker_results, key=lambda r: r[0][1])):
+        assert call_res == ("orig_call", idx)
+        assert glob_res == ("orig_global", idx)
+        assert (f1, f2, f3) == (False, False, False)
+    assert mod("after") == ("orig_call", "after")
+    assert shared_globals["helper"]("after") == ("orig_global", "after")
+
+
+def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace
+
+    class FakeTensor:
+        def __init__(self, shape, device="cuda:0", dtype="bf16"):
+            self.shape = shape
+            self.device = device
+            self.dtype = dtype
+
+        def __getitem__(self, item):
+            return FakeTensor((1, item[1].stop, 64), self.device, self.dtype)
+
+        def expand(self, *shape):
+            return FakeTensor((shape[0], shape[1], 64), self.device, self.dtype)
+
+        def to(self, device=None, dtype=None):
+            return FakeTensor(self.shape, device or self.device, dtype or self.dtype)
+
+        def contiguous(self):
+            return self
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bool = "bool"
+    fake_torch.long = "long"
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
+    fake_torch.inference_mode = contextlib.nullcontext
+    fake_torch.zeros = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
+    fake_torch.ones = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
+    fake_torch.full = lambda shape, fill, device=None, dtype=None: FakeTensor(shape, device, dtype)
+    fake_torch.arange = lambda n, device=None, dtype=None: FakeTensor((n,), device, dtype)
+    fake_torch.tensor = lambda *a, **k: (_ for _ in ()).throw(AssertionError("Synthetic timesteps tensor should not be built"))
+
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.get_checkpoints_dir = lambda: Path("/tmp")
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+    gpu_cfg = types.ModuleType("acestep.gpu_config")
+    gpu_cfg.VRAM_AUTO_OFFLOAD_THRESHOLD_GB = 16
+    gpu_cfg.get_gpu_config = lambda: SimpleNamespace(gpu_memory_gb=95.0)
+    gpu_cfg.set_global_gpu_config = lambda _: None
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
+    llm_init = types.ModuleType("acestep.api.startup_llm_init")
+    llm_init.initialize_llm_at_startup = Mock()
+    monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
+
+    from acestep.api import startup_model_init
+
+    monkeypatch.setattr(startup_model_init, "torch", fake_torch)
+    captured = []
+    lora_events = []
+
+    class FakeSlot:
+        slot_model = "acestep-v15-xl-sft"
+
+        def warm_active(self):
+            lora_events.append("warm")
+
+        def deactivate(self):
+            lora_events.append("deactivate")
+
+    class DummySFTModel:
+        config = SimpleNamespace(text_hidden_dim=16, is_turbo=False)
+        decoder = SimpleNamespace(_static_lora_slot=FakeSlot())
+
+        def parameters(self):
+            return iter([FakeTensor((1,), "cuda:0", "bf16")])
+
+        def generate_audio(self, **kwargs):
+            captured.append(kwargs)
+            return {}
+
+    slot = SimpleNamespace(model=DummySFTModel(), silence_latent=FakeTensor((1, 5000, 64)))
+    startup_model_init._warmup_handler_pipeline(slot)
+
+    assert len(captured) == 7
+    assert lora_events == ["warm", "deactivate"]
+    graph1_t_lens = [call["src_latents"].shape[1] for call in captured[:4]]
+    graph2_t_lens = [call["src_latents"].shape[1] for call in captured[4:]]
+    assert graph1_t_lens == [4500, 4500, 1500, 250]
+    assert graph2_t_lens == [1500, 1500, 250]
+    for call in captured:
+        assert "timesteps" not in call
+        assert call["cfg_interval_start"] == 0.0
+        assert call["cfg_interval_end"] == 1.0
+        assert call["diffusion_guidance_scale"] == 7.0
+        assert call["dcw_enabled"] is False
+        assert call["use_adg"] is False
+        assert call["infer_steps"] == 2
+
+
+def test_startup_model_init_installs_fx_safety_before_torch_compile_and_honors_deduplicate_false(monkeypatch):
+    import importlib
+
+    events = []
+    flag_state = {"tracing": False}
+
+    class FakePatcher:
+        def __init__(self):
+            self.reverts = []
+
+        def patch_method(self, cls, name, new_fn, deduplicate=True):
+            setattr(new_fn, "__fx_already_patched", deduplicate)
+            orig = getattr(cls, name)
+            setattr(cls, name, new_fn)
+            self.reverts.append(lambda: setattr(cls, name, orig))
+
+        def patch(self, frame_dict, name, new_fn, deduplicate=True):
+            setattr(new_fn, "__fx_already_patched", deduplicate)
+            orig = frame_dict[name]
+            frame_dict[name] = new_fn
+            self.reverts.append(lambda: frame_dict.__setitem__(name, orig))
+
+    class FakeTracer:
+        def trace(self, mod):
+            return "graph"
+
+    def _orig_is_fx_tracing():
+        return flag_state["tracing"]
+
+    def _orig_is_fx_symbolic_tracing():
+        return flag_state["tracing"]
+
+    fake_st = types.ModuleType("torch.fx._symbolic_trace")
+    fake_st.Tracer = FakeTracer
+    fake_st._Patcher = FakePatcher
+    fake_st.is_fx_tracing = _orig_is_fx_tracing
+    fake_st.is_fx_symbolic_tracing = _orig_is_fx_symbolic_tracing
+
+    fake_fx = types.ModuleType("torch.fx")
+    fake_fx._symbolic_trace = fake_st
+    fake_fx.is_fx_tracing = _orig_is_fx_tracing
+
+    fake_nn_f = types.ModuleType("torch.nn.functional")
+    fake_nn = types.ModuleType("torch.nn")
+    fake_nn.functional = fake_nn_f
+
+    captured_flag_refs = []
+
+    def fake_compile(*args, **kwargs):
+        # Mirror torch._dynamo.eval_frame.py:902 capturing is_fx_symbolic_tracing at wrap time.
+        captured_flag_refs.append(fake_st.is_fx_symbolic_tracing)
+        events.append(("compile", fake_st.is_fx_symbolic_tracing is not _orig_is_fx_symbolic_tracing))
+        return lambda fn: fn
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.nn = fake_nn
+    fake_torch.fx = fake_fx
+    fake_torch.compile = fake_compile
+    fake_torch.Tensor = object
+
+    downloader = types.ModuleType("acestep.model_downloader")
+    downloader.get_checkpoints_dir = lambda: Path("/tmp")
+    gpu_cfg = types.ModuleType("acestep.gpu_config")
+    gpu_cfg.VRAM_AUTO_OFFLOAD_THRESHOLD_GB = 16
+    gpu_cfg.get_gpu_config = lambda: types.SimpleNamespace(gpu_memory_gb=95.0)
+    gpu_cfg.set_global_gpu_config = lambda _: None
+    llm_init = types.ModuleType("acestep.api.startup_llm_init")
+    llm_init.initialize_llm_at_startup = Mock()
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.nn", fake_nn)
+    monkeypatch.setitem(sys.modules, "torch.nn.functional", fake_nn_f)
+    monkeypatch.setitem(sys.modules, "torch.fx", fake_fx)
+    monkeypatch.setitem(sys.modules, "torch.fx._symbolic_trace", fake_st)
+    monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
+    monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
+    monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
+    monkeypatch.delitem(sys.modules, "acestep.api.startup_model_init", raising=False)
+
+    importlib.import_module("acestep.api.startup_model_init")
+
+    assert events == [("compile", True)]
+    assert getattr(captured_flag_refs[0], "_rawchunks_locked", False) is True
+
+    # Verify deduplicate=False still layers nested patches while deduplicate=True skips duplicates.
+    class Target:
+        def call(self, x):
+            return ("orig", x)
+
+    patcher = FakePatcher()
+    patcher.patch_method(Target, "call", lambda self_t, x: ("first", x), deduplicate=True)
+    patcher.patch_method(Target, "call", lambda self_t, x: ("skipped", x), deduplicate=True)
+    assert Target().call(1) == ("first", 1)
+    patcher.patch_method(Target, "call", lambda self_t, x: ("nested", x), deduplicate=False)
+    assert Target().call(1) == ("nested", 1)

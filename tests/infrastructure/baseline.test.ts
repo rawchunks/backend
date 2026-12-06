@@ -4,11 +4,12 @@ import { resources, deployments } from './manifests';
 describe('Kubernetes manifest reference and resource baseline', () => {
   it('parses all manifests as structured YAML resources', () => {
     expect(resources.length).toBeGreaterThan(0);
+    const clusterScoped = new Set(['PersistentVolume', 'StorageClass', 'Namespace']);
     for (const resource of resources) {
       expect(resource.apiVersion).toBeTruthy();
       expect(resource.metadata.name).toBeTruthy();
-      if (resource.kind === 'PersistentVolume') expect(resource.metadata.namespace).toBeUndefined();
-      else expect(resource.metadata.namespace).toBe('rawchunks');
+      if (clusterScoped.has(resource.kind)) expect(resource.metadata.namespace).toBeUndefined();
+      else expect(resource.metadata.namespace).toBe(resource.sourceFile === 'video.yaml' ? 'video' : 'rawchunks');
     }
   });
   it.each(deployments.map(d => [d.sourceFile, d]))('%s selector matches its own pod labels', (_, d) => {
@@ -25,13 +26,16 @@ describe('Kubernetes manifest reference and resource baseline', () => {
   it('GPU deployments reserve one GPU, tolerate GPU taint and avoid RWO rolling update', () => {
     for (const deployment of deployments.filter(d => d.metadata.name.startsWith('acestep'))) {
       const spec = deployment.spec.template.spec;
-      expect(spec.nodeSelector['cloud.google.com/gke-accelerator']).toBe('nvidia-l4');
+      expect(spec.nodeSelector['cloud.google.com/gke-accelerator']).toBe('nvidia-rtx-pro-6000');
       expect(spec.tolerations).toContainEqual(expect.objectContaining({ key: 'nvidia.com/gpu', effect: 'NoSchedule' }));
       expect(spec.containers[0].resources.requests['nvidia.com/gpu']).toBe(1);
       expect(spec.containers[0].resources.limits['nvidia.com/gpu']).toBe(1);
       expect(deployment.spec.strategy.type).toBe('Recreate');
       expect(deployment.spec.progressDeadlineSeconds).toBe(1200);
     }
+    const scaler = resources.find(x => x.kind === 'ScaledObject' && x.metadata.name === 'acestep-training-scaler')!;
+    expect(scaler.spec.triggers[0].metadata.enableTLS).toBe('true');
+    expect(scaler.spec.triggers[0].metadata.unsafeSsl).toBe('false');
   });
   it('ingress targets a declared service port and certificate with matching domain', () => {
     const ingress = resources.find(x => x.kind === 'Ingress')!;
@@ -43,9 +47,10 @@ describe('Kubernetes manifest reference and resource baseline', () => {
   it('downloaded model family names match configured primary and language models', () => {
     const download = resources.find(x => x.kind === 'Job')!.spec.template.spec.containers[0].args.join('');
     const worker = deployments.find(d => d.sourceFile === 'acestep-xl-15.yaml')!;
-    for (const name of ['DEFAULT_DIT_MODEL','DEFAULT_LM_MODEL']) {
-      const value = worker.spec.template.spec.containers[0].env.find((x: any) => x.name === name).value;
-      expect(download).toContain(value);
-    }
+    const envMap = new Map(worker.spec.template.spec.containers[0].env.map((x: any) => [x.name, x.value]));
+    expect(download).toContain(envMap.get('DEFAULT_DIT_MODEL'));
+    expect(envMap.get('ACESTEP_CONFIG_PATH')).toBe(envMap.get('DEFAULT_DIT_MODEL'));
+    expect(envMap.get('ACESTEP_LM_MODEL_PATH')).toBe(envMap.get('DEFAULT_LM_MODEL'));
+    expect(String(envMap.get('DEFAULT_LM_MODEL')).startsWith('acestep-5Hz-lm-')).toBe(true);
   });
 });
