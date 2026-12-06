@@ -260,4 +260,39 @@ export class ChecksService {
     });
     return this.applyScanResult(check, scan);
   }
+
+  async reconcileCheck(checkId: string): Promise<Check | null> {
+    const current = await this.d.store.findCheckById(checkId);
+    if (!current) return null;
+    if (current.status === 'ready' || current.status === 'error') return current;
+
+    const createdMs =
+      current.created_at instanceof Date ? current.created_at.getTime() : Date.parse(String(current.created_at));
+    const ageMs = Number.isFinite(createdMs) ? this.d.now() - createdMs : 0;
+
+    if (!current.provider_job_id) {
+      if (ageMs >= this.d.timeoutMs) {
+        return this.d.lock(`check:finalize:${current.id}`, async () => {
+          const latest = (await this.d.store.findCheckById(current.id)) ?? current;
+          if (latest.status === 'ready' || latest.status === 'error') return latest;
+          return this.finalizeError(latest, 'Originality check timed out before dispatch');
+        });
+      }
+      return current;
+    }
+
+    const scan = await this.d.provider.fetchJobResult(current.provider_job_id);
+    if (scan.state === 0) {
+      if (ageMs >= this.d.timeoutMs) {
+        return this.d.lock(`check:finalize:${current.id}`, async () => {
+          const latest = (await this.d.store.findCheckById(current.id)) ?? current;
+          if (latest.status === 'ready' || latest.status === 'error') return latest;
+          return this.finalizeError(latest, 'Originality check timed out');
+        });
+      }
+      return current;
+    }
+
+    return this.applyScanResult(current, scan);
+  }
 }
