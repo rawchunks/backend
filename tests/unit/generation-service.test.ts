@@ -3,11 +3,12 @@ vi.mock('../../broker/valkey.js', () => broker);
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
+  addSongToAlbum: vi.fn(), getAlbumById: vi.fn(),
   resolveVoice: vi.fn(), persistAudioToR2: vi.fn(),
 }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: mocks.releaseTask, queryResult: mocks.queryResult } }));
 vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
-vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: vi.fn() }));
+vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: mocks.addSongToAlbum, getAlbumById: mocks.getAlbumById }));
 vi.mock('../../voice/service.js', () => ({
   resolveVoice: mocks.resolveVoice,
   applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
@@ -36,6 +37,8 @@ beforeEach(() => {
   mocks.countUntitledSongsByCreator.mockResolvedValue(0);
   mocks.getSongById.mockImplementation(async (id) => id === 'song-1' ? parent : null);
   mocks.finalizeSong.mockResolvedValue(undefined);
+  mocks.addSongToAlbum.mockResolvedValue(true);
+  mocks.getAlbumById.mockResolvedValue(null);
   mocks.resolveVoice.mockResolvedValue(null);
   mocks.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
 });
@@ -105,6 +108,28 @@ describe('generation Service: model, lyrics and initial song', () => {
   it('propagates a failure creating the initial pending song', async () => {
     mocks.createSong.mockRejectedValue(new Error('database unavailable'));
     await expect(api.initiateGeneration(base)).rejects.toThrow('database unavailable');
+  });
+  it('verifies album ownership and attaches generated songs via album_songs when albumId is provided', async () => {
+    contexts.delete('task-1');
+    const owner = `0x${'a'.repeat(40)}`;
+    mocks.getAlbumById.mockResolvedValueOnce({ id: 'alb-owned', creator: owner, title: 'Owned Album' });
+    const result = await api.initiateGeneration({ ...base, creatorAddress: owner.toUpperCase().replace('0X', '0x'), albumId: 'alb-owned' });
+    expect(mocks.getAlbumById).toHaveBeenCalledWith('alb-owned');
+    expect(mocks.createSong.mock.calls[0][0]).not.toHaveProperty('album_id');
+    expect(mocks.addSongToAlbum).toHaveBeenCalledTimes(2);
+    expect(mocks.addSongToAlbum).toHaveBeenNthCalledWith(1, 'alb-owned', result.songs[0].id);
+    expect(mocks.addSongToAlbum).toHaveBeenNthCalledWith(2, 'alb-owned', result.songs[1].id);
+  });
+  it('rejects unknown or foreign albumId before creating songs or dispatching', async () => {
+    const owner = `0x${'a'.repeat(40)}`;
+    const other = `0x${'b'.repeat(40)}`;
+    mocks.getAlbumById.mockResolvedValueOnce(null);
+    await expect(api.initiateGeneration({ ...base, creatorAddress: owner, albumId: 'alb-missing' })).rejects.toMatchObject({ statusCode: 404 });
+    mocks.getAlbumById.mockResolvedValueOnce({ id: 'alb-foreign', creator: other, title: 'Foreign Album' });
+    await expect(api.initiateGeneration({ ...base, creatorAddress: owner, albumId: 'alb-foreign' })).rejects.toMatchObject({ statusCode: 403 });
+    expect(mocks.createSong).not.toHaveBeenCalled();
+    expect(mocks.addSongToAlbum).not.toHaveBeenCalled();
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
   });
 });
 

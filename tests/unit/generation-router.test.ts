@@ -1,10 +1,12 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`) }));
+const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn() }));
 vi.mock('../../broker/valkey.js', () => ({ subscribeTask: m.subscribeTask }));
 vi.mock('../../generation/service.js', () => ({ generationService: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
 vi.mock('../../generation/client.js', () => ({ acestepClient: { formatInput: m.formatInput, createSample: m.createSample } }));
+vi.mock('../../databases/songs.js', () => ({ getFullSongProject: m.getFullSongProject }));
+vi.mock('../../databases/users.js', () => ({ readSong: m.readSong, readUser: vi.fn() }));
 vi.mock('../../storage/r2.js', () => ({
   uploadToR2: m.uploadToR2,
   resolveInFlightAudio: m.resolveInFlightAudio,
@@ -34,11 +36,12 @@ vi.mock('../../storage/r2.js', () => ({
     return reply.status(200).send(buffer);
   },
 }));
+import { buildCoverBasis } from '../../generation/cover.js';
 import { generationRouter } from '../../generation/router.js';
 let app: FastifyInstance;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };
 beforeEach(async () => {
-  vi.resetAllMocks(); app = Fastify({ logger: false }); await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } }); await app.register(generationRouter, { prefix: '/api' });
+  vi.resetAllMocks(); vi.stubEnv('NETWORK_MODE', 'testnet'); app = Fastify({ logger: false }); await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } }); await app.register(generationRouter, { prefix: '/api' });
   m.subscribeTask.mockResolvedValue(async () => {});
   m.initiateGeneration.mockResolvedValue({ taskId: 't', songId: 's', status: 'pending' });
   m.checkStatusAndFinalize.mockResolvedValue({ status: 'pending', progress: 0 });
@@ -86,14 +89,150 @@ describe('cover storage', () => {
     expect(result.statusCode).toBe(413);
     expect(m.uploadToR2).not.toHaveBeenCalled();
   });
-  it('stores generated images before returning their URL', async () => {
-    vi.stubEnv('GOOGLE_GENERATIVE_AI_API_KEY', 'cover-test-key');
+  it('builds a clean positive BFL L3 song visual prompt without hex codes or text negations and stores FLUX 3 /image output', async () => {
+    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('VIDEO_API_URL', 'https://video.test/');
+    vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
     const bytes = Buffer.alloc(2 * 1024 * 1024, 9);
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Cover' }, { inlineData: { mimeType: 'image/png', data: bytes.toString('base64') } }] } }] }))));
-    const result = await app.inject({ method: 'POST', url: '/api/cover', payload: { prompt: 'acoustic folk' } });
+    const upsampled = 'Studio photograph of a faceted emerald glass prism suspended in deep pitch-black space, edged with hot punk magenta rim light and electric cyan caustics.';
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: `"${upsampled}"` } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(bytes, { status: 200, headers: { 'content-type': 'image/png' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      payload: { prompt: 'acid bassline', title: 'Pulse', style: 'acid' },
+    });
     expect(result.statusCode).toBe(200);
     expect(result.json()).toEqual({ imageUrl: 'https://songs.test/covers/image' });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.studio.nebius.com/v1/chat/completions', expect.objectContaining({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer nebius-test-key' },
+    }));
+    const upsampleBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(upsampleBody.model).toBe('nvidia/Nemotron-3-Ultra-550b-a55b');
+    expect(upsampleBody.temperature).toBe(0.65);
+    expect(upsampleBody.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(upsampleBody.messages[1].content).toBe(
+      'Visual centerpiece inspired by title: Pulse | concept: acid bassline | tags: acid. Palette and lighting: acid neon green, hot punk magenta, and electric cyan illumination against deep pitch black.',
+    );
+    expect(upsampleBody.messages[1].content).not.toContain('Minimal cover');
+    expect(upsampleBody.messages[1].content).not.toContain('DO NOT');
+    expect(upsampleBody.messages[1].content).not.toContain('#00ff41');
+    expect(upsampleBody.messages[1].content).not.toContain('#ff00a0');
+    expect(upsampleBody.messages[1].content).not.toContain('#00ccff');
+    expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://video.test/image', expect.objectContaining({
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer flux-test-key' },
+    }));
+    const fluxBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+    expect(fluxBody).toEqual({
+      prompt: upsampled,
+      width: 1024,
+      height: 1024,
+    });
     expect(m.uploadToR2).toHaveBeenCalledWith('songs', expect.stringMatching(/^covers\/[\da-f-]+$/), bytes, 'image/png');
+  });
+  it('distinguishes genre covers cleanly from song covers and keeps album cover behavior untouched', async () => {
+    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('VIDEO_API_URL', 'https://video.test');
+    vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 'Studio photograph of a sculpted liquid-chrome spiral glowing acid neon green and electric cyan in deep pitch-black space.' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(Buffer.from('genre-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 'Minimal glowing prism in black space.' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(Buffer.from('album-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const genreRes = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      payload: { prompt: 'Dark Synthwave', kind: 'genre' },
+    });
+    expect(genreRes.statusCode).toBe(200);
+    const genreBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(genreBody.temperature).toBe(0.65);
+    expect(genreBody.messages[1].content).toBe(
+      'Visual centerpiece representing the musical genre Dark Synthwave. Palette and lighting: acid neon green, hot punk magenta, and electric cyan illumination against deep pitch black.',
+    );
+    expect(genreBody.messages[1].content).not.toContain('song');
+    expect(genreBody.messages[1].content).not.toContain('text');
+
+    const albumRes = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      payload: { title: 'Night Tape', kind: 'album' },
+    });
+    expect(albumRes.statusCode).toBe(200);
+    const albumBody = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body));
+    expect(albumBody.temperature).toBe(0.85);
+    expect(albumBody.messages[1].content).toContain('Minimal cover for a song, based on Night Tape.');
+    expect(albumBody.messages[1].content).toContain('#00ff41');
+  });
+  it('enriches cover context from persisted song and takes when songId is provided', async () => {
+    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('VIDEO_API_URL', 'https://video.test');
+    vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
+    m.getFullSongProject.mockResolvedValue({
+      song: {
+        id: 'song-42',
+        title: 'Old Title',
+        genres: ['Latin Pop'],
+        production: ['Analog Tape'],
+        mood: ['Playful'],
+        vocal: ['Male Vocals'],
+        tags: ['Tropical'],
+      },
+      takes: [
+        {
+          task: 'text2music',
+          is_active: true,
+          prompt: 'upbeat tropical brass groove',
+          lyrics: '[Verse 1]\nThe pineapple king wears a crown\n[Chorus]\nAll the bananas bow down',
+        },
+      ],
+    });
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 'A regal neon-green pineapple wearing a spiked magenta crown in deep black space.' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(new Response(Buffer.from('jpeg-bytes'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      payload: { songId: 'song-42', title: 'King Pineapple', genres: ['Afrobeat'] },
+    });
+    expect(result.statusCode).toBe(200);
+    expect(m.getFullSongProject).toHaveBeenCalledWith('song-42');
+    const upsampleBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
+    expect(upsampleBody.messages[1].content).toContain('title: King Pineapple');
+    expect(upsampleBody.messages[1].content).toContain('concept: upbeat tropical brass groove');
+    expect(upsampleBody.messages[1].content).toContain('lyrics: The pineapple king wears a crown / All the bananas bow down');
+    expect(upsampleBody.messages[1].content).toContain('tags: Afrobeat, Analog Tape, Playful, Male Vocals, Tropical');
+    expect(upsampleBody.messages[1].content).not.toContain('[Verse 1]');
+  });
+  it('builds deduplicated single-value and multi-field cover basis strings', () => {
+    expect(buildCoverBasis({ prompt: 'Afrobeat', kind: 'genre' })).toBe('Afrobeat');
+    expect(buildCoverBasis({ title: 'Cardboxes', prompt: 'cardboxes', lyrics: '[Intro]\ninstrumental\nEmpty boxes stacked in rain', genres: ['Rock', 'rock'] })).toBe(
+      'title: Cardboxes | lyrics: Empty boxes stacked in rain | tags: Rock',
+    );
+  });
+  it('rejects an empty cover request body with 400', async () => {
+    const result = await app.inject({ method: 'POST', url: '/api/cover', payload: {} });
+    expect(result.statusCode).toBe(400);
   });
 });
 
