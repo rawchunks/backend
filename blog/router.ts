@@ -139,6 +139,24 @@ function fail(request: FastifyRequest, reply: FastifyReply, error: unknown, fall
 }
 
 export const authRouter: FastifyPluginAsync = async (app) => {
+  app.get('/session', async (request, reply) => {
+    try {
+      const session = await resolveSession(request);
+      if (!session) {
+        return reply.status(401).send({ authenticated: false });
+      }
+      const token = setSessionCookies(request, reply, session.pair);
+      return reply.send({
+        authenticated: true,
+        authorized: Boolean(session.pair.isAdmin || session.pair.isWriter),
+        user: session.pair,
+        token,
+      });
+    } catch (error) {
+      return fail(request, reply, error, 'Failed to read session');
+    }
+  });
+
   app.post('/challenge', async (request, reply) => {
     try {
       const { address } = challengeBodySchema.parse(request.body || {});
