@@ -224,7 +224,10 @@ export async function vibeRouter(fastify: FastifyInstance) {
       stream?: boolean;
     };
   }>('/lyrics', async (request, reply) => {
-    try { readUser(request); } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
+    try {
+      const user = readUser(request);
+      await enforceVibeRateLimit('lyrics', user, 20);
+    } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
     const prompt = request.body?.prompt?.trim();
     if (!prompt) {
       return reply.code(400).send({ error: 'Prompt is required' });
