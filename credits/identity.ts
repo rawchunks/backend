@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createPublicClient, http, isAddress, parseAbi, type Address } from 'viem';
 import { cached } from '../databases/cache.js';
-import { getWalletPair } from '../databases/users.js';
 import { getFacilitatorChains } from '../broker/payment.js';
 
 const { findSwigPda, findSwigSystemAddressPdaRaw } = createRequire(import.meta.url)('@swig-wallet/kit') as typeof import('@swig-wallet/kit');
@@ -22,10 +21,6 @@ export async function resolveCreditAddresses(admin: string): Promise<[string, st
     const config = await findSwigPda(swigId);
     const [wallet] = await findSwigSystemAddressPdaRaw(config);
     const svmAddress = wallet.toBase58();
-    const existingPair = await getWalletPair(svmAddress).catch(() => null);
-    if (existingPair?.evmAddress) {
-      return [existingPair.evmAddress.toLowerCase(), svmAddress];
-    }
     const chains = await getFacilitatorChains();
     const evmChain = chains.find((chain) => chain.namespace === 'eip155' && Boolean(chain.rpcUrl));
     if (!evmChain?.rpcUrl) {
