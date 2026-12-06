@@ -257,7 +257,7 @@ export async function verifySignedChallenge(input: {
     throw new RequestError('Sign-in challenge expired or invalid', 401);
   }
   const expectedMessage = [
-    'Rawchunks Editorial Sign-In',
+    'Rawchunks Sign-In',
     `Address: ${payload.address}`,
     `Nonce: ${payload.nonce}`,
     `Issued: ${payload.issuedAt}`,
