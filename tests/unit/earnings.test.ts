@@ -48,8 +48,21 @@ vi.mock('../../broker/valkey.js', () => ({
   enqueueSnippet: vi.fn(async () => undefined),
 }));
 
-vi.mock('../../broker/payment.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../broker/payment.js')>();
+vi.mock('../../broker/queues.js', () => ({
+  enqueueScribe: vi.fn(async () => undefined),
+  enqueueSnippet: vi.fn(async () => undefined),
+}));
+
+vi.mock('../../broker/playback.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../broker/playback.js')>();
+  return {
+    ...actual,
+    listPlaybackStates: vi.fn(async () => []),
+  };
+});
+
+vi.mock('../../broker/chains.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../broker/chains.js')>();
   return {
     ...actual,
     getFacilitatorChains: vi.fn(async () => []),
@@ -59,7 +72,8 @@ vi.mock('../../broker/payment.js', async (importOriginal) => {
 import { clearPostgres, closePostgres, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
 import { createSong } from '../../databases/songs.js';
-import { getCreatorEarnings, recordSongEarning } from '../../databases/earnings.js';
+import { getCreatorEarnings } from '../../databases/earnings/report.js';
+import { recordSongEarning } from '../../databases/earnings/ledger.js';
 import { l1Del } from '../../databases/cache.js';
 
 const creator = `0x${'a'.repeat(40)}`;
