@@ -295,4 +295,48 @@ export class ChecksService {
 
     return this.applyScanResult(current, scan);
   }
+
+  async reconcilePending(): Promise<void> {
+    if (!this.d.provider.isChecksConfigured()) return;
+    const active = await this.d.store.listActiveChecks(this.d.reconcileMinAgeMs, 25);
+    for (const check of active) {
+      if (this.stopped) break;
+      try {
+        await this.reconcileCheck(check.id);
+      } catch {
+        // Individual reconciliation failures retry on the next sweep
+      }
+    }
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    const schedule = () => {
+      if (this.stopped) return;
+      this.timer = setTimeout(() => {
+        this.activeSweep = this.reconcilePending()
+          .catch(() => {})
+          .finally(() => {
+            this.activeSweep = undefined;
+            schedule();
+          });
+      }, this.d.reconcileIntervalMs);
+      this.timer.unref();
+    };
+    schedule();
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    if (this.activeSweep) {
+      await this.activeSweep.catch(() => {});
+    }
+  }
 }
+
+export const checksService = new ChecksService();
