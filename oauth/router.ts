@@ -497,14 +497,16 @@ function renderPopupResultHtml(params: {
   authResult?: any;
   socialProfile?: VerifiedOAuthProfile;
   errorString?: string;
+  targetOrigin?: string | null;
 }): string {
-  const payloadJson = JSON.stringify({
+  const payloadJson = safeScriptJson({
     source: 'rawchunks-oauth',
     eventType: params.success ? 'oauthSuccessResult' : 'oauthFailureResult',
     authResult: params.authResult,
     socialProfile: params.socialProfile,
     errorString: params.errorString,
-  }).replace(/</g, '\\u003c');
+  });
+  const targetOriginJson = safeScriptJson(resolveTrustedPopupOrigin(params.targetOrigin));
 
   const statusText = params.success
     ? 'CONNECTED TO RAWCHUNKS'
@@ -559,9 +561,10 @@ function renderPopupResultHtml(params: {
   <script>
     (function () {
       var payload = ${payloadJson};
+      var targetOrigin = ${targetOriginJson};
       try {
         if (window.opener && !window.opener.closed) {
-          window.opener.postMessage(payload, "*");
+          window.opener.postMessage(payload, targetOrigin);
         }
       } catch (e) {}
       setTimeout(function () {
