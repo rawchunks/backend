@@ -6,7 +6,8 @@ import { generateSchema } from './schema.js';
 import { generationService } from './service.js';
 import { acestepClient } from './client.js';
 import { getR2Url, serveMedia } from '../storage/r2.js';
-import { bindTaskPayment, deferPayment, extractSessionToken, parseComposeToken, requireSessionPayment } from '../broker/payment.js';
+import { bindTaskPayment, deferPayment, extractSessionToken, verifyComposeToken, requireSessionPayment } from '../broker/payment.js';
+import { checkUserOrPair, readUser } from '../databases/users.js';
 import { coverSchema, generateCoverArt, resolveCoverContext, storeCover } from './cover.js';
 
 const requireUserUnlessUnitTest = async (request: any) => {
@@ -30,16 +31,26 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     preHandler: [
       async (request, reply) => {
         const raw = request.body && typeof request.body === 'object' ? { ...(request.body as Record<string, unknown>) } : {};
+        const fromHeader = typeof request.headers['x-session-user-address'] === 'string' ? request.headers['x-session-user-address'].trim() : '';
+        const token = extractSessionToken(request);
+        const verifiedToken = token ? await verifyComposeToken(token) : null;
+        const fromToken = verifiedToken?.sub;
         if (!raw.creatorAddress) {
-          const fromHeader = typeof request.headers['x-session-user-address'] === 'string' ? request.headers['x-session-user-address'].trim() : '';
-          const token = extractSessionToken(request);
-          const fromToken = token ? parseComposeToken(token)?.sub : undefined;
           if (fromHeader) raw.creatorAddress = fromHeader;
           else if (fromToken) raw.creatorAddress = fromToken;
         }
         const parsed = generateSchema.safeParse(raw);
         if (!parsed.success) {
           return reply.status(400).send({ error: parsed.error.issues[0]?.message || 'Invalid generation request' });
+        }
+        const caller = fromHeader || fromToken;
+        if (caller && parsed.data.creatorAddress) {
+          try {
+            const normalizedCaller = fromHeader ? readUser(request) : caller;
+            await checkUserOrPair(normalizedCaller, parsed.data.creatorAddress);
+          } catch (err: any) {
+            return reply.status(err?.statusCode || 403).send({ error: err?.message || 'creatorAddress does not match caller' });
+          }
         }
         (request as any).validatedGeneration = parsed.data;
       },
