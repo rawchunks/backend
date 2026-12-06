@@ -44,6 +44,12 @@ vi.mock('../../voice/index.js', () => ({
     app.post('/', async req => ({ body: req.body }));
   }
 }));
+vi.mock('../../checks/service.js', () => ({ checksService: { start: vi.fn(), stop: vi.fn(async () => { }) } }));
+vi.mock('../../checks/router.js', () => ({
+  checksRouter: async (app: FastifyInstance) => {
+    app.post('/', async req => ({ body: req.body }));
+  }
+}));
 
 export async function boot(migrationError?: Error, listenError?: Error) {
   vi.resetModules();

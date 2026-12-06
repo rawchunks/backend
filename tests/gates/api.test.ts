@@ -20,9 +20,16 @@ describe('API routing and readiness', () => {
     expect(res.statusCode).toBe(503);
     expect(res.json().services?.databases).not.toBe('connected');
   });
-  it('allows API access from any frontend origin without enabling browser credentials', async () => {
+  it('restricts credentialed CORS to first-party origins and serves wildcard without credentials to others', async () => {
     const app = await boot();
-    for (const origin of ['https://app.rawchunks.space', 'https://rawchunks.vercel.app', 'https://another-host.invalid', 'http://localhost:3001']) {
+    for (const origin of ['https://app.rawchunks.space', 'https://rawchunks.space', 'https://www.rawchunks.space', 'http://localhost:3001']) {
+      const res = await app.inject({ method: 'OPTIONS', url: '/api/user/consent', headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,x-session-user-address' } });
+      expect(res.statusCode).toBe(204);
+      expect(res.headers['access-control-allow-origin']).toBe(origin);
+      expect(res.headers['access-control-allow-credentials']).toBe('true');
+      expect(res.headers['access-control-allow-headers']).toContain('x-session-user-address');
+    }
+    for (const origin of ['https://rawchunks.vercel.app', 'https://another-host.invalid', 'https://evil-rawchunks.space.attacker.com']) {
       const res = await app.inject({ method: 'OPTIONS', url: '/api/user/consent', headers: { origin, 'access-control-request-method': 'POST', 'access-control-request-headers': 'content-type,x-session-user-address' } });
       expect(res.statusCode).toBe(204);
       expect(res.headers['access-control-allow-origin']).toBe('*');
