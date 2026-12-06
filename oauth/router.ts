@@ -576,8 +576,9 @@ function renderPopupResultHtml(params: {
 </html>`;
 }
 
-function renderTelegramCallbackHtml(state: string): string {
-  const safeState = JSON.stringify(state);
+function renderTelegramCallbackHtml(state: string, targetOrigin?: string | null): string {
+  const safeState = safeScriptJson(state);
+  const targetOriginJson = safeScriptJson(resolveTrustedPopupOrigin(targetOrigin));
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -622,6 +623,7 @@ function renderTelegramCallbackHtml(state: string): string {
   <script>
     (function () {
       var state = ${safeState};
+      var targetOrigin = ${targetOriginJson};
       var hash = window.location.hash || "";
       var match = hash.match(/[#?&]tgAuthResult=([A-Za-z0-9\\-_=]+)/);
       var tgAuthResult = match ? match[1] : null;
@@ -641,7 +643,7 @@ function renderTelegramCallbackHtml(state: string): string {
             source: "rawchunks-oauth",
             eventType: "oauthFailureResult",
             errorString: "Telegram authentication cancelled"
-          }, "*");
+          }, targetOrigin);
         }
         setTimeout(function () { window.close(); }, 200);
         return;
@@ -660,7 +662,7 @@ function renderTelegramCallbackHtml(state: string): string {
               eventType: "oauthSuccessResult",
               authResult: res.data.authResult,
               socialProfile: res.data.socialProfile
-            }, "*");
+            }, targetOrigin);
           }
           document.getElementById("status").textContent = "CONNECTED TO RAWCHUNKS";
           setTimeout(function () { window.close(); }, 150);
@@ -673,7 +675,7 @@ function renderTelegramCallbackHtml(state: string): string {
               source: "rawchunks-oauth",
               eventType: "oauthFailureResult",
               errorString: msg
-            }, "*");
+            }, targetOrigin);
           }
           setTimeout(function () { window.close(); }, 1200);
         });
