@@ -562,12 +562,15 @@ export async function updateProfile(input: UpdateProfileInput): Promise<WalletPa
   }
 }
 
-export async function putWalletPair(input: {
-  evmAddress?: string | null;
-  svmAddress?: string | null;
-  nickname?: string | null;
-  avatar?: string | null;
-}): Promise<WalletPair> {
+export async function putWalletPair(
+  input: {
+    evmAddress?: string | null;
+    svmAddress?: string | null;
+    nickname?: string | null;
+    avatar?: string | null;
+  },
+  options?: { allowRebind?: boolean },
+): Promise<WalletPair> {
   const hasEvm = typeof input.evmAddress === 'string' && input.evmAddress.trim().length > 0;
   const hasSvm = typeof input.svmAddress === 'string' && input.svmAddress.trim().length > 0;
   if (!hasEvm && !hasSvm) {
@@ -579,22 +582,49 @@ export async function putWalletPair(input: {
     throw new Error('evmAddress must be EVM (0x...) and svmAddress must be Solana base58');
   }
 
+  const allowRebind = Boolean(options?.allowRebind);
+  let oldSvmForCacheEvict: string | null = null;
+  if (allowRebind && evm && svm) {
+    const prev = await getWalletPair(evm.value).catch(() => null);
+    if (prev?.svmAddress && prev.svmAddress !== svm.value) {
+      oldSvmForCacheEvict = prev.svmAddress;
+    }
+  }
+
   let rows: any[];
   if (evm && svm) {
-    rows = await userSql`
-      INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar)
-      VALUES (${evm.value}, ${svm.value}, ${input.nickname ?? null}, ${input.avatar ?? null})
-      ON CONFLICT (evm_address) DO UPDATE SET
-        svm_address = EXCLUDED.svm_address,
-        nickname = COALESCE(EXCLUDED.nickname, wallet_pairs.nickname),
-        avatar = COALESCE(EXCLUDED.avatar, wallet_pairs.avatar),
-        consented_at = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consented_at END,
-        consent_version = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_version END,
-        consent_signature = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_signature END,
-        consent_message = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_message END,
-        consent_metadata = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_metadata END
-      RETURNING *
-    `;
+    rows = allowRebind
+      ? await userSql`
+          INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar)
+          VALUES (${evm.value}, ${svm.value}, ${input.nickname ?? null}, ${input.avatar ?? null})
+          ON CONFLICT (evm_address) DO UPDATE SET
+            svm_address = EXCLUDED.svm_address,
+            nickname = COALESCE(EXCLUDED.nickname, wallet_pairs.nickname),
+            avatar = COALESCE(EXCLUDED.avatar, wallet_pairs.avatar),
+            consented_at = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consented_at END,
+            consent_version = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_version END,
+            consent_signature = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_signature END,
+            consent_message = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_message END,
+            consent_metadata = CASE WHEN wallet_pairs.svm_address IS NOT NULL AND wallet_pairs.svm_address IS DISTINCT FROM EXCLUDED.svm_address THEN NULL ELSE wallet_pairs.consent_metadata END
+          RETURNING *
+        `
+      : await userSql`
+          INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar)
+          VALUES (${evm.value}, ${svm.value}, ${input.nickname ?? null}, ${input.avatar ?? null})
+          ON CONFLICT (evm_address) DO UPDATE SET
+            svm_address = COALESCE(wallet_pairs.svm_address, EXCLUDED.svm_address),
+            nickname = COALESCE(EXCLUDED.nickname, wallet_pairs.nickname),
+            avatar = COALESCE(EXCLUDED.avatar, wallet_pairs.avatar)
+          WHERE wallet_pairs.svm_address IS NOT DISTINCT FROM EXCLUDED.svm_address
+             OR (wallet_pairs.svm_address IS NULL AND NOT COALESCE(wallet_pairs.is_admin, false) AND NOT COALESCE(wallet_pairs.is_writer, false))
+          RETURNING *
+        `;
+    if (!rows[0] && !allowRebind) {
+      const existing = await getWalletPair(evm.value).catch(() => null);
+      if (existing) {
+        throw new RequestError('Wallet address is already linked to a different account', 409);
+      }
+    }
   } else if (evm) {
     rows = await userSql`
       INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar)
@@ -617,6 +647,9 @@ export async function putWalletPair(input: {
 
   const pair = pairFromRow(rows[0]);
   if (!pair) throw new Error('Failed to create or update wallet pair');
+  if (oldSvmForCacheEvict) {
+    await cacheDel(pairCacheKey(oldSvmForCacheEvict));
+  }
   await cachePair(pair);
   if (!pair.consentedAt) {
     await seedStarterSongForNewUser(pair.evmAddress || pair.svmAddress);
