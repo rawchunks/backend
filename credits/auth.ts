@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
-import { readUser, ensureSessionPairLinked, getWalletPair } from '../databases/users.js';
+import { readUser, parseSessionAddressHeader, ensureSessionPairLinked, getWalletPair } from '../databases/users.js';
 import { z } from 'zod';
 import { resolveCreditAddresses } from './identity.js';
 import { cacheGet, cacheSet, l1Get, singleFlight } from '../databases/cache.js';
@@ -80,7 +80,7 @@ export function createWalletAuthenticator(options: WalletAuthOptions) {
     if (typeof token !== 'string' || !token || token.length > 8192 || /\s/.test(token)) {
       throw failure('Wallet authentication required', 401);
     }
-    const userAddress = readUser(request);
+    const userAddress = parseSessionAddressHeader(request);
     if (!options.clientId) throw failure('Wallet verification unavailable', 503);
     let response: Response;
     try {
@@ -111,7 +111,7 @@ export function createWalletAuthenticator(options: WalletAuthOptions) {
     }
     const pair = addresses.find(([evm, svm]) => evm.toLowerCase() === userAddress || svm === userAddress);
     if (!pair) throw failure('userAddress does not belong to authenticated wallet', 403);
-    ensureSessionPairLinked([pair[0].toLowerCase(), pair[1]]);
+    ensureSessionPairLinked([pair[0].toLowerCase(), pair[1]], true);
     const promoIdentityHash = extractPromoIdentity(result.data.id, result.data.linkedAccounts);
     return { owner: pair[0].toLowerCase(), userAddress, addresses: [pair[0].toLowerCase(), pair[1]], ...(promoIdentityHash ? { promoIdentityHash } : {}) };
   };
