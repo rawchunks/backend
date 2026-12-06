@@ -242,4 +242,22 @@ export class ChecksService {
       return this.finalizeError(current, message);
     });
   }
+
+  async handleWebhook(payload: Record<string, unknown>): Promise<Check | null> {
+    const fileId =
+      typeof payload.file_id === 'string' && payload.file_id.trim()
+        ? payload.file_id.trim()
+        : typeof payload.id === 'string' && payload.id.trim()
+          ? payload.id.trim()
+          : '';
+    if (!fileId) return null;
+    const check = await this.d.store.findCheckByProviderJob(fileId);
+    if (!check) return null;
+    const scan = this.d.provider.interpretScan({
+      state: payload.state,
+      duration: payload.duration,
+      results: payload.results,
+    });
+    return this.applyScanResult(check, scan);
+  }
 }
