@@ -102,4 +102,16 @@ export const checksRouter: FastifyPluginAsync = async (app) => {
       return sendError(reply, err, 'Failed to stream check status');
     }
   });
+
+  // Strictly owner-only read of the latest check (+ prior ready check for edit delta)
+  app.get<{ Params: { songId: string } }>('/:songId', async (req, reply) => {
+    try {
+      const { song } = await requireOwnedSong(req, req.params.songId);
+      const check = await checksService.getLatestCheck(song.id, song.url, 'audio');
+      const previous = await checksService.getPreviousCheck(song, check, 'audio');
+      return reply.send({ check, previous });
+    } catch (err) {
+      return sendError(reply, err, 'Failed to retrieve check');
+    }
+  });
 };
