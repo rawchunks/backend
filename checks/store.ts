@@ -43,3 +43,38 @@ export async function findLatestCheckForSong(songId: string, audioUrl: string, s
     .limit(1);
   return row ?? null;
 }
+
+export async function findPreviousReadyCheck(
+  songId: string,
+  family: string | null | undefined,
+  excludeAudioHash: string | null,
+  scope: Scope = 'audio',
+): Promise<Check | null> {
+  let targetSongIds = [songId];
+  if (family && family.trim()) {
+    const familyRows = await songDb
+      .select({ id: songs.id })
+      .from(songs)
+      .where(eq(songs.family, family.trim()))
+      .limit(50);
+    const ids = familyRows.map((r) => r.id);
+    if (ids.length > 0) targetSongIds = ids;
+  }
+
+  const conditions = [
+    inArray(checks.song_id, targetSongIds),
+    eq(checks.scope, scope),
+    eq(checks.status, 'ready'),
+  ];
+  if (excludeAudioHash) {
+    conditions.push(ne(checks.audio_hash, excludeAudioHash));
+  }
+
+  const [row] = await songDb
+    .select()
+    .from(checks)
+    .where(and(...conditions))
+    .orderBy(desc(checks.created_at))
+    .limit(1);
+  return row ?? null;
+}
