@@ -492,6 +492,25 @@ async function readSolanaSongState(rpcUrl: string, chainSongId: string): Promise
   }
 }
 
+async function scanValkeyKeys(pattern: string, maxKeys = 500): Promise<string[]> {
+  if (typeof (valkey as any).scan !== 'function') return [];
+  const results: string[] = [];
+  let cursor = '0';
+  for (let iter = 0; iter < 50 && results.length < maxKeys; iter++) {
+    const res = await (valkey as any).scan(cursor, 'MATCH', pattern, 'COUNT', 100);
+    if (!Array.isArray(res) || res.length < 2) break;
+    cursor = String(res[0]);
+    if (Array.isArray(res[1])) {
+      for (const k of res[1]) {
+        if (typeof k === 'string') results.push(k);
+        if (results.length >= maxKeys) break;
+      }
+    }
+    if (cursor === '0') break;
+  }
+  return results;
+}
+
 async function syncValkeyStreamPayments(
   creatorAddresses: Set<string>,
   songMap: Map<string, { creator: string; network: string | null; streamPrice: number }>,
@@ -499,7 +518,7 @@ async function syncValkeyStreamPayments(
   try {
     const [activeIds, contextKeys] = await Promise.all([
       valkey.smembers('payments').catch(() => [] as string[]),
-      valkey.keys('context:payment:*').catch(() => [] as string[]),
+      scanValkeyKeys('context:payment:*', 500).catch(() => [] as string[]),
     ]);
     const allKeys = Array.from(
       new Set([
