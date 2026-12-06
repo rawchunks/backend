@@ -11,6 +11,7 @@ import {
 } from '@compose-market/sdk';
 import { fetchChains, type FacilitatorChain, type NetworkId } from '@compose-market/sdk/chains';
 import { valkey, getTaskContext, withJobLock, type JobLease } from './valkey.js';
+import { cacheDel, cacheGet, cacheSet, singleFlight } from '../databases/cache.js';
 
 export type NetworkMode = 'testnet' | 'mainnet';
 
@@ -100,6 +101,7 @@ export const PRICING = {
   assemble: { amountWei: '50000', priceUsd: 0.05, action: 'video-assemble' },
   upscale: { amountWei: '50000', priceUsd: 0.05, action: 'video-upscale' },
   assembleUpscale: { amountWei: '100000', priceUsd: 0.1, action: 'video-assemble-upscale' },
+  check: { amountWei: '30000', priceUsd: 0.03, action: 'check' },
 } as const satisfies Record<string, SessionPaymentConfig>;
 
 export function priceSketches(count: number, action = 'video-sketch'): SessionPaymentConfig | null {
