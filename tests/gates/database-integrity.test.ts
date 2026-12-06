@@ -9,7 +9,8 @@ vi.mock('../../databases/client.js', async () => {
 });
 import { activateTake, createTake } from '../../databases/takes.js';
 import { createStem } from '../../databases/stems.js';
-import { createSong, deleteSong, listAllSongs, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { createSong, deleteSong, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { listAllSongs } from '../../databases/market.js';
 import { createVoice, listVoicesByCreator, updateVoice } from '../../databases/voices.js';
 import { runMigrations } from '../../databases/migrate.js';
 const evm = `0x${'Ab'.repeat(20)}`;

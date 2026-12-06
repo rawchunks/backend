@@ -7,13 +7,14 @@ vi.mock('../../databases/client.js', async () => {
 import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
 import { getUserConsent, putUserConsent, putWalletPair } from '../../databases/users.js';
-import { copySong, createSong, deleteSong, finalizeSong, getSongById, getFullSongProject, getDeletedParentSongProject, listAllSongs, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { copySong, createSong, deleteSong, finalizeSong, getSongById, getFullSongProject, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { listAllSongs } from '../../databases/market.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, listTakesBySong } from '../../databases/takes.js';
 import { createCommit, listCommitsBySong } from '../../databases/commits.js';
 import { createVoice } from '../../databases/voices.js';
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
-beforeEach(clearPostgres);
+beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; await clearPostgres(); });
 afterAll(closePostgres);
 
 describe('production gates exercised on fresh PostgreSQL initialized by production migrations', () => {
@@ -29,26 +30,24 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
   it('preserves remix copies, stems, and parent chain linkage when the original song is deleted', async () => {
     const licenseeA = `0x${'c'.repeat(40)}`;
     const licenseeB = `0x${'d'.repeat(40)}`;
-    await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: '2', network: 'eip155:84532', licenses: 10, license_price: 25 });
+    await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '2' }, testnet: 'eip155:84532', licenses: 10, license_price: 25 });
     await createStem({ ...f.stem, name: 'vocals', url: 'https://fixture.invalid/vocals.wav' });
     const remixA = await createSong({ ...f.song, id: 'remix-a', source: f.song.id, creator: licenseeA, public: false, metadata_cid: null, chain_song_id: null });
-    expect(remixA).toMatchObject({ is_remix: true, parent_chain_song_id: '2', network: 'eip155:84532' });
+    expect(remixA).toMatchObject({ is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532' });
     expect(await listStemsBySong('remix-a')).toHaveLength(1);
     expect(await deleteSong(f.song.id, [licenseeA, licenseeB])).toBe(true);
     expect(await getSongById(f.song.id)).toBeNull();
-    expect(await getDeletedParentSongProject(f.song.id)).toMatchObject({
-      song: { id: f.song.id, chain_song_id: '2', network: 'eip155:84532', is_remix: false },
-    });
-    expect(await getSongById('remix-a')).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', network: 'eip155:84532' });
+    expect(await getFullSongProject(f.song.id)).toEqual({ song: null, stems: [], takes: [] });
+    expect(await getSongById('remix-a')).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532' });
     const bSongs = await listSongsByCreator(licenseeB);
     expect(bSongs).toHaveLength(1);
-    expect(bSongs[0]).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', network: 'eip155:84532', licenses: 0, license_price: 0 });
+    expect(bSongs[0]).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532', licenses: 0, license_price: 0 });
     expect(await listStemsBySong(bSongs[0].id)).toHaveLength(1);
   });
   it('orders public songs by publication/minting timestamp while preserving creation order in creator catalog', async () => {
     await createSong({ ...f.song, id: 'old-draft', public: false, created_at: new Date('2026-10-01T00:00:00.000Z') });
-    await createSong({ ...f.song, id: 'earlier-public', public: true, chain_song_id: '1', created_at: new Date('2026-10-20T00:00:00.000Z'), published_at: new Date('2026-10-20T00:00:00.000Z') });
-    await updateSong('old-draft', { metadata_cid: 'cid', network: 'eip155:84532', chain_song_id: '28', tx_hash: '0x123' });
+    await createSong({ ...f.song, id: 'earlier-public', public: true, testnet: 'eip155:84532', chain_song_id: { testnet: '1' }, created_at: new Date('2026-10-20T00:00:00.000Z'), published_at: new Date('2026-10-20T00:00:00.000Z') });
+    await updateSong('old-draft', { metadata_cid: 'cid', testnet: 'eip155:84532', chain_song_id: { testnet: '28' }, tx_hash: { testnet: '0x123' } });
     const published = await updateSong('old-draft', { public: true });
     expect(published?.created_at?.toISOString()).toBe('2026-10-01T00:00:00.000Z');
     expect(published?.published_at?.getTime()).toBeGreaterThan(new Date('2026-10-20T00:00:00.000Z').getTime());
@@ -61,7 +60,7 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     expect(await listSongsByCreator(f.evm)).toHaveLength(1);
   });
   it('copies the full arrangement and history while preserving the minted version', async () => {
-    const original = await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: '1', tx_hash: 'tx', network: 'network', licenses: 10, license_price: 25 });
+    const original = await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '1' }, tx_hash: { testnet: 'tx' }, testnet: 'eip155:84532', licenses: 10, license_price: 25 });
     await createStem({ ...f.stem, volume: .7, pan: -.4, is_muted: true, waveform_peaks_url: 'peaks.json' });
     await createTake({ ...f.take, provenance: { taskId: 'task', sourceUrl: f.song.url, sourceTakeId: f.take.id, sourceDuration: 120, target: 'stem', targetStemId: f.stem.id, region: { start: 10, end: 20 }, outputDuration: 120, parameters: {} } });
     const snapshot = {
@@ -111,7 +110,7 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
   });
   it('returns all public songs across creators, excludes private songs and honors explicit pages', async () => {
     const records = Array.from({ length: 61 }, (_, i) => ({
-      ...f.song, id: `public-${i}`, creator: i % 2 ? f.evm : f.svm, public: true,
+      ...f.song, id: `public-${i}`, creator: i % 2 ? f.evm : f.svm, public: true, testnet: 'eip155:84532',
       created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
     }));
     for (const record of records) await createSong(record);

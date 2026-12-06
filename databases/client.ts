@@ -2,7 +2,6 @@ import { neon } from '@neondatabase/serverless';
 import { drizzle } from 'drizzle-orm/neon-http';
 import * as dotenv from 'dotenv';
 import { resolve } from 'path';
-import * as userSchema from './schema/users.js';
 import * as songSchema from './schema/songs.js';
 import * as stemSchema from './schema/stems.js';
 import * as takeSchema from './schema/takes.js';
@@ -11,6 +10,7 @@ import * as albumSchema from './schema/albums.js';
 import * as playlistSchema from './schema/playlists.js';
 import * as genreSchema from './schema/genres.js';
 import * as checksSchema from './schema/checks.js';
+import * as voiceSchema from './schema/voices.js';
 
 // Load .env from backend directory
 dotenv.config({ path: resolve(process.cwd(), '.env') });
@@ -27,11 +27,10 @@ if (!songDbUrl) {
   throw new Error('SONG_DATABASE_URL environment variable is missing.');
 }
 
-// User Neon Database Client & Drizzle Instance
+// User Neon Database Client
 const userSql = neon(userDbUrl);
-export const userDb = drizzle(userSql, { schema: { ...userSchema } });
 
-// Song Neon Database Client & Drizzle Instance (includes stems, takes, and commits)
+// Song Neon Database Client & Drizzle Instance (includes stems, takes, commits, albums, playlists, genres, checks, and voices)
 const songSql = neon(songDbUrl);
 export const songDb = drizzle(songSql, {
   schema: {
@@ -43,6 +42,7 @@ export const songDb = drizzle(songSql, {
     ...playlistSchema,
     ...genreSchema,
     ...checksSchema,
+    ...voiceSchema,
   },
 });
 

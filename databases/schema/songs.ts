@@ -59,6 +59,7 @@ export const songs = pgTable('songs', {
   index('songs_public_plays_idx').on(table.plays.desc(), table.created_at.desc()).where(sql`${table.public} = true`),
   index('songs_testnet_public_idx').on(table.testnet, table.created_at.desc()).where(sql`${table.public} = true and ${table.testnet} is not null`),
   index('songs_mainnet_public_idx').on(table.mainnet, table.created_at.desc()).where(sql`${table.public} = true and ${table.mainnet} is not null`),
+  index('songs_snippet_pending_idx').on(table.created_at.desc()).where(sql`${table.public} = true and ${table.url} <> '' and ${table.snippet} is null`),
   index('songs_family_idx').on(table.family, table.version),
   index('songs_basis_idx').on(table.basis),
   check('songs_values_check', sql`${table.version} > 0 and ${table.licenses} >= 0 and ${table.stream_price} >= 0 and ${table.stream_price} < 'Infinity'::real and ${table.license_price} >= 0 and ${table.license_price} < 'Infinity'::real and (${table.duration} is null or (${table.duration} >= 0 and ${table.duration} < 'Infinity'::real))`),
@@ -72,12 +73,14 @@ export const songEarnings = pgTable('song_earnings', {
   kind: text('kind').notNull(),
   gross_atomics: bigint('gross_atomics', { mode: 'bigint' }).default(0n).notNull(),
   creator_atomics: bigint('creator_atomics', { mode: 'bigint' }).default(0n).notNull(),
+  streamed_ms: bigint('streamed_ms', { mode: 'bigint' }).default(0n).notNull(),
   tx_hash: text('tx_hash'),
   payer: text('payer'),
   created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   index('song_earnings_song_idx').on(table.song_id),
   index('song_earnings_creator_idx').on(table.creator, table.network),
+  index('song_earnings_created_idx').on(table.created_at.desc()),
   check('song_earnings_kind_check', sql`${table.kind} in ('license', 'stream')`),
 ]);
 

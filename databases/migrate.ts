@@ -1,10 +1,7 @@
 import { userSql, songSql } from './client.js';
-import { NON_GENRE_SLUGS, partitionSongTags } from '../options.js';
+import { NON_GENRE_SLUGS, partitionSongTags } from '../options/tags.js';
 
-export async function runMigrations() {
-  console.log('--- Initializing Neon Databases ---');
-
-  // 1. User Database Migrations
+async function migrateUsers(): Promise<void> {
   console.log('Migrating User Database...');
   await userSql`
     CREATE TABLE IF NOT EXISTS public.wallet_pairs (
@@ -94,8 +91,9 @@ export async function runMigrations() {
   await userSql`CREATE INDEX IF NOT EXISTS blog_posts_status_published_idx ON public.blog_posts (status, published_at DESC NULLS LAST);`;
   await userSql`CREATE INDEX IF NOT EXISTS blog_posts_author_idx ON public.blog_posts (author_address);`;
   console.log('✓ User database schema verified (wallet_pairs, follows, blog_posts).');
+}
 
-  // 2. Song Database Migrations
+async function migrateCatalog(): Promise<void> {
   console.log('Migrating Song Database (songs, stems, takes, commits)...');
   await songSql`
     CREATE TABLE IF NOT EXISTS albums (
@@ -350,7 +348,9 @@ export async function runMigrations() {
       await songSql`DELETE FROM genre_covers WHERE slug = ${cover.slug};`;
     }
   }
+}
 
+async function migrateStudio(): Promise<void> {
   await songSql`
     CREATE TABLE IF NOT EXISTS stems (
       id TEXT PRIMARY KEY,
@@ -573,6 +573,13 @@ export async function runMigrations() {
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_song_hash_scope_active_idx ON checks (song_id, audio_hash, scope) WHERE status IN ('pending', 'processing', 'ready');`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_provider_job_idx ON checks (provider_job_id) WHERE provider_job_id IS NOT NULL;`;
   console.log('✓ Song database schema verified (songs, stems, takes, commits, voices, checks).');
+}
+
+export async function runMigrations() {
+  console.log('--- Initializing Neon Databases ---');
+  await migrateUsers();
+  await migrateCatalog();
+  await migrateStudio();
   console.log('--- All Neon Databases successfully migrated ---');
 }
 

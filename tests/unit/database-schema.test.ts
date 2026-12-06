@@ -8,9 +8,24 @@ import { runMigrations } from '../../databases/migrate.js';
 
 beforeEach(() => { mocks.userSql.mockReset().mockResolvedValue([]); mocks.songSql.mockReset().mockResolvedValue([]); });
 describe('all Drizzle table contracts', () => {
-  it('exports the complete database public API without bootstrapping the backend server', async () => {
-    const api = await import('../../databases/index.js');
-    expect(Object.keys(api)).toEqual(expect.arrayContaining(['createSong', 'getFullSongProject', 'putUserConsent', 'createTake', 'activateTake', 'createStem', 'createCommit', 'walletPairs', 'voices']));
+  it('exports the modular database public API without bootstrapping the backend server', async () => {
+    const [songsApi, usersApi, takesApi, stemsApi, commitsApi, schemaApi] = await Promise.all([
+      import('../../databases/songs.js'),
+      import('../../databases/users.js'),
+      import('../../databases/takes.js'),
+      import('../../databases/stems.js'),
+      import('../../databases/commits.js'),
+      import('../../databases/schema/index.js'),
+    ]);
+    const keys = [
+      ...Object.keys(songsApi),
+      ...Object.keys(usersApi),
+      ...Object.keys(takesApi),
+      ...Object.keys(stemsApi),
+      ...Object.keys(commitsApi),
+      ...Object.keys(schemaApi),
+    ];
+    expect(keys).toEqual(expect.arrayContaining(['createSong', 'getFullSongProject', 'putUserConsent', 'createTake', 'activateTake', 'createStem', 'createCommit', 'walletPairs', 'voices']));
   });
   it.each([songs, stems, takes, commits, voices, checks])('has a primary key and timezone creation timestamp', (table) => {
     const columns = getTableColumns(table);

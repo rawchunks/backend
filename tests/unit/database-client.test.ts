@@ -11,10 +11,10 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllEnvs());
 describe('database client bootstrap without network or real credentials', () => {
-  it('creates separate transports and databases', async () => {
+  it('creates separate transports and registers song Drizzle instance', async () => {
     const client = await import('../../databases/client.js');
-    expect(client.userDb).not.toBe(client.songDb); expect(client.userSql).not.toBe(client.songSql);
-    expect(mocks.neon).toHaveBeenCalledTimes(2); expect(mocks.drizzle).toHaveBeenCalledTimes(2);
+    expect(client.songDb).toBeDefined(); expect(client.userSql).not.toBe(client.songSql);
+    expect(mocks.neon).toHaveBeenCalledTimes(2); expect(mocks.drizzle).toHaveBeenCalledTimes(1);
     expect(mocks.config).toHaveBeenCalledWith({ path: expect.stringMatching(/\/\.env$/) });
   });
   it.each(['USER_DATABASE_URL', 'SONG_DATABASE_URL'])('rejects missing %s before creating a network transport', async (name) => {
@@ -28,10 +28,9 @@ describe('database client bootstrap without network or real credentials', () => 
     await import('../../databases/client.js');
     expect(mocks.neon.mock.calls.map(([url]) => url)).toEqual(['postgresql://fixture:fake@user.db.invalid/users', 'postgresql://fixture:fake@song.db.invalid/songs']);
   });
-  it('registers the expected user and song relational schemas', async () => {
+  it('registers the expected song and voice relational schemas', async () => {
     await import('../../databases/client.js');
-    expect(Object.keys(mocks.drizzle.mock.calls[0][1].schema)).toEqual(['walletPairs']);
-    expect(Object.keys(mocks.drizzle.mock.calls[1][1].schema)).toEqual(expect.arrayContaining(['songs', 'stems', 'takes', 'commits']));
+    expect(Object.keys(mocks.drizzle.mock.calls[0][1].schema)).toEqual(expect.arrayContaining(['songs', 'stems', 'takes', 'commits', 'voices', 'voiceAdapters']));
   });
   it('propagates malformed driver bootstrap errors', async () => {
     mocks.neon.mockImplementationOnce(() => { throw new Error('invalid fixture connection URL'); });

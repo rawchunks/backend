@@ -6,8 +6,10 @@ vi.mock('../../databases/client.js', async () => {
 });
 import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
-import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, STARTER_SONG_ID, updateProfile } from '../../databases/users.js';
-import { createSong, deleteSong, getFullSongProject, getSongById, listAllSongs, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, updateProfile } from '../../databases/users.js';
+import { STARTER_SONG_ID } from '../../databases/starter.js';
+import { createSong, deleteSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { listAllSongs } from '../../databases/market.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, deleteTake, listTakesBySong, listTakesByStem } from '../../databases/takes.js';
 import { createCommit, listCommitsBySong } from '../../databases/commits.js';
