@@ -215,9 +215,9 @@ async function generateAndPersistGenreCover(
  */
 export async function ensureGenreCovers(
   rawGenres?: (string | null | undefined)[] | null,
-  options?: { generateFn?: typeof generateCoverArt },
+  options?: { generateFn?: typeof generateCoverArt; restrictGenerationToKnown?: boolean },
 ): Promise<Record<string, GenreCoverInfo>> {
-  const entries = extractGenreLabels(rawGenres);
+  const entries = extractGenreLabels(rawGenres).slice(0, 48);
   const out: Record<string, GenreCoverInfo> = {};
   if (entries.length === 0) return out;
 
@@ -322,8 +322,11 @@ export async function ensureGenreCovers(
     }
 
     // 5. New genre (or stale pending/failed ready for retry): mark pending & dispatch non-blocking agent job
+    if (options?.restrictGenerationToKnown && !KNOWN_GENRE_SLUGS.has(slug)) {
+      continue;
+    }
     const now = new Date();
-    memoryGenreCovers.set(slug, {
+    setMemoryGenreCover(slug, {
       slug,
       label,
       imageUrl: null,
