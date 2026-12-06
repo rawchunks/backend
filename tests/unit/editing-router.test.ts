@@ -11,7 +11,12 @@ vi.mock('../../storage/r2.js', () => ({
   serveMedia: m.serveMedia,
   readAudio: vi.fn(),
 }));
-vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {} }));
+const paymentMock = vi.hoisted(() => ({
+  requireSessionPayment: () => async () => {},
+  deferPayment: vi.fn(),
+  bindTaskPayment: vi.fn(async () => {}),
+}));
+vi.mock('../../broker/payment.js', () => paymentMock);
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };
