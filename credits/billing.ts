@@ -94,7 +94,7 @@ export async function admitCredits(
   const key = req.headers['x-idempotency-key'];
   const holdId = typeof key === 'string' && key.length <= 80 ? `crd:${identity.owner.slice(0, 18)}:${key}` : `crd:${randomUUID()}`;
   const hold = await store.reserve(identity.owner, source, holdId, BigInt(config.amountWei), req.url.split('?')[0], config.creatorAddress);
-  if (hold.context) {
+  if (hold.context || hold.created === false) {
     throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
   }
   const billing: Billing = {
