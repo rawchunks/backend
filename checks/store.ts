@@ -1,0 +1,28 @@
+import { and, asc, desc, eq, inArray, lte, ne } from 'drizzle-orm';
+import { songDb } from '../databases/client.js';
+import { checks, type Check, type NewCheck, type Scope } from '../databases/schema/checks.js';
+import { songs } from '../databases/schema/songs.js';
+
+const ACTIVE_STATUSES = ['pending', 'processing', 'ready'] as const;
+const IN_FLIGHT_STATUSES = ['pending', 'processing'] as const;
+
+export type CheckUpdate = Partial<
+  Pick<Check, 'status' | 'risk' | 'score' | 'matches' | 'provider_job_id' | 'error' | 'duration_ms' | 'completed_at'>
+>;
+
+export async function findExistingCheck(songId: string, audioHash: string, scope: Scope = 'audio'): Promise<Check | null> {
+  const [row] = await songDb
+    .select()
+    .from(checks)
+    .where(
+      and(
+        eq(checks.song_id, songId),
+        eq(checks.audio_hash, audioHash),
+        eq(checks.scope, scope),
+        inArray(checks.status, [...ACTIVE_STATUSES]),
+      ),
+    )
+    .orderBy(desc(checks.created_at))
+    .limit(1);
+  return row ?? null;
+}
