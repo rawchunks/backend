@@ -16,19 +16,10 @@ spec:
         app: analyze
     spec:
       nodeSelector:
-        role: generation
-        cloud.google.com/gke-accelerator: nvidia-rtx-pro-6000
-      tolerations:
-        - key: nvidia.com/gpu
-          operator: Exists
-          effect: NoSchedule
-        - key: role
-          operator: Equal
-          value: generation
-          effect: NoSchedule
+        role: system
       containers:
         - name: analyze
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:1822bbfa83bf06b5e22005e8d9cdcb1b7dc60cd126d8a5d435d49643e1651989
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:c03f73e9db0e8b3d6e64c864de5b0bec39fecfc5f3aea3d7059b58a188daa42a
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8002
@@ -41,11 +32,11 @@ spec:
                   key: ACESTEP_API_KEY
           resources:
             requests:
-              cpu: "2"
+              cpu: "500m"
               memory: "1Gi"
             limits:
-              cpu: "12"
-              memory: "6Gi"
+              cpu: "3"
+              memory: "4Gi"
           readinessProbe:
             httpGet:
               path: /health
