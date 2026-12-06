@@ -6,27 +6,36 @@ const mocks = vi.hoisted(() => ({
   getSongById: vi.fn(), createSong: vi.fn(), copySong: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(),
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
+  verifyOnChainRemixLicense: vi.fn(),
 }));
 vi.mock('../../databases/users.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks, readTake: scope.readTake }));
 vi.mock('../../databases/songs.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks }));
 vi.mock('../../databases/albums.js', async importOriginal => ({ ...await importOriginal<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
+vi.mock('../../databases/earnings.js', async importOriginal => ({ ...await importOriginal<any>(), verifyOnChainRemixLicense: mocks.verifyOnChainRemixLicense }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
+import { createSessionToken } from '../../blog/session.js';
 const evm = `0x${'a'.repeat(40)}`;
 const svm = 'So11111111111111111111111111111111111111112';
+const authHeaders = (addr: string) => ({
+  'x-session-user-address': addr,
+  'x-session-token': createSessionToken(addr.startsWith('0x') ? { evmAddress: addr, svmAddress: '' } : { evmAddress: '', svmAddress: addr }),
+});
 let app: FastifyInstance;
 beforeEach(async () => {
   process.env.NETWORK_MODE = 'testnet';
+  process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
   for (const fn of Object.values(mocks)) fn.mockReset();
   const { RequestError } = await import('../../databases/users.js');
-  scope.readTake.mockReset().mockRejectedValue(new RequestError('userAddress header is required'));
+  scope.readTake.mockReset().mockRejectedValue(new RequestError('Verified session authentication is required', 401));
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm }); mocks.putUserConsent.mockResolvedValue({ evmAddress: evm });
   mocks.updateSong.mockResolvedValue({ id: 'victim-song', creator: 'victim' }); mocks.deleteSong.mockResolvedValue(true); mocks.deleteTake.mockResolvedValue(true);
   mocks.getUserConsent.mockResolvedValue(null);
   mocks.getSongById.mockImplementation(async id => ({ id, creator: evm, public: false }));
   mocks.listAllSongs.mockResolvedValue([]); mocks.listSongsByCreator.mockResolvedValue([]);
   mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
+  mocks.verifyOnChainRemixLicense.mockResolvedValue(true);
   app = Fastify({ logger: false }); await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
 });
 afterEach(async () => app.close());
@@ -41,22 +50,31 @@ describe('userAddress header and resource scope', () => {
     const source = { id: 'source', public: true, creator: svm, title: 'Song', url: 'audio.wav', chain_song_id: { testnet: '1' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02, tags: [], duration: 60 };
     mocks.getSongById.mockResolvedValueOnce(source);
     mocks.createSong.mockImplementationOnce(async song => ({ ...song, public: false }));
-    const response = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: { 'x-session-user-address': evm } });
+    const response = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) });
     expect(response.statusCode).toBe(201);
     expect(response.json()).toMatchObject({ source: 'source', creator: evm, public: false, url: 'audio.wav', licenses: 0, license_price: 0, network: 'eip155:84532' });
     expect(response.json().chain_song_id).toBeUndefined();
     expect(response.json().tx_hash).toBeUndefined();
   });
+  it('rejects unlicensed non-owner remix creation with 403', async () => {
+    const source = { id: 'source', public: true, creator: svm, title: 'Song', url: 'audio.wav', chain_song_id: { testnet: '1' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02, tags: [], duration: 60 };
+    mocks.getSongById.mockResolvedValueOnce(source);
+    mocks.verifyOnChainRemixLicense.mockResolvedValueOnce(false);
+    const response = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) });
+    expect(response.statusCode).toBe(403);
+    expect(mocks.createSong).not.toHaveBeenCalled();
+  });
   it('rejects a minted public remix as a source before creating another song', async () => {
     mocks.getSongById.mockResolvedValueOnce({ id: 'remix', public: true, creator: svm, source: 'original', chain_song_id: { testnet: '2' }, testnet: 'eip155:84532', url: 'audio.wav' });
-    const response = await app.inject({ method: 'POST', url: '/api/songs/remix/remix', headers: { 'x-session-user-address': evm } });
+    const response = await app.inject({ method: 'POST', url: '/api/songs/remix/remix', headers: authHeaders(evm) });
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ error: 'Remixes cannot be remixed' });
     expect(mocks.createSong).not.toHaveBeenCalled();
   });
-  it('rejects remix creation without a userAddress or minted source', async () => {
-    expect((await app.inject({ method: 'POST', url: '/api/songs/source/remix' })).statusCode).toBe(400);
-    expect((await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: { 'x-session-user-address': evm } })).statusCode).toBe(409);
+  it('rejects remix creation without a verified session or minted source', async () => {
+    expect((await app.inject({ method: 'POST', url: '/api/songs/source/remix' })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: { 'x-session-user-address': evm } })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) })).statusCode).toBe(409);
     expect(mocks.createSong).not.toHaveBeenCalled();
   });
   it('serves the public catalogue without wallet headers or creator lookups', async () => {
@@ -69,17 +87,17 @@ describe('userAddress header and resource scope', () => {
     expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
     expect(mocks.getWalletPair).not.toHaveBeenCalled();
   });
-  it('rejects a wallet pair that does not match the userAddress header', async () => {
-    expect((await app.inject({ method: 'PUT', url: '/api/user', headers: { 'x-session-user-address': evm }, payload: { evmAddress: `0x${'b'.repeat(40)}`, svmAddress: svm } })).statusCode).toBe(403);
+  it('rejects a wallet pair that does not match the authenticated session', async () => {
+    expect((await app.inject({ method: 'PUT', url: '/api/user', headers: authHeaders(evm), payload: { evmAddress: `0x${'b'.repeat(40)}`, svmAddress: svm } })).statusCode).toBe(403);
     expect(mocks.putWalletPair).not.toHaveBeenCalled();
   });
-  it('rejects creator catalog requests without matching userAddress header', async () => {
-    expect((await app.inject(`/api/songs?creator=${evm}`)).statusCode).toBe(400); expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
-    expect((await app.inject({ url: `/api/songs?creator=${evm}`, headers: { 'x-session-user-address': `0x${'b'.repeat(40)}` } })).statusCode).toBe(403); expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
+  it('rejects creator catalog requests without matching verified session', async () => {
+    expect((await app.inject(`/api/songs?creator=${evm}`)).statusCode).toBe(401); expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
+    expect((await app.inject({ url: `/api/songs?creator=${evm}`, headers: authHeaders(`0x${'b'.repeat(40)}`) })).statusCode).toBe(403); expect(mocks.listSongsByCreator).not.toHaveBeenCalled();
   });
   it.each(['/api/songs/private', '/api/songs/private/stems', '/api/songs/private/takes'])('hides private project data at %s before querying children', async url => {
     mocks.getSongById.mockResolvedValueOnce({ id: 'private', creator: evm, public: false });
-    expect((await app.inject(url)).statusCode).toBe(400); expect(mocks.getFullSongProject).not.toHaveBeenCalled(); expect(mocks.listStemsBySong).not.toHaveBeenCalled(); expect(mocks.listTakesBySong).not.toHaveBeenCalled();
+    expect((await app.inject(url)).statusCode).toBe(401); expect(mocks.getFullSongProject).not.toHaveBeenCalled(); expect(mocks.listStemsBySong).not.toHaveBeenCalled(); expect(mocks.listTakesBySong).not.toHaveBeenCalled();
   });
   it.each([
     ['PUT', '/api/user', { evmAddress: evm, svmAddress: svm }, 'putWalletPair'],
@@ -89,9 +107,9 @@ describe('userAddress header and resource scope', () => {
     ['DELETE', '/api/songs/victim-song', undefined, 'deleteSong'],
     ['DELETE', '/api/songs/victim-song/takes/victim-take', undefined, 'deleteTake'],
     ['DELETE', '/api/takes/victim-take', undefined, 'deleteTake'],
-  ] as const)('rejects missing userAddress header %s %s before persistent mutation', async (method, url, payload, fn) => {
+  ] as const)('rejects unauthenticated %s %s before persistent mutation', async (method, url, payload, fn) => {
     const response = await app.inject({ method, url, payload });
-    expect(response.statusCode).toBe(400); expect(mocks[fn]).not.toHaveBeenCalled();
+    expect(response.statusCode).toBe(401); expect(mocks[fn]).not.toHaveBeenCalled();
   });
   it('nested take deletion passes the parent song as part of its ownership scope', async () => {
     scope.readTake.mockResolvedValueOnce({ song: { id: 'song-a' } });
@@ -107,7 +125,7 @@ describe('HTTP validation, query semantics and diagnostic hygiene', () => {
     { license_price: -1 }, { stream_price: -1 }, { duration: -1 }, { licenses: -1 }, { version: 0 },
     { tags: 'invalid-array' }, { title: '' }, { unknownColumn: 'fixture' }, {}, ['invalid-array'],
   ])('rejects unsafe song patch %j before update', async (payload) => {
-    const response = await app.inject({ method: 'PATCH', url: '/api/songs/victim-song', headers: { 'x-session-user-address': evm }, payload });
+    const response = await app.inject({ method: 'PATCH', url: '/api/songs/victim-song', headers: authHeaders(evm), payload });
     expect(response.statusCode).toBe(400); expect(mocks.updateSong).not.toHaveBeenCalled();
   });
   it('applies requested consent version to the returned consent decision', async () => {
@@ -133,7 +151,7 @@ describe('HTTP validation, query semantics and diagnostic hygiene', () => {
   });
   it('maps duplicate wallet pair constraint failures to conflict status', async () => {
     mocks.putWalletPair.mockRejectedValueOnce(Object.assign(new Error('fixture unique constraint'), { code: '23505' }));
-    const response = await app.inject({ method: 'PUT', url: '/api/user', headers: { 'x-session-user-address': evm }, payload: { evmAddress: evm, svmAddress: svm } });
+    const response = await app.inject({ method: 'PUT', url: '/api/user', headers: authHeaders(evm), payload: { evmAddress: evm, svmAddress: svm } });
     expect(response.statusCode).toBe(409);
   });
 });
