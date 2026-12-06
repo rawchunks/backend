@@ -345,7 +345,8 @@ export async function vibeRouter(fastify: FastifyInstance) {
 
   fastify.post<{ Body: Cover }>('/cover', async (request, reply) => {
     try {
-      readUser(request);
+      const user = readUser(request);
+      await enforceVibeRateLimit('cover', user, 10);
       const parsed = coverSchema.parse(request.body);
       const context = await resolveCoverContext(parsed, request);
       const url = await generateCoverArt(context);
