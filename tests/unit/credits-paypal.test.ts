@@ -103,6 +103,7 @@ beforeEach(async () => {
     PAYPAL_MERCHANT_ID: 'merchant',
     PAYPAL_WEBHOOK_ID: 'webhook',
     COINFLOW_SANDBOX_API_KEY: 'coinflow-sandbox-key',
+    BASISTHEORY_TEST_API_KEY: 'test-bt-key',
   });
   vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL) => {
     if (String(url).includes('/chains')) {
