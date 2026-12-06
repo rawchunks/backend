@@ -158,10 +158,17 @@ export async function vibeRouter(fastify: FastifyInstance) {
       prompt?: string;
     };
   }>('/audio', async (request, reply) => {
-    try { readUser(request); } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
+    let user: string;
+    try {
+      user = readUser(request);
+      await enforceVibeRateLimit('audio', user, 20);
+    } catch (err: any) { return reply.code(err.statusCode || 401).send({ error: err.message }); }
     const audio = request.body?.audio?.trim();
     if (!audio) {
       return reply.code(400).send({ error: 'audio is required' });
+    }
+    if (audio.length > 20 * 1024 * 1024) {
+      return reply.code(413).send({ error: 'audio payload exceeds 20 MB limit' });
     }
     try {
       const analysis = await analyzeAudioVibe({
