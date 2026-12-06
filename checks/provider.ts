@@ -139,3 +139,100 @@ export async function transcodeToMp3(buffer: Buffer, contentType: string, checkI
     ]);
   }
 }
+
+interface RawContainer {
+  id?: unknown;
+  name?: unknown;
+  region?: unknown;
+  engine?: unknown;
+  callback_url?: unknown;
+}
+
+function parseContainerRecord(raw: RawContainer | null | undefined, callbackSecret: string): Container | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = finiteNumber(raw.id);
+  const region = cleanText(raw.region);
+  if (id === null || !Number.isInteger(id) || id <= 0 || !region || !VALID_REGIONS.has(region)) return null;
+  return { id, region, callbackSecret };
+}
+
+export async function resolveContainer(fetchFn: typeof fetch = fetch): Promise<Container> {
+  const token = readPat();
+  const tokenDigest = createHash('sha256').update(token).digest('hex');
+  if (cachedContainer && cachedContainer.tokenDigest === tokenDigest) {
+    return cachedContainer.container;
+  }
+  if (containerFlight) return containerFlight;
+
+  const callbackSecret = deriveWebhookSecret(token);
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+  };
+
+  containerFlight = (async (): Promise<Container> => {
+    const listRes = await fetchFn(`${CONSOLE_API}/fs-containers`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!listRes.ok) {
+      throw Object.assign(new Error(`Scan container discovery failed (${listRes.status})`), { statusCode: 502 });
+    }
+    const listJson = (await listRes.json().catch(() => null)) as { data?: RawContainer[] } | null;
+    const rows = Array.isArray(listJson?.data) ? listJson.data : [];
+    const matched =
+      rows.find((row) => cleanText(row?.name) === CONTAINER_NAME) ??
+      rows.find((row) => cleanText(row?.callback_url) === CALLBACK_URL) ??
+      rows.find((row) => finiteNumber(row?.engine) === 3);
+
+    let resolved = parseContainerRecord(matched, callbackSecret);
+    if (!resolved) {
+      const createRes = await fetchFn(`${CONSOLE_API}/fs-containers`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: CONTAINER_NAME,
+          region: CONTAINER_REGION,
+          buckets: ['ACRCloud Music'],
+          audio_type: 'linein',
+          engine: 3,
+          policy: { type: 'traverse', interval: 0, rec_length: 10 },
+          callback_url: CALLBACK_URL,
+          deepright: 0,
+        }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!createRes.ok) {
+        throw Object.assign(new Error(`Scan container provisioning failed (${createRes.status})`), { statusCode: 502 });
+      }
+      const createdJson = (await createRes.json().catch(() => null)) as { data?: RawContainer } | null;
+      resolved = parseContainerRecord(createdJson?.data, callbackSecret);
+      if (!resolved) {
+        throw Object.assign(new Error('Scan container response was incomplete'), { statusCode: 502 });
+      }
+      await fetchFn(`${CONSOLE_API}/fs-containers/${resolved.id}`, {
+        method: 'PUT',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: CONTAINER_NAME,
+          buckets: ['ACRCloud Music'],
+          audio_type: 'linein',
+          engine: 3,
+          policy: { type: 'traverse', interval: 0, rec_length: 10 },
+          callback_url: CALLBACK_URL,
+          callback_sign_secret: { kid: CONTAINER_NAME, secret: callbackSecret },
+          deepright: 0,
+        }),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      }).catch(() => {});
+    }
+
+    cachedContainer = { tokenDigest, container: resolved };
+    return resolved;
+  })().finally(() => {
+    containerFlight = null;
+  });
+
+  return containerFlight;
+}
