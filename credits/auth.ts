@@ -181,7 +181,7 @@ export async function authenticate(request: FastifyRequest): Promise<CreditIdent
   const walletToken = request.headers['x-wallet-auth-token'];
 
   if (typeof walletToken === 'string' && walletToken.length > 0 && walletToken.length <= 8192 && !/\s/.test(walletToken)) {
-    const userAddress = readUser(request);
+    const userAddress = parseSessionAddressHeader(request);
     const cached = await getCachedTokenIdentityAsync(walletToken, userAddress);
     if (cached) return cached;
     const hash = createHash('sha256').update(walletToken).digest('hex');
