@@ -2,6 +2,8 @@ import { createHash, createHmac, createPublicKey, randomBytes, timingSafeEqual, 
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { verifyMessage, type Hex } from 'viem';
 import { z } from 'zod';
+import { extractSessionToken, verifyComposeToken } from '../broker/payment.js';
+import { getCachedTokenIdentityAsync } from '../credits/auth.js';
 import { resolveCreditAddresses } from '../credits/identity.js';
 import { cacheGet, cacheSet, singleFlight } from '../databases/cache.js';
 import {
@@ -23,7 +25,7 @@ const TOKEN_L1_TTL_MS = 15 * 60 * 1000;
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
-interface SessionPayload {
+export interface SessionPayload {
   sub: string;
   evm?: string;
   svm?: string;
