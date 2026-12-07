@@ -7,6 +7,7 @@ import contextlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 from threading import RLock
 from typing import Literal, Optional
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 import torch
 
 from acestep.api.gpu import is_shared_gpu_busy, run_gpu
+from acestep.api.http.cancel import JobCancelledError, clear_cancelled, is_cancelled
 from acestep.api.jobs.durable import QueueFull
 from acestep.api.media import (
     cache_audio_files,
@@ -159,8 +161,113 @@ def get_roformer_separator(
 class IsolateRequest(BaseModel):
     src_audio_path: str
     stem_type: Optional[Literal["all", "vocals", "drums", "bass", "other", "instrumental"]] = "all"
-    model: Optional[Literal["htdemucs", "bs_roformer"]] = "htdemucs"
+    model: Optional[Literal["htdemucs", "bs_roformer", "hybrid", "stems_cpp"]] = "htdemucs"
+    audio_format: Optional[Literal["wav", "wav32", "flac", "mp3"]] = "wav"
     wait: bool = True
+
+
+def _resolve_stems_cpp() -> tuple[Optional[Path], Optional[Path]]:
+    """Locate optional stems.cpp native GGML/GGUF binary and checkpoint on the worker."""
+    explicit_bin = os.getenv("ACESTEP_STEMS_CPP_BIN", "").strip()
+    binary = Path(explicit_bin) if explicit_bin else None
+    if binary is None or not binary.is_file():
+        discovered = shutil.which("stems-cli") or shutil.which("stems")
+        binary = Path(discovered) if discovered else None
+    if binary is None or not binary.is_file():
+        return None, None
+    explicit_model = os.getenv("ACESTEP_STEMS_CPP_MODEL", "").strip()
+    model_path = Path(explicit_model) if explicit_model else None
+    if model_path is None or not model_path.is_file():
+        ckpt_dir = _default_roformer_dir()
+        ggufs = sorted(ckpt_dir.glob("*.gguf")) if ckpt_dir.is_dir() else []
+        model_path = ggufs[0] if ggufs else None
+    if model_path is None or not model_path.is_file():
+        return None, None
+    return binary, model_path
+
+
+def _write_stem_audio(out_path: Path, data, samplerate: int, audio_format: str = "wav") -> Path:
+    import soundfile as sf
+
+    fmt = (audio_format or "wav").lower()
+    if fmt == "wav32":
+        target = out_path.with_suffix(".wav")
+        sf.write(str(target), data, samplerate, subtype="FLOAT")
+        return target
+    if fmt == "flac":
+        target = out_path.with_suffix(".flac")
+        sf.write(str(target), data, samplerate, format="FLAC", subtype="PCM_24")
+        return target
+    if fmt == "mp3":
+        target = out_path.with_suffix(".mp3")
+        try:
+            sf.write(str(target), data, samplerate, format="MP3")
+            return target
+        except Exception:
+            wav_tmp = out_path.with_suffix(".tmp.wav")
+            sf.write(str(wav_tmp), data, samplerate, subtype="PCM_16")
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(wav_tmp), "-codec:a", "libmp3lame", "-b:a", "320k", str(target)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            finally:
+                wav_tmp.unlink(missing_ok=True)
+            return target
+    target = out_path.with_suffix(".wav")
+    sf.write(str(target), data, samplerate, subtype="PCM_16")
+    return target
+
+
+def _execute_stems_cpp(temp_dir: Path, source: Path, job_id: str, stem_type: str, audio_format: str = "wav"):
+    """Fast-path native C++/GGML GGUF separation via stems.cpp when installed on worker."""
+    binary, model_path = _resolve_stems_cpp()
+    if binary is None or model_path is None:
+        return None
+    import soundfile as sf
+
+    work_dir = Path(tempfile.mkdtemp(prefix=f"stemscpp-{job_id}-", dir=str(temp_dir)))
+    stems = {}
+    paths = []
+    try:
+        subprocess.run(
+            [str(binary), "-m", str(model_path), "-i", str(source), "-o", str(work_dir)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=180,
+        )
+        produced = sorted(work_dir.glob("*.wav"))
+        wanted = (
+            ["vocals", "drums", "bass", "other", "instrumental"]
+            if stem_type in ("all", None)
+            else [stem_type]
+        )
+        for name in wanted:
+            match = next((p for p in produced if name in p.stem.lower()), None)
+            if match is None or not match.is_file():
+                continue
+            data, sr = sf.read(str(match), dtype="float32", always_2d=True)
+            out_path = _write_stem_audio(temp_dir / f"{job_id}_{name}.wav", data.clip(-1.0, 1.0), sr, audio_format)
+            paths.append(str(out_path))
+            stems[name] = "/v1/audio?" + urllib.parse.urlencode({"path": str(out_path)})
+        if not stems:
+            return None
+        return {
+            "task_id": job_id,
+            "status": "ready",
+            "stems": stems,
+            "audio_paths": paths,
+            "metas": {"caption": ",".join(stems), "separator": "stems_cpp_gguf"},
+        }
+    except Exception:
+        for path in paths:
+            Path(path).unlink(missing_ok=True)
+        return None
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _local_source(src: str, temp_dir: Path, store=None) -> Path:
@@ -184,7 +291,7 @@ def _local_source(src: str, temp_dir: Path, store=None) -> Path:
     return candidate
 
 
-def _execute_bs_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: str):
+def _execute_bs_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: str, audio_format: str = "wav"):
     """Run GPU-resident BS-RoFormer ep.317 (12.98 dB vocal SDR) via audio-separator."""
     import soundfile as sf
     import torchaudio
@@ -216,8 +323,7 @@ def _execute_bs_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: s
                 data = wav.clamp(-1.0, 1.0).numpy().T
             else:
                 data = data.clip(-1.0, 1.0)
-            out_path = temp_dir / f"{job_id}_{name}.wav"
-            sf.write(str(out_path), data, 48000, subtype="PCM_16")
+            out_path = _write_stem_audio(temp_dir / f"{job_id}_{name}.wav", data, 48000, audio_format)
             paths.append(str(out_path))
             stems[name] = "/v1/audio?" + urllib.parse.urlencode({"path": str(out_path)})
         return {
@@ -238,9 +344,39 @@ def _execute_bs_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: s
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
-def _execute(temp_dir: Path, source: Path, job_id: str, stem_type: str, model: str = "htdemucs"):
-    if model == "bs_roformer" and stem_type in ("vocals", "instrumental"):
-        return _execute_bs_roformer(temp_dir, source, job_id, stem_type)
+def _execute(temp_dir: Path, source: Path, job_id: str, stem_type: str, model: str = "htdemucs", audio_format: str = "wav"):
+    if model == "stems_cpp" or os.getenv("ACESTEP_USE_STEMS_CPP", "").strip().lower() in ("1", "true", "yes"):
+        fast = _execute_stems_cpp(temp_dir, source, job_id, stem_type, audio_format)
+        if fast is not None:
+            return fast
+        if model == "stems_cpp":
+            model = "bs_roformer" if stem_type in ("vocals", "instrumental") else "hybrid"
+    if model == "bs_roformer" and stem_type in ("all", "vocals", "instrumental", None):
+        return _execute_bs_roformer(temp_dir, source, job_id, stem_type or "all", audio_format)
+    if model == "hybrid":
+        if stem_type in ("vocals", "instrumental"):
+            return _execute_bs_roformer(temp_dir, source, job_id, stem_type, audio_format)
+        if stem_type in ("all", None):
+            roformer_res = _execute_bs_roformer(temp_dir, source, f"{job_id}_rf", "all", audio_format)
+            inst_path = next((Path(p) for p in roformer_res["audio_paths"] if "instrumental" in Path(p).name.lower()), source)
+            demucs_res = _execute(temp_dir, inst_path if inst_path.is_file() else source, job_id, "all", "htdemucs", audio_format)
+            merged_stems = dict(demucs_res["stems"])
+            merged_paths = list(demucs_res["audio_paths"])
+            if "vocals" in roformer_res["stems"]:
+                merged_stems["vocals"] = roformer_res["stems"]["vocals"]
+                merged_paths = [p for p in merged_paths if not Path(p).name.startswith(f"{job_id}_vocals")] + [
+                    p for p in roformer_res["audio_paths"] if "vocals" in Path(p).name.lower()
+                ]
+            if "instrumental" in roformer_res["stems"]:
+                merged_stems["instrumental"] = roformer_res["stems"]["instrumental"]
+                merged_paths.extend(p for p in roformer_res["audio_paths"] if "instrumental" in Path(p).name.lower())
+            return {
+                "task_id": job_id,
+                "status": "ready",
+                "stems": merged_stems,
+                "audio_paths": merged_paths,
+                "metas": {"caption": ",".join(merged_stems), "separator": "hybrid_bs_roformer_htdemucs"},
+            }
     with _DEMUCS_LOCK:
         separator = get_separator()
         use_amp = torch.cuda.is_available() and hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
@@ -278,8 +414,6 @@ def _execute(temp_dir: Path, source: Path, job_id: str, stem_type: str, model: s
         tensor, out_path = item
         if hasattr(tensor, "detach"):
             try:
-                import soundfile as sf
-
                 arr = (
                     tensor.numpy()
                     if getattr(tensor, "dtype", None) == torch.int16
@@ -287,12 +421,13 @@ def _execute(temp_dir: Path, source: Path, job_id: str, stem_type: str, model: s
                 )
                 if arr.ndim == 2:
                     arr = arr.T
-                sf.write(out_path, arr, separator.samplerate, subtype="PCM_16")
+                _write_stem_audio(Path(out_path), arr, separator.samplerate, audio_format)
                 return
             except Exception:
                 pass
         demucs.api.save_audio(tensor, out_path, samplerate=separator.samplerate)
 
+    ext = "flac" if audio_format == "flac" else ("mp3" if audio_format == "mp3" else "wav")
     try:
         for name in order:
             if name not in separated:
@@ -300,12 +435,12 @@ def _execute(temp_dir: Path, source: Path, job_id: str, stem_type: str, model: s
                     raise RuntimeError(f"Separator did not produce {name}")
                 continue
             tensor = separated[name]
-            if hasattr(tensor, "detach") and getattr(tensor, "is_cuda", False):
+            if audio_format == "wav" and hasattr(tensor, "detach") and getattr(tensor, "is_cuda", False):
                 try:
                     tensor = (tensor.detach().clamp(-1.0, 1.0) * 32767.0).to(torch.int16).cpu()
                 except Exception:
                     pass
-            path = temp_dir / f"{job_id}_{name}.wav"
+            path = temp_dir / f"{job_id}_{name}.{ext}"
             paths.append(str(path))
             stems[name] = "/v1/audio?" + urllib.parse.urlencode({"path": str(path)})
             tasks.append((tensor, str(path)))
@@ -345,10 +480,14 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
     )
     input_path = shm_dir / f"{job_id}_input.audio"
     try:
+        if is_cancelled(store, job_id):
+            raise JobCancelledError("Cancelled by user")
         if remote:
             source = await asyncio.to_thread(fetch_cached_url, src, temp_target=input_path, max_files=16)
         else:
             source = _local_source(src, temp_dir, store)
+        if is_cancelled(store, job_id):
+            raise JobCancelledError("Cancelled by user")
         result = await run_gpu(
             state,
             _execute,
@@ -357,16 +496,20 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
             job_id,
             req.get("stem_type", "all"),
             req.get("model", "htdemucs"),
+            req.get("audio_format", "wav"),
             shared=True,
         )
         if os.environ.get("ACESTEP_CACHE_STEMS_IN_REDIS", "").lower() in ("1", "true", "yes"):
             audio_paths = result.get("audio_paths") or []
             await asyncio.to_thread(cache_audio_files, store, audio_paths, max_workers=5)
         store.mark_succeeded(job_id, result)
+    except JobCancelledError:
+        store.mark_failed(job_id, "Cancelled by user")
     except BaseException as exc:
         store.mark_failed(job_id, str(exc))
         raise
     finally:
+        clear_cancelled(job_id)
         if remote:
             try:
                 input_path.unlink()

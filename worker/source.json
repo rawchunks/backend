@@ -12,6 +12,7 @@
     "acestep/api/http/release_task_models.py": "d8f6d26e6ec086e8c56814a3b522342d2f3076ff3d5f472faf8cee125d183bb9",
     "acestep/api/http/release_task_request_builder.py": "031ac48cde3c1afb83e0dd05c03bbba5d5c5339b8f2a5577ea373ab28b4f8255",
     "acestep/api/http/release_task_route.py": "7b641d1e3c39d66926aa77e928ad58ff087bd9b4f4dcd9961184e6541c914079",
+    "acestep/api/http/cancel.py": null,
     "acestep/api/http/separate.py": "53f3e32b48e6f2db4f5ba27aa21880c0fec48b962313aaebbc058657a61474d5",
     "acestep/api/http/lora_routes.py": "40b625cda8929f56650a513fe9d8c4a7a2904f3e3b383bd8832e98c7fbd0c414",
     "acestep/api/jobs/store.py": "95ac9a0297f6d22a8ae25ee411721d6d0a4e6e04810d02b9c21da3ec6a427444",

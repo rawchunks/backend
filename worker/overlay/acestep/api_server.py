@@ -411,6 +411,14 @@ def create_app() -> FastAPI:
         create_sample=create_sample,
     )
 
+    from acestep.api.http.cancel import register_cancel_route
+    register_cancel_route(
+        app=app,
+        verify_api_key=verify_api_key,
+        wrap_response=_wrap_response,
+        store=store,
+    )
+
     return app
 
 

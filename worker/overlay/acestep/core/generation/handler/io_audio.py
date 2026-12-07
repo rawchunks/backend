@@ -48,6 +48,71 @@ def resolve_job_audio_inputs(req: Any, store: Any = None) -> None:
                 setattr(req, attr, resolved)
 
 
+def resolve_latent_source(latent_ref: Optional[str], store: Any = None) -> Optional[torch.Tensor]:
+    """Load an optional cached latent tensor (.pt / .safetensors) for source_repaint_latents."""
+    if not latent_ref or not isinstance(latent_ref, str):
+        return None
+    resolved = resolve_audio_source(latent_ref, store=store)
+    if not resolved or not os.path.isfile(resolved):
+        return None
+    if resolved.endswith(".safetensors"):
+        from safetensors.torch import load_file
+        tensors = load_file(resolved)
+        return tensors.get("latents") or next(iter(tensors.values()), None)
+    loaded = torch.load(resolved, map_location="cpu", weights_only=True)
+    if isinstance(loaded, torch.Tensor):
+        return loaded
+    if isinstance(loaded, dict):
+        for key in ("latents", "src_latents", "pred_latents"):
+            if isinstance(loaded.get(key), torch.Tensor):
+                return loaded[key]
+    return None
+
+
+def write_audio_output(
+    out_path: str,
+    audio_np: np.ndarray,
+    sample_rate: int = 48000,
+    audio_format: str = "wav",
+) -> str:
+    """Write normalized stereo audio in wav (PCM_16), wav32 (IEEE float), flac (24-bit), mp3, or opus."""
+    fmt = (audio_format or "wav").strip().lower()
+    target = Path(out_path)
+    clipped = np.clip(audio_np.astype(np.float32, copy=False), -1.0, 1.0)
+    if fmt == "wav32":
+        dest = target.with_suffix(".wav")
+        sf.write(str(dest), clipped, sample_rate, subtype="FLOAT")
+        return str(dest)
+    if fmt == "flac":
+        dest = target.with_suffix(".flac")
+        sf.write(str(dest), clipped, sample_rate, format="FLAC", subtype="PCM_24")
+        return str(dest)
+    if fmt in ("mp3", "opus"):
+        dest = target.with_suffix(f".{fmt}")
+        try:
+            sf.write(str(dest), clipped, sample_rate, format=fmt.upper())
+            return str(dest)
+        except Exception:
+            import subprocess
+            tmp_wav = target.with_suffix(".enc.wav")
+            sf.write(str(tmp_wav), clipped, sample_rate, subtype="PCM_16")
+            codec = "libmp3lame" if fmt == "mp3" else "libopus"
+            bitrate = "320k" if fmt == "mp3" else "192k"
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(tmp_wav), "-codec:a", codec, "-b:a", bitrate, str(dest)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            finally:
+                tmp_wav.unlink(missing_ok=True)
+            return str(dest)
+    dest = target.with_suffix(".wav")
+    sf.write(str(dest), clipped, sample_rate, subtype="PCM_16")
+    return str(dest)
+
+
 def _read_audio_file(audio_file: str) -> Tuple[np.ndarray, int]:
     """Read an audio file, with torchaudio fallback for formats unsupported by soundfile.
 
