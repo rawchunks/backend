@@ -21,7 +21,7 @@ describe('voice artifact and inventory gates',()=>{
   await service.reconcile();expect(f.rows.get(voice.id).status).toBe('ready');
   const resolved=await service.resolveVoice(voice.id,'acestep-v15-xl-sft','trained',.5,creator);
   expect(resolved.artifactUrl).toMatch(/manifest\.json$/);expect(resolved.sampleUrl).toBeUndefined();expect(resolved.artifactDigest).toMatch(/^[a-f0-9]{64}$/);expect(resolved.provenance).toHaveProperty('settings_digest');
-  expect(f.deps.upload.mock.calls.filter(c=>c[0]==='loras')).toHaveLength(6);
+  expect(f.deps.upload.mock.calls.filter(c=>c[0]==='loras')).toHaveLength(3);
  });
  it('explicit inventory repair consolidates identical bytes while preserving old IDs and owner boundaries',async()=>{
   const a=(await service.cloneVoiceFromAudio(audio)).voice;

@@ -7,6 +7,7 @@ const service = vi.hoisted(() => ({ cloneVoiceFromSong: vi.fn(), cloneVoiceFromA
 vi.mock('../../broker/valkey.js', () => ({ subscribeVoice: vi.fn(async()=>async()=>{}) }));
 vi.mock('../../voice/service.js', () => ({ voiceService: service }));
 import { voiceRouter as voiceRoutes } from '../../voice/router.js';
+import { attachTestSessionHook } from '../support/session.js';
 let app: FastifyInstance;
 const boundary = 'rawchunks-voice-gate';
 const evm = `0x${'a'.repeat(40)}`;
@@ -22,7 +23,9 @@ beforeEach(async () => {
   service.cloneVoiceFromSong.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });
   service.cloneVoiceFromAudio.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });
   service.listVoices.mockResolvedValue([]);
-  app = Fastify({ logger: false }); await app.register(multipart, { limits: { fileSize: 64 } }); await app.register(voiceRoutes, { prefix: '/api/voices' }); await app.ready();
+  app = Fastify({ logger: false });
+  attachTestSessionHook(app);
+  await app.register(multipart, { limits: { fileSize: 64 } }); await app.register(voiceRoutes, { prefix: '/api/voices' }); await app.ready();
 });
 afterEach(async () => app.close());
 describe('voice clone header scope and request validation', () => {
@@ -44,13 +47,13 @@ describe('voice clone header scope and request validation', () => {
     const response = await app.inject({ method: 'POST', url: '/api/voices', headers: { 'x-session-user-address': evm }, payload: { songId: 'song', creator: evm } });
     expect(response.statusCode).toBe(202); expect(service.cloneVoiceFromSong).toHaveBeenCalledWith({ songId: 'song', creator: evm, name: undefined });
   });
-  it('requires the userAddress header before cloning a supplied song', async () => {
+  it('requires verified authentication before cloning a supplied song', async () => {
     const response = await app.inject({ method: 'POST', url: '/api/voices', payload: { songId: 'victim-song', creator: evm } });
-    expect(response.statusCode).toBe(400); expect(service.cloneVoiceFromSong).not.toHaveBeenCalled();
+    expect(response.statusCode).toBe(401); expect(service.cloneVoiceFromSong).not.toHaveBeenCalled();
   });
   it('requires connected creator before persisting uploaded cloned-voice data', async () => {
     const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: Buffer.concat([creator(evm), file('RIFF0000WAVEdata', 'voice.wav', 'audio/wav'), Buffer.from(`--${boundary}--\r\n`)]) });
-    expect(response.statusCode).toBe(400); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
+    expect(response.statusCode).toBe(401); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
   });
   it.each([{ songId: 7, creator: evm }, { songId: ['victim-song'], creator: evm }, { songId: 'song', creator: 7 }, { songId: ' ', creator: ' ' }, { songId: 'song', creator: 'not-a-wallet' }, { songId: 'song', creator: evm, name: { invalid: true } }])(
     'rejects malformed clone body %j before invoking expensive work', async (payload) => {
@@ -89,7 +92,7 @@ describe('audio payload integrity and multipart errors', () => {
     expect((await upload([creator(evm), file(Buffer.alloc(65), 'voice.wav', 'audio/wav')])).statusCode).toBe(413);
   });
   it('returns 400 for a multipart request missing its boundary', async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': 'multipart/form-data' }, payload: 'invalid' });
+    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': 'multipart/form-data', 'x-session-user-address': evm }, payload: 'invalid' });
     expect(response.statusCode).toBe(400);
   });
   it('does not expose storage/provider internals to clients', async () => {

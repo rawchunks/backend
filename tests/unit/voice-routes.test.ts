@@ -7,6 +7,7 @@ vi.mock('../../broker/valkey.js', () => ({ subscribeVoice: vi.fn(async()=>async(
 vi.mock('../../voice/service.js', () => ({ voiceService: service }));
 vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), readSong: vi.fn(async () => ({ song: { id: 'song-1', creator: `0x${'a'.repeat(40)}` } })) }));
 import { voiceRouter as voiceRoutes } from '../../voice/router.js';
+import { attachTestSessionHook } from '../support/session.js';
 let app: FastifyInstance;
 const boundary = 'rawchunks-voice-fixture';
 const filePart = (bytes: Buffer | string = 'RIFF0000WAVEdata', filename = 'voice.wav', mime = 'audio/wav') => Buffer.concat([
@@ -19,7 +20,7 @@ beforeEach(async () => {
   service.cloneVoiceFromSong.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });
   service.cloneVoiceFromAudio.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });
   service.listVoices.mockResolvedValue([{ id: 'voice-1' }]); service.getVoice.mockResolvedValue({ id: 'voice-1', creator: `0x${'a'.repeat(40)}` });
-  app = Fastify({ logger: false }); app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= new URL(request.url, 'http://localhost').searchParams.get('creator') ?? `0x${'a'.repeat(40)}`; }); await app.register(multipart, { limits: { fileSize: 64 } });
+  app = Fastify({ logger: false }); app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= new URL(request.url, 'http://localhost').searchParams.get('creator') ?? `0x${'a'.repeat(40)}`; }); attachTestSessionHook(app); await app.register(multipart, { limits: { fileSize: 64 } });
   await app.register(voiceRoutes, { prefix: '/api/voices' }); await app.register(voiceRoutes, { prefix: '/voices' }); await app.ready();
 });
 afterEach(async () => app.close());
