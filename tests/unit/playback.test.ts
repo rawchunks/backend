@@ -5,10 +5,14 @@ vi.mock('../../credits/auth.js', async original => ({ ...await original<any>(), 
 vi.mock('../../credits/store.js', async original => ({ ...await original<any>(), creditStore: wallets.creditStore }));
 const memory=vi.hoisted(()=>({data:new Map<string,string>(),ids:new Set<string>(),locks:new Map<string,Promise<any>>()}));
 vi.mock('../../broker/valkey.js',()=>({valkey:{get:async(k:string)=>memory.data.get(k)||null,set:async(k:string,v:string)=>{memory.data.set(k,v);return 'OK';},sadd:async(_:string,id:string)=>memory.ids.add(id),srem:async(_:string,id:string)=>memory.ids.delete(id),sscan:async()=>['0',[...memory.ids]]},getTaskContext:async(id:string)=>JSON.parse(memory.data.get(`rawchunks:context:${id}`)||'null'),withJobLock:async(id:string,run:any)=>{const p=(memory.locks.get(id)||Promise.resolve()).catch(()=>{}).then(()=>run(Object.assign(async()=>{},{save:async(k:string,v:any)=>memory.data.set(`rawchunks:context:${k}`,JSON.stringify(v))})));memory.locks.set(id,p);return p;}}));
-vi.mock('../../databases/songs.js', async original => ({ ...await original<any>(), getSongById: wallets.song, incrementSongPlay: wallets.incrementSongPlay }));
+vi.mock('../../databases/songs.js', async original => ({ ...await original<any>(), getSongById: wallets.song }));
+vi.mock('../../databases/social.js', async original => ({ ...await original<any>(), incrementSongPlay: wallets.incrementSongPlay }));
+vi.mock('../../databases/earnings/ledger.js', async original => ({ ...await original<any>(), recordSongEarning: vi.fn(async () => undefined) }));
 vi.mock('../../storage/r2.js', async original => ({ ...await original<any>(), waitForInFlightAudio: async () => {} }));
-import * as payment from '../../broker/payment.js';
-import { parseAddress } from '../../databases/users.js';
+import * as playback from '../../broker/playback.js';
+import { recoverPayments } from '../../broker/recovery.js';
+import { parseAddress } from '../../databases/address.js';
+const payment = { ...playback, recoverPayments };
 const evmListener = '0x1111111111111111111111111111111111111111';
 const evmCreator = '0x2222222222222222222222222222222222222222';
 const svmCreator = '7BBctXD2MmTAtJgo6zucZ8MNq11XRdv2hWdLKqy6SgES';

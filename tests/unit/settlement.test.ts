@@ -49,16 +49,10 @@ vi.mock('../../generation/service.js', () => ({
   service: {
     checkStatusAndFinalize: (...args: any[]) => mockCheckStatusAndFinalize(...args),
   },
-  generationService: {
-    checkStatusAndFinalize: (...args: any[]) => mockCheckStatusAndFinalize(...args),
-  },
 }));
 
 vi.mock('../../editing/service.js', () => ({
   service: {
-    finalizeEditResult: (...args: any[]) => mockFinalizeEditResult(...args),
-  },
-  editingService: {
     finalizeEditResult: (...args: any[]) => mockFinalizeEditResult(...args),
   },
 }));
@@ -77,10 +71,9 @@ import {
   settleTaskPayment,
   registerDirectorPayment,
   updateDirectorPayment,
-  recoverPayments,
-  priceSketches,
-  priceVideoDuration,
 } from '../../broker/payment.js';
+import { recoverPayments } from '../../broker/recovery.js';
+import { priceSketches, priceVideoDuration } from '../../broker/pricing.js';
 
 const EVM_USER = '0x1111111111111111111111111111111111111111';
 const EVM_TREASURY = '0x974A6e338a397e52E69A50dAEa131F7FDFED4332';

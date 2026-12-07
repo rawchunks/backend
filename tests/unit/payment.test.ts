@@ -3,9 +3,11 @@ import fastify from 'fastify';
 import {
   requireSessionPayment,
   installPaymentLifecycle,
+} from '../../broker/payment.js';
+import {
   parseComposeToken,
   extractSessionToken,
-} from '../../broker/payment.js';
+} from '../../broker/compose.js';
 
 function createMockJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
