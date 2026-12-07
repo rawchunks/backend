@@ -361,6 +361,82 @@ export async function analyzeHighlight(
   });
 }
 
+export interface ScoreSection {
+  id: string;
+  label: string;
+  startSec: number;
+  endSec: number;
+  energy: number;
+}
+
+export interface ScoreChord {
+  chord: string;
+  root: string;
+  quality: 'maj' | 'min' | '7' | 'm7' | 'maj7';
+  startSec: number;
+  endSec: number;
+  confidence: number;
+}
+
+export interface ScoreWord {
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface SongScore extends Rhythm {
+  sections: ScoreSection[];
+  chords: ScoreChord[];
+  words: ScoreWord[];
+}
+
+const CHROMA_ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'] as const;
+
+const CHORD_TEMPLATES: Array<{ quality: ScoreChord['quality']; suffix: string; intervals: number[] }> = [
+  { quality: 'maj', suffix: '', intervals: [0, 4, 7] },
+  { quality: 'min', suffix: 'm', intervals: [0, 3, 7] },
+  { quality: '7', suffix: '7', intervals: [0, 4, 7, 10] },
+  { quality: 'm7', suffix: 'm7', intervals: [0, 3, 7, 10] },
+  { quality: 'maj7', suffix: 'maj7', intervals: [0, 4, 7, 11] },
+];
+
+export function matchChromaToChord(chroma: number[]): { chord: string; root: string; quality: ScoreChord['quality']; confidence: number } | null {
+  if (!Array.isArray(chroma) || chroma.length !== 12) return null;
+  let norm = 0;
+  for (let i = 0; i < 12; i++) norm += chroma[i] * chroma[i];
+  if (norm <= 1e-9) return null;
+  const invNorm = 1 / Math.sqrt(norm);
+
+  let bestScore = -1;
+  let bestRoot = 'C';
+  let bestQuality: ScoreChord['quality'] = 'maj';
+  let bestSuffix = '';
+
+  for (let rootIdx = 0; rootIdx < 12; rootIdx++) {
+    for (const tpl of CHORD_TEMPLATES) {
+      let dot = 0;
+      for (const iv of tpl.intervals) {
+        dot += chroma[(rootIdx + iv) % 12] * invNorm;
+      }
+      // Small parsimony preference for triads unless 7th clearly adds energy
+      const score = dot / Math.sqrt(tpl.intervals.length) - (tpl.intervals.length > 3 ? 0.03 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestRoot = CHROMA_ROOTS[rootIdx];
+        bestQuality = tpl.quality;
+        bestSuffix = tpl.suffix;
+      }
+    }
+  }
+  if (bestScore < 0.35) return null;
+  return {
+    chord: `${bestRoot}${bestSuffix}`,
+    root: bestRoot,
+    quality: bestQuality,
+    confidence: round3(clamp(bestScore, 0, 1)),
+  };
+}
+
 /**
  * Snap a timestamp to the nearest bar boundary (within tolerance) or beat boundary.
  */
