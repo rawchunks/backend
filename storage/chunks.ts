@@ -153,3 +153,133 @@ export function clearChunkCache(): void {
   chunkCache.clear();
   chunkCacheBytes = 0;
 }
+
+export async function putChunk(
+  data: Buffer | Uint8Array,
+  options: {
+    contentType?: string;
+    expectedHash?: string;
+    bucket?: R2Bucket;
+  } = {},
+): Promise<ChunkRecord> {
+  const bucket = options.bucket ?? DEFAULT_CHUNK_BUCKET;
+  const contentType = options.contentType || 'application/octet-stream';
+  assertUploadInput(data, contentType);
+  if (data.byteLength > MAX_OBJECT_BYTES) {
+    throw Object.assign(new Error('Chunk exceeds maximum object size'), { statusCode: 413 });
+  }
+  const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const hash = blake3Hex(buf);
+  if (options.expectedHash !== undefined) {
+    const expected = normalizeBlake3Hex(options.expectedHash);
+    if (expected !== hash) {
+      throw Object.assign(new Error(`BLAKE3 digest mismatch: expected ${expected}, computed ${hash}`), { statusCode: 400 });
+    }
+  }
+  const key = chunkKey(hash);
+  const etag = formatChunkEtag(hash);
+  const url = getR2Url(bucket, key);
+
+  const cached = getCachedChunk(bucket, hash);
+  if (cached) {
+    return {
+      hash,
+      key,
+      size: cached.buffer.byteLength,
+      contentType: cached.contentType,
+      etag,
+      url,
+      deduplicated: true,
+    };
+  }
+
+  let existing: Awaited<ReturnType<typeof headR2Object>> = null;
+  try {
+    existing = await headR2Object(bucket, key);
+  } catch {
+    existing = null;
+  }
+  if (existing && existing.size === buf.byteLength) {
+    setCachedChunk(bucket, { buffer: buf, contentType, hash, etag });
+    return {
+      hash,
+      key,
+      size: existing.size,
+      contentType,
+      etag,
+      url,
+      deduplicated: true,
+    };
+  }
+
+  await putR2Object(bucket, key, buf, contentType, IMMUTABLE_CACHE_CONTROL);
+  setCachedChunk(bucket, { buffer: buf, contentType, hash, etag });
+  return {
+    hash,
+    key,
+    size: buf.byteLength,
+    contentType,
+    etag,
+    url,
+    deduplicated: false,
+  };
+}
+
+export async function headChunk(hash: string, bucket: R2Bucket = DEFAULT_CHUNK_BUCKET): Promise<ChunkMeta | null> {
+  const clean = normalizeBlake3Hex(hash);
+  const key = chunkKey(clean);
+  const etag = formatChunkEtag(clean);
+  const url = getR2Url(bucket, key);
+  const cached = getCachedChunk(bucket, clean);
+  if (cached) {
+    return {
+      hash: clean,
+      key,
+      size: cached.buffer.byteLength,
+      contentType: cached.contentType,
+      etag,
+      url,
+    };
+  }
+  const meta = await headR2Object(bucket, key);
+  if (!meta) return null;
+  return {
+    hash: clean,
+    key,
+    size: meta.size,
+    contentType: 'application/octet-stream',
+    etag,
+    url,
+  };
+}
+
+export async function checkChunks(
+  hashes: string[],
+  bucket: R2Bucket = DEFAULT_CHUNK_BUCKET,
+): Promise<{
+  existing: Record<string, { exists: boolean; size?: number; etag?: string; url?: string }>;
+  missing: string[];
+}> {
+  const unique = [...new Set(hashes.map((h) => normalizeBlake3Hex(h)))];
+  const existing: Record<string, { exists: boolean; size?: number; etag?: string; url?: string }> = {};
+  const missing: string[] = [];
+  const concurrency = 8;
+  for (let i = 0; i < unique.length; i += concurrency) {
+    const batch = unique.slice(i, i + concurrency);
+    const results = await Promise.all(
+      batch.map(async (hash) => {
+        const meta = await headChunk(hash, bucket);
+        return { hash, meta };
+      }),
+    );
+    for (const { hash, meta } of results) {
+      if (meta) {
+        existing[hash] = { exists: true, size: meta.size, etag: meta.etag, url: meta.url };
+      } else {
+        existing[hash] = { exists: false };
+        missing.push(hash);
+      }
+    }
+  }
+  return { existing, missing };
+}
