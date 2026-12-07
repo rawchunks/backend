@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import fastify from 'fastify';
-import { PRICING, priceSketches, priceVideoDuration } from '../../broker/payment.js';
-import { selectSketchTargets, selectRenderTargets, approveConcept } from '../../agents/director/agent.js';
-import { createIdleWip, restoredStage, type Plan, type Score, type Shot, type Wip } from '../../agents/director/state.js';
+import { PRICING, priceSketches, priceVideoDuration } from '../../broker/pricing.js';
+import { approveConcept } from '../../agents/director/concepts.js';
+import { selectRenderTargets, selectSketchTargets } from '../../agents/director/plan.js';
+import { createIdleWip, restoredStage } from '../../agents/director/state.js';
+import type { Plan, Score, Shot, Wip } from '../../agents/director/types.js';
 
 const mockGetWip = vi.fn();
 const mockSaveWip = vi.fn(async (w: Wip) => ({ ...w, rev: (w.rev || 0) + 1 }));
@@ -33,21 +35,22 @@ vi.mock('../../broker/valkey.js', () => ({
   valkeyWipsReader: {
     get: vi.fn(async () => null),
   },
-  WIP_TTL_SECONDS: 86400,
+  assertId: vi.fn(),
+  subscribeChannel: vi.fn(async () => async () => {}),
   getTaskContext: vi.fn(async () => null),
   withJobLock: vi.fn(async (_key: string, fn: any) => fn({ save: vi.fn() })),
 }));
 
-vi.mock('../../databases/users.js', async () => {
-  const actual = await vi.importActual<typeof import('../../databases/users.js')>('../../databases/users.js');
+vi.mock('../../databases/guard.js', async () => {
+  const actual = await vi.importActual<typeof import('../../databases/guard.js')>('../../databases/guard.js');
   return {
     ...actual,
     readSong: (...args: any[]) => mockReadSong(...args),
   };
 });
 
-vi.mock('../../storage/r2.js', async () => {
-  const actual = await vi.importActual<typeof import('../../storage/r2.js')>('../../storage/r2.js');
+vi.mock('../../storage/bucket.js', async () => {
+  const actual = await vi.importActual<typeof import('../../storage/bucket.js')>('../../storage/bucket.js');
   return {
     ...actual,
     deleteFromR2: (...args: any[]) => mockDeleteFromR2(...args),

@@ -1,13 +1,32 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { CreditStore } from './store.js';
-import { packs } from './paypal.js';
-import { getActiveNetworkSet, getFacilitatorChain } from '../broker/payment.js';
+import {
+  assertWalletForNetwork,
+  centsAndUsd,
+  createOperationLock,
+  fail,
+  loadOperation,
+  operationId,
+  packs,
+  upsertOperation,
+  type Operation,
+} from './packs.js';
+import { getActiveNetworkSet, getFacilitatorChain } from '../broker/chains.js';
 
 const BRIDGE_BASE_URL = 'https://bridge.thirdweb.com';
 const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const WEBHOOK_TOLERANCE_SECONDS = 300;
 
-const fail = (message: string, statusCode = 502) => Object.assign(new Error(message), { statusCode });
+export interface Reconciled {
+  operationId: string;
+  status: string;
+  captureId?: string;
+  thirdwebPaymentId?: string;
+  txHash?: string;
+  network?: string;
+  walletAddress?: string;
+  deliveredAtomics?: string;
+}
 
 function formatUnits(atomics: bigint, decimals = 6): string {
   const base = 10n ** BigInt(decimals);
@@ -24,29 +43,15 @@ function headerValue(raw: unknown): string | undefined {
   return undefined;
 }
 
-function assertWalletMatchesNetwork(network: string, walletAddress?: string): string {
-  const trimmed = walletAddress?.trim() ?? '';
-  if (!trimmed) throw fail('Missing receiver wallet address', 400);
-  if (network.startsWith('eip155:')) {
-    if (!/^0x[a-fA-F0-9]{40}$/.test(trimmed)) {
-      throw fail(`Invalid EVM wallet address for ${network}`, 400);
-    }
-    return trimmed;
-  }
-  if (network.startsWith('solana:')) {
-    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(trimmed)) {
-      throw fail(`Invalid Solana wallet address for ${network}`, 400);
-    }
-    return trimmed;
-  }
-  throw fail(`Unsupported network namespace: ${network}`, 400);
-}
-
 export class Thirdweb {
+  private readonly withOperationLock: <T>(id: string, fn: () => Promise<T>) => Promise<T>;
+
   constructor(
     public readonly store: CreditStore,
     private readonly transport: typeof fetch = fetch,
-  ) {}
+  ) {
+    this.withOperationLock = createOperationLock(store);
+  }
 
   private get clientId(): string {
     const id = process.env.THIRDWEB_CLIENT_ID?.trim();
@@ -54,14 +59,30 @@ export class Thirdweb {
     return id;
   }
 
-  async operation(id: string, owner?: string) {
-    return this.store.tx(async c => {
-      const row = (
-        await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND id=$2', [this.store.environment, id])
-      ).rows[0];
-      if (!row || (owner && row.owner !== owner)) throw fail('Unknown payment operation', 404);
-      return row;
-    });
+  operation(id: string, owner?: string): Promise<Operation> {
+    return loadOperation(this.store, id, owner);
+  }
+
+  private completedResult(op: Operation): Reconciled {
+    return {
+      operationId: op.id,
+      status: op.status,
+      ...(op.capture_id ? { captureId: op.capture_id } : {}),
+      ...(op.context?.thirdwebPaymentId ? { thirdwebPaymentId: op.context.thirdwebPaymentId } : {}),
+      ...(op.context?.destinationTxHash ? { txHash: op.context.destinationTxHash } : {}),
+      ...(op.context?.network ? { network: op.context.network } : {}),
+      ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
+      ...(op.context?.deliveredAtomics ? { deliveredAtomics: op.context.deliveredAtomics } : {}),
+    };
+  }
+
+  private async patchOperation(id: string, orderKey: string | null, patch: Record<string, unknown>): Promise<void> {
+    await this.store.tx((c) =>
+      c.query(
+        'UPDATE credit_operations SET order_id=coalesce(order_id,$3),context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2',
+        [this.store.environment, id, orderKey, JSON.stringify(patch)],
+      ),
+    );
   }
 
   private async bridgeGet(path: string, params: Record<string, string>): Promise<{ status: number; data: any }> {
@@ -132,70 +153,96 @@ export class Thirdweb {
     return total;
   }
 
-  async create(
-    owner: string,
-    packId: string,
-    key: string,
-    options: { kind?: string; network?: string; walletAddress?: string },
-  ) {
-    const pack = packs.find(p => p.id === packId);
-    if (!pack) throw fail('Unknown credit package', 400);
-    const network = options.network?.trim();
-    if (!network || !getActiveNetworkSet().has(network)) {
-      throw fail(`Network is not active in current mode: ${network ?? 'missing'}`, 409);
+  private async prepareOperation(params: {
+    owner: string;
+    kind: 'purchase' | 'license';
+    key: string;
+    network: string;
+    rawWallet?: string;
+    amountAtomics: string;
+    cents: number;
+    usd: string;
+    extraContext: Record<string, unknown>;
+    validateExisting: (existing: Operation, walletAddress: string) => void;
+  }) {
+    if (!params.network || !getActiveNetworkSet().has(params.network)) {
+      throw fail(`Network is not active in current mode: ${params.network || 'missing'}`, 409);
     }
-    const walletAddress = assertWalletMatchesNetwork(network, options.walletAddress);
-    const chain = await getFacilitatorChain(network);
+    const walletAddress = assertWalletForNetwork(params.network, params.rawWallet, {
+      missingMessage: 'Missing receiver wallet address',
+    });
+    const chain = await getFacilitatorChain(params.network);
     const chainId = chain.namespace === 'eip155' ? Number(chain.network.slice(7)) : undefined;
     const tokenAddress = chain.assetAddress;
     const decimals = chain.decimals || 6;
-    const cents = Math.round(Number(pack.usd) * 100);
-    const id = createHash('sha256').update(`${this.store.environment}:${owner}:${key}`).digest('hex').slice(0, 36);
-    const context = {
-      provider: 'thirdweb',
-      packId,
-      cents,
-      usd: pack.usd,
-      network,
-      ...(chainId !== undefined ? { chainId } : {}),
-      tokenAddress,
-      decimals,
-      walletAddress,
-      ...(options.kind ? { kind: options.kind } : {}),
-    };
-    await this.store.tx(async c => {
-      await c.query('INSERT INTO credit_accounts(environment,owner) VALUES($1,$2) ON CONFLICT DO NOTHING', [
-        this.store.environment,
-        owner,
-      ]);
-      await c.query(
-        "INSERT INTO credit_operations(environment,id,owner,kind,amount,context) VALUES($1,$2,$3,'purchase',$4,$5) ON CONFLICT DO NOTHING",
-        [this.store.environment, id, owner, pack.amountAtomics, JSON.stringify(context)],
-      );
+    const id = operationId(this.store.environment, params.owner, params.key, params.kind);
+    const existing = await upsertOperation(this.store, {
+      id,
+      owner: params.owner,
+      kind: params.kind,
+      amountAtomics: params.amountAtomics,
+      context: {
+        provider: 'thirdweb',
+        ...params.extraContext,
+        network: params.network,
+        ...(chainId !== undefined ? { chainId } : {}),
+        tokenAddress,
+        decimals,
+        walletAddress,
+        cents: params.cents,
+        usd: params.usd,
+      },
     });
-    const existing = await this.operation(id, owner);
-    if (
-      existing.kind !== 'purchase' ||
-      String(existing.amount) !== pack.amountAtomics ||
-      existing.context?.network !== network ||
-      String(existing.context?.walletAddress ?? '').toLowerCase() !== walletAddress.toLowerCase()
-    ) {
-      throw fail('Idempotency key reused for a different package', 409);
-    }
+    params.validateExisting(existing, walletAddress);
     if (existing.status === 'completed') {
       throw fail('Order has already been completed; start a new checkout', 409);
     }
     return {
       operationId: id,
       status: existing.status,
-      amountUsd: pack.usd,
-      amountToken: formatUnits(BigInt(pack.amountAtomics), decimals),
-      amountAtomics: pack.amountAtomics,
-      network,
+      amountUsd: params.usd,
+      amountToken: formatUnits(BigInt(params.amountAtomics), decimals),
+      amountAtomics: params.amountAtomics,
+      network: params.network,
       ...(chainId !== undefined ? { chainId } : {}),
       tokenAddress,
       receiverAddress: walletAddress,
     };
+  }
+
+  async create(
+    owner: string,
+    packId: string,
+    key: string,
+    options: { kind?: string; network?: string; walletAddress?: string },
+  ) {
+    const pack = packs.find((p) => p.id === packId);
+    if (!pack) throw fail('Unknown credit package', 400);
+    const network = options.network?.trim() ?? '';
+    return this.prepareOperation({
+      owner,
+      kind: 'purchase',
+      key,
+      network,
+      rawWallet: options.walletAddress,
+      amountAtomics: pack.amountAtomics,
+      cents: Math.round(Number(pack.usd) * 100),
+      usd: pack.usd,
+      extraContext: {
+        packId,
+        ...(options.kind ? { kind: options.kind } : {}),
+      },
+      validateExisting: (existing, walletAddress) => {
+        if (
+          existing.kind !== 'purchase' ||
+          String(existing.amount) !== pack.amountAtomics ||
+          existing.context?.network !== network ||
+          String(existing.context?.walletAddress ?? '').toLowerCase() !== walletAddress.toLowerCase()
+        ) {
+          throw fail('Idempotency key reused for a different package', 409);
+        }
+      },
+    });
   }
 
   async createLicense(
@@ -204,138 +251,74 @@ export class Thirdweb {
     key: string,
   ) {
     const network = input.network.trim();
-    if (!getActiveNetworkSet().has(network)) {
-      throw fail(`Network is not active in current mode: ${network}`, 409);
-    }
-    const walletAddress = assertWalletMatchesNetwork(network, input.walletAddress);
     const atomics = BigInt(input.amountAtomics);
     if (atomics <= 0n) throw fail('Invalid license price', 400);
-    const chain = await getFacilitatorChain(network);
-    const chainId = chain.namespace === 'eip155' ? Number(chain.network.slice(7)) : undefined;
-    const tokenAddress = chain.assetAddress;
-    const decimals = chain.decimals || 6;
-    const cents = Math.max(1, Math.round(Number(atomics) / 10000));
-    const usd = (cents / 100).toFixed(2);
-    const id = createHash('sha256')
-      .update(`${this.store.environment}:${owner}:license:${key}`)
-      .digest('hex')
-      .slice(0, 36);
-    const context = {
-      provider: 'thirdweb',
-      songId: input.songId,
-      chainSongId: input.chainSongId,
+    const { cents, usd } = centsAndUsd(atomics);
+    return this.prepareOperation({
+      owner,
+      kind: 'license',
+      key,
       network,
-      ...(chainId !== undefined ? { chainId } : {}),
-      tokenAddress,
-      decimals,
-      walletAddress,
+      rawWallet: input.walletAddress,
+      amountAtomics: input.amountAtomics,
       cents,
       usd,
-    };
-    await this.store.tx(async c => {
-      await c.query('INSERT INTO credit_accounts(environment,owner) VALUES($1,$2) ON CONFLICT DO NOTHING', [
-        this.store.environment,
-        owner,
-      ]);
-      await c.query(
-        "INSERT INTO credit_operations(environment,id,owner,kind,amount,context) VALUES($1,$2,$3,'license',$4,$5) ON CONFLICT DO NOTHING",
-        [this.store.environment, id, owner, input.amountAtomics, JSON.stringify(context)],
-      );
+      extraContext: {
+        songId: input.songId,
+        chainSongId: input.chainSongId,
+      },
+      validateExisting: (existing, walletAddress) => {
+        if (
+          existing.kind !== 'license' ||
+          String(existing.amount) !== input.amountAtomics ||
+          existing.context?.songId !== input.songId ||
+          existing.context?.network !== network ||
+          String(existing.context?.walletAddress ?? '').toLowerCase() !== walletAddress.toLowerCase()
+        ) {
+          throw fail('Idempotency key reused for a different license checkout', 409);
+        }
+      },
     });
-    const existing = await this.operation(id, owner);
-    if (
-      existing.kind !== 'license' ||
-      String(existing.amount) !== input.amountAtomics ||
-      existing.context?.songId !== input.songId ||
-      existing.context?.network !== network ||
-      String(existing.context?.walletAddress ?? '').toLowerCase() !== walletAddress.toLowerCase()
-    ) {
-      throw fail('Idempotency key reused for a different license checkout', 409);
-    }
-    if (existing.status === 'completed') {
-      throw fail('Order has already been completed; start a new checkout', 409);
-    }
-    return {
-      operationId: id,
-      status: existing.status,
-      amountUsd: usd,
-      amountToken: formatUnits(atomics, decimals),
-      amountAtomics: input.amountAtomics,
-      network,
-      ...(chainId !== undefined ? { chainId } : {}),
-      tokenAddress,
-      receiverAddress: walletAddress,
-    };
   }
 
   async confirm(
     owner: string,
     input: { operationId: string; onrampId?: string; transactionHash?: string; chainId?: number },
-  ) {
-    const op = await this.operation(input.operationId, owner);
-    if (op.status === 'completed') {
-      return {
-        operationId: op.id,
-        status: op.status,
-        ...(op.capture_id ? { captureId: op.capture_id } : {}),
-        ...(op.context?.thirdwebPaymentId ? { thirdwebPaymentId: op.context.thirdwebPaymentId } : {}),
-        ...(op.context?.deliveredAtomics ? { deliveredAtomics: op.context.deliveredAtomics } : {}),
-        ...(op.context?.destinationTxHash ? { txHash: op.context.destinationTxHash } : {}),
-        ...(op.context?.network ? { network: op.context.network } : {}),
-        ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
-      };
-    }
-    if (!input.onrampId && !input.transactionHash && !op.context?.onrampId && !op.context?.transactionHash) {
-      throw fail('Missing onrampId or transactionHash to confirm Thirdweb payment', 400);
-    }
-    if (
-      input.onrampId &&
-      typeof op.context?.onrampId === 'string' &&
-      op.context.onrampId &&
-      op.context.onrampId !== input.onrampId
-    ) {
-      throw fail('Onramp session mismatch for operation', 409);
-    }
-    const patch: Record<string, unknown> = {};
-    if (input.onrampId) patch.onrampId = input.onrampId;
-    if (input.transactionHash) patch.transactionHash = input.transactionHash;
-    if (input.chainId !== undefined) patch.originChainId = input.chainId;
-    const orderKey =
-      op.order_id ||
-      input.onrampId ||
-      (input.transactionHash ? `tw:${input.chainId ?? op.context?.chainId ?? 0}:${input.transactionHash.toLowerCase()}` : null);
-    await this.store.tx(c =>
-      c.query(
-        'UPDATE credit_operations SET order_id=coalesce(order_id,$3),context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2',
-        [this.store.environment, op.id, orderKey, JSON.stringify(patch)],
-      ),
-    );
-    return this.reconcile(op.id);
+  ): Promise<Reconciled> {
+    return this.withOperationLock(input.operationId, async () => {
+      const op = await this.operation(input.operationId, owner);
+      if (op.status === 'completed') return this.completedResult(op);
+      if (!input.onrampId && !input.transactionHash && !op.context?.onrampId && !op.context?.transactionHash) {
+        throw fail('Missing onrampId or transactionHash to confirm Thirdweb payment', 400);
+      }
+      if (
+        input.onrampId &&
+        typeof op.context?.onrampId === 'string' &&
+        op.context.onrampId &&
+        op.context.onrampId !== input.onrampId
+      ) {
+        throw fail('Onramp session mismatch for operation', 409);
+      }
+      const patch: Record<string, unknown> = {};
+      if (input.onrampId) patch.onrampId = input.onrampId;
+      if (input.transactionHash) patch.transactionHash = input.transactionHash;
+      if (input.chainId !== undefined) patch.originChainId = input.chainId;
+      const orderKey =
+        op.order_id ||
+        input.onrampId ||
+        (input.transactionHash ? `tw:${input.chainId ?? op.context?.chainId ?? 0}:${input.transactionHash.toLowerCase()}` : null);
+      await this.patchOperation(op.id, orderKey, patch);
+      return this.reconcileUnlocked(op.id);
+    });
   }
 
-  async reconcile(id: string): Promise<{
-    operationId: string;
-    status: string;
-    captureId?: string;
-    thirdwebPaymentId?: string;
-    txHash?: string;
-    network?: string;
-    walletAddress?: string;
-    deliveredAtomics?: string;
-  }> {
+  async reconcile(id: string): Promise<Reconciled> {
+    return this.withOperationLock(id, () => this.reconcileUnlocked(id));
+  }
+
+  private async reconcileUnlocked(id: string): Promise<Reconciled> {
     const op = await this.operation(id);
-    if (op.status === 'completed') {
-      return {
-        operationId: op.id,
-        status: op.status,
-        ...(op.capture_id ? { captureId: op.capture_id } : {}),
-        ...(op.context?.thirdwebPaymentId ? { thirdwebPaymentId: op.context.thirdwebPaymentId } : {}),
-        ...(op.context?.destinationTxHash ? { txHash: op.context.destinationTxHash } : {}),
-        ...(op.context?.network ? { network: op.context.network } : {}),
-        ...(op.context?.walletAddress ? { walletAddress: op.context.walletAddress } : {}),
-        ...(op.context?.deliveredAtomics ? { deliveredAtomics: op.context.deliveredAtomics } : {}),
-      };
-    }
+    if (op.status === 'completed') return this.completedResult(op);
 
     const expectedNetwork = typeof op.context?.network === 'string' ? op.context.network : '';
     if (!expectedNetwork || !getActiveNetworkSet().has(expectedNetwork)) {
@@ -518,7 +501,7 @@ export class Thirdweb {
       throw fail('Missing Thirdweb webhook transaction identifier', 400);
     }
 
-    await this.store.tx(c =>
+    await this.store.tx((c) =>
       c.query('INSERT INTO credit_events(environment,id,payload) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [
         this.store.environment,
         rawEventId,
@@ -532,60 +515,52 @@ export class Thirdweb {
         : undefined;
     if (!operationId || data.status !== 'COMPLETED') return;
 
-    const op = await this.operation(operationId).catch(() => null);
-    if (!op || op.status === 'completed') return;
+    await this.withOperationLock(operationId, async () => {
+      const op = await this.operation(operationId).catch(() => null);
+      if (!op || op.status === 'completed') return;
 
-    const expectedChainId = Number(op.context?.chainId);
-    const expectedToken = typeof op.context?.tokenAddress === 'string' ? op.context.tokenAddress.toLowerCase() : '';
-    const expectedReceiver = typeof op.context?.walletAddress === 'string' ? op.context.walletAddress.toLowerCase() : '';
+      const expectedChainId = Number(op.context?.chainId);
+      const expectedToken = typeof op.context?.tokenAddress === 'string' ? op.context.tokenAddress.toLowerCase() : '';
+      const expectedReceiver = typeof op.context?.walletAddress === 'string' ? op.context.walletAddress.toLowerCase() : '';
 
-    if (event.type === 'pay.onramp-transaction') {
-      const onrampId = String(data.id);
-      const tokenChainMatch = !Number.isFinite(expectedChainId) || Number(data.token?.chainId) === expectedChainId;
-      const tokenAddrMatch = String(data.token?.address ?? '').toLowerCase() === expectedToken;
-      const receiverMatch = String(data.receiver ?? '').toLowerCase() === expectedReceiver;
-      const patch: Record<string, unknown> = { onrampId };
-      if (tokenChainMatch && tokenAddrMatch && receiverMatch) {
-        if (typeof data.transactionHash === 'string' && data.transactionHash) {
-          patch.transactionHash = data.transactionHash;
-          patch.originChainId = Number(data.token?.chainId);
+      if (event.type === 'pay.onramp-transaction') {
+        const onrampId = String(data.id);
+        const tokenChainMatch = !Number.isFinite(expectedChainId) || Number(data.token?.chainId) === expectedChainId;
+        const tokenAddrMatch = String(data.token?.address ?? '').toLowerCase() === expectedToken;
+        const receiverMatch = String(data.receiver ?? '').toLowerCase() === expectedReceiver;
+        const patch: Record<string, unknown> = { onrampId };
+        if (tokenChainMatch && tokenAddrMatch && receiverMatch) {
+          if (typeof data.transactionHash === 'string' && data.transactionHash) {
+            patch.transactionHash = data.transactionHash;
+            patch.originChainId = Number(data.token?.chainId);
+          }
+          if (data.amount !== undefined && data.amount !== null) {
+            patch.webhookVerifiedAtomics = String(BigInt(data.amount));
+          }
         }
-        if (data.amount !== undefined && data.amount !== null) {
-          patch.webhookVerifiedAtomics = String(BigInt(data.amount));
+        await this.patchOperation(op.id, onrampId, patch);
+        if (tokenChainMatch && tokenAddrMatch && receiverMatch) {
+          await this.reconcileUnlocked(op.id);
         }
+        return;
       }
-      await this.store.tx(c =>
-        c.query(
-          'UPDATE credit_operations SET order_id=coalesce(order_id,$3),context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2',
-          [this.store.environment, op.id, onrampId, JSON.stringify(patch)],
-        ),
-      );
-      if (tokenChainMatch && tokenAddrMatch && receiverMatch) {
-        await this.reconcile(op.id);
-      }
-      return;
-    }
 
-    if (event.type === 'pay.onchain-transaction') {
-      const tokenChainMatch =
-        !Number.isFinite(expectedChainId) || Number(data.destinationToken?.chainId) === expectedChainId;
-      const tokenAddrMatch = String(data.destinationToken?.address ?? '').toLowerCase() === expectedToken;
-      const receiverMatch = String(data.receiver ?? '').toLowerCase() === expectedReceiver;
-      if (!tokenChainMatch || !tokenAddrMatch || !receiverMatch) return;
-      const originTx = Array.isArray(data.transactions) ? data.transactions[0] : undefined;
-      if (!originTx?.transactionHash || originTx?.chainId === undefined) return;
-      const patch = {
-        transactionHash: String(originTx.transactionHash),
-        originChainId: Number(originTx.chainId),
-      };
-      const orderKey = `tw:${originTx.chainId}:${String(originTx.transactionHash).toLowerCase()}`;
-      await this.store.tx(c =>
-        c.query(
-          'UPDATE credit_operations SET order_id=coalesce(order_id,$3),context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2',
-          [this.store.environment, op.id, orderKey, JSON.stringify(patch)],
-        ),
-      );
-      await this.reconcile(op.id);
-    }
+      if (event.type === 'pay.onchain-transaction') {
+        const tokenChainMatch =
+          !Number.isFinite(expectedChainId) || Number(data.destinationToken?.chainId) === expectedChainId;
+        const tokenAddrMatch = String(data.destinationToken?.address ?? '').toLowerCase() === expectedToken;
+        const receiverMatch = String(data.receiver ?? '').toLowerCase() === expectedReceiver;
+        if (!tokenChainMatch || !tokenAddrMatch || !receiverMatch) return;
+        const originTx = Array.isArray(data.transactions) ? data.transactions[0] : undefined;
+        if (!originTx?.transactionHash || originTx?.chainId === undefined) return;
+        const patch = {
+          transactionHash: String(originTx.transactionHash),
+          originChainId: Number(originTx.chainId),
+        };
+        const orderKey = `tw:${originTx.chainId}:${String(originTx.transactionHash).toLowerCase()}`;
+        await this.patchOperation(op.id, orderKey, patch);
+        await this.reconcileUnlocked(op.id);
+      }
+    });
   }
 }

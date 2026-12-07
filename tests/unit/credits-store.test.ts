@@ -1,6 +1,6 @@
 import { PGlite } from '@electric-sql/pglite';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { CreditStore, type CreditPool } from '../../credits/store.js';
+import { CreditStore, type Pool } from '../../credits/store.js';
 
 const owner = '0x1111111111111111111111111111111111111111';
 const other = '0x2222222222222222222222222222222222222222';
@@ -10,7 +10,7 @@ beforeEach(async () => {
   db = new PGlite();
   await db.waitReady;
   let previous = Promise.resolve();
-  const pool: CreditPool = {
+  const pool: Pool = {
     connect: async () => {
       const wait = previous;
       let release!: () => void;
@@ -93,12 +93,5 @@ describe('Welcome Promo Credits Store (Studio-only)', () => {
   it('isolates sandbox promo balances from live', async () => {
     await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
     expect((await new CreditStore(store.pool, 'live').balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('0');
-  });
-
-  it('reclaims legacy allocated promo credit_lots back into available during migrate()', async () => {
-    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    await db.query("UPDATE credit_lots SET available = 300000, allocated = 700000 WHERE owner = $1 AND id LIKE 'promo:%'", [owner]);
-    await store.migrate();
-    expect((await store.balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('1000000');
   });
 });

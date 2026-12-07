@@ -1,7 +1,7 @@
-import { Pool, neonConfig } from '@neondatabase/serverless';
+import { Pool as NeonPool, neonConfig } from '@neondatabase/serverless';
 import ws from 'ws';
 import { cacheDel, cacheGet, cacheSet, singleFlight } from '../databases/cache.js';
-import { getNetworkMode } from '../broker/payment.js';
+import { getNetworkMode } from '../broker/chains.js';
 
 const schema = `
 CREATE TABLE IF NOT EXISTS credit_accounts (environment text NOT NULL,owner text NOT NULL,available bigint NOT NULL DEFAULT 0 CHECK(available>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),PRIMARY KEY(environment,owner));
@@ -10,26 +10,31 @@ CREATE TABLE IF NOT EXISTS credit_postings (environment text NOT NULL,id text NO
 CREATE TABLE IF NOT EXISTS credit_operations (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,kind text NOT NULL,amount bigint NOT NULL,status text NOT NULL DEFAULT 'pending',order_id text,capture_id text,context jsonb NOT NULL DEFAULT '{}',created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),attempts integer NOT NULL DEFAULT 0,last_error text,PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),UNIQUE(environment,order_id));
 CREATE TABLE IF NOT EXISTS credit_lots (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,capture_id text NOT NULL,amount bigint NOT NULL CHECK(amount>0),available bigint NOT NULL DEFAULT 0 CHECK(available>=0),allocated bigint NOT NULL DEFAULT 0 CHECK(allocated>=0),reserved bigint NOT NULL DEFAULT 0 CHECK(reserved>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),refund_pending bigint NOT NULL DEFAULT 0 CHECK(refund_pending>=0),refunded bigint NOT NULL DEFAULT 0 CHECK(refunded>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),reversed bigint NOT NULL DEFAULT 0 CHECK(reversed>=0),disputed boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),CHECK(amount=available+allocated+reserved+spent+refund_pending+refunded+suspended+reversed));
 CREATE TABLE IF NOT EXISTS credit_hold_lots (environment text NOT NULL,hold_id text NOT NULL,lot_id text NOT NULL,remaining bigint NOT NULL CHECK(remaining>=0),PRIMARY KEY(environment,hold_id,lot_id));
-CREATE TABLE IF NOT EXISTS credit_creators (environment text NOT NULL,owner text NOT NULL,payable bigint NOT NULL DEFAULT 0 CHECK(payable>=0),paid bigint NOT NULL DEFAULT 0,PRIMARY KEY(environment,owner));
 CREATE TABLE IF NOT EXISTS credit_events (environment text NOT NULL,id text NOT NULL,payload jsonb NOT NULL,processed boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
-CREATE TABLE IF NOT EXISTS credit_outbox (environment text NOT NULL,id text NOT NULL,kind text NOT NULL,payload jsonb NOT NULL,status text NOT NULL DEFAULT 'pending',created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
 `;
 
 const fail = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode });
-const identifier = (value: string) => { if (!value || value.length > 128) throw fail('Invalid operation identifier', 400); };
-const positive = (value: bigint) => { if (value <= 0n || value > 999999999999999999n) throw fail('Invalid atomic amount', 400); };
+const identifier = (value: string) => {
+  if (!value || value.length > 128) throw fail('Invalid operation identifier', 400);
+};
+const positive = (value: bigint) => {
+  if (value <= 0n || value > 999999999999999999n) throw fail('Invalid atomic amount', 400);
+};
 
-export interface CreditConnection {
+export interface Connection {
   query(sql: string, values?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>;
   release(): void;
 }
-export interface CreditPool { connect(): Promise<CreditConnection>; end?(): Promise<void> }
-export type CreditLotSource = 'promo';
+export interface Pool {
+  connect(): Promise<Connection>;
+  end?(): Promise<void>;
+}
+export type Source = 'promo';
 export const PROMO_CAMPAIGN_ID = 'promo:welcome-100';
 export const PROMO_MAX_CLAIMS = 1000;
 export const PROMO_AMOUNT_ATOMICS = 1_000_000n;
 
-export interface CreditPromoStatus {
+export interface Promo {
   eligible: boolean;
   claimed: boolean;
   remaining: number;
@@ -41,12 +46,12 @@ export interface CreditPromoStatus {
   reason?: 'claimed' | 'identity_required' | 'exhausted';
 }
 
-export interface CreditBalanceSnapshot {
+export interface Balance {
   availableAtomics: string;
   reservedAtomics: string;
   spentAtomics: string;
   suspendedAtomics: string;
-  promo: CreditPromoStatus;
+  promo: Promo;
 }
 
 const SNAPSHOT_L2_TTL_SEC = 120;
@@ -55,7 +60,7 @@ const PROMO_COUNT_L2_TTL_SEC = 60;
 const PROMO_COUNT_L1_TTL_MS = 15_000;
 
 export class CreditStore {
-  constructor(public readonly pool: CreditPool, public readonly environment: 'sandbox' | 'live') { }
+  constructor(public readonly pool: Pool, public readonly environment: 'sandbox' | 'live') {}
 
   private promoCountKey(): string {
     return `cr:promo:${this.environment}`;
@@ -71,7 +76,7 @@ export class CreditStore {
     await cacheDel(...keys);
   }
 
-  async tx<T>(run: (connection: CreditConnection) => Promise<T>): Promise<T> {
+  async tx<T>(run: (connection: Connection) => Promise<T>): Promise<T> {
     const connection = await this.pool.connect();
     try {
       await connection.query('BEGIN');
@@ -87,53 +92,55 @@ export class CreditStore {
   }
 
   async migrate(): Promise<void> {
-    await this.tx(async c => {
-      for (const statement of schema.split(';').filter(part => part.trim())) {
+    await this.tx(async (c) => {
+      for (const statement of schema.split(';').filter((part) => part.trim())) {
         await c.query(statement);
       }
       await c.query('ALTER TABLE credit_holds ADD COLUMN IF NOT EXISTS owner text');
       await c.query("ALTER TABLE credit_holds ADD COLUMN IF NOT EXISTS credit_source text NOT NULL DEFAULT 'card'");
       await c.query("ALTER TABLE credit_holds ALTER COLUMN session_id SET DEFAULT 'pool'");
-      // Direct Credits use this column as a source marker; reservations no longer belong to credit_sessions.
       await c.query('ALTER TABLE credit_holds DROP CONSTRAINT IF EXISTS credit_holds_environment_session_id_fkey');
-
-      const hasSessions = (await c.query("SELECT to_regclass('public.credit_sessions') AS reg")).rows[0]?.reg;
-      if (hasSessions) {
-        await c.query('UPDATE credit_holds h SET owner = s.owner FROM credit_sessions s WHERE h.owner IS NULL AND s.environment = h.environment AND s.id = h.session_id');
-        await c.query('UPDATE credit_sessions SET remaining = 0, closed = true WHERE NOT closed');
-      }
-      const hasSessionLots = (await c.query("SELECT to_regclass('public.credit_session_lots') AS reg")).rows[0]?.reg;
-      if (hasSessionLots) {
-        await c.query('UPDATE credit_session_lots SET remaining = 0 WHERE remaining > 0');
-      }
-      await c.query("UPDATE credit_lots SET available = available + allocated, allocated = 0 WHERE allocated > 0 AND id LIKE 'promo:%'");
-      await c.query("UPDATE credit_accounts a SET available = COALESCE((SELECT SUM(l.available) FROM credit_lots l WHERE l.environment = a.environment AND l.owner = a.owner AND l.id LIKE 'promo:%' AND NOT l.disputed), 0)");
     });
   }
 
-  private async account(c: CreditConnection, owner: string) {
-    await c.query('INSERT INTO credit_accounts(environment,owner) VALUES($1,$2) ON CONFLICT DO NOTHING', [this.environment, owner]);
-    return (await c.query('SELECT * FROM credit_accounts WHERE environment=$1 AND owner=$2 FOR UPDATE', [this.environment, owner])).rows[0];
+  private async account(c: Connection, owner: string) {
+    await c.query('INSERT INTO credit_accounts(environment,owner) VALUES($1,$2) ON CONFLICT DO NOTHING', [
+      this.environment,
+      owner,
+    ]);
+    return (
+      await c.query('SELECT * FROM credit_accounts WHERE environment=$1 AND owner=$2 FOR UPDATE', [
+        this.environment,
+        owner,
+      ])
+    ).rows[0];
   }
 
-  private async posting(c: CreditConnection, owner: string, id: string, amount: bigint, kind: string) {
+  private async posting(c: Connection, owner: string, id: string, amount: bigint, kind: string) {
     const result = await c.query(
       'INSERT INTO credit_postings(environment,id,owner,amount,kind) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',
       [this.environment, id, owner, String(amount), kind],
     );
     if (result.rows.length) return true;
-    const previous = (await c.query('SELECT * FROM credit_postings WHERE environment=$1 AND id=$2', [this.environment, id])).rows[0];
+    const previous = (
+      await c.query('SELECT * FROM credit_postings WHERE environment=$1 AND id=$2', [this.environment, id])
+    ).rows[0];
     if (previous.owner !== owner || String(previous.amount) !== String(amount) || previous.kind !== kind) {
       throw fail('Operation replay mismatch');
     }
     return false;
   }
 
-  private async getPromoRemaining(c: CreditConnection): Promise<number> {
+  private async getPromoRemaining(c: Connection): Promise<number> {
     const key = this.promoCountKey();
     const hit = await cacheGet<number>(key, PROMO_COUNT_L1_TTL_MS);
     if (hit !== undefined) return hit;
-    const countRow = (await c.query('SELECT count(*)::int AS count FROM credit_lots WHERE environment=$1 AND id LIKE $2', [this.environment, `${PROMO_CAMPAIGN_ID}:%`])).rows[0];
+    const countRow = (
+      await c.query('SELECT count(*)::int AS count FROM credit_lots WHERE environment=$1 AND id LIKE $2', [
+        this.environment,
+        `${PROMO_CAMPAIGN_ID}:%`,
+      ])
+    ).rows[0];
     const remaining = Math.max(0, PROMO_MAX_CLAIMS - Number(countRow?.count ?? 0));
     await cacheSet(key, remaining, PROMO_COUNT_L2_TTL_SEC, PROMO_COUNT_L1_TTL_MS);
     return remaining;
@@ -153,7 +160,7 @@ export class CreditStore {
     });
   }
 
-  async publicPromoStatus(): Promise<CreditPromoStatus> {
+  async publicPromoStatus(): Promise<Promo> {
     const remaining = await this.publicPromoRemaining();
     return {
       eligible: remaining > 0,
@@ -168,19 +175,32 @@ export class CreditStore {
     };
   }
 
-  private async promoStatus(c: CreditConnection, owner: string, identityHash?: string | null): Promise<CreditPromoStatus> {
+  private async promoStatus(c: Connection, owner: string, identityHash?: string | null): Promise<Promo> {
     const remaining = await this.getPromoRemaining(c);
     const maxClaims = PROMO_MAX_CLAIMS;
     const lotId = `${PROMO_CAMPAIGN_ID}:${owner}`;
     const claimedRow = identityHash
-      ? (await c.query('SELECT id FROM credit_lots WHERE environment=$1 AND (id=$2 OR capture_id=$3) LIMIT 1', [this.environment, lotId, `${PROMO_CAMPAIGN_ID}:${identityHash}`])).rows[0]
-      : (await c.query('SELECT id FROM credit_lots WHERE environment=$1 AND id=$2 LIMIT 1', [this.environment, lotId])).rows[0];
+      ? (
+          await c.query('SELECT id FROM credit_lots WHERE environment=$1 AND (id=$2 OR capture_id=$3) LIMIT 1', [
+            this.environment,
+            lotId,
+            `${PROMO_CAMPAIGN_ID}:${identityHash}`,
+          ])
+        ).rows[0]
+      : (
+          await c.query('SELECT id FROM credit_lots WHERE environment=$1 AND id=$2 LIMIT 1', [
+            this.environment,
+            lotId,
+          ])
+        ).rows[0];
     const claimed = Boolean(claimedRow);
     const amountAtomics = String(PROMO_AMOUNT_ATOMICS);
-    const totals = (await c.query(
-      "SELECT coalesce(sum(available+allocated),0)::text AS available,coalesce(sum(reserved),0)::text AS reserved,coalesce(sum(spent),0)::text AS spent FROM credit_lots WHERE environment=$1 AND owner=$2 AND id LIKE 'promo:%' AND NOT disputed",
-      [this.environment, owner],
-    )).rows[0];
+    const totals = (
+      await c.query(
+        "SELECT coalesce(sum(available),0)::text AS available,coalesce(sum(reserved),0)::text AS reserved,coalesce(sum(spent),0)::text AS spent FROM credit_lots WHERE environment=$1 AND owner=$2 AND id LIKE 'promo:%' AND NOT disputed",
+        [this.environment, owner],
+      )
+    ).rows[0];
     const balances = {
       availableAtomics: totals?.available ?? '0',
       reservedAtomics: totals?.reserved ?? '0',
@@ -191,7 +211,7 @@ export class CreditStore {
     return { eligible: true, claimed: false, remaining, maxClaims, amountAtomics, ...balances };
   }
 
-  private async balanceInConnection(c: CreditConnection, owner: string, identityHash?: string | null): Promise<CreditBalanceSnapshot> {
+  private async balanceInConnection(c: Connection, owner: string, identityHash?: string | null): Promise<Balance> {
     const promo = await this.promoStatus(c, owner, identityHash);
     return {
       availableAtomics: '0',
@@ -202,40 +222,52 @@ export class CreditStore {
     };
   }
 
-  async balance(owner: string, identityHash?: string | null): Promise<CreditBalanceSnapshot> {
+  async balance(owner: string, identityHash?: string | null): Promise<Balance> {
     const key = this.ownerSnapKey(owner);
-    const hit = await cacheGet<CreditBalanceSnapshot>(key, SNAPSHOT_L1_TTL_MS);
-    if (hit) {
-      return hit;
-    }
+    const hit = await cacheGet<Balance>(key, SNAPSHOT_L1_TTL_MS);
+    if (hit) return hit;
     return singleFlight(`sf:${key}`, async () => {
-      const balance = await this.tx(c => this.balanceInConnection(c, owner, identityHash));
+      const balance = await this.tx((c) => this.balanceInConnection(c, owner, identityHash));
       await cacheSet(key, balance, SNAPSHOT_L2_TTL_SEC, SNAPSHOT_L1_TTL_MS);
       return balance;
     });
   }
 
-  async claimPromo(owner: string, identityHash: string | null | undefined, key: string): Promise<CreditBalanceSnapshot> {
+  async claimPromo(owner: string, identityHash: string | null | undefined, key: string): Promise<Balance> {
     identifier(key);
     if (!identityHash) throw fail('A verified email or social account is required to claim Campaign Credits', 403);
-    const balance = await this.tx(async c => {
+    const balance = await this.tx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock($1)', [20261000]);
       await this.account(c, owner);
       const lotId = `${PROMO_CAMPAIGN_ID}:${owner}`;
       const captureId = `${PROMO_CAMPAIGN_ID}:${identityHash}`;
-      const existing = (await c.query('SELECT * FROM credit_lots WHERE environment=$1 AND (id=$2 OR capture_id=$3) LIMIT 1', [this.environment, lotId, captureId])).rows[0];
+      const existing = (
+        await c.query('SELECT * FROM credit_lots WHERE environment=$1 AND (id=$2 OR capture_id=$3) LIMIT 1', [
+          this.environment,
+          lotId,
+          captureId,
+        ])
+      ).rows[0];
       if (existing) throw fail('Campaign Credits already claimed', 409);
-      const countRow = (await c.query('SELECT count(*)::int AS count FROM credit_lots WHERE environment=$1 AND id LIKE $2', [this.environment, `${PROMO_CAMPAIGN_ID}:%`])).rows[0];
-      if (Number(countRow?.count ?? 0) >= PROMO_MAX_CLAIMS) throw fail('Campaign Credits exhausted (first 1,000 users reached)', 409);
+      const countRow = (
+        await c.query('SELECT count(*)::int AS count FROM credit_lots WHERE environment=$1 AND id LIKE $2', [
+          this.environment,
+          `${PROMO_CAMPAIGN_ID}:%`,
+        ])
+      ).rows[0];
+      if (Number(countRow?.count ?? 0) >= PROMO_MAX_CLAIMS) {
+        throw fail('Campaign Credits exhausted (first 1,000 users reached)', 409);
+      }
       if (await this.posting(c, owner, `capture:${captureId}`, PROMO_AMOUNT_ATOMICS, 'promo')) {
         await c.query(
           'INSERT INTO credit_lots(environment,id,owner,capture_id,amount,available) VALUES($1,$2,$3,$4,$5,$5)',
           [this.environment, lotId, owner, captureId, String(PROMO_AMOUNT_ATOMICS)],
         );
-        await c.query(
-          'UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2',
-          [this.environment, owner, String(PROMO_AMOUNT_ATOMICS)],
-        );
+        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
+          this.environment,
+          owner,
+          String(PROMO_AMOUNT_ATOMICS),
+        ]);
       } else {
         throw fail('Campaign Credits already claimed', 409);
       }
@@ -245,7 +277,7 @@ export class CreditStore {
     return balance;
   }
 
-  async reserve(owner: string, source: CreditLotSource, id: string, maximum: bigint, resource: string, creator?: string) {
+  async reserve(owner: string, source: Source, id: string, maximum: bigint, resource: string, creator?: string) {
     positive(maximum);
     identifier(id);
     if (source !== 'promo') {
@@ -254,9 +286,11 @@ export class CreditStore {
     if (creator) {
       throw fail("Promo credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!", 402);
     }
-    const hold = await this.tx(async c => {
+    const hold = await this.tx(async (c) => {
       await this.account(c, owner);
-      const existing = (await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id])).rows[0];
+      const existing = (
+        await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id])
+      ).rows[0];
       if (existing) {
         if (
           existing.owner !== owner ||
@@ -272,7 +306,10 @@ export class CreditStore {
             throw fail('Operation reservation replay mismatch');
           }
           await c.query('DELETE FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2', [this.environment, id]);
-          await c.query('DELETE FROM credit_postings WHERE environment=$1 AND id=$2', [this.environment, `release:${id}`]);
+          await c.query('DELETE FROM credit_postings WHERE environment=$1 AND id=$2', [
+            this.environment,
+            `release:${id}`,
+          ]);
           await c.query('DELETE FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id]);
         } else {
           return { ...existing, created: false };
@@ -289,7 +326,7 @@ export class CreditStore {
       const holdRow = (
         await c.query(
           'INSERT INTO credit_holds(environment,id,session_id,owner,credit_source,maximum,resource,creator) VALUES($1,$2,$3,$4,$3,$5,$6,$7) RETURNING *',
-          [this.environment, id, source, owner, String(maximum), resource, creator || null],
+          [this.environment, id, source, owner, String(maximum), resource, null],
         )
       ).rows[0];
 
@@ -297,8 +334,14 @@ export class CreditStore {
       for (const lot of lots) {
         const take = BigInt(lot.available) < remaining ? BigInt(lot.available) : remaining;
         if (!take) break;
-        await c.query('UPDATE credit_lots SET available=available-$3,reserved=reserved+$3 WHERE environment=$1 AND id=$2', [this.environment, lot.id, String(take)]);
-        await c.query('INSERT INTO credit_hold_lots(environment,hold_id,lot_id,remaining) VALUES($1,$2,$3,$4)', [this.environment, id, lot.id, String(take)]);
+        await c.query(
+          'UPDATE credit_lots SET available=available-$3,reserved=reserved+$3 WHERE environment=$1 AND id=$2',
+          [this.environment, lot.id, String(take)],
+        );
+        await c.query(
+          'INSERT INTO credit_hold_lots(environment,hold_id,lot_id,remaining) VALUES($1,$2,$3,$4)',
+          [this.environment, id, lot.id, String(take)],
+        );
         remaining -= take;
       }
 
@@ -306,73 +349,106 @@ export class CreditStore {
         throw fail('Insufficient available Welcome Credits', 402);
       }
 
-      await c.query('UPDATE credit_accounts SET available=available-$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(maximum)]);
+      await c.query('UPDATE credit_accounts SET available=available-$3 WHERE environment=$1 AND owner=$2', [
+        this.environment,
+        owner,
+        String(maximum),
+      ]);
       return { ...holdRow, created: true };
     });
     await this.invalidateOwner(owner);
     return hold;
   }
 
-  private async hold(c: CreditConnection, owner: string, id: string) {
+  private async hold(c: Connection, owner: string, id: string) {
     await this.account(c, owner);
-    const hold = (await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [this.environment, id, owner])).rows[0];
+    const hold = (
+      await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
+        this.environment,
+        id,
+        owner,
+      ])
+    ).rows[0];
     if (!hold) throw fail('Unknown operation reservation', 404);
     return hold;
   }
 
-  async commit(owner: string, id: string, amount: bigint, usageMillis?: number) {
+  async commit(owner: string, id: string, amount: bigint) {
     if (amount < 0n) throw fail('Invalid charge', 400);
-    const result = await this.tx(async c => {
+    const result = await this.tx(async (c) => {
       const hold = await this.hold(c, owner, id);
       const previous = BigInt(hold.charged);
-      if (hold.closed && usageMillis !== undefined && usageMillis > (hold.context?.acceptedMs || 0)) throw fail('Playback has already closed');
-      const acceptedMs = Math.max(hold.context?.acceptedMs || 0, usageMillis || 0);
-      if (usageMillis !== undefined && !hold.closed) await c.query(
-        "UPDATE credit_holds SET context=jsonb_set(context,'{acceptedMs}',to_jsonb($3::bigint)) WHERE environment=$1 AND id=$2",
-        [this.environment, id, acceptedMs],
-      );
-      if (amount <= previous) return { billedWei: String(previous), deltaWei: '0', acceptedMs };
+      if (amount <= previous) return { billedWei: String(previous), deltaWei: '0' };
       if (hold.closed || amount > BigInt(hold.maximum)) throw fail('Charge exceeds reservation');
       const delta = amount - previous;
-      if (!(await this.posting(c, owner, `charge:${id}:${amount}`, delta, 'service-charge'))) throw fail('Charge posting mismatch');
-      const lots = (await c.query('SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 ORDER BY lot_id FOR UPDATE', [this.environment, id])).rows;
+      if (!(await this.posting(c, owner, `charge:${id}:${amount}`, delta, 'service-charge'))) {
+        throw fail('Charge posting mismatch');
+      }
+      const lots = (
+        await c.query(
+          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 ORDER BY lot_id FOR UPDATE',
+          [this.environment, id],
+        )
+      ).rows;
       let remaining = delta;
       for (const lot of lots) {
         const take = BigInt(lot.remaining) < remaining ? BigInt(lot.remaining) : remaining;
         if (!take) break;
-        await c.query('UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2', [this.environment, lot.lot_id, String(take)]);
-        await c.query('UPDATE credit_hold_lots SET remaining=remaining-$4 WHERE environment=$1 AND hold_id=$2 AND lot_id=$3', [this.environment, id, lot.lot_id, String(take)]);
+        await c.query(
+          'UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2',
+          [this.environment, lot.lot_id, String(take)],
+        );
+        await c.query(
+          'UPDATE credit_hold_lots SET remaining=remaining-$4 WHERE environment=$1 AND hold_id=$2 AND lot_id=$3',
+          [this.environment, id, lot.lot_id, String(take)],
+        );
         remaining -= take;
       }
       if (remaining > 0n) throw fail('Charge attribution missing');
-      await c.query('UPDATE credit_accounts SET spent=spent+$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(delta)]);
-      await c.query('UPDATE credit_holds SET charged=$3 WHERE environment=$1 AND id=$2', [this.environment, id, String(amount)]);
-      if (hold.creator) {
-        const share = amount * 80n / 100n - previous * 80n / 100n;
-        await c.query(
-          'INSERT INTO credit_creators(environment,owner,payable) VALUES($1,$2,$3) ON CONFLICT(environment,owner) DO UPDATE SET payable=credit_creators.payable+excluded.payable',
-          [this.environment, hold.creator, String(share)],
-        );
-      }
-      return { billedWei: String(amount), deltaWei: String(delta), acceptedMs };
+      await c.query('UPDATE credit_accounts SET spent=spent+$3 WHERE environment=$1 AND owner=$2', [
+        this.environment,
+        owner,
+        String(delta),
+      ]);
+      await c.query('UPDATE credit_holds SET charged=$3 WHERE environment=$1 AND id=$2', [
+        this.environment,
+        id,
+        String(amount),
+      ]);
+      return { billedWei: String(amount), deltaWei: String(delta) };
     });
     await this.invalidateOwner(owner);
     return result;
   }
 
   async release(owner: string, id: string) {
-    await this.tx(async c => {
+    await this.tx(async (c) => {
       const hold = await this.hold(c, owner, id);
       if (hold.closed) return;
       const amount = BigInt(hold.maximum) - BigInt(hold.charged);
       if (!(await this.posting(c, owner, `release:${id}`, amount, 'service-release'))) return;
-      const lots = (await c.query('SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 FOR UPDATE', [this.environment, id])).rows;
+      const lots = (
+        await c.query(
+          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 FOR UPDATE',
+          [this.environment, id],
+        )
+      ).rows;
       for (const lot of lots) {
-        await c.query('UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2', [this.environment, lot.lot_id, String(lot.remaining)]);
+        await c.query(
+          'UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2',
+          [this.environment, lot.lot_id, String(lot.remaining)],
+        );
       }
-      await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [this.environment, id]);
+      await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [
+        this.environment,
+        id,
+      ]);
       if (amount > 0n) {
-        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [this.environment, owner, String(amount)]);
+        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
+          this.environment,
+          owner,
+          String(amount),
+        ]);
       }
       await c.query('UPDATE credit_holds SET closed=true WHERE environment=$1 AND id=$2', [this.environment, id]);
     });
@@ -380,9 +456,15 @@ export class CreditStore {
   }
 
   async completeOperation(owner: string, id: string, captureId: string, contextPatch?: Record<string, unknown>) {
-    await this.tx(async c => {
+    await this.tx(async (c) => {
       await this.account(c, owner);
-      const op = (await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [this.environment, id, owner])).rows[0];
+      const op = (
+        await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
+          this.environment,
+          id,
+          owner,
+        ])
+      ).rows[0];
       if (!op) throw fail('Unknown payment operation', 404);
       if (op.status === 'completed') {
         if (op.capture_id !== captureId) throw fail('Capture replay mismatch');
@@ -407,6 +489,6 @@ export function creditStore(): CreditStore {
   const url = process.env.CREDITS_DATABASE_URL || process.env.USER_DATABASE_URL;
   if (!url) throw new Error('Credits database unavailable');
   neonConfig.webSocketConstructor = ws;
-  store = new CreditStore(new Pool({ connectionString: url, max: 8 }) as CreditPool, environment);
+  store = new CreditStore(new NeonPool({ connectionString: url, max: 8 }) as Pool, environment);
   return store;
 }

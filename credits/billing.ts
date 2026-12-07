@@ -2,8 +2,14 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { authenticate } from './auth.js';
-import { creditStore, type CreditLotSource } from './store.js';
-import { getActiveNetworkSet, type SessionPaymentConfig, type SessionPaymentOptions, type SessionPaymentResolver } from '../broker/payment.js';
+import { PayPal } from './paypal.js';
+import { creditStore, type CreditStore, type Source } from './store.js';
+import { Thirdweb } from './thirdweb.js';
+import { getActiveNetworkSet, type NetworkMode } from '../broker/chains.js';
+import { clampFinalAmountWei } from '../broker/compose.js';
+import type { Config, Options, Resolver } from '../broker/pricing.js';
+import { pollTaskTerminalState } from '../broker/tasks.js';
+import { getTaskContext, registerTaskContextHook } from '../broker/valkey.js';
 
 interface Billing {
   owner: string;
@@ -12,6 +18,7 @@ interface Billing {
   userAddress?: string;
   action?: string;
 }
+
 const context = new AsyncLocalStorage<Billing>();
 
 export async function bindCreditTask(taskId: string, worker: any, req?: FastifyRequest) {
@@ -41,8 +48,8 @@ export async function bindCreditTask(taskId: string, worker: any, req?: FastifyR
 export async function admitCredits(
   req: FastifyRequest,
   reply: FastifyReply,
-  resolver: SessionPaymentConfig | SessionPaymentResolver,
-  options?: SessionPaymentOptions,
+  resolver: Config | Resolver | null,
+  options?: Options,
 ) {
   if (process.env.CREDITS_ENABLED !== 'true') {
     throw Object.assign(new Error('Welcome Credits unavailable'), { statusCode: 503 });
@@ -61,7 +68,7 @@ export async function admitCredits(
   if (requestedNetwork && !getActiveNetworkSet().has(requestedNetwork)) {
     throw Object.assign(new Error('Network is not active in current mode'), { statusCode: 402 });
   }
-  const source: CreditLotSource = 'promo';
+  const source: Source = 'promo';
   const identity = await authenticate(req);
   const store = creditStore();
 
@@ -110,26 +117,13 @@ export async function admitCredits(
   reply.header('x-credit-charged-atomics', config.amountWei);
 }
 
-export function deferCreditSettlement(req: FastifyRequest): void {
-  if ((req as any).creditBilling) {
-    (req as any).creditDeferred = true;
-  }
-}
-
 async function settleCreditHold(billing: Billing, finalAmountWei?: string): Promise<void> {
   const store = creditStore();
   const row = await store.tx(async (c) =>
     (await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [store.environment, billing.hold])).rows[0],
   );
   if (!row || row.closed) return;
-  const maxAtomics = BigInt(row.maximum);
-  const targetAtomics =
-    finalAmountWei !== undefined
-      ? (() => {
-          const parsed = BigInt(finalAmountWei);
-          return parsed < 0n ? 0n : parsed > maxAtomics ? maxAtomics : parsed;
-        })()
-      : maxAtomics;
+  const targetAtomics = clampFinalAmountWei(String(row.maximum), finalAmountWei);
   if (targetAtomics > 0n) {
     await store.commit(billing.owner, billing.hold, targetAtomics);
   }
@@ -188,6 +182,10 @@ export async function settleCreditHoldByTaskId(
 }
 
 export function installCreditBilling(app: FastifyInstance) {
+  const unregister = registerTaskContextHook((taskId, ctx) => bindCreditTask(taskId, ctx));
+  app.addHook('onClose', async () => {
+    unregister();
+  });
   app.addHook('onRoute', (route) => {
     const original = route.handler;
     route.handler = function (req, reply) {
@@ -230,37 +228,25 @@ export async function recoverCreditServices() {
       if (Date.now() - new Date(hold.created_at).getTime() > 15 * 60000) await store.release(hold.owner, hold.id);
       continue;
     }
-    if (hold.context.kind === 'voice' && hold.context.taskId) {
-      const { voiceService } = await import('../voice/service.js');
-      const voice = await voiceService.getVoice(hold.context.taskId).catch(() => null);
-      if (voice?.status === 'saved' || voice?.status === 'ready') {
+    if ((hold.context.kind === 'voice' || hold.context.kind === 'check') && hold.context.taskId) {
+      const terminal = await pollTaskTerminalState(
+        { kind: hold.context.kind, taskId: hold.context.taskId },
+        { missingOnError: true },
+      );
+      if (terminal === 'ready') {
         await store.commit(hold.owner, hold.id, BigInt(hold.maximum));
         await store.release(hold.owner, hold.id);
-      } else if (!voice || voice.status === 'error') {
+      } else if (terminal === 'error') {
         await store.release(hold.owner, hold.id);
       }
       continue;
     }
-    if (hold.context.kind === 'check' && hold.context.taskId) {
-      const { checksService } = await import('../checks/service.js');
-      const check = await checksService.reconcileCheck(hold.context.taskId).catch(() => null);
-      if (check?.status === 'ready') {
-        await store.commit(hold.owner, hold.id, BigInt(hold.maximum));
-        await store.release(hold.owner, hold.id);
-      } else if (!check || check.status === 'error') {
-        await store.release(hold.owner, hold.id);
-      }
-      continue;
-    }
-    const { getTaskContext } = await import('../broker/valkey.js');
     let task = await getTaskContext<any>(hold.context.taskId);
     if (!task?.result && task) {
       if (task.kind === 'generate') {
-        const { generationService } = await import('../generation/service.js');
-        await generationService.checkStatusAndFinalize(hold.context.taskId, task.songId);
+        await pollTaskTerminalState({ kind: 'generate', taskId: hold.context.taskId, songId: task.songId });
       } else if (task.kind === 'edit') {
-        const { editingService } = await import('../editing/service.js');
-        await editingService.finalizeEditResult({ ...task.params, taskId: hold.context.taskId });
+        await pollTaskTerminalState({ kind: 'edit', taskId: hold.context.taskId, params: task.params ?? {} });
       }
       task = await getTaskContext<any>(task.workerTaskId || hold.context.taskId);
     }
@@ -270,8 +256,51 @@ export async function recoverCreditServices() {
     } else if (task?.result?.status === 'error') {
       await store.release(hold.owner, hold.id);
     } else if (!task && Date.now() - new Date(hold.created_at).getTime() > 20 * 60_000) {
-      // Valkey task state already expired without finalizing; release stale hold so recovery never deadlocks
       await store.release(hold.owner, hold.id);
     }
   }
+}
+
+export function startCreditRecovery(app: FastifyInstance, credits: CreditStore, mode: NetworkMode): void {
+  const provider = mode === 'mainnet' ? new Thirdweb(credits) : new PayPal(credits);
+  let recovering = false;
+  const recover = async () => {
+    if (recovering) return;
+    recovering = true;
+    try {
+      const pending = await credits.tx((c) =>
+        c.query(
+          "SELECT id FROM credit_operations WHERE environment=$1 AND kind='purchase' AND status='pending' AND created_at>now()-interval '3 days' ORDER BY updated_at ASC, created_at ASC LIMIT 20",
+          [credits.environment],
+        ),
+      );
+      for (const row of pending.rows) {
+        try {
+          await provider.reconcile(row.id);
+        } catch {
+          app.log.warn({ operationId: row.id }, 'Payment reconciliation will retry');
+        } finally {
+          await credits
+            .tx((c) =>
+              c.query(
+                "UPDATE credit_operations SET updated_at=now() WHERE environment=$1 AND id=$2 AND status='pending'",
+                [credits.environment, row.id],
+              ),
+            )
+            .catch(() => {});
+        }
+      }
+      await recoverCreditServices();
+    } catch {
+      app.log.error('Credit recovery unavailable');
+    } finally {
+      recovering = false;
+    }
+  };
+  const timer = setInterval(() => void recover(), 30_000);
+  timer.unref();
+  app.addHook('onClose', async () => {
+    clearInterval(timer);
+    await credits.pool.end?.();
+  });
 }

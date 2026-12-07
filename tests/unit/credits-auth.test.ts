@@ -1,7 +1,9 @@
 import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createWalletAuthenticator, resolveCreditOwner } from '../../credits/auth.js';
-import { createSessionToken } from '../../blog/session.js';
+import { clearSessionCookies, createSessionToken, SESSION_COOKIE } from '../../auth/token.js';
+import { hydrateVerifiedSession } from '../../auth/session.js';
+import { readUser } from '../../databases/guard.js';
 
 const admin = '0x1111111111111111111111111111111111111111';
 const smart = '0xabcdefabcdefabcdefabcdefabcdefabcdefabcd';
@@ -109,6 +111,73 @@ describe('Credits wallet ownership', () => {
       headers: { 'x-session-user-address': stranger },
     });
     expect(unsignedRes.statusCode).toBe(401);
+    await app.close();
+  });
+
+  it('prefers matching x-session-token and matching dual rc_session cookies over a stale cookie from another wallet', async () => {
+    process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
+    const app = Fastify();
+    app.addHook('preHandler', hydrateVerifiedSession);
+    app.get('/protected', async (req) => ({ user: readUser(req) }));
+    app.post('/logout', async (req, reply) => {
+      clearSessionCookies(req, reply);
+      return { ok: true };
+    });
+
+    const staleToken = createSessionToken({ evmAddress: stranger, svmAddress: '' });
+    const activeToken = createSessionToken({ evmAddress: smart, svmAddress: svm });
+
+    // 1. Explicit x-session-token for Account B beats stale rc_session cookie from Account A
+    const headerWins = await app.inject({
+      method: 'GET',
+      url: '/protected',
+      headers: {
+        cookie: `${SESSION_COOKIE}=${staleToken}`,
+        'x-session-token': activeToken,
+        'x-session-user-address': smart,
+      },
+    });
+    expect(headerWins.statusCode).toBe(200);
+    expect(headerWins.json()).toEqual({ user: smart });
+
+    // 2. Dual rc_session cookies (host-only localhost + domain .rawchunks.space) pick the matching wallet
+    const dualCookie = await app.inject({
+      method: 'GET',
+      url: '/protected',
+      headers: {
+        cookie: `${SESSION_COOKIE}=${activeToken}; ${SESSION_COOKIE}=${staleToken}`,
+        'x-session-user-address': smart,
+      },
+    });
+    expect(dualCookie.statusCode).toBe(200);
+    expect(dualCookie.json()).toEqual({ user: smart });
+
+    // 3. Spoofed x-session-user-address with ONLY another account's cookie still fails closed with 403
+    const spoofed = await app.inject({
+      method: 'GET',
+      url: '/protected',
+      headers: {
+        cookie: `${SESSION_COOKIE}=${staleToken}`,
+        'x-session-user-address': smart,
+      },
+    });
+    expect(spoofed.statusCode).toBe(403);
+
+    // 4. Logout on production domain clears BOTH host-only and Domain=.rawchunks.space cookie scopes
+    const logoutRes = await app.inject({
+      method: 'POST',
+      url: '/logout',
+      headers: {
+        host: 'api.rawchunks.space',
+        origin: 'https://app.rawchunks.space',
+      },
+    });
+    expect(logoutRes.statusCode).toBe(200);
+    const setCookies = logoutRes.headers['set-cookie'];
+    const cookieList = Array.isArray(setCookies) ? setCookies : [String(setCookies ?? '')];
+    expect(cookieList.some((c) => c.startsWith(`${SESSION_COOKIE}=;`) && c.includes('Domain=.rawchunks.space'))).toBe(true);
+    expect(cookieList.some((c) => c.startsWith(`${SESSION_COOKIE}=;`) && !c.includes('Domain=.rawchunks.space'))).toBe(true);
+
     await app.close();
   });
 });

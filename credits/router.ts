@@ -1,14 +1,36 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { authenticate, resolveCreditOwner } from './auth.js';
-import { creditStore } from './store.js';
-import { PayPal, packs } from './paypal.js';
+import { packs, type Operation } from './packs.js';
+import { PayPal } from './paypal.js';
+import { creditStore, type CreditStore } from './store.js';
 import { Thirdweb } from './thirdweb.js';
-import { getNetworkMode, type NetworkMode } from '../broker/payment.js';
+import { getNetworkMode, type NetworkMode } from '../broker/chains.js';
 import { valkeyCache } from '../broker/valkey.js';
 
 const id = z.string().min(1).max(128);
 const amount = z.string().regex(/^[1-9][0-9]{0,17}$/);
+
+const createOrderSchema = z.object({
+  packId: z.enum(['usd-10', 'usd-25', 'usd-100']),
+  checkout: z.object({ kind: z.string().optional() }).passthrough().optional(),
+  network: id.optional(),
+  walletAddress: id.optional(),
+});
+
+const captureOrderSchema = z.object({
+  operationId: id.optional(),
+  orderId: id,
+  card: z
+    .object({
+      number: z.string().min(12).max(24),
+      expiry: z.string().min(4).max(10),
+      securityCode: z.string().min(3).max(4),
+      name: z.string().max(128).optional(),
+    })
+    .optional(),
+});
+
 const PROMO_SUBNET_WINDOW_SEC = 24 * 60 * 60;
 const PROMO_SUBNET_MAX_CLAIMS = 3;
 const PROMO_SUBNET_FALLBACK_MAX_KEYS = 2048;
@@ -17,7 +39,7 @@ const promoSubnetClaims = new Map<string, number[]>();
 function clientSubnetKey(req: { ip?: string }): string {
   const raw = (req.ip || 'unknown').trim().replace(/^::ffff:/i, '');
   const ipv4 = raw.split('.');
-  if (ipv4.length === 4 && ipv4.every(part => /^\d+$/.test(part))) {
+  if (ipv4.length === 4 && ipv4.every((part) => /^\d+$/.test(part))) {
     return `${ipv4[0]}.${ipv4[1]}.${ipv4[2]}.0/24`;
   }
   if (raw.includes(':')) {
@@ -39,7 +61,7 @@ async function checkPromoSubnetLimit(subnet: string): Promise<void> {
     if (err?.statusCode === 429) throw err;
   }
   const now = Date.now();
-  const active = (promoSubnetClaims.get(subnet) ?? []).filter(ts => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
+  const active = (promoSubnetClaims.get(subnet) ?? []).filter((ts) => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
   if (active.length >= PROMO_SUBNET_MAX_CLAIMS) {
     throw Object.assign(new Error('Too many campaign claims from this network. Please try again later.'), { statusCode: 429 });
   }
@@ -55,7 +77,7 @@ async function recordPromoSubnetClaim(subnet: string): Promise<void> {
     // Process-local bounded backup when Valkey is unreachable in unit tests
   }
   const now = Date.now();
-  const active = (promoSubnetClaims.get(subnet) ?? []).filter(ts => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
+  const active = (promoSubnetClaims.get(subnet) ?? []).filter((ts) => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
   if (!promoSubnetClaims.has(subnet) && promoSubnetClaims.size >= PROMO_SUBNET_FALLBACK_MAX_KEYS) {
     const oldest = promoSubnetClaims.keys().next().value;
     if (oldest !== undefined) promoSubnetClaims.delete(oldest);
@@ -76,7 +98,31 @@ function assertRailMode(expected: NetworkMode): void {
   }
 }
 
-export const creditsRouter: FastifyPluginAsync = async app => {
+function publicMeta(store: CreditStore) {
+  return {
+    packs,
+    ...(getNetworkMode() === 'testnet' ? { paypalClientId: process.env.PAYPAL_CLIENT_ID } : {}),
+    environment: store.environment,
+  };
+}
+
+function projectOperation(op: Operation, rail: 'mainnet' | 'testnet') {
+  return {
+    id: op.id,
+    status: op.status,
+    amountAtomics: String(op.amount),
+    deliveredAtomics: op.context?.deliveredAtomics ?? null,
+    orderId: op.order_id,
+    kind: op.kind,
+    network: op.context?.network ?? null,
+    walletAddress: op.context?.walletAddress ?? null,
+    txHash: rail === 'mainnet' ? (op.context?.destinationTxHash ?? null) : (op.context?.txHash ?? null),
+    coinflowPaymentId: rail === 'testnet' ? (op.context?.coinflowPaymentId ?? null) : null,
+    thirdwebPaymentId: rail === 'mainnet' ? (op.context?.thirdwebPaymentId ?? null) : null,
+  };
+}
+
+export const creditsRouter: FastifyPluginAsync = async (app) => {
   let cachedEnv: 'sandbox' | 'live' | undefined;
   let cachedPaypal: PayPal | undefined;
   let cachedThirdweb: Thirdweb | undefined;
@@ -94,56 +140,31 @@ export const creditsRouter: FastifyPluginAsync = async app => {
   app.get('/credits/promo', async () => {
     const { store } = providers();
     const promo = await store.publicPromoStatus();
-    return {
-      promo,
-      packs,
-      ...(getNetworkMode() === 'testnet' ? { paypalClientId: process.env.PAYPAL_CLIENT_ID } : {}),
-      environment: store.environment,
-    };
+    return { promo, ...publicMeta(store) };
   });
 
-  app.get('/credits/balance', async req => {
+  app.get('/credits/balance', async (req) => {
     const { store } = providers();
     const identity = await resolveCreditOwner(req);
     const bal = await store.balance(identity.owner);
-    return {
-      userAddress: identity.userAddress,
-      ...bal,
-      packs,
-      ...(getNetworkMode() === 'testnet' ? { paypalClientId: process.env.PAYPAL_CLIENT_ID } : {}),
-      environment: store.environment,
-    };
+    return { userAddress: identity.userAddress, ...bal, ...publicMeta(store) };
   });
 
-  app.post('/credits/promo/claim', async req => {
+  app.post('/credits/promo/claim', async (req) => {
     const { store } = providers();
     const identity = await authenticate(req);
     const subnet = clientSubnetKey(req);
     await checkPromoSubnetLimit(subnet);
     const bal = await store.claimPromo(identity.owner, identity.promoIdentityHash, key(req.headers));
     await recordPromoSubnetClaim(subnet);
-    return {
-      userAddress: identity.userAddress,
-      ...bal,
-      packs,
-      ...(getNetworkMode() === 'testnet' ? { paypalClientId: process.env.PAYPAL_CLIENT_ID } : {}),
-      environment: store.environment,
-    };
+    return { userAddress: identity.userAddress, ...bal, ...publicMeta(store) };
   });
 
-  app.post('/credits/paypal/create-order', async req => {
+  app.post('/credits/paypal/create-order', async (req) => {
     assertRailMode('testnet');
     const { paypal } = providers();
     const identity = await resolveCreditOwner(req);
-    const input = body(
-      z.object({
-        packId: z.enum(['usd-10', 'usd-25', 'usd-100']),
-        checkout: z.object({ kind: z.string().optional() }).passthrough().optional(),
-        network: id.optional(),
-        walletAddress: id.optional(),
-      }),
-      req.body,
-    );
+    const input = body(createOrderSchema, req.body);
     const headerNetwork = typeof req.headers['x-network-id'] === 'string' ? req.headers['x-network-id'].trim() : undefined;
     return paypal.create(identity.owner, input.packId, key(req.headers), {
       kind: input.checkout?.kind,
@@ -152,41 +173,21 @@ export const creditsRouter: FastifyPluginAsync = async app => {
     });
   });
 
-  app.post('/credits/paypal/capture-order', async req => {
+  const handlePaypalCapture = async (req: FastifyRequest) => {
     assertRailMode('testnet');
     const { paypal } = providers();
     const identity = await resolveCreditOwner(req);
-    const input = body(
-      z.object({
-        operationId: id.optional(),
-        orderId: id,
-        card: z
-          .object({
-            number: z.string().min(12).max(24),
-            expiry: z.string().min(4).max(10),
-            securityCode: z.string().min(3).max(4),
-            name: z.string().max(128).optional(),
-          })
-          .optional(),
-      }),
-      req.body,
-    );
+    const input = body(captureOrderSchema, req.body);
     return paypal.capture(identity.owner, input.operationId, input.orderId, input.card);
-  });
+  };
 
-  app.post('/credits/thirdweb/create-order', async req => {
+  app.post('/credits/paypal/capture-order', handlePaypalCapture);
+
+  app.post('/credits/thirdweb/create-order', async (req) => {
     assertRailMode('mainnet');
     const { thirdweb } = providers();
     const identity = await resolveCreditOwner(req);
-    const input = body(
-      z.object({
-        packId: z.enum(['usd-10', 'usd-25', 'usd-100']),
-        checkout: z.object({ kind: z.string().optional() }).passthrough().optional(),
-        network: id.optional(),
-        walletAddress: id.optional(),
-      }),
-      req.body,
-    );
+    const input = body(createOrderSchema, req.body);
     const headerNetwork = typeof req.headers['x-network-id'] === 'string' ? req.headers['x-network-id'].trim() : undefined;
     return thirdweb.create(identity.owner, input.packId, key(req.headers), {
       kind: input.checkout?.kind,
@@ -195,7 +196,7 @@ export const creditsRouter: FastifyPluginAsync = async app => {
     });
   });
 
-  app.post('/credits/thirdweb/confirm-order', async req => {
+  app.post('/credits/thirdweb/confirm-order', async (req) => {
     assertRailMode('mainnet');
     const { thirdweb } = providers();
     const identity = await resolveCreditOwner(req);
@@ -211,7 +212,7 @@ export const creditsRouter: FastifyPluginAsync = async app => {
     return thirdweb.confirm(identity.owner, input);
   });
 
-  app.post('/credits/license/create-order', async req => {
+  app.post('/credits/license/create-order', async (req) => {
     const { paypal, thirdweb } = providers();
     const identity = await resolveCreditOwner(req);
     const input = body(
@@ -230,29 +231,9 @@ export const creditsRouter: FastifyPluginAsync = async app => {
     return paypal.createLicense(identity.owner, input, key(req.headers));
   });
 
-  app.post('/credits/license/capture-order', async req => {
-    assertRailMode('testnet');
-    const { paypal } = providers();
-    const identity = await resolveCreditOwner(req);
-    const input = body(
-      z.object({
-        operationId: id.optional(),
-        orderId: id,
-        card: z
-          .object({
-            number: z.string().min(12).max(24),
-            expiry: z.string().min(4).max(10),
-            securityCode: z.string().min(3).max(4),
-            name: z.string().max(128).optional(),
-          })
-          .optional(),
-      }),
-      req.body,
-    );
-    return paypal.capture(identity.owner, input.operationId, input.orderId, input.card);
-  });
+  app.post('/credits/license/capture-order', handlePaypalCapture);
 
-  app.get('/credits/operations/:id', async req => {
+  app.get('/credits/operations/:id', async (req) => {
     const { paypal, thirdweb } = providers();
     const identity = await resolveCreditOwner(req);
     const input = body(z.object({ id }), req.params);
@@ -262,55 +243,26 @@ export const creditsRouter: FastifyPluginAsync = async app => {
         await thirdweb.reconcile(op.id).catch(() => null);
         op = await thirdweb.operation(input.id, identity.owner);
       }
-      return {
-        id: op.id,
-        status: op.status,
-        amountAtomics: String(op.amount),
-        deliveredAtomics: op.context?.deliveredAtomics ?? null,
-        orderId: op.order_id,
-        kind: op.kind,
-        network: op.context?.network ?? null,
-        walletAddress: op.context?.walletAddress ?? null,
-        txHash: op.context?.destinationTxHash ?? null,
-        coinflowPaymentId: null,
-        thirdwebPaymentId: op.context?.thirdwebPaymentId ?? null,
-      };
+      return projectOperation(op, 'mainnet');
     }
     let op = await paypal.operation(input.id, identity.owner);
     if (op.status === 'pending' && op.order_id) {
       await paypal.reconcile(op.id).catch(() => null);
       op = await paypal.operation(input.id, identity.owner);
     }
-    return {
-      id: op.id,
-      status: op.status,
-      amountAtomics: String(op.amount),
-      deliveredAtomics: op.context?.deliveredAtomics ?? null,
-      orderId: op.order_id,
-      kind: op.kind,
-      network: op.context?.network ?? null,
-      walletAddress: op.context?.walletAddress ?? null,
-      txHash: op.context?.txHash ?? null,
-      coinflowPaymentId: op.context?.coinflowPaymentId ?? null,
-      thirdwebPaymentId: null,
-    };
+    return projectOperation(op, 'testnet');
   });
 
-  app.post('/credits/paypal/webhook', async req => {
+  const handlePaypalWebhook = async (req: { headers: Record<string, unknown>; body: unknown }) => {
     assertRailMode('testnet');
     const { paypal } = providers();
     await paypal.webhook(req.headers, req.body);
     return { received: true };
-  });
+  };
+  app.post('/credits/paypal/webhook', handlePaypalWebhook);
+  app.post('/payments/paypal/webhook', handlePaypalWebhook);
 
-  app.post('/payments/paypal/webhook', async req => {
-    assertRailMode('testnet');
-    const { paypal } = providers();
-    await paypal.webhook(req.headers, req.body);
-    return { received: true };
-  });
-
-  await app.register(async rawScope => {
+  await app.register(async (rawScope) => {
     rawScope.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, raw, done) => {
       done(null, raw);
     });

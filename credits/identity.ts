@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createPublicClient, http, isAddress, parseAbi, type Address } from 'viem';
 import { cached } from '../databases/cache.js';
-import { getFacilitatorChains } from '../broker/payment.js';
+import { getFacilitatorChains } from '../broker/chains.js';
 
 const { findSwigPda, findSwigSystemAddressPdaRaw } = createRequire(import.meta.url)('@swig-wallet/kit') as typeof import('@swig-wallet/kit');
 const abi = parseAbi(['function getAddress(address admin, bytes data) view returns (address)']);
