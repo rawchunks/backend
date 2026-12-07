@@ -104,14 +104,25 @@ RUN git init /opt/flux3 && \
     git -C /opt/flux3 checkout --detach FETCH_HEAD && \
     uv pip install --system --break-system-packages --no-build-isolation --no-deps /opt/flux3
 
+COPY config.py /app/config.py
+COPY schemas.py /app/schemas.py
+COPY storage.py /app/storage.py
+COPY media.py /app/media.py
+COPY msr.py /app/msr.py
+COPY upscale.py /app/upscale.py
 COPY flux.py /app/flux.py
 COPY runner.py /app/runner.py
+COPY fleet.py /app/fleet.py
+COPY engine.py /app/engine.py
+COPY stream.py /app/stream.py
+COPY render.py /app/render.py
+COPY images.py /app/images.py
 COPY server.py /app/server.py
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-# Build-time smoke check across PyTorch, cuDNN, NATTEN, transformers, ltx-kernels NVFP4, flux3 core, GCS DirectPath gRPC, flux.py, runner.py, and server.py
-RUN python3 -c "import importlib.metadata as m, shutil, google_crc32c, torch, torchvision, torchaudio, natten, accelerate, transformers, ltx_core, ltx_pipelines, ltx_kernels, flux3; from ltx_kernels import nvfp4; from flux3 import dit, text_encoder, autoencoder, pipeline, sampling, bbox, checkpoint; from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient; from google.cloud.storage.asyncio.async_multi_range_downloader import AsyncMultiRangeDownloader; from google.cloud.storage.asyncio.async_appendable_object_writer import AsyncAppendableObjectWriter; import flux, runner, server; assert shutil.which('gcc'), 'Missing gcc'; assert torch.__version__ == '2.13.0+cu130', f'Wrong torch: {torch.__version__}'; cudnn_v = m.version('nvidia-cudnn-cu13'); assert cudnn_v == '9.24.0.43', f'Wrong cudnn: {cudnn_v}'; natten_v = m.version('natten'); assert natten_v == '0.21.7+torch2130cu130', f'Wrong natten: {natten_v}'; tv = tuple(int(p) for p in transformers.__version__.split('.')[:2]); assert (5, 8) <= tv < (5, 15), f'Wrong transformers: {transformers.__version__}'; print('BUILD SMOKE OK:', torch.__version__, cudnn_v, natten_v, transformers.__version__, flux3.__file__)"
+# Build-time smoke check across PyTorch, cuDNN, NATTEN, transformers, ltx-kernels NVFP4, flux3 core, GCS DirectPath gRPC, and all 14 video modules
+RUN python3 -c "import importlib.metadata as m, shutil, google_crc32c, torch, torchvision, torchaudio, natten, accelerate, transformers, ltx_core, ltx_pipelines, ltx_kernels, flux3; from ltx_kernels import nvfp4; from flux3 import dit, text_encoder, autoencoder, pipeline, sampling, bbox, checkpoint; from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient; from google.cloud.storage.asyncio.async_multi_range_downloader import AsyncMultiRangeDownloader; from google.cloud.storage.asyncio.async_appendable_object_writer import AsyncAppendableObjectWriter; import config, schemas, storage, media, msr, upscale, flux, runner, fleet, engine, stream, render, images, server; assert shutil.which('gcc'), 'Missing gcc'; assert torch.__version__ == '2.13.0+cu130', f'Wrong torch: {torch.__version__}'; cudnn_v = m.version('nvidia-cudnn-cu13'); assert cudnn_v == '9.24.0.43', f'Wrong cudnn: {cudnn_v}'; natten_v = m.version('natten'); assert natten_v == '0.21.7+torch2130cu130', f'Wrong natten: {natten_v}'; tv = tuple(int(p) for p in transformers.__version__.split('.')[:2]); assert (5, 8) <= tv < (5, 15), f'Wrong transformers: {transformers.__version__}'; print('BUILD SMOKE OK:', torch.__version__, cudnn_v, natten_v, transformers.__version__, flux3.__file__)"
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]

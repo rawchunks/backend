@@ -1,0 +1,132 @@
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class Job(BaseModel):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    song_id: str | None = Field(default=None, max_length=160)
+
+
+class RefGuide(BaseModel):
+    ref_id: str | None = Field(default=None, max_length=64)
+    image_url: str | None = None
+    image_b64: str | None = None
+    role: Literal["character", "world", "style", "prop"] | None = None
+    strength: float = Field(0.65, ge=0.1, le=1.0)
+
+
+class Shot(BaseModel):
+    prompt: str | None = Field(default=None, max_length=6000)
+    prompt_embed_id: str | None = None
+    prompt_embeds_b64: str | None = None
+    num_frames: int = Field(121, ge=49, le=361)
+    seed: int | None = None
+    sampler: Literal["euler_ancestral", "ge_euler", "res_2s"] | None = None
+    num_steps: int | None = Field(default=None, ge=6, le=32)
+    hq_dev: bool = False
+    lip_sync: bool = False
+    carry_frames: int = Field(17, ge=0, le=33)
+    start_image_url: str | None = None
+    start_image_b64: str | None = None
+    start_strength: float = Field(0.85, ge=0.1, le=1.0)
+    end_image_url: str | None = None
+    end_image_b64: str | None = None
+    end_frame_idx: int | None = None
+    end_strength: float = Field(0.75, ge=0.1, le=1.0)
+    ref_guides: list[RefGuide] = Field(default_factory=list, max_length=4)
+    audio_url: str | None = None
+    audio_b64: str | None = None
+    audio_start_sec: float = 0.0
+    use_generated_keyframes: bool = False
+
+
+class Picture(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=12000)
+    width: int = Field(1360, ge=64, le=4096)
+    height: int = Field(768, ge=64, le=4096)
+    bboxes: list[dict[str, Any]] | None = None
+    mode: Literal["compose", "edit"] = "compose"
+    steps: int | None = Field(default=None, ge=4, le=16)
+    seed: int | None = None
+
+
+class DemandRequest(BaseModel):
+    job_id: str = Field(..., min_length=1, max_length=128)
+    desired: int = Field(0, ge=0, le=32)
+    ttl_sec: float = Field(240.0, ge=15.0, le=900.0)
+
+
+class CancelRequest(Job):
+    all: bool = False
+
+
+class EncodeRequest(BaseModel):
+    prompts: list[str] = Field(..., min_length=1, max_length=96)
+    inline: bool = False
+
+
+class GenerateRequest(Job, Shot):
+    neg_prompt_embeds_b64: str | None = None
+    tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    fps: float = Field(24.0, ge=24.0, le=50.0)
+    carry_video_b64: str | None = None
+
+
+class StanzaShotSpec(Shot):
+    shot_id: str = Field(..., min_length=1, max_length=64)
+    exact_cut_frame_idx: int | None = None
+    carry_from_prev: bool = False
+
+
+class StanzaRequest(Job):
+    tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    fps: float = Field(24.0, ge=24.0, le=50.0)
+    neg_prompt_embeds_b64: str | None = None
+    ref_images_b64: dict[str, str] = Field(default_factory=dict)
+    shots: list[StanzaShotSpec] = Field(..., min_length=1, max_length=24)
+
+
+class EditRequest(Job):
+    edit_kind: Literal["retake", "clean_plate", "day_to_night", "refine"] = "retake"
+    video_url: str
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    prompt_embeds_b64: str | None = None
+    tier: Literal["draft", "standard", "hd"] = "standard"
+    seed: int | None = None
+    start_time: float | None = None
+    end_time: float | None = None
+    regenerate_audio: bool = False
+    mask_url: str | None = None
+    mask_b64: str | None = None
+    audio_url: str | None = None
+    audio_b64: str | None = None
+    conditioning_strength: float = Field(1.0, ge=0.0, le=1.0)
+
+
+class ImageRequest(Picture):
+    request_id: str | None = Field(default=None, max_length=160)
+    job_id: str | None = Field(default=None, max_length=160)
+    refs: list[str] = Field(default_factory=list, max_length=10)
+
+
+class SketchBatchItem(Picture):
+    id: str = Field(..., min_length=1, max_length=128)
+    ref_ids: list[str] = Field(default_factory=list, max_length=10)
+
+
+class SketchBatchRequest(BaseModel):
+    shared_refs: dict[str, str] = Field(default_factory=dict)
+    items: list[SketchBatchItem] = Field(..., min_length=1, max_length=128)
+
+
+class UpscaleRequest(Job):
+    video_url: str
+    prompt: str | None = Field(default=None, max_length=3000)
+    prompt_embed_id: str | None = None
+    prompt_embeds_b64: str | None = None
+    target: Literal["1080p", "4k"] = "1080p"
+    seed: int | None = None

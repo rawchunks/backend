@@ -29,6 +29,23 @@ REF_CACHE_MAX_ITEMS = 64
 VAE_ATTN_QUERY_CHUNK = 4096
 LARGE_IMAGE_PIXEL_THRESHOLD = 1_200_000
 JPEG_QUALITY = 95
+MIN_DIM = 64
+MAX_DIM = 4096
+DIM_STEP = 16
+
+
+def validate_dimensions(
+    width: int,
+    height: int,
+    *,
+    min_side: int = MIN_DIM,
+    max_side: int = MAX_DIM,
+    step: int = DIM_STEP,
+) -> None:
+    if width < min_side or width > max_side or height < min_side or height > max_side:
+        raise ValueError(f"width and height must be in [{min_side}, {max_side}], got {width}x{height}")
+    if width % step != 0 or height % step != 0:
+        raise ValueError(f"width and height must be multiples of {step}, got {width}x{height}")
 
 
 def _is_valid_bbox_id(value: str) -> bool:
@@ -515,10 +532,7 @@ class Klein:
         from flux3.pipeline import MAX_REFERENCES, MAX_SIDE, MIN_SIDE, pack, scaled_ids, to_pil
         from flux3.sampling import denoise_flow_map, timesteps
 
-        if width < MIN_SIDE or width > MAX_SIDE or height < MIN_SIDE or height > MAX_SIDE:
-            raise ValueError(f"width and height must be in [{MIN_SIDE}, {MAX_SIDE}], got {width}x{height}")
-        if width % DOWNSAMPLING_RATIO != 0 or height % DOWNSAMPLING_RATIO != 0:
-            raise ValueError(f"width and height must be multiples of {DOWNSAMPLING_RATIO}, got {width}x{height}")
+        validate_dimensions(width, height, min_side=MIN_SIDE, max_side=MAX_SIDE, step=DOWNSAMPLING_RATIO)
         if len(refs) > MAX_REFERENCES:
             raise ValueError(f"At most {MAX_REFERENCES} reference images are supported, got {len(refs)}")
 
