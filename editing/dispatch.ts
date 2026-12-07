@@ -300,7 +300,16 @@ export async function dispatchEditTask(
   const hasSubRegion = params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart;
   if (params.task === 'extract' && (!rawExtractTrack || (!hasSubRegion && DEMUCS_STEMS.has(rawExtractTrack)))) {
     return separateStems(
-      { songId: params.songId, stemType: rawExtractTrack || (params as any).stemType || 'all', srcAudioUrl: params.srcAudioUrl, userAddress: params.userAddress, ...(meta ?? {}) },
+      {
+        songId: params.songId,
+        stemType: rawExtractTrack || (params as any).stemType || 'all',
+        srcAudioUrl: params.srcAudioUrl,
+        userAddress: params.userAddress,
+        separatorMode: params.separatorMode,
+        separatorModel: params.separatorModel,
+        audioFormat: params.audioFormat && params.audioFormat !== 'opus' ? params.audioFormat : undefined,
+        ...(meta ?? {}),
+      },
       finalize,
     );
   }
@@ -421,7 +430,13 @@ export async function dispatchEditTask(
   }
   const isBaseOnlyTask = params.task === 'lego' || params.task === 'complete' || params.task === 'extract';
   const defaultQuality = isBaseOnlyTask ? 'base' : params.task === 'remix' ? 'sft' : 'base';
-  const quality = params.modelQuality ?? params.modelVariant ?? defaultQuality;
+  const tierQuality =
+    params.qualityTier === 'fast'
+      ? (isBaseOnlyTask ? 'base' : 'turbo')
+      : params.qualityTier === 'studio' || params.qualityTier === 'master'
+        ? defaultQuality
+        : undefined;
+  const quality = params.modelQuality ?? params.modelVariant ?? tierQuality ?? defaultQuality;
   if (isBaseOnlyTask && quality !== 'base') throw failure(`${params.task} requires the XL Base model`);
   const model = `acestep-v15-xl-${quality}`;
   const workerTask: Release['task_type'] =
@@ -431,7 +446,18 @@ export async function dispatchEditTask(
         ? (params.remixMode === 'preserve' ? 'cover-nofsq' : 'cover')
         : params.task;
   const guidanceScale = quality === 'turbo' ? 1.0 : 7.0;
-  const payload: Release = {
+  const inferenceSteps =
+    quality === 'turbo'
+      ? 8
+      : params.qualityTier === 'fast'
+        ? 24
+        : params.qualityTier === 'master'
+          ? 64
+          : 50;
+  const batchSize = Math.max(1, Math.min(4, Math.floor(params.batchSize ?? params.variations ?? 1)));
+  const resolvedAudioFormat: AudioFormat =
+    params.audioFormat ?? (params.qualityTier === 'master' ? 'wav32' : 'wav');
+  const payload: WorkerRelease = {
     model,
     task: workerTask,
     task_type: workerTask,
@@ -440,18 +466,18 @@ export async function dispatchEditTask(
     lyrics: params.lyrics ?? '',
     thinking: false,
     sample_mode: false,
-    inference_steps: quality === 'turbo' ? 8 : 50,
+    inference_steps: inferenceSteps,
     guidance_scale: guidanceScale,
     shift: refinementShift(model),
     use_adg: quality === 'base' && (params.task === 'lego' || params.task === 'extract' || params.task === 'complete' || params.task === 'remix'),
     dcw_enabled: quality === 'turbo',
-    cfg_interval_start: 0.0,
-    cfg_interval_end: 1.0,
-    infer_method: 'ode',
-    sampler_mode: 'euler',
+    cfg_interval_start: params.cfgIntervalStart ?? 0.0,
+    cfg_interval_end: params.cfgIntervalEnd ?? 1.0,
+    infer_method: params.inferMethod ?? 'ode',
+    sampler_mode: params.samplerMode ?? 'euler',
     enable_normalization: params.task === 'remix',
-    batch_size: 1,
-    audio_format: 'wav',
+    batch_size: batchSize,
+    audio_format: resolvedAudioFormat,
     use_format: false,
     use_cot_caption: false,
     use_cot_language: false,
@@ -461,6 +487,18 @@ export async function dispatchEditTask(
     key_scale: params.keyScale,
     time_signature: params.timeSignature,
     vocal_language: params.vocalLanguage,
+    ...(params.timesteps ? { timesteps: params.timesteps } : {}),
+    ...(params.flowEditMorph ? {
+      flow_edit_morph: true,
+      ...(params.flowEditSourceCaption !== undefined ? { flow_edit_source_caption: params.flowEditSourceCaption } : {}),
+      ...(params.flowEditSourceLyrics !== undefined ? { flow_edit_source_lyrics: params.flowEditSourceLyrics } : {}),
+      ...(params.flowEditNMin !== undefined ? { flow_edit_n_min: params.flowEditNMin } : {}),
+      ...(params.flowEditNMax !== undefined ? { flow_edit_n_max: params.flowEditNMax } : {}),
+      ...(params.flowEditNAvg !== undefined ? { flow_edit_n_avg: params.flowEditNAvg } : {}),
+    } : {}),
+    ...(params.retakeSeed !== undefined ? { retake_seed: params.retakeSeed } : {}),
+    ...(params.retakeVariance !== undefined ? { retake_variance: params.retakeVariance } : {}),
+    ...(params.sourceRepaintLatents ? { source_repaint_latents: params.sourceRepaintLatents } : {}),
   };
   let voiceProvenance: Record<string, unknown> | undefined;
   const isVoiceEligibleTask = params.task === 'edit' || params.task === 'extend' || params.task === 'remix' || (params.task === 'lego' && isVocalLayer);
@@ -468,11 +506,11 @@ export async function dispatchEditTask(
   const inheritedVoiceId = typeof inheritedVoice?.voice_id === 'string' && inheritedVoice.voice_id.trim()
     ? inheritedVoice.voice_id.trim()
     : undefined;
-  const activeVoiceId = params.voiceId ?? (isVoiceEligibleTask && !params.refAudioUrl ? inheritedVoiceId : undefined);
+  const activeVoiceId = params.voiceId ?? (isVoiceEligibleTask && !params.refAudioUrl && !params.loraPath && !params.loraManifestUrl ? inheritedVoiceId : undefined);
   if (activeVoiceId && isVoiceEligibleTask) {
     const voiceMode = params.voiceMode ?? (inheritedVoice?.voice_mode === 'reference' ? 'reference' : 'trained');
     const strength = params.voiceCoverStrength ?? (typeof inheritedVoice?.voice_strength === 'number' ? inheritedVoice.voice_strength : 0.7);
-    voiceProvenance = await attachVoice(payload, {
+    voiceProvenance = await attachVoice(payload as Release, {
       voiceId: activeVoiceId,
       model,
       mode: voiceMode,
@@ -482,6 +520,19 @@ export async function dispatchEditTask(
     });
   } else if (params.refAudioUrl && params.task !== 'extract') {
     payload.reference_audio_path = canonicalUrl(params.refAudioUrl);
+  }
+  if (!activeVoiceId) {
+    if (params.loraPath) payload.lora_path = params.loraPath;
+    if (params.loraManifestUrl && params.loraManifestDigest) {
+      payload.lora_manifest_url = canonicalUrl(params.loraManifestUrl);
+      payload.lora_manifest_digest = params.loraManifestDigest;
+    }
+    if (params.loraAlpha !== undefined && (payload.lora_path || payload.lora_manifest_url)) {
+      payload.lora_alpha = params.loraAlpha;
+    }
+    if (params.adapterType && (payload.lora_path || payload.lora_manifest_url)) {
+      payload.adapter_type = params.adapterType;
+    }
   }
   let sourceDuration = currentTake?.provenance?.outputDuration ?? song.duration ?? null;
   let workerSpliced = false;
@@ -565,6 +616,8 @@ export async function dispatchEditTask(
     if (params.trackName) payload.track_name = params.trackName;
     if (params.trackClasses) payload.track_classes = params.trackClasses;
     if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
+    const resolvedGlobalCaption = cleanText(params.globalCaption) || (songStyleDNA ? songStyleDNA : undefined);
+    if (resolvedGlobalCaption) payload.global_caption = resolvedGlobalCaption;
     const canonicalLegoInstruction = `Generate the ${normalizedTrack!.toUpperCase()} track based on the audio context:`;
     if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
       if (submitted.lyrics === undefined && isVocalLayer && sourceDuration && sourceDuration > 240) {
@@ -648,7 +701,7 @@ export async function dispatchEditTask(
   if (payload.src_audio_path) await waitForInFlightAudio(payload.src_audio_path);
   if (payload.reference_audio_path) await waitForInFlightAudio(payload.reference_audio_path);
   await setTaskContext(intentId, ctx);
-  const response = await client.releaseTask(payload, { idempotencyKey: intentId });
+  const response = await client.releaseTask(payload as Release, { idempotencyKey: intentId });
   if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
   await withJobLock(`task:${response.task_id}`, async (assertLease) => {
     if (response.task_id !== intentId && await getTaskContext(response.task_id)) throw failure('Worker returned an already bound task identifier', 502);
