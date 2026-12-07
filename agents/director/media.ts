@@ -1,0 +1,270 @@
+import { createHash } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { runProcess as execProcess } from '../../editing/process.js';
+import { parseR2Url } from '../../storage/bucket.js';
+import { fetchPublicMedia } from '../../storage/http.js';
+import { readFromR2 } from '../../storage/r2.js';
+import { CancelledError } from './jobs.js';
+import { getDirectorLimits } from './skills.js';
+import { FPS, type Asset, type Transition } from './types.js';
+
+export function sha16(input: string): string {
+  return createHash('sha256').update(input).digest('hex').slice(0, 16);
+}
+
+export function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+export function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
+export function countWords(text: string): number {
+  let count = 0;
+  let inWord = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    const ws = c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+    if (ws) {
+      inWord = false;
+    } else if (!inWord) {
+      inWord = true;
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function splitWords(text: string): string[] {
+  const words: string[] = [];
+  let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    const ws = c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+    if (ws) {
+      if (start >= 0) {
+        words.push(text.slice(start, i));
+        start = -1;
+      }
+    } else if (start < 0) {
+      start = i;
+    }
+  }
+  if (start >= 0) words.push(text.slice(start));
+  return words;
+}
+
+export function roleRank(role: Asset['role'] | undefined): number {
+  if (!role) return 4;
+  const idx = getDirectorLimits().references.roleOrder.indexOf(role);
+  return idx >= 0 ? idx : 4;
+}
+
+export async function runPool<T>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<void>,
+  signal?: AbortSignal
+): Promise<void> {
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), Math.max(1, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        if (signal?.aborted) throw new CancelledError();
+        const idx = cursor++;
+        if (idx >= items.length) return;
+        await fn(items[idx], idx);
+      }
+    })
+  );
+}
+
+export async function runProcess(
+  command: string,
+  args: string[],
+  timeoutMs = 180_000,
+  signal?: AbortSignal
+): Promise<{ stdout: Buffer; stderr: string }> {
+  if (signal?.aborted) throw new CancelledError();
+  try {
+    return await execProcess(command, args, { timeoutMs, signal, maxStderrBytes: 1024 });
+  } catch (err) {
+    if (signal?.aborted || (err as { name?: unknown })?.name === 'AbortError') {
+      throw new CancelledError();
+    }
+    throw err;
+  }
+}
+
+/**
+ * Inspect exact VIDEO stream duration (`-select_streams v:0`), never trusting container duration.
+ */
+export async function probeVideoStream(
+  filePath: string,
+  signal?: AbortSignal
+): Promise<{ durationSec: number; frames: number; width: number; height: number }> {
+  const { stdout } = await runProcess(
+    'ffprobe',
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=duration,nb_frames,width,height',
+      '-of',
+      'json',
+      filePath,
+    ],
+    20_000,
+    signal
+  );
+  const parsed = JSON.parse(stdout.toString('utf8')) as {
+    streams?: Array<{ duration?: string; nb_frames?: string; width?: number; height?: number }>;
+  };
+  const stream = parsed.streams?.[0];
+  let durationSec = stream?.duration ? Number.parseFloat(stream.duration) : NaN;
+  let frames = stream?.nb_frames ? Number.parseInt(stream.nb_frames, 10) : NaN;
+
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    const { stdout: pktOut } = await runProcess(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'v:0',
+        '-count_packets',
+        '-show_entries',
+        'stream=nb_read_packets',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'json',
+        filePath,
+      ],
+      20_000,
+      signal
+    );
+    const p2 = JSON.parse(pktOut.toString('utf8')) as {
+      streams?: Array<{ nb_read_packets?: string }>;
+      format?: { duration?: string };
+    };
+    const pkts = p2.streams?.[0]?.nb_read_packets ? Number.parseInt(p2.streams[0].nb_read_packets, 10) : 0;
+    const fmtDur = p2.format?.duration ? Number.parseFloat(p2.format.duration) : 0;
+    if (!Number.isFinite(frames) || frames <= 0) frames = pkts;
+    durationSec = fmtDur > 0 ? fmtDur : pkts / FPS;
+  }
+  if (!Number.isFinite(frames) || frames <= 0) {
+    frames = Math.max(1, Math.round(durationSec * FPS));
+  }
+  return {
+    durationSec: round3(durationSec),
+    frames,
+    width: stream?.width || 1280,
+    height: stream?.height || 720,
+  };
+}
+
+/**
+ * Choose trim start inside a padded clip:
+ * - For lip-synced vocal shots: strictly lock to vocal-envelope aligned trimInSec (never drift to motionPeakSec).
+ * - For non-vocal shots: align visual motionPeakSec to the shot's primary musical transient.
+ */
+export function computeTrimInSec(opts: {
+  clipDurationSec: number;
+  targetDurationSec: number;
+  shotStartSec: number;
+  primaryHitSec: number | null;
+  motionPeakSec?: number;
+  lipSync?: boolean;
+  chainedFromPrev?: boolean;
+  alignedTrimSec?: number;
+}): number {
+  if (opts.chainedFromPrev) return 0;
+  const slack = Math.max(0, opts.clipDurationSec - opts.targetDurationSec);
+  if (slack <= 0.04) return 0;
+
+  if (opts.lipSync) {
+    const locked =
+      typeof opts.alignedTrimSec === 'number' && Number.isFinite(opts.alignedTrimSec)
+        ? opts.alignedTrimSec
+        : Math.min(0.5, slack);
+    return round3(clamp(locked, 0, slack));
+  }
+
+  const minIn = Math.min(0.25, slack * 0.5);
+  const maxIn = slack;
+
+  if (
+    opts.primaryHitSec !== null &&
+    Number.isFinite(opts.motionPeakSec) &&
+    (opts.motionPeakSec as number) > 0.1
+  ) {
+    const desiredLocalHit = Math.max(0, opts.primaryHitSec - opts.shotStartSec);
+    const idealIn = (opts.motionPeakSec as number) - desiredLocalHit;
+    return round3(clamp(idealIn, minIn, maxIn));
+  }
+  return round3(minIn);
+}
+
+export async function downloadClipToDisk(
+  clipUrl: string,
+  clipKey: string | null | undefined,
+  outPath: string,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) throw new CancelledError();
+  if (clipKey) {
+    const res = await readFromR2('versions', clipKey);
+    await writeFile(outPath, res.buffer);
+    return;
+  }
+  const parsed = parseR2Url(clipUrl);
+  if (parsed) {
+    const res = await readFromR2(parsed.bucket, parsed.key);
+    await writeFile(outPath, res.buffer);
+    return;
+  }
+  const loaded = await fetchPublicMedia(clipUrl, {
+    maxBytes: 256 * 1024 * 1024,
+    timeoutMs: 120_000,
+    signal,
+    defaultContentType: 'video/mp4',
+  });
+  await writeFile(outPath, loaded.buffer);
+}
+
+export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  const parsed = parseR2Url(urlOrKey);
+  if (parsed) {
+    const res = await readFromR2(parsed.bucket, parsed.key);
+    return { buffer: res.buffer, mimeType: res.contentType || 'image/jpeg' };
+  }
+  const loaded = await fetchPublicMedia(urlOrKey, {
+    maxBytes: 32 * 1024 * 1024,
+    timeoutMs: 30_000,
+    defaultContentType: 'image/jpeg',
+  });
+  return { buffer: loaded.buffer, mimeType: loaded.contentType };
+}
+
+export function defaultTransitionFrames(transition: Transition, slotFrames: number): number {
+  const maxFrames = Math.max(0, Math.min(14, Math.floor(slotFrames * 0.25)));
+  switch (transition) {
+    case 'flash':
+      return Math.min(maxFrames, 3);
+    case 'whip':
+      return Math.min(maxFrames, 4);
+    case 'dissolve':
+      return Math.min(maxFrames, 9);
+    case 'fade':
+      return Math.min(maxFrames, 10);
+    case 'cut':
+    case 'punch':
+    default:
+      return 0;
+  }
+}
