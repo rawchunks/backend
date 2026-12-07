@@ -4,6 +4,10 @@ export const audioUrlSchema = z.string().refine((value) => !/^[a-z][a-z\d+.-]*:/
 
 export const taskSchema = z.enum(['edit', 'lego', 'complete', 'extend', 'remix', 'extract']);
 export const modelSchema = z.enum(['turbo', 'sft', 'base']);
+export const qualityTierSchema = z.enum(['fast', 'studio', 'master']);
+export const separatorModeSchema = z.enum(['pro-vocals', 'hybrid', 'standard']);
+export const separatorModelSchema = z.enum(['htdemucs', 'bs_roformer', 'hybrid', 'stems_cpp']);
+export const audioFormatSchema = z.enum(['wav', 'wav32', 'flac', 'mp3', 'opus']);
 
 export const baseSchema = {
   songId: z.string().min(1),
@@ -13,6 +17,7 @@ export const baseSchema = {
   srcAudioUrl: audioUrlSchema.optional(),
   modelQuality: modelSchema.optional(),
   modelVariant: modelSchema.optional(),
+  qualityTier: qualityTierSchema.optional(),
   seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   bpm: z.number().finite().min(30).max(300).optional(),
   keyScale: z.string().optional(),
@@ -23,6 +28,28 @@ export const baseSchema = {
   voiceMode: z.enum(['reference', 'trained']).optional(),
   voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
   refAudioUrl: audioUrlSchema.optional(),
+  batchSize: z.number().int().min(1).max(4).optional(),
+  variations: z.number().int().min(1).max(4).optional(),
+  audioFormat: audioFormatSchema.optional(),
+  inferMethod: z.enum(['ode', 'sde']).optional(),
+  samplerMode: z.enum(['euler', 'heun']).optional(),
+  cfgIntervalStart: z.number().finite().min(0).max(1).optional(),
+  cfgIntervalEnd: z.number().finite().min(0).max(1).optional(),
+  timesteps: z.string().min(1).optional(),
+  flowEditMorph: z.boolean().optional(),
+  flowEditSourceCaption: z.string().optional(),
+  flowEditSourceLyrics: z.string().optional(),
+  flowEditNMin: z.number().finite().min(0).max(1).optional(),
+  flowEditNMax: z.number().finite().min(0).max(1).optional(),
+  flowEditNAvg: z.number().int().min(1).max(16).optional(),
+  retakeSeed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  retakeVariance: z.number().finite().min(0).max(1).optional(),
+  sourceRepaintLatents: z.string().min(1).optional(),
+  loraPath: z.string().min(1).optional(),
+  loraManifestUrl: audioUrlSchema.optional(),
+  loraManifestDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  loraAlpha: z.number().finite().min(0).max(1).optional(),
+  adapterType: z.enum(['lora', 'lokr']).optional(),
 };
 
 export const editSchema = z.object({
@@ -41,6 +68,7 @@ export const editSchema = z.object({
   vocalLanguage: z.string().optional(),
   modelQuality: modelSchema.optional(),
   modelVariant: modelSchema.optional(),
+  qualityTier: qualityTierSchema.optional(),
   editStart: z.number().finite().min(0).optional(),
   editEnd: z.number().finite().min(0).optional(),
   editMode: z.enum(['conservative', 'balanced', 'aggressive']).optional(),
@@ -58,6 +86,30 @@ export const editSchema = z.object({
   voiceMode: z.enum(['reference', 'trained']).optional(),
   voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
   refAudioUrl: audioUrlSchema.optional(),
+  batchSize: z.number().int().min(1).max(4).optional(),
+  variations: z.number().int().min(1).max(4).optional(),
+  audioFormat: audioFormatSchema.optional(),
+  inferMethod: z.enum(['ode', 'sde']).optional(),
+  samplerMode: z.enum(['euler', 'heun']).optional(),
+  cfgIntervalStart: z.number().finite().min(0).max(1).optional(),
+  cfgIntervalEnd: z.number().finite().min(0).max(1).optional(),
+  timesteps: z.string().min(1).optional(),
+  flowEditMorph: z.boolean().optional(),
+  flowEditSourceCaption: z.string().optional(),
+  flowEditSourceLyrics: z.string().optional(),
+  flowEditNMin: z.number().finite().min(0).max(1).optional(),
+  flowEditNMax: z.number().finite().min(0).max(1).optional(),
+  flowEditNAvg: z.number().int().min(1).max(16).optional(),
+  retakeSeed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+  retakeVariance: z.number().finite().min(0).max(1).optional(),
+  sourceRepaintLatents: z.string().min(1).optional(),
+  loraPath: z.string().min(1).optional(),
+  loraManifestUrl: audioUrlSchema.optional(),
+  loraManifestDigest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  loraAlpha: z.number().finite().min(0).max(1).optional(),
+  adapterType: z.enum(['lora', 'lokr']).optional(),
+  separatorMode: separatorModeSchema.optional(),
+  separatorModel: separatorModelSchema.optional(),
 });
 
 export const editSectionSchema = z.object({
@@ -124,6 +176,9 @@ export const remixSchema = z.object({
 export const separateSchema = z.object({
   ...baseSchema,
   stemType: z.string().optional(),
+  separatorMode: separatorModeSchema.optional(),
+  separatorModel: separatorModelSchema.optional(),
+  audioFormat: z.enum(['wav', 'wav32', 'flac', 'mp3']).optional(),
 });
 
 export const applySchema = z.object({
@@ -146,6 +201,8 @@ export const applySchema = z.object({
   trackClasses: z.array(z.string()).optional(),
   legoContextTrackIds: z.array(z.string()).optional(),
   stemType: z.string().optional(),
+  separatorMode: separatorModeSchema.optional(),
+  separatorModel: separatorModelSchema.optional(),
   srcAudioUrl: audioUrlSchema.optional(),
 });
 
@@ -162,6 +219,8 @@ export const extractAiSchema = z.object({
   ...baseSchema,
   trackName: z.string().optional(),
   stemType: z.string().optional(),
+  separatorMode: separatorModeSchema.optional(),
+  separatorModel: separatorModelSchema.optional(),
   prompt: z.string().optional(),
   lyrics: z.string().optional(),
   start: z.number().finite().min(0).optional(),
