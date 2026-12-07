@@ -212,6 +212,15 @@ export function resolveComposerGraph(
     ...libraryBlocks,
   ].join('\n');
 
+  const trackSummary = params.tracks?.length
+    ? params.tracks
+        .map((t) => {
+          const flags = [t.solo ? 'SOLO' : '', t.muted ? 'MUTE' : ''].filter(Boolean).join(',');
+          return `${t.name}(${t.type}${flags ? `:${flags}` : ''})`;
+        })
+        .join(', ')
+    : '';
+
   const userLines = [
     `USER REQUEST: ${prompt}`,
     `REFERENCE TRACK: ${refTrack} | ACTIVE SECTION: [${activeSection}] | WINDOW: ${
@@ -222,9 +231,13 @@ export function resolveComposerGraph(
     stylePrompt ? `SONG STYLE: ${stylePrompt}` : '',
     tags.length ? `TAGS: ${tags.join(', ')}` : '',
     stems.length ? `ACTIVE STEMS: ${stems.join(', ')}` : '',
+    trackSummary ? `TRACKS: ${trackSummary}` : '',
     activeLyrics ? `ACTIVE LYRICS: "${activeLyrics}"` : '',
     resolvedContext ? `MUSICAL CONTEXT:\n${resolvedContext}` : '',
     currentCode ? `CURRENT EDITOR CODE:\n${currentCode}` : '',
+    currentCode && !isPureTransform
+      ? 'EDIT MODE: Preserve existing layers from CURRENT EDITOR CODE and wrap in stack(...) when layering; replace only if explicitly requested.'
+      : '',
   ]
     .filter(Boolean)
     .join('\n');

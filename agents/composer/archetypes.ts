@@ -100,7 +100,7 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     id: 'dnb_jungle',
     label: 'Drum & Bass / Liquid Breakbeat',
     bpmRange: [160, 180],
-    keywords: ['dnb', 'drum and bass', 'jungle', 'amen', 'breakbeat', 'liquid', 'reece', 'neuro', 'break'],
+    keywords: ['dnb', 'drum and bass', 'jungle', 'amen', 'breakbeat', 'liquid', 'reece', 'neuro', 'break', 'breaks'],
     description: 'Two-step syncopated breakbeat kick-snare, fast rolling hats, deep Reese/sub bass, atmospheric pads.',
     drumCell: 's("<[bd ~ sd [~ bd] ~ sd ~ ~] [bd ~ sd ~ [~ bd] sd [rim sd] ~]>, hh*8, [~ oh]*4").gain(0.88)',
     bassCell: (t) => {
@@ -128,7 +128,7 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     id: 'synthwave_arp',
     label: 'Synthwave / Outrun 80s Arpeggio',
     bpmRange: [100, 124],
-    keywords: ['synthwave', 'retrowave', '80s', 'outrun', 'arpeggio', 'arp', 'analog', 'neon', 'cyberpunk'],
+    keywords: ['synthwave', 'retrowave', '80s', 'outrun', 'arpeggio', 'arp', 'arps', 'analog', 'neon', 'cyberpunk'],
     description: 'Gated snare backbeat, pulsing 8th-note sawtooth bass, lush brassy chords, and shimmering 16th arpeggio.',
     drumCell: 's("bd*4, [~ sd]*2, hh*8, <~ ~ ~ [ht mt lt sd]>").room(0.28).gain(0.85)',
     bassCell: (t) => {
@@ -142,7 +142,7 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     id: 'ambient_cinematic',
     label: 'Ambient / Cinematic Dreamscape',
     bpmRange: [60, 105],
-    keywords: ['ambient', 'cinematic', 'pad', 'dreamy', 'ethereal', 'spacious', 'soundscape', 'atmospheric', 'float'],
+    keywords: ['ambient', 'cinematic', 'pad', 'pads', 'dreamy', 'ethereal', 'spacious', 'soundscape', 'atmospheric', 'float'],
     description: 'Spacious reverb-drenched 7th chord pads, slow evolving crystalline arpeggios, sparse soft pulse.',
     drumCell: 's("<[bd ~ ~ ~] [bd ~ [~ rim] ~]>, perc(3,8,1)").lpf(2800).room(0.5).gain(0.65)',
     bassCell: (t) => {
@@ -168,6 +168,21 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
   },
 ] as const;
 
+const KEYWORD_PATTERNS = new Map<string, RegExp>();
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchesKeyword(text: string, keyword: string): boolean {
+  let pattern = KEYWORD_PATTERNS.get(keyword);
+  if (!pattern) {
+    pattern = new RegExp(`(?<![a-z0-9])${escapeRegex(keyword.toLowerCase())}(?![a-z0-9])`, 'i');
+    KEYWORD_PATTERNS.set(keyword, pattern);
+  }
+  return pattern.test(text);
+}
+
 /**
  * Matches the optimal Strudel genre/groove archetype in <0.1ms based on prompt, song style, tags, and BPM.
  */
@@ -177,8 +192,9 @@ export function matchStrudelArchetype(params: {
   tags?: string[];
   bpm?: number;
 }): StrudelArchetype {
+  const promptText = (params.prompt || '').toLowerCase();
   const combined = [
-    params.prompt || '',
+    promptText,
     params.stylePrompt || '',
     ...(params.tags || []),
   ]
@@ -192,9 +208,9 @@ export function matchStrudelArchetype(params: {
   for (const arch of STRUDEL_ARCHETYPES_LIBRARY) {
     let score = 0;
     for (const kw of arch.keywords) {
-      if (combined.includes(kw)) {
+      if (matchesKeyword(combined, kw)) {
         // Explicit user prompt match carries higher weight than background song style
-        if ((params.prompt || '').toLowerCase().includes(kw)) {
+        if (matchesKeyword(promptText, kw)) {
           score += 5;
         } else {
           score += 2.5;

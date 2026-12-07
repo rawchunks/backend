@@ -49,14 +49,15 @@ export function computeStrudelTheoryReference(rawKeyScale?: string): StrudelTheo
   const rootToken = match ? match[1].toLowerCase() : 'c';
   const rawMode = match && match[2] ? match[2].trim().toLowerCase().replace(/[\s-]+/g, '_') : 'minor';
   const modeKey =
-    rawMode.includes('dorian') ? 'dorian' :
-      rawMode.includes('phrygian') ? 'phrygian' :
-        rawMode.includes('lydian') ? 'lydian' :
-          rawMode.includes('mixolydian') ? 'mixolydian' :
-            rawMode.includes('harmonic') ? 'harmonic_minor' :
-              rawMode.includes('melodic') ? 'melodic_minor' :
-                rawMode.includes('maj') || rawMode === 'ionian' ? 'major' :
-                  'minor';
+    rawMode.includes('locrian') ? 'locrian' :
+      rawMode.includes('dorian') ? 'dorian' :
+        rawMode.includes('phrygian') ? 'phrygian' :
+          rawMode.includes('lydian') ? 'lydian' :
+            rawMode.includes('mixolydian') ? 'mixolydian' :
+              rawMode.includes('harmonic') ? 'harmonic_minor' :
+                rawMode.includes('melodic') ? 'melodic_minor' :
+                  rawMode.includes('maj') || rawMode === 'ionian' ? 'major' :
+                    'minor';
 
   const rootSemi = ROOT_SEMITONES[rootToken] ?? 0;
   const intervals = SCALE_INTERVALS[modeKey] || SCALE_INTERVALS.minor;
@@ -65,9 +66,10 @@ export function computeStrudelTheoryReference(rawKeyScale?: string): StrudelTheo
   const scaleNotes = intervals.map((iv) => `${NOTE_NAMES[(rootSemi + iv) % 12]}3`);
   const bassRoots = intervals.map((iv) => `${NOTE_NAMES[(rootSemi + iv) % 12]}2`);
 
+  const romanLocrian = ['i°', 'II', 'iii', 'iv', 'V', 'VI', 'vii'];
   const romanMinor = ['i', 'ii°', 'III', 'iv', 'v', 'VI', 'VII'];
   const romanMajor = ['I', 'ii', 'iii', 'IV', 'V', 'vi', 'vii°'];
-  const romans = isMinorFamily ? romanMinor : romanMajor;
+  const romans = modeKey === 'locrian' ? romanLocrian : isMinorFamily ? romanMinor : romanMajor;
 
   const chordVoicings: string[] = [];
   const chordSymbols: string[] = [];
@@ -84,9 +86,13 @@ export function computeStrudelTheoryReference(rawKeyScale?: string): StrudelTheo
     const seventhIv = (seventh - r + 12) % 12;
 
     let suffix = '';
-    if (thirdIv === 3 && fifthIv === 6) suffix = 'dim7';
+    if (thirdIv === 3 && fifthIv === 6 && seventhIv === 9) suffix = 'dim7';
+    else if (thirdIv === 3 && fifthIv === 6 && seventhIv === 10) suffix = 'm7b5';
+    else if (thirdIv === 3 && fifthIv === 6) suffix = 'dim';
+    else if (thirdIv === 3 && fifthIv === 7 && seventhIv === 11) suffix = 'mMaj7';
     else if (thirdIv === 3 && seventhIv === 10) suffix = 'm7';
     else if (thirdIv === 3) suffix = 'm';
+    else if (thirdIv === 4 && fifthIv === 8) suffix = 'aug';
     else if (thirdIv === 4 && seventhIv === 11) suffix = 'maj7';
     else if (thirdIv === 4 && seventhIv === 10) suffix = '7';
 
