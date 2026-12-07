@@ -1,9 +1,9 @@
-import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { runFfmpeg } from './process.js';
 
-interface Wave {
+export interface Wave {
   format: number;
   channels: number;
   rate: number;
@@ -35,13 +35,31 @@ export function readWave(data: Buffer): Wave {
   return { format, channels, rate, bits, frameBytes, frames, duration: frames / rate, formatChunk, samples };
 }
 
-function encodeWave(format: Wave, samples: Buffer): Buffer {
+export function encodeWave(format: Pick<Wave, 'formatChunk'>, samples: Buffer): Buffer {
   const fmtLength = format.formatChunk.length, fmtPadding = fmtLength % 2;
   const header = Buffer.alloc(28 + fmtLength + fmtPadding);
   header.write('RIFF'); header.writeUInt32LE(header.length + samples.length - 8, 4); header.write('WAVE', 8);
   header.write('fmt ', 12); header.writeUInt32LE(fmtLength, 16); format.formatChunk.copy(header, 20);
   header.write('data', 20 + fmtLength + fmtPadding); header.writeUInt32LE(samples.length, 24 + fmtLength + fmtPadding);
   return Buffer.concat([header, samples]);
+}
+
+export function encodeMono16Wave(pcm: Buffer, rate: number): Buffer {
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write('WAVE', 8, 'ascii');
+  header.write('fmt ', 12, 'ascii');
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write('data', 36, 'ascii');
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
 }
 
 function floatWave(data: Buffer): Buffer {
@@ -101,7 +119,7 @@ export function insertGapWave(data: Buffer, atSec: number, gapSec: number): Buff
   return encodeWave(source, samples);
 }
 
-function readSampleValue(wave: Wave, buf: Buffer, frame: number, channel: number): number {
+export function readSample(wave: Wave, frame: number, channel: number, buf: Buffer = wave.samples): number {
   const bytesPerSample = wave.bits / 8;
   const offset = (frame * wave.channels + channel) * bytesPerSample;
   if (wave.format === 3) return wave.bits === 64 ? buf.readDoubleLE(offset) : buf.readFloatLE(offset);
@@ -154,8 +172,8 @@ export function spliceWave(sourceData: Buffer, generatedData: Buffer, region: { 
       const sFrame = startFrame + i;
       const gFrame = generatedStart + i;
       for (let ch = 0; ch < source.channels; ch++) {
-        const srcVal = readSampleValue(source, source.samples, sFrame, ch);
-        const genVal = readSampleValue(generated, generated.samples, gFrame, ch);
+        const srcVal = readSample(source, sFrame, ch);
+        const genVal = readSample(generated, gFrame, ch);
         writeSampleValue(source, samples, sFrame, ch, (1 - alpha) * srcVal + alpha * genVal);
       }
     }
@@ -165,8 +183,8 @@ export function spliceWave(sourceData: Buffer, generatedData: Buffer, region: { 
       const sFrame = endFrame - rightCf + i;
       const gFrame = generatedEnd - rightCf + i;
       for (let ch = 0; ch < source.channels; ch++) {
-        const srcVal = readSampleValue(source, source.samples, sFrame, ch);
-        const genVal = readSampleValue(generated, generated.samples, gFrame, ch);
+        const srcVal = readSample(source, sFrame, ch);
+        const genVal = readSample(generated, gFrame, ch);
         writeSampleValue(source, samples, sFrame, ch, (1 - alpha) * srcVal + alpha * genVal);
       }
     }
@@ -180,15 +198,14 @@ async function transcode(data: Buffer, target?: Wave): Promise<Buffer> {
     const input = join(directory, 'input'), output = join(directory, 'decoded.wav');
     await writeFile(input, data);
     const codec = !target || target.format === 3 ? target?.bits === 64 ? 'pcm_f64le' : 'pcm_f32le' : `pcm_${target.bits === 8 ? 'u8' : `s${target.bits}le`}`;
-    const args = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-i', input, '-map', '0:a:0', '-vn', '-c:a', codec, ...(target ? ['-ar', String(target.rate), '-ac', String(target.channels)] : []), output];
-    await new Promise<void>((resolve, reject) => {
-      const process = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-      let diagnostic = '';
-      const timer = setTimeout(() => { process.kill('SIGKILL'); reject(new Error('Audio decoding timed out')); }, 60_000);
-      process.stderr.on('data', chunk => { diagnostic = (diagnostic + String(chunk)).slice(-2048); });
-      process.on('error', error => { clearTimeout(timer); reject(new Error(`Audio decoder unavailable: ${error.message}`)); });
-      process.on('exit', code => { clearTimeout(timer); code === 0 ? resolve() : reject(new Error(`Audio decoding failed: ${diagnostic}`)); });
-    });
+    const args = ['-i', input, '-map', '0:a:0', '-vn', '-c:a', codec, ...(target ? ['-ar', String(target.rate), '-ac', String(target.channels)] : []), output];
+    try {
+      await runFfmpeg(args, { timeoutMs: 60_000, maxStderrBytes: 2048 });
+    } catch (error: any) {
+      if (error?.name === 'TimeoutError') throw new Error('Audio decoding timed out');
+      if (error?.code === 'ENOENT') throw new Error(`Audio decoder unavailable: ${error.message}`);
+      throw new Error(`Audio decoding failed: ${error?.message || ''}`);
+    }
     return await readFile(output);
   } finally { await rm(directory, { recursive: true, force: true }); }
 }
@@ -217,7 +234,7 @@ function measureWaveRmsAndPeak(
   let peak = 0;
   for (let frame = startFrame; frame < endFrame; frame += stride) {
     for (let ch = 0; ch < wave.channels; ch++) {
-      const a = Math.abs(readSampleValue(wave, wave.samples, frame, ch));
+      const a = Math.abs(readSample(wave, frame, ch));
       if (a > peak) peak = a;
       if (a >= gate) {
         sumSq += a * a;
@@ -301,7 +318,7 @@ export function matchLoudness(
       effGain = 1 + (gain - 1) * alpha;
     }
     for (let ch = 0; ch < gen.channels; ch++) {
-      let val = readSampleValue(gen, gen.samples, frame, ch) * effGain;
+      let val = readSample(gen, frame, ch) * effGain;
       const absVal = Math.abs(val);
       if (absVal > knee) {
         val = Math.sign(val) * (knee + headroom * Math.tanh((absVal - knee) / headroom));
@@ -350,7 +367,7 @@ export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
       let sum = 0;
       for (const wave of waves) {
         if (frame < wave.frames) {
-          sum += readSampleValue(wave, wave.samples, frame, ch);
+          sum += readSample(wave, frame, ch);
         }
       }
       const abs = Math.abs(sum);
@@ -364,7 +381,7 @@ export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
       let sum = 0;
       for (const wave of waves) {
         if (frame < wave.frames) {
-          sum += readSampleValue(wave, wave.samples, frame, ch);
+          sum += readSample(wave, frame, ch);
         }
       }
       writeSampleValue(base, samples, frame, ch, sum * headroomScale);
@@ -394,7 +411,7 @@ export function extractWavBipolarPeaks(
       let maxVal = 0;
       for (let frame = start; frame < end; frame += step) {
         for (let ch = 0; ch < channels; ch++) {
-          const sample = readSampleValue(wav, wav.samples, frame, ch);
+          const sample = readSample(wav, frame, ch);
           if (sample < minVal) minVal = sample;
           if (sample > maxVal) maxVal = sample;
         }

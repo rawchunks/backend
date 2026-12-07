@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { cached, cacheGet, cacheSet } from '../databases/cache.js';
-import { readWave } from './audio.js';
+import { encodeMono16Wave, readSample, readWave } from './audio.js';
 
 export interface Beat {
   index: number;
@@ -83,7 +83,7 @@ function resolveLibrosaPython(): string {
   return 'python3';
 }
 
-interface PendingJob {
+interface Job {
   resolve: (value: any) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -91,7 +91,7 @@ interface PendingJob {
 
 class LibrosaWorker {
   private proc: ChildProcessWithoutNullStreams | null = null;
-  private pending = new Map<string, PendingJob>();
+  private pending = new Map<string, Job>();
   private stderrTail = '';
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
@@ -196,21 +196,11 @@ export function compactWaveForAnalysis(audioBuffer: Buffer): Buffer {
     if (w.channels === 1 && w.bits === 16 && w.format === 1 && w.rate <= targetRate) return audioBuffer;
     const outFrames = Math.max(1, Math.round((w.frames * targetRate) / w.rate));
     const pcm = Buffer.alloc(outFrames * 2);
-    const bytesPerSample = w.bits / 8;
-    const scale = w.format === 1 && w.bits > 8 ? 1 / (2 ** (w.bits - 1)) : 1;
     const readMono = (frame: number): number => {
       const f = frame < 0 ? 0 : frame >= w.frames ? w.frames - 1 : frame;
       let sum = 0;
-      const base = f * w.frameBytes;
       for (let ch = 0; ch < w.channels; ch++) {
-        const off = base + ch * bytesPerSample;
-        if (w.format === 3) {
-          sum += w.bits === 64 ? w.samples.readDoubleLE(off) : w.samples.readFloatLE(off);
-        } else if (w.bits === 8) {
-          sum += (w.samples[off] - 128) / 128;
-        } else {
-          sum += w.samples.readIntLE(off, bytesPerSample) * scale;
-        }
+        sum += readSample(w, f, ch);
       }
       return sum / w.channels;
     };
@@ -252,21 +242,7 @@ export function compactWaveForAnalysis(audioBuffer: Buffer): Buffer {
       const clamped = s < -1 ? -1 : s > 1 ? 1 : s;
       pcm.writeInt16LE(Math.round(clamped * 32767), i * 2);
     }
-    const header = Buffer.alloc(44);
-    header.write('RIFF', 0);
-    header.writeUInt32LE(36 + pcm.length, 4);
-    header.write('WAVE', 8);
-    header.write('fmt ', 12);
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20);
-    header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(targetRate, 24);
-    header.writeUInt32LE(targetRate * 2, 28);
-    header.writeUInt16LE(2, 32);
-    header.writeUInt16LE(16, 34);
-    header.write('data', 36);
-    header.writeUInt32LE(pcm.length, 40);
-    return Buffer.concat([header, pcm]);
+    return encodeMono16Wave(pcm, targetRate);
   } catch {
     return audioBuffer;
   }

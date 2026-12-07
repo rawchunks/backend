@@ -13,6 +13,10 @@ import traceback
 import numpy as np
 import librosa
 
+_SR_TARGET = 22050
+_N_FFT = 2048
+_HOP_LENGTH = 512
+
 
 def round3(val: float) -> float:
     return round(float(val), 3)
@@ -44,6 +48,108 @@ def _compute_peaks(y: np.ndarray, sr: int, start_sec: float, end_sec: float, bin
     return [round3(v) for v in norm]
 
 
+def _load_audio(path: str, meter: int) -> tuple[np.ndarray, int, float, int]:
+    y, sr = librosa.load(path, sr=_SR_TARGET, mono=True, dtype=np.float32)
+    duration_sec = float(len(y) / sr) if len(y) > 0 else 0.0
+    if duration_sec <= 0.0:
+        raise ValueError("Empty audio buffer")
+    return y, sr, duration_sec, max(2, min(7, int(meter or 4)))
+
+
+def _extract_spectral_beats(y: np.ndarray, sr: int, hint_bpm: float | None) -> dict:
+    S = np.abs(librosa.stft(y, n_fft=_N_FFT, hop_length=_HOP_LENGTH)).astype(np.float32)
+    S_pow = S ** 2
+    M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
+    n_frames = int(S.shape[1])
+
+    onset_env = librosa.onset.onset_strength(S=M_db, sr=sr, hop_length=_HOP_LENGTH)
+    p98_onset = float(np.percentile(onset_env, 98)) if len(onset_env) > 0 else 1.0
+    if p98_onset <= 1e-6:
+        p98_onset = 1.0
+    onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
+
+    start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
+    tempo_raw, beat_frames = librosa.beat.beat_track(
+        onset_envelope=onset_env,
+        sr=sr,
+        hop_length=_HOP_LENGTH,
+        start_bpm=start_bpm,
+        trim=False,
+    )
+    detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
+    if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
+        detected_bpm = start_bpm
+    bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
+
+    beat_frames = np.asarray(beat_frames, dtype=int)
+    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=_HOP_LENGTH) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
+
+    rms = librosa.feature.rms(S=S)[0]
+    flatness = librosa.feature.spectral_flatness(S=S)[0]
+    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
+
+    return {
+        "S": S,
+        "M_db": M_db,
+        "n_frames": n_frames,
+        "onset_env": onset_env,
+        "onset_norm": onset_norm,
+        "bpm": bpm,
+        "beat_frames": beat_frames,
+        "beat_times": beat_times,
+        "rms": rms,
+        "flatness": flatness,
+        "chroma": chroma,
+    }
+
+
+def _build_bar_starts(
+    beat_times: np.ndarray,
+    meter: int,
+    duration_sec: float,
+    bpm: float,
+    *,
+    min_bars: int,
+    clamp_period: bool,
+) -> list[float]:
+    bar_starts: list[float] = [0.0]
+    for i in range(0, len(beat_times), meter):
+        t = float(beat_times[i])
+        if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
+            bar_starts.append(t)
+    if len(bar_starts) < min_bars:
+        bar_period = (60.0 / bpm) * meter
+        if clamp_period:
+            bar_period = max(1.0, min(4.0, bar_period))
+        bar_starts = [0.0]
+        t = bar_period
+        while t < duration_sec - 0.2:
+            bar_starts.append(t)
+            t += bar_period
+    return bar_starts
+
+
+def _append_agglomerative_segments(
+    segments: list[float],
+    synced: np.ndarray,
+    fixed_beats: np.ndarray,
+    n_frames: int,
+    sr: int,
+    duration_sec: float,
+) -> None:
+    k = max(2, min(10, int(round(duration_sec / 20.0))))
+    k = min(k, int(synced.shape[1]))
+    if k < 2:
+        return
+    bound_idx = librosa.segment.agglomerative(synced, k=k)
+    bound_frames = np.clip(fixed_beats[bound_idx], 0, n_frames - 1)
+    bound_times = librosa.frames_to_time(bound_frames, sr=sr, hop_length=_HOP_LENGTH)
+    for bt in bound_times:
+        val = round3(bt)
+        if val > segments[-1] + 0.5 and duration_sec - val >= 1.0:
+            segments.append(val)
+
+
 def analyze_highlight(
     path: str,
     target_sec: float = 18.0,
@@ -54,16 +160,7 @@ def analyze_highlight(
     lyrics_cues: list[dict] | None = None,
     peak_bins: int = 64,
 ) -> dict:
-    sr_target = 22050
-    n_fft = 2048
-    hop_length = 512
-
-    y, sr = librosa.load(path, sr=sr_target, mono=True, dtype=np.float32)
-    duration_sec = float(len(y) / sr) if len(y) > 0 else 0.0
-    if duration_sec <= 0.0:
-        raise ValueError("Empty audio buffer")
-
-    meter = max(2, min(7, int(meter or 4)))
+    y, sr, duration_sec, meter = _load_audio(path, meter)
     peak_bins = max(16, min(256, int(peak_bins or 64)))
 
     if duration_sec <= 5.0:
@@ -82,40 +179,22 @@ def analyze_highlight(
     else:
         fixed_len = max(15.0, min(20.0, float(target_sec)))
 
-    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length)).astype(np.float32)
-    S_pow = S ** 2
-    M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
-    n_frames = int(S.shape[1])
+    core = _extract_spectral_beats(y, sr, hint_bpm)
+    S = core["S"]
+    M_db = core["M_db"]
+    n_frames = core["n_frames"]
+    onset_norm = core["onset_norm"]
+    bpm = core["bpm"]
+    beat_frames = core["beat_frames"]
+    beat_times = core["beat_times"]
+    rms = core["rms"]
+    flatness = core["flatness"]
+    chroma = core["chroma"]
 
-    onset_env = librosa.onset.onset_strength(S=M_db, sr=sr, hop_length=hop_length)
-    p98_onset = float(np.percentile(onset_env, 98)) if len(onset_env) > 0 else 1.0
-    if p98_onset <= 1e-6:
-        p98_onset = 1.0
-    onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
-
-    start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
-    tempo_raw, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_env,
-        sr=sr,
-        hop_length=hop_length,
-        start_bpm=start_bpm,
-        trim=False,
-    )
-    detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
-    if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
-        detected_bpm = start_bpm
-    bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
-
-    beat_frames = np.asarray(beat_frames, dtype=int)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
-
-    rms = librosa.feature.rms(S=S)[0]
     p98_rms = float(np.percentile(rms, 98)) if len(rms) > 0 else 1.0
     if p98_rms <= 1e-6:
         p98_rms = 1.0
     rms_norm = np.clip(rms / p98_rms, 0.0, 1.0)
-
-    flatness = librosa.feature.spectral_flatness(S=S)[0]
     tonality = np.clip(1.0 - flatness, 0.0, 1.0)
 
     contrast = librosa.feature.spectral_contrast(S=S, sr=sr)
@@ -124,21 +203,8 @@ def analyze_highlight(
     c_hi = float(np.percentile(contrast_mean, 95)) if len(contrast_mean) > 0 else 1.0
     contrast_norm = np.clip((contrast_mean - c_lo) / max(1e-6, c_hi - c_lo), 0.0, 1.0)
 
-    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
     mfcc = librosa.feature.mfcc(S=M_db, n_mfcc=13)
-
-    bar_starts: list[float] = [0.0]
-    for i in range(0, len(beat_times), meter):
-        t = float(beat_times[i])
-        if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
-            bar_starts.append(t)
-    if len(bar_starts) < 4:
-        bar_period = max(1.0, min(4.0, (60.0 / bpm) * meter))
-        bar_starts = [0.0]
-        t = bar_period
-        while t < duration_sec - 0.2:
-            bar_starts.append(t)
-            t += bar_period
+    bar_starts = _build_bar_starts(beat_times, meter, duration_sec, bpm, min_bars=4, clamp_period=True)
 
     segments: list[float] = [0.0]
     frame_recurrence = np.zeros(n_frames, dtype=np.float32)
@@ -185,16 +251,7 @@ def analyze_highlight(
                     f1 = int(fixed_beats[idx + 1]) if idx + 1 < len(fixed_beats) else n_frames
                     frame_recurrence[max(0, f0):min(n_frames, f1)] = beat_rec[idx]
 
-            k = max(2, min(10, int(round(duration_sec / 20.0))))
-            k = min(k, n_beats_sync)
-            if k >= 2:
-                bound_idx = librosa.segment.agglomerative(synced, k=k)
-                bound_frames = np.clip(fixed_beats[bound_idx], 0, n_frames - 1)
-                bound_times = librosa.frames_to_time(bound_frames, sr=sr, hop_length=hop_length)
-                for bt in bound_times:
-                    val = round3(bt)
-                    if val > segments[-1] + 0.5 and duration_sec - val >= 1.0:
-                        segments.append(val)
+            _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
 
     chorus_times: list[float] = []
     line_spans: list[tuple[float, float]] = []
@@ -237,10 +294,10 @@ def analyze_highlight(
     best_end = candidates[0][1]
 
     for s_sec, e_sec in candidates:
-        f0 = max(0, min(n_frames - 1, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop_length))))
-        f1 = max(f0 + 1, min(n_frames, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop_length))))
-        f_lead = max(f0 + 1, min(f1, int(librosa.time_to_frames(min(e_sec, s_sec + 1.5), sr=sr, hop_length=hop_length))))
-        f_prev = max(0, int(librosa.time_to_frames(max(0.0, s_sec - 3.0), sr=sr, hop_length=hop_length)))
+        f0 = max(0, min(n_frames - 1, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=_HOP_LENGTH))))
+        f1 = max(f0 + 1, min(n_frames, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=_HOP_LENGTH))))
+        f_lead = max(f0 + 1, min(f1, int(librosa.time_to_frames(min(e_sec, s_sec + 1.5), sr=sr, hop_length=_HOP_LENGTH))))
+        f_prev = max(0, int(librosa.time_to_frames(max(0.0, s_sec - 3.0), sr=sr, hop_length=_HOP_LENGTH)))
 
         win_rms = rms_norm[f0:f1]
         mean_rms = float(np.mean(win_rms))
@@ -329,45 +386,21 @@ def estimate_key_from_chroma(chroma: np.ndarray) -> tuple[str | None, float]:
 
 
 def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> dict:
-    sr_target = 22050
-    n_fft = 2048
-    hop_length = 512
+    y, sr, duration_sec, meter = _load_audio(path, meter)
+    core = _extract_spectral_beats(y, sr, hint_bpm)
+    S = core["S"]
+    M_db = core["M_db"]
+    n_frames = core["n_frames"]
+    onset_env = core["onset_env"]
+    onset_norm = core["onset_norm"]
+    bpm = core["bpm"]
+    beat_frames = core["beat_frames"]
+    beat_times = core["beat_times"]
+    rms = core["rms"]
+    flatness = core["flatness"]
+    chroma = core["chroma"]
 
-    y, sr = librosa.load(path, sr=sr_target, mono=True, dtype=np.float32)
-    duration_sec = float(len(y) / sr) if len(y) > 0 else 0.0
-    if duration_sec <= 0.0:
-        raise ValueError("Empty audio buffer")
-
-    meter = max(2, min(7, int(meter or 4)))
-
-    S = np.abs(librosa.stft(y, n_fft=n_fft, hop_length=hop_length)).astype(np.float32)
-    S_pow = S ** 2
-    M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
-    n_frames = int(S.shape[1])
-
-    onset_env = librosa.onset.onset_strength(S=M_db, sr=sr, hop_length=hop_length)
-    p98_onset = float(np.percentile(onset_env, 98)) if len(onset_env) > 0 else 1.0
-    if p98_onset <= 1e-6:
-        p98_onset = 1.0
-    onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
-
-    start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
-    tempo_raw, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_env,
-        sr=sr,
-        hop_length=hop_length,
-        start_bpm=start_bpm,
-        trim=False,
-    )
-    detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
-    if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
-        detected_bpm = start_bpm
-
-    bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
     pulse_bpm = round(bpm / 2.0, 1) if bpm >= 155.0 else bpm
-
-    beat_frames = np.asarray(beat_frames, dtype=int)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
 
     beats = []
     for idx, (bf, bt) in enumerate(zip(beat_frames, beat_times)):
@@ -383,10 +416,10 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
         sr=sr,
-        hop_length=hop_length,
+        hop_length=_HOP_LENGTH,
         backtrack=True,
     )
-    onset_times = librosa.frames_to_time(onset_frames, sr=sr, hop_length=hop_length) if len(onset_frames) > 0 else np.array([], dtype=np.float32)
+    onset_times = librosa.frames_to_time(onset_frames, sr=sr, hop_length=_HOP_LENGTH) if len(onset_frames) > 0 else np.array([], dtype=np.float32)
     hits = []
     for of, ot in zip(onset_frames, onset_times):
         f_idx = max(0, min(len(onset_norm) - 1, int(of)))
@@ -395,31 +428,18 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
             "strength": round3(onset_norm[f_idx]),
         })
 
-    rms = librosa.feature.rms(S=S)[0]
     centroid = librosa.feature.spectral_centroid(S=S, sr=sr)[0]
     bandwidth = librosa.feature.spectral_bandwidth(S=S, sr=sr)[0]
-    flatness = librosa.feature.spectral_flatness(S=S)[0]
-    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
 
-    bar_starts: list[float] = [0.0]
-    for i in range(0, len(beat_times), meter):
-        t = float(beat_times[i])
-        if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
-            bar_starts.append(t)
-    if len(bar_starts) == 1:
-        bar_period = (60.0 / bpm) * meter
-        t = bar_period
-        while t < duration_sec - 0.2:
-            bar_starts.append(t)
-            t += bar_period
+    bar_starts = _build_bar_starts(beat_times, meter, duration_sec, bpm, min_bars=2, clamp_period=False)
     bar_edges = bar_starts + [duration_sec]
 
     raw_bars = []
     for idx in range(len(bar_edges) - 1):
         s_sec = bar_edges[idx]
         e_sec = bar_edges[idx + 1]
-        f0 = max(0, min(n_frames - 1, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=hop_length))))
-        f1 = max(f0 + 1, min(n_frames, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=hop_length))))
+        f0 = max(0, min(n_frames - 1, int(librosa.time_to_frames(s_sec, sr=sr, hop_length=_HOP_LENGTH))))
+        f1 = max(f0 + 1, min(n_frames, int(librosa.time_to_frames(e_sec, sr=sr, hop_length=_HOP_LENGTH))))
         c_vec = np.mean(chroma[:, f0:f1], axis=1)
         c_norm = float(np.linalg.norm(c_vec))
         if c_norm > 1e-6:
@@ -452,16 +472,7 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
             std = np.std(feat, axis=1, keepdims=True) + 1e-6
             feat_z = (feat - mean) / std
             synced = librosa.util.sync(feat_z, fixed_beats, aggregate=np.mean)
-            k = max(2, min(10, int(round(duration_sec / 20.0))))
-            k = min(k, int(synced.shape[1]))
-            if k >= 2:
-                bound_idx = librosa.segment.agglomerative(synced, k=k)
-                bound_frames = np.clip(fixed_beats[bound_idx], 0, n_frames - 1)
-                bound_times = librosa.frames_to_time(bound_frames, sr=sr, hop_length=hop_length)
-                for bt in bound_times:
-                    val = round3(bt)
-                    if val > segments[-1] + 0.5 and duration_sec - val >= 1.0:
-                        segments.append(val)
+            _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
 
     key_scale, key_confidence = estimate_key_from_chroma(chroma)
 
@@ -479,27 +490,31 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
     }
 
 
+def _dispatch(mode: str, path: str, options: dict) -> dict:
+    if mode == "highlight":
+        return analyze_highlight(
+            path=path,
+            target_sec=float(options.get("targetSec") or 18.0),
+            min_sec=float(options.get("minSec") or 15.0),
+            max_sec=float(options.get("maxSec") or 20.0),
+            hint_bpm=options.get("bpm"),
+            meter=int(options.get("meter") or 4),
+            lyrics_cues=options.get("lyricsCues"),
+            peak_bins=int(options.get("peakBins") or 64),
+        )
+    return analyze_file(
+        path=path,
+        hint_bpm=options.get("bpm"),
+        meter=int(options.get("meter") or 4),
+    )
+
+
 def _run_payload(mode: str, audio_bytes: bytes, options: dict) -> dict:
     fd, tmp_path = tempfile.mkstemp(prefix="analyze-", suffix=".wav")
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(audio_bytes)
-        if mode == "highlight":
-            return analyze_highlight(
-                path=tmp_path,
-                target_sec=float(options.get("targetSec") or 18.0),
-                min_sec=float(options.get("minSec") or 15.0),
-                max_sec=float(options.get("maxSec") or 20.0),
-                hint_bpm=options.get("bpm"),
-                meter=int(options.get("meter") or 4),
-                lyrics_cues=options.get("lyricsCues"),
-                peak_bins=int(options.get("peakBins") or 64),
-            )
-        return analyze_file(
-            path=tmp_path,
-            hint_bpm=options.get("bpm"),
-            meter=int(options.get("meter") or 4),
-        )
+        return _dispatch(mode, tmp_path, options)
     finally:
         try:
             os.remove(tmp_path)
@@ -601,23 +616,8 @@ def main() -> None:
         try:
             payload = json.loads(raw)
             req_id = payload.get("id")
-            if payload.get("mode") == "highlight":
-                result = analyze_highlight(
-                    path=str(payload["path"]),
-                    target_sec=float(payload.get("targetSec") or 18.0),
-                    min_sec=float(payload.get("minSec") or 15.0),
-                    max_sec=float(payload.get("maxSec") or 20.0),
-                    hint_bpm=payload.get("bpm"),
-                    meter=int(payload.get("meter") or 4),
-                    lyrics_cues=payload.get("lyricsCues"),
-                    peak_bins=int(payload.get("peakBins") or 64),
-                )
-            else:
-                result = analyze_file(
-                    path=str(payload["path"]),
-                    hint_bpm=payload.get("bpm"),
-                    meter=int(payload.get("meter") or 4),
-                )
+            mode = "highlight" if payload.get("mode") == "highlight" else "rhythm"
+            result = _dispatch(mode, str(payload["path"]), payload)
             sys.stdout.write(json.dumps({"id": req_id, "ok": True, "result": result}) + "\n")
             sys.stdout.flush()
         except Exception as exc:
