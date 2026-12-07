@@ -243,15 +243,19 @@ export async function finalizeEditResult(params: {
         return ctx.result;
       }
       ctx.rawUrl = task.audio_urls[0];
+      ctx.rawUrls = task.audio_urls.filter((u: unknown): u is string => typeof u === 'string' && Boolean(u));
       await save();
     }
     const rawUrl = ctx.rawUrl;
-    if (!ctx.audioUrl) {
+    const rawUrls = ctx.rawUrls?.length ? ctx.rawUrls : [rawUrl];
+    const persistVariant = async (variantRawUrl: string, variantIndex: number): Promise<string> => {
+      const suffix = variantIndex === 0 ? '' : `-${variantIndex}`;
       if (ctx.params.task === 'lego') {
         // Worker isolates regional lego cleanly with 15 ms cosine fades; skip destructive 0.88 full-mix RMS inflation.
-        ctx.audioUrl = await guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}.wav`, rawUrl));
-      } else if (ctx.provenance?.region) {
-        const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(rawUrl)]);
+        return guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}${suffix}.wav`, variantRawUrl));
+      }
+      if (ctx.provenance?.region) {
+        const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(variantRawUrl)]);
         const decodedSource = await decodeWave(source.buffer);
         const srcDur = readWave(decodedSource).duration;
         const decodedGen = await decodeWave(generated.buffer);
@@ -272,30 +276,35 @@ export async function finalizeEditResult(params: {
             rampSec: 0.025,
             targetRatio: 1.0,
           });
-          ctx.provenance.outputDuration = readWave(matchedGen).duration;
-          ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, matchedGen, 'audio/wav'));
-        } else {
-          const matchedGen = matchLoudness(decodedGen, decodedSource, {
-            genRegion,
-            refRegion,
-            targetRatio: 1.0,
-          });
-          const composed = await composeEdit(decodedSource, matchedGen, region);
-          ctx.provenance.outputDuration = readWave(composed).duration;
-          ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, composed, 'audio/wav'));
+          if (variantIndex === 0) ctx.provenance.outputDuration = readWave(matchedGen).duration;
+          return guarded(assertLease, () => stageToR2('versions', `edits/${id}${suffix}.wav`, matchedGen, 'audio/wav'));
         }
-      } else if (ctx.provenance?.sourceUrl && ['remix', 'complete'].includes(ctx.params.task)) {
-        const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(rawUrl)]);
+        const matchedGen = matchLoudness(decodedGen, decodedSource, {
+          genRegion,
+          refRegion,
+          targetRatio: 1.0,
+        });
+        const composed = await composeEdit(decodedSource, matchedGen, region);
+        if (variantIndex === 0) ctx.provenance.outputDuration = readWave(composed).duration;
+        return guarded(assertLease, () => stageToR2('versions', `edits/${id}${suffix}.wav`, composed, 'audio/wav'));
+      }
+      if (ctx.provenance?.sourceUrl && ['remix', 'complete'].includes(ctx.params.task)) {
+        const [source, generated] = await Promise.all([readAudio(ctx.provenance.sourceUrl), readAudio(variantRawUrl)]);
         const [decodedSource, decodedGen] = await Promise.all([decodeWave(source.buffer), decodeWave(generated.buffer)]);
         const matched = matchLoudness(decodedGen, decodedSource, { targetRatio: 1.0 });
-        ctx.provenance.outputDuration = readWave(matched).duration;
-        ctx.audioUrl = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, matched, 'audio/wav'));
-      } else {
-        ctx.audioUrl = await guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}.wav`, rawUrl));
+        if (variantIndex === 0) ctx.provenance.outputDuration = readWave(matched).duration;
+        return guarded(assertLease, () => stageToR2('versions', `edits/${id}${suffix}.wav`, matched, 'audio/wav'));
       }
+      return guarded(assertLease, () => persistAudioToR2('versions', `edits/${id}${suffix}.wav`, variantRawUrl));
+    };
+    if (!ctx.audioUrl) {
+      const persistedUrls = await Promise.all(rawUrls.map((u, idx) => persistVariant(u, idx)));
+      ctx.audioUrl = persistedUrls[0];
+      ctx.audioUrls = persistedUrls;
       await save();
     }
     const audioUrl = ctx.audioUrl;
+    const allAudioUrls = ctx.audioUrls?.length ? ctx.audioUrls : [audioUrl];
     const stemId = ctx.provenance?.targetStemId ?? ctx.params.stemId ?? null;
     if (!ctx.take) {
       const takes = await listTakesBySong(params.songId);
@@ -303,30 +312,56 @@ export async function finalizeEditResult(params: {
       if (!ctx.take) {
         ctx.nextTake ??= nextTake(takes);
         await save();
-        ctx.take = await guarded(assertLease, () => createTake({
-          id: `take-${id}`,
-          song_id: params.songId,
-          stem_id: stemId,
-          take_number: ctx.nextTake,
-          model: ctx.model,
-          task: ctx.params.task,
-          prompt: ctx.params.prompt || null,
-          lyrics: ctx.params.lyrics ?? null,
-          editing_start: ctx.params.editStart ?? null,
-          editing_end: ctx.params.editEnd ?? null,
-          url: audioUrl,
-          waveform_url: null,
-          is_active: false,
-          seed: ctx.params.seed ?? null,
-          provenance: ctx.provenance ?? null,
-        }));
+        const createdTakes: any[] = [];
+        for (let idx = 0; idx < allAudioUrls.length; idx++) {
+          const variantTakeId = idx === 0 ? `take-${id}` : `take-${id}-${idx}`;
+          const existingVariant = takes.find((take) => take.id === variantTakeId);
+          if (existingVariant) {
+            createdTakes.push(existingVariant);
+            continue;
+          }
+          const created = await guarded(assertLease, () => createTake({
+            id: variantTakeId,
+            song_id: params.songId,
+            stem_id: stemId,
+            take_number: ctx.nextTake! + idx,
+            model: ctx.model,
+            task: ctx.params.task,
+            prompt: ctx.params.prompt || null,
+            lyrics: ctx.params.lyrics ?? null,
+            editing_start: ctx.params.editStart ?? null,
+            editing_end: ctx.params.editEnd ?? null,
+            url: allAudioUrls[idx],
+            waveform_url: null,
+            is_active: false,
+            seed: ctx.params.seed !== undefined ? ctx.params.seed + idx : null,
+            provenance: ctx.provenance ?? null,
+          }));
+          createdTakes.push(created);
+        }
+        ctx.take = createdTakes[0];
+        ctx.takes = createdTakes;
       }
       await save();
     }
-    ctx.result = { status: 'ready', progress: 100, versionState: 'pending', take: ctx.take, audioUrl: ctx.audioUrl, audioUrls: [ctx.audioUrl] };
+    ctx.result = {
+      status: 'ready',
+      progress: 100,
+      versionState: 'pending',
+      take: ctx.take,
+      ...(ctx.takes && ctx.takes.length > 1 ? { takes: ctx.takes } : {}),
+      audioUrl: ctx.audioUrl,
+      audioUrls: allAudioUrls,
+    };
     await guarded(assertLease, () => setTaskContext(params.taskId, ctx, { terminal: true }));
-    const liveUrl = presentAudio(ctx.audioUrl);
-    return { ...ctx.result, take: presentItem(ctx.take), audioUrl: liveUrl, audioUrls: [liveUrl] };
+    const liveUrls = allAudioUrls.map((u) => presentAudio(u));
+    return {
+      ...ctx.result,
+      take: presentItem(ctx.take),
+      ...(ctx.takes && ctx.takes.length > 1 ? { takes: ctx.takes.map((t: any) => presentItem(t)) } : {}),
+      audioUrl: liveUrls[0],
+      audioUrls: liveUrls,
+    };
   });
   if (output && (output.status === 'ready' || output.status === 'error')) {
     await clearStemRefreshTask(params.songId, params.taskId);

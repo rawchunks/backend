@@ -128,7 +128,7 @@ describe('editing Service: dispatch and model routing', () => {
     }));
     expect(payload.reference_audio_path).toBeUndefined();
   });
-  it('forwards supported lego canonical instruction and track class controls without dead global_caption or reference_audio', async () => {
+  it('forwards supported lego canonical instruction, global_caption, and track class controls without reference_audio', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({ ...base, task: 'lego', globalCaption: 'mix', trackName: 'drums', trackClasses: ['drums'] });
     const payload = m.releaseTask.mock.calls[0][0];
@@ -138,9 +138,9 @@ describe('editing Service: dispatch and model routing', () => {
       track_name: 'drums',
       track_classes: ['drums'],
       instruction: 'Generate the DRUMS track based on the audio context:',
+      global_caption: 'mix',
       use_adg: true,
     }));
-    expect(payload.global_caption).toBeUndefined();
     expect(payload.reference_audio_path).toBeUndefined();
   });
   it('requires an explicit extension duration', async () => {

@@ -27,6 +27,9 @@ export interface Hooks {
     userAddress?: string;
     refresh?: boolean;
     refreshMasterUrl?: string;
+    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard';
+    separatorModel?: 'htdemucs' | 'bs_roformer' | 'hybrid' | 'stems_cpp';
+    audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }) => Promise<any>;
   finalizeEditResult: (params: {
     taskId: string;

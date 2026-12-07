@@ -1,4 +1,4 @@
-import { dispatchEditTask, separateStems, type Edit } from './dispatch.js';
+import { cancelEditTask, dispatchEditTask, separateStems, type Edit } from './dispatch.js';
 import { finalizeEditResult } from './finalize.js';
 import { awaitSongStems, type Hooks } from './stems.js';
 import {
@@ -44,8 +44,15 @@ export class Service {
     userAddress?: string;
     refresh?: boolean;
     refreshMasterUrl?: string;
+    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard';
+    separatorModel?: 'htdemucs' | 'bs_roformer' | 'hybrid' | 'stems_cpp';
+    audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }): Promise<any> {
     return separateStems(params, (p) => this.finalizeEditResult(p));
+  }
+
+  async cancelEditTask(jobId: string, options?: { model?: string }) {
+    return cancelEditTask(jobId, options);
   }
 
   async dispatchEditTask(params: Edit, meta?: { refresh?: boolean; refreshMasterUrl?: string }): Promise<any> {

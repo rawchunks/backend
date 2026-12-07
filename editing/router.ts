@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import type {} from '@fastify/multipart';
 import { z } from 'zod';
-import { bindTaskPayment, deferPayment, requireSessionPayment } from '../broker/payment.js';
+import { bindTaskPayment, deferPayment, requireSessionPayment, settleTaskPayment } from '../broker/payment.js';
 import { PRICING } from '../broker/pricing.js';
 import { stateStreams, streamTask } from '../broker/stream.js';
-import { subscribeTask } from '../broker/valkey.js';
+import { getTaskContext, subscribeTask } from '../broker/valkey.js';
 import {
   deleteWipState,
   getCachedPeaks,
@@ -15,12 +15,19 @@ import {
   WIP_TTL_SECONDS,
 } from '../broker/wip.js';
 import { checkUser, readSong, readStem, readTake, readUser } from '../databases/guard.js';
+import { listTakesBySong } from '../databases/takes.js';
+import { readStoredAlignment } from '../scribe/store.js';
 import { getR2Url } from '../storage/bucket.js';
 import { fetchPublicMedia } from '../storage/http.js';
 import { readAudio, serveMedia, uploadToR2 } from '../storage/r2.js';
-import { analyzeRhythm } from './analysis.js';
+import { analyzeRhythm, buildSongScore } from './analysis.js';
+import { alignEditingRoutes } from './align.js';
 import { extractWavBipolarPeaks, getInMemoryPeaks, readWave, setInMemoryPeaks } from './audio.js';
+import { dagEditingRoutes } from './dag.js';
+import { latentEditingRoutes } from './latent.js';
 import { canonicalUrl } from './lineage.js';
+import { transcribeEditingRoutes } from './transcribe.js';
+import { unmaskEditingRoutes } from './unmask.js';
 import {
   activateSchema,
   applySchema,
@@ -162,7 +169,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/extract', async (request, reply) => {
+  fastify.post('/extract', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const raw = (request.body ?? {}) as Record<string, unknown>;
       if (typeof raw.trackName === 'string' || typeof raw.stemType === 'string') {
@@ -344,7 +351,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     editEnd: rest.editEnd ?? end,
   }));
 
-  fastify.post('/isolate', async (request, reply) => {
+  fastify.post('/isolate', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const p = separateSchema.parse(request.body);
       const res = await service.separateStems({
@@ -352,11 +359,34 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         stemType: p.stemType || 'all',
         srcAudioUrl: p.srcAudioUrl,
         userAddress: p.userAddress,
+        ...(p.separatorMode ? { separatorMode: p.separatorMode } : {}),
+        ...(p.separatorModel ? { separatorModel: p.separatorModel } : {}),
+        ...(p.audioFormat ? { audioFormat: p.audioFormat } : {}),
       });
       return reply.status(200).send(res);
     } catch (err: any) {
       request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Isolate failed to initiate' });
+    }
+  });
+
+  fastify.post('/cancel/:jobId', async (request, reply) => {
+    try {
+      readUser(request);
+      const { jobId } = z.object({ jobId: z.string().min(1).max(256) }).parse(request.params);
+      const ctx = await getTaskContext<{ params?: { songId?: string }; model?: string }>(jobId).catch(() => null);
+      if (ctx?.params?.songId) {
+        await readSong(request, ctx.params.songId);
+      }
+      const cancelled = await service.cancelEditTask(jobId, { model: ctx?.model });
+      void settleTaskPayment(jobId, false, { reason: 'Cancelled by user' }).catch(() => {});
+      return reply.status(200).send(cancelled);
+    } catch (err: any) {
+      const status = err instanceof z.ZodError ? 400 : err.statusCode || 500;
+      if (status >= 500) request.log.error(err);
+      return reply.status(status).send({
+        error: err.message || 'Failed to cancel edit job',
+      });
     }
   });
 
@@ -469,11 +499,20 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { song } = await readSong(request, songId);
       if (!song.url) return reply.status(404).send({ error: 'Song audio is not ready yet' });
-      const { buffer } = await readAudio(song.url);
+      const [{ buffer }, takes] = await Promise.all([
+        readAudio(song.url),
+        listTakesBySong(songId).catch(() => []),
+      ]);
       const rhythm = await analyzeRhythm(buffer, { bpm: hintBpm, meter, cacheUrl: song.url });
-      return reply.send(rhythm);
+      const aligned = readStoredAlignment(takes);
+      const words = Array.isArray(aligned?.words)
+        ? aligned.words.map((w) => ({ text: w.text, start: w.start, end: w.end }))
+        : [];
+      return reply.send(buildSongScore(rhythm, words));
     } catch (err: any) {
-      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Audio analysis failed' });
+      const status = err instanceof z.ZodError ? 400 : err.statusCode || 500;
+      if (status >= 500) request.log.error(err);
+      return reply.status(status).send({ error: err.message || 'Audio analysis failed' });
     }
   });
 
@@ -494,4 +533,12 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     const destination = getR2Url('versions', key);
     return serveMedia(request, reply, destination, 'audio/wav');
   });
+};
+
+export const frontierEditingRouter: FastifyPluginAsync = async (fastify) => {
+  await fastify.register(dagEditingRoutes);
+  await fastify.register(alignEditingRoutes);
+  await fastify.register(transcribeEditingRoutes);
+  await fastify.register(unmaskEditingRoutes);
+  await fastify.register(latentEditingRoutes);
 };
