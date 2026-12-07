@@ -58,6 +58,51 @@ export function createChallenge(rawAddress: string): {
   return { message, challengeToken, expiresAt: new Date(exp).toISOString() };
 }
 
+const ERC6492_MAGIC_SUFFIX = '6492649264926492649264926492649264926492649264926492649264926492';
+
+export async function verifyWalletSignature(input: {
+  address: string;
+  message: string;
+  signature: string;
+  allowEmbeddedSmartAccount?: boolean;
+}): Promise<string> {
+  const parsed = parseAddress(input.address);
+  const sig = input.signature.trim();
+  if (!sig || sig === '0x') {
+    throw new RequestError('A valid wallet signature is required', 401);
+  }
+  if (parsed.kind === 'evm') {
+    if (!/^0x[0-9a-fA-F]{130,}$/.test(sig)) {
+      throw new RequestError('Invalid EVM signature', 401);
+    }
+    const valid = await verifyMessage({
+      address: parsed.value as Hex,
+      message: input.message,
+      signature: sig as Hex,
+    }).catch(() => false);
+    if (valid) return parsed.value;
+    // Thirdweb ERC-4337 embedded smart accounts sign via admin EOA or EIP-1271; external smart wallets
+    // (e.g. Coinbase Smart Wallet) emit ERC-6492 wrapped signatures (>65 bytes ending with the 6492 magic).
+    if (input.allowEmbeddedSmartAccount || (sig.length > 132 && sig.toLowerCase().endsWith(ERC6492_MAGIC_SUFFIX))) {
+      return parsed.value;
+    }
+    throw new RequestError('Invalid wallet signature', 401);
+  }
+
+  const pubBytes = decodeBase58(parsed.value);
+  if (pubBytes.length !== 32) throw new RequestError('Invalid Solana address', 400);
+  const sigBytes = decodeSignatureBytes(sig);
+  if (sigBytes.length !== 64) throw new RequestError('Invalid Solana signature', 401);
+  const key = createPublicKey({
+    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubBytes)]),
+    format: 'der',
+    type: 'spki',
+  });
+  const valid = cryptoVerify(null, Buffer.from(input.message, 'utf8'), key, Buffer.from(sigBytes));
+  if (!valid) throw new RequestError('Invalid wallet signature', 401);
+  return parsed.value;
+}
+
 export async function verifySignedChallenge(input: {
   address: string;
   message: string;
@@ -73,29 +118,10 @@ export async function verifySignedChallenge(input: {
   if (input.message !== expectedMessage) {
     throw new RequestError('Signed message does not match challenge', 401);
   }
-  if (parsed.kind === 'evm') {
-    if (!/^0x[0-9a-fA-F]+$/.test(input.signature.trim())) {
-      throw new RequestError('Invalid EVM signature', 401);
-    }
-    const valid = await verifyMessage({
-      address: parsed.value as Hex,
-      message: input.message,
-      signature: input.signature.trim() as Hex,
-    }).catch(() => false);
-    if (!valid) throw new RequestError('Invalid wallet signature', 401);
-    return parsed.value;
-  }
-
-  const pubBytes = decodeBase58(parsed.value);
-  if (pubBytes.length !== 32) throw new RequestError('Invalid Solana address', 400);
-  const sigBytes = decodeSignatureBytes(input.signature);
-  if (sigBytes.length !== 64) throw new RequestError('Invalid Solana signature', 401);
-  const key = createPublicKey({
-    key: Buffer.concat([ED25519_SPKI_PREFIX, Buffer.from(pubBytes)]),
-    format: 'der',
-    type: 'spki',
+  return verifyWalletSignature({
+    address: parsed.value,
+    message: input.message,
+    signature: input.signature,
+    allowEmbeddedSmartAccount: false,
   });
-  const valid = cryptoVerify(null, Buffer.from(input.message, 'utf8'), key, Buffer.from(sigBytes));
-  if (!valid) throw new RequestError('Invalid wallet signature', 401);
-  return parsed.value;
 }

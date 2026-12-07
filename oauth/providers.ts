@@ -72,6 +72,12 @@ export function verifyTelegramAuthData(authData: Record<string, any>, botToken: 
     throw new Error('Missing Telegram authorization hash');
   }
 
+  const rawAuthDate = Number(authData.auth_date);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isFinite(rawAuthDate) || rawAuthDate <= 0 || rawAuthDate > nowSec + 60 || nowSec - rawAuthDate > 900) {
+    throw new Error('Expired or invalid Telegram authorization timestamp');
+  }
+
   const checkEntries: string[] = [];
   for (const key of Object.keys(authData).sort()) {
     if (key === 'hash') continue;

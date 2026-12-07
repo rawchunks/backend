@@ -148,6 +148,7 @@ export async function hydrateVerifiedSession(request: FastifyRequest): Promise<v
             sub: cached.owner,
             evm: cached.addresses[0],
             svm: cached.addresses[1],
+            emb: true,
             iat: 0,
             exp: Number.MAX_SAFE_INTEGER,
           };
@@ -159,6 +160,7 @@ export async function hydrateVerifiedSession(request: FastifyRequest): Promise<v
         sub: identity.owner,
         evm: identity.addresses[0],
         svm: identity.addresses[1],
+        emb: true,
         iat: 0,
         exp: Number.MAX_SAFE_INTEGER,
       };

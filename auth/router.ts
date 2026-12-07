@@ -82,6 +82,7 @@ export const authRouter: FastifyPluginAsync = async (app) => {
     try {
       const walletToken = request.headers['x-wallet-auth-token'];
       let pair = null;
+      let isEmbedded = false;
 
       if (typeof walletToken === 'string' && walletToken.trim().length > 0) {
         const reqAddr =
@@ -89,6 +90,7 @@ export const authRouter: FastifyPluginAsync = async (app) => {
             ? request.headers['x-session-user-address']
             : null;
         pair = await ensureEmbeddedPair(walletToken, reqAddr);
+        isEmbedded = true;
       } else {
         const body = sessionBodySchema.parse(request.body);
         if (!body?.address || !body?.message || !body?.signature || !body?.challengeToken) {
@@ -109,7 +111,7 @@ export const authRouter: FastifyPluginAsync = async (app) => {
         }
       }
 
-      const token = setSessionCookies(request, reply, pair);
+      const token = setSessionCookies(request, reply, pair, { embedded: isEmbedded });
       return reply.send({
         authenticated: true,
         authorized: Boolean(pair.isAdmin || pair.isWriter),

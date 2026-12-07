@@ -25,6 +25,7 @@ export interface Payload {
   sub: string;
   evm?: string;
   svm?: string;
+  emb?: boolean;
   iat: number;
   exp: number;
 }
@@ -151,20 +152,26 @@ export function buildIdentityCookieValue(pair: Identity): string {
   }));
 }
 
-export function createSessionToken(pair: Identity): string {
+export function createSessionToken(pair: Identity, options?: { embedded?: boolean }): string {
   const sub = pair.evmAddress || pair.svmAddress || '';
   const now = Math.floor(Date.now() / 1000);
   return signToken({
     sub,
     ...(pair.evmAddress ? { evm: pair.evmAddress } : {}),
     ...(pair.svmAddress ? { svm: pair.svmAddress } : {}),
+    ...(options?.embedded ? { emb: true } : {}),
     iat: now,
     exp: now + SESSION_TTL_SEC,
   } satisfies Payload);
 }
 
-export function setSessionCookies(request: FastifyRequest, reply: FastifyReply, pair: Identity): string {
-  const sessionToken = createSessionToken(pair);
+export function setSessionCookies(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  pair: Identity,
+  options?: { embedded?: boolean },
+): string {
+  const sessionToken = createSessionToken(pair, options);
   const sessionCookie = `${SESSION_COOKIE}=${sessionToken}; ${cookieAttributes(request, true, SESSION_TTL_SEC)}`;
   const identityCookie = `${IDENTITY_COOKIE}=${buildIdentityCookieValue(pair)}; ${cookieAttributes(request, false, SESSION_TTL_SEC)}`;
   reply.header('Set-Cookie', [sessionCookie, identityCookie]);
