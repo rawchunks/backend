@@ -1,18 +1,16 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import {
-  PRICING,
-  deferPayment,
-  extractSessionToken,
-  parseComposeToken,
-  requireSessionPayment,
-} from '../broker/payment.js';
+import { extractSessionToken, parseComposeToken } from '../broker/compose.js';
+import { deferPayment, requireSessionPayment } from '../broker/payment.js';
+import { PRICING } from '../broker/pricing.js';
 import { stateStreams } from '../broker/stream.js';
 import { subscribeCheck } from '../broker/valkey.js';
+import { RequestError } from '../databases/error.js';
+import { checkUserOrPair, readUser } from '../databases/guard.js';
 import { getSongById } from '../databases/songs.js';
-import { RequestError, checkUserOrPair, readUser } from '../databases/users.js';
-import { describeSignatureShape, isChecksConfigured, verifyWebhookSignature } from './provider.js';
+import { isChecksConfigured } from './provider.js';
 import { checksService, type Prepared } from './service.js';
+import { describeSignatureShape, verifyWebhookSignature } from './webhook.js';
 
 const createSchema = z.object({
   songId: z.string().trim().min(1).max(128),

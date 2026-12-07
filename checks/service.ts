@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
+import { bindTaskPayment, finalizePayment, settleTaskPayment } from '../broker/payment.js';
+import { publishCheck, withJobLock } from '../broker/valkey.js';
 import type { Check, Scope } from '../databases/schema/checks.js';
 import type { Song } from '../databases/schema/songs.js';
-import * as store from './store.js';
-import * as provider from './provider.js';
 import * as storage from '../storage/r2.js';
-import { publishCheck, withJobLock } from '../broker/valkey.js';
-import { bindTaskPayment, finalizePayment, settleTaskPayment } from '../broker/payment.js';
+import { enrichMatches } from './enrich.js';
+import { interpretScan, type Scan } from './parse.js';
+import * as provider from './provider.js';
+import * as store from './store.js';
 
 const RECONCILE_INTERVAL_MS = 5_000;
 const RECONCILE_MIN_AGE_MS = 15_000;
@@ -32,6 +34,8 @@ export interface Dispatch {
 interface Dependencies {
   store: typeof store;
   provider: typeof provider;
+  interpretScan: typeof interpretScan;
+  enrichMatches: typeof enrichMatches;
   readAudio: typeof storage.readAudio;
   lock: typeof withJobLock;
   publish: typeof publishCheck;
@@ -63,6 +67,8 @@ export class ChecksService {
     this.d = {
       store,
       provider,
+      interpretScan,
+      enrichMatches,
       readAudio: (url, fallback) => storage.readAudio(url, fallback),
       lock: (resource, op) => withJobLock(resource, op),
       publish: (id, payload) => publishCheck(id, payload),
@@ -207,7 +213,7 @@ export class ChecksService {
     return failed;
   }
 
-  async applyScanResult(check: Check, scan: provider.Scan): Promise<Check> {
+  async applyScanResult(check: Check, scan: Scan): Promise<Check> {
     return this.d.lock(`check:finalize:${check.id}`, async () => {
       const current = (await this.d.store.findCheckById(check.id)) ?? check;
       if (current.status === 'ready' || current.status === 'error') {
@@ -218,8 +224,8 @@ export class ChecksService {
       }
       if (scan.state === 1 || scan.state === -1) {
         const matches =
-          scan.matches.length > 0 && typeof this.d.provider.enrichMatches === 'function'
-            ? await this.d.provider.enrichMatches(scan.matches).catch(() => scan.matches)
+          scan.matches.length > 0 && typeof this.d.enrichMatches === 'function'
+            ? await this.d.enrichMatches(scan.matches).catch(() => scan.matches)
             : scan.matches;
         const updated =
           (await this.d.store.updateCheck(current.id, {
@@ -253,7 +259,7 @@ export class ChecksService {
     if (!fileId) return null;
     const check = await this.d.store.findCheckByProviderJob(fileId);
     if (!check) return null;
-    const scan = this.d.provider.interpretScan({
+    const scan = this.d.interpretScan({
       state: payload.state,
       duration: payload.duration,
       results: payload.results,

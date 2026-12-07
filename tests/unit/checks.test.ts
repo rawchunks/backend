@@ -6,6 +6,7 @@ const valkeyState = vi.hoisted(() => ({
   kv: new Map<string, string>(),
   sets: new Map<string, Set<string>>(),
   published: [] as Array<{ checkId: string; payload: any }>,
+  hooks: new Set<(taskId: string, ctx: unknown) => Promise<void> | void>(),
 }));
 
 const storageMocks = vi.hoisted(() => ({
@@ -52,6 +53,13 @@ vi.mock('../../broker/valkey.js', () => ({
     sscan: vi.fn(async (k: string) => ['0', Array.from(valkeyState.sets.get(k) ?? [])]),
     publish: vi.fn(async () => 1),
   },
+  assertId: vi.fn(),
+  registerTaskContextHook: vi.fn((hook: (taskId: string, ctx: unknown) => Promise<void> | void) => {
+    valkeyState.hooks.add(hook);
+    return () => {
+      valkeyState.hooks.delete(hook);
+    };
+  }),
   getTaskContext: vi.fn(async (id: string) => {
     const raw = valkeyState.kv.get(`context:${id}`);
     return raw ? JSON.parse(raw) : null;
@@ -59,6 +67,7 @@ vi.mock('../../broker/valkey.js', () => ({
   withJobLock: vi.fn(async (_key: string, fn: (lease: any) => Promise<any>) =>
     fn({
       save: async (id: string, value: any) => {
+        for (const hook of valkeyState.hooks) await hook(id, value);
         valkeyState.kv.set(`context:${id}`, JSON.stringify(value));
       },
       assert: async () => {},
@@ -124,14 +133,15 @@ import { clearPostgres, closePostgres, databaseCause, fixtures, initializePostgr
 import { runMigrations } from '../../databases/migrate.js';
 import { createSong, deleteSong, updateSong } from '../../databases/songs.js';
 import { putWalletPair } from '../../databases/users.js';
-import {
-  PRICING,
-  installPaymentLifecycle,
-  recoverPayments,
-} from '../../broker/payment.js';
+import { PRICING } from '../../broker/pricing.js';
+import { installPaymentLifecycle } from '../../broker/payment.js';
+import { recoverPayments } from '../../broker/recovery.js';
 import { installCreditBilling, recoverCreditServices } from '../../credits/billing.js';
-import { musicOptions } from '../../options.js';
+import { musicOptions } from '../../options/router.js';
+import { enrichMatches } from '../../checks/enrich.js';
+import * as parse from '../../checks/parse.js';
 import * as provider from '../../checks/provider.js';
+import * as webhook from '../../checks/webhook.js';
 import * as checkStore from '../../checks/store.js';
 import { ChecksService, checksService } from '../../checks/service.js';
 import { checksRouter } from '../../checks/router.js';
@@ -153,7 +163,7 @@ function createComposeJwt(sub: string, network = 'eip155:84532'): string {
 }
 
 function signWebhook(rawBody: string, pat = TEST_PAT): string {
-  const secret = provider.deriveWebhookSecret(pat);
+  const secret = webhook.deriveWebhookSecret(pat);
   return createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
 }
 
@@ -305,7 +315,7 @@ describe('checks schema, migration constraints, and active deduplication index',
 
 describe('ACRCloud structured parsing, multi-segment collapsing, and state codes', () => {
   it('collapses multi-segment hits across music[] and cover_songs[] by ISRC and title+artists', () => {
-    const parsed = provider.parseResults({
+    const parsed = parse.parseResults({
       music: [
         {
           offset: 30,
@@ -410,7 +420,7 @@ describe('ACRCloud structured parsing, multi-segment collapsing, and state codes
   });
 
   it('maps cover-only matches to caution with null score and interprets state -1, 1, -2, -3', () => {
-    const coverOnly = provider.interpretScan({
+    const coverOnly = parse.interpretScan({
       state: 1,
       duration: 120,
       results: {
@@ -426,13 +436,13 @@ describe('ACRCloud structured parsing, multi-segment collapsing, and state codes
     expect(coverOnly).toMatchObject({ state: 1, risk: 'caution', score: null, durationMs: 120000 });
     expect(coverOnly.matches[0].kind).toBe('melody');
 
-    const noMatches = provider.interpretScan({ state: -1, duration: 95 });
+    const noMatches = parse.interpretScan({ state: -1, duration: 95 });
     expect(noMatches).toEqual({ state: -1, risk: 'clear', score: null, matches: [], durationMs: 95000 });
 
-    const invalidAudio = provider.interpretScan({ state: -2 });
+    const invalidAudio = parse.interpretScan({ state: -2 });
     expect(invalidAudio).toEqual({ state: -2, risk: null, score: null, matches: [] });
 
-    const downloadError = provider.interpretScan({ state: -3 });
+    const downloadError = parse.interpretScan({ state: -3 });
     expect(downloadError).toEqual({ state: -3, risk: null, score: null, matches: [] });
   });
 });
@@ -452,7 +462,7 @@ describe('ACRCloud container auto-discovery and HMAC verification', () => {
     expect(first).toEqual({
       id: 40558,
       region: 'us-west-2',
-      callbackSecret: provider.deriveWebhookSecret(TEST_PAT),
+      callbackSecret: webhook.deriveWebhookSecret(TEST_PAT),
     });
     expect(second).toEqual(first);
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -460,22 +470,22 @@ describe('ACRCloud container auto-discovery and HMAC verification', () => {
 
   it('validates HMAC-SHA256 webhook signatures in constant time and rejects forgeries', () => {
     const body = JSON.stringify({ file_id: 'job-1', state: -1 });
-    const secret = provider.deriveWebhookSecret(TEST_PAT);
+    const secret = webhook.deriveWebhookSecret(TEST_PAT);
     const hexSig = signWebhook(body);
     const b64Sig = createHmac('sha256', secret).update(body).digest('base64');
     const ts = '1796577600';
     const kvSig = `kid=checks,t=${ts},v1=${createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')}`;
     const sha1B64 = createHmac('sha1', secret).update(body).digest('base64');
 
-    expect(provider.verifyWebhookSignature(body, { 'x-acr-signature': hexSig })).toBe(true);
-    expect(provider.verifyWebhookSignature(body, { 'x-hub-signature-256': `sha256=${hexSig}` })).toBe(true);
-    expect(provider.verifyWebhookSignature(body, { 'x-signature': b64Sig })).toBe(true);
-    expect(provider.verifyWebhookSignature(body, { 'x-signature': kvSig })).toBe(true);
-    expect(provider.verifyWebhookSignature(body, { 'x-signature': sha1B64 })).toBe(true);
-    expect(provider.verifyWebhookSignature(body, {})).toBe(false);
-    expect(provider.verifyWebhookSignature(body, { 'x-acr-signature': 'deadbeef' })).toBe(false);
-    expect(provider.verifyWebhookSignature(`${body} `, { 'x-acr-signature': hexSig })).toBe(false);
-    expect(provider.verifyWebhookSignature(`${body} `, { 'x-signature': kvSig })).toBe(false);
+    expect(webhook.verifyWebhookSignature(body, { 'x-acr-signature': hexSig })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, { 'x-hub-signature-256': `sha256=${hexSig}` })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, { 'x-signature': b64Sig })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, { 'x-signature': kvSig })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, { 'x-signature': sha1B64 })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, {})).toBe(false);
+    expect(webhook.verifyWebhookSignature(body, { 'x-acr-signature': 'deadbeef' })).toBe(false);
+    expect(webhook.verifyWebhookSignature(`${body} `, { 'x-acr-signature': hexSig })).toBe(false);
+    expect(webhook.verifyWebhookSignature(`${body} `, { 'x-signature': kvSig })).toBe(false);
   });
 });
 
@@ -981,10 +991,10 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
     // Timestamped HMAC verification
     const rawBody = '{"file_id":"acr-file-999","state":1}';
     const ts = '1796577600';
-    const tsSig = createHmac('sha256', provider.deriveWebhookSecret(TEST_PAT))
+    const tsSig = createHmac('sha256', webhook.deriveWebhookSecret(TEST_PAT))
       .update(`${ts}.${rawBody}`)
       .digest('hex');
-    expect(provider.verifyWebhookSignature(rawBody, { 'x-acr-signature': tsSig, 'x-acr-timestamp': ts })).toBe(true);
+    expect(webhook.verifyWebhookSignature(rawBody, { 'x-acr-signature': tsSig, 'x-acr-timestamp': ts })).toBe(true);
 
     // Timeout & reconcilePending via isolated ChecksService
     const staleCreated = new Date(Date.now() - 250_000);
@@ -1049,7 +1059,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
     expect(afterEdit.json().previous.id).toBe('chk-old-url');
 
     // Rich ACRCloud metadata parsing (Spotify/Apple/Deezer/YouTube links, rights_claim, sourceStart/End) + preview enrichment
-    const richParsed = provider.parseResults({
+    const richParsed = parse.parseResults({
       cover_songs: [
         {
           offset: 137.76,
@@ -1101,7 +1111,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
         youtube: 'https://www.youtube.com/watch?v=abc123XYZ&t=210s',
       },
     });
-    const enriched = await provider.enrichMatches(richParsed.matches, async (url) => {
+    const enriched = await enrichMatches(richParsed.matches, async (url) => {
       if (String(url).includes('itunes.apple.com')) {
         return new Response(
           JSON.stringify({
