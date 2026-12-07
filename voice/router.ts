@@ -1,31 +1,37 @@
-import { FastifyInstance } from 'fastify';
+import type { FastifyPluginAsync } from 'fastify';
+import type { MultipartFile } from '@fastify/multipart';
+import { bindTaskPayment, deferPayment, finalizePayment, requireSessionPayment } from '../broker/payment.js';
+import { PRICING } from '../broker/pricing.js';
 import { stateStreams } from '../broker/stream.js';
 import { subscribeVoice } from '../broker/valkey.js';
-import type { MultipartFile } from '@fastify/multipart';
+import { RequestError } from '../databases/error.js';
+import { checkUserOrPair, readSong, readUser } from '../databases/guard.js';
+import { validateVoiceCreator, validateVoiceFormat, VoiceInputError } from './format.js';
 import { voiceService } from './service.js';
-import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './format.js';
-import { RequestError, checkUserOrPair, readUser, readSong } from '../databases/users.js';
 
 const validText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
+
 function multipartText(field: unknown): string | undefined {
   if (field === undefined) return undefined;
-  if (!field || typeof field !== 'object' || Array.isArray(field) || !('value' in field) || typeof field.value !== 'string') throw new VoiceInputError('Multipart text fields must be supplied once');
+  if (!field || typeof field !== 'object' || Array.isArray(field) || !('value' in field) || typeof field.value !== 'string') {
+    throw new VoiceInputError('Multipart text fields must be supplied once');
+  }
   return field.value;
 }
+
 function errorReply(reply: any, error: any, fallback: string) {
   if (error instanceof RequestError) return reply.status(error.statusCode).send({ error: error.message });
   const oversized = error?.code === 'FST_REQ_FILE_TOO_LARGE';
   if (error?.code === 'FST_FILES_LIMIT') return reply.status(400).send({ error: 'Upload one audio file' });
   const malformed = error instanceof VoiceInputError || error?.statusCode === 400 || /multipart|boundary|unexpected end|premature close/i.test(error?.message || '');
-  return reply.status(oversized ? 413 : malformed ? 400 : 500).send({ error: oversized ? 'Audio file exceeds upload limit' : malformed ? (error instanceof VoiceInputError ? error.message : 'Invalid multipart request') : fallback });
+  return reply.status(oversized ? 413 : malformed ? 400 : 500).send({
+    error: oversized ? 'Audio file exceeds upload limit' : malformed ? (error instanceof VoiceInputError ? error.message : 'Invalid multipart request') : fallback,
+  });
 }
 
-import { bindTaskPayment, deferPayment, finalizePayment, requireSessionPayment } from '../broker/payment.js';
-
-const voicePrice = { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' };
-
-export default async function voiceRoutes(app: FastifyInstance) {
+export const voiceRouter: FastifyPluginAsync = async (app) => {
   const streamState = stateStreams(app);
+
   // Flow (i): Save Voice from an existing generated song
   app.post<{
     Body: {
@@ -41,11 +47,10 @@ export default async function voiceRoutes(app: FastifyInstance) {
           return reply.status(400).send({ error: 'songId and creator are required' });
         }
       },
-      requireSessionPayment(voicePrice),
+      requireSessionPayment(PRICING.voiceTrain),
     ],
   }, async (req, reply) => {
     const { songId, name, creator } = req.body || {};
-
     try {
       const userAddress = readUser(req);
       const requestedCreator = validateVoiceCreator(creator);
@@ -66,7 +71,7 @@ export default async function voiceRoutes(app: FastifyInstance) {
   });
 
   // Flow (ii): Pre-generation Voice Upload in Studio
-  app.post('/upload', { preHandler: [requireSessionPayment(voicePrice)] }, async (req, reply) => {
+  app.post('/upload', { preHandler: [requireSessionPayment(PRICING.voiceTrain)] }, async (req, reply) => {
     try {
       const userAddress = readUser(req);
       let data: MultipartFile | undefined;
@@ -111,7 +116,6 @@ export default async function voiceRoutes(app: FastifyInstance) {
     if (!validText(creator)) {
       return reply.status(400).send({ error: 'creator query parameter is required' });
     }
-
     try {
       const userAddress = readUser(req);
       const requestedCreator = validateVoiceCreator(creator);
@@ -138,11 +142,13 @@ export default async function voiceRoutes(app: FastifyInstance) {
           const projected = current.creator === user ? current : { ...current, creator: user };
           return { voice: projected, status: current.status, ...(current.error ? { error: current.error } : {}) };
         },
-        terminal: state => ['ready', 'error'].includes(state.status),
+        terminal: (state) => ['ready', 'error'].includes(state.status),
         subscribe: (message, error) => subscribeVoice(req.params.id, message, error),
         intervalMs: 5000,
       });
-    } catch (error: any) { return errorReply(reply, error, 'Failed to retrieve voice events'); }
+    } catch (error: any) {
+      return errorReply(reply, error, 'Failed to retrieve voice events');
+    }
   });
 
   // Get specific voice by ID
@@ -165,4 +171,4 @@ export default async function voiceRoutes(app: FastifyInstance) {
       return errorReply(reply, err, 'Failed to retrieve voice');
     }
   });
-}
+};

@@ -1,10 +1,10 @@
 import { eq, desc, inArray, and, isNull, notInArray, sql } from 'drizzle-orm';
 import { songDb } from './client.js';
+import { normalizeAddress } from './address.js';
 import { voices, voiceAdapters, type Voice, type NewVoice, type VoiceAdapter, type NewVoiceAdapter } from './schema/voices.js';
-const owner = (address: string) => /^0x/i.test(address) ? address.toLowerCase() : address;
 
 export async function createVoice(data: NewVoice): Promise<Voice> {
-  return (await songDb.insert(voices).values({ ...data, creator: owner(data.creator) }).returning())[0];
+  return (await songDb.insert(voices).values({ ...data, creator: normalizeAddress(data.creator) }).returning())[0];
 }
 export async function getVoiceById(id: string): Promise<Voice | null> {
   return (await songDb.select().from(voices).where(eq(voices.id, id)).limit(1))[0] ?? null;
@@ -21,12 +21,12 @@ export async function getCanonicalVoice(id: string): Promise<Voice | null> {
   throw new Error('Voice canonical links contain a cycle');
 }
 export async function findVoiceByHash(creator: string, hash: string): Promise<Voice | null> {
-  return (await songDb.select().from(voices).where(and(eq(voices.creator, owner(creator)), eq(voices.hash, hash), isNull(voices.canonical_id))).limit(1))[0] ?? null;
+  return (await songDb.select().from(voices).where(and(eq(voices.creator, normalizeAddress(creator)), eq(voices.hash, hash), isNull(voices.canonical_id))).limit(1))[0] ?? null;
 }
 /** Binary registrations share an owner/hash row; recipe aliases retain their committed ID. */
 export async function createVoiceDeduplicated(data: NewVoice): Promise<Voice> {
   if (!data.hash) return createVoice(data);
-  const values = { ...data, creator: owner(data.creator) };
+  const values = { ...data, creator: normalizeAddress(data.creator) };
   const committed = async () => {
     const found = data.canonical_id ? await getVoiceById(data.id) : await findVoiceByHash(values.creator, data.hash!);
     if (found && data.canonical_id && (found.creator !== values.creator || found.canonical_id !== data.canonical_id || found.hash !== data.hash)) throw new Error('Voice alias registration identity mismatch');
@@ -45,14 +45,14 @@ export async function createVoiceDeduplicated(data: NewVoice): Promise<Voice> {
   return canonical;
 }
 export async function findVoiceBySource(creator: string, songId: string, sourceUrl: string): Promise<Voice | null> {
-  return (await songDb.select().from(voices).where(and(eq(voices.creator, owner(creator)), eq(voices.source_song_id, songId), sql`${voices.metadata}->>'source_url' = ${sourceUrl}`)).orderBy(voices.created_at, voices.id).limit(1))[0] ?? null;
+  return (await songDb.select().from(voices).where(and(eq(voices.creator, normalizeAddress(creator)), eq(voices.source_song_id, songId), sql`${voices.metadata}->>'source_url' = ${sourceUrl}`)).orderBy(voices.created_at, voices.id).limit(1))[0] ?? null;
 }
 export async function createVoiceFromSource(data: NewVoice): Promise<Voice> {
   if (!data.source_song_id || typeof data.metadata?.source_url !== 'string') throw new Error('Voice source identity is required');
   const existing = await findVoiceBySource(data.creator, data.source_song_id, data.metadata.source_url);
   if (existing) return existing;
   try {
-    const result = await songDb.insert(voices).values({ ...data, creator: owner(data.creator) }).onConflictDoNothing().returning();
+    const result = await songDb.insert(voices).values({ ...data, creator: normalizeAddress(data.creator) }).onConflictDoNothing().returning();
     if (result[0]) return result[0];
   } catch (error) {
     const committed = await findVoiceBySource(data.creator, data.source_song_id, data.metadata.source_url).catch(() => null);
@@ -64,7 +64,7 @@ export async function createVoiceFromSource(data: NewVoice): Promise<Voice> {
   return committed;
 }
 export async function listVoicesByCreator(creatorAddress: string): Promise<Voice[]> {
-  return songDb.select().from(voices).where(eq(voices.creator, owner(creatorAddress))).orderBy(desc(voices.created_at));
+  return songDb.select().from(voices).where(eq(voices.creator, normalizeAddress(creatorAddress))).orderBy(desc(voices.created_at));
 }
 export async function listPendingVoices(limit = 20, statuses?: Voice['status'][]): Promise<Voice[]> {
   return songDb.select().from(voices).where(statuses ? inArray(voices.status, statuses) : notInArray(voices.status, ['ready', 'error'])).orderBy(sql`${voices.metadata}->>'reconciled_at' asc nulls first`, voices.created_at).limit(limit);

@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const service = vi.hoisted(() => ({ cloneVoiceFromSong: vi.fn(), cloneVoiceFromAudio: vi.fn(), listVoices: vi.fn(), getVoice: vi.fn() }));
 vi.mock('../../broker/valkey.js', () => ({ subscribeVoice: vi.fn(async()=>async()=>{}) }));
 vi.mock('../../voice/service.js', () => ({ voiceService: service }));
-vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), readSong: vi.fn(async () => ({ song: { id: 'song-1', creator: `0x${'a'.repeat(40)}` } })) }));
-import voiceRoutes from '../../voice/index.js';
+vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), readSong: vi.fn(async () => ({ song: { id: 'song-1', creator: `0x${'a'.repeat(40)}` } })) }));
+import { voiceRouter as voiceRoutes } from '../../voice/router.js';
 let app: FastifyInstance;
 const boundary = 'rawchunks-voice-fixture';
 const filePart = (bytes: Buffer | string = 'RIFF0000WAVEdata', filename = 'voice.wav', mime = 'audio/wav') => Buffer.concat([

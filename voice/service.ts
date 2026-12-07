@@ -1,17 +1,20 @@
-import * as storage from '../storage/r2.js';
+import { deleteFromR2 } from '../storage/bucket.js';
+import { readAudio, uploadToR2 } from '../storage/r2.js';
 import * as store from '../databases/voices.js';
 import type { Voice, VoiceAdapter, NewVoice } from '../databases/schema/voices.js';
 import { getSongById } from '../databases/songs.js';
 import { listTakesBySong } from '../databases/takes.js';
 import { listCommitsBySong } from '../databases/commits.js';
-import { sourceSettings } from '../editing/service.js';
-import { readStoredAlignment } from '../scribe/service.js';
+import { sourceSettings } from '../editing/lineage.js';
+import { readStoredAlignment } from '../scribe/store.js';
 import { client } from '../generation/client.js';
 import { withJobLock, publishVoice } from '../broker/valkey.js';
 import { settleTaskPayment } from '../broker/payment.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './format.js';
-import { RequestError, checkUserOrPair, getWalletPair } from '../databases/users.js';
+import { RequestError } from '../databases/error.js';
+import { checkUserOrPair } from '../databases/guard.js';
+import { getWalletPair } from '../databases/users.js';
 
 export const VOICE_MODELS = { sft: 'acestep-v15-xl-sft' } as const;
 const SUPPORTED_VOICE_RUNTIME_MODELS = new Set<string>(['acestep-v15-xl-sft', 'acestep-v15-xl-base', 'acestep-v15-xl-turbo']);
@@ -57,9 +60,9 @@ interface TrainingWorker {
 interface VoiceDependencies {
   store: typeof store;
   worker: TrainingWorker;
-  upload: typeof storage.uploadToR2;
-  read: typeof storage.readAudio;
-  remove: typeof storage.deleteFromR2;
+  upload: typeof uploadToR2;
+  read: typeof readAudio;
+  remove: typeof deleteFromR2;
   getSong: typeof getSongById;
   lock: typeof withJobLock;
   publish: typeof publishVoice;
@@ -81,7 +84,7 @@ export class VoiceService {
   private stopped = true;
   private readonly queue = new Map<string, Promise<unknown>>();
   constructor(dependencies: Partial<VoiceDependencies> = {}) {
-    this.d = { store, worker: client as unknown as TrainingWorker, upload: (...args) => storage.uploadToR2(...args), read: (...args) => storage.readAudio(...args), remove: (...args) => storage.deleteFromR2(...args), getSong: getSongById, lock: (resource, operation) => withJobLock(resource, operation), publish: id => publishVoice(id), preparationEnabled: () => process.env.VOICE_PREPARATION_ENABLED === 'true', songMetadata: async song => {
+    this.d = { store, worker: client as unknown as TrainingWorker, upload: (...args) => uploadToR2(...args), read: (...args) => readAudio(...args), remove: (...args) => deleteFromR2(...args), getSong: getSongById, lock: (resource, operation) => withJobLock(resource, operation), publish: id => publishVoice(id), preparationEnabled: () => process.env.VOICE_PREPARATION_ENABLED === 'true', songMetadata: async song => {
       const storedSong = await getSongById(song.id);
       const sourceIds = [song.id, ...(storedSong?.source && storedSong.source !== song.id ? [storedSong.source] : [])];
       const takeSets = await Promise.all(sourceIds.map(id => listTakesBySong(id)));
@@ -450,3 +453,39 @@ export class VoiceService {
 }
 export const voiceService = new VoiceService();
 export const resolveVoice = (id: string, model: string, mode: VoiceMode, strength: number, creator?: string) => voiceService.resolveVoice(id, model, mode, strength, creator);
+
+export async function attachVoice(
+  payload: {
+    prompt?: string;
+    lora_manifest_url?: string;
+    lora_manifest_digest?: string;
+    lora_alpha?: number;
+    reference_audio_path?: string;
+    audio_cover_strength?: number;
+  },
+  options: {
+    voiceId: string;
+    model: string;
+    mode: VoiceMode;
+    strength: number;
+    creator: string;
+    coverStrengthOnReference?: boolean;
+  },
+  resolve = resolveVoice,
+): Promise<Record<string, unknown>> {
+  const voice = await resolve(options.voiceId, options.model, options.mode, options.strength, options.creator);
+  if (voice.artifactUrl && voice.artifactDigest) {
+    payload.lora_manifest_url = voice.artifactUrl;
+    payload.lora_manifest_digest = voice.artifactDigest;
+    payload.lora_alpha = options.strength;
+    if (voice.triggerTag) {
+      payload.prompt = applyVoiceTrigger(payload.prompt ?? '', voice.triggerTag);
+    }
+  } else if (voice.sampleUrl || options.coverStrengthOnReference !== false) {
+    payload.reference_audio_path = voice.sampleUrl;
+    if (options.coverStrengthOnReference !== false) {
+      payload.audio_cover_strength = options.strength;
+    }
+  }
+  return voice.provenance;
+}

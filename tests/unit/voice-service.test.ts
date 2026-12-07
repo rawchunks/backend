@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../broker/valkey.js',()=>({}));
 vi.mock('../../generation/client.js',()=>({client:{}}));
-vi.mock('../../editing/service.js',()=>({sourceSettings:vi.fn()}));
 import { VoiceService, applyVoiceTrigger } from '../../voice/service.js';
 import { audio, creator, sha, voiceFixture } from './voice-fixture.js';
 let f:ReturnType<typeof voiceFixture>,service:VoiceService;
@@ -196,7 +195,7 @@ describe('XL base cross-slot resolution, trigger tags, dual-domain training and 
    'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_config.json': configBytes,
    'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/staging/task1/adapter_model.safetensors': weightBytes,
   };
-  f.deps.read.mockImplementation(async (url: string) => ({ buffer: stagedUrls[url], contentType: 'application/octet-stream' }));
+  (f.deps.read as any).mockImplementation(async (url: string) => ({ buffer: stagedUrls[url], contentType: 'application/octet-stream' }));
   f.deps.worker.queryTraining.mockResolvedValue({
    results: {
     [sft.task_id]: {

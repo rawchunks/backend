@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../../broker/valkey.js',()=>({}));vi.mock('../../generation/client.js',()=>({client:{}}));
-vi.mock('../../editing/service.js',()=>({sourceSettings:vi.fn()}));
 import { VoiceService } from '../../voice/service.js';
 import { audio, creator, sha, voiceFixture } from '../unit/voice-fixture.js';
 let f:ReturnType<typeof voiceFixture>,service:VoiceService;
@@ -9,7 +8,7 @@ describe('voice artifact and inventory gates',()=>{
  it('verified optimizer artifacts become model-specific readiness and provenance',async()=>{
   const voice=(await service.cloneVoiceFromAudio(audio)).voice;await service.reconcile();
   const files=new Map<string,Buffer>();
-  f.deps.worker.queryTraining.mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>{
+  (f.deps.worker.queryTraining as any).mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>{
    const adapter=[...f.adapters.values()].find(a=>a.task_id===id)!;
    const config=Buffer.from('{"peft_type":"LORA"}'),weights=Buffer.from('real-optimizer-test-artifact');
    const entries=[{filename:'adapter_config.json',digest:sha(config),content_type:'application/json'},{filename:'adapter_model.safetensors',digest:sha(weights),content_type:'application/octet-stream'}];

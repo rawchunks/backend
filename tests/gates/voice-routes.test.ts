@@ -2,11 +2,11 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const scope = vi.hoisted(() => ({ readSong: vi.fn() }));
-vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...scope }));
+vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), ...scope }));
 const service = vi.hoisted(() => ({ cloneVoiceFromSong: vi.fn(), cloneVoiceFromAudio: vi.fn(), listVoices: vi.fn(), getVoice: vi.fn() }));
 vi.mock('../../broker/valkey.js', () => ({ subscribeVoice: vi.fn(async()=>async()=>{}) }));
 vi.mock('../../voice/service.js', () => ({ voiceService: service }));
-import voiceRoutes from '../../voice/index.js';
+import { voiceRouter as voiceRoutes } from '../../voice/router.js';
 let app: FastifyInstance;
 const boundary = 'rawchunks-voice-gate';
 const evm = `0x${'a'.repeat(40)}`;
@@ -17,7 +17,7 @@ const creator = (value: string) => Buffer.from(`--${boundary}\r\nContent-Disposi
 const upload = (parts: Buffer[]) => app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': `multipart/form-data; boundary=${boundary}`, 'x-session-user-address': evm }, payload: Buffer.concat([...parts, Buffer.from(`--${boundary}--\r\n`)]) });
 beforeEach(async () => {
   for (const fn of Object.values(service)) fn.mockReset();
-  const { RequestError } = await import('../../databases/users.js');
+  const { RequestError } = await import('../../databases/error.js');
   for (const fn of Object.values(scope)) fn.mockReset().mockRejectedValue(new RequestError('userAddress header is required'));
   service.cloneVoiceFromSong.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });
   service.cloneVoiceFromAudio.mockResolvedValue({ success: true, voice: { id: 'voice-1' } });

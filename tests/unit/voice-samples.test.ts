@@ -1,4 +1,4 @@
-vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), readUser: () => `0x${'ab'.repeat(20)}` }));
+vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), readUser: () => `0x${'ab'.repeat(20)}` }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
@@ -11,8 +11,7 @@ vi.mock('../../databases/voices.js', () => ({ createVoiceDeduplicated: provider.
 vi.mock('../../broker/valkey.js', () => ({ withJobLock: async (_:string,run:any)=>run(async()=>{}), publishVoice:async()=>{}, subscribeVoice: async()=>async()=>{} }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: vi.fn() }));
 vi.mock('../../generation/client.js', () => ({ client: { releaseTask: vi.fn(), queryResult: vi.fn() } }));
-vi.mock('../../editing/service.js',()=>({sourceSettings:vi.fn()}));
-import voiceRoutes from '../../voice/index.js';
+import { voiceRouter as voiceRoutes } from '../../voice/router.js';
 
 const directory = new URL('../fixtures/samples/', import.meta.url);
 const samples = readdirSync(directory).filter(file => file.endsWith('.mp3')).sort().map(file => ({ file, bytes: readFileSync(new URL(file, directory)) }));

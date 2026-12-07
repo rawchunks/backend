@@ -4,8 +4,8 @@ const h=vi.hoisted(()=>({deps:null as any}));
 vi.mock('../../databases/voices.js', () => ({createVoice:(v:any)=>h.deps.store.createVoice(v),getVoiceById:(id:string)=>h.deps.store.getVoiceById(id),listVoicesByCreator:(c:string)=>h.deps.store.listVoicesByCreator(c)}));
 vi.mock('../../databases/songs.js', () => ({ getSongById: (id:string)=>h.deps.getSong(id) }));
 vi.mock('../../broker/valkey.js', () => ({}));
-vi.mock('../../storage/r2.js', () => ({uploadToR2:(...a:any[])=>h.deps.upload(...a),persistAudioToR2:async()=> 'https://r2.test/sample.wav',deleteFromR2:vi.fn()}));
-vi.mock('../../editing/service.js',()=>({sourceSettings:vi.fn()}));
+vi.mock('../../storage/bucket.js', () => ({ deleteFromR2: vi.fn() }));
+vi.mock('../../storage/r2.js', () => ({uploadToR2:(...a:any[])=>h.deps.upload(...a),persistAudioToR2:async()=> 'https://r2.test/sample.wav'}));
 vi.mock('../../generation/client.js', () => ({ client: {separate:(...a:any[])=>h.deps.worker.separate(...a)} }));
 import { VoiceService } from '../../voice/service.js';
 const creator = `0x${'a'.repeat(40)}`;
@@ -69,7 +69,7 @@ describe('durable voice coordinator',()=>{
  });
  it('persists a named separated vocal via BS-RoFormer and queues exact SFT adapter',async()=>{
   const r=await service.cloneVoiceFromSong({songId:'song',creator});
-  deps.worker.queryResult.mockImplementation(async()=>({results:{[r.voice.task_id]:{task_id:r.voice.task_id,status:'ready',stems:{vocals:'/api/audio?path=vocals.wav'}}}}));
+  deps.worker.queryResult.mockImplementation(async()=>({results:{[r.voice.task_id!]:{task_id:r.voice.task_id!,status:'ready',stems:{vocals:'/api/audio?path=vocals.wav'}}}}));
   await service.reconcile();await service.reconcile();
   expect(rows.get(r.voice.id).sample_url).toContain('https://r2.test/');expect(adapters.size).toBe(1);
   expect([...adapters.values()][0].model).toBe('acestep-v15-xl-sft');
@@ -79,7 +79,7 @@ describe('durable voice coordinator',()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
   await expect(service.resolveVoice(r.voice.id,'acestep-v15-xl-sft','trained',.7,creator)).rejects.toThrow(/not ready/i);
   expect((await service.resolveVoice(r.voice.id,'acestep-v15-xl-turbo','trained',.7,creator)).sampleUrl).toBeTruthy();
-  expect((await service.getVoice(r.voice.id)).availability.sft.status).not.toBe('ready');
+  expect((await service.getVoice(r.voice.id))!.availability.sft.status).not.toBe('ready');
  });
  it('retries lost dispatch responses with the persisted task identifier',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
@@ -93,7 +93,7 @@ describe('durable voice coordinator',()=>{
  it('worker terminal failure becomes durable error with no fake readiness',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
   deps.worker.queryTraining.mockImplementation(async(ids:string[])=>({results:Object.fromEntries(ids.map(id=>[id,{task_id:id,status:'error',error:'optimizer failed'}]))}));
-  await service.reconcile();expect(rows.get(r.voice.id).status).toBe('error');expect((await service.getVoice(r.voice.id)).availability.sft.status).toBe('error');
+  await service.reconcile();expect(rows.get(r.voice.id).status).toBe('error');expect((await service.getVoice(r.voice.id))!.availability.sft.status).toBe('error');
  });
  it('only verified artifact bytes can publish ready',async()=>{
   const r=await service.cloneVoiceFromAudio(audio);await service.reconcile();
