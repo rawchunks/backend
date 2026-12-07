@@ -39,8 +39,8 @@ vi.mock('../../editing/router.js', () => ({
   }
 }));
 vi.mock('../../voice/service.js', () => ({ voiceService: { start: vi.fn(), stop: vi.fn(async () => { }) } }));
-vi.mock('../../voice/index.js', () => ({
-  default: async (app: FastifyInstance) => {
+vi.mock('../../voice/router.js', () => ({
+  voiceRouter: async (app: FastifyInstance) => {
     app.post('/', async req => ({ body: req.body }));
   }
 }));

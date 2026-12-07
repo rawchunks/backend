@@ -14,17 +14,28 @@
     "resolveJsonModule": true
   },
   "include": [
+    "agents/**/*",
+    "auth/**/*",
+    "blog/**/*",
+    "broker/**/*",
+    "checks/**/*",
     "credits/**/*",
     "databases/**/*",
-    "generation/**/*",
     "editing/**/*",
+    "generation/**/*",
+    "oauth/**/*",
+    "options/**/*",
+    "scribe/**/*",
     "snippets/**/*",
+    "storage/**/*",
+    "voice/**/*",
     "index.ts"
   ],
   "exclude": [
-    "node_modules",
     "dist",
-    "voice-clone",
+    "node_modules",
+    "tests",
+    "mpp",
     "**/*.test.ts"
   ]
 }

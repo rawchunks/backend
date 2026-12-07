@@ -108,7 +108,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:5c77fdfd0656773eed0d83bba4dd7e15f1203b7bf99639d86bd5c3ed075bd947
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:81c4da0d5e566d61610acd2281414ea7f000fe45a4fab43cd82a92919ae652ef
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -305,7 +305,7 @@ spec:
       terminationGracePeriodSeconds: 180
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:5c77fdfd0656773eed0d83bba4dd7e15f1203b7bf99639d86bd5c3ed075bd947
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:81c4da0d5e566d61610acd2281414ea7f000fe45a4fab43cd82a92919ae652ef
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

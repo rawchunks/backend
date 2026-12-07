@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { apiState, boot } from '../support/api';
+import { apiState, boot } from '../support/api.js';
 import type { FastifyInstance } from 'fastify';
 
 let app: FastifyInstance;

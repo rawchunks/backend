@@ -1,36 +1,38 @@
-import { getFacilitatorChains, getNetworkMode, installPaymentLifecycle, recoverPayments } from './broker/payment.js';
+import { resolve } from 'path';
+import * as dotenv from 'dotenv';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
-import * as dotenv from 'dotenv';
-import { resolve } from 'path';
+import { getFacilitatorChains, getNetworkMode } from './broker/chains.js';
+import { installPaymentLifecycle } from './broker/payment.js';
+import { recoverPayments } from './broker/recovery.js';
+import { closeSubscriptions, valkey } from './broker/valkey.js';
+import { authRouter } from './auth/router.js';
+import { hydrateVerifiedSession } from './auth/session.js';
+import { isTrustedOrigin } from './auth/token.js';
+import { blogRouter } from './blog/router.js';
+import { oauthRouter } from './oauth/router.js';
 import { databaseRouter } from './databases/router.js';
 import { showcaseRouter } from './databases/showcase.js';
+import { runMigrations } from './databases/migrate.js';
 import { generationRouter } from './generation/router.js';
 import { editingRouter } from './editing/router.js';
 import { scribeRouter } from './scribe/router.js';
-import { scribeQueue } from './scribe/service.js';
+import { scribeQueue } from './scribe/queue.js';
 import { vibeRouter } from './agents/vibe/router.js';
 import { strudelRouter } from './agents/composer/router.js';
 import { directorRouter } from './agents/director/router.js';
-import { stopDirectorWorkers } from './agents/director/clips.js';
-import voiceRoutes from './voice/index.js';
+import { abortAllDirectorJobs } from './agents/director/jobs.js';
+import { voiceRouter } from './voice/router.js';
 import { voiceService } from './voice/service.js';
 import { checksRouter } from './checks/router.js';
 import { checksService } from './checks/service.js';
-import { runMigrations } from './databases/migrate.js';
-import { optionsRouter } from './options.js';
-import { valkey, closeSubscriptions } from './broker/valkey.js';
+import { optionsRouter } from './options/router.js';
 import { creditsRouter } from './credits/router.js';
 import { creditStore } from './credits/store.js';
-import { PayPal } from './credits/paypal.js';
-import { Thirdweb } from './credits/thirdweb.js';
-import { installCreditBilling, recoverCreditServices } from './credits/billing.js';
-import { oauthRouter } from './oauth/router.js';
-import { authRouter, blogRouter } from './blog/router.js';
-import { hydrateVerifiedSession } from './blog/session.js';
+import { installCreditBilling, startCreditRecovery } from './credits/billing.js';
 import { snippetRouter } from './snippets/router.js';
 import { snippetQueue } from './snippets/service.js';
 
@@ -56,6 +58,7 @@ async function main() {
   });
   installPaymentLifecycle(app);
   if (process.env.CREDITS_ENABLED === 'true') installCreditBilling(app);
+
   // Ensure database tables exist
   try {
     await runMigrations();
@@ -65,21 +68,10 @@ async function main() {
   }
 
   // Register CORS: exact first-party allowlist gets credentialed reflection; public/SDK origins get wildcard without credentials
-  const ALLOWED_CREDENTIAL_ORIGINS = new Set([
-    'https://rawchunks.space',
-    'https://www.rawchunks.space',
-    'https://app.rawchunks.space',
-    'https://docs.rawchunks.space',
-  ]);
-  const isTrustedCredentialOrigin = (origin?: string): boolean => {
-    if (!origin) return false;
-    if (ALLOWED_CREDENTIAL_ORIGINS.has(origin)) return true;
-    return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin);
-  };
   await app.register(cors, {
     delegator: (req, callback) => {
       const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-      const trusted = isTrustedCredentialOrigin(origin);
+      const trusted = isTrustedOrigin(origin);
       callback(null, {
         origin: trusted ? true : '*',
         credentials: trusted,
@@ -172,27 +164,7 @@ async function main() {
     const credits = creditStore();
     await credits.migrate();
     await app.register(creditsRouter, { prefix: '/api' });
-    const provider = mode === 'mainnet' ? new Thirdweb(credits) : new PayPal(credits);
-    let recovering = false;
-    const recover = async () => {
-      if (recovering) return;
-      recovering = true;
-      try {
-        const pending = await credits.tx(c => c.query("SELECT id FROM credit_operations WHERE environment=$1 AND kind='purchase' AND status='pending' AND created_at>now()-interval '3 days' ORDER BY updated_at ASC, created_at ASC LIMIT 20", [credits.environment]));
-        for (const row of pending.rows) {
-          try { await provider.reconcile(row.id); }
-          catch { app.log.warn({ operationId: row.id }, 'Payment reconciliation will retry'); }
-          finally {
-            await credits.tx(c => c.query("UPDATE credit_operations SET updated_at=now() WHERE environment=$1 AND id=$2 AND status='pending'", [credits.environment, row.id])).catch(() => {});
-          }
-        }
-        await recoverCreditServices();
-      } catch { app.log.error('Credit recovery unavailable'); }
-      finally { recovering = false; }
-    };
-    const timer = setInterval(() => void recover(), 30000);
-    timer.unref();
-    app.addHook('onClose', async () => { clearInterval(timer); await credits.pool.end?.(); });
+    startCreditRecovery(app, credits, mode);
   }
   let paymentRecoveryRunning = false;
   const paymentRecovery = setInterval(() => {
@@ -202,6 +174,7 @@ async function main() {
   }, 30000);
   paymentRecovery.unref();
   app.addHook('onClose', async () => { clearInterval(paymentRecovery); });
+
   await app.register(databaseRouter, { prefix: '/api' });
   await app.register(showcaseRouter, { prefix: '/api' });
   await app.register(generationRouter, { prefix: '/api/generation' });
@@ -214,8 +187,8 @@ async function main() {
   await app.register(directorRouter, { prefix: '/video' });
   await app.register(scribeRouter, { prefix: '/api/lyrics' });
   await app.register(scribeRouter, { prefix: '/lyrics' });
-  await app.register(voiceRoutes, { prefix: '/api/voices' });
-  await app.register(voiceRoutes, { prefix: '/voices' });
+  await app.register(voiceRouter, { prefix: '/api/voices' });
+  await app.register(voiceRouter, { prefix: '/voices' });
   await app.register(checksRouter, { prefix: '/api/checks' });
   await app.register(checksRouter, { prefix: '/checks' });
   await app.register(oauthRouter, { prefix: '/api/oauth' });
@@ -270,9 +243,17 @@ async function main() {
     return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
   });
 
-  app.addHook('onClose', async () => { await stopDirectorWorkers(); await checksService.stop(); await snippetQueue.stop(); await scribeQueue.stop(); await voiceService.stop(); await closeSubscriptions(); await valkey.quit(); });
+  app.addHook('onClose', async () => {
+    abortAllDirectorJobs();
+    await checksService.stop();
+    await snippetQueue.stop();
+    await scribeQueue.stop();
+    await voiceService.stop();
+    await closeSubscriptions();
+    await valkey.quit();
+  });
   const shutdown = () => {
-    void app.close().catch(error => {
+    void app.close().catch((error) => {
       app.log.error(error, 'Failed to drain API connections');
       process.exitCode = 1;
     });

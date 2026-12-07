@@ -43,7 +43,7 @@ spec:
             sizeLimit: 16Gi
       containers:
         - name: worker
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:72c6d918bd48f9822b1460e82f000745643e2747333bce6fb66705d14f01e177
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/acestep-xl-15@sha256:9ece00c52f456ff180455a81f54ef97d022d7f5996fd69bef33cc7a95d120454
           imagePullPolicy: IfNotPresent
           command:
             - uv

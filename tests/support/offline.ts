@@ -22,4 +22,5 @@ if (process.env.RAWCHUNKS_LIVE !== '1') {
     PINATA_GATEWAY_URL: 'gateway.invalid',
     LOG_LEVEL: 'silent',
   });
+  process.env.NETWORK_MODE ||= 'testnet';
 }

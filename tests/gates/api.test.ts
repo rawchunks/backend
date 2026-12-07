@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { apiState, boot } from '../support/api';
+import { apiState, boot } from '../support/api.js';
 
 afterEach(async () => { await apiState.app?.close(); apiState.listen.mockClear(); });
 describe('API routing and readiness', () => {
