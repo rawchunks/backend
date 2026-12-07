@@ -3,11 +3,12 @@ import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn(), uploadToR2: vi.fn(), serveMedia: vi.fn() }));
 vi.mock('../../editing/service.js', () => ({ service: m }));
-vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890' }), readTake: async () => ({}), readUser: () => '0x1234567890', checkUser: () => { } }));
-vi.mock('../../databases/client.js', () => ({ songSql: async () => [{ song_id: 's' }] }));
+vi.mock('../../databases/guard.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890' }), readTake: async () => ({}), readStem: async () => ({}), readUser: () => '0x1234567890', checkUser: () => {} }));
+vi.mock('../../storage/bucket.js', () => ({
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+}));
 vi.mock('../../storage/r2.js', () => ({
   uploadToR2: m.uploadToR2,
-  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
   serveMedia: m.serveMedia,
   readAudio: vi.fn(),
 }));

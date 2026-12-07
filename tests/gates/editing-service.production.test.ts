@@ -19,6 +19,9 @@ vi.mock('../../databases/stems.js', () => ({
   listStemsBySong: m.listStemsBySong,
 }));
 vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
+vi.mock('../../storage/bucket.js', () => ({
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+}));
 vi.mock('../../storage/r2.js', () => ({
   persistAudioToR2: m.persistAudioToR2,
   stageToR2: m.persistAudioToR2,
@@ -26,9 +29,9 @@ vi.mock('../../storage/r2.js', () => ({
   filterInFlightUrls: async () => new Set<string>(),
   readAudio: async () => ({ buffer: fixtureWave(), contentType: 'audio/wav' }),
   uploadToR2: m.persistAudioToR2,
-  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
   waitForInFlightAudio: async () => {},
 }));
+vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { Service } from '../../editing/service.js';
 function fixtureWave() { const b = Buffer.alloc(44 + 60 * 8 * 2); b.write('RIFF'); b.writeUInt32LE(b.length - 8, 4); b.write('WAVE', 8); b.write('fmt ', 12); b.writeUInt32LE(16, 16); b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(8, 24); b.writeUInt32LE(16, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(b.length - 44, 40); return b; }
 let api: Service;

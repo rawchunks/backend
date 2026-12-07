@@ -13,6 +13,9 @@ function sourceWave() {
   const data = Buffer.alloc(44 + 120 * 8 * 2); data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVE', 8); data.write('fmt ', 12); data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22); data.writeUInt32LE(8, 24); data.writeUInt32LE(16, 28); data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34); data.write('data', 36); data.writeUInt32LE(data.length - 44, 40); return data;
 }
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: worker }));
+vi.mock('../../storage/bucket.js', () => ({
+  getR2Url: (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
+}));
 vi.mock('../../storage/r2.js', () => ({
   persistAudioToR2: async (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
   readAudio: async (url: string) => ({ buffer: audio.get(url) ?? sourceWave(), contentType: 'audio/wav' }),
@@ -20,9 +23,9 @@ vi.mock('../../storage/r2.js', () => ({
   stageToR2: async (_bucket: string, key: string, buffer: Buffer) => { const url = `https://fixture.invalid/${key}`; audio.set(url, buffer); return url; },
   playableUrl: (url: string) => url,
   filterInFlightUrls: async () => new Set<string>(),
-  getR2Url: (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
   waitForInFlightAudio: async () => {},
 }));
+vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
 import { createSong, getSongById } from '../../databases/songs.js';
@@ -30,9 +33,9 @@ import { createStem, listStemsBySong } from '../../databases/stems.js';
 import { createTake, listTakesBySong } from '../../databases/takes.js';
 import { listCommitsBySong } from '../../databases/commits.js';
 import { readWave } from '../../editing/audio.js';
-import { Service } from '../../editing/service.js';
+import { Service, type Edit } from '../../editing/service.js';
 
-const edit = { songId: f.song.id, userAddress: f.evm, task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
+const edit: Edit = { songId: f.song.id, userAddress: f.evm, task: 'remix', prompt: 'new style', remixStrength: 0.6 };
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
 afterAll(closePostgres);
 beforeEach(async () => {
@@ -44,7 +47,7 @@ beforeEach(async () => {
   worker.queryResult.mockResolvedValue({ results: { 'worker-edit': { status: 'ready', audio_urls: ['https://worker.invalid/generated.wav'] } } });
 });
 
-async function generateVersion(service = new Service(), params = edit) {
+async function generateVersion(service = new Service(), params: Edit = edit) {
   await service.dispatchEditTask(params);
   return service.finalizeEditResult({ ...params, taskId: 'worker-edit' });
 }
@@ -237,7 +240,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     }
     audio.set('https://worker.invalid/first.wav', firstAudio);
     audio.set('https://worker.invalid/second.wav', secondAudio);
-    const versions = [];
+    const versions: any[] = [];
     for (const [taskId, start, end, url] of [
       ['first', 10, 20, 'https://worker.invalid/first.wav'],
       ['second', 30, 40, 'https://worker.invalid/second.wav'],

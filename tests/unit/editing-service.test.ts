@@ -19,6 +19,9 @@ vi.mock('../../databases/stems.js', () => ({
   listStemsBySong: m.listStemsBySong,
 }));
 vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
+vi.mock('../../storage/bucket.js', () => ({
+  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+}));
 vi.mock('../../storage/r2.js', () => ({
   persistAudioToR2: m.persistAudioToR2,
   stageToR2: m.persistAudioToR2,
@@ -26,27 +29,26 @@ vi.mock('../../storage/r2.js', () => ({
   filterInFlightUrls: async () => new Set<string>(),
   readAudio: (...args: any[]) => m.readAudio(...args),
   uploadToR2: m.persistAudioToR2,
-  getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
   waitForInFlightAudio: m.waitForInFlightAudio,
 }));
 vi.mock('../../editing/analysis.js', () => ({
   peekCachedRhythm: m.peekCachedRhythm,
 }));
-vi.mock('../../scribe/service.js', () => ({
+vi.mock('../../scribe/queue.js', () => ({
   scribeQueue: { enqueue: vi.fn(async () => {}) },
+}));
+vi.mock('../../scribe/store.js', () => ({
   readStoredAlignment: m.readStoredAlignment,
 }));
-vi.mock('../../voice/service.js', () => ({
-  resolveVoice: m.resolveVoice,
-  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
-    const tag = triggerTag?.trim();
-    if (!tag) return prompt;
-    const clean = prompt.trim();
-    if (!clean) return tag;
-    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
-  },
-}));
-import { Service, editingService, service } from '../../editing/service.js';
+vi.mock('../../voice/service.js', async () => {
+  const actual = await vi.importActual<typeof import('../../voice/service.js')>('../../voice/service.js');
+  return {
+    ...actual,
+    resolveVoice: m.resolveVoice,
+    attachVoice: (payload: any, opts: any) => actual.attachVoice(payload, opts, m.resolveVoice),
+  };
+});
+import { Service, service } from '../../editing/service.js';
 
 const base = { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
 const parent = { id: 'song-1', title: 'Song', creator: '0xCreator', url: 'original.wav', duration: 60, tags: [] };
@@ -66,7 +68,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('editing Service: dispatch and model routing', () => {
-  it('exports stable compatibility aliases', () => expect(editingService).toBe(service));
+  it('exports the singleton editing service instance', () => expect(service).toBeInstanceOf(Service));
   it('rejects unknown editing tasks before database or worker effects', async () => {
     await expect(api.dispatchEditTask({ ...base, task: 'unknown' as any })).rejects.toThrow('Invalid editing task');
     expect(m.getSongById).not.toHaveBeenCalled(); expect(m.releaseTask).not.toHaveBeenCalled();

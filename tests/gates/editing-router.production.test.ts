@@ -3,9 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn() }));
 const scope = vi.hoisted(() => ({ song: { metadata_cid: undefined as string | undefined } }));
 vi.mock('../../editing/service.js', () => ({ service: m }));
-vi.mock('../../databases/users.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => { } }));
-vi.mock('../../databases/client.js', () => ({ songSql: async () => [{ song_id: 's' }] }));
-vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {} }));
+vi.mock('../../databases/guard.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readStem: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => { } }));
+vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {}, deferPayment: vi.fn(), bindTaskPayment: vi.fn(async () => {}) }));
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };
@@ -51,11 +50,11 @@ describe('editing API payload fidelity and numerical validation', () => {
     expect(result.statusCode).toBe(400); expect(m.finalizeEditResult).not.toHaveBeenCalled();
   });
   it.each([null, { songId: 23, takeId: 't' }, { songId: 's', takeId: ['t'] }])('activation rejects invalid body %j', async payload => {
-    expect((await app.inject({ method: 'POST', url: '/api/edit/activate', payload })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/api/edit/activate', payload: payload as any })).statusCode).toBe(400);
     expect(m.switchActiveTake).not.toHaveBeenCalled();
   });
   it.each([null, { volume: -1 }, { volume: 'loud' }, { pan: 2 }, { pan: -2 }, { is_muted: 'false' }, { is_solo: 1 }])('mixer rejects invalid settings %j before DB access', async payload => {
-    expect((await app.inject({ method: 'PATCH', url: '/api/edit/mixer/stem', payload })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: '/api/edit/mixer/stem', payload: payload as any })).statusCode).toBe(400);
     expect(m.updateTrackMixer).not.toHaveBeenCalled();
   });
   it('returns an operational edit failure as a server error for valid input', async () => {
