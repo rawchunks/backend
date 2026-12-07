@@ -221,3 +221,140 @@ export async function saveLanes(
   }
   return saved;
 }
+
+export async function ensureMainBranch(
+  songId: string,
+  author: string,
+  initialState: Record<string, unknown> = {},
+): Promise<{ branch: Branch; snapshot: Snapshot | null }> {
+  const existing = await listBranches(songId);
+  const main = existing.find((b) => b.name === 'main' || b.is_default);
+  if (main) {
+    const head = main.head_snapshot_id ? await getSnapshotById(songId, main.head_snapshot_id) : null;
+    return { branch: main, snapshot: head };
+  }
+  const cleanAuthor = normalizeAddress(author);
+  const branchId = `br-${randomUUID()}`;
+  const snapshotId = `snap-${randomUUID()}`;
+  const merkleRoot = computeSnapshotHash({ songId, parentId: null, state: initialState });
+
+  const snapRows = await songSql`
+    INSERT INTO snapshots (
+      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance, message, merkle_root, loro_frontier, state
+    )
+    VALUES (
+      ${snapshotId}, ${songId}, ${branchId}, ${null}, ${null}, ${cleanAuthor}, 'human', 'Initial branch state',
+      ${merkleRoot}, '[]'::jsonb, ${JSON.stringify(initialState)}::jsonb
+    )
+    RETURNING *;
+  `;
+  const branchRows = await songSql`
+    INSERT INTO branches (
+      id, song_id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by
+    )
+    VALUES (
+      ${branchId}, ${songId}, 'main', ${snapshotId}, ${snapshotId}, true, true, false, ${cleanAuthor}
+    )
+    RETURNING *;
+  `;
+  return {
+    branch: branchRows[0] as unknown as Branch,
+    snapshot: (snapRows[0] as unknown as Snapshot) ?? null,
+  };
+}
+
+export async function createBranch(params: {
+  songId: string;
+  name: string;
+  author: string;
+  fromSnapshotId?: string;
+  isPreview?: boolean;
+  activate?: boolean;
+}): Promise<{ branch: Branch; lanes: Lane[] }> {
+  const name = validateBranchName(params.name);
+  const cleanAuthor = normalizeAddress(params.author);
+  const existing = await listBranches(params.songId);
+  if (existing.some((b) => b.name === name)) {
+    throw new RequestError(`Branch '${name}' already exists`, 409);
+  }
+
+  let active = existing.find((b) => b.is_active) ?? existing.find((b) => b.is_default);
+  if (!active) {
+    const ensured = await ensureMainBranch(params.songId, cleanAuthor);
+    active = ensured.branch;
+  }
+
+  let baseSnapshotId = params.fromSnapshotId ?? active.head_snapshot_id ?? null;
+  if (baseSnapshotId) {
+    const snap = await getSnapshotById(params.songId, baseSnapshotId);
+    if (!snap) throw new RequestError('Base snapshot not found', 404);
+  }
+
+  const branchId = `br-${randomUUID()}`;
+  const activate = params.activate ?? false;
+  if (activate) {
+    await songSql`UPDATE branches SET is_active = false, updated_at = NOW() WHERE song_id = ${params.songId};`;
+  }
+  const rows = await songSql`
+    INSERT INTO branches (
+      id, song_id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by
+    )
+    VALUES (
+      ${branchId}, ${params.songId}, ${name}, ${baseSnapshotId}, ${baseSnapshotId},
+      false, ${activate}, ${Boolean(params.isPreview)}, ${cleanAuthor}
+    )
+    RETURNING *;
+  `;
+  const branch = rows[0] as unknown as Branch;
+
+  const sourceLanes = active ? await listLanes(params.songId, active.id) : [];
+  let clonedLanes: Lane[] = [];
+  if (sourceLanes.length > 0) {
+    clonedLanes = await saveLanes(
+      params.songId,
+      sourceLanes.map((l) => ({
+        trackId: l.track_id,
+        name: l.name,
+        kind: l.kind,
+        position: l.position,
+        blobHash: l.blob_hash,
+        audioUrl: l.audio_url,
+        isActive: l.is_active,
+        isMuted: l.is_muted,
+        isSolo: l.is_solo,
+        volume: l.volume,
+        pan: l.pan,
+        config: (l.config ?? {}) as Record<string, unknown>,
+      })),
+      branch.id,
+    );
+  }
+  return { branch, lanes: clonedLanes };
+}
+
+export async function switchBranch(params: {
+  songId: string;
+  branchId?: string;
+  branchName?: string;
+}): Promise<{ branch: Branch; headSnapshot: Snapshot | null; lanes: Lane[] }> {
+  const branchesList = await listBranches(params.songId);
+  const target = branchesList.find(
+    (b) =>
+      (params.branchId && b.id === params.branchId) ||
+      (params.branchName && b.name === params.branchName.trim()),
+  );
+  if (!target) throw new RequestError('Branch not found', 404);
+
+  await songSql`UPDATE branches SET is_active = false, updated_at = NOW() WHERE song_id = ${params.songId};`;
+  const updated = await songSql`
+    UPDATE branches SET is_active = true, updated_at = NOW()
+    WHERE id = ${target.id} AND song_id = ${params.songId}
+    RETURNING *;
+  `;
+  const branch = (updated[0] as unknown as Branch) ?? { ...target, is_active: true };
+  const [headSnapshot, branchLanes] = await Promise.all([
+    branch.head_snapshot_id ? getSnapshotById(params.songId, branch.head_snapshot_id) : Promise.resolve(null),
+    listLanes(params.songId, branch.id),
+  ]);
+  return { branch, headSnapshot, lanes: branchLanes };
+}
