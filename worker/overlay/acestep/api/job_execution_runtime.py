@@ -7,6 +7,7 @@ import time
 import traceback
 from typing import Any, Awaitable, Callable
 from acestep.api.gpu import run_gpu, lora_job_context, ensure_threadsafe_handlers
+from acestep.api.http.cancel import JobCancelledError, clear_cancelled, is_cancelled
 
 
 async def run_one_job_runtime(
@@ -49,8 +50,16 @@ async def run_one_job_runtime(
     executor = app_state.executor
 
     from acestep.api.adapters import prepare_job_adapter
+    if is_cancelled(job_store, job_id):
+        job_store.mark_failed(job_id, "Cancelled by user")
+        clear_cancelled(job_id)
+        return
     await ensure_models_initialized_fn(app_state)
     await prepare_job_adapter(app_state, req)
+    if is_cancelled(job_store, job_id):
+        job_store.mark_failed(job_id, "Cancelled by user")
+        clear_cancelled(job_id)
+        return
     job_store.mark_running(job_id)
     update_progress_job_cache_fn(
         app_state=app_state,
@@ -93,8 +102,13 @@ async def run_one_job_runtime(
             )
         except Exception:
             pass
+        if is_cancelled(job_store, job_id):
+            raise JobCancelledError("Cancelled by user")
         with lora_job_context(selected_handler, req, app_state=app_state):
-            return build_blocking_result_fn(selected_handler, selected_model_name)
+            result = build_blocking_result_fn(selected_handler, selected_model_name)
+        if is_cancelled(job_store, job_id):
+            raise JobCancelledError("Cancelled by user")
+        return result
 
     t0 = time.time()
     try:
@@ -117,6 +131,19 @@ async def run_one_job_runtime(
             result_key_prefix=result_key_prefix,
             result_expire_seconds=result_expire_seconds,
         )
+    except JobCancelledError:
+        log_fn(f"[API Server] Job {job_id} CANCELLED by user")
+        job_store.mark_failed(job_id, "Cancelled by user")
+        update_terminal_job_cache_fn(
+            app_state=app_state,
+            store=store,
+            job_id=job_id,
+            result=None,
+            status="failed",
+            map_status=map_status,
+            result_key_prefix=result_key_prefix,
+            result_expire_seconds=result_expire_seconds,
+        )
     except Exception as exc:
         error_traceback = traceback.format_exc()
         log_fn(f"[API Server] Job {job_id} FAILED: {exc}")
@@ -133,6 +160,7 @@ async def run_one_job_runtime(
             result_expire_seconds=result_expire_seconds,
         )
     finally:
+        clear_cancelled(job_id)
         try:
             if getattr(selected_handler, "offload_to_cpu", False) and hasattr(selected_handler, "_empty_cache"):
                 await run_gpu(app_state, selected_handler._empty_cache)
