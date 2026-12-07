@@ -74,6 +74,7 @@ const commitSnapshotSchema = z.object({
 
 const revertSchema = z.object({
   branchId: z.string().min(1).optional(),
+  branchName: z.string().min(1).optional(),
 });
 
 const saveLanesSchema = z.object({
@@ -85,10 +86,10 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/dag/:songId/branches', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress } = await readSong(request, songId);
+      const { song } = await readSong(request, songId, { allowRole: 'viewer' });
       let branches = await listBranches(songId);
       if (branches.length === 0) {
-        const ensured = await ensureMainBranch(songId, userAddress);
+        const ensured = await ensureMainBranch(songId, song.creator);
         branches = [ensured.branch];
       }
       const activeBranch = branches.find((b) => b.is_active) ?? branches[0] ?? null;
@@ -107,7 +108,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/dag/:songId/branches', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress, song } = await readSong(request, songId);
+      const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -131,7 +132,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/dag/:songId/branches/switch', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { song } = await readSong(request, songId);
+      const { song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -148,7 +149,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/dag/:songId/branches/merge', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress, song } = await readSong(request, songId);
+      const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -174,7 +175,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/dag/:songId/snapshots', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await readSong(request, songId);
+      await readSong(request, songId, { allowRole: 'viewer' });
       const query = z
         .object({
           branchId: z.string().min(1).optional(),
@@ -193,7 +194,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/dag/:songId/snapshots', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress, song } = await readSong(request, songId);
+      const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -218,15 +219,20 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/dag/:songId/revert-last', async (request, reply) => {
+  fastify.post('/dag/:songId/revert/last', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress, song } = await readSong(request, songId);
+      const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = revertSchema.parse(request.body ?? {});
-      const result = await revertLast({ songId, author: userAddress, branchId: body.branchId });
+      const result = await revertLast({
+        songId,
+        author: userAddress,
+        branchId: body.branchId,
+        branchName: body.branchName,
+      });
       return reply.send(result);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
@@ -235,15 +241,20 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/dag/:songId/revert-all', async (request, reply) => {
+  fastify.post('/dag/:songId/revert/all', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { userAddress, song } = await readSong(request, songId);
+      const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = revertSchema.parse(request.body ?? {});
-      const result = await revertAll({ songId, author: userAddress, branchId: body.branchId });
+      const result = await revertAll({
+        songId,
+        author: userAddress,
+        branchId: body.branchId,
+        branchName: body.branchName,
+      });
       return reply.send(result);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
@@ -255,7 +266,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/dag/:songId/lanes', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await readSong(request, songId);
+      await readSong(request, songId, { allowRole: 'viewer' });
       const { branchId } = z.object({ branchId: z.string().min(1).optional() }).parse(request.query);
       const lanes = await listLanes(songId, branchId);
       return reply.send({ songId, branchId: branchId ?? null, lanes });
@@ -269,7 +280,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.put('/dag/:songId/lanes', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      const { song } = await readSong(request, songId);
+      const { song } = await readSong(request, songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }

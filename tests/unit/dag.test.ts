@@ -174,6 +174,14 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../databases/client.js', () => ({ userSql: mocks.userSql, songSql: mocks.songSql }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: mocks.getSongById }));
 vi.mock('../../databases/guard.js', () => ({ readSong: mocks.readSong }));
+vi.mock('../../databases/users.js', () => ({
+  resolveIdentityAddresses: vi.fn(async (raw: string) => {
+    const svm = '8bmvfdgPYHEAyZrHQ7Zc3a6zxX2BWAvufUDcRL9jD7t3';
+    const evm = `0x${'a'.repeat(40)}`;
+    if (raw.toLowerCase() === evm || raw === svm) return [evm, svm];
+    return [raw];
+  }),
+}));
 
 import { blobs, branches, lanes, members, snapshots } from '../../databases/schema/index.js';
 import { ensureDagSchema } from '../../databases/migrate.js';
@@ -182,6 +190,7 @@ import {
   computeSnapshotHash,
   createBranch,
   ensureMainBranch,
+  getMemberRole,
   listLanes,
   mergeBranch,
   revertAll,
@@ -323,9 +332,12 @@ describe('DAG schemas, pure idempotent DDL, versioning, branching & revert', () 
       });
       expect(snapRes.statusCode).toBe(201);
 
-      const revRes = await app.inject({ method: 'POST', url: '/api/editing/dag/song-1/revert-last', payload: {} });
+      const revRes = await app.inject({ method: 'POST', url: '/api/editing/dag/song-1/revert/last', payload: {} });
       expect(revRes.statusCode).toBe(200);
       expect(revRes.json().reverted).toBe(true);
+
+      const revAllRes = await app.inject({ method: 'POST', url: '/api/editing/dag/song-1/revert/all', payload: { branchName: 'main' } });
+      expect(revAllRes.statusCode).toBe(200);
 
       // Published song blocks mutations with 409
       mocks.readSong.mockResolvedValueOnce({ userAddress: owner, song: { id: 'song-1', creator: owner, metadata_cid: 'QmPublished' } });
@@ -338,5 +350,12 @@ describe('DAG schemas, pure idempotent DDL, versioning, branching & revert', () 
     } finally {
       await app.close();
     }
+  });
+
+  it('recognizes paired EVM/SVM wallet as room owner in getMemberRole', async () => {
+    const svm = '8bmvfdgPYHEAyZrHQ7Zc3a6zxX2BWAvufUDcRL9jD7t3';
+    expect(await getMemberRole('song-1', owner)).toBe('owner');
+    expect(await getMemberRole('song-1', svm)).toBe('owner');
+    expect(await getMemberRole('song-1', `0x${'9'.repeat(40)}`)).toBeNull();
   });
 });

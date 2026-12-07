@@ -4,6 +4,7 @@ import { songSql } from './client.js';
 import { RequestError } from './error.js';
 import { normalizeAddress } from './address.js';
 import { getSongById } from './songs.js';
+import { resolveIdentityAddresses } from './users.js';
 import type { BlobRecord } from './schema/blobs.js';
 import type { Branch } from './schema/branches.js';
 import type { Lane, LaneKind } from './schema/lanes.js';
@@ -554,6 +555,7 @@ export async function revertLast(params: {
   songId: string;
   author: string;
   branchId?: string;
+  branchName?: string;
 }): Promise<{
   reverted: boolean;
   branch: Branch;
@@ -564,7 +566,9 @@ export async function revertLast(params: {
   const all = await listBranches(params.songId);
   const target = params.branchId
     ? all.find((b) => b.id === params.branchId)
-    : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+    : params.branchName
+      ? all.find((b) => b.name === params.branchName)
+      : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
   if (!target) throw new RequestError('Branch not found', 404);
   if (!target.head_snapshot_id) {
     return { reverted: false, branch: target, previousHeadId: null, snapshot: null, lanes: await listLanes(params.songId, target.id) };
@@ -604,6 +608,7 @@ export async function revertAll(params: {
   songId: string;
   author: string;
   branchId?: string;
+  branchName?: string;
 }): Promise<{
   reverted: boolean;
   branch: Branch;
@@ -614,7 +619,9 @@ export async function revertAll(params: {
   const all = await listBranches(params.songId);
   const target = params.branchId
     ? all.find((b) => b.id === params.branchId)
-    : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+    : params.branchName
+      ? all.find((b) => b.name === params.branchName)
+      : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
   if (!target) throw new RequestError('Branch not found', 404);
 
   const previousHeadId = target.head_snapshot_id ?? null;
@@ -687,24 +694,56 @@ export async function upsertMember(params: {
   return rows[0] as unknown as Member;
 }
 
+async function expandIdentitySet(userAddress: string, extraAddresses: string[] = []): Promise<string[]> {
+  const candidates = new Set<string>();
+  for (const raw of [userAddress, ...extraAddresses]) {
+    if (!raw) continue;
+    try {
+      candidates.add(normalizeAddress(raw));
+    } catch {}
+  }
+  try {
+    for (const resolved of await resolveIdentityAddresses(userAddress)) {
+      candidates.add(normalizeAddress(resolved));
+    }
+  } catch {}
+  return [...candidates];
+}
+
 export async function removeMember(songId: string, userAddress: string): Promise<boolean> {
-  const addr = normalizeAddress(userAddress);
+  const addrs = await expandIdentitySet(userAddress);
+  if (addrs.length === 0) return false;
   const rows = await songSql`
     DELETE FROM members
-    WHERE song_id = ${songId} AND user_address = ${addr}
+    WHERE song_id = ${songId} AND user_address = ANY(${addrs})
     RETURNING user_address;
   `;
   return rows.length > 0;
 }
 
-export async function getMemberRole(songId: string, userAddress: string): Promise<MemberRole | null> {
-  const addr = normalizeAddress(userAddress);
+export async function getMemberRole(
+  songId: string,
+  userAddress: string,
+  extraAddresses: string[] = [],
+): Promise<MemberRole | null> {
+  const addrs = await expandIdentitySet(userAddress, extraAddresses);
+  if (addrs.length === 0) return null;
+  const candidateSet = new Set(addrs);
+
   const song = await getSongById(songId);
   if (!song) return null;
-  if (normalizeAddress(song.creator) === addr) return 'owner';
+
+  const creatorNorm = normalizeAddress(song.creator);
+  if (candidateSet.has(creatorNorm)) return 'owner';
+
+  const creatorAddrs = await expandIdentitySet(song.creator);
+  if (creatorAddrs.some((addr) => candidateSet.has(addr))) {
+    return 'owner';
+  }
+
   const rows = await songSql`
     SELECT role FROM members
-    WHERE song_id = ${songId} AND user_address = ${addr}
+    WHERE song_id = ${songId} AND user_address = ANY(${addrs})
     LIMIT 1;
   `;
   const role = rows[0]?.role;

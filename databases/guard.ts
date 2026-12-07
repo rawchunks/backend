@@ -2,6 +2,8 @@ import type { FastifyRequest } from 'fastify';
 import { songSql } from './client.js';
 import { RequestError } from './error.js';
 import { parseAddress, normalizeAddress } from './address.js';
+import { getMemberRole } from './dag.js';
+import type { MemberRole } from './schema/members.js';
 import { getWalletPair } from './users.js';
 import { getSongById } from './songs.js';
 import { getCachedTokenIdentity, verifyCachedTokenAddress } from '../credits/token.js';
@@ -94,24 +96,58 @@ export async function checkUserOrPair(userAddress: string, raw: string): Promise
   }
 }
 
-export async function readSong(request: FastifyRequest, songId: string) {
+export async function readSong(
+  request: FastifyRequest,
+  songId: string,
+  options?: { allowRole?: 'viewer' | 'editor' },
+): Promise<{
+  userAddress: string;
+  song: NonNullable<Awaited<ReturnType<typeof getSongById>>>;
+  role: MemberRole;
+}> {
   const userAddress = readUser(request);
   const song = await getSongById(songId);
   if (!song) throw new RequestError('Song not found', 404);
-  await checkUserOrPair(userAddress, song.creator);
-  return { userAddress, song };
+  try {
+    await checkUserOrPair(userAddress, song.creator);
+    return { userAddress, song, role: 'owner' };
+  } catch (ownerErr) {
+    if (!options?.allowRole) throw ownerErr;
+    const req = request as FastifyRequest & { verifiedSession?: Payload };
+    const verified = req.verifiedSession ?? readSignedSessionToken(request);
+    const sessionAddrs = verified
+      ? [verified.sub, verified.evm, verified.svm].filter(
+          (addr): addr is string => typeof addr === 'string' && addr.length > 0,
+        )
+      : [];
+    const memberRole = await getMemberRole(songId, userAddress, sessionAddrs).catch(() => null);
+    if (!memberRole) throw ownerErr;
+    if (options.allowRole === 'editor' && memberRole === 'viewer') {
+      throw new RequestError('Viewers have read-only access to this song', 403);
+    }
+    return { userAddress, song, role: memberRole };
+  }
 }
 
-export async function readTake(request: FastifyRequest, takeId: string, songId?: string) {
+export async function readTake(
+  request: FastifyRequest,
+  takeId: string,
+  songId?: string,
+  options?: { allowRole?: 'viewer' | 'editor' },
+) {
   readUser(request);
   const rows = await songSql`SELECT song_id FROM takes WHERE id = ${takeId} LIMIT 1`;
   if (!rows[0] || (songId && rows[0].song_id !== songId)) throw new RequestError('Take not found', 404);
-  return readSong(request, rows[0].song_id);
+  return readSong(request, rows[0].song_id, options);
 }
 
-export async function readStem(request: FastifyRequest, stemId: string) {
+export async function readStem(
+  request: FastifyRequest,
+  stemId: string,
+  options?: { allowRole?: 'viewer' | 'editor' },
+) {
   readUser(request);
   const rows = await songSql`SELECT song_id FROM stems WHERE id = ${stemId} LIMIT 1`;
   if (!rows[0]) throw new RequestError('Stem not found', 404);
-  return readSong(request, rows[0].song_id);
+  return readSong(request, rows[0].song_id, options);
 }
