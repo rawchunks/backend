@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Asset } from './state.js';
+import type { Asset } from './types.js';
 
 const SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'skills');
 
-export type SkillName = 'flux' | 'video';
+export type Skill = 'flux' | 'video';
 
-export interface DirectorLimits {
+export interface Limits {
   prompt: {
     minWords: number;
     targetMinWords: number;
@@ -44,7 +44,7 @@ const VALID_ROLES = new Set<Asset['role']>(['character', 'prop', 'world', 'style
 const DEFAULT_ROLE_ORDER: Asset['role'][] = ['character', 'prop', 'world', 'style'];
 
 const cache = new Map<string, string>();
-let limitsCache: DirectorLimits | null = null;
+let limitsCache: Limits | null = null;
 
 function readSkillFile(filename: string): string {
   const existing = cache.get(filename);
@@ -54,7 +54,7 @@ function readSkillFile(filename: string): string {
   return content;
 }
 
-export function loadSkill(name: SkillName): string {
+export function loadSkill(name: Skill): string {
   return readSkillFile(`${name}.md`);
 }
 
@@ -93,7 +93,7 @@ function roleListVal(sec: Record<string, string> | undefined, key: string, fallb
   return roles.length === fallback.length ? roles : [...fallback];
 }
 
-export function getDirectorLimits(): DirectorLimits {
+export function getDirectorLimits(): Limits {
   if (limitsCache) return limitsCache;
   const parsed = parseSimpleYaml(readSkillFile('limits.yaml'));
   limitsCache = {

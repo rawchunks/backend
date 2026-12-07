@@ -1,11 +1,20 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DIRECTOR_MODEL, streamInteraction, type AgentEvent } from './agent.js';
-import { computeTrimInSec, downloadClipToDisk, probeVideoStream, runProcess } from './assemble.js';
+import { DIRECTOR_MODEL, runValidatedTool, type Event } from './gemini.js';
+import { CancelledError } from './jobs.js';
 import {
-  allShots,
-  CancelledError,
+  clamp,
+  computeTrimInSec,
+  defaultTransitionFrames,
+  downloadClipToDisk,
+  probeVideoStream,
+  round3,
+  runPool,
+  runProcess,
+} from './media.js';
+import { allShots } from './state.js';
+import {
   FPS,
   type Accent,
   type Cut,
@@ -15,7 +24,7 @@ import {
   type Shot,
   type Transition,
   type Wip,
-} from './state.js';
+} from './types.js';
 
 export const PRODUCER_MODEL = DIRECTOR_MODEL;
 const SAMPLE_CONCURRENCY = 4;
@@ -33,44 +42,15 @@ export interface Sample {
 const VALID_TRANSITIONS = new Set<Transition>(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']);
 const VALID_ACCENTS = new Set<Accent>(['none', 'pulse', 'ramp', 'strobe']);
 
-export function defaultTransitionFrames(transition: Transition, slotFrames: number): number {
-  const maxFrames = Math.max(0, Math.min(14, Math.floor(slotFrames * 0.25)));
-  switch (transition) {
-    case 'flash':
-      return Math.min(maxFrames, 3);
-    case 'whip':
-      return Math.min(maxFrames, 4);
-    case 'dissolve':
-      return Math.min(maxFrames, 9);
-    case 'fade':
-      return Math.min(maxFrames, 10);
-    case 'cut':
-    case 'punch':
-    default:
-      return 0;
-  }
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function round3(v: number): number {
-  return Math.round(v * 1000) / 1000;
-}
-
 function parseGrade(raw: unknown): Grade | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const g = raw as Record<string, unknown>;
-  const brightness = typeof g.brightness === 'number' && Number.isFinite(g.brightness)
-    ? round3(clamp(g.brightness, -0.12, 0.12))
-    : 0;
-  const contrast = typeof g.contrast === 'number' && Number.isFinite(g.contrast)
-    ? round3(clamp(g.contrast, 0.88, 1.15))
-    : 1;
-  const saturation = typeof g.saturation === 'number' && Number.isFinite(g.saturation)
-    ? round3(clamp(g.saturation, 0.85, 1.2))
-    : 1;
+  const brightness =
+    typeof g.brightness === 'number' && Number.isFinite(g.brightness) ? round3(clamp(g.brightness, -0.12, 0.12)) : 0;
+  const contrast =
+    typeof g.contrast === 'number' && Number.isFinite(g.contrast) ? round3(clamp(g.contrast, 0.88, 1.15)) : 1;
+  const saturation =
+    typeof g.saturation === 'number' && Number.isFinite(g.saturation) ? round3(clamp(g.saturation, 0.85, 1.2)) : 1;
   if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
     return undefined;
   }
@@ -116,7 +96,6 @@ export function validateEdl(opts: {
     const slotDurSec = slotFrames / FPS;
     const clipDurSec = clipDurations.get(shot.id) ?? shot.qa?.durationSec ?? shot.renderSec;
 
-    // Validate transition
     const rawTx = raw.transition;
     let transition: Transition = shot.transition;
     if (rawTx !== undefined) {
@@ -127,7 +106,6 @@ export function validateEdl(opts: {
       transition = rawTx as Transition;
     }
 
-    // Validate accent
     const rawAcc = raw.accent;
     let accent: Accent = shot.accent;
     if (rawAcc !== undefined) {
@@ -138,7 +116,6 @@ export function validateEdl(opts: {
       accent = rawAcc as Accent;
     }
 
-    // Validate speedFactor
     let speedFactor = 1.0;
     if (raw.speedFactor !== undefined) {
       if (typeof raw.speedFactor !== 'number' || !Number.isFinite(raw.speedFactor)) {
@@ -152,7 +129,6 @@ export function validateEdl(opts: {
       speedFactor = round3(clamp(raw.speedFactor, 0.9, 1.12));
     }
 
-    // Validate trimInSec
     let trimInSec = 0;
     if (raw.trimInSec !== undefined) {
       if (typeof raw.trimInSec !== 'number' || !Number.isFinite(raw.trimInSec)) {
@@ -170,7 +146,6 @@ export function validateEdl(opts: {
       trimInSec = Math.max(0, raw.trimInSec);
     }
 
-    // Validate integer 24fps transitionFrames
     const maxTxFrames = Math.max(0, Math.min(14, Math.floor(slotFrames * 0.25)));
     let transitionFrames = defaultTransitionFrames(transition, slotFrames);
     if (raw.transitionFrames !== undefined) {
@@ -181,7 +156,6 @@ export function validateEdl(opts: {
       transitionFrames = Math.round(clamp(raw.transitionFrames, 0, maxTxFrames));
     }
 
-    // Enforce approved shot protection (preserve artist's locked creative decisions verbatim)
     if (shot.approved) {
       transition = shot.transition;
       accent = shot.accent;
@@ -192,14 +166,12 @@ export function validateEdl(opts: {
       }
     }
 
-    // Enforce seamless frame-0 lock on velocity-carried intra-stanza continuations
     if (shot.chainedFromPrev) {
       speedFactor = 1.0;
       transition = 'cut';
       transitionFrames = 0;
       trimInSec = 0;
     } else if (shot.lipSync) {
-      // Enforce strict lip-sync preservation (zero speed distortion, zero incoming xfade overlap)
       speedFactor = 1.0;
       if (transition !== 'cut' && transition !== 'punch') {
         transition = 'cut';
@@ -215,7 +187,6 @@ export function validateEdl(opts: {
       const maxSlack = Math.max(0, clipDurSec - slotDurSec);
       trimInSec = round3(clamp(baseAligned + nudgeSec, 0, maxSlack));
     } else {
-      // First shot cannot xfade from prior shot; cut/punch carry 0 xfade overlap
       if (i === 0 || transition === 'cut' || transition === 'punch') {
         transitionFrames = 0;
       } else if (transitionFrames < 2 && maxTxFrames >= 2) {
@@ -327,19 +298,12 @@ export function buildDefaultEdl(
 /**
  * Sample start + mid 320x180 JPEG frames, exact duration, and mean luma for each rendered clip.
  */
-export async function sampleClipFrames(
-  shots: Shot[],
-  signal?: AbortSignal
-): Promise<Sample[]> {
+export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Promise<Sample[]> {
   if (signal?.aborted) throw new CancelledError();
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-ed-'));
   const results: Sample[] = new Array(shots.length);
-  let cursor = 0;
 
-  // Choose at most MAX_VISUAL_SAMPLES evenly spaced rendered shots for JPEG extraction
-  const renderedIndices = shots
-    .map((s, idx) => (s.clipUrl ? idx : -1))
-    .filter((idx) => idx >= 0);
+  const renderedIndices = shots.map((s, idx) => (s.clipUrl ? idx : -1)).filter((idx) => idx >= 0);
   const visualSet = new Set<number>();
   if (renderedIndices.length <= MAX_VISUAL_SAMPLES) {
     for (const idx of renderedIndices) visualSet.add(idx);
@@ -351,12 +315,10 @@ export async function sampleClipFrames(
   }
 
   try {
-    const worker = async () => {
-      while (true) {
-        if (signal?.aborted) throw new CancelledError();
-        const i = cursor++;
-        if (i >= shots.length) return;
-        const shot = shots[i];
+    await runPool(
+      shots,
+      SAMPLE_CONCURRENCY,
+      async (shot, i) => {
         const slotDurSec = Math.max(10, shot.endFrameIdx - shot.startFrameIdx) / FPS;
 
         if (!shot.clipUrl) {
@@ -366,7 +328,7 @@ export async function sampleClipFrames(
             slotDurSec: round3(slotDurSec),
             meanLuma: 0.5,
           };
-          continue;
+          return;
         }
 
         const needVisual = visualSet.has(i);
@@ -377,7 +339,6 @@ export async function sampleClipFrames(
         const cachedLuma = activeTake?.meanLuma;
         const hasCachedThumbs = Boolean(activeTake?.startThumbB64 && activeTake?.midThumbB64);
 
-        // Zero R2 download / zero FFmpeg when Gate A already cached duration, luma, and Producer thumbnails on Take!
         if (
           typeof cachedDur === 'number' &&
           Number.isFinite(cachedDur) &&
@@ -394,7 +355,7 @@ export async function sampleClipFrames(
             startJpeg: needVisual && activeTake?.startThumbB64 ? Buffer.from(activeTake.startThumbB64, 'base64') : undefined,
             midJpeg: needVisual && activeTake?.midThumbB64 ? Buffer.from(activeTake.midThumbB64, 'base64') : undefined,
           };
-          continue;
+          return;
         }
 
         const rawPath = join(dir, `clip_${i}.mp4`);
@@ -405,7 +366,7 @@ export async function sampleClipFrames(
         try {
           await downloadClipToDisk(shot.clipUrl, shot.clipKey, rawPath, signal);
           const probe = await probeVideoStream(rawPath, signal);
-          const dur = probe.durationSec > 0 ? probe.durationSec : shot.qa?.durationSec ?? slotDurSec;
+          const dur = probe.durationSec > 0 ? probe.durationSec : (shot.qa?.durationSec ?? slotDurSec);
           const tStart = Math.max(0, Math.min(Math.max(0, dur - 0.08), Math.min(0.25, dur * 0.15)));
           const tMid = Math.max(tStart + 0.05, Math.min(Math.max(0.05, dur - 0.08), dur * 0.5));
 
@@ -485,19 +446,17 @@ export async function sampleClipFrames(
             midJpeg,
           };
         } finally {
-          await rm(rawPath, { force: true }).catch(() => { });
-          await rm(grayPath, { force: true }).catch(() => { });
-          await rm(startJpgPath, { force: true }).catch(() => { });
-          await rm(midJpgPath, { force: true }).catch(() => { });
+          await rm(rawPath, { force: true }).catch(() => {});
+          await rm(grayPath, { force: true }).catch(() => {});
+          await rm(startJpgPath, { force: true }).catch(() => {});
+          await rm(midJpgPath, { force: true }).catch(() => {});
         }
-      }
-    };
-
-    const workers = Math.min(SAMPLE_CONCURRENCY, Math.max(1, shots.length));
-    await Promise.all(Array.from({ length: workers }, () => worker()));
+      },
+      signal
+    );
     return results;
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => { });
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -511,7 +470,7 @@ Your job is to inspect the real footage and commit a tight, rhythmic, visually c
 - Never apply trimInSec > 0, speedFactor != 1.0, or incoming crossfade overlap (transitionFrames > 0) to shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
 - Never apply speedFactor != 1.0 or incoming crossfade overlap (transitionFrames > 0) to shots with lipSync: true; keep their alignedTrimSec + syncNudgeMs exact.
 - For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so motion fills the slot smoothly instead of freezing on the final frame.
-- Use \`trimInSec\` within available slack to land strong visual movement (` + '`motionPeakSec`' + `) cleanly onto musical drops/hits (` + '`primaryHitSec`' + `).
+- Use \`trimInSec\` within available slack to land strong visual movement (\`motionPeakSec\`) cleanly onto musical drops/hits (\`primaryHitSec\`).
 - Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
 - Use subtle \`grade\` adjustments (\`brightness\` in [-0.12, 0.12], \`contrast\` in [0.88, 1.15], \`saturation\` in [0.85, 1.20]) ONLY when adjacent shots show jarring exposure or saturation jumps (compare \`meanLuma\` and the sampled frames) so the mounted cut reads as one cohesive film.
 - Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.`;
@@ -559,19 +518,19 @@ const PRODUCER_TOOLS = [
   },
 ];
 
-export interface PlanEdlOptions {
+export interface Options {
   wip: Wip;
   score: Score;
   instruction?: string;
   useProducer?: boolean;
-  emit: (event: AgentEvent) => void;
+  emit: (event: Event) => void;
   signal?: AbortSignal;
 }
 
 /**
  * Dedicated Producer sub-agent: inspects rendered clips and produces a validated 24fps EDL.
  */
-export async function planEdl(opts: PlanEdlOptions): Promise<{
+export async function planEdl(opts: Options): Promise<{
   edl: Edl;
   clipDurations: Map<string, number>;
 }> {
@@ -698,65 +657,30 @@ export async function planEdl(opts: PlanEdlOptions): Promise<{
     text: JSON.stringify(contextPayload),
   });
 
-  let prevId: string | undefined;
-  let nextInput: unknown = inputBlocks;
-  let committed: Edl | null = null;
+  const result = await runValidatedTool<Edl>({
+    model: PRODUCER_MODEL,
+    systemInstruction: PRODUCER_SYSTEM_INSTRUCTION,
+    tools: PRODUCER_TOOLS,
+    toolName: 'commit_edl',
+    input: inputBlocks,
+    thinkingLevel: 'low',
+    maxTurns: 2,
+    missingCallMessage: [{ type: 'text', text: 'Call commit_edl with one validated cut entry for every shot in order.' }],
+    validate: (args) => {
+      const checked = validateEdl({
+        rawCuts: args.cuts,
+        shots,
+        clipDurations,
+        existingEdlRev: wip.edl?.rev ?? 0,
+        summary: typeof args.summary === 'string' ? args.summary : undefined,
+      });
+      return checked.ok ? { ok: true, value: checked.edl } : { ok: false, errors: checked.errors.slice(0, 12) };
+    },
+    onThought: (thought) => emit({ type: 'thought', text: thought }),
+    signal,
+  });
 
-  for (let turn = 0; turn < 2; turn++) {
-    if (signal?.aborted) throw new CancelledError();
-    const payload: Record<string, unknown> = {
-      model: PRODUCER_MODEL,
-      system_instruction: PRODUCER_SYSTEM_INSTRUCTION,
-      tools: PRODUCER_TOOLS,
-      input: nextInput,
-      generation_config: {
-        thinking_level: 'low',
-        thinking_summaries: 'auto',
-        tool_choice: { allowed_tools: { mode: 'any', tools: ['commit_edl'] } },
-      },
-    };
-    if (prevId) payload.previous_interaction_id = prevId;
-
-    const res = await streamInteraction(
-      payload,
-      (thought) => emit({ type: 'thought', text: thought }),
-      signal
-    );
-    if (signal?.aborted) throw new CancelledError();
-    if (res.id) prevId = res.id;
-
-    const call = res.calls.find((c) => c.name === 'commit_edl');
-    if (!call) {
-      nextInput = [{ type: 'text', text: 'Call commit_edl with one validated cut entry for every shot in order.' }];
-      continue;
-    }
-
-    const args = call.arguments ?? {};
-    const checked = validateEdl({
-      rawCuts: args.cuts,
-      shots,
-      clipDurations,
-      existingEdlRev: wip.edl?.rev ?? 0,
-      summary: typeof args.summary === 'string' ? args.summary : undefined,
-    });
-
-    if (checked.ok) {
-      committed = checked.edl;
-      break;
-    }
-
-    nextInput = [
-      {
-        type: 'function_result',
-        name: call.name,
-        call_id: call.id,
-        is_error: true,
-        result: [{ type: 'text', text: JSON.stringify({ ok: false, errors: checked.errors.slice(0, 12) }) }],
-      },
-    ];
-  }
-
-  if (!committed) {
+  if (!result) {
     throw new Error('Producer could not lock a valid cut list. Please retry.');
   }
 
@@ -764,8 +688,8 @@ export async function planEdl(opts: PlanEdlOptions): Promise<{
     type: 'step',
     stepId: 'producer-edl',
     status: 'done',
-    label: `Edit Decision List ready (${committed.cuts.length} cuts)`,
+    label: `Edit Decision List ready (${result.value.cuts.length} cuts)`,
   });
 
-  return { edl: committed, clipDurations };
+  return { edl: result.value, clipDurations };
 }
