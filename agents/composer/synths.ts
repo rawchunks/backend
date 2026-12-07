@@ -599,120 +599,109 @@ function analyzeMiniNotation(content: string, isDrumOnly: boolean): string | nul
   return null;
 }
 
+function validateLayerCalls(calls: ParsedCall[]): string | null {
+  const root = calls[0];
+  const hasMelodic = calls.some((c) => c.name === 'note' || c.name === 'n' || c.name === 'chord');
+  const rootIsSound = root.name === 's' || root.name === 'sound';
+
+  for (let i = 1; i < calls.length; i++) {
+    const call = calls[i];
+    if (!CHAIN_METHOD_SET.has(call.name)) {
+      return `Unsupported method .${call.name}() used. Allowed Rawchunks Strudel methods: .s(), .scale(), .fast(), .slow(), .speed(), .rev(), .gain(), .lpf(), .hpf(), .pan(), .room(), .delay().`;
+    }
+
+    if (call.name === 'rev') {
+      if (call.rawArg.trim() !== '') {
+        return 'Method .rev() takes no arguments.';
+      }
+      continue;
+    }
+
+    if (NUMERIC_METHODS.has(call.name)) {
+      const trimmedArg = call.rawArg.trim();
+      const num = trimmedArg === '' ? NaN : Number(trimmedArg);
+      if (!Number.isFinite(num)) {
+        return `Method .${call.name}() requires a finite numeric literal argument.`;
+      }
+      if (POSITIVE_METHODS.has(call.name) && num <= 0) {
+        return `Method .${call.name}() requires a positive number.`;
+      }
+      if (NON_NEGATIVE_METHODS.has(call.name) && num < 0) {
+        return `Method .${call.name}() requires a non-negative number.`;
+      }
+      continue;
+    }
+
+    if (STRING_METHODS.has(call.name)) {
+      if (call.stringArg === null || !call.stringArg.trim()) {
+        return `Method .${call.name}() requires a non-empty quoted string argument.`;
+      }
+    }
+  }
+
+  if (rootIsSound && !hasMelodic) {
+    const chainedSound = calls.slice(1).find((c) => c.name === 's' || c.name === 'sound');
+    if (chainedSound) {
+      return 'Do not chain .s("...") onto a drum s("...") pattern. Only chain .s("sawtooth" | "square" | "triangle" | "sine") onto note("...") or n("...").';
+    }
+    const chainedScale = calls.slice(1).find((c) => c.name === 'scale');
+    if (chainedScale) {
+      return 'Do not chain .scale("...") onto a drum s("...") pattern.';
+    }
+    return analyzeMiniNotation(root.stringArg!, true);
+  }
+
+  // Melodic layer: validate any s()/sound() oscillator against SUPPORTED_OSCILLATORS
+  for (const call of calls) {
+    if (call.name === 's' || call.name === 'sound') {
+      const osc = (call.stringArg || '').trim().toLowerCase();
+      if (!OSCILLATOR_SET.has(osc)) {
+        return `Unsupported synth sound "${osc}". Supported oscillators: ${SUPPORTED_OSCILLATORS.join(', ')}.`;
+      }
+    }
+  }
+
+  // Validate all melodic mini-notation strings (note/n/chord)
+  for (const call of calls) {
+    if (call.name === 'note' || call.name === 'n' || call.name === 'chord') {
+      const err = analyzeMiniNotation(call.stringArg!, false);
+      if (err) return err;
+    }
+  }
+
+  return null;
+}
+
 export function validateGeneratedStrudelPattern(code: string): { valid: boolean; error?: string } {
   const trimmed = code.trim();
   if (!trimmed) {
     return { valid: false, error: 'Empty Strudel pattern' };
   }
 
-  // Check balanced delimiters and quotes
-  let paren = 0;
-  let bracket = 0;
-  let angle = 0;
-  let brace = 0;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i];
-    const prev = i > 0 ? trimmed[i - 1] : '';
-    if (ch === "'" && !inDouble && prev !== '\\') {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle && prev !== '\\') {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (inSingle || inDouble) continue;
-
-    if (ch === '(') paren++;
-    else if (ch === ')') paren--;
-    else if (ch === '[') bracket++;
-    else if (ch === ']') bracket--;
-    else if (ch === '<') angle++;
-    else if (ch === '>') angle--;
-    else if (ch === '{') brace++;
-    else if (ch === '}') brace--;
-
-    if (paren < 0) return { valid: false, error: 'Unbalanced closing parenthesis ")"' };
-    if (bracket < 0) return { valid: false, error: 'Unbalanced closing bracket "]"' };
-    if (angle < 0) return { valid: false, error: 'Unbalanced closing angle bracket ">"' };
-    if (brace < 0) return { valid: false, error: 'Unbalanced closing brace "}"' };
+  const balanceError = checkBalancedDelimiters(trimmed);
+  if (balanceError) {
+    return { valid: false, error: balanceError };
   }
 
-  if (inSingle || inDouble) return { valid: false, error: 'Unclosed string literal quote' };
-  if (paren !== 0) return { valid: false, error: 'Unbalanced parentheses "()"' };
-  if (bracket !== 0) return { valid: false, error: 'Unbalanced square brackets "[]"' };
-  if (angle !== 0) return { valid: false, error: 'Unbalanced angle brackets "<>"' };
-  if (brace !== 0) return { valid: false, error: 'Unbalanced curly braces "{}"' };
-
-  // Must contain at least one pattern generator call: s(...), sound(...), note(...), or n(...)
-  const hasGenerator = /\b(?:s|sound|note|n)\s*\(\s*['"][^'"]+['"]\s*\)/.test(trimmed);
-  if (!hasGenerator) {
+  const { layers, error: extractError } = extractLayerExpressions(trimmed);
+  if (extractError) {
+    return { valid: false, error: extractError };
+  }
+  if (layers.length === 0) {
     return {
       valid: false,
       error: 'Pattern must contain at least one s("..."), sound("..."), note("..."), or n("...") call with a non-empty mini-notation string',
     };
   }
 
-  // Reject nested function calls inside note("...") or s("...") quotes (e.g. note("n(0 2 4).scale(...)"))
-  if (/\b(?:s|sound|note|n)\s*\(\s*['"][^'"]*(?:\.scale\s*\(|\.s\s*\(|\bn\s*\(|\bnote\s*\()[^'"]*['"]\s*\)/i.test(trimmed)) {
-    return {
-      valid: false,
-      error: 'Do not put n(...), .scale(...), or .s(...) inside a quoted string. Write n("0 2 4 6").scale("Root:mode").s("sine") as chained method calls.',
-    };
-  }
-
-  // Reject chaining .s(...) onto a drum s("...") generator
-  if (/\b(?:s|sound)\s*\(\s*['"][^'"]+['"]\s*\)\s*\.\s*(?:s|sound)\s*\(/i.test(trimmed)) {
-    return {
-      valid: false,
-      error: 'Do not chain .s("...") onto a drum s("...") pattern. Only chain .s("sawtooth" | "square" | "triangle" | "sine") onto note("...") or n("...").',
-    };
-  }
-
-  // Reject literal placeholder token x(k,n) in drum patterns
-  if (/\bx\(\s*\d+\s*,\s*\d+/.test(trimmed)) {
-    return {
-      valid: false,
-      error: 'Replace placeholder "x(k,n)" with a valid drum token such as hh(5,8,1), bd(3,8), cp(3,8,2), or perc(5,16).',
-    };
-  }
-
-  // Reject space-separated <a a a a> <b b b b> where the model confused beat-level <...> with bar-level <...>
-  if (/<[^>]+>\s+<[^>]+>\s+<[^>]+>\s+<[^>]+>/.test(trimmed)) {
-    return {
-      valid: false,
-      error: 'To sequence a 4-bar progression across 4 cycles, use ONE outer angle-bracket group containing 4 bracketed bars: "<[bar1] [bar2] [bar3] [bar4]>", not 4 separate "<...> <...> <...> <...>" groups in the same bar.',
-    };
-  }
-
-  // Check for unsupported chained methods that our local engine does not execute
-  for (const method of UNSUPPORTED_METHODS) {
-    const regex = new RegExp(`\\.${method.trim()}\\s*\\(`, 'i');
-    if (regex.test(trimmed)) {
-      return {
-        valid: false,
-        error: `Unsupported method .${method.trim()}() used. Use only supported Rawchunks Strudel methods: .s(), .scale(), .fast(), .slow(), .rev(), .gain(), .lpf(), .hpf(), .pan(), .room(), .delay().`,
-      };
+  for (const layer of layers) {
+    const { calls, error: parseError } = parseLayerCalls(layer);
+    if (parseError) {
+      return { valid: false, error: parseError };
     }
-  }
-
-  // Ensure every layer line (outside stack( and )) begins with a valid pattern generator
-  const codeLines = trimmed
-    .split('\n')
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith('//'));
-  for (const line of codeLines) {
-    if (/^stack\s*\($/i.test(line) || /^\)[,;]?$/.test(line)) continue;
-    const withoutStackPrefix = line.replace(/^stack\s*\(\s*/i, '').trim();
-    if (!withoutStackPrefix || /^\)[,;]?$/.test(withoutStackPrefix)) continue;
-    if (!/^(?:s|sound|note|n)\s*\(/.test(withoutStackPrefix)) {
-      return {
-        valid: false,
-        error: `Invalid expression "${withoutStackPrefix}". Every pattern layer must start with s("..."), sound("..."), note("..."), or n("...").`,
-      };
+    const semanticError = validateLayerCalls(calls);
+    if (semanticError) {
+      return { valid: false, error: semanticError };
     }
   }
 
