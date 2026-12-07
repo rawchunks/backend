@@ -13,6 +13,118 @@ import traceback
 import numpy as np
 import librosa
 
+
+def _install_numba_cache_guard() -> None:
+    """Serialize shared Numba cache compilation across processes and rebuild mismatched gufunc wrappers.
+
+    Numba caches @guvectorize kernels and their C wrappers (guf-*.nbc) as two separate
+    files keyed only by signature, while embedding a process-local counter in the LLVM
+    mangled symbol name. Concurrent processes sharing NUMBA_CACHE_DIR can interleave
+    writes so the cached wrapper lacks the kernel's mangled symbol, causing
+    get_pointer_to_function() to return 0 and NumPy to SIGSEGV at 0x0.
+    """
+    try:
+        from numba.core import config as numba_config
+        from numba.core.compiler_lock import global_compiler_lock
+        from numba.np.ufunc import gufunc as numba_gufunc
+        from numba.np.ufunc import wrappers as numba_wrappers
+    except ImportError:
+        return
+
+    if getattr(global_compiler_lock, "_cache_guarded", False):
+        return
+
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None  # type: ignore[assignment]
+
+    if fcntl is not None:
+        orig_acquire = global_compiler_lock.acquire
+        orig_release = global_compiler_lock.release
+        flock_depth = 0
+        flock_fd: int | None = None
+
+        def _lock_path() -> str:
+            cache_dir = numba_config.CACHE_DIR or os.environ.get("NUMBA_CACHE_DIR") or ""
+            if cache_dir:
+                os.makedirs(cache_dir, exist_ok=True)
+                return os.path.join(cache_dir, ".compile.lock")
+            return os.path.join(tempfile.gettempdir(), "numba-compile.lock")
+
+        def _acquire() -> None:
+            nonlocal flock_depth, flock_fd
+            orig_acquire()
+            if flock_depth == 0:
+                fd: int | None = None
+                try:
+                    fd = os.open(_lock_path(), os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    flock_fd = fd
+                except OSError:
+                    if fd is not None:
+                        os.close(fd)
+                    flock_fd = None
+                except BaseException:
+                    if fd is not None:
+                        os.close(fd)
+                    orig_release()
+                    raise
+            flock_depth += 1
+
+        def _release() -> None:
+            nonlocal flock_depth, flock_fd
+            try:
+                if flock_depth > 0:
+                    flock_depth -= 1
+                if flock_depth == 0 and flock_fd is not None:
+                    fd = flock_fd
+                    flock_fd = None
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    finally:
+                        os.close(fd)
+            finally:
+                orig_release()
+
+        global_compiler_lock.acquire = _acquire
+        global_compiler_lock.release = _release
+
+    orig_compile_wrapper = numba_wrappers._GufuncWrapper._compile_wrapper
+
+    def _safe_compile_wrapper(self, wrapper_name):
+        wrapperlib = orig_compile_wrapper(self, wrapper_name)
+        if not self.is_parfors and wrapperlib.get_pointer_to_function(wrapper_name) == 0:
+            wrapperlib = self.context.codegen().create_library(str(self))
+            wrapperlib.enable_object_caching()
+            self._build_wrapper(wrapperlib, wrapper_name)
+            self.cache.save_overload(self.cres.signature, wrapperlib)
+        return wrapperlib
+
+    orig_gufunc_call = numba_gufunc.GUFunc.__call__
+    find_loop = numba_gufunc.ufunc_find_matching_loop
+
+    def _locked_gufunc_call(self, *args, **kwargs):
+        if not self._frozen and self.is_dynamic:
+            call_args = args + (kwargs["out"],) if "out" in kwargs else args
+            if self._num_args_match(*call_args):
+                ewise = self._get_ewise_dtypes(call_args)
+                if not (self.ufunc and find_loop(self.ufunc, ewise)):
+                    with global_compiler_lock:
+                        ewise = self._get_ewise_dtypes(call_args)
+                        if not (self.ufunc and find_loop(self.ufunc, ewise)):
+                            if self.find_ewise_function(ewise) == (None, None):
+                                self.add(self._get_function_type(*call_args))
+                            self.build_ufunc()
+        return orig_gufunc_call(self, *args, **kwargs)
+
+    numba_wrappers._GufuncWrapper._compile_wrapper = _safe_compile_wrapper
+    numba_gufunc.GUFunc.__call__ = _locked_gufunc_call
+    global_compiler_lock._cache_guarded = True
+
+
+_install_numba_cache_guard()
+
 _SR_TARGET = 22050
 _N_FFT = 2048
 _HOP_LENGTH = 512

@@ -16,6 +16,8 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -392,6 +394,125 @@ class TestAnalyzePipelines(unittest.TestCase):
         )
         self.assertGreater(with_cues["score"], baseline["score"])
         self.assertAlmostEqual(with_cues["durationSec"], 18.0, delta=0.05)
+
+    def test_concurrent_cold_cache_processes_never_corrupt_gufunc_cache(self):
+        with tempfile.TemporaryDirectory(prefix="test-numba-race-") as cache_dir:
+            env = {**os.environ, "NUMBA_CACHE_DIR": cache_dir}
+            procs = []
+            payloads = [
+                {"id": "r1", "path": self.mid_path, "bpm": 120, "meter": 4},
+                {"id": "h1", "mode": "highlight", "path": self.mid_path, "bpm": 120, "peakBins": 16},
+                {"id": "r2", "path": self.short_path, "bpm": 120, "meter": 4},
+                {"id": "h2", "mode": "highlight", "path": self.short_path, "bpm": 120, "peakBins": 16},
+            ]
+            for payload in payloads:
+                proc = subprocess.Popen(
+                    [sys.executable, str(ANALYZE_PATH)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                assert proc.stdin is not None
+                proc.stdin.write(json.dumps(payload) + "\n")
+                proc.stdin.close()
+                procs.append((payload["id"], proc))
+
+            for req_id, proc in procs:
+                stdout, stderr = proc.communicate(timeout=45)
+                self.assertEqual(proc.returncode, 0, f"worker {req_id} crashed ({proc.returncode}): {stderr}")
+                resp = json.loads(stdout.strip().splitlines()[-1])
+                self.assertTrue(resp["ok"], f"worker {req_id} failed: {resp}")
+
+            # Verify the populated cache reloads cleanly in a fresh process.
+            verify = subprocess.run(
+                [sys.executable, str(ANALYZE_PATH)],
+                input=json.dumps({"id": "warm", "path": self.mid_path, "bpm": 120, "meter": 4}) + "\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(verify.returncode, 0, f"warm reload crashed: {verify.stderr}")
+            self.assertTrue(json.loads(verify.stdout.strip())["ok"])
+
+    def test_poisoned_gufunc_wrapper_cache_self_heals_without_segfault(self):
+        with tempfile.TemporaryDirectory(prefix="test-numba-poison-") as root:
+            cache_a = str(Path(root) / "cache_a")
+            cache_b = str(Path(root) / "cache_b")
+            # Build cache_a normally, and cache_b after compiling an extra njit function
+            # so beat.__trim_beats receives a different process-local LLVM symbol counter.
+            req = json.dumps({"id": "p", "path": self.short_path, "bpm": 120, "meter": 4}) + "\n"
+            res_a = subprocess.run(
+                [sys.executable, str(ANALYZE_PATH)],
+                input=req,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "NUMBA_CACHE_DIR": cache_a},
+                timeout=45,
+                check=False,
+            )
+            self.assertEqual(res_a.returncode, 0, res_a.stderr)
+
+            shifted_script = (
+                "import numba, importlib.util, sys\n"
+                "@numba.njit\n"
+                "def _shift(x): return x + 1\n"
+                "_shift(1)\n"
+                "spec = importlib.util.spec_from_file_location('a', sys.argv[1])\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "spec.loader.exec_module(mod)\n"
+                "mod.analyze_file(sys.argv[2], hint_bpm=120.0, meter=4)\n"
+            )
+            res_b = subprocess.run(
+                [sys.executable, "-c", shifted_script, str(ANALYZE_PATH), self.short_path],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "NUMBA_CACHE_DIR": cache_b},
+                timeout=45,
+                check=False,
+            )
+            self.assertEqual(res_b.returncode, 0, res_b.stderr)
+
+            # Splice cache_b's guf-beat.__trim_beats wrapper onto cache_a's kernel (exact SIGSEGV state).
+            guf_files = list(Path(cache_b).rglob("guf-beat.__trim_beats-*.nbc"))
+            self.assertTrue(guf_files, "Expected cached guf-beat.__trim_beats wrapper")
+            for src in guf_files:
+                rel = src.relative_to(cache_b)
+                dst = Path(cache_a) / rel
+                self.assertTrue(dst.exists(), f"Missing target cache entry {dst}")
+                shutil.copy2(src, dst)
+
+            # analyze.py must detect the missing symbol, rebuild the wrapper, and self-heal disk cache.
+            healed = subprocess.run(
+                [sys.executable, str(ANALYZE_PATH)],
+                input=req,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "NUMBA_CACHE_DIR": cache_a},
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(healed.returncode, 0, f"poisoned cache crashed: {healed.stderr}")
+            self.assertTrue(json.loads(healed.stdout.strip())["ok"])
+
+            # Verify raw librosa (without analyze.py's guard) now succeeds against the healed cache.
+            raw_check = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import librosa, sys; y, sr = librosa.load(sys.argv[1], sr=22050, mono=True); librosa.beat.beat_track(y=y, sr=sr, trim=False)",
+                    self.short_path,
+                ],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "NUMBA_CACHE_DIR": cache_a},
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(raw_check.returncode, 0, f"healed cache failed raw librosa: {raw_check.stderr}")
 
 
 class TestAsgiAndStdio(unittest.TestCase):
