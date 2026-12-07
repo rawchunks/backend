@@ -78,9 +78,9 @@ describe('Vocal/layer lag alignment & Masked Diffusion / GlobalTap beat-grid ali
     expect(resNeg.lagMs).toBeLessThan(-29);
   });
 
-  it('tracks coherent 120 BPM beat grid & downbeats across masked-diffusion and globaltap trackers and snaps markers', async () => {
+  it('tracks coherent 120 BPM beat grid & downbeats across diffusion and globaltap trackers and snaps markers', async () => {
     const pulse = makePulseWav(16000, 8.0, 120);
-    for (const tracker of ['masked-diffusion', 'globaltap'] as const) {
+    for (const tracker of ['diffusion', 'globaltap'] as const) {
       const grid = await alignBeatGrid(pulse, {
         tracker,
         meter: 4,
@@ -96,7 +96,7 @@ describe('Vocal/layer lag alignment & Masked Diffusion / GlobalTap beat-grid ali
     }
   });
 
-  it('serves POST /api/editing/align over Fastify returning both lag and beatGrid', async () => {
+  it('serves strongly-typed nested POST /api/editing/align/lag and /align/grid over Fastify', async () => {
     const ref = makeVocalBurstsWav(16000, 2.5, 0);
     const tgt = makeVocalBurstsWav(16000, 2.5, 30);
 
@@ -105,24 +105,40 @@ describe('Vocal/layer lag alignment & Masked Diffusion / GlobalTap beat-grid ali
     await app.ready();
 
     try {
-      const res = await app.inject({
+      const lagRes = await app.inject({
         method: 'POST',
-        url: '/api/editing/align',
+        url: '/api/editing/align/lag',
         payload: {
-          mode: 'both',
-          tracker: 'masked-diffusion',
           referenceWavBase64: ref.toString('base64'),
+          targetWavBase64: tgt.toString('base64'),
+        },
+      });
+      expect(lagRes.statusCode).toBe(200);
+      const lagBody = lagRes.json();
+      expect(lagBody.lagMs).toBeGreaterThan(24);
+      expect(lagBody.lagMs).toBeLessThan(36);
+
+      const gridRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/align/grid',
+        payload: {
+          tracker: 'diffusion',
           targetWavBase64: tgt.toString('base64'),
           hintBpm: 120,
           meter: 4,
         },
       });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body.lag.lagMs).toBeGreaterThan(24);
-      expect(body.lag.lagMs).toBeLessThan(36);
-      expect(body.beatGrid.tracker).toBe('masked-diffusion');
-      expect(body.beatGrid.beats.length).toBeGreaterThan(0);
+      expect(gridRes.statusCode).toBe(200);
+      const gridBody = gridRes.json();
+      expect(gridBody.tracker).toBe('diffusion');
+      expect(gridBody.beats.length).toBeGreaterThan(0);
+
+      const flatRemoved = await app.inject({
+        method: 'POST',
+        url: '/api/editing/align',
+        payload: { targetWavBase64: tgt.toString('base64') },
+      });
+      expect(flatRemoved.statusCode).toBe(404);
     } finally {
       await app.close();
     }

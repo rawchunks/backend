@@ -8,7 +8,7 @@ import { decodeWave, encodeWave, readSample, readWave } from './audio.js';
 import { canonicalUrl } from './lineage.js';
 import { audioUrlSchema } from './schema.js';
 
-export type BeatTrackerEngine = 'librosa' | 'masked-diffusion' | 'globaltap';
+export type BeatTrackerEngine = 'librosa' | 'diffusion' | 'globaltap';
 
 export interface VocalLagResult {
   lagMs: number;
@@ -40,19 +40,24 @@ export interface BeatGridAlignmentResult {
   snappedMarkers?: Array<{ inputSec: number; snappedSec: number; deltaMs: number }>;
 }
 
-const alignRequestSchema = z.object({
+export const alignLagSchema = z.object({
   songId: z.string().min(1).optional(),
-  mode: z.enum(['lag', 'beat-grid', 'both']).default('both'),
-  tracker: z.enum(['librosa', 'masked-diffusion', 'globaltap']).default('masked-diffusion'),
   referenceAudioUrl: audioUrlSchema.optional(),
   targetAudioUrl: audioUrlSchema.optional(),
   referenceWavBase64: z.string().min(1).optional(),
   targetWavBase64: z.string().min(1).optional(),
   maxLagMs: z.number().finite().min(20).max(2000).default(500),
+  renderAligned: z.boolean().default(false),
+});
+
+export const alignGridSchema = z.object({
+  songId: z.string().min(1).optional(),
+  tracker: z.enum(['librosa', 'diffusion', 'globaltap']).default('diffusion'),
+  targetAudioUrl: audioUrlSchema.optional(),
+  targetWavBase64: z.string().min(1).optional(),
   hintBpm: z.number().finite().min(30).max(300).optional(),
   meter: z.number().int().min(2).max(7).default(4),
   markersSec: z.array(z.number().finite().min(0)).max(256).optional(),
-  renderAligned: z.boolean().default(false),
 });
 
 function round3(v: number): number {
@@ -468,7 +473,7 @@ export async function alignBeatGrid(
     cacheUrl?: string;
   } = {},
 ): Promise<BeatGridAlignmentResult> {
-  const tracker = options.tracker ?? 'masked-diffusion';
+  const tracker = options.tracker ?? 'diffusion';
   const meter = options.meter ?? 4;
   if (tracker === 'librosa') {
     try {
@@ -520,79 +525,93 @@ export async function alignBeatGrid(
   });
 }
 
+async function loadAlignWav(b64?: string, url?: string): Promise<Buffer | null> {
+  if (b64) return decodeWave(Buffer.from(b64, 'base64'));
+  if (url) return decodeWave((await readAudio(canonicalUrl(url))).buffer);
+  return null;
+}
+
 export const alignEditingRoutes: FastifyPluginAsync = async (fastify) => {
-  fastify.post('/align', async (request, reply) => {
+  fastify.post('/align/lag', async (request, reply) => {
     try {
-      const body = alignRequestSchema.parse(request.body);
+      const body = alignLagSchema.parse(request.body);
       let songUrl: string | undefined;
       if (body.songId) {
-        const { song } = await readSong(request, body.songId);
+        const { song } = await readSong(request, body.songId, { allowRole: 'editor' });
         songUrl = song.url;
       } else {
         readUser(request);
       }
 
-      const loadWav = async (b64?: string, url?: string): Promise<Buffer | null> => {
-        if (b64) return decodeWave(Buffer.from(b64, 'base64'));
-        if (url) return decodeWave((await readAudio(canonicalUrl(url))).buffer);
-        return null;
-      };
+      const targetBuf = await loadAlignWav(body.targetWavBase64, body.targetAudioUrl || songUrl);
+      if (!targetBuf) {
+        return reply.status(400).send({ error: 'Target audio (targetAudioUrl, targetWavBase64, or songId) is required' });
+      }
+      const refBuf = await loadAlignWav(
+        body.referenceWavBase64,
+        body.referenceAudioUrl || (body.targetAudioUrl ? songUrl : undefined),
+      );
+      if (!refBuf) {
+        return reply.status(400).send({ error: 'Reference audio is required for vocal/layer lag alignment' });
+      }
 
-      const targetBuf = await loadWav(body.targetWavBase64, body.targetAudioUrl || songUrl);
+      const computed = alignVocalEnvelope(refBuf, targetBuf, {
+        maxLagMs: body.maxLagMs,
+        renderAligned: body.renderAligned,
+      });
+      let alignedAudioUrl: string | undefined;
+      if (computed.alignedWav && body.songId) {
+        alignedAudioUrl = await stageToR2(
+          'versions',
+          `edits/aligned-${body.songId}-${randomUUID()}.wav`,
+          computed.alignedWav,
+          'audio/wav',
+        );
+      }
+      const lag: VocalLagResult = {
+        lagMs: computed.lagMs,
+        lagSamples: computed.lagSamples,
+        sampleRate: computed.sampleRate,
+        correlation: computed.correlation,
+        confidence: computed.confidence,
+        appliedShiftSec: computed.appliedShiftSec,
+        ...(alignedAudioUrl ? { alignedAudioUrl } : {}),
+      };
+      return reply.send(lag);
+    } catch (err: any) {
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
+        error: err.message || 'Vocal/layer lag alignment failed',
+      });
+    }
+  });
+
+  fastify.post('/align/grid', async (request, reply) => {
+    try {
+      const body = alignGridSchema.parse(request.body);
+      let songUrl: string | undefined;
+      if (body.songId) {
+        const { song } = await readSong(request, body.songId, { allowRole: 'viewer' });
+        songUrl = song.url;
+      } else {
+        readUser(request);
+      }
+
+      const targetBuf = await loadAlignWav(body.targetWavBase64, body.targetAudioUrl || songUrl);
       if (!targetBuf) {
         return reply.status(400).send({ error: 'Target audio (targetAudioUrl, targetWavBase64, or songId) is required' });
       }
 
-      let lag: VocalLagResult | undefined;
-      if (body.mode === 'lag' || body.mode === 'both') {
-        const refBuf = await loadWav(body.referenceWavBase64, body.referenceAudioUrl || (body.targetAudioUrl ? songUrl : undefined));
-        if (refBuf) {
-          const computed = alignVocalEnvelope(refBuf, targetBuf, {
-            maxLagMs: body.maxLagMs,
-            renderAligned: body.renderAligned,
-          });
-          let alignedAudioUrl: string | undefined;
-          if (computed.alignedWav && body.songId) {
-            alignedAudioUrl = await stageToR2(
-              'versions',
-              `edits/aligned-${body.songId}-${randomUUID()}.wav`,
-              computed.alignedWav,
-              'audio/wav',
-            );
-          }
-          lag = {
-            lagMs: computed.lagMs,
-            lagSamples: computed.lagSamples,
-            sampleRate: computed.sampleRate,
-            correlation: computed.correlation,
-            confidence: computed.confidence,
-            appliedShiftSec: computed.appliedShiftSec,
-            ...(alignedAudioUrl ? { alignedAudioUrl } : {}),
-          };
-        } else if (body.mode === 'lag') {
-          return reply.status(400).send({ error: 'Reference audio is required for vocal/layer lag alignment' });
-        }
-      }
-
-      let beatGrid: BeatGridAlignmentResult | undefined;
-      if (body.mode === 'beat-grid' || body.mode === 'both') {
-        beatGrid = await alignBeatGrid(targetBuf, {
-          tracker: body.tracker,
-          hintBpm: body.hintBpm,
-          meter: body.meter,
-          markersSec: body.markersSec,
-          cacheUrl: body.targetAudioUrl || songUrl,
-        });
-      }
-
-      return reply.send({
-        mode: body.mode,
-        ...(lag ? { lag } : {}),
-        ...(beatGrid ? { beatGrid } : {}),
+      const beatGrid = await alignBeatGrid(targetBuf, {
+        tracker: body.tracker,
+        hintBpm: body.hintBpm,
+        meter: body.meter,
+        markersSec: body.markersSec,
+        cacheUrl: body.targetAudioUrl || songUrl,
       });
+      return reply.send(beatGrid);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Audio alignment failed',
+        error: err.message || 'Beat-grid alignment failed',
       });
     }
   });
