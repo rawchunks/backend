@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { response } from '../support/voice-storage-broker.js';
-import { deleteFromR2, getR2Url, hasR2Object, listR2Objects, persistAudioToR2, uploadToR2 } from '../../storage/r2.js';
+import { deleteFromR2, getR2Url, hasR2Object, listR2Objects } from '../../storage/bucket.js';
+import { persistAudioToR2, uploadToR2 } from '../../storage/r2.js';
 let f: ReturnType<typeof vi.fn>;
 beforeEach(() => { f = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => init?.method === 'PUT' || init?.method === 'DELETE' ? response({ success: true, result: { key: decodeURIComponent(new URL(url).pathname.split('/objects/')[1]) } }) : response(Uint8Array.from([1, 2]), { headers: { 'content-type': 'audio/wav' } })); vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => { const res = await f(url, init); return res instanceof Response ? res.clone() : res; }); });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });

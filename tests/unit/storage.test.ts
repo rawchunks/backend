@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { response } from '../support/voice-storage-broker.js';
-import { deleteFromR2, getR2Url, hasR2Object, listR2Objects, persistAudioToR2, uploadToR2 } from '../../storage/r2.js';
+import { deleteFromR2, getR2Url, hasR2Object, listR2Objects } from '../../storage/bucket.js';
+import { persistAudioToR2, uploadToR2 } from '../../storage/r2.js';
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => { vi.stubEnv('CF_ACCOUNT_ID', 'test-account'); vi.stubEnv('CF_GLOBAL_TOKEN', 'test-cloudflare-key'); vi.stubEnv('CF_API_TOKEN', 'test-cloudflare-key'); vi.stubEnv('ACESTEP_API_URL', 'http://worker.invalid:8001'); vi.stubEnv('ACESTEP_API_KEY', 'test-worker-key'); fetchMock = vi.fn(); vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => { const res = await fetchMock(url, init); return res instanceof Response ? res.clone() : res; }); });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
@@ -160,12 +161,13 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
     vi.stubEnv('CF_R2_VERSIONS_URL', 'https://versions.r2.test');
     vi.resetModules();
     const Fastify = (await import('fastify')).default;
+    const bucket = await import('../../storage/bucket.js');
     const r2 = await import('../../storage/r2.js');
     let finishUpload!: (val: Response) => void;
     fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finishUpload = resolve; }));
     const payload = Buffer.from('0123456789abcdef');
     const url = await r2.stageToR2('versions', 'stems/live-0.wav', payload, 'audio/wav');
-    expect(url).toBe(r2.getR2Url('versions', 'stems/live-0.wav'));
+    expect(url).toBe(bucket.getR2Url('versions', 'stems/live-0.wav'));
     expect(r2.isInFlightAudio(url)).toBe(true);
     expect(r2.playableUrl(url, '/api/editing/audio')).toBe('https://api.test/api/editing/audio/stems/live-0.wav');
     const server = Fastify();
