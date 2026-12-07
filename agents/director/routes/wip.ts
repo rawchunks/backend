@@ -14,7 +14,7 @@ import { allShots, createIdleWip, deleteWip, deriveStage, getWip, saveWip } from
 import type { Wip } from '../types.js';
 import { cancelVideoJobs } from '../worker.js';
 import { authorizeSongOrReply, cancelBody, songIdBody } from './schemas.js';
-import { activeFreshJobs, openNdjsonStream, presentWipAsync, publishJobEvent } from './stream.js';
+import { activeFreshJobs, openNdjsonStream, presentWipAsync, publishJobEvent, reconcileStaleWip } from './stream.js';
 
 const MEDIA_EXTENSIONS = ['.mp4', '.jpg', '.jpeg', '.png', '.webp'];
 
@@ -62,7 +62,8 @@ export function registerWipRoutes(fastify: FastifyInstance): void {
       }
 
       const [projected] = await projectSongs([analyzed.song]);
-      const wip: Wip = existing ?? createIdleWip(songId, '720p');
+      const reconciled = existing ? await reconcileStaleWip(songId, existing) : null;
+      const wip: Wip = reconciled ?? createIdleWip(songId, '720p');
 
       if (wip.plan && activeFreshJobs(wip).length === 0) {
         const unrendered = allShots(wip.plan).filter((sh) => !sh.clipUrl).length;
@@ -129,7 +130,8 @@ export function registerWipRoutes(fastify: FastifyInstance): void {
       }
     });
 
-    const cur = (await getWip(songId, { consistent: true }).catch(() => null)) ?? createIdleWip(songId, '720p');
+    const rawCur = await getWip(songId, { consistent: true }).catch(() => null);
+    const cur = (rawCur ? await reconcileStaleWip(songId, rawCur) : null) ?? createIdleWip(songId, '720p');
     const presentedCur = await presentWipAsync(cur);
     conn.send({ type: 'wip', wip: presentedCur });
 
@@ -145,7 +147,8 @@ export function registerWipRoutes(fastify: FastifyInstance): void {
         .then(async (latest) => {
           if (finished || !latest) return;
           if (activeFreshJobs(latest).length === 0) {
-            const presentedLatest = await presentWipAsync(latest);
+            const healed = (await reconcileStaleWip(songId, latest)) ?? latest;
+            const presentedLatest = await presentWipAsync(healed);
             if (finished) return;
             conn.send({ type: 'wip', wip: presentedLatest });
             conn.send({ type: 'done', wip: presentedLatest });

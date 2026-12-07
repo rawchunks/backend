@@ -23,6 +23,7 @@ import {
   selectKleinRefs,
 } from '../../agents/director/frames.js';
 import {
+  abortAllDirectorJobs,
   abortJob,
   abortSongJobs,
   CancelledError,
@@ -30,6 +31,7 @@ import {
   isAbortError,
   withAbort,
 } from '../../agents/director/jobs.js';
+import { reconcileStaleWipInPlace, STALE_JOB_MS } from '../../agents/director/routes/stream.js';
 import { computeTrimInSec } from '../../agents/director/media.js';
 import {
   applyShotFields,
@@ -1985,5 +1987,179 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
       new Set(['shot-01'])
     );
     expect(singleSel.targets.map((s) => s.id)).toEqual(['shot-01']);
+  });
+
+  it('awaits tracked director cleanup on shutdown and reconciles stale running jobs & orphaned shots cleanly', async () => {
+    // 1. abortAllDirectorJobs must await tracked cleanup promises before returning
+    const job = createJobSignal('song-shutdown-test', 'job-shutdown-1');
+    let persistedOnAbort = false;
+    const lifecycle = new Promise<void>((resolve) => {
+      job.signal.addEventListener(
+        'abort',
+        () => {
+          setTimeout(() => {
+            persistedOnAbort = true;
+            job.dispose();
+            resolve();
+          }, 25);
+        },
+        { once: true }
+      );
+    });
+    job.track(lifecycle);
+    await abortAllDirectorJobs(2_000);
+    expect(job.signal.aborted).toBe(true);
+    expect(persistedOnAbort).toBe(true);
+
+    // 2. reconcileStaleWipInPlace heals stale running jobs + orphaned queued/rendering shots without touching ready clips
+    const now = Date.now();
+    const staleAt = now - STALE_JOB_MS - 60_000;
+    const staleWip = createIdleWip('song-stale-test', '720p');
+    staleWip.stage = 'rendering';
+    staleWip.jobs = [
+      {
+        id: 'job-stale-render',
+        type: 'render',
+        status: 'running',
+        label: 'Rendering 3 clips (720p)',
+        detail: '1 / 3 ready',
+        targetIds: ['shot-01', 'shot-02', 'shot-03'],
+        startedAt: staleAt,
+        updatedAt: staleAt,
+      },
+      {
+        id: 'job-stale-sketch',
+        type: 'sketch',
+        status: 'running',
+        label: 'Sketching 3 frames',
+        startedAt: staleAt,
+        updatedAt: staleAt,
+      },
+    ];
+    staleWip.plan = {
+      bible: { concept: 'c', look: 'l', palette: 'p', lens: '35mm', lighting: 'soft', motif: 'm', assets: [] },
+      sections: [
+        {
+          id: 'sec-1',
+          label: 'Verse 1',
+          startSec: 0,
+          endSec: 12,
+          energy: 0.7,
+          notes: '',
+          shots: [
+            {
+              id: 'shot-01',
+              index: 0,
+              sectionId: 'sec-1',
+              startSec: 0,
+              endSec: 4,
+              renderSec: 4,
+              prompt: 'Shot 1',
+              camera: 'wide',
+              motion: 'pan',
+              mode: 'image',
+              transition: 'cut',
+              accent: 'none',
+              assetIds: [],
+              status: 'ready',
+              resolution: '720p',
+              clipUrl: 'https://r2.test/shot-01.mp4',
+              clipKey: 'shot-01.mp4',
+              editTurns: 0,
+            },
+            {
+              id: 'shot-02',
+              index: 1,
+              sectionId: 'sec-1',
+              startSec: 4,
+              endSec: 8,
+              renderSec: 4,
+              prompt: 'Shot 2',
+              camera: 'medium',
+              motion: 'dolly',
+              mode: 'image',
+              transition: 'cut',
+              accent: 'none',
+              assetIds: [],
+              status: 'rendering',
+              resolution: '720p',
+              clipUrl: null,
+              editTurns: 0,
+            },
+            {
+              id: 'shot-03',
+              index: 2,
+              sectionId: 'sec-1',
+              startSec: 8,
+              endSec: 12,
+              renderSec: 4,
+              prompt: 'Shot 3',
+              camera: 'close',
+              motion: 'hold',
+              mode: 'image',
+              transition: 'cut',
+              accent: 'none',
+              assetIds: [],
+              status: 'queued',
+              resolution: '720p',
+              clipUrl: 'https://r2.test/shot-03-prev.mp4',
+              clipKey: 'shot-03-prev.mp4',
+              editTurns: 0,
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(reconcileStaleWipInPlace(staleWip, now)).toBe(true);
+    expect(staleWip.stage).toBe('review');
+    expect(staleWip.jobs.every((j) => j.status === 'cancelled')).toBe(true);
+    expect(staleWip.plan.sections[0].shots.map((s) => s.status)).toEqual(['ready', 'draft', 'ready']);
+    // Second pass is a pure no-op
+    expect(reconcileStaleWipInPlace(staleWip, now)).toBe(false);
+
+    // 3. Fresh running render job and intentional error stage are preserved untouched
+    const freshWip = createIdleWip('song-fresh-test', '720p');
+    freshWip.stage = 'rendering';
+    freshWip.jobs = [
+      {
+        id: 'job-live',
+        type: 'render',
+        status: 'running',
+        label: 'Rendering 1 clip (720p)',
+        targetIds: ['shot-01'],
+        startedAt: now - 5_000,
+        updatedAt: now - 1_000,
+      },
+    ];
+    freshWip.plan = {
+      bible: { concept: 'c', look: 'l', palette: 'p', lens: '35mm', lighting: 'soft', motif: 'm', assets: [] },
+      sections: [
+        {
+          id: 'sec-1',
+          label: 'Verse 1',
+          startSec: 0,
+          endSec: 4,
+          energy: 0.7,
+          notes: '',
+          shots: [
+            {
+              ...staleWip.plan.sections[0].shots[1],
+              id: 'shot-01',
+              status: 'rendering',
+            },
+          ],
+        },
+      ],
+    };
+    expect(reconcileStaleWipInPlace(freshWip, now)).toBe(false);
+    expect(freshWip.stage).toBe('rendering');
+    expect(freshWip.plan.sections[0].shots[0].status).toBe('rendering');
+
+    const errorWip = createIdleWip('song-err-test', '720p');
+    errorWip.stage = 'error';
+    errorWip.error = 'Boom';
+    expect(reconcileStaleWipInPlace(errorWip, now)).toBe(false);
+    expect(errorWip.stage).toBe('error');
   });
 });

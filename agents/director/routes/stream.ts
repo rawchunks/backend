@@ -11,7 +11,7 @@ import {
   publishJobEvent as rawPublishJobEvent,
 } from '../jobs.js';
 import { mutateWip, pickRicherReview } from '../plan.js';
-import { findShot, saveWip, upsertJob } from '../state.js';
+import { allShots, deriveStage, findShot, saveWip, upsertJob } from '../state.js';
 import type { Job, Review, Shot, Wip } from '../types.js';
 
 export const HEARTBEAT_MS = 15_000;
@@ -199,10 +199,96 @@ export function createJobRecord(
   };
 }
 
-export function activeFreshJobs(wip: Wip | null | undefined): Job[] {
+export function activeFreshJobs(wip: Wip | null | undefined, now = Date.now()): Job[] {
   if (!wip || !Array.isArray(wip.jobs)) return [];
-  const now = Date.now();
   return wip.jobs.filter((j) => j.status === 'running' && now - (j.updatedAt || j.startedAt || 0) < STALE_JOB_MS);
+}
+
+function isBusyShotStatus(status: Shot['status'] | undefined): boolean {
+  return status === 'queued' || status === 'rendering' || status === 'checking';
+}
+
+function hasStaleRunningState(wip: Wip, now = Date.now()): boolean {
+  const jobs = Array.isArray(wip.jobs) ? wip.jobs : [];
+  if (jobs.some((j) => j.status === 'running' && now - (j.updatedAt || j.startedAt || 0) >= STALE_JOB_MS)) {
+    return true;
+  }
+  const fresh = activeFreshJobs(wip, now);
+  const freshRenderJobs = fresh.filter((j) => j.type === 'render' || j.type === 'edit');
+  const liveRenderTargets = new Set(freshRenderJobs.flatMap((j) => j.targetIds ?? []));
+  for (const sh of allShots(wip.plan)) {
+    if (!isBusyShotStatus(sh.status)) continue;
+    if (freshRenderJobs.length === 0 || (liveRenderTargets.size > 0 && !liveRenderTargets.has(sh.id))) {
+      return true;
+    }
+  }
+  if (fresh.length === 0) {
+    const busyStage =
+      wip.stage === 'rendering' ||
+      wip.stage === 'assembling' ||
+      wip.stage === 'planning' ||
+      (wip.stage === 'concepts' && (!wip.concepts?.options?.length || Boolean(wip.concepts.approvedId)));
+    if (busyStage) return true;
+  }
+  return false;
+}
+
+/**
+ * Reap stale `running` jobs (e.g. after pod crash/preemption) and reset orphaned
+ * `queued`/`rendering`/`checking` shots so projects never stay frozen.
+ */
+export function reconcileStaleWipInPlace(wip: Wip, now = Date.now()): boolean {
+  let changed = false;
+  const jobs = Array.isArray(wip.jobs) ? wip.jobs : [];
+  const nextJobs = jobs.map((j) => {
+    if (j.status === 'running' && now - (j.updatedAt || j.startedAt || 0) >= STALE_JOB_MS) {
+      changed = true;
+      return { ...j, status: 'cancelled' as const, detail: 'Interrupted', updatedAt: now };
+    }
+    return j;
+  });
+  if (changed) wip.jobs = nextJobs;
+
+  const fresh = activeFreshJobs(wip, now);
+  const freshRenderJobs = fresh.filter((j) => j.type === 'render' || j.type === 'edit');
+  const liveRenderTargets = new Set(freshRenderJobs.flatMap((j) => j.targetIds ?? []));
+  for (const sh of allShots(wip.plan)) {
+    if (!isBusyShotStatus(sh.status)) continue;
+    if (freshRenderJobs.length === 0 || (liveRenderTargets.size > 0 && !liveRenderTargets.has(sh.id))) {
+      sh.status = sh.clipUrl ? 'ready' : 'draft';
+      changed = true;
+    }
+  }
+
+  const shouldRederiveStage =
+    changed ||
+    (fresh.length === 0 &&
+      (wip.stage === 'rendering' ||
+        wip.stage === 'assembling' ||
+        wip.stage === 'planning' ||
+        (wip.stage === 'concepts' && (!wip.concepts?.options?.length || Boolean(wip.concepts.approvedId)))));
+  if (shouldRederiveStage) {
+    const nextStage = deriveStage(wip);
+    if (nextStage !== wip.stage) {
+      wip.stage = nextStage;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+export async function reconcileStaleWip(songId: string, wip: Wip | null): Promise<Wip | null> {
+  if (!wip || !hasStaleRunningState(wip)) return wip;
+  try {
+    return await mutateWip(songId, async (latest) => {
+      if (!latest) return null;
+      return reconcileStaleWipInPlace(latest) ? saveWip(latest) : latest;
+    });
+  } catch {
+    const clone: Wip = structuredClone(wip);
+    reconcileStaleWipInPlace(clone);
+    return clone;
+  }
 }
 
 /**
@@ -287,7 +373,7 @@ export function runStreamJob(opts: {
   const execute = () => opts.run({ jobRec, job, emitBoth, settle });
   const task = opts.lockKey ? withJobLock(opts.lockKey, execute) : execute();
 
-  void task
+  const lifecycle = task
     .catch(async (err: unknown) => {
       const partialWei = opts.deliveredWei ? opts.deliveredWei() : undefined;
       const hasPartial = partialWei !== undefined && BigInt(partialWei) > 0n;
@@ -354,6 +440,9 @@ export function runStreamJob(opts: {
       job.dispose();
       conn.close();
     });
+
+  job.track(lifecycle);
+  void lifecycle;
 
   return reply.send(conn.stream);
 }

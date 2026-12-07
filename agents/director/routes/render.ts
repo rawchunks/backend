@@ -34,6 +34,7 @@ import {
   createJobRecord,
   openNdjsonStream,
   presentWipAsync,
+  reconcileStaleWip,
   recordReviewResult,
   runStreamJob,
   type Context,
@@ -186,7 +187,8 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
     {
       preHandler: [
         prepareDirectorRoute(renderBody, 'Invalid render request', async (input, request, reply) => {
-          const cur = await getWip(input.songId, { consistent: true });
+          const rawCur = await getWip(input.songId, { consistent: true });
+          const cur = rawCur ? await reconcileStaleWip(input.songId, rawCur) : null;
           const state = getDirectorState(request);
           state.wip = cur;
           if (input.shotId) {
