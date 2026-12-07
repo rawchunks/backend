@@ -38,6 +38,7 @@ class GenerateMusicRequest(BaseModel):
     lora_manifest_url: Optional[str] = Field(default=None, min_length=1)
     lora_manifest_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     lora_alpha: float = Field(default=1.0, ge=0.0, le=1.0)
+    adapter_type: Optional[Literal["lora", "lokr"]] = None
 
     bpm: Optional[int] = None
     key_scale: str = ""
@@ -87,6 +88,35 @@ class GenerateMusicRequest(BaseModel):
         le=1.0,
         description="Balanced-mode repaint intensity: 0.0=conservative (max source preservation), 1.0=aggressive (pure diffusion). Only used in balanced mode.",
     )
+    source_repaint_latents: Optional[str] = Field(
+        default=None,
+        description="Optional cached latent tensor reference for repaint continuity without re-encoding.",
+    )
+    retake_seed: Optional[Union[int, str]] = Field(
+        default=None,
+        description="Secondary seed for seed-variance retake exploration.",
+    )
+    retake_variance: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Seed-variance retake blending weight (0.0=disabled, 1.0=full retake seed).",
+    )
+    flow_edit_morph: bool = Field(
+        default=False,
+        description="Enable V_delta flow-edit smooth morphing between source and target captions/lyrics.",
+    )
+    flow_edit_source_caption: str = Field(
+        default="",
+        description="Source caption for flow_edit_morph V_delta velocity subtraction.",
+    )
+    flow_edit_source_lyrics: str = Field(
+        default="",
+        description="Source lyrics for flow_edit_morph V_delta velocity subtraction.",
+    )
+    flow_edit_n_min: float = Field(default=0.0, ge=0.0, le=1.0)
+    flow_edit_n_max: float = Field(default=1.0, ge=0.0, le=1.0)
+    flow_edit_n_avg: int = Field(default=1, ge=1, le=16)
     analysis_only: bool = False
     full_analysis_only: bool = False
     extract_codes_only: bool = False

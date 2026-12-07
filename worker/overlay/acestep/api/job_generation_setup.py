@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Callable, Optional
 
 from acestep.inference import GenerationConfig, GenerationParams
@@ -191,6 +191,22 @@ def build_generation_setup(
         use_cot_language=use_cot_language,
         use_constrained_decoding=True,
     )
+
+    extra_fields = {
+        "source_repaint_latents": getattr(req, "source_repaint_latents", None),
+        "retake_seed": getattr(req, "retake_seed", None),
+        "retake_variance": float(getattr(req, "retake_variance", 0.0) or 0.0),
+        "flow_edit_morph": bool(getattr(req, "flow_edit_morph", False)),
+        "flow_edit_source_caption": getattr(req, "flow_edit_source_caption", "") or "",
+        "flow_edit_source_lyrics": getattr(req, "flow_edit_source_lyrics", "") or "",
+        "flow_edit_n_min": float(getattr(req, "flow_edit_n_min", 0.0) or 0.0),
+        "flow_edit_n_max": float(getattr(req, "flow_edit_n_max", 1.0) if getattr(req, "flow_edit_n_max", None) is not None else 1.0),
+        "flow_edit_n_avg": int(getattr(req, "flow_edit_n_avg", 1) or 1),
+    }
+    supported_param_names = {f.name for f in fields(GenerationParams)} if hasattr(GenerationParams, "__dataclass_fields__") else set()
+    for field_name, field_value in extra_fields.items():
+        if field_value is not None and (not supported_param_names or field_name in supported_param_names):
+            setattr(params, field_name, field_value)
 
     batch_size = req.batch_size if req.batch_size is not None else 2
     config = GenerationConfig(
