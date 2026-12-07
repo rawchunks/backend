@@ -1,16 +1,22 @@
+import { valkeyWips, valkeyWipsReader } from '../../broker/valkey.js';
+import { WIP_TTL_SECONDS } from '../../broker/wip.js';
+import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';
+import type { Song } from '../../databases/schema/songs.js';
+import type { AlignedLine, AlignedWord, LyricsAlignment, Take as SongTake } from '../../databases/schema/takes.js';
 import { getSongById } from '../../databases/songs.js';
 import { listStemsBySong } from '../../databases/stems.js';
-import type { Song } from '../../databases/schema/songs.js';
-import type { AlignedLine, AlignedWord, LyricsAlignment } from '../../databases/schema/takes.js';
 import { listTakesBySong } from '../../databases/takes.js';
-import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';
-import { valkeyWips, valkeyWipsReader, WIP_TTL_SECONDS } from '../../broker/valkey.js';
 import { decodeWave } from '../../editing/audio.js';
-import { onStemsUpdated, service as editingService, sourceSettings } from '../../editing/service.js';
-import { onLyricsUpdated, parseLyrics, processSongLyrics, readStoredAlignment } from '../../scribe/service.js';
+import { sourceSettings } from '../../editing/lineage.js';
+import { service } from '../../editing/service.js';
+import { onStemsUpdated } from '../../editing/stems.js';
+import { parseLyrics } from '../../scribe/parse.js';
+import { onLyricsUpdated, processSongLyrics } from '../../scribe/service.js';
+import { readStoredAlignment } from '../../scribe/store.js';
 import { readAudio } from '../../storage/r2.js';
+import { round3 } from './media.js';
 import { analyzeRhythm, snapToGrid, type Rhythm } from './rhythm.js';
-import type { Bar, Beat, Cue, Lyric, Score, Structure } from './state.js';
+import type { Bar, Beat, Cue, Lyric, Score, Structure } from './types.js';
 
 const ANALYSIS_CACHE_TTL_SEC = 24 * 60 * 60;
 const inFlight = new Map<string, Promise<{ song: Song; score: Score } | null>>();
@@ -27,7 +33,7 @@ function durableRhythmKey(songId: string): string {
   return `video:rhythm:${songId}`;
 }
 
-interface CachedRhythmRecord {
+interface Entry {
   audioUrl: string;
   rhythm: Rhythm;
 }
@@ -48,12 +54,7 @@ function isValidLibrosaBars(bars: unknown): bars is Bar[] {
 function isValidLibrosaScore(score: unknown, songId: string): score is Score {
   if (!score || typeof score !== 'object') return false;
   const parsed = score as Score;
-  return (
-    !parsed.synthetic &&
-    parsed.songId === songId &&
-    Array.isArray(parsed.segments) &&
-    isValidLibrosaBars(parsed.bars)
-  );
+  return !parsed.synthetic && parsed.songId === songId && Array.isArray(parsed.segments) && isValidLibrosaBars(parsed.bars);
 }
 
 function isValidLibrosaRhythm(rhythm: unknown): rhythm is Rhythm {
@@ -62,16 +63,16 @@ function isValidLibrosaRhythm(rhythm: unknown): rhythm is Rhythm {
   return !parsed.synthetic && Array.isArray(parsed.segments) && isValidLibrosaBars(parsed.bars);
 }
 
-async function readCachedScore(songId: string): Promise<Score | null> {
-  const mem = await cacheGet<Score>(cacheKey(songId));
-  if (isValidLibrosaScore(mem, songId)) return mem;
+async function readLayeredCache<T>(memKey: string, valkeyKey: string, isValid: (v: unknown) => v is T): Promise<T | null> {
+  const mem = await cacheGet<T>(memKey);
+  if (isValid(mem)) return mem;
   if (process.env.VITEST) return null;
   try {
-    const raw = await valkeyWipsReader.get(durableScoreKey(songId)).catch(() => valkeyWips.get(durableScoreKey(songId)));
+    const raw = await valkeyWipsReader.get(valkeyKey).catch(() => valkeyWips.get(valkeyKey));
     if (!raw) return null;
-    const parsed = JSON.parse(raw) as Score;
-    if (isValidLibrosaScore(parsed, songId)) {
-      await cacheSet(cacheKey(songId), parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+    const parsed: unknown = JSON.parse(raw);
+    if (isValid(parsed)) {
+      await cacheSet(memKey, parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
       return parsed;
     }
   } catch {
@@ -80,35 +81,34 @@ async function readCachedScore(songId: string): Promise<Score | null> {
   return null;
 }
 
-async function writeCachedScore(songId: string, score: Score): Promise<void> {
-  await cacheSet(cacheKey(songId), score, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+async function writeLayeredCache<T>(memKey: string, valkeyKey: string, value: T): Promise<void> {
+  await cacheSet(memKey, value, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
   if (process.env.VITEST) return;
-  await valkeyWips.set(durableScoreKey(songId), JSON.stringify(score), 'EX', WIP_TTL_SECONDS).catch(() => {});
+  await valkeyWips.set(valkeyKey, JSON.stringify(value), 'EX', WIP_TTL_SECONDS).catch(() => {});
+}
+
+function readCachedScore(songId: string): Promise<Score | null> {
+  return readLayeredCache<Score>(cacheKey(songId), durableScoreKey(songId), (v): v is Score => isValidLibrosaScore(v, songId));
+}
+
+function writeCachedScore(songId: string, score: Score): Promise<void> {
+  return writeLayeredCache(cacheKey(songId), durableScoreKey(songId), score);
 }
 
 async function readCachedRhythm(songId: string, audioUrl: string): Promise<Rhythm | null> {
-  const mem = await cacheGet<CachedRhythmRecord>(durableRhythmKey(songId));
-  if (mem && mem.audioUrl === audioUrl && isValidLibrosaRhythm(mem.rhythm)) return mem.rhythm;
-  if (process.env.VITEST) return null;
-  try {
-    const raw = await valkeyWipsReader.get(durableRhythmKey(songId)).catch(() => valkeyWips.get(durableRhythmKey(songId)));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as CachedRhythmRecord;
-    if (parsed && parsed.audioUrl === audioUrl && isValidLibrosaRhythm(parsed.rhythm)) {
-      await cacheSet(durableRhythmKey(songId), parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
-      return parsed.rhythm;
-    }
-  } catch {
-    // ignore
-  }
-  return null;
+  const key = durableRhythmKey(songId);
+  const hit = await readLayeredCache<Entry>(
+    key,
+    key,
+    (v): v is Entry =>
+      Boolean(v && typeof v === 'object' && (v as Entry).audioUrl === audioUrl && isValidLibrosaRhythm((v as Entry).rhythm))
+  );
+  return hit ? hit.rhythm : null;
 }
 
-async function writeCachedRhythm(songId: string, audioUrl: string, rhythm: Rhythm): Promise<void> {
-  const record: CachedRhythmRecord = { audioUrl, rhythm };
-  await cacheSet(durableRhythmKey(songId), record, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
-  if (process.env.VITEST) return;
-  await valkeyWips.set(durableRhythmKey(songId), JSON.stringify(record), 'EX', WIP_TTL_SECONDS).catch(() => {});
+function writeCachedRhythm(songId: string, audioUrl: string, rhythm: Rhythm): Promise<void> {
+  const key = durableRhythmKey(songId);
+  return writeLayeredCache<Entry>(key, key, { audioUrl, rhythm });
 }
 
 export async function invalidateAnalysis(songId: string): Promise<void> {
@@ -176,7 +176,7 @@ function sectionEnergy(startSec: number, endSec: number, bars: Bar[]): number {
   const overlap = bars.filter((b) => b.endSec > startSec && b.startSec < endSec);
   if (overlap.length === 0) return 0.5;
   const avg = overlap.reduce((sum, b) => sum + b.energy, 0) / overlap.length;
-  return Math.round(avg * 1000) / 1000;
+  return round3(avg);
 }
 
 const SECTION_HEADS = [
@@ -222,7 +222,46 @@ function primarySectionLabel(tags: string[], fallbackIndex: number): string {
   return `Section ${fallbackIndex + 1}`;
 }
 
-interface AnchoredEntry {
+function sliceSegmentSections(opts: {
+  rhythm: Rhythm;
+  durationSec: number;
+  minGapSec: number;
+  minTailSec: number;
+  allTags: string[];
+  firstCues: Cue[];
+  lyrics: Lyric[];
+}): Structure[] {
+  const { rhythm, durationSec, minGapSec, minTailSec, allTags, firstCues, lyrics } = opts;
+  const cutPoints: number[] = [0];
+  for (const segT of rhythm.segments ?? []) {
+    const prev = cutPoints[cutPoints.length - 1];
+    if (segT - prev >= minGapSec && durationSec - segT >= minTailSec) {
+      cutPoints.push(segT);
+    }
+  }
+  cutPoints.push(durationSec);
+
+  const out: Structure[] = [];
+  for (let i = 0; i < cutPoints.length - 1; i++) {
+    const startSec = round3(cutPoints[i]);
+    const endSec = round3(cutPoints[i + 1]);
+    out.push({
+      id: `sec-${String(i + 1).padStart(2, '0')}`,
+      label: `Section ${i + 1}`,
+      tags: i === 0 ? [...allTags] : [],
+      cues: i === 0 ? firstCues : [],
+      startSec,
+      endSec,
+      startBar: barIndexAt(startSec, rhythm.bars),
+      endBar: barIndexAt(Math.max(startSec, endSec - 0.05), rhythm.bars),
+      energy: sectionEnergy(startSec, endSec, rhythm.bars),
+      lyrics: lyrics.filter((l) => l.startSec >= startSec - 0.1 && l.startSec < endSec),
+    });
+  }
+  return out;
+}
+
+interface Anchor {
   kind: 'tagOnly' | 'sung';
   tags: string[];
   sung: string;
@@ -272,11 +311,10 @@ export function buildSections(
     }
   }
 
-  // Case A: Raw lyrics contain sung lines or multiple distinct section tags (preserve all [bracketed] tags + align sung lines to Scribe)
   const hasSungEntries = parsed.entries.some((e) => !e.isTagOnly && e.sung.trim().length > 0);
   const headerTagCount = parsed.entries.filter((e) => e.tags.some(isSectionHeaderTag)).length;
   if (parsed.entries.length > 0 && (hasSungEntries || headerTagCount >= 2)) {
-    const anchored: AnchoredEntry[] = [];
+    const anchored: Anchor[] = [];
     let wordCursor = 0;
 
     for (const entry of parsed.entries) {
@@ -296,7 +334,6 @@ export function buildSections(
       let lastMatch = -1;
 
       if (tokens.length > 0 && scribeWords.length > 0) {
-        // Search forward inside a bounded monotonic window for best token subsequence match
         const searchLimit = Math.min(scribeWords.length, wordCursor + Math.max(45, tokens.length * 6));
         let scan = wordCursor;
         let matched = 0;
@@ -318,7 +355,6 @@ export function buildSections(
           }
         }
 
-        // Accept match if at least 1 token matched cleanly (or >= 35% of tokens on long lines)
         const minRequired = tokens.length <= 2 ? 1 : Math.max(2, Math.ceil(tokens.length * 0.35));
         if (matched >= minRequired && firstMatch >= 0 && lastMatch >= firstMatch) {
           wordCursor = lastMatch + 1;
@@ -331,8 +367,8 @@ export function buildSections(
       if (firstMatch >= 0 && lastMatch >= firstMatch) {
         const matchedWords = scribeWords.slice(firstMatch, lastMatch + 1).map((item) => ({
           text: item.raw.text,
-          start: Math.round(item.raw.start * 1000) / 1000,
-          end: Math.round(item.raw.end * 1000) / 1000,
+          start: round3(item.raw.start),
+          end: round3(item.raw.end),
         }));
         anchored.push({
           kind: 'sung',
@@ -353,7 +389,6 @@ export function buildSections(
       }
     }
 
-    // Interpolate any unanchored sung lines monotonically between known anchors
     let idx = 0;
     while (idx < anchored.length) {
       if (anchored[idx].kind !== 'sung' || anchored[idx].startSec !== null) {
@@ -365,30 +400,26 @@ export function buildSections(
       while (runEnd < anchored.length && (anchored[runEnd].kind !== 'sung' || anchored[runEnd].startSec === null)) {
         runEnd += 1;
       }
-      const prevEnd = (() => {
-        for (let p = runStart - 1; p >= 0; p--) {
-          if (anchored[p].endSec !== null) return anchored[p].endSec!;
+      let prevEnd = 0;
+      for (let p = runStart - 1; p >= 0; p--) {
+        if (anchored[p].endSec !== null) {
+          prevEnd = anchored[p].endSec!;
+          break;
         }
-        return 0;
-      })();
-      const nextStart = runEnd < anchored.length && anchored[runEnd].startSec !== null
-        ? anchored[runEnd].startSec!
-        : durationSec;
+      }
+      const nextStart = runEnd < anchored.length && anchored[runEnd].startSec !== null ? anchored[runEnd].startSec! : durationSec;
       const sungIndices: number[] = [];
       for (let k = runStart; k < runEnd; k++) {
         if (anchored[k].kind === 'sung') sungIndices.push(k);
       }
       const span = Math.max(0.5, nextStart - prevEnd);
       sungIndices.forEach((pos, j) => {
-        const s = prevEnd + (span * j) / sungIndices.length;
-        const e = prevEnd + (span * (j + 1)) / sungIndices.length;
-        anchored[pos].startSec = Math.round(s * 1000) / 1000;
-        anchored[pos].endSec = Math.round(e * 1000) / 1000;
+        anchored[pos].startSec = round3(prevEnd + (span * j) / sungIndices.length);
+        anchored[pos].endSec = round3(prevEnd + (span * (j + 1)) / sungIndices.length);
       });
       idx = runEnd;
     }
 
-    // Assign exact timestamps to tagOnly lines based on enclosing sung lines (snapped to grid)
     for (let i = 0; i < anchored.length; i++) {
       if (anchored[i].kind !== 'tagOnly') continue;
       let prevEnd = 0;
@@ -404,8 +435,11 @@ export function buildSections(
           nextSungIdx = n;
           break;
         }
-        // Another section header before any sung line means this tag is an instrumental passage
-        if (anchored[n].kind === 'tagOnly' && anchored[n].tags.some(isSectionHeaderTag) && !anchored[i].tags.every((t) => !isSectionHeaderTag(t))) {
+        if (
+          anchored[n].kind === 'tagOnly' &&
+          anchored[n].tags.some(isSectionHeaderTag) &&
+          !anchored[i].tags.every((t) => !isSectionHeaderTag(t))
+        ) {
           break;
         }
       }
@@ -416,8 +450,7 @@ export function buildSections(
       anchored[i].endSec = snapped;
     }
 
-    // Group into isolated musical sections wherever a section header tag appears (or tagOnly boundary)
-    interface RawGroup {
+    interface Group {
       label: string;
       tags: string[];
       cues: Cue[];
@@ -426,9 +459,9 @@ export function buildSections(
       lastT: number;
     }
 
-    const groups: RawGroup[] = [];
-    const ensureGroup = (label: string, firstT: number): RawGroup => {
-      const g: RawGroup = { label, tags: [], cues: [], lyrics: [], firstT, lastT: firstT };
+    const groups: Group[] = [];
+    const ensureGroup = (label: string, firstT: number): Group => {
+      const g: Group = { label, tags: [], cues: [], lyrics: [], firstT, lastT: firstT };
       groups.push(g);
       return g;
     };
@@ -443,10 +476,9 @@ export function buildSections(
         (prevHasLyrics && item.tags.some(isSectionHeaderTag)) ||
         (item.kind === 'tagOnly' && prevHasLyrics && t - prevGroup.lastT >= 1.0);
 
-      let cur: RawGroup;
+      let cur: Group;
       if (startsNewSection) {
-        const label = primarySectionLabel(item.tags, groups.length);
-        cur = ensureGroup(label, t);
+        cur = ensureGroup(primarySectionLabel(item.tags, groups.length), t);
       } else {
         cur = prevGroup;
         if (!prevHasLyrics && item.tags.some(isSectionHeaderTag)) {
@@ -470,19 +502,12 @@ export function buildSections(
       cur.lastT = Math.max(cur.lastT, endT);
     }
 
-    // Convert groups to contiguous, non-overlapping beat-snapped sections covering [0, durationSec]
     const sections: Structure[] = [];
     for (let i = 0; i < groups.length; i++) {
       const g = groups[i];
-      const startSec =
-        i === 0
-          ? 0
-          : snapToGrid(g.firstT, rhythm.bars, rhythm.beats, durationSec);
+      const startSec = i === 0 ? 0 : snapToGrid(g.firstT, rhythm.bars, rhythm.beats, durationSec);
       const nextRaw = i + 1 < groups.length ? groups[i + 1].firstT : durationSec;
-      const endSec =
-        i + 1 === groups.length
-          ? durationSec
-          : snapToGrid(nextRaw, rhythm.bars, rhythm.beats, durationSec);
+      const endSec = i + 1 === groups.length ? durationSec : snapToGrid(nextRaw, rhythm.bars, rhythm.beats, durationSec);
 
       const safeStart = i === 0 ? 0 : Math.max(sections[i - 1].endSec, startSec);
       const safeEnd = i + 1 === groups.length ? durationSec : Math.max(safeStart + 0.5, Math.min(durationSec, endSec));
@@ -492,8 +517,8 @@ export function buildSections(
         label: g.label,
         tags: g.tags,
         cues: g.cues,
-        startSec: Math.round(safeStart * 1000) / 1000,
-        endSec: Math.round(safeEnd * 1000) / 1000,
+        startSec: round3(safeStart),
+        endSec: round3(safeEnd),
         startBar: barIndexAt(safeStart, rhythm.bars),
         endBar: barIndexAt(Math.max(safeStart, safeEnd - 0.05), rhythm.bars),
         energy: sectionEnergy(safeStart, safeEnd, rhythm.bars),
@@ -501,89 +526,49 @@ export function buildSections(
       });
     }
 
-    // Drop any zero-width trailing artifacts and clamp final endSec
     const valid = sections.filter((s) => s.endSec - s.startSec >= 0.4);
     if (valid.length >= 2 || (valid.length === 1 && durationSec < 45)) {
       valid[0].startSec = 0;
       valid[valid.length - 1].endSec = durationSec;
       return { sections: valid, tags: allTags };
     }
-    // Single untagged block covering a full >= 45s song: partition using Librosa structural segments
-    // while preserving every aligned lyric inside its enclosing section.
     if (valid.length === 1) {
-      const allSungLyrics = valid[0].lyrics;
-      const cutPoints: number[] = [0];
-      for (const segT of rhythm.segments ?? []) {
-        const prev = cutPoints[cutPoints.length - 1];
-        if (segT - prev >= 8.0 && durationSec - segT >= 6.0) {
-          cutPoints.push(segT);
-        }
-      }
-      cutPoints.push(durationSec);
-      const splitSections: Structure[] = [];
-      for (let i = 0; i < cutPoints.length - 1; i++) {
-        const startSec = Math.round(cutPoints[i] * 1000) / 1000;
-        const endSec = Math.round(cutPoints[i + 1] * 1000) / 1000;
-        const secLyrics = allSungLyrics.filter((l) => l.startSec >= startSec - 0.1 && l.startSec < endSec);
-        const label = `Section ${i + 1}`;
-        splitSections.push({
-          id: `sec-${String(i + 1).padStart(2, '0')}`,
-          label,
-          tags: i === 0 ? [...allTags] : [],
-          cues: i === 0 ? valid[0].cues : [],
-          startSec,
-          endSec,
-          startBar: barIndexAt(startSec, rhythm.bars),
-          endBar: barIndexAt(Math.max(startSec, endSec - 0.05), rhythm.bars),
-          energy: sectionEnergy(startSec, endSec, rhythm.bars),
-          lyrics: secLyrics,
-        });
-      }
-      return { sections: splitSections, tags: allTags };
+      return {
+        sections: sliceSegmentSections({
+          rhythm,
+          durationSec,
+          minGapSec: 8.0,
+          minTailSec: 6.0,
+          allTags,
+          firstCues: valid[0].cues,
+          lyrics: valid[0].lyrics,
+        }),
+        tags: allTags,
+      };
     }
   }
 
-  // Case B: Instrumental or no raw lyrics — partition structurally using Librosa structural segments
-  const cutPoints: number[] = [0];
-  for (const segT of rhythm.segments ?? []) {
-    const prev = cutPoints[cutPoints.length - 1];
-    if (segT - prev >= 6.0 && durationSec - segT >= 4.0) {
-      cutPoints.push(segT);
-    }
-  }
-  cutPoints.push(durationSec);
+  const fallbackLyrics: Lyric[] = (alignment?.lines ?? [])
+    .filter((l: AlignedLine) => !l.isTag && l.text.trim().length > 0 && typeof l.start === 'number' && typeof l.end === 'number')
+    .map((l: AlignedLine) => ({
+      text: l.text,
+      startSec: l.start!,
+      endSec: l.end!,
+      words: l.words?.map((w: AlignedWord) => ({ text: w.text, start: w.start, end: w.end })),
+    }));
 
-  const fallbackLines: AlignedLine[] = (alignment?.lines ?? []).filter(
-    (l: AlignedLine) => !l.isTag && l.text.trim().length > 0 && typeof l.start === 'number' && typeof l.end === 'number'
-  );
-  const sections: Structure[] = [];
-  for (let i = 0; i < cutPoints.length - 1; i++) {
-    const startSec = Math.round(cutPoints[i] * 1000) / 1000;
-    const endSec = Math.round(cutPoints[i + 1] * 1000) / 1000;
-    const lyrics: Lyric[] = fallbackLines
-      .filter((l: AlignedLine) => (l.start ?? 0) >= startSec - 0.1 && (l.start ?? 0) < endSec)
-      .map((l: AlignedLine) => ({
-        text: l.text,
-        startSec: l.start ?? startSec,
-        endSec: l.end ?? endSec,
-        words: l.words?.map((w: AlignedWord) => ({ text: w.text, start: w.start, end: w.end })),
-      }));
-    const label = `Section ${i + 1}`;
-    sections.push({
-      id: `sec-${String(i + 1).padStart(2, '0')}`,
-      label,
-      tags: i === 0 ? [...allTags] : [],
-      cues: [],
-      startSec,
-      endSec,
-      startBar: barIndexAt(startSec, rhythm.bars),
-      endBar: barIndexAt(Math.max(startSec, endSec - 0.05), rhythm.bars),
-      energy: sectionEnergy(startSec, endSec, rhythm.bars),
-      lyrics,
-    });
-  }
-
-  return { sections, tags: allTags };
+  return {
+    sections: sliceSegmentSections({
+      rhythm,
+      durationSec,
+      minGapSec: 6.0,
+      minTailSec: 4.0,
+      allTags,
+      firstCues: [],
+      lyrics: fallbackLyrics,
+    }),
+    tags: allTags,
+  };
 }
 
 function buildSynthesizedRhythm(durationSec: number, bpm = 120, meter = 4): Rhythm {
@@ -602,19 +587,17 @@ function buildSynthesizedRhythm(durationSec: number, bpm = 120, meter = 4): Rhyt
       index: beatIdx,
       bar,
       beatInBar,
-      t: Math.round(t * 1000) / 1000,
+      t: round3(t),
       strength: beatInBar === 0 ? 0.9 : 0.6,
     });
     beatIdx++;
   }
   const barCount = Math.max(1, Math.ceil(safeDur / barPeriod));
   for (let b = 0; b < barCount; b++) {
-    const startSec = Math.round(b * barPeriod * 1000) / 1000;
-    const endSec = Math.round(Math.min(safeDur, (b + 1) * barPeriod) * 1000) / 1000;
     bars.push({
       index: b,
-      startSec,
-      endSec,
+      startSec: round3(b * barPeriod),
+      endSec: round3(Math.min(safeDur, (b + 1) * barPeriod)),
       energy: 0.65,
       centroidHz: 1500,
       bandwidthHz: 1500,
@@ -635,60 +618,31 @@ function buildSynthesizedRhythm(durationSec: number, bpm = 120, meter = 4): Rhyt
   };
 }
 
-/**
- * Fast non-blocking hydration path for `GET /video/wip/:songId`:
- * - Returns cached full DSP `Score` in < 5ms when available (refreshing stems if newly isolated).
- * - If cold, returns a metadata-synthesized `Score` immediately (< 15ms, zero 40MB WAV download wait)
- *   and kicks off full background DSP analysis + Demucs stem separation behind the hood.
- */
-export async function analyzeSongFast(songId: string): Promise<{ song: Song; score: Score } | null> {
-  const song = await getSongById(songId);
-  if (!song) return null;
+function selectActiveTake(takes: SongTake[]): SongTake | undefined {
+  return takes.find((t) => t.is_active && t.stem_id === null) ?? takes.find((t) => t.is_active) ?? takes[0];
+}
 
-  const cached = await readCachedScore(songId);
-  if (cached) {
-    if (!cached.stems || Object.keys(cached.stems).length === 0) {
-      const stemMap = await loadSongStems(songId);
-      if (Object.keys(stemMap).length > 0) {
-        cached.stems = stemMap;
-        cached.vocalStemUrl = stemMap.vocals ?? null;
-        void writeCachedScore(songId, cached);
-      } else {
-        editingService.ensureSongStems(songId);
-      }
-    }
-    return { song, score: cached };
-  }
-
-  const [takes, stemMap] = await Promise.all([
-    listTakesBySong(songId),
-    loadSongStems(songId),
-  ]);
-  if (Object.keys(stemMap).length === 0) {
-    editingService.ensureSongStems(songId);
-  }
-  const vocalStemUrl = stemMap.vocals ?? null;
-  const activeTake =
-    takes.find((t) => t.is_active && t.stem_id === null) ??
-    takes.find((t) => t.is_active) ??
-    takes[0];
+function extractSongMeta(takes: SongTake[]) {
+  const activeTake = selectActiveTake(takes);
   const settings = activeTake ? sourceSettings(activeTake, takes, []) : {};
   const alignment = readStoredAlignment(takes);
   const rawLyrics =
     (typeof settings.lyrics === 'string' && settings.lyrics) ||
     takes.find((t) => typeof t.lyrics === 'string' && t.lyrics.trim().length > 0)?.lyrics ||
     '';
-  const meter = parseMeter(settings.timeSignature);
-  const cachedRhythm = song.url ? await readCachedRhythm(songId, song.url) : null;
-  const rhythm =
-    cachedRhythm ??
-    buildSynthesizedRhythm(
-      Number(song.duration) > 0 ? Number(song.duration) : 120,
-      settings.bpm ? Number(settings.bpm) : 120,
-      meter
-    );
-  const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
-  const quickScore: Score = {
+  return { activeTake, settings, alignment, rawLyrics, meter: parseMeter(settings.timeSignature) };
+}
+
+function assembleScore(opts: {
+  song: Song;
+  settings: ReturnType<typeof sourceSettings>;
+  rhythm: Rhythm;
+  sections: Structure[];
+  tags: string[];
+  stemMap: Record<string, string>;
+}): Score {
+  const { song, settings, rhythm, sections, tags, stemMap } = opts;
+  return {
     songId: song.id,
     title: song.title || 'Untitled',
     prompt: typeof settings.prompt === 'string' ? settings.prompt : '',
@@ -708,10 +662,52 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
     segments: rhythm.segments,
     sections,
     tags,
-    vocalStemUrl,
+    vocalStemUrl: stemMap.vocals ?? null,
     stems: Object.keys(stemMap).length > 0 ? stemMap : undefined,
     ...(rhythm.synthetic ? { synthetic: true } : {}),
   };
+}
+
+async function hydrateCachedStems(songId: string, cached: Score, ensureIfMissing: boolean): Promise<Score> {
+  if (cached.stems && Object.keys(cached.stems).length > 0) return cached;
+  const stemMap = await loadSongStems(songId);
+  if (Object.keys(stemMap).length > 0) {
+    cached.stems = stemMap;
+    cached.vocalStemUrl = stemMap.vocals ?? null;
+    void writeCachedScore(songId, cached);
+  } else if (ensureIfMissing) {
+    service.ensureSongStems(songId);
+  }
+  return cached;
+}
+
+/**
+ * Fast non-blocking hydration path for `GET /video/wip/:songId`.
+ */
+export async function analyzeSongFast(songId: string): Promise<{ song: Song; score: Score } | null> {
+  const song = await getSongById(songId);
+  if (!song) return null;
+
+  const cached = await readCachedScore(songId);
+  if (cached) {
+    return { song, score: await hydrateCachedStems(songId, cached, true) };
+  }
+
+  const [takes, stemMap] = await Promise.all([listTakesBySong(songId), loadSongStems(songId)]);
+  if (Object.keys(stemMap).length === 0) {
+    service.ensureSongStems(songId);
+  }
+  const { settings, alignment, rawLyrics, meter } = extractSongMeta(takes);
+  const cachedRhythm = song.url ? await readCachedRhythm(songId, song.url) : null;
+  const rhythm =
+    cachedRhythm ??
+    buildSynthesizedRhythm(
+      Number(song.duration) > 0 ? Number(song.duration) : 120,
+      settings.bpm ? Number(settings.bpm) : 120,
+      meter
+    );
+  const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
+  const quickScore = assembleScore({ song, settings, rhythm, sections, tags, stemMap });
 
   if (cachedRhythm) {
     void writeCachedScore(songId, quickScore);
@@ -732,10 +728,7 @@ export async function awaitDirectorSongContext(
   signal?: AbortSignal,
   onSyncState?: (status: 'running' | 'done') => void
 ): Promise<{ song: Song; score: Score } | null> {
-  const [song, cachedScore] = await Promise.all([
-    getSongById(songId),
-    readCachedScore(songId),
-  ]);
+  const [song, cachedScore] = await Promise.all([getSongById(songId), readCachedScore(songId)]);
   if (!song) return null;
 
   if (
@@ -766,41 +759,34 @@ export async function awaitDirectorSongContext(
     onSyncState?.('running');
   }
 
-  // Parallel Stage 0: run Librosa rhythm DSP concurrently with Demucs stems + Scribe alignment!
-  const rhythmTask = (!cachedRhythm && song.url)
-    ? (async () => {
-        const takes0 = await listTakesBySong(songId);
-        const active0 =
-          takes0.find((t) => t.is_active && t.stem_id === null) ??
-          takes0.find((t) => t.is_active) ??
-          takes0[0];
-        const settings0 = active0 ? sourceSettings(active0, takes0, []) : {};
-        const { buffer } = await readAudio(song.url!);
-        if (signal?.aborted) return null;
-        const wav = await decodeWave(buffer);
-        if (signal?.aborted) return null;
-        const computed = await analyzeRhythm(wav, {
-          bpm: settings0.bpm ? Number(settings0.bpm) : undefined,
-          meter: parseMeter(settings0.timeSignature),
-        });
-        await writeCachedRhythm(songId, song.url!, computed);
-        return computed;
-      })().catch(() => null)
-    : Promise.resolve(cachedRhythm);
+  const rhythmTask =
+    !cachedRhythm && song.url
+      ? (async () => {
+          const takes0 = await listTakesBySong(songId);
+          const { settings, meter } = extractSongMeta(takes0);
+          const { buffer } = await readAudio(song.url!);
+          if (signal?.aborted) return null;
+          const wav = await decodeWave(buffer);
+          if (signal?.aborted) return null;
+          const computed = await analyzeRhythm(wav, {
+            bpm: settings.bpm ? Number(settings.bpm) : undefined,
+            meter,
+            cacheUrl: song.url!,
+          });
+          await writeCachedRhythm(songId, song.url!, computed);
+          return computed;
+        })().catch(() => null)
+      : Promise.resolve(cachedRhythm);
 
   const stemsAndLyricsTask = (async () => {
     if (!hasStems) {
-      await editingService.awaitSongStems(songId, signal);
+      await service.awaitSongStems(songId, signal);
     }
     if (signal?.aborted) return;
 
-    // Ensure Scribe word-level timestamps are aligned (and upgraded to the isolated vocal stem if vocal)
     const takes = await listTakesBySong(songId);
     const existingAlignment = readStoredAlignment(takes);
-    const activeTake =
-      takes.find((t) => t.is_active && t.stem_id === null) ??
-      takes.find((t) => t.is_active) ??
-      takes[0];
+    const activeTake = selectActiveTake(takes);
     const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
     const alignmentSource = rawParams.lyricsAlignmentSource;
     const isInstrumental =
@@ -827,8 +813,8 @@ export async function awaitDirectorSongContext(
 }
 
 /**
- * Analyze a song using ONLY its master audio WAV, metadata, raw [bracketed] tags,
- * and Scribe sung lyrics (zero commits, zero stems, zero mixer FX).
+ * Analyze a song using ONLY its master audio WAV, metadata, raw `[bracketed]` tags,
+ * and Scribe sung lyrics.
  */
 export async function analyzeSong(
   songId: string,
@@ -841,15 +827,7 @@ export async function analyzeSong(
   if (useCache) {
     const cached = await readCachedScore(songId);
     if (cached && cached.songId === songId && cached.bars?.length > 0) {
-      if (!cached.stems || Object.keys(cached.stems).length === 0) {
-        const stemMap = await loadSongStems(songId);
-        if (Object.keys(stemMap).length > 0) {
-          cached.stems = stemMap;
-          cached.vocalStemUrl = stemMap.vocals ?? null;
-          void writeCachedScore(songId, cached);
-        }
-      }
-      return { song, score: cached };
+      return { song, score: await hydrateCachedStems(songId, cached, false) };
     }
   }
 
@@ -857,29 +835,14 @@ export async function analyzeSong(
   if (pending) return pending;
 
   const task = (async (): Promise<{ song: Song; score: Score } | null> => {
-    const [takes, stemMap] = await Promise.all([
-      listTakesBySong(songId),
-      loadSongStems(songId),
-    ]);
-    const vocalStemUrl = stemMap.vocals ?? null;
-    const activeTake =
-      takes.find((t) => t.is_active && t.stem_id === null) ??
-      takes.find((t) => t.is_active) ??
-      takes[0];
-    const settings = activeTake ? sourceSettings(activeTake, takes, []) : {};
-
-    const alignment = readStoredAlignment(takes);
-    const rawLyrics =
-      (typeof settings.lyrics === 'string' && settings.lyrics) ||
-      takes.find((t) => typeof t.lyrics === 'string' && t.lyrics.trim().length > 0)?.lyrics ||
-      '';
+    const [takes, stemMap] = await Promise.all([listTakesBySong(songId), loadSongStems(songId)]);
+    const { settings, alignment, rawLyrics, meter } = extractSongMeta(takes);
 
     const audioSource = song.url;
     if (!audioSource) {
       throw new Error('Song audio is unavailable');
     }
 
-    const meter = parseMeter(settings.timeSignature);
     let rhythm = await readCachedRhythm(songId, audioSource);
     if (!rhythm) {
       const { buffer } = await readAudio(audioSource);
@@ -887,35 +850,13 @@ export async function analyzeSong(
       rhythm = await analyzeRhythm(wav, {
         bpm: settings.bpm ? Number(settings.bpm) : undefined,
         meter,
+        cacheUrl: audioSource,
       });
       await writeCachedRhythm(songId, audioSource, rhythm);
     }
 
     const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
-
-    const score: Score = {
-      songId: song.id,
-      title: song.title || 'Untitled',
-      prompt: typeof settings.prompt === 'string' ? settings.prompt : '',
-      genres: Array.isArray(song.genres) ? song.genres : [],
-      mood: Array.isArray(song.mood) ? song.mood : [],
-      production: Array.isArray(song.production) ? song.production : [],
-      vocal: Array.isArray(song.vocal) ? song.vocal : [],
-      bpm: rhythm.bpm,
-      pulseBpm: rhythm.pulseBpm,
-      meter: rhythm.meter,
-      keyScale: settings.keyScale || '',
-      vocalLanguage: settings.vocalLanguage || '',
-      durationSec: rhythm.durationSec,
-      beats: rhythm.beats,
-      bars: rhythm.bars,
-      hits: rhythm.hits,
-      segments: rhythm.segments,
-      sections,
-      tags,
-      vocalStemUrl,
-      stems: Object.keys(stemMap).length > 0 ? stemMap : undefined,
-    };
+    const score = assembleScore({ song, settings, rhythm, sections, tags, stemMap });
 
     await writeCachedScore(songId, score);
     return { song, score };
@@ -931,7 +872,6 @@ export async function analyzeSong(
 
 /**
  * Read persisted song stems directly from Song DB / Song R2 (`listStemsBySong`).
- * Stem separation is an independent Editor/Song process — Director strictly consumes existing song stems.
  */
 export async function loadSongStems(songId: string): Promise<Record<string, string>> {
   const rows = await listStemsBySong(songId).catch(() => []);

@@ -1,7 +1,38 @@
 import { describe, expect, it, vi } from 'vitest';
+import { buildUniformH264Args } from '../../agents/director/assemble.js';
+import { expandManualCaption, shouldSkipManualCaptionExpansion } from '../../agents/director/caption.js';
+import { resolveShotAudioWav } from '../../agents/director/clips/audio.js';
+import { buildShotPrompt, compileShotPrompt, isStartFrameStaleForRefs } from '../../agents/director/clips/prompt.js';
+import { reviewQualityScore, shouldEscalateShotRetry } from '../../agents/director/clips/render.js';
+import { approveConcept } from '../../agents/director/concepts.js';
+import {
+  computeCrossCorrelationLag,
+  computeMeanLumaFromGray,
+  evaluateMotionFrames,
+} from '../../agents/director/critic.js';
+import {
+  extractApiErrorMeta,
+  formatUserError,
+  sanitizeDirectorReason,
+} from '../../agents/director/errors.js';
+import {
+  defaultKleinSteps,
+  generateSketchBatch,
+  normalizeKleinBBoxes,
+  prepareKleinRequest,
+  selectKleinRefs,
+} from '../../agents/director/frames.js';
+import {
+  abortJob,
+  abortSongJobs,
+  CancelledError,
+  createJobSignal,
+  isAbortError,
+  withAbort,
+} from '../../agents/director/jobs.js';
+import { computeTrimInSec } from '../../agents/director/media.js';
 import {
   applyShotFields,
-  approveConcept,
   collectUserProvidedAssets,
   createEmptyPlan,
   enforceShotRefs,
@@ -9,44 +40,9 @@ import {
   mergeTakesById,
   pickRicherReview,
   selectRenderTargets,
-  STORYBOARD_TOOLS,
-} from '../../agents/director/agent.js';
-import { buildUniformH264Args, computeTrimInSec } from '../../agents/director/assemble.js';
-import {
-  buildShotPrompt,
-  compileShotPrompt,
-  extractApiErrorMeta,
-  formatUserError,
-  isStartFrameStaleForRefs,
-  resolutionRank,
-  resolveShotAudioWav,
-  reviewQualityScore,
-  sanitizeDirectorReason,
-  shouldEscalateShotRetry,
-} from '../../agents/director/clips.js';
-import {
-  getDirectorLimits,
-  getEditSkill,
-  getFluxSkill,
-  getSectionSkills,
-  getVideoSkill,
-  loadSkill,
-} from '../../agents/director/skills.js';
-import {
-  defaultKleinSteps,
-  expandManualCaption,
-  generateSketchBatch,
-  normalizeKleinBBoxes,
-  prepareKleinRequest,
-  selectKleinRefs,
-  shouldSkipManualCaptionExpansion,
-} from '../../agents/director/frames.js';
-import {
-  computeCrossCorrelationLag,
-  computeMeanLumaFromGray,
-  evaluateMotionFrames,
-} from '../../agents/director/critic.js';
+} from '../../agents/director/plan.js';
 import { buildDefaultEdl, validateEdl } from '../../agents/director/producer.js';
+import { STORYBOARD_TOOLS } from '../../agents/director/prompts.js';
 import {
   analyzeRhythm,
   computeRenderSec,
@@ -58,27 +54,27 @@ import {
   splitGroupsForGpus,
   validateSectionShots,
 } from '../../agents/director/rhythm.js';
+import {
+  getDirectorLimits,
+  getEditSkill,
+  getFluxSkill,
+  getSectionSkills,
+  getVideoSkill,
+  loadSkill,
+} from '../../agents/director/skills.js';
 import { buildSections } from '../../agents/director/song.js';
 import {
-  abortJob,
-  abortSongJobs,
   assertTransition,
-  CancelledError,
   canTransition,
   createCoalescedSaver,
   createIdleWip,
-  createJobSignal,
-  FPS,
-  isAbortError,
-  MAX_TAKES,
   pushTake,
   restoredStage,
   selectTake,
   upsertJob,
-  withAbort,
-  type Shot,
-  type Take,
 } from '../../agents/director/state.js';
+import { FPS, MAX_TAKES, type Shot, type Take } from '../../agents/director/types.js';
+import { resolutionRank } from '../../agents/director/worker.js';
 import type { LyricsAlignment } from '../../databases/schema/takes.js';
 
 /**

@@ -1,12 +1,10 @@
-import { getDirectorLimits } from './skills.js';
 import {
-  analyzeHighlight,
   analyzeRhythm,
   snapToGrid,
-  type Cue,
-  type Highlight,
   type Rhythm as BaseRhythm,
 } from '../../editing/analysis.js';
+import { clamp, countWords, roleRank, round3 } from './media.js';
+import { getDirectorLimits } from './skills.js';
 import {
   FPS,
   MAX_ASSETS,
@@ -23,21 +21,13 @@ import {
   type Track,
   type Transition,
   type Vocal,
-} from './state.js';
+} from './types.js';
 
 export interface Rhythm extends BaseRhythm {
   synthetic?: boolean;
 }
 
-export { analyzeHighlight, analyzeRhythm, snapToGrid, type Cue, type Highlight };
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
-}
-
-function round3(v: number): number {
-  return Math.round(v * 1000) / 1000;
-}
+export { analyzeRhythm, snapToGrid };
 
 export function findPrimaryHit(startSec: number, endSec: number, hits: Hit[], segments: number[] = []): number | null {
   const margin = Math.min(0.25, (endSec - startSec) * 0.15);
@@ -83,9 +73,10 @@ export function extractShotVocals(startSec: number, endSec: number, lyrics: Lyri
 
   for (const line of lyrics) {
     if (line.endSec < startSec - 0.04 || line.startSec > endSec + 0.04) continue;
-    const words = Array.isArray(line.words) && line.words.length > 0
-      ? line.words
-      : [{ text: line.text, start: line.startSec, end: line.endSec }];
+    const words =
+      Array.isArray(line.words) && line.words.length > 0
+        ? line.words
+        : [{ text: line.text, start: line.startSec, end: line.endSec }];
 
     for (const w of words) {
       const text = String(w.text || '').trim();
@@ -112,7 +103,7 @@ export function extractShotVocals(startSec: number, endSec: number, lyrics: Lyri
   return out;
 }
 
-export interface RawDirectorShot {
+export interface Raw {
   startSec: number;
   endSec: number;
   prompt: string;
@@ -146,12 +137,12 @@ export function parseVocalLines(startSec: number, endSec: number, raw: unknown):
   const out: Vocal[] = [];
 
   for (const item of raw) {
-    const text = String((item as any)?.text || '').trim();
-    const sRaw = Number((item as any)?.startMs);
-    const eRaw = Number((item as any)?.endMs);
+    const row = item as { text?: unknown; startMs?: unknown; endMs?: unknown };
+    const text = String(row?.text || '').trim();
+    const sRaw = Number(row?.startMs);
+    const eRaw = Number(row?.endMs);
     if (!text || !Number.isFinite(sRaw) || !Number.isFinite(eRaw)) continue;
 
-    // Accept either shot-local ms (0..slotDurMs) or song-absolute ms (shotStartMs..shotEndMs)
     const isAbs = sRaw >= shotStartMs - 100 && shotStartMs > 200;
     const localStartMs = clamp(Math.round(isAbs ? sRaw - shotStartMs : sRaw), 0, slotDurMs - 40);
     const localEndMs = clamp(Math.round(isAbs ? eRaw - shotStartMs : eRaw), localStartMs + 40, slotDurMs);
@@ -174,12 +165,11 @@ export function parseVocalLines(startSec: number, endSec: number, raw: unknown):
 /**
  * Pure physical invariant validator for Director-authored section shots.
  * Enforces ZERO creative duration/tempo/pacing targets — only contiguous section coverage,
- * LTX-2.5 single-clip physical limits (1.0s..14.5s, <=14.0s lip-sync),
- * valid asset references, and vocal alignment consistency.
+ * LTX-2.5 single-clip physical limits from `limits.yaml`, valid asset references, and vocal alignment consistency.
  */
 export function validateSectionShots(opts: {
   section: Structure;
-  rawShots: RawDirectorShot[];
+  rawShots: Raw[];
   rhythm: Rhythm;
   validAssetIds: Set<string>;
   quality: Quality;
@@ -197,13 +187,14 @@ export function validateSectionShots(opts: {
     };
   }
 
+  const limits = getDirectorLimits();
   const secStart = round3(section.startSec);
   const secEnd = round3(section.endSec);
   const secDur = Math.max(0.4, round3(secEnd - secStart));
-  const minShotDur = Math.min(1.0, secDur);
+  const minShotDur = Math.min(limits.shot.minSec, secDur);
   const BOUNDARY_TOL = 0.15;
 
-  const normalizedSpans: Array<{ startSec: number; endSec: number; raw: RawDirectorShot }> = [];
+  const normalizedSpans: Array<{ startSec: number; endSec: number; raw: Raw }> = [];
   for (let i = 0; i < rawShots.length; i++) {
     const item = rawShots[i];
     const num = i + 1;
@@ -224,7 +215,6 @@ export function validateSectionShots(opts: {
     return { ok: false, errors };
   }
 
-  // Check first boundary
   if (Math.abs(normalizedSpans[0].startSec - secStart) > BOUNDARY_TOL) {
     errors.push(
       `Shot 1 starts at ${normalizedSpans[0].startSec}s, but section "${section.id}" starts at ${secStart}s.`
@@ -233,7 +223,6 @@ export function validateSectionShots(opts: {
     normalizedSpans[0].startSec = secStart;
   }
 
-  // Check last boundary
   const lastSpan = normalizedSpans[normalizedSpans.length - 1];
   if (Math.abs(lastSpan.endSec - secEnd) > BOUNDARY_TOL) {
     errors.push(
@@ -243,7 +232,6 @@ export function validateSectionShots(opts: {
     lastSpan.endSec = secEnd;
   }
 
-  // Check adjacency contiguity
   for (let i = 1; i < normalizedSpans.length; i++) {
     const prev = normalizedSpans[i - 1];
     const cur = normalizedSpans[i];
@@ -264,7 +252,11 @@ export function validateSectionShots(opts: {
     const dur = round3(e - s);
     const hasEndFrame = typeof raw.endFramePrompt === 'string' && raw.endFramePrompt.trim().length > 0;
     const isLipSync = Boolean(raw.lipSync);
-    const maxAllowed = isLipSync || hasEndFrame ? 10.0 : 12.0;
+    const maxAllowed = hasEndFrame
+      ? limits.shot.maxEndFrameSec
+      : isLipSync
+        ? limits.shot.maxLipSyncSec
+        : limits.shot.maxSec;
 
     if (dur < minShotDur - 0.05) {
       errors.push(
@@ -281,8 +273,7 @@ export function validateSectionShots(opts: {
     if (!prompt) {
       errors.push(`Shot ${num} requires a non-empty visual prompt.`);
     } else {
-      const limits = getDirectorLimits();
-      const wordCount = prompt.split(' ').filter((w) => w.trim().length > 0).length;
+      const wordCount = countWords(prompt);
       if (wordCount > limits.prompt.hardMaxWords) {
         errors.push(
           `Shot ${num} prompt is too verbose (${wordCount} words > ${limits.prompt.hardMaxWords} max). Rewrite concisely in ${limits.prompt.targetMinWords}-${limits.prompt.targetMaxWords} words of present-tense motion prose.`
@@ -402,14 +393,7 @@ export function validateSectionShots(opts: {
 }
 
 /**
- * Single source of truth for partitioning section shots into parallel render groups:
- * - When `groupByStanza` is true (full-song / multi-stanza renders): keeps each stanza intact
- *   for chronological `POST /generate-stanza` streaming with deduplicated `ref_images_b64`,
- *   splitting ONLY very long stanzas (`> maxStanzaSize`, default 5) near the midpoint at an
- *   independent `cut` or explicit `startFrame` boundary so no single GPU holds a long tail.
- * - When `groupByStanza` is false (single-stanza render): splits at independent shot boundaries
- *   (`cut`, explicit `startFrame`, or `text`) so all active GPUs finish that stanza in parallel
- *   while keeping unsketched consecutive `continue` chains together for 17f velocity carry.
+ * Single source of truth for partitioning section shots into parallel render groups.
  */
 export function partitionParallelChunks(
   shots: Shot[],
@@ -427,7 +411,6 @@ export function partitionParallelChunks(
         chunks.push(shots.slice(start));
         break;
       }
-      // Split as evenly as possible while preferring a `cut` or explicit `startFrame` boundary
       const ideal = Math.ceil(remaining / Math.ceil(remaining / maxLen));
       let splitAt = start + Math.min(maxLen, ideal);
       let bestDist = Infinity;
@@ -515,11 +498,6 @@ export interface Guide {
   strength: number;
 }
 
-function guideRoleRank(role: Asset['role']): number {
-  const idx = getDirectorLimits().references.roleOrder.indexOf(role);
-  return idx >= 0 ? idx : 4;
-}
-
 /**
  * Deterministic LTX-2.5 multi-reference guide resolver:
  * Maps strictly `shot.assetIds` in unified canonical order (`character -> prop -> world -> style`),
@@ -542,7 +520,7 @@ export function resolveShotGuides(shot: Shot, assets: Asset[]): Guide[] {
       matched.push(found);
     }
   }
-  matched.sort((a, b) => guideRoleRank(a.role) - guideRoleRank(b.role));
+  matched.sort((a, b) => roleRank(a.role) - roleRank(b.role));
 
   let sawLeadChar = false;
   let sawWorld = false;
