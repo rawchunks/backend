@@ -25,6 +25,30 @@ import {
 } from './lineage.js';
 import { editSchema, taskSchema } from './schema.js';
 
+export type QualityTier = 'fast' | 'studio' | 'master';
+export type SeparatorMode = 'pro-vocals' | 'hybrid' | 'standard';
+export type SeparatorModel = 'htdemucs' | 'bs_roformer' | 'hybrid' | 'stems_cpp';
+export type AudioFormat = 'wav' | 'wav32' | 'flac' | 'mp3' | 'opus';
+
+export type WorkerRelease = Omit<Release, 'audio_format'> & {
+  audio_format?: AudioFormat;
+  timesteps?: string;
+  flow_edit_morph?: boolean;
+  flow_edit_source_caption?: string;
+  flow_edit_source_lyrics?: string;
+  flow_edit_n_min?: number;
+  flow_edit_n_max?: number;
+  flow_edit_n_avg?: number;
+  retake_seed?: number;
+  retake_variance?: number;
+  source_repaint_latents?: string;
+  adapter_type?: 'lora' | 'lokr';
+  analysis_only?: boolean;
+  full_analysis_only?: boolean;
+  extract_codes_only?: boolean;
+  audio_code_string?: string;
+};
+
 export interface Edit {
   songId: string;
   stemId?: string;
@@ -58,11 +82,36 @@ export interface Edit {
   refAudioUrl?: string;
   modelQuality?: 'turbo' | 'sft' | 'base';
   modelVariant?: 'turbo' | 'sft' | 'base';
+  qualityTier?: QualityTier;
+  batchSize?: number;
+  variations?: number;
+  audioFormat?: AudioFormat;
+  inferMethod?: 'ode' | 'sde';
+  samplerMode?: 'euler' | 'heun';
+  cfgIntervalStart?: number;
+  cfgIntervalEnd?: number;
+  timesteps?: string;
+  flowEditMorph?: boolean;
+  flowEditSourceCaption?: string;
+  flowEditSourceLyrics?: string;
+  flowEditNMin?: number;
+  flowEditNMax?: number;
+  flowEditNAvg?: number;
+  retakeSeed?: number;
+  retakeVariance?: number;
+  sourceRepaintLatents?: string;
+  loraPath?: string;
+  loraManifestUrl?: string;
+  loraManifestDigest?: string;
+  loraAlpha?: number;
+  adapterType?: 'lora' | 'lokr';
+  separatorMode?: SeparatorMode;
+  separatorModel?: SeparatorModel;
 }
 
 export interface Context {
   kind: 'edit';
-  dispatch?: Release | { src_audio_path: string; stem_type: string };
+  dispatch?: WorkerRelease | { src_audio_path: string; stem_type: string; model?: SeparatorModel; audio_format?: string };
   dispatched?: boolean;
   workerTaskId?: string;
   params: Edit;
@@ -71,9 +120,12 @@ export interface Context {
   refreshMasterUrl?: string;
   provenance?: TakeProvenance;
   rawUrl?: string;
+  rawUrls?: string[];
   audioUrl?: string;
+  audioUrls?: string[];
   stem?: any;
   take?: any;
+  takes?: any[];
   commit?: any;
   nextTake?: number;
   stems?: Record<string, string>;
@@ -127,6 +179,31 @@ const TRACK_ALIASES: Record<string, string> = {
   sfx: 'fx',
   effects: 'fx',
 };
+
+function resolveSeparatorChoice(
+  mode?: SeparatorMode,
+  model?: SeparatorModel,
+): { workerModel?: SeparatorModel; modelLabel: string } {
+  const resolved: SeparatorModel | undefined =
+    model ??
+    (mode === 'pro-vocals'
+      ? 'bs_roformer'
+      : mode === 'hybrid'
+        ? 'hybrid'
+        : mode === 'standard'
+          ? 'htdemucs'
+          : undefined);
+  if (!resolved) return { workerModel: undefined, modelLabel: 'demucs-htdemucs' };
+  const label =
+    resolved === 'bs_roformer'
+      ? 'bs-roformer-ep317'
+      : resolved === 'hybrid'
+        ? 'hybrid-roformer-htdemucs'
+        : resolved === 'stems_cpp'
+          ? 'stems-cpp-gguf'
+          : 'demucs-htdemucs';
+  return { workerModel: resolved, modelLabel: label };
+}
 
 export async function separateStems(
   params: { songId: string; stemType?: string; srcAudioUrl?: string; userAddress?: string; refresh?: boolean; refreshMasterUrl?: string },
