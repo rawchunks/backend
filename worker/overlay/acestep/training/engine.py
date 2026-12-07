@@ -140,16 +140,6 @@ def apply_cfg_dropout(
     return torch.where(mask, encoder_hidden_states, null_condition_emb.expand_as(encoder_hidden_states))
 
 
-def _compute_dtype(device_type: str, precision: str) -> torch.dtype:
-    if precision == "fp32":
-        return torch.float32
-    if precision == "fp16":
-        return torch.float16
-    if precision == "bf16":
-        return torch.bfloat16
-    return torch.bfloat16 if device_type == "cuda" else torch.float32
-
-
 def _enable_gradient_checkpointing(decoder: nn.Module) -> bool:
     candidates = [decoder]
     base = getattr(decoder, "base_model", None)
@@ -431,8 +421,10 @@ class AdapterTrainer:
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(cfg.seed)
 
+            from acestep.training.loader import _resolve_dtype
+
             device = torch.device(cfg.device)
-            dtype = _compute_dtype(device.type, cfg.precision)
+            dtype = _resolve_dtype(cfg.precision, device.type)
 
             self.module = FlowMatchingAdapterModule(
                 model=self.model,
@@ -482,6 +474,35 @@ class AdapterTrainer:
             last_loss = 0.0
             optimizer.zero_grad(set_to_none=True)
 
+            def _flush_step(epoch_idx: int, raw_loss: float, scale: float = 1.0) -> tuple[float, Optional[TrainingUpdate]]:
+                nonlocal global_step, last_loss
+                if scale != 1.0:
+                    for p in params:
+                        if p.grad is not None:
+                            p.grad.mul_(scale)
+                torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+
+                global_step += 1
+                avg_loss = raw_loss * scale
+                last_loss = avg_loss
+                lr_val = scheduler.get_last_lr()[0]
+                update = None
+                if global_step % max(1, cfg.log_every) == 0:
+                    update = TrainingUpdate(
+                        step=global_step,
+                        loss=avg_loss,
+                        msg=f"Epoch {epoch_idx + 1}/{cfg.max_epochs}, Step {global_step}, Loss: {avg_loss:.4f}",
+                        kind="step",
+                        epoch=epoch_idx + 1,
+                        max_epochs=cfg.max_epochs,
+                        lr=lr_val,
+                        steps_per_epoch=steps_per_epoch,
+                    )
+                return avg_loss, update
+
             for epoch in range(cfg.max_epochs):
                 if training_state and training_state.get("should_stop"):
                     break
@@ -506,26 +527,9 @@ class AdapterTrainer:
                     accumulation_step += 1
 
                     if accumulation_step >= grad_accum:
-                        torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
-                        optimizer.step()
-                        scheduler.step()
-                        optimizer.zero_grad(set_to_none=True)
-
-                        global_step += 1
-                        avg_loss = accumulated_loss
-                        last_loss = avg_loss
-                        lr_val = scheduler.get_last_lr()[0]
-                        if global_step % max(1, cfg.log_every) == 0:
-                            yield TrainingUpdate(
-                                step=global_step,
-                                loss=avg_loss,
-                                msg=f"Epoch {epoch + 1}/{cfg.max_epochs}, Step {global_step}, Loss: {avg_loss:.4f}",
-                                kind="step",
-                                epoch=epoch + 1,
-                                max_epochs=cfg.max_epochs,
-                                lr=lr_val,
-                                steps_per_epoch=steps_per_epoch,
-                            )
+                        avg_loss, step_update = _flush_step(epoch, accumulated_loss)
+                        if step_update is not None:
+                            yield step_update
                         epoch_loss += avg_loss
                         num_updates += 1
                         accumulated_loss = 0.0
@@ -534,29 +538,9 @@ class AdapterTrainer:
                 # Exact remainder-flush gradient rescaling (prevents silent 1/grad_accum attenuation!)
                 if accumulation_step > 0 and not (training_state and training_state.get("should_stop")):
                     remainder_scale = float(grad_accum) / float(accumulation_step)
-                    for p in params:
-                        if p.grad is not None:
-                            p.grad.mul_(remainder_scale)
-                    torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm)
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
-
-                    global_step += 1
-                    avg_loss = accumulated_loss * remainder_scale
-                    last_loss = avg_loss
-                    lr_val = scheduler.get_last_lr()[0]
-                    if global_step % max(1, cfg.log_every) == 0:
-                        yield TrainingUpdate(
-                            step=global_step,
-                            loss=avg_loss,
-                            msg=f"Epoch {epoch + 1}/{cfg.max_epochs}, Step {global_step}, Loss: {avg_loss:.4f}",
-                            kind="step",
-                            epoch=epoch + 1,
-                            max_epochs=cfg.max_epochs,
-                            lr=lr_val,
-                            steps_per_epoch=steps_per_epoch,
-                        )
+                    avg_loss, step_update = _flush_step(epoch, accumulated_loss, remainder_scale)
+                    if step_update is not None:
+                        yield step_update
                     epoch_loss += avg_loss
                     num_updates += 1
                     accumulated_loss = 0.0

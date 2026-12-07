@@ -21,7 +21,19 @@ def training(monkeypatch):
         package = types.ModuleType(name)
         package.__path__ = [str(path)]
         monkeypatch.setitem(sys.modules, name, package)
-    for name in ("acestep.api.training", "acestep.api.jobs.durable", "acestep.api.gpu", "acestep.api.http.query_result_service"):
+    for name in (
+        "acestep.api.training",
+        "acestep.api.trainer",
+        "acestep.api.role",
+        "acestep.api.audio",
+        "acestep.api.artifacts",
+        "acestep.api.media",
+        "acestep.api.net",
+        "acestep.api.adapters",
+        "acestep.api.jobs.durable",
+        "acestep.api.gpu",
+        "acestep.api.http.query_result_service",
+    ):
         monkeypatch.delitem(sys.modules, name, raising=False)
     return importlib.import_module("acestep.api.training")
 
@@ -63,21 +75,23 @@ def test_timetable_and_fingerprint_are_locked(training,tmp_path):
 
 
 def test_explicit_lyrics_and_vocal_state_survive_labeling(training):
+    trainer = importlib.import_module("acestep.api.trainer")
     lyrics = "[Verse]\nKeep every bracket\n[Chorus]\nAnd every line"
-    result = training._merge_metadata({"raw_lyrics":lyrics,"lyrics":lyrics,"is_instrumental":False,"caption":"Original","bpm":95},
+    result = trainer._merge_metadata({"raw_lyrics":lyrics,"lyrics":lyrics,"is_instrumental":False,"caption":"Original","bpm":95},
         {"lyrics":"Wrong", "caption":"Changed", "bpm":110,"keyscale":"C major","is_instrumental":True})
     assert (result["lyrics"],result["raw_lyrics"],result["is_instrumental"],result["caption"],result["bpm"]) == (lyrics,lyrics,False,"Original",95)
     assert result["keyscale"] == "C major"
 
 
 def test_instrumental_marker_cannot_complete_missing_vocal_transcription(training):
+    trainer = importlib.import_module("acestep.api.trainer")
     with pytest.raises(RuntimeError,match=r"Vocal sample labeling returned only \[Instrumental\]"):
-        training._merge_metadata({"is_instrumental":False},{"lyrics":"  [Instrumental]\n","is_instrumental":True})
-    assert training._merge_metadata({"is_instrumental":True},{"lyrics":"[Instrumental]"})["lyrics"] == "[Instrumental]"
+        trainer._merge_metadata({"is_instrumental":False},{"lyrics":"  [Instrumental]\n","is_instrumental":True})
+    assert trainer._merge_metadata({"is_instrumental":True},{"lyrics":"[Instrumental]"})["lyrics"] == "[Instrumental]"
     # Supplied lyric bytes remain authoritative even when the LM contradicts them.
     supplied="[Verse]\n[Instrumental]\nKeep this literal line"
-    assert training._merge_metadata({"is_instrumental":False,"raw_lyrics":supplied},{"lyrics":"[Instrumental]"})["lyrics"] == supplied
-    assert training._merge_metadata({"is_instrumental":False},{"lyrics":"[Verse]\nActual words"})["lyrics"] == "[Verse]\nActual words"
+    assert trainer._merge_metadata({"is_instrumental":False,"raw_lyrics":supplied},{"lyrics":"[Instrumental]"})["lyrics"] == supplied
+    assert trainer._merge_metadata({"is_instrumental":False},{"lyrics":"[Verse]\nActual words"})["lyrics"] == "[Verse]\nActual words"
 
 
 def test_dataset_sample_does_not_invent_an_instrumental_lyric_default():
@@ -104,23 +118,26 @@ def update(kind,step=1,loss=.3,msg="message"):
     ([update("complete",loss=float("nan"))],"nonfinite"),([update("step")],"did not complete"),
     ([update("step",step=2),update("complete",step=1)],"regressed")])
 def test_trainer_failure_cannot_publish(training,updates,pattern):
+    trainer_mod = importlib.import_module("acestep.api.trainer")
     trainer = types.SimpleNamespace(train=lambda **_: iter(updates), training_config=types.SimpleNamespace(max_epochs=1))
     store = Mock();store.client.hget.return_value=None
     with pytest.raises(RuntimeError,match=pattern):
-        training.consume_updates(trainer,{"should_stop":False},store,"job")
+        trainer_mod.consume_updates(trainer,{"should_stop":False},store,"job")
 
 
 def test_cancellation_cannot_be_mistaken_for_completion(training):
+    trainer_mod = importlib.import_module("acestep.api.trainer")
     trainer = types.SimpleNamespace(train=lambda **_: iter([update("complete")]), training_config=types.SimpleNamespace(max_epochs=1))
     store = Mock();store.client.hget.return_value="1"
     with pytest.raises(RuntimeError,match="cancelled"):
-        training.consume_updates(trainer,{"should_stop":False},store,"job")
+        trainer_mod.consume_updates(trainer,{"should_stop":False},store,"job")
 
 
 def test_positive_finite_optimizer_steps_record_metrics(training):
+    trainer_mod = importlib.import_module("acestep.api.trainer")
     trainer = types.SimpleNamespace(train=lambda **_: iter([update("step"),update("complete")]), training_config=types.SimpleNamespace(max_epochs=1))
     store=Mock();store.client.hget.return_value=None
-    assert training.consume_updates(trainer,{"should_stop":False},store,"job") == (1,.3)
+    assert trainer_mod.consume_updates(trainer,{"should_stop":False},store,"job") == (1,.3)
     assert store._update.call_args.args[1]["total_steps"] == 1
 
 
@@ -158,10 +175,11 @@ def test_missing_tensor_input_is_an_explicit_admission_error(training,tmp_path):
 
 
 def test_artifact_serves_only_exact_validated_files(training,tmp_path):
+    artifacts = importlib.import_module("acestep.api.artifacts")
     output=tmp_path/"job"/"artifact";output.mkdir(parents=True)
     for name in ("adapter_config.json","adapter_model.safetensors"):(output/name).write_bytes(b"data")
     request={"model":"acestep-v15-xl-sft","checkpoint_fingerprint":"a"*64,"training_config":{}}
-    artifact=training._make_artifact(state(tmp_path),"job",request,output,{"optimizer_steps":1,"final_loss":.1,"effective_update_norm":.5})
+    artifact=artifacts.make_artifact(state(tmp_path),"job",request,output,{"optimizer_steps":1,"final_loss":.1,"effective_update_norm":.5})
     record=types.SimpleNamespace(job_id="job",status="succeeded",stage="succeeded",progress=1,error=None,result={"artifact":artifact})
     app=FastAPI();app.state.training_artifact_root=str(tmp_path);app.state.job_store=Mock();app.state.job_store.get.return_value=record
     training.register_training_routes(app,lambda:None,lambda data,**_: {"data":data})
@@ -172,9 +190,10 @@ def test_artifact_serves_only_exact_validated_files(training,tmp_path):
 
 
 def test_generation_forwarding_has_no_local_fallback(training,monkeypatch):
+    role_mod = importlib.import_module("acestep.api.role")
     monkeypatch.setenv("ACESTEP_ROLE","generation");monkeypatch.delenv("ACESTEP_TRAINING_URL",raising=False)
     app=FastAPI();called=Mock()
-    training.register_role_middleware(app)
+    role_mod.register_role_middleware(app)
     @app.post("/v1/training/start")
     async def local(): called();return {}
     with TestClient(app) as client:
@@ -183,8 +202,9 @@ def test_generation_forwarding_has_no_local_fallback(training,monkeypatch):
 
 
 def test_training_role_blocks_generation_entrypoints(training,monkeypatch):
+    role_mod = importlib.import_module("acestep.api.role")
     monkeypatch.setenv("ACESTEP_ROLE","training")
-    app=FastAPI();training.register_role_middleware(app)
+    app=FastAPI();role_mod.register_role_middleware(app)
     @app.post("/release_task")
     async def generate():return {}
     with TestClient(app) as client:
@@ -213,6 +233,7 @@ def test_generation_manifest_pair_validates_before_admission(training,monkeypatc
 
 
 def test_decode_audio_preserves_full_file_and_refuses_too_long(training,tmp_path,monkeypatch):
+    audio_mod = importlib.import_module("acestep.api.audio")
     source=tmp_path/"source.m4a";source.write_bytes(b"compressed")
     destination=tmp_path/"decoded.wav"
     calls=[]
@@ -220,14 +241,14 @@ def test_decode_audio_preserves_full_file_and_refuses_too_long(training,tmp_path
         calls.append(command)
         if command[0] == "ffprobe":return types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"12"}]}))
         destination.write_bytes(b"decoded");return types.SimpleNamespace(stdout="")
-    monkeypatch.setattr(training.subprocess,"run",run)
+    monkeypatch.setattr(audio_mod.subprocess,"run",run)
     audio=types.ModuleType("soundfile");audio.info=lambda _: types.SimpleNamespace(frames=576000,samplerate=48000)
     monkeypatch.setitem(sys.modules,"soundfile",audio)
-    assert training.decode_audio(source,destination) == 12
+    assert audio_mod.decode_audio(source,destination) == 12
     command=calls[-1]
     assert "-t" not in command and "-af" not in command and "-ar" in command and "48000" in command
-    monkeypatch.setattr(training.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"361"}]})))
-    with pytest.raises(ValueError,match="360"):training.decode_audio(source,destination)
+    monkeypatch.setattr(audio_mod.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"361"}]})))
+    with pytest.raises(ValueError,match="360"):audio_mod.decode_audio(source,destination)
 
 
 def test_role_startup_reuses_namespace_without_generation_handlers(training,monkeypatch,tmp_path):
@@ -288,16 +309,17 @@ def test_recovered_audio_job_rebuilds_tensors_and_publishes_labeling_stage(train
     async def run(_state,function,*args):
         return function(*args)
 
-    monkeypatch.setattr(training,"decode_audio",decode)
-    monkeypatch.setattr(training,"label_samples",label)
-    monkeypatch.setattr(training,"run_gpu",run)
+    trainer_mod = importlib.import_module("acestep.api.trainer")
+    monkeypatch.setattr(trainer_mod,"decode_audio",decode)
+    monkeypatch.setattr(trainer_mod,"label_samples",label)
+    monkeypatch.setattr(trainer_mod,"run_gpu",run)
     package=types.ModuleType("acestep.training");package.__path__=[]
     module=types.ModuleType("acestep.training.preprocess");module.preprocess_audio_files=preprocess
     monkeypatch.setitem(sys.modules,"acestep.training",package)
     monkeypatch.setitem(sys.modules,"acestep.training.preprocess",module)
     current._checkpoint_dir="/exact-checkpoints"
     request={"operation":"preprocess","model":"acestep-v15-xl-sft","samples":[{"audio_path":str(source),"is_instrumental":False}]}
-    asyncio.run(training.execute_training_job(current,store,"recovered-task",request))
+    asyncio.run(trainer_mod.execute_training_job(current,store,"recovered-task",request))
     assert list(tensors.iterdir()) == [tensors/"sample-0.pt"]
     assert (tensors/"sample-0.pt").read_bytes() == b"new-attempt"
     assert json.loads((root/"dataset.json").read_text())["samples"][0]["duration"] == 1.5
@@ -336,12 +358,13 @@ def test_dataset_cancellation_blocks_persistence_builder_and_terminal_success(tr
         cancelled = True
         return {"processed": 1, "failed": 0}
     async def gpu(_state, function, *args): return function(*args)
-    monkeypatch.setattr(training, "decode_audio", decode)
+    trainer_mod = importlib.import_module("acestep.api.trainer")
+    monkeypatch.setattr(trainer_mod, "decode_audio", decode)
     # Exercise the real complete-metadata fast path for cancellation during decode.
-    if cancel_at != "decode": monkeypatch.setattr(training, "label_samples", label)
+    if cancel_at != "decode": monkeypatch.setattr(trainer_mod, "label_samples", label)
     writer = Mock(side_effect=write)
-    monkeypatch.setattr(training, "_write_json", writer)
-    monkeypatch.setattr(training, "run_gpu", gpu)
+    monkeypatch.setattr(trainer_mod, "write_json", writer)
+    monkeypatch.setattr(trainer_mod, "run_gpu", gpu)
     module = types.ModuleType("acestep.training.preprocess")
     module.preprocess_audio_files = preprocess
     monkeypatch.setitem(sys.modules, "acestep.training.preprocess", module)
@@ -350,7 +373,7 @@ def test_dataset_cancellation_blocks_persistence_builder_and_terminal_success(tr
     monkeypatch.setitem(sys.modules, "acestep.training.dataset_builder", model)
     request = {"operation": "preprocess" if cancel_at == "preprocess" else "label", "model": "acestep-v15-xl-sft", "samples": [sample]}
     with pytest.raises(RuntimeError, match="cancelled"):
-        asyncio.run(training.execute_training_job(runtime, store, "cancel-test", request))
+        asyncio.run(trainer_mod.execute_training_job(runtime, store, "cancel-test", request))
     if cancel_at in ("decode", "label"): writer.assert_not_called()
     assert builder.samples is original_samples
     assert runtime.dataset_json_path == "original.json"
@@ -358,6 +381,7 @@ def test_dataset_cancellation_blocks_persistence_builder_and_terminal_success(tr
 
 
 def test_cross_pod_audio_cache_and_peer_fetch(training, monkeypatch, tmp_path):
+    media = importlib.import_module("acestep.api.media")
     wav_file = tmp_path / "sample-cross-pod.wav"
     wav_file.write_bytes(b"RIFF-cross-pod-audio")
     kv = {}
@@ -368,16 +392,16 @@ def test_cross_pod_audio_cache_and_peer_fetch(training, monkeypatch, tmp_path):
         exists=lambda k: int(k in kv),
     )
     store = types.SimpleNamespace(client=client)
-    training.cache_audio_file(store, wav_file)
+    media.cache_audio_file(store, wav_file)
     assert f"worker:audio:{wav_file.name}" in kv
-    assert training.fetch_cached_audio_bytes(store, wav_file) == b"RIFF-cross-pod-audio"
+    assert media.fetch_cached_audio_bytes(store, wav_file) == b"RIFF-cross-pod-audio"
 
     # Large WAV (>256 KB) marks pending synchronously and populates Valkey in background
     large_wav = tmp_path / "large-cross-pod.wav"
     large_bytes = b"RIFF" + b"X" * (512 * 1024)
     large_wav.write_bytes(large_bytes)
-    training.cache_audio_file(store, large_wav)
-    assert training.fetch_cached_audio_bytes(store, large_wav) == large_bytes
+    media.cache_audio_file(store, large_wav)
+    assert media.fetch_cached_audio_bytes(store, large_wav) == large_bytes
 
 
 def test_engine_single_logit_normal_and_min_snr_weights(monkeypatch):
@@ -505,6 +529,7 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
     sf = pytest.importorskip("soundfile")
     import os
     import shutil
+    audio_mod = importlib.import_module("acestep.api.audio")
 
     def fake_ffmpeg(cmd, **kwargs):
         if cmd and cmd[0] == "ffmpeg":
@@ -512,13 +537,13 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
             shutil.copyfile(cmd[src_idx], cmd[-1])
         return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(training.subprocess, "run", fake_ffmpeg)
+    monkeypatch.setattr(audio_mod.subprocess, "run", fake_ffmpeg)
 
     # Deterministic vx_ trigger tag persisted into manifest + metrics
-    tag1 = training._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
-    tag2 = training._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
+    tag1 = audio_mod._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
+    tag2 = audio_mod._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
     assert tag1 == tag2 == "vx_6789abcdef" and len(tag1) == 13
-    assert training._deterministic_trigger_tag("voice-train-0123456789abcdef", {"custom_tag": "vx_custom"}) == "vx_custom"
+    assert audio_mod._deterministic_trigger_tag("voice-train-0123456789abcdef", {"custom_tag": "vx_custom"}) == "vx_custom"
 
     # StartTrainingRequest accepts optional mix_audio_url for dual-domain song clones
     prepared = training.prepare_training_request(
@@ -535,7 +560,7 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
     mix_wav = tmp_path / "mix.wav"
     sf.write(str(vocal_wav), wave, sr)
     sf.write(str(mix_wav), wave * 0.8, sr)
-    chunks = training._slice_vocal_chunks(
+    chunks = audio_mod._slice_vocal_chunks(
         vocal_wav,
         tmp_path / "chunks",
         18.0,
@@ -543,11 +568,11 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
         "task-dual",
         mix_wav=mix_wav,
     )
-    stem_chunks = [c for c in chunks if c["caption"] == training.DRY_VOCAL_CAPTION]
+    stem_chunks = [c for c in chunks if c["caption"] == audio_mod.DRY_VOCAL_CAPTION]
     mix_chunks = [c for c in chunks if c["caption"] == "dreamy synth pop ballad"]
     assert len(stem_chunks) >= 1 and len(mix_chunks) >= 1
     assert len(stem_chunks) == len(mix_chunks)
-    assert all(c["custom_tag"] == training._deterministic_trigger_tag("task-dual", {}) for c in chunks)
+    assert all(c["custom_tag"] == audio_mod._deterministic_trigger_tag("task-dual", {}) for c in chunks)
 
     # _sweep_stale_training_roots removes >24h roots; _purge_training_scratch deletes scratch dirs while keeping artifact/
     stale = tmp_path / "old-job"
@@ -563,10 +588,10 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
     (fresh / "artifact" / "manifest.json").write_text("{}")
     old_ts = 1_000_000.0
     os.utime(stale, (old_ts, old_ts))
-    training._sweep_stale_training_roots(tmp_path, keep_task_id="new-job")
+    audio_mod._sweep_stale_training_roots(tmp_path, keep_task_id="new-job")
     assert not stale.exists()
     assert fresh.exists()
-    training._purge_training_scratch(fresh)
+    audio_mod._purge_training_scratch(fresh)
     assert not (fresh / "tensors").exists()
     assert not (fresh / "chunks").exists()
     assert not (fresh / "source.wav").exists()

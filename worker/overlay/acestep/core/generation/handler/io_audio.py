@@ -6,64 +6,17 @@ import math
 import os
 from pathlib import Path
 import random
-import re
-from threading import Lock, get_ident
+from threading import Lock
 from typing import Any, Optional, Tuple
-import urllib.parse
 
 import numpy as np
 import torch
 import soundfile as sf
 from loguru import logger
 
-_URL_LOCKS_GUARD = Lock()
-_URL_LOCKS: dict[str, Lock] = {}
 _SRC_TENSOR_LOCK = Lock()
 _SRC_TENSOR_CACHE: "OrderedDict[tuple[str, int, int], torch.Tensor]" = OrderedDict()
 _MAX_SRC_TENSOR_CACHE = 8
-_MAX_URL_CACHE_FILES = 32
-
-
-def _url_lock(key: str) -> Lock:
-    with _URL_LOCKS_GUARD:
-        lock = _URL_LOCKS.get(key)
-        if lock is None:
-            if len(_URL_LOCKS) > 256:
-                _URL_LOCKS.clear()
-            lock = Lock()
-            _URL_LOCKS[key] = lock
-        return lock
-
-
-from acestep.api.adapters import (
-    _R2_HOST_BUCKETS,
-    r2_authenticated_request,
-    r2_public_host,
-)
-
-
-def _url_cache_dir() -> Path:
-    if not os.getenv("K_SERVICE") and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK):
-        base = Path("/dev/shm/acestep/url_cache")
-    else:
-        base = Path(os.getenv("ACESTEP_TMPDIR", "/tmp/acestep")) / "url_cache"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
-
-
-def _prune_url_cache(cache_dir: Path) -> None:
-    try:
-        files = [p for p in cache_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp")]
-        if len(files) <= _MAX_URL_CACHE_FILES:
-            return
-        files.sort(key=lambda p: p.stat().st_mtime)
-        for stale in files[: len(files) - _MAX_URL_CACHE_FILES]:
-            try:
-                stale.unlink()
-            except OSError:
-                pass
-    except OSError:
-        pass
 
 
 def resolve_audio_source(audio_file: Optional[str], store: Any = None) -> Optional[str]:
@@ -73,54 +26,15 @@ def resolve_audio_source(audio_file: Optional[str], store: Any = None) -> Option
     src = audio_file.strip()
     if not src:
         return audio_file
-    parsed = urllib.parse.urlsplit(src)
-    if parsed.path in ("/v1/audio", "/audio") and parsed.query:
-        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        path_vals = params.get("path") or []
-        if path_vals and path_vals[0]:
-            src = path_vals[0]
-            parsed = urllib.parse.urlsplit(src)
+    from acestep.api.media import fetch_cached_url, parse_audio_query_path, restore_cached_audio
 
+    src, parsed = parse_audio_query_path(src)
     if parsed.scheme in ("http", "https"):
-        cache_dir = _url_cache_dir()
-        ext = Path(parsed.path).suffix.lower()
-        if ext not in (".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"):
-            ext = ".wav"
-        digest = hashlib.sha256(src.encode("utf-8")).hexdigest()
-        cached_path = cache_dir / f"{digest}{ext}"
-        if "PYTEST_CURRENT_TEST" not in os.environ and cached_path.is_file() and cached_path.stat().st_size > 0:
-            try:
-                os.utime(cached_path, None)
-            except OSError:
-                pass
-            return str(cached_path)
-        lock = _url_lock(digest)
-        with lock:
-            if "PYTEST_CURRENT_TEST" not in os.environ and cached_path.is_file() and cached_path.stat().st_size > 0:
-                return str(cached_path)
-            tmp_path = cache_dir / f"{digest}.{os.getpid()}.{get_ident()}.tmp"
-            try:
-                tmp_path.unlink()
-            except FileNotFoundError:
-                pass
-            from acestep.api.http.separate import _download
-            _download(src, tmp_path)
-            os.replace(tmp_path, cached_path)
-            _prune_url_cache(cache_dir)
-            return str(cached_path)
+        return str(fetch_cached_url(src))
 
     candidate = Path(src)
     if not candidate.is_file() and store is not None:
-        try:
-            from acestep.api.training import fetch_cached_audio_bytes
-            raw = fetch_cached_audio_bytes(store, candidate)
-            if raw:
-                candidate.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = candidate.with_Name(f".{candidate.name}.{os.getpid()}.{get_ident()}.tmp") if hasattr(candidate, "with_Name") else candidate.parent / f".{candidate.name}.{os.getpid()}.{get_ident()}.tmp"
-                tmp_path.write_bytes(raw)
-                os.replace(tmp_path, candidate)
-        except Exception:
-            pass
+        restore_cached_audio(store, candidate)
     return str(candidate) if candidate.is_file() else src
 
 

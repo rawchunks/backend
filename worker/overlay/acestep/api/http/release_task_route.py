@@ -6,7 +6,7 @@ from typing import Optional
 from fastapi import Header,HTTPException,Request
 from acestep.api.http.release_task_request_parser import parse_release_task_request
 from acestep.api.jobs.durable import QueueFull
-from acestep.api.training import cache_audio_file
+from acestep.api.media import cache_audio_file
 
 def register_release_task_route(app,verify_token_from_request,wrap_response,store,request_parser_cls,
         request_model_cls,validate_audio_path,save_upload_to_temp,upload_file_type,default_dit_instruction,

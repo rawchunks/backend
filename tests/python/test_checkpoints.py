@@ -20,6 +20,15 @@ def load(name, path):
 
 @pytest.fixture
 def dependencies(monkeypatch):
+    for pkg_name, pkg_path in (
+        ("acestep", OVERLAY.parent),
+        ("acestep.api", OVERLAY),
+    ):
+        pkg = types.ModuleType(pkg_name)
+        pkg.__path__ = [str(pkg_path)]
+        monkeypatch.setitem(sys.modules, pkg_name, pkg)
+    for mod_name in ("acestep.api.cache", "acestep.api.gcs", "acestep.api.kernels", "acestep.api.nanovllm"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
     downloader = types.ModuleType("acestep.model_downloader")
     downloader.MAIN_MODEL_COMPONENTS = ["vae"]
     downloader.MAIN_MODEL_REPO = "ACE-Step/Ace-Step1.5"

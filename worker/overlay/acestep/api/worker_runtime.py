@@ -44,7 +44,7 @@ async def _heartbeat(queue):
 
 async def _execute_claimed_item(identifier,payload,*,app_state,store,run_one_job,cleanup_job_temp_files):
     if payload['kind'] == 'training':
-        from acestep.api.training import execute_training_job
+        from acestep.api.trainer import execute_training_job
         async def run(identifier,req): await execute_training_job(app_state,store,identifier,req)
         req = payload['request']
     elif payload['kind'] == 'separate':
@@ -105,7 +105,8 @@ def start_worker_tasks(*,app_state,store,worker_count,run_one_job,cleanup_job_te
     app_state.execute_job_by_id = lambda job_id: _execute_job_by_id(
         job_id, app_state=app_state, store=store, run_one_job=run_one_job, cleanup_job_temp_files=cleanup_job_temp_files
     )
-    http_execution = os.getenv('ACESTEP_HTTP_EXECUTION', '').lower() in ('1', 'true', 'yes') or bool(os.getenv('K_SERVICE'))
+    from acestep.api.role import is_http_execution
+    http_execution = is_http_execution()
     workers = [] if http_execution else [
         asyncio.create_task(_queue_worker_loop(app_state=app_state,store=store,run_one_job=run_one_job,cleanup_job_temp_files=cleanup_job_temp_files))
         for _ in range(worker_count)

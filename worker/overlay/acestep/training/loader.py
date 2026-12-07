@@ -61,21 +61,13 @@ def _resolve_model_dir(checkpoint_dir: str | Path, variant: str) -> Path:
     )
 
 
-def _resolve_dtype(precision: str) -> torch.dtype:
+def _resolve_dtype(precision: str, device_type: str = "cuda") -> torch.dtype:
     mapping = {
         "bf16": torch.bfloat16,
         "fp16": torch.float16,
         "fp32": torch.float32,
     }
-    return mapping.get(precision, torch.bfloat16)
-
-
-def read_model_config(checkpoint_dir: str | Path, variant: str) -> Dict[str, Any]:
-    model_dir = _resolve_model_dir(checkpoint_dir, variant)
-    config_path = model_dir / "config.json"
-    if not config_path.is_file():
-        raise FileNotFoundError(f"config.json not found at {config_path}")
-    return json.loads(config_path.read_text())
+    return mapping.get(precision, torch.bfloat16 if device_type == "cuda" else torch.float32)
 
 
 def load_decoder_for_training(

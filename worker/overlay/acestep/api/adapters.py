@@ -11,7 +11,7 @@ import shutil
 import tempfile
 from pathlib import Path
 from threading import RLock
-from typing import Tuple
+from typing import Optional, Tuple
 import urllib.parse
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
@@ -32,13 +32,66 @@ def r2_public_host(bucket: str) -> str:
     return host
 
 
+def _r2_credentials() -> Tuple[str, str]:
+    account = os.getenv("CF_ACCOUNT_ID", "").strip()
+    token = (os.getenv("CF_GLOBAL_TOKEN") or os.getenv("CF_API_TOKEN") or "").strip()
+    return account, token
+
+
+def _r2_object_url(account: str, bucket: str, segments: list[str]) -> Tuple[str, str]:
+    encoded_key = "/".join(urllib.parse.quote(seg, safe="") for seg in segments)
+    api_url = (
+        f"https://api.cloudflare.com/client/v4/accounts/"
+        f"{urllib.parse.quote(account, safe='')}/r2/buckets/{bucket}/objects/{encoded_key}"
+    )
+    return api_url, encoded_key
+
+
+def r2_upload(key: str, data: bytes, content_type: str, *, bucket: str = "loras") -> Optional[str]:
+    """Upload bytes to a Cloudflare R2 bucket via the authenticated API."""
+    account, token = _r2_credentials()
+    if not account or not token:
+        return None
+    import httpx
+
+    api_url, encoded_key = _r2_object_url(account, bucket, key.lstrip("/").split("/"))
+    resp = httpx.put(
+        api_url,
+        content=data,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+        timeout=httpx.Timeout(120.0, connect=10.0),
+    )
+    resp.raise_for_status()
+    return f"https://{r2_public_host(bucket)}/{encoded_key}"
+
+
+def r2_download(key: str, *, bucket: str = "loras") -> Optional[bytes]:
+    """Download bytes from a Cloudflare R2 bucket via the authenticated API."""
+    account, token = _r2_credentials()
+    if not account or not token:
+        return None
+    import httpx
+
+    api_url, _ = _r2_object_url(account, bucket, key.lstrip("/").split("/"))
+    try:
+        resp = httpx.get(
+            api_url,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
+        if resp.status_code == 200 and resp.content:
+            return resp.content
+    except Exception:
+        return None
+    return None
+
+
 def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
     """Rewrite public R2 development URLs to Cloudflare's authenticated R2 API when credentials exist."""
     headers = {"User-Agent": "rawchunks-audio-worker"}
     if "PYTEST_CURRENT_TEST" in os.environ:
         return src_url, headers
-    acct = os.getenv("CF_ACCOUNT_ID", "").strip()
-    token = (os.getenv("CF_GLOBAL_TOKEN") or os.getenv("CF_API_TOKEN") or "").strip()
+    acct, token = _r2_credentials()
     parsed = urllib.parse.urlsplit(src_url)
     host = (parsed.hostname or "").lower()
     bucket = _R2_HOST_BUCKETS.get(host) or (os.getenv("R2_BUCKET_NAME") or "rawchunks-audio-prod").strip()
@@ -52,8 +105,7 @@ def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
         segments = segments[1:]
     if not segments:
         return src_url, headers
-    encoded_key = "/".join(urllib.parse.quote(seg, safe="") for seg in segments)
-    api_url = f"https://api.cloudflare.com/client/v4/accounts/{acct}/r2/buckets/{bucket}/objects/{encoded_key}"
+    api_url, _ = _r2_object_url(acct, bucket, segments)
     return api_url, {**headers, "Authorization": f"Bearer {token}"}
 
 _LOCK = RLock()

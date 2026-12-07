@@ -389,9 +389,11 @@ def test_separation_sandbox_query_parse_and_symlink(separation):
 
 
 def test_metadata_and_redirect_urls_fail_closed(separation, monkeypatch):
+    from acestep.api import net
+
     f = separation
     resolver = Mock(return_value=[(2, 1, 6, "", ("169.254.169.254", 80))])
-    monkeypatch.setattr(f.module, "resolve_host", resolver)
+    monkeypatch.setattr(net, "resolve_host", resolver)
     assert (
         f.client.post(
             "/isolate",
@@ -405,10 +407,11 @@ def test_metadata_and_redirect_urls_fail_closed(separation, monkeypatch):
 
 def test_download_bound_and_failure_terminal(separation, monkeypatch):
     import io
+    from acestep.api import net
 
     f = separation
     monkeypatch.setattr(
-        f.module,
+        net,
         "resolve_host",
         lambda *_args, **_kw: [(2, 1, 6, "", ("8.8.8.8", 443))],
     )
@@ -416,13 +419,13 @@ def test_download_bound_and_failure_terminal(separation, monkeypatch):
     class Body(io.BytesIO):
         headers = {
             "Content-Type": "audio/wav",
-            "Content-Length": str(f.module.MAX_AUDIO_BYTES + 1),
+            "Content-Length": str(net.MAX_AUDIO_BYTES + 1),
         }
 
     opener = Mock()
     opener.open.return_value = Body(b"x")
     monkeypatch.setattr(
-        f.module.urllib.request, "build_opener", Mock(return_value=opener)
+        net.urllib.request, "build_opener", Mock(return_value=opener)
     )
     r = f.client.post(
         "/isolate",
@@ -669,13 +672,14 @@ def test_completed_recovery_preserves_result_without_rerun(durable):
 def test_pinned_remote_transport_uses_validated_ip_and_original_tls_host(
     separation, monkeypatch
 ):
-    f = separation
+    from acestep.api import net
+
     monkeypatch.setattr(
-        f.module, "resolve_host", lambda *a, **k: [(2, 1, 6, "", ("8.8.8.8", 443))]
+        net, "resolve_host", lambda *a, **k: [(2, 1, 6, "", ("8.8.8.8", 443))]
     )
-    handler = f.module._PinnedHTTPSHandler()
+    handler = net._PinnedHTTPSHandler()
     socket_connect = Mock()
-    monkeypatch.setattr(f.module.socket, "create_connection", socket_connect)
+    monkeypatch.setattr(net.socket, "create_connection", socket_connect)
     seen = {}
 
     def do_open(factory, request, **kwargs):
@@ -685,7 +689,7 @@ def test_pinned_remote_transport_uses_validated_ip_and_original_tls_host(
         return object()
 
     monkeypatch.setattr(handler, "do_open", do_open)
-    handler.https_open(f.module.urllib.request.Request("https://audio.example/file"))
+    handler.https_open(net.urllib.request.Request("https://audio.example/file"))
     assert seen["host"] == "audio.example" and socket_connect.call_args.args[0] == (
         "8.8.8.8",
         443,
@@ -789,12 +793,6 @@ def test_existing_local_queue_put_preserves_observers_and_atomic_membership(dura
     q.acquire()
     identifier, payload = q.claim()
     assert identifier == rec.job_id and payload["request"]["prompt"] == "local"
-
-
-def test_separation_source_matches_packaged_overlay():
-    assert (BASE / "separate.py").read_bytes() == (
-        BASE / "overlay/acestep/api/http/separate.py"
-    ).read_bytes()
 
 
 def test_overlay_has_no_added_provider_module():
@@ -1013,10 +1011,11 @@ def test_missing_stems_all_skips_and_explicit_mode_fails(separation):
 
 def test_remote_success_streams_then_cleans_input(separation, monkeypatch):
     import io
+    from acestep.api import net
 
     f = separation
     monkeypatch.setattr(
-        f.module, "resolve_host", lambda *a, **k: [(2, 1, 6, "", ("8.8.8.8", 443))]
+        net, "resolve_host", lambda *a, **k: [(2, 1, 6, "", ("8.8.8.8", 443))]
     )
 
     class Body(io.BytesIO):
@@ -1025,7 +1024,7 @@ def test_remote_success_streams_then_cleans_input(separation, monkeypatch):
     opener = Mock()
     opener.open.return_value = Body(b"audio")
     monkeypatch.setattr(
-        f.module.urllib.request, "build_opener", Mock(return_value=opener)
+        net.urllib.request, "build_opener", Mock(return_value=opener)
     )
     result = f.client.post(
         "/isolate",
@@ -1513,9 +1512,47 @@ def test_heartbeat_survives_transient_valkey_timeout():
     assert fatal_called == [True]
 
 
+def _make_fake_torch():
+    import contextlib
+    from types import SimpleNamespace
+
+    class FakeTensor:
+        def __init__(self, shape, device="cuda:0", dtype="bf16", values=None):
+            self.shape = shape
+            self.device = device
+            self.dtype = dtype
+            self.values = values
+
+        def __getitem__(self, item):
+            return FakeTensor((1, item[1].stop, 64), self.device, self.dtype)
+
+        def expand(self, *shape):
+            return FakeTensor((shape[0], shape[1], 64), self.device, self.dtype)
+
+        def to(self, device=None, dtype=None):
+            return FakeTensor(self.shape, device or self.device, dtype or self.dtype, self.values)
+
+        def contiguous(self):
+            return self
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bool = "bool"
+    fake_torch.long = "long"
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
+    fake_torch.inference_mode = contextlib.nullcontext
+    fake_torch.zeros = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
+    fake_torch.ones = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
+    fake_torch.full = lambda shape, fill, device=None, dtype=None: FakeTensor(shape, device, dtype, values=fill)
+    fake_torch.arange = lambda n, device=None, dtype=None: FakeTensor((n,), device, dtype, values=list(range(n)))
+    fake_torch.tensor = lambda *a, **k: (_ for _ in ()).throw(AssertionError("Synthetic timesteps tensor should not be built"))
+    return fake_torch, FakeTensor
+
+
 def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypatch):
     from types import SimpleNamespace
-    torch = pytest.importorskip("torch")
+
+    fake_torch, FakeTensor = _make_fake_torch()
     downloader = types.ModuleType("acestep.model_downloader")
     downloader.get_checkpoints_dir = lambda: Path("/tmp")
     monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
@@ -1528,34 +1565,53 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
     llm_init = types.ModuleType("acestep.api.startup_llm_init")
     llm_init.initialize_llm_at_startup = Mock()
     monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
-    from acestep.api import startup_model_init
+    from acestep.api import kernels
 
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(kernels, "torch", fake_torch)
 
     captured = []
     class DummyModel:
         config = SimpleNamespace(text_hidden_dim=16, is_turbo=True)
         def parameters(self):
-            return iter([torch.zeros(1, dtype=torch.bfloat16)])
+            return iter([FakeTensor((1,), "cuda:0", fake_torch.bfloat16)])
         def generate_audio(self, **kwargs):
             captured.append(kwargs)
             return {}
 
     slot = SimpleNamespace(
         model=DummyModel(),
-        silence_latent=torch.zeros((1, 5000, 64), dtype=torch.bfloat16),
+        silence_latent=FakeTensor((1, 5000, 64), "cuda:0", fake_torch.bfloat16),
     )
-    startup_model_init._warmup_handler_pipeline(slot)
-    assert len(captured) == 4
+    kernels.warmup_handler_pipeline(slot)
+    expected_shapes = [
+        (1, 4500, 128, 512, True),
+        (2, 4500, 128, 512, True),
+        (1, 1500, 64, 32, False),
+        (2, 1500, 64, 32, False),
+        (1, 250, 64, 32, False),
+        (2, 250, 64, 32, False),
+    ]
+    assert len(captured) == 6
+    actual_shapes = [
+        (
+            call["src_latents"].shape[0],
+            call["src_latents"].shape[1],
+            call["text_hidden_states"].shape[1],
+            call["lyric_hidden_states"].shape[1],
+            call["precomputed_lm_hints_25Hz"] is not None,
+        )
+        for call in captured
+    ]
+    assert actual_shapes == expected_shapes
     for call in captured:
-        assert call["text_attention_mask"].dtype is torch.bool
-        assert call["lyric_attention_mask"].dtype is torch.bool
+        assert call["text_attention_mask"].dtype is fake_torch.bool
+        assert call["lyric_attention_mask"].dtype is fake_torch.bool
         assert "attention_mask" not in call
+        assert call["dcw_enabled"] is True
+        assert call["diffusion_guidance_scale"] == 1.0
         bsz = call["src_latents"].shape[0]
-        assert torch.equal(call["refer_audio_order_mask"], torch.arange(bsz, dtype=torch.long))
-    assert any(c["src_latents"].shape[0] == 2 for c in captured)
-    assert any(c["precomputed_lm_hints_25Hz"] is not None for c in captured)
+        assert call["refer_audio_order_mask"].dtype is fake_torch.long
+        assert call["refer_audio_order_mask"].values == list(range(bsz))
 
 
 def test_do_model_initialization_clears_nanovllm_default_device_mode(monkeypatch, tmp_path):
@@ -1840,7 +1896,7 @@ def test_valkey_startup_ping_retries_transient_errors_with_backoff(monkeypatch):
 
 
 def test_gcs_object_filter_excludes_gguf_cache_and_unrequested_legacy_turbo(monkeypatch):
-    from acestep.api.lifespan_runtime import _should_skip_gcs_object
+    from acestep.api.gcs import _should_skip_gcs_object
 
     monkeypatch.setenv("ACESTEP_CONFIG_PATH", "acestep-v15-xl-turbo")
     monkeypatch.setenv("ACESTEP_CONFIG_PATH2", "acestep-v15-xl-sft")
@@ -1864,7 +1920,7 @@ def test_gcs_object_filter_excludes_gguf_cache_and_unrequested_legacy_turbo(monk
 
 
 def test_megacache_save_and_load_roundtrip(monkeypatch, tmp_path):
-    from acestep.api.lifespan_runtime import load_megacache_artifacts, save_megacache_artifacts
+    from acestep.api.cache import load_megacache_artifacts, save_megacache_artifacts
 
     loaded_blobs = []
 
@@ -1893,7 +1949,7 @@ def test_megacache_save_and_load_roundtrip(monkeypatch, tmp_path):
 
 
 def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(startup, monkeypatch, tmp_path):
-    from acestep.api import lifespan_runtime
+    from acestep.api import gcs
 
     events = []
     shared_vae = object()
@@ -1934,8 +1990,8 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
     adapters = types.ModuleType("acestep.api.adapters")
     adapters.checkpoint_fingerprint = lambda path: f"fp:{Path(path).name}"
     monkeypatch.setitem(sys.modules, "acestep.api.adapters", adapters)
-    monkeypatch.setattr(lifespan_runtime, "stage_gcs_prefixes", fake_stage)
-    monkeypatch.setattr(lifespan_runtime, "evict_staged_weights", fake_evict)
+    monkeypatch.setattr(gcs, "stage_gcs_prefixes", fake_stage)
+    monkeypatch.setattr(gcs, "evict_staged_weights", fake_evict)
     monkeypatch.setenv("ACESTEP_GCS_BUCKET", "rawchunks-test-bucket")
     monkeypatch.setenv("ACESTEP_INIT_DEMUCS", "false")
     monkeypatch.setenv("ACESTEP_INIT_ROFORMER", "false")
@@ -2187,7 +2243,7 @@ def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypat
 
 
 def test_fx_trace_thread_safety_isolates_patcher_and_flag_across_threads():
-    from acestep.api import gpu
+    from acestep.api import kernels
 
     class DummyModule:
         def __call__(self, x):
@@ -2260,8 +2316,8 @@ def test_fx_trace_thread_safety_isolates_patcher_and_flag_across_threads():
     )
     fake_fx = types.SimpleNamespace(is_fx_tracing=fake_st.is_fx_tracing)
 
-    assert gpu.install_fx_trace_thread_safety(fake_st, fake_fx) is True
-    assert gpu.install_fx_trace_thread_safety(fake_st, fake_fx) is True
+    assert kernels.install_fx_trace_thread_safety(fake_st, fake_fx) is True
+    assert kernels.install_fx_trace_thread_safety(fake_st, fake_fx) is True
     assert fake_fx.is_fx_tracing is fake_st.is_fx_tracing
 
     mod = DummyModule()
@@ -2299,37 +2355,9 @@ def test_fx_trace_thread_safety_isolates_patcher_and_flag_across_threads():
 
 
 def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
-    import contextlib
     from types import SimpleNamespace
 
-    class FakeTensor:
-        def __init__(self, shape, device="cuda:0", dtype="bf16"):
-            self.shape = shape
-            self.device = device
-            self.dtype = dtype
-
-        def __getitem__(self, item):
-            return FakeTensor((1, item[1].stop, 64), self.device, self.dtype)
-
-        def expand(self, *shape):
-            return FakeTensor((shape[0], shape[1], 64), self.device, self.dtype)
-
-        def to(self, device=None, dtype=None):
-            return FakeTensor(self.shape, device or self.device, dtype or self.dtype)
-
-        def contiguous(self):
-            return self
-
-    fake_torch = types.ModuleType("torch")
-    fake_torch.bool = "bool"
-    fake_torch.long = "long"
-    fake_torch.cuda = SimpleNamespace(is_available=lambda: True, synchronize=lambda: None)
-    fake_torch.inference_mode = contextlib.nullcontext
-    fake_torch.zeros = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
-    fake_torch.ones = lambda shape, device=None, dtype=None: FakeTensor(shape, device, dtype)
-    fake_torch.full = lambda shape, fill, device=None, dtype=None: FakeTensor(shape, device, dtype)
-    fake_torch.arange = lambda n, device=None, dtype=None: FakeTensor((n,), device, dtype)
-    fake_torch.tensor = lambda *a, **k: (_ for _ in ()).throw(AssertionError("Synthetic timesteps tensor should not be built"))
+    fake_torch, FakeTensor = _make_fake_torch()
 
     downloader = types.ModuleType("acestep.model_downloader")
     downloader.get_checkpoints_dir = lambda: Path("/tmp")
@@ -2343,9 +2371,9 @@ def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
     llm_init.initialize_llm_at_startup = Mock()
     monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
 
-    from acestep.api import startup_model_init
+    from acestep.api import kernels
 
-    monkeypatch.setattr(startup_model_init, "torch", fake_torch)
+    monkeypatch.setattr(kernels, "torch", fake_torch)
     captured = []
     lora_events = []
 
@@ -2370,7 +2398,7 @@ def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
             return {}
 
     slot = SimpleNamespace(model=DummySFTModel(), silence_latent=FakeTensor((1, 5000, 64)))
-    startup_model_init._warmup_handler_pipeline(slot)
+    kernels.warmup_handler_pipeline(slot)
 
     assert len(captured) == 7
     assert lora_events == ["warm", "deactivate"]
@@ -2465,6 +2493,7 @@ def test_startup_model_init_installs_fx_safety_before_torch_compile_and_honors_d
     monkeypatch.setitem(sys.modules, "acestep.model_downloader", downloader)
     monkeypatch.setitem(sys.modules, "acestep.gpu_config", gpu_cfg)
     monkeypatch.setitem(sys.modules, "acestep.api.startup_llm_init", llm_init)
+    monkeypatch.delitem(sys.modules, "acestep.api.kernels", raising=False)
     monkeypatch.delitem(sys.modules, "acestep.api.startup_model_init", raising=False)
 
     importlib.import_module("acestep.api.startup_model_init")

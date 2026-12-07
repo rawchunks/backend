@@ -48,11 +48,19 @@ def _resolve_device_precision(device: str, precision: str) -> Tuple[str, str]:
     return dev, prec
 
 
-def _discover_audio_files(audio_dir: Optional[str], dataset_json: Optional[str]) -> List[Path]:
-    if dataset_json:
-        data = json.loads(Path(dataset_json).read_text(encoding="utf-8"))
+def _read_dataset_json(dataset_json: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not dataset_json:
+        return None
+    return json.loads(Path(dataset_json).read_text(encoding="utf-8"))
+
+
+def _discover_audio_files(
+    audio_dir: Optional[str],
+    dataset_data: Optional[Dict[str, Any]],
+) -> List[Path]:
+    if dataset_data is not None:
         files: List[Path] = []
-        for sample in data.get("samples", []):
+        for sample in dataset_data.get("samples", []):
             raw = sample.get("audio_path")
             if raw:
                 path = Path(raw)
@@ -70,23 +78,21 @@ def _discover_audio_files(audio_dir: Optional[str], dataset_json: Optional[str])
     )
 
 
-def _load_dataset_metadata(dataset_json: Optional[str]) -> Dict[str, Any]:
-    if not dataset_json:
+def _load_dataset_metadata(dataset_data: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    if dataset_data is None:
         return {}
-    data = json.loads(Path(dataset_json).read_text(encoding="utf-8"))
-    meta = data.get("metadata")
+    meta = dataset_data.get("metadata")
     return dict(meta) if isinstance(meta, dict) else {}
 
 
 def _load_sample_metadata(
-    dataset_json: Optional[str],
+    dataset_data: Optional[Dict[str, Any]],
     audio_files: List[Path],
 ) -> Dict[str, Dict[str, Any]]:
     meta_by_key: Dict[str, Dict[str, Any]] = {}
-    if not dataset_json:
+    if dataset_data is None:
         return meta_by_key
-    data = json.loads(Path(dataset_json).read_text(encoding="utf-8"))
-    for sample in data.get("samples", []):
+    for sample in dataset_data.get("samples", []):
         if not isinstance(sample, dict):
             continue
         raw = sample.get("audio_path")
@@ -269,13 +275,14 @@ def preprocess_audio_files(
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
 
-    audio_files = _discover_audio_files(audio_dir, dataset_json)
+    dataset_data = _read_dataset_json(dataset_json)
+    audio_files = _discover_audio_files(audio_dir, dataset_data)
     if not audio_files:
         return {"processed": 0, "failed": 0, "total": 0, "output_dir": str(out_path)}
 
     total = len(audio_files)
-    sample_meta = _load_sample_metadata(dataset_json, audio_files)
-    ds_meta = _load_dataset_metadata(dataset_json)
+    sample_meta = _load_sample_metadata(dataset_data, audio_files)
+    ds_meta = _load_dataset_metadata(dataset_data)
 
     ds_tag = ds_meta.get("custom_tag", "")
     if ds_tag:

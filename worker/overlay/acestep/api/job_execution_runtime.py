@@ -103,16 +103,9 @@ async def run_one_job_runtime(
             from acestep.core.generation.handler.io_audio import resolve_job_audio_inputs
             await asyncio.to_thread(resolve_job_audio_inputs, req, job_store)
         result = await run_gpu(app_state, _blocking_generate, shared=True)
-        from acestep.api.training import cache_audio_file
+        from acestep.api.media import cache_audio_files
         raw_paths = (result.get("raw_audio_paths") or []) if isinstance(result, dict) else []
-        def _cache_raw_paths():
-            if len(raw_paths) > 1:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=min(4, len(raw_paths))) as pool:
-                    list(pool.map(lambda p: cache_audio_file(job_store, p), raw_paths))
-            elif raw_paths:
-                cache_audio_file(job_store, raw_paths[0])
-        await asyncio.to_thread(_cache_raw_paths)
+        await asyncio.to_thread(cache_audio_files, job_store, raw_paths)
         job_store.mark_succeeded(job_id, result)
         update_terminal_job_cache_fn(
             app_state=app_state,

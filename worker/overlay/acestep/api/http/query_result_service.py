@@ -212,16 +212,5 @@ def collect_query_results(
                 )
                 continue
 
-        record = store.get(task_id)
-        if record:
-            data_list.append(
-                _build_store_result_payload(
-                    task_id=task_id,
-                    record=record,
-                    map_status=map_status,
-                    get_log_last_message=get_log_last_message,
-                )
-            )
-        else:
-            data_list.append({"task_id": task_id, "result": "[]", "status": 0})
+        data_list.append({"task_id": task_id, "result": "[]", "status": 0})
     return data_list

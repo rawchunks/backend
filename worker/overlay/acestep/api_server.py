@@ -188,7 +188,8 @@ sys.stderr = _stderr_proxy
 
 
 def create_app() -> FastAPI:
-    from acestep.api.training import role, register_role_middleware, initialize_training_runtime
+    from acestep.api.role import role, register_role_middleware
+    from acestep.api.training import initialize_training_runtime
     namespace = os.getenv("ACESTEP_QUEUE_NAMESPACE", "training" if role() == "training" else "worker")
     valid_namespace = (
         namespace == "training"

@@ -70,17 +70,6 @@ class StaticLoRALinear(nn.Module):
         return out + F.linear(F.linear(x, self._lora_A), self._lora_B) * self._lora_scale
 
 
-def is_xl_compatible_decoder(model: Any) -> bool:
-    """Return True when ``model.decoder`` matches the 32-layer XL architecture."""
-    decoder = getattr(model, "decoder", None)
-    layers = getattr(decoder, "layers", None)
-    if decoder is None or not layers:
-        return False
-    cfg = getattr(model, "config", None) or getattr(decoder, "config", None)
-    hidden = int(getattr(cfg, "hidden_size", 0) or 0)
-    return hidden == XL_HIDDEN_SIZE and len(layers) == XL_NUM_LAYERS
-
-
 def _find_factor_key(weights: dict[str, torch.Tensor], module_key: str, side: str) -> str:
     exact = (
         f"base_model.model.{module_key}.lora_{side}.weight",
