@@ -1,0 +1,155 @@
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { blake3 } from '@noble/hashes/blake3.js';
+import {
+  MAX_OBJECT_BYTES,
+  assertUploadInput,
+  getR2Object,
+  getR2Url,
+  headR2Object,
+  putR2Object,
+  type R2Bucket,
+} from './bucket.js';
+
+export interface ChunkRecord {
+  hash: string;
+  key: string;
+  size: number;
+  contentType: string;
+  etag: string;
+  url: string;
+  deduplicated: boolean;
+}
+
+export interface ChunkMeta {
+  hash: string;
+  key: string;
+  size: number;
+  contentType: string;
+  etag: string;
+  url: string;
+}
+
+interface CachedChunk {
+  buffer: Buffer;
+  contentType: string;
+  hash: string;
+  etag: string;
+}
+
+const DEFAULT_CHUNK_BUCKET: R2Bucket = 'versions';
+const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024;
+const MAX_CHUNK_CACHE_ENTRIES = 256;
+const MAX_SINGLE_CACHED_CHUNK_BYTES = 16 * 1024 * 1024;
+const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+
+const chunkCache = new Map<string, CachedChunk>();
+let chunkCacheBytes = 0;
+
+export function blake3Hex(data: Buffer | Uint8Array): string {
+  const view = data instanceof Uint8Array ? data : new Uint8Array(data);
+  return Buffer.from(blake3(view)).toString('hex');
+}
+
+export function isValidBlake3Hex(hash: string): boolean {
+  return typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash);
+}
+
+export function normalizeBlake3Hex(hash: string): string {
+  const normalized = typeof hash === 'string' ? hash.trim().toLowerCase() : '';
+  if (!isValidBlake3Hex(normalized)) {
+    throw Object.assign(new Error('Invalid BLAKE3 chunk hash (expected 64 lowercase hex characters)'), { statusCode: 400 });
+  }
+  return normalized;
+}
+
+export function chunkKey(hash: string): string {
+  const clean = normalizeBlake3Hex(hash);
+  return `chunks/${clean.slice(0, 2)}/${clean}`;
+}
+
+export function formatChunkEtag(hash: string): string {
+  return `"${normalizeBlake3Hex(hash)}"`;
+}
+
+export function etagMatches(headerValue: string | undefined, etag: string): boolean {
+  if (!headerValue || typeof headerValue !== 'string') return false;
+  const normalizedTarget = etag.trim().replace(/^W\//i, '');
+  const candidates = headerValue
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  for (const candidate of candidates) {
+    if (candidate === '*') return true;
+    if (candidate.replace(/^W\//i, '') === normalizedTarget) return true;
+  }
+  return false;
+}
+
+export function parseByteRange(
+  rangeHeader: string | undefined,
+  total: number,
+): { start: number; end: number } | 'unsatisfiable' | null {
+  if (!rangeHeader || typeof rangeHeader !== 'string') return null;
+  const trimmed = rangeHeader.trim();
+  if (!trimmed) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match || (!match[1] && !match[2])) return 'unsatisfiable';
+  if (!Number.isSafeInteger(total) || total <= 0) return 'unsatisfiable';
+
+  let start: number;
+  let end: number;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
+    start = Math.max(0, total - suffix);
+    end = total - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+  }
+
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= total || start > end) {
+    return 'unsatisfiable';
+  }
+  return { start, end };
+}
+
+function cacheKey(bucket: R2Bucket, hash: string): string {
+  return `${bucket}:${hash}`;
+}
+
+function setCachedChunk(bucket: R2Bucket, entry: CachedChunk): void {
+  if (entry.buffer.byteLength === 0 || entry.buffer.byteLength > MAX_SINGLE_CACHED_CHUNK_BYTES) return;
+  const key = cacheKey(bucket, entry.hash);
+  const existing = chunkCache.get(key);
+  if (existing) {
+    chunkCacheBytes -= existing.buffer.byteLength;
+    chunkCache.delete(key);
+  }
+  while (
+    chunkCache.size >= MAX_CHUNK_CACHE_ENTRIES ||
+    (chunkCacheBytes + entry.buffer.byteLength > MAX_CHUNK_CACHE_BYTES && chunkCache.size > 0)
+  ) {
+    const oldestKey = chunkCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = chunkCache.get(oldestKey);
+    chunkCache.delete(oldestKey);
+    if (oldest) chunkCacheBytes -= oldest.buffer.byteLength;
+  }
+  chunkCache.set(key, entry);
+  chunkCacheBytes += entry.buffer.byteLength;
+}
+
+function getCachedChunk(bucket: R2Bucket, hash: string): CachedChunk | null {
+  const key = cacheKey(bucket, hash);
+  const entry = chunkCache.get(key);
+  if (!entry) return null;
+  chunkCache.delete(key);
+  chunkCache.set(key, entry);
+  return entry;
+}
+
+export function clearChunkCache(): void {
+  chunkCache.clear();
+  chunkCacheBytes = 0;
+}
