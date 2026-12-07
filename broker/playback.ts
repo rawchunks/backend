@@ -34,6 +34,7 @@ export interface PlaybackState {
   id: string;
   token: string;
   network: string;
+  purpose?: 'session' | 'api' | 'credit';
   account: string;
   songId: string;
   creator: string;
@@ -113,19 +114,20 @@ async function admitPlayback(state: PlaybackState, lease: JobLease): Promise<voi
 function settlementBody(state: PlaybackState, intent: string, cumulative: bigint): Body {
   const previous = BigInt(state.billedWei);
   const { deltaWei, creatorWei, treasuryWei } = splitRoyalties(cumulative, state.creator || undefined, previous);
+  const executeImmediately = !(state.purpose === 'credit' && !state.network.startsWith('solana:'));
   // Zero-valued explicit split fields are rejected by Compose. Tiny tails may have only one recipient.
   if (!creatorWei || !treasuryWei) {
     return {
       paymentIntentId: intent,
       finalAmountWei: String(deltaWei),
-      executeImmediately: true,
+      executeImmediately,
       royalties: creatorWei ? { creator: state.creator, treasury: state.creator } : { treasury: state.treasury },
     };
   }
   return {
     paymentIntentId: intent,
     finalAmountWei: String(deltaWei),
-    executeImmediately: true,
+    executeImmediately,
     providerAmountWei: String(creatorWei),
     platformFeeWei: String(treasuryWei),
     royalties: { creator: state.creator, treasury: state.treasury },
@@ -153,6 +155,7 @@ export async function prepareStreamPaymentIntent(params: {
   token: string;
   network: string;
   userAddress: string;
+  purpose?: 'session' | 'api' | 'credit';
   maxAmountWei: string;
   songId: string;
   creatorAddress: string;
@@ -178,6 +181,7 @@ export async function prepareStreamPaymentIntent(params: {
         id,
         token: params.token,
         network: params.network,
+        ...(params.purpose ? { purpose: params.purpose } : {}),
         account: params.userAddress,
         songId: params.songId,
         creator,
@@ -315,7 +319,8 @@ export async function settleStreamCheckpoint(params: {
   return withJobLock(id, async (lease) => {
     const state = await getTaskContext<PlaybackState>(id);
     if (!state) throw new PaymentError(404, { error: 'Unknown playback identifier; restart playback' });
-    if (params.token !== state.token || params.network !== state.network || params.songId !== state.songId) {
+    const networkMismatch = state.purpose !== 'credit' && params.network !== state.network;
+    if (params.token !== state.token || networkMismatch || params.songId !== state.songId) {
       throw new PaymentError(403, { error: 'Playback credential, network or song does not match' });
     }
     const millis = Math.min(state.durationMs, Math.round(params.listenedSeconds * 1000));
