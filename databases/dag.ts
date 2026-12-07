@@ -658,3 +658,95 @@ export async function revertAll(params: {
     lanes,
   };
 }
+
+export async function listMembers(songId: string): Promise<Member[]> {
+  const rows = await songSql`
+    SELECT * FROM members
+    WHERE song_id = ${songId}
+    ORDER BY created_at ASC;
+  `;
+  return rows as unknown as Member[];
+}
+
+export async function upsertMember(params: {
+  songId: string;
+  userAddress: string;
+  role: MemberRole;
+  invitedBy?: string;
+}): Promise<Member> {
+  const addr = normalizeAddress(params.userAddress);
+  const inviter = params.invitedBy ? normalizeAddress(params.invitedBy) : null;
+  const rows = await songSql`
+    INSERT INTO members (song_id, user_address, role, invited_by)
+    VALUES (${params.songId}, ${addr}, ${params.role}, ${inviter})
+    ON CONFLICT (song_id, user_address) DO UPDATE SET
+      role = EXCLUDED.role,
+      invited_by = COALESCE(EXCLUDED.invited_by, members.invited_by)
+    RETURNING *;
+  `;
+  return rows[0] as unknown as Member;
+}
+
+export async function removeMember(songId: string, userAddress: string): Promise<boolean> {
+  const addr = normalizeAddress(userAddress);
+  const rows = await songSql`
+    DELETE FROM members
+    WHERE song_id = ${songId} AND user_address = ${addr}
+    RETURNING user_address;
+  `;
+  return rows.length > 0;
+}
+
+export async function getMemberRole(songId: string, userAddress: string): Promise<MemberRole | null> {
+  const addr = normalizeAddress(userAddress);
+  const song = await getSongById(songId);
+  if (!song) return null;
+  if (normalizeAddress(song.creator) === addr) return 'owner';
+  const rows = await songSql`
+    SELECT role FROM members
+    WHERE song_id = ${songId} AND user_address = ${addr}
+    LIMIT 1;
+  `;
+  const role = rows[0]?.role;
+  if (role === 'owner' || role === 'editor' || role === 'viewer') return role;
+  return null;
+}
+
+export async function recordBlob(params: {
+  hash: string;
+  songId?: string | null;
+  r2Bucket?: string;
+  r2Key: string;
+  contentType?: string;
+  byteSize: number;
+  durationSec?: number | null;
+  sampleRate?: number | null;
+  channels?: number | null;
+  createdBy: string;
+}): Promise<BlobRecord> {
+  const hash = params.hash.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(hash)) throw new RequestError('Invalid BLAKE3 hash', 400);
+  const rows = await songSql`
+    INSERT INTO blobs (
+      hash, song_id, r2_bucket, r2_key, content_type, byte_size,
+      duration_sec, sample_rate, channels, created_by
+    )
+    VALUES (
+      ${hash}, ${params.songId ?? null}, ${params.r2Bucket ?? 'versions'}, ${params.r2Key},
+      ${params.contentType ?? 'application/octet-stream'}, ${params.byteSize},
+      ${params.durationSec ?? null}, ${params.sampleRate ?? null}, ${params.channels ?? null},
+      ${normalizeAddress(params.createdBy)}
+    )
+    ON CONFLICT (hash) DO UPDATE SET
+      song_id = COALESCE(blobs.song_id, EXCLUDED.song_id)
+    RETURNING *;
+  `;
+  return rows[0] as unknown as BlobRecord;
+}
+
+export async function getBlob(hash: string): Promise<BlobRecord | null> {
+  const clean = hash.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(clean)) return null;
+  const rows = await songSql`SELECT * FROM blobs WHERE hash = ${clean} LIMIT 1;`;
+  return (rows[0] as unknown as BlobRecord | undefined) ?? null;
+}
