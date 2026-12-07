@@ -5,17 +5,14 @@ import {
   VOCAL_CATEGORIES,
   STYLE_CATEGORIES,
   GENRE_TAGS,
-  PRODUCTION_TAGS,
-  STYLE_TAGS,
   MOOD_TAGS,
-  VOCAL_TAGS,
   PROMPT_TAGS,
   MAX_GENRE_TAGS,
   MAX_PRODUCTION_TAGS,
   MAX_MOOD_TAGS,
   MAX_VOCAL_TAGS,
-  type TagCategory,
-} from '../../options.js';
+  type Category,
+} from '../../options/catalog.js';
 
 export const GENRE_TAGS_LIBRARY = GENRE_CATEGORIES;
 export const PRODUCTION_TAGS_LIBRARY = PRODUCTION_CATEGORIES;
@@ -56,8 +53,8 @@ function matchFromList(raw: unknown, allowed: readonly string[], maxCount: numbe
  */
 function matchSegmentedCategories(
   raw: unknown,
-  categories: readonly TagCategory[],
-  maxTotal: number
+  categories: readonly Category[],
+  maxTotal: number,
 ): string[] {
   if (!Array.isArray(raw)) return [];
   const tagToCategory = new Map<string, { canonical: string; categoryId: string; maxPerCat: number }>();
@@ -103,42 +100,27 @@ function matchSegmentedCategories(
   return resolved;
 }
 
-/**
- * Normalizes agent-selected Genre & Sub-Genre tags (max 3 total across all 7 genre pillars).
- */
 export function normalizeGenres(tags: unknown): string[] {
   return matchFromList(tags, GENRE_TAGS, MAX_GENRE_TAGS);
 }
 
-/**
- * Normalizes agent-selected Production & Sound tags (at most 1 per category across Timbre, Production, Mix & Space, Era).
- */
 export function normalizeProduction(tags: unknown): string[] {
   return matchSegmentedCategories(tags, PRODUCTION_CATEGORIES, MAX_PRODUCTION_TAGS);
 }
 
-/**
- * Normalizes agent-selected Mood & Atmosphere tags (max 3 total across all 6 mood pillars).
- */
 export function normalizeMood(tags: unknown): string[] {
   return matchFromList(tags, MOOD_TAGS, MAX_MOOD_TAGS);
 }
 
-/**
- * Normalizes agent-selected Vocal Characteristics tags (at most 1 per category across Voice Type, Register & Range, Vocal Timbre, Vocal Delivery).
- */
 export function normalizeVocal(tags: unknown): string[] {
   return matchSegmentedCategories(tags, VOCAL_CATEGORIES, MAX_VOCAL_TAGS);
 }
 
-/**
- * Normalizes a combined style tags list against canonical PROMPT_TAGS.
- */
 export function normalizeStyleTags(tags: unknown): string[] {
   return matchFromList(tags, PROMPT_TAGS, MAX_GENRE_TAGS + MAX_PRODUCTION_TAGS);
 }
 
-function formatCategoryBlock(categories: readonly TagCategory[], ruleLabel: string): string {
+function formatCategoryBlock(categories: readonly Category[], ruleLabel: string): string {
   const lines: string[] = [ruleLabel];
   for (const cat of categories) {
     const tagList = cat.tags.map((t) => `"${t.id}" (${t.desc})`).join(', ');
@@ -177,9 +159,10 @@ export function getDisclosedCategoryBlock(
   const source = dimension === 'genre' ? GENRE_CATEGORIES : MOOD_CATEGORIES;
   const maxTags = dimension === 'genre' ? MAX_GENRE_TAGS : MAX_MOOD_TAGS;
   const label = dimension === 'genre' ? 'GENRES & SUB-GENRES' : 'MOOD & ATMOSPHERE';
-  const requested = Array.isArray(pillarIds) && pillarIds.length > 0
-    ? new Set(pillarIds.map((id) => id.trim().toLowerCase()))
-    : null;
+  const requested =
+    Array.isArray(pillarIds) && pillarIds.length > 0
+      ? new Set(pillarIds.map((id) => id.trim().toLowerCase()))
+      : null;
   const matched = requested ? source.filter((c) => requested.has(c.id.toLowerCase())) : source;
   const categories = matched.length > 0 ? matched : source;
   return formatCategoryBlock(
@@ -187,34 +170,3 @@ export function getDisclosedCategoryBlock(
     `${label} (select 1 to ${maxTags} exact tags total across these disclosed pillars):`,
   );
 }
-
-/**
- * Structured, segmented ACE-Step XL 1.5 Tag Library context for the Songwriter Agent.
- * Includes descriptions for each section and tag so the agent selects each dimension independently.
- */
-export function getStylesLibraryContext(): string {
-  return [
-    '=== STUDIO ACE-STEP XL 1.5 CONDITIONING TAG LIBRARIES ===',
-    formatCategoryBlock(
-      GENRE_CATEGORIES,
-      `1. GENRES & SUB-GENRES (select 1 to ${MAX_GENRE_TAGS} tags total across all genre pillars):`
-    ),
-    '',
-    formatCategoryBlock(
-      PRODUCTION_CATEGORIES,
-      '2. PRODUCTION & SOUND (segmented into 4 independent sections — select up to 1 tag per section: Timbre, Production, Mix & Space, Era):'
-    ),
-    '',
-    formatCategoryBlock(
-      MOOD_CATEGORIES,
-      `3. MOOD & ATMOSPHERE (select 1 to ${MAX_MOOD_TAGS} tags total across all mood pillars):`
-    ),
-    '',
-    formatCategoryBlock(
-      VOCAL_CATEGORIES,
-      '4. VOCAL CHARACTERISTICS (segmented into 4 independent sections — when instrumental=false, select up to 1 tag per section: Voice Type, Register & Range, Vocal Timbre, Vocal Delivery):'
-    ),
-  ].join('\n');
-}
-
-export { STYLE_TAGS };

@@ -1,26 +1,28 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { PassThrough } from 'node:stream';
 import { z } from 'zod';
-import { deferPayment, finalizePayment, PRICING, requireSessionPayment } from '../../broker/payment.js';
-import { getSongById, isPublicInMode } from '../../databases/songs.js';
-import { readSong } from '../../databases/users.js';
+import { deferPayment, finalizePayment, requireSessionPayment } from '../../broker/payment.js';
+import { PRICING } from '../../broker/pricing.js';
+import { openNdjson } from '../../broker/stream.js';
+import { readSong } from '../../databases/guard.js';
+import { isPublicInMode } from '../../databases/market.js';
+import { getSongById } from '../../databases/songs.js';
+import { STRUDEL_ARCHETYPES_LIBRARY } from './archetypes.js';
+import { DRUMS_LIBRARY, getDrumsLibraryContext } from './drums.js';
+import { resolveComposerGraph, type ComposeStrudelParams } from './graph.js';
 import {
-  DRUMS_LIBRARY,
   HARMONY_LIBRARY,
-  STRUDEL_ARCHETYPES_LIBRARY,
+  computeStrudelTheoryReference,
+  getHarmonyLibraryContext,
+  type HarmonyTargetMode,
+} from './harmony.js';
+import { resolveSongStrudelMetadata, runStrudelAgentStream } from './service.js';
+import {
   SYNTHS_LIBRARY,
   cleanGeneratedStrudelCode,
-  computeStrudelTheoryReference,
-  getDrumsLibraryContext,
-  getHarmonyLibraryContext,
   getSynthsLibraryContext,
-  resolveComposerGraph,
-  resolveSongStrudelMetadata,
-  runStrudelAgentStream,
   validateGeneratedStrudelPattern,
-  type HarmonyTargetMode,
   type SynthTargetRole,
-} from './service.js';
+} from './synths.js';
 
 export const strudelComposeSchema = z.object({
   songId: z.string().optional(),
@@ -57,7 +59,26 @@ export const strudelComposeSchema = z.object({
   stream: z.boolean().optional(),
 });
 
-type StrudelComposeInput = z.infer<typeof strudelComposeSchema>;
+type Input = z.infer<typeof strudelComposeSchema>;
+
+function buildComposeParams(p: Input): ComposeStrudelParams {
+  const resolvedContext = (p.songContext || p.musicalContext || p.musical_context || '').trim();
+  return {
+    songId: p.songId,
+    prompt: p.prompt.trim(),
+    currentCode: p.currentCode,
+    bpm: p.bpm,
+    keyScale: p.keyScale,
+    stylePrompt: p.stylePrompt,
+    timeSignature: p.timeSignature,
+    selectedTrack: p.selectedTrack,
+    selection: p.selection,
+    playhead: p.playhead,
+    stems: p.stems,
+    tracks: p.tracks,
+    musicalContext: resolvedContext || undefined,
+  };
+}
 
 async function validateComposeBody(request: FastifyRequest, reply: FastifyReply) {
   const parsed = strudelComposeSchema.safeParse(request.body);
@@ -66,7 +87,7 @@ async function validateComposeBody(request: FastifyRequest, reply: FastifyReply)
       error: parsed.error.issues[0]?.message || 'Invalid compose request',
     });
   }
-  (request as FastifyRequest & { composeInput?: StrudelComposeInput }).composeInput = parsed.data;
+  (request as FastifyRequest & { composeInput?: Input }).composeInput = parsed.data;
 }
 
 export async function strudelRouter(fastify: FastifyInstance) {
@@ -81,24 +102,9 @@ export async function strudelRouter(fastify: FastifyInstance) {
     async (request, reply) => {
       try {
         const p =
-          (request as FastifyRequest & { composeInput?: StrudelComposeInput }).composeInput ??
+          (request as FastifyRequest & { composeInput?: Input }).composeInput ??
           strudelComposeSchema.parse(request.body);
-        const resolvedContext = (p.songContext || p.musicalContext || p.musical_context || '').trim();
-        const composeParams = {
-          songId: p.songId,
-          prompt: p.prompt.trim(),
-          currentCode: p.currentCode,
-          bpm: p.bpm,
-          keyScale: p.keyScale,
-          stylePrompt: p.stylePrompt,
-          timeSignature: p.timeSignature,
-          selectedTrack: p.selectedTrack,
-          selection: p.selection,
-          playhead: p.playhead,
-          stems: p.stems,
-          tracks: p.tracks,
-          musicalContext: resolvedContext || undefined,
-        };
+        const composeParams = buildComposeParams(p);
 
         const wantsStream =
           p.stream === true ||
@@ -108,12 +114,11 @@ export async function strudelRouter(fastify: FastifyInstance) {
 
         if (wantsStream) {
           deferPayment(request);
-          const stream = new PassThrough();
-          const writeEvent = (event: Record<string, unknown>) => {
-            if (!stream.destroyed) {
-              stream.write(`${JSON.stringify(event)}\n`);
-            }
-          };
+          const ndjson = openNdjson(reply, {
+            onFinishError: (err) => {
+              request.log.warn(err, '[StrudelRouter] Background payment finalization failed');
+            },
+          });
 
           void (async () => {
             let ok = false;
@@ -122,33 +127,26 @@ export async function strudelRouter(fastify: FastifyInstance) {
               await runStrudelAgentStream({
                 request: composeParams,
                 emit: (event) => {
-                  writeEvent(event as unknown as Record<string, unknown>);
+                  ndjson.send(event as unknown as Record<string, unknown>);
                 },
               });
               ok = true;
             } catch (err: any) {
               request.log.error(err, '[StrudelRouter] Agent stream failed');
               errorMessage = err?.message || 'Algorithmic Composer agent failed';
-              writeEvent({ type: 'error', message: errorMessage });
+              ndjson.send({ type: 'error', message: errorMessage });
             } finally {
-              if (!stream.destroyed) {
-                stream.end();
-              }
-              void finalizePayment(
-                request,
-                ok,
-                errorMessage ? { reason: errorMessage } : undefined,
-              ).catch((err) => {
-                request.log.warn(err, '[StrudelRouter] Background payment finalization failed');
+              ndjson.close(async () => {
+                await finalizePayment(
+                  request,
+                  ok,
+                  errorMessage ? { reason: errorMessage } : undefined,
+                );
               });
             }
           })();
 
-          return reply
-            .header('Content-Type', 'application/x-ndjson; charset=utf-8')
-            .header('Cache-Control', 'no-cache')
-            .header('X-Accel-Buffering', 'no')
-            .send(stream);
+          return reply.send(ndjson.stream);
         }
 
         const result = await runStrudelAgentStream({
@@ -235,29 +233,11 @@ export async function strudelRouter(fastify: FastifyInstance) {
           await readSong(request, p.songId);
         }
       }
-      const resolvedContext = (p.songContext || p.musicalContext || p.musical_context || '').trim();
       const windowStart = p.selection?.start ?? p.playhead ?? 0;
       const windowEnd =
         p.selection?.end && p.selection.end > windowStart ? p.selection.end : windowStart + 8;
       const songMeta = await resolveSongStrudelMetadata(p.songId, windowStart, windowEnd);
-      const graph = resolveComposerGraph(
-        {
-          songId: p.songId,
-          prompt: p.prompt.trim(),
-          currentCode: p.currentCode,
-          bpm: p.bpm,
-          keyScale: p.keyScale,
-          stylePrompt: p.stylePrompt,
-          timeSignature: p.timeSignature,
-          selectedTrack: p.selectedTrack,
-          selection: p.selection,
-          playhead: p.playhead,
-          stems: p.stems,
-          tracks: p.tracks,
-          musicalContext: resolvedContext || undefined,
-        },
-        songMeta
-      );
+      const graph = resolveComposerGraph(buildComposeParams(p), songMeta);
       return reply.send(graph);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 400).send({

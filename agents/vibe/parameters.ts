@@ -3,7 +3,7 @@ import {
   SCALE_MODES,
   TIME_SIGNATURES,
   DURATION_PRESETS,
-} from '../../options.js';
+} from '../../options/catalog.js';
 
 export { ROOT_NOTES, SCALE_MODES, TIME_SIGNATURES, DURATION_PRESETS };
 
@@ -80,8 +80,7 @@ export function normalizeTimeSignature(raw: unknown): '2' | '3' | '4' | '6' | un
 export function normalizeDuration(raw: unknown): number | undefined {
   const num = typeof raw === 'number' ? raw : Number(raw);
   if (!Number.isFinite(num)) return undefined;
-  const clamped = Math.max(15, Math.min(300, Math.round(num / 5) * 5));
-  return clamped;
+  return Math.max(15, Math.min(300, Math.round(num / 5) * 5));
 }
 
 export function normalizeLanguage(raw: unknown): string {
@@ -90,15 +89,12 @@ export function normalizeLanguage(raw: unknown): string {
   return (SUPPORTED_LANGUAGES as readonly string[]).includes(code) ? code : 'en';
 }
 
-/**
- * Compact, token-efficient summary of the Global Parameters library for on-demand agent context.
- */
 export function getParametersLibraryContext(): string {
   return [
     'Studio Global Parameters Library:',
     `- bpm: integer ${PARAMETERS_LIBRARY.bpm.min}-${PARAMETERS_LIBRARY.bpm.max}`,
     `- timeSignature: meter numerator in ["4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), "2" (2/4 March)]`,
-    `- keyScale: "${'<Root> <scale>'}" where Root in [${ROOT_NOTES.join(', ')}] and scale in [${SCALE_MODES.map((s) => s.id).join(', ')}]`,
+    `- keyScale: "<Root> <scale>" where Root in [${ROOT_NOTES.join(', ')}] and scale in [${SCALE_MODES.map((s) => s.id).join(', ')}]`,
     `- audioDuration: integer seconds in [${DURATION_PRESETS.map((d) => d.val).join(', ')}] (or 15-300 step 5)`,
     `- vocalLanguage: 2-letter ISO code in [${SUPPORTED_LANGUAGES.join(', ')}]`,
     `- instrumental: boolean (true only if user asks for instrumental/beat without vocals)`,

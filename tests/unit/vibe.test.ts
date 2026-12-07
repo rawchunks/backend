@@ -3,7 +3,7 @@ import fastify from 'fastify';
 
 const mockDeferPayment = vi.hoisted(() => vi.fn());
 const mockFinalizePayment = vi.hoisted(() => vi.fn());
-const mockRequireSessionPayment = vi.hoisted(() => vi.fn(() => async () => {}));
+const mockRequireSessionPayment = vi.hoisted(() => vi.fn((..._args: any[]) => async () => {}));
 
 vi.mock('../../broker/payment.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../broker/payment.js')>();
@@ -20,14 +20,14 @@ import {
   MOOD_CATEGORIES,
   PRODUCTION_CATEGORIES,
   VOCAL_CATEGORIES,
-} from '../../options.js';
+} from '../../options/catalog.js';
 import {
   getStylePillarsIndex,
   getDisclosedCategoryBlock,
 } from '../../agents/vibe/styles.js';
 import {
   runVibeAgentStream,
-  type VibeStreamEvent,
+  type Event,
 } from '../../agents/vibe/service.js';
 import { vibeRouter } from '../../agents/vibe/router.js';
 
@@ -220,14 +220,14 @@ describe('Vibe Instant DAG Progressive-Discovery Agent', () => {
       ]);
     });
 
-    const events: VibeStreamEvent[] = [];
+    const events: Event[] = [];
     await runVibeAgentStream({
       userPrompt: 'midnight synth chase across the harbor',
       emit: (e) => events.push(e),
     });
 
     const fields = Object.fromEntries(
-      events.filter((e): e is Extract<VibeStreamEvent, { type: 'field' }> => e.type === 'field')
+      events.filter((e): e is Extract<Event, { type: 'field' }> => e.type === 'field')
         .map((e) => [e.field, e.value]),
     );
 
@@ -246,7 +246,7 @@ describe('Vibe Instant DAG Progressive-Discovery Agent', () => {
     expect(fields.tags).toEqual(Array.from(new Set([...fields.genres, ...fields.production, ...fields.mood])));
 
     const lyricsText = events
-      .filter((e): e is Extract<VibeStreamEvent, { type: 'lyrics_delta' }> => e.type === 'lyrics_delta')
+      .filter((e): e is Extract<Event, { type: 'lyrics_delta' }> => e.type === 'lyrics_delta')
       .map((e) => e.delta)
       .join('');
     expect(lyricsText).toContain('[Verse 1]');
@@ -313,7 +313,7 @@ describe('Vibe Instant DAG Progressive-Discovery Agent', () => {
       throw new Error('Unexpected lyrics request for instrumental track');
     });
 
-    const events: VibeStreamEvent[] = [];
+    const events: Event[] = [];
     await runVibeAgentStream({
       userPrompt: 'instrumental ambient tape study beat',
       emit: (e) => events.push(e),

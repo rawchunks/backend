@@ -1,38 +1,9 @@
-import { extractBracketTags, readStoredAlignment } from '../../scribe/service.js';
+import { extractBracketTags } from '../../scribe/parse.js';
+import { readStoredAlignment } from '../../scribe/store.js';
+import { streamToolTurn, type ToolCall } from '../llm.js';
+import { getArchetypeContext, matchStrudelArchetype, type ArchetypeId } from './archetypes.js';
+import { getDrumsLibraryContext } from './drums.js';
 import {
-  DRUMS_LIBRARY,
-  DRUM_TOKEN_CATEGORIES,
-  EUCLIDEAN_DRUM_CELLS,
-  getDrumsLibraryContext,
-} from './drums.js';
-import {
-  HARMONY_LIBRARY,
-  computeStrudelTheoryReference,
-  getHarmonyLibraryContext,
-  type HarmonyTargetMode,
-  type StrudelTheoryReference,
-} from './harmony.js';
-import {
-  SYNTHS_LIBRARY,
-  SUPPORTED_METHODS,
-  SUPPORTED_OSCILLATORS,
-  UNSUPPORTED_METHODS,
-  cleanGeneratedStrudelCode,
-  getSynthsLibraryContext,
-  validateGeneratedStrudelPattern,
-  type SynthTargetRole,
-} from './synths.js';
-import {
-  STRUDEL_ARCHETYPES_LIBRARY,
-  getArchetypeContext,
-  matchStrudelArchetype,
-  type ArchetypeId,
-  type StrudelArchetype,
-} from './archetypes.js';
-import {
-  buildStrudelComposerMessages,
-  classifyReferenceRoleEdge,
-  classifySectionEnergyNode,
   resolveComposerGraph,
   type ComposeStrudelParams,
   type ComposerGraphResolution,
@@ -41,11 +12,21 @@ import {
   type SongStrudelMetadata,
   type StrudelLayerType,
 } from './graph.js';
+import {
+  computeStrudelTheoryReference,
+  getHarmonyLibraryContext,
+  type HarmonyTargetMode,
+} from './harmony.js';
+import {
+  cleanGeneratedStrudelCode,
+  getSynthsLibraryContext,
+  validateGeneratedStrudelPattern,
+  type SynthTargetRole,
+} from './synths.js';
 
 export const ALGORITHMIC_COMPOSER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
-export const NEBIUS_API_URL = 'https://api.studio.nebius.com/v1/chat/completions';
 
-export type StrudelStreamEvent =
+export type Event =
   | { type: 'status'; step: string }
   | {
       type: 'graph';
@@ -62,14 +43,6 @@ export type StrudelStreamEvent =
   | { type: 'code'; code: string }
   | { type: 'done'; code: string; reasoning?: string }
   | { type: 'error'; message: string };
-
-function getNebiusApiKey(): string {
-  const key = process.env.NEBIUS_API_KEY;
-  if (!key) {
-    throw Object.assign(new Error('NEBIUS_API_KEY is not configured'), { statusCode: 500 });
-  }
-  return key;
-}
 
 export const STRUDEL_AGENT_TOOLS = [
   {
@@ -168,12 +141,6 @@ export const STRUDEL_AGENT_TOOLS = [
   },
 ];
 
-interface StreamToolCall {
-  id: string;
-  name: string;
-  arguments: string;
-}
-
 /**
  * Resolves song-level metadata (BPM, Key/Scale, Time Signature, Style, Active Section, Active Lyrics)
  * from the database for the current timeline window.
@@ -196,7 +163,7 @@ export async function resolveSongStrudelMetadata(
       import('../../databases/takes.js'),
       import('../../databases/commits.js'),
       import('../../databases/stems.js'),
-      import('../../editing/service.js'),
+      import('../../editing/lineage.js'),
     ]);
 
     const [song, takes, commits, stems] = await Promise.all([
@@ -289,115 +256,6 @@ function getActiveToolsForGraph(
 }
 
 /**
- * Streams a single ReAct tool-calling turn from nvidia/Nemotron-3-Ultra-550b-a55b
- * with thinking disabled for near-zero latency.
- */
-async function streamNebiusStrudelTurn(
-  messages: any[],
-  tools: typeof STRUDEL_AGENT_TOOLS,
-  toolChoice: 'auto' | 'required',
-  onToolCallReady: (call: StreamToolCall) => Promise<void> | void,
-  signal?: AbortSignal
-): Promise<{ calls: StreamToolCall[]; textContent: string }> {
-  const apiKey = getNebiusApiKey();
-  const response = await fetch(NEBIUS_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: ALGORITHMIC_COMPOSER_MODEL,
-      messages,
-      tools,
-      tool_choice: toolChoice,
-      temperature: 0.4,
-      max_tokens: 900,
-      stream: true,
-      chat_template_kwargs: { enable_thinking: false },
-    }),
-    signal,
-  });
-
-  if (!response.ok || !response.body) {
-    const errText = await response.text().catch(() => '');
-    throw Object.assign(
-      new Error(`Nemotron Strudel composer turn failed (${response.status}): ${errText}`),
-      { statusCode: 502 }
-    );
-  }
-
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let textContent = '';
-
-  const toolCallsByIndex = new Map<number, StreamToolCall>();
-  const emittedIndices = new Set<number>();
-
-  const flushCompletedUpTo = async (maxExclusiveIndex: number) => {
-    for (const [idx, call] of toolCallsByIndex.entries()) {
-      if (idx < maxExclusiveIndex && !emittedIndices.has(idx) && call.name) {
-        emittedIndices.add(idx);
-        await onToolCallReady(call);
-      }
-    }
-  };
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop() || '';
-
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-
-      let parsed: any;
-      try {
-        parsed = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-
-      const delta = parsed?.choices?.[0]?.delta;
-      if (typeof delta?.content === 'string' && delta.content.length > 0) {
-        textContent += delta.content;
-      }
-
-      const deltaToolCalls = delta?.tool_calls;
-      if (Array.isArray(deltaToolCalls)) {
-        for (const tc of deltaToolCalls) {
-          const idx = typeof tc.index === 'number' ? tc.index : 0;
-          if (idx > 0) {
-            await flushCompletedUpTo(idx);
-          }
-          const existing = toolCallsByIndex.get(idx) || {
-            id: tc.id || `call_${idx}`,
-            name: '',
-            arguments: '',
-          };
-          if (tc.id) existing.id = tc.id;
-          if (tc.function?.name) existing.name += tc.function.name;
-          if (tc.function?.arguments) existing.arguments += tc.function.arguments;
-          toolCallsByIndex.set(idx, existing);
-        }
-      }
-    }
-  }
-
-  await flushCompletedUpTo(Number.MAX_SAFE_INTEGER);
-  return {
-    calls: Array.from(toolCallsByIndex.values()),
-    textContent: textContent.trim(),
-  };
-}
-
-/**
  * Orchestrates the Algorithmic Composer (/strudel) workflow using a Directed-Graph + ReAct architecture:
  * 1. Resolves song & timeline metadata (key, tempo, active section, aligned lyrics).
  * 2. Traverses the Composer Directed Graph in <1ms to pre-mount ONLY the required library slices (~60% token savings).
@@ -405,7 +263,7 @@ async function streamNebiusStrudelTurn(
  */
 export async function runStrudelAgentStream(params: {
   request: ComposeStrudelParams;
-  emit: (event: StrudelStreamEvent) => void;
+  emit: (event: Event) => void;
   signal?: AbortSignal;
 }): Promise<{ code: string; reasoning: string; graph: ComposerGraphResolution }> {
   const { request, emit, signal } = params;
@@ -440,7 +298,7 @@ export async function runStrudelAgentStream(params: {
   let committedReasoning = '';
   let lastValidationError = '';
 
-  const handleReActTool = (call: StreamToolCall): string => {
+  const handleReActTool = (call: ToolCall): string => {
     let args: Record<string, any> = {};
     try {
       args = call.arguments ? JSON.parse(call.arguments) : {};
@@ -518,13 +376,17 @@ export async function runStrudelAgentStream(params: {
   // Turn 1 typically calls set_strudel_pattern directly (since the Directed Graph pre-mounted the required slices).
   // If Turn 1 calls an unmounted read_*_library tool or hits an AST validation error inside set_strudel_pattern, Turn 2/3 completes it.
   for (let turn = 0; turn < 3; turn++) {
-    const toolOutputs: { call: StreamToolCall; output: string }[] = [];
+    const toolOutputs: { call: ToolCall; output: string }[] = [];
     const activeTools = getActiveToolsForGraph(Array.from(activeMountedLibraries));
-    const { calls, textContent } = await streamNebiusStrudelTurn(
+    const { calls, textContent } = await streamToolTurn({
+      model: ALGORITHMIC_COMPOSER_MODEL,
       messages,
-      activeTools,
-      'required',
-      async (call) => {
+      tools: activeTools,
+      toolChoice: 'required',
+      temperature: 0.4,
+      maxTokens: 900,
+      errorPrefix: 'Nemotron Strudel composer turn',
+      onToolCallReady: async (call) => {
         if (call.name === 'read_drums_library') activeMountedLibraries.add('drums');
         if (call.name === 'read_harmony_library') activeMountedLibraries.add('harmony');
         if (call.name === 'read_synths_library') activeMountedLibraries.add('synths');
@@ -532,8 +394,8 @@ export async function runStrudelAgentStream(params: {
         const output = handleReActTool(call);
         toolOutputs.push({ call, output });
       },
-      signal
-    );
+      signal,
+    });
 
     if (committedCode) {
       break;
@@ -599,49 +461,3 @@ export async function runStrudelAgentStream(params: {
     graph,
   };
 }
-
-/**
- * Generates a validated Strudel pattern using the Directed-Graph + ReAct Algorithmic Composer.
- */
-export async function generateStrudelPattern(params: ComposeStrudelParams): Promise<string> {
-  const result = await runStrudelAgentStream({
-    request: params,
-    emit: () => {},
-  });
-  return result.code;
-}
-
-export {
-  DRUMS_LIBRARY,
-  DRUM_TOKEN_CATEGORIES,
-  EUCLIDEAN_DRUM_CELLS,
-   getDrumsLibraryContext,
-  HARMONY_LIBRARY,
-  computeStrudelTheoryReference,
-  getHarmonyLibraryContext,
-  SYNTHS_LIBRARY,
-  SUPPORTED_METHODS,
-  SUPPORTED_OSCILLATORS,
-  UNSUPPORTED_METHODS,
-  cleanGeneratedStrudelCode,
-  getSynthsLibraryContext,
-  validateGeneratedStrudelPattern,
-  STRUDEL_ARCHETYPES_LIBRARY,
-  getArchetypeContext,
-  matchStrudelArchetype,
-  buildStrudelComposerMessages,
-  classifyReferenceRoleEdge,
-  classifySectionEnergyNode,
-  resolveComposerGraph,
-  type ComposeStrudelParams,
-  type ComposerGraphResolution,
-  type HarmonyTargetMode,
-  type ReferenceRoleEdge,
-  type SectionEnergyNode,
-  type SongStrudelMetadata,
-  type StrudelArchetype,
-  type StrudelLayerType,
-  type StrudelTheoryReference,
-  type SynthTargetRole,
-  type ArchetypeId,
-};
