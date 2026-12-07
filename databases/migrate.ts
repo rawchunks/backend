@@ -301,52 +301,67 @@ async function migrateCatalog(): Promise<void> {
     ON CONFLICT (slug) DO NOTHING;
   `;
 
-  const existingSongs = await songSql`
-    SELECT id, tags, genres, production, mood, vocal FROM songs;
+  await songSql`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+    );
   `;
-  for (const row of existingSongs) {
-    const rawTags = Array.isArray(row.tags) ? row.tags : [];
-    const rawGenres = Array.isArray(row.genres) ? row.genres : [];
-    const rawProduction = Array.isArray(row.production) ? row.production : [];
-    const rawMood = Array.isArray(row.mood) ? row.mood : [];
-    const rawVocal = Array.isArray(row.vocal) ? row.vocal : [];
-    const partitioned = partitionSongTags({
-      genres: rawGenres,
-      production: rawProduction,
-      mood: rawMood,
-      vocal: rawVocal,
-      tags: rawTags,
-    });
-    const nextTagsJson = JSON.stringify(partitioned.genres);
-    const nextGenresJson = JSON.stringify(partitioned.genres);
-    const nextProductionJson = JSON.stringify(partitioned.production);
-    const nextMoodJson = JSON.stringify(partitioned.mood);
-    const nextVocalJson = JSON.stringify(partitioned.vocal);
-    if (
-      JSON.stringify(rawTags) !== nextTagsJson ||
-      JSON.stringify(rawGenres) !== nextGenresJson ||
-      JSON.stringify(rawProduction) !== nextProductionJson ||
-      JSON.stringify(rawMood) !== nextMoodJson ||
-      JSON.stringify(rawVocal) !== nextVocalJson
-    ) {
-      await songSql`
-        UPDATE songs
-        SET
-          tags = ${nextTagsJson}::jsonb,
-          genres = ${nextGenresJson}::jsonb,
-          production = ${nextProductionJson}::jsonb,
-          mood = ${nextMoodJson}::jsonb,
-          vocal = ${nextVocalJson}::jsonb
-        WHERE id = ${row.id};
-      `;
-    }
-  }
 
-  const existingCovers = await songSql`SELECT slug FROM genre_covers;`;
-  for (const cover of existingCovers) {
-    if (typeof cover.slug === 'string' && NON_GENRE_SLUGS.has(cover.slug)) {
-      await songSql`DELETE FROM genre_covers WHERE slug = ${cover.slug};`;
+  const tagMigrationDone = await songSql`
+    SELECT id FROM schema_migrations WHERE id = '2026_05_partition_song_tags' LIMIT 1;
+  `;
+  if (tagMigrationDone.length === 0) {
+    const existingSongs = await songSql`
+      SELECT id, tags, genres, production, mood, vocal FROM songs;
+    `;
+    for (const row of existingSongs) {
+      const rawTags = Array.isArray(row.tags) ? row.tags : [];
+      const rawGenres = Array.isArray(row.genres) ? row.genres : [];
+      const rawProduction = Array.isArray(row.production) ? row.production : [];
+      const rawMood = Array.isArray(row.mood) ? row.mood : [];
+      const rawVocal = Array.isArray(row.vocal) ? row.vocal : [];
+      const partitioned = partitionSongTags({
+        genres: rawGenres,
+        production: rawProduction,
+        mood: rawMood,
+        vocal: rawVocal,
+        tags: rawTags,
+      });
+      const nextTagsJson = JSON.stringify(partitioned.genres);
+      const nextGenresJson = JSON.stringify(partitioned.genres);
+      const nextProductionJson = JSON.stringify(partitioned.production);
+      const nextMoodJson = JSON.stringify(partitioned.mood);
+      const nextVocalJson = JSON.stringify(partitioned.vocal);
+      if (
+        JSON.stringify(rawTags) !== nextTagsJson ||
+        JSON.stringify(rawGenres) !== nextGenresJson ||
+        JSON.stringify(rawProduction) !== nextProductionJson ||
+        JSON.stringify(rawMood) !== nextMoodJson ||
+        JSON.stringify(rawVocal) !== nextVocalJson
+      ) {
+        await songSql`
+          UPDATE songs
+          SET
+            tags = ${nextTagsJson}::jsonb,
+            genres = ${nextGenresJson}::jsonb,
+            production = ${nextProductionJson}::jsonb,
+            mood = ${nextMoodJson}::jsonb,
+            vocal = ${nextVocalJson}::jsonb
+          WHERE id = ${row.id};
+        `;
+      }
     }
+
+    const nonGenreSlugs = Array.from(NON_GENRE_SLUGS);
+    if (nonGenreSlugs.length > 0) {
+      await songSql`DELETE FROM genre_covers WHERE slug = ANY(${nonGenreSlugs});`;
+    }
+
+    await songSql`
+      INSERT INTO schema_migrations (id) VALUES ('2026_05_partition_song_tags')
+      ON CONFLICT (id) DO NOTHING;
+    `;
   }
 }
 
@@ -575,11 +590,108 @@ async function migrateStudio(): Promise<void> {
   console.log('✓ Song database schema verified (songs, stems, takes, commits, voices, checks).');
 }
 
+export async function ensureDagSchema(): Promise<void> {
+  await songSql`
+    CREATE TABLE IF NOT EXISTS blobs (
+      hash TEXT PRIMARY KEY,
+      song_id TEXT REFERENCES public.songs(id) ON DELETE SET NULL,
+      r2_bucket TEXT DEFAULT 'versions' NOT NULL,
+      r2_key TEXT NOT NULL,
+      content_type TEXT DEFAULT 'application/octet-stream' NOT NULL,
+      byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+      duration_sec REAL,
+      sample_rate INTEGER,
+      channels INTEGER,
+      created_by TEXT NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT blobs_hash_check CHECK (hash ~ '^[a-f0-9]{64}$')
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS blobs_song_idx ON blobs (song_id);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS snapshots (
+      id TEXT PRIMARY KEY,
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      branch_id TEXT,
+      parent_id TEXT,
+      merge_parent_id TEXT,
+      author TEXT NOT NULL,
+      provenance TEXT DEFAULT 'human' NOT NULL CHECK (provenance IN ('human', 'copilot', 'gpu', 'merge', 'revert')),
+      message TEXT NOT NULL,
+      merkle_root TEXT NOT NULL CHECK (merkle_root ~ '^[a-f0-9]{64}$'),
+      loro_frontier JSONB DEFAULT '[]'::jsonb NOT NULL,
+      loro_snapshot_b64 TEXT,
+      state JSONB NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS snapshots_song_created_idx ON snapshots (song_id, created_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS snapshots_branch_created_idx ON snapshots (branch_id, created_at DESC);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS branches (
+      id TEXT PRIMARY KEY,
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      head_snapshot_id TEXT,
+      base_snapshot_id TEXT,
+      is_default BOOLEAN DEFAULT FALSE NOT NULL,
+      is_active BOOLEAN DEFAULT FALSE NOT NULL,
+      is_preview BOOLEAN DEFAULT FALSE NOT NULL,
+      created_by TEXT NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT branches_song_name_unique UNIQUE (song_id, name)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS branches_song_idx ON branches (song_id);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS lanes (
+      id TEXT PRIMARY KEY,
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      branch_id TEXT REFERENCES branches(id) ON DELETE CASCADE,
+      track_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      kind TEXT DEFAULT 'audio' NOT NULL CHECK (kind IN ('audio', 'stem', 'midi', 'synth', 'drums', 'sampler', 'pattern', 'bus')),
+      position INTEGER DEFAULT 0 NOT NULL,
+      blob_hash TEXT REFERENCES blobs(hash) ON DELETE SET NULL,
+      audio_url TEXT,
+      is_active BOOLEAN DEFAULT TRUE NOT NULL,
+      is_muted BOOLEAN DEFAULT FALSE NOT NULL,
+      is_solo BOOLEAN DEFAULT FALSE NOT NULL,
+      volume REAL DEFAULT 1.0 NOT NULL CHECK (volume >= 0 AND volume < 'Infinity'::real),
+      pan REAL DEFAULT 0.0 NOT NULL CHECK (pan BETWEEN -1 AND 1),
+      config JSONB DEFAULT '{}'::jsonb NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT lanes_song_branch_track_unique UNIQUE (song_id, branch_id, track_id)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS lanes_song_branch_idx ON lanes (song_id, branch_id, position);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS members (
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      user_address TEXT NOT NULL,
+      role TEXT DEFAULT 'viewer' NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+      invited_by TEXT,
+      joined_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      PRIMARY KEY (song_id, user_address)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS members_user_idx ON members (user_address);`;
+  console.log('✓ DAG schema verified (blobs, snapshots, branches, lanes, members).');
+}
+
 export async function runMigrations() {
   console.log('--- Initializing Neon Databases ---');
   await migrateUsers();
   await migrateCatalog();
   await migrateStudio();
+  await ensureDagSchema();
   console.log('--- All Neon Databases successfully migrated ---');
 }
 
