@@ -283,3 +283,85 @@ export async function checkChunks(
   }
   return { existing, missing };
 }
+
+export async function getChunk(
+  hash: string,
+  bucket: R2Bucket = DEFAULT_CHUNK_BUCKET,
+): Promise<{ buffer: Buffer; contentType: string; hash: string; etag: string } | null> {
+  const clean = normalizeBlake3Hex(hash);
+  const cached = getCachedChunk(bucket, clean);
+  if (cached) return cached;
+  const key = chunkKey(clean);
+  try {
+    const fetched = await getR2Object(bucket, key);
+    const actualHash = blake3Hex(fetched.buffer);
+    if (actualHash !== clean) {
+      throw Object.assign(new Error(`Corrupted chunk detected on read: expected ${clean}, got ${actualHash}`), { statusCode: 502 });
+    }
+    const entry: CachedChunk = {
+      buffer: fetched.buffer,
+      contentType: fetched.contentType || 'application/octet-stream',
+      hash: clean,
+      etag: formatChunkEtag(clean),
+    };
+    setCachedChunk(bucket, entry);
+    return entry;
+  } catch (err: any) {
+    if (typeof err?.message === 'string' && /404|Not Found/i.test(err.message)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function serveChunk(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  rawHash: string,
+  bucket: R2Bucket = DEFAULT_CHUNK_BUCKET,
+): Promise<FastifyReply> {
+  const hash = normalizeBlake3Hex(rawHash);
+  const etag = formatChunkEtag(hash);
+  const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : undefined;
+
+  if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+    const meta = await headChunk(hash, bucket);
+    if (!meta) return reply.status(404).send({ error: 'Chunk not found' });
+    reply.header('ETag', etag);
+    reply.header('Accept-Ranges', 'bytes');
+    reply.header('Cache-Control', IMMUTABLE_CACHE_CONTROL);
+    return reply.status(304).send();
+  }
+
+  const chunk = await getChunk(hash, bucket);
+  if (!chunk) {
+    return reply.status(404).send({ error: 'Chunk not found' });
+  }
+
+  const total = chunk.buffer.byteLength;
+  reply.header('Accept-Ranges', 'bytes');
+  reply.header('Cache-Control', IMMUTABLE_CACHE_CONTROL);
+  reply.header('Content-Type', chunk.contentType);
+  reply.header('ETag', etag);
+
+  const ifRange = typeof request.headers['if-range'] === 'string' ? request.headers['if-range'].trim() : undefined;
+  const allowRange = !ifRange || etagMatches(ifRange, etag);
+  const rangeHeader = allowRange && typeof request.headers.range === 'string' ? request.headers.range : undefined;
+
+  if (rangeHeader) {
+    const parsed = parseByteRange(rangeHeader, total);
+    if (parsed === 'unsatisfiable') {
+      reply.header('Content-Range', `bytes */${total}`);
+      return reply.status(416).send();
+    }
+    if (parsed) {
+      const slice = chunk.buffer.subarray(parsed.start, parsed.end + 1);
+      reply.header('Content-Range', `bytes ${parsed.start}-${parsed.end}/${total}`);
+      reply.header('Content-Length', slice.byteLength);
+      return reply.status(206).send(slice);
+    }
+  }
+
+  reply.header('Content-Length', total);
+  return reply.status(200).send(chunk.buffer);
+}
