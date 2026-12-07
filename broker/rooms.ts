@@ -1,17 +1,24 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
-import type { Duplex } from 'node:stream';
+import { PassThrough, type Duplex } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
+import { readSignedSessionToken, type Payload } from '../auth/token.js';
 import { readUser } from '../databases/guard.js';
-import { normalizeAddress } from '../databases/address.js';
+import { normalizeAddress, parseAddress } from '../databases/address.js';
 import {
   getMemberRole,
   listMembers,
   removeMember,
   upsertMember,
 } from '../databases/dag.js';
+import {
+  getWalletPair,
+  getWalletPairByAddressOrNickname,
+  getWalletPairsByAddresses,
+  type WalletPair,
+} from '../databases/users.js';
 import type { MemberRole } from '../databases/schema/members.js';
 import { subscribeChannel, valkey } from './valkey.js';
 
@@ -71,7 +78,11 @@ const TICKET_TTL_MS = 10 * 60_000;
 const ROOM_INSTANCE_ID = randomUUID();
 
 const addMemberSchema = z.object({
-  userAddress: z.string().min(10),
+  userAddress: z
+    .string()
+    .trim()
+    .min(1, 'Enter a wallet address or username')
+    .max(128, 'Collaborator identifier is too long'),
   role: z.enum(['editor', 'viewer']),
 });
 
@@ -243,6 +254,9 @@ export class RoomHub {
     const peer = room.peers.get(peerId);
     room.peers.delete(peerId);
     room.presence.delete(peerId);
+    if (hasLiveValkey()) {
+      void valkey.hdel(`room:presence:${songId}`, peerId).catch(() => {});
+    }
     if (peer) {
       this.broadcastLocal(songId, {
         type: 'member_left',
@@ -282,6 +296,7 @@ export class RoomHub {
     version?: string;
     origin?: string;
     excludePeerId?: string;
+    seqOverride?: number;
   }): LoroUpdateEnvelope {
     if (params.role === 'viewer') {
       throw Object.assign(new Error('Viewers cannot broadcast CRDT document mutations'), { statusCode: 403 });
@@ -291,8 +306,10 @@ export class RoomHub {
       throw Object.assign(new Error('Invalid or oversized Loro CRDT update payload'), { statusCode: 400 });
     }
     const room = this.getOrCreate(params.songId);
+    const seq = params.seqOverride !== undefined ? Math.max(room.seq + 1, params.seqOverride) : ++room.seq;
+    room.seq = seq;
     const envelope: LoroUpdateEnvelope = {
-      seq: ++room.seq,
+      seq,
       songId: params.songId,
       userAddress: normalizeAddress(params.userAddress),
       clientId: params.clientId,
@@ -324,10 +341,54 @@ export class RoomHub {
     return envelope;
   }
 
+  async applyLoroUpdateAsync(params: {
+    songId: string;
+    userAddress: string;
+    role: MemberRole;
+    clientId: string;
+    updateB64: string;
+    version?: string;
+    origin?: string;
+    excludePeerId?: string;
+  }): Promise<LoroUpdateEnvelope> {
+    let seqOverride: number | undefined;
+    if (hasLiveValkey()) {
+      try {
+        seqOverride = await valkey.incr(`room:seq:${params.songId}`);
+        void valkey.expire(`room:seq:${params.songId}`, 86_400).catch(() => {});
+      } catch {}
+    }
+    return this.applyLoroUpdate({ ...params, seqOverride });
+  }
+
   replayUpdates(songId: string, sinceSeq = 0): LoroUpdateEnvelope[] {
     const room = this.rooms.get(songId);
     if (!room) return [];
     return room.ops.filter((op) => op.seq > sinceSeq);
+  }
+
+  async replayUpdatesAsync(songId: string, sinceSeq = 0): Promise<LoroUpdateEnvelope[]> {
+    const bySeq = new Map<number, LoroUpdateEnvelope>();
+    for (const op of this.replayUpdates(songId, sinceSeq)) {
+      bySeq.set(op.seq, op);
+    }
+    if (hasLiveValkey()) {
+      try {
+        const entries = await valkey.xrange(`room:ops:${songId}`, '-', '+');
+        for (const [, fields] of entries) {
+          for (let i = 0; i < fields.length - 1; i += 2) {
+            if (fields[i] !== 'payload') continue;
+            try {
+              const parsed = JSON.parse(fields[i + 1]) as LoroUpdateEnvelope;
+              if (parsed && typeof parsed.seq === 'number' && parsed.seq > sinceSeq) {
+                bySeq.set(parsed.seq, parsed);
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    }
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }
 
   updatePresence(params: {
@@ -347,6 +408,12 @@ export class RoomHub {
       updatedAt: Date.now(),
     };
     room.presence.set(params.clientId, entry);
+    if (hasLiveValkey()) {
+      void valkey
+        .hset(`room:presence:${params.songId}`, params.clientId, JSON.stringify(entry))
+        .then(() => valkey.expire(`room:presence:${params.songId}`, 60))
+        .catch(() => {});
+    }
     const event = { type: 'presence', songId: params.songId, presence: entry };
     this.broadcastLocal(params.songId, event, params.excludePeerId);
     this.publishCrossPod(params.songId, event);
@@ -357,6 +424,31 @@ export class RoomHub {
     const room = this.rooms.get(songId);
     if (!room) return [];
     return [...room.presence.values()];
+  }
+
+  async getPresenceAsync(songId: string): Promise<CursorPresence[]> {
+    const merged = new Map<string, CursorPresence>();
+    const cutoff = Date.now() - 60_000;
+    for (const item of this.getPresence(songId)) {
+      if (item.updatedAt >= cutoff) merged.set(item.clientId, item);
+    }
+    if (hasLiveValkey()) {
+      try {
+        const raw = await valkey.hgetall(`room:presence:${songId}`);
+        for (const [clientId, value] of Object.entries(raw ?? {})) {
+          try {
+            const parsed = JSON.parse(value) as CursorPresence;
+            if (parsed && typeof parsed.updatedAt === 'number' && parsed.updatedAt >= cutoff) {
+              const prev = merged.get(clientId);
+              if (!prev || parsed.updatedAt > prev.updatedAt) {
+                merged.set(clientId, parsed);
+              }
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    return [...merged.values()];
   }
 
   peerCount(songId: string): number {
@@ -378,6 +470,50 @@ export class RoomHub {
 
 export const roomHub = new RoomHub();
 
+function formatRoomError(err: any, fallback: string): string {
+  if (err instanceof z.ZodError) {
+    return err.issues[0]?.message || fallback;
+  }
+  return err?.message || fallback;
+}
+
+function buildPairLookup(pairs: WalletPair[]): Map<string, WalletPair> {
+  const map = new Map<string, WalletPair>();
+  for (const pair of pairs) {
+    if (pair.evmAddress) map.set(normalizeAddress(pair.evmAddress), pair);
+    if (pair.svmAddress) map.set(normalizeAddress(pair.svmAddress), pair);
+  }
+  return map;
+}
+
+async function resolveCollaboratorTarget(rawInput: string): Promise<{
+  userAddress: string;
+  pair: WalletPair | null;
+}> {
+  const trimmed = rawInput.trim();
+  try {
+    const parsed = parseAddress(trimmed);
+    const pair = await getWalletPair(parsed.value).catch(() => null);
+    return { userAddress: parsed.value, pair };
+  } catch {
+    const pair = await getWalletPairByAddressOrNickname(trimmed).catch(() => null);
+    const resolved = pair?.evmAddress || pair?.svmAddress;
+    if (!pair || !resolved) {
+      throw Object.assign(new Error(`User "${trimmed}" not found`), { statusCode: 404 });
+    }
+    return { userAddress: normalizeAddress(resolved), pair };
+  }
+}
+
+function readSessionPairedAddresses(request: FastifyRequest): string[] {
+  const req = request as FastifyRequest & { verifiedSession?: Payload };
+  const verified = req.verifiedSession ?? readSignedSessionToken(request);
+  if (!verified) return [];
+  return [verified.sub, verified.evm, verified.svm].filter(
+    (addr): addr is string => typeof addr === 'string' && addr.length > 0,
+  );
+}
+
 async function resolveRoomIdentity(
   request: FastifyRequest,
   songId: string,
@@ -394,7 +530,7 @@ async function resolveRoomIdentity(
   }
 
   const userAddress = readUser(request);
-  const role = await getMemberRole(songId, userAddress);
+  const role = await getMemberRole(songId, userAddress, readSessionPairedAddresses(request));
   if (!role) throw Object.assign(new Error('You do not have access to this studio room'), { statusCode: 403 });
   return { userAddress, role };
 }
@@ -442,67 +578,76 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         },
       };
       const joined = roomHub.join(songId, peer);
-      sendJson({
-        type: 'hello',
-        songId,
-        clientId,
-        userAddress: verified.userAddress,
-        role: verified.role,
-        latestSeq: joined.latestSeq,
-        presence: joined.presence,
+      void Promise.all([
+        roomHub.getPresenceAsync(songId),
+        roomHub.replayUpdatesAsync(songId, sinceSeq),
+      ]).then(([presence, missed]) => {
+        const latestSeq =
+          missed.length > 0 ? Math.max(joined.latestSeq, missed[missed.length - 1].seq) : joined.latestSeq;
+        sendJson({
+          type: 'hello',
+          songId,
+          clientId,
+          userAddress: verified.userAddress,
+          role: verified.role,
+          latestSeq,
+          presence,
+        });
+        for (const item of missed) {
+          sendJson({ type: 'loro_update', ...item });
+        }
       });
-      for (const missed of roomHub.replayUpdates(songId, sinceSeq)) {
-        sendJson({ type: 'loro_update', ...missed });
-      }
 
       ws.on('message', (raw) => {
-        try {
-          const msg = JSON.parse(String(raw)) as Record<string, unknown>;
-          if (msg.type === 'ping') {
-            sendJson({ type: 'pong', ts: Date.now() });
-            return;
-          }
-          if (msg.type === 'loro_update') {
-            const parsed = loroUpdateSchema.parse(msg);
-            const env = roomHub.applyLoroUpdate({
-              songId,
-              userAddress: verified.userAddress,
-              role: verified.role,
-              clientId,
-              updateB64: parsed.updateB64,
-              version: parsed.version,
-              origin: parsed.origin,
-              excludePeerId: clientId,
+        void (async () => {
+          try {
+            const msg = JSON.parse(String(raw)) as Record<string, unknown>;
+            if (msg.type === 'ping') {
+              sendJson({ type: 'pong', ts: Date.now() });
+              return;
+            }
+            if (msg.type === 'loro_update') {
+              const parsed = loroUpdateSchema.parse(msg);
+              const env = await roomHub.applyLoroUpdateAsync({
+                songId,
+                userAddress: verified.userAddress,
+                role: verified.role,
+                clientId,
+                updateB64: parsed.updateB64,
+                version: parsed.version,
+                origin: parsed.origin,
+                excludePeerId: clientId,
+              });
+              sendJson({ type: 'ack', seq: env.seq });
+              return;
+            }
+            if (msg.type === 'presence') {
+              const parsed = presenceSchema.parse(msg);
+              roomHub.updatePresence({
+                songId,
+                userAddress: verified.userAddress,
+                role: verified.role,
+                clientId,
+                data: {
+                  displayName: parsed.displayName,
+                  color: parsed.color,
+                  cursorSec: parsed.cursorSec,
+                  trackId: parsed.trackId,
+                  selection: parsed.selection,
+                  playing: parsed.playing,
+                  bpm: parsed.bpm,
+                },
+                excludePeerId: clientId,
+              });
+            }
+          } catch (err: any) {
+            sendJson({
+              type: 'error',
+              code: err?.statusCode || 400,
+              error: err?.message || 'Invalid room message',
             });
-            sendJson({ type: 'ack', seq: env.seq });
-            return;
           }
-          if (msg.type === 'presence') {
-            const parsed = presenceSchema.parse(msg);
-            roomHub.updatePresence({
-              songId,
-              userAddress: verified.userAddress,
-              role: verified.role,
-              clientId,
-              data: {
-                displayName: parsed.displayName,
-                color: parsed.color,
-                cursorSec: parsed.cursorSec,
-                trackId: parsed.trackId,
-                selection: parsed.selection,
-                playing: parsed.playing,
-                bpm: parsed.bpm,
-              },
-              excludePeerId: clientId,
-            });
-          }
-        } catch (err: any) {
-          sendJson({
-            type: 'error',
-            code: err?.statusCode || 400,
-            error: err?.message || 'Invalid room message',
-          });
-        }
+        })();
       });
 
       ws.on('close', () => roomHub.leave(songId, clientId));
@@ -525,7 +670,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const userAddress = readUser(request);
-      const role = await getMemberRole(songId, userAddress);
+      const role = await getMemberRole(songId, userAddress, readSessionPairedAddresses(request));
       if (!role) return reply.status(403).send({ error: 'You do not have access to this studio room' });
       const expiresAt = Date.now() + TICKET_TTL_MS;
       const ticket = signRoomTicket({ songId, userAddress, role }, TICKET_TTL_MS);
@@ -544,7 +689,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to mint room ticket',
+        error: formatRoomError(err, 'Failed to mint room ticket'),
       });
     }
   });
@@ -552,17 +697,34 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
   fastify.get('/:songId/members', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await resolveRoomIdentity(request, songId);
-      const members = await listMembers(songId);
+      const identity = await resolveRoomIdentity(request, songId);
+      const [rawMembers, activePresence] = await Promise.all([
+        listMembers(songId),
+        roomHub.getPresenceAsync(songId),
+      ]);
+      const pairs =
+        rawMembers.length > 0
+          ? await getWalletPairsByAddresses(rawMembers.map((m) => m.user_address)).catch(() => [])
+          : [];
+      const pairByAddr = buildPairLookup(pairs);
+      const members = rawMembers.map((m) => {
+        const pair = pairByAddr.get(normalizeAddress(m.user_address));
+        return {
+          ...m,
+          nickname: pair?.nickname ?? null,
+          avatar: pair?.avatar ?? null,
+        };
+      });
       return reply.send({
         songId,
+        role: identity.role,
         members,
-        activePresence: roomHub.getPresence(songId),
-        connectedPeers: roomHub.peerCount(songId),
+        activePresence,
+        connectedPeers: Math.max(roomHub.peerCount(songId), activePresence.length),
       });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to list room members',
+        error: formatRoomError(err, 'Failed to list room members'),
       });
     }
   });
@@ -575,16 +737,27 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         return reply.status(403).send({ error: 'Only the song owner can manage room collaborators' });
       }
       const parsed = addMemberSchema.parse(request.body);
+      const target = await resolveCollaboratorTarget(parsed.userAddress);
+      const existingRole = await getMemberRole(songId, target.userAddress);
+      if (existingRole === 'owner') {
+        return reply.status(400).send({ error: 'Song owner already has full access' });
+      }
       const member = await upsertMember({
         songId,
-        userAddress: parsed.userAddress,
+        userAddress: target.userAddress,
         role: parsed.role,
         invitedBy: actor.userAddress,
       });
-      return reply.status(201).send({ member });
+      return reply.status(201).send({
+        member: {
+          ...member,
+          nickname: target.pair?.nickname ?? null,
+          avatar: target.pair?.avatar ?? null,
+        },
+      });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to add room collaborator',
+        error: formatRoomError(err, 'Failed to add room collaborator'),
       });
     }
   });
@@ -592,18 +765,26 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
   fastify.delete('/:songId/members/:address', async (request, reply) => {
     try {
       const { songId, address } = z
-        .object({ songId: z.string().min(1), address: z.string().min(10) })
+        .object({ songId: z.string().min(1), address: z.string().trim().min(1).max(128) })
         .parse(request.params);
       const actor = await resolveRoomIdentity(request, songId);
       if (actor.role !== 'owner') {
         return reply.status(403).send({ error: 'Only the song owner can remove room collaborators' });
       }
-      const removed = await removeMember(songId, address);
-      roomHub.kickUser(songId, address);
-      return reply.send({ removed, userAddress: normalizeAddress(address) });
+      let targetAddress = normalizeAddress(address);
+      try {
+        targetAddress = parseAddress(address).value;
+      } catch {
+        const pair = await getWalletPairByAddressOrNickname(address).catch(() => null);
+        const resolved = pair?.evmAddress || pair?.svmAddress;
+        if (resolved) targetAddress = normalizeAddress(resolved);
+      }
+      const removed = await removeMember(songId, targetAddress);
+      roomHub.kickUser(songId, targetAddress);
+      return reply.send({ removed, userAddress: targetAddress });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to remove room collaborator',
+        error: formatRoomError(err, 'Failed to remove room collaborator'),
       });
     }
   });
@@ -613,7 +794,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const identity = await resolveRoomIdentity(request, songId);
       const parsed = loroUpdateSchema.parse(request.body);
-      const envelope = roomHub.applyLoroUpdate({
+      const envelope = await roomHub.applyLoroUpdateAsync({
         songId,
         userAddress: identity.userAddress,
         role: identity.role,
@@ -630,7 +811,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to relay Loro CRDT update',
+        error: formatRoomError(err, 'Failed to relay Loro CRDT update'),
       });
     }
   });
@@ -640,11 +821,11 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       await resolveRoomIdentity(request, songId);
       const { since } = z.object({ since: z.coerce.number().int().min(0).default(0) }).parse(request.query);
-      const updates = roomHub.replayUpdates(songId, since);
+      const updates = await roomHub.replayUpdatesAsync(songId, since);
       return reply.send({ songId, since, updates });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to replay Loro CRDT updates',
+        error: formatRoomError(err, 'Failed to replay Loro CRDT updates'),
       });
     }
   });
@@ -672,7 +853,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send({ presence, peers: roomHub.peerCount(songId) });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to update cursor presence',
+        error: formatRoomError(err, 'Failed to update cursor presence'),
       });
     }
   });
@@ -681,14 +862,15 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       await resolveRoomIdentity(request, songId);
+      const presence = await roomHub.getPresenceAsync(songId);
       return reply.send({
         songId,
-        presence: roomHub.getPresence(songId),
-        connectedPeers: roomHub.peerCount(songId),
+        presence,
+        connectedPeers: Math.max(roomHub.peerCount(songId), presence.length),
       });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to read room presence',
+        error: formatRoomError(err, 'Failed to read room presence'),
       });
     }
   });
@@ -711,21 +893,19 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       clientId = q.clientId || randomUUID();
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 401).send({
-        error: err.message || 'Unauthorized room stream',
+        error: formatRoomError(err, 'Unauthorized room stream'),
       });
     }
 
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no',
-    });
+    const stream = new PassThrough();
+    reply.header('Content-Type', 'text/event-stream; charset=utf-8');
+    reply.header('Cache-Control', 'no-cache, no-transform');
+    reply.header('Connection', 'keep-alive');
+    reply.header('X-Accel-Buffering', 'no');
 
     const writeEvent = (payload: Record<string, unknown>) => {
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
-        reply.raw.write(`data: ${JSON.stringify(payload)}\n\n`);
+      if (!stream.destroyed && !stream.writableEnded) {
+        stream.write(`data: ${JSON.stringify(payload)}\n\n`);
       }
     };
 
@@ -735,39 +915,51 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       role: identity.role,
       send: writeEvent,
       close: () => {
-        if (!reply.raw.destroyed && !reply.raw.writableEnded) {
-          reply.raw.end();
+        if (!stream.destroyed && !stream.writableEnded) {
+          stream.end();
         }
       },
     };
 
     const joined = roomHub.join(songId, peer);
+    const [presence, missed] = await Promise.all([
+      roomHub.getPresenceAsync(songId),
+      roomHub.replayUpdatesAsync(songId, since),
+    ]);
+    const latestSeq = missed.length > 0 ? Math.max(joined.latestSeq, missed[missed.length - 1].seq) : joined.latestSeq;
     writeEvent({
       type: 'hello',
       songId,
       clientId,
       userAddress: identity.userAddress,
       role: identity.role,
-      latestSeq: joined.latestSeq,
-      presence: joined.presence,
+      latestSeq,
+      presence,
     });
-    for (const missed of roomHub.replayUpdates(songId, since)) {
-      writeEvent({ type: 'loro_update', ...missed });
+    for (const item of missed) {
+      writeEvent({ type: 'loro_update', ...item });
     }
 
     const heartbeat = setInterval(() => {
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) {
-        reply.raw.write(': ping\n\n');
+      if (!stream.destroyed && !stream.writableEnded) {
+        stream.write(': ping\n\n');
       }
     }, 15_000);
     heartbeat.unref?.();
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
       roomHub.leave(songId, clientId);
+      if (!stream.destroyed && !stream.writableEnded) {
+        stream.end();
+      }
     };
     request.raw.once('close', cleanup);
     reply.raw.once('close', cleanup);
-    return reply;
+    stream.once('close', cleanup);
+    return reply.send(stream);
   });
 };

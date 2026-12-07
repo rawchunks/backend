@@ -2,12 +2,27 @@ import Fastify from 'fastify';
 import WebSocket from 'ws';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { owner, editor, viewer, outsider, memberRoles, mocks } = vi.hoisted(() => {
+const { owner, editor, viewer, outsider, malyshAddr, memberRoles, userDirectory, mocks } = vi.hoisted(() => {
   const owner = `0x${'a'.repeat(40)}`;
   const editor = `0x${'b'.repeat(40)}`;
   const viewer = `0x${'c'.repeat(40)}`;
   const outsider = `0x${'d'.repeat(40)}`;
+  const malyshAddr = `0x${'e'.repeat(40)}`;
   const memberRoles = new Map<string, 'owner' | 'editor' | 'viewer'>();
+  const userDirectory = [
+    {
+      evmAddress: owner,
+      svmAddress: '8bmvfdgPYHEAyZrHQ7Zc3a6zxX2BWAvufUDcRL9jD7t3',
+      nickname: 'owneruser',
+      avatar: null,
+    },
+    {
+      evmAddress: malyshAddr,
+      svmAddress: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d',
+      nickname: 'malysh',
+      avatar: 'https://cdn.rawchunks.space/malysh.png',
+    },
+  ];
   const mocks = {
     currentUser: owner,
     getMemberRole: vi.fn(async (_songId: string, addr: string) => memberRoles.get(addr.toLowerCase()) ?? null),
@@ -19,8 +34,31 @@ const { owner, editor, viewer, outsider, memberRoles, mocks } = vi.hoisted(() =>
       return { song_id: songId, user_address: userAddress.toLowerCase(), role };
     }),
     removeMember: vi.fn(async (_songId: string, userAddress: string) => memberRoles.delete(userAddress.toLowerCase())),
+    getWalletPair: vi.fn(async (addr: string) => {
+      const clean = addr.toLowerCase();
+      return (
+        userDirectory.find(
+          (u) => u.evmAddress.toLowerCase() === clean || u.svmAddress === addr,
+        ) ?? null
+      );
+    }),
+    getWalletPairByAddressOrNickname: vi.fn(async (raw: string) => {
+      const clean = raw.trim().replace(/^@+/, '').toLowerCase();
+      return (
+        userDirectory.find(
+          (u) =>
+            u.evmAddress.toLowerCase() === clean ||
+            u.svmAddress === raw.trim() ||
+            u.nickname.toLowerCase() === clean,
+        ) ?? null
+      );
+    }),
+    getWalletPairsByAddresses: vi.fn(async (addrs: string[]) => {
+      const set = new Set(addrs.map((a) => a.toLowerCase()));
+      return userDirectory.filter((u) => set.has(u.evmAddress.toLowerCase()));
+    }),
   };
-  return { owner, editor, viewer, outsider, memberRoles, mocks };
+  return { owner, editor, viewer, outsider, malyshAddr, memberRoles, userDirectory, mocks };
 });
 
 vi.mock('../../databases/guard.js', () => ({
@@ -31,6 +69,11 @@ vi.mock('../../databases/dag.js', () => ({
   listMembers: mocks.listMembers,
   upsertMember: mocks.upsertMember,
   removeMember: mocks.removeMember,
+}));
+vi.mock('../../databases/users.js', () => ({
+  getWalletPair: mocks.getWalletPair,
+  getWalletPairByAddressOrNickname: mocks.getWalletPairByAddressOrNickname,
+  getWalletPairsByAddresses: mocks.getWalletPairsByAddresses,
 }));
 
 import { roomHub, roomsRouter, signRoomTicket, verifyRoomTicket } from '../../broker/rooms.js';
@@ -149,6 +192,71 @@ describe('Collaboration rooms: tickets, RBAC, Loro CRDT relay, presence & WebSoc
       });
       expect(goodDel.statusCode).toBe(200);
       expect(goodDel.json().removed).toBe(true);
+
+      // Add collaborator by short username (users DB lookup) and enrich member list with nickname
+      const byUsername = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-1/members',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: 'malysh', role: 'editor' },
+      });
+      expect(byUsername.statusCode).toBe(201);
+      expect(byUsername.json().member).toMatchObject({
+        user_address: malyshAddr,
+        role: 'editor',
+        nickname: 'malysh',
+      });
+
+      const listed = await app.inject({
+        method: 'GET',
+        url: '/api/rooms/song-1/members',
+        headers: { 'x-room-ticket': ownerTicket },
+      });
+      expect(listed.statusCode).toBe(200);
+      expect(listed.json().role).toBe('owner');
+      expect(listed.json().members).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ user_address: malyshAddr, nickname: 'malysh', role: 'editor' }),
+        ]),
+      );
+
+      // Unknown username returns clean 404 (not raw Zod JSON)
+      const unknownUser = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-1/members',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: 'nope', role: 'editor' },
+      });
+      expect(unknownUser.statusCode).toBe(404);
+      expect(unknownUser.json().error).toBe('User "nope" not found');
+
+      // Blank input returns clean 400 message (not raw Zod JSON array)
+      const blankUser = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-1/members',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: '   ', role: 'editor' },
+      });
+      expect(blankUser.statusCode).toBe(400);
+      expect(blankUser.json().error).toBe('Enter a wallet address or username');
+
+      // Owner cannot downgrade themselves via username or wallet
+      const selfInvite = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-1/members',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: '@owneruser', role: 'viewer' },
+      });
+      expect(selfInvite.statusCode).toBe(400);
+
+      // Remove collaborator by username
+      const delByUsername = await app.inject({
+        method: 'DELETE',
+        url: '/api/rooms/song-1/members/malysh',
+        headers: { 'x-room-ticket': ownerTicket },
+      });
+      expect(delByUsername.statusCode).toBe(200);
+      expect(delByUsername.json()).toMatchObject({ removed: true, userAddress: malyshAddr });
     } finally {
       await app.close();
     }
