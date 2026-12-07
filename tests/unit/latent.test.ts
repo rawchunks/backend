@@ -171,18 +171,39 @@ describe('9 Dormant GPU unlocks & H2 2026 latent editing routes', () => {
         audio_format: 'wav32',
       });
 
-      // 3. Semantic codes extraction endpoint
+      // 3. Semantic codes extraction & latent analysis endpoints
       m.releaseTask.mockClear();
       const codesRes = await app.inject({
         method: 'POST',
         url: '/api/editing/latent/codes',
-        payload: { songId: 'song-1', mode: 'codes' },
+        payload: { songId: 'song-1' },
       });
       expect(codesRes.statusCode).toBe(202);
       expect(m.releaseTask.mock.calls[0][0]).toMatchObject({
         extract_codes_only: true,
         analysis_only: false,
+        full_analysis_only: false,
       });
+
+      m.releaseTask.mockClear();
+      const analysisRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/latent/analysis',
+        payload: { songId: 'song-1', depth: 'full' },
+      });
+      expect(analysisRes.statusCode).toBe(202);
+      expect(m.releaseTask.mock.calls[0][0]).toMatchObject({
+        extract_codes_only: false,
+        analysis_only: false,
+        full_analysis_only: true,
+      });
+
+      const flatRemoved = await app.inject({
+        method: 'POST',
+        url: '/api/editing/latent',
+        payload: { songId: 'song-1', mode: 'codes' },
+      });
+      expect(flatRemoved.statusCode).toBe(404);
 
       // 4. Lego global_caption bug fix verified
       contexts.delete('latent-task-1');

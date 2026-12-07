@@ -65,15 +65,15 @@ export const latentRepaintSchema = z.object({
 export const latentCodesSchema = z.object({
   songId: z.string().min(1),
   srcAudioUrl: audioUrlSchema.optional(),
-  mode: z.enum(['codes', 'analysis', 'full-analysis']).default('codes'),
   modelQuality: modelSchema.default('base'),
 });
 
-export const latentUnifiedSchema = z.discriminatedUnion('mode', [
-  latentMorphSchema.extend({ mode: z.literal('morph') }),
-  latentRepaintSchema.extend({ mode: z.literal('repaint') }),
-  latentCodesSchema.extend({ mode: z.literal('codes') }),
-]);
+export const latentAnalysisSchema = z.object({
+  songId: z.string().min(1),
+  srcAudioUrl: audioUrlSchema.optional(),
+  depth: z.enum(['standard', 'full']).default('standard'),
+  modelQuality: modelSchema.default('base'),
+});
 
 export async function dispatchFlowMorph(
   parsed: z.infer<typeof latentMorphSchema>,
@@ -161,9 +161,9 @@ export async function dispatchSemanticCodes(
     task_type: 'cover',
     src_audio_path: srcAudio,
     thinking: false,
-    extract_codes_only: parsed.mode === 'codes',
-    analysis_only: parsed.mode === 'analysis',
-    full_analysis_only: parsed.mode === 'full-analysis',
+    extract_codes_only: true,
+    analysis_only: false,
+    full_analysis_only: false,
     batch_size: 1,
     audio_format: 'wav',
   };
@@ -172,7 +172,39 @@ export async function dispatchSemanticCodes(
     taskId: response.task_id,
     status: response.status,
     songId: parsed.songId,
-    mode: parsed.mode,
+    model,
+  };
+}
+
+export async function dispatchLatentAnalysis(
+  parsed: z.infer<typeof latentAnalysisSchema>,
+  fallbackSongUrl: string,
+) {
+  const srcAudio = canonicalUrl(parsed.srcAudioUrl || fallbackSongUrl);
+  if (!srcAudio) {
+    throw Object.assign(new Error('Source audio URL is required for latent analysis'), { statusCode: 400 });
+  }
+  await waitForInFlightAudio(srcAudio);
+  const model = `acestep-v15-xl-${parsed.modelQuality}`;
+  const operationId = `analysis-${randomUUID()}`;
+  const workerPayload: Record<string, unknown> = {
+    model,
+    task: 'cover',
+    task_type: 'cover',
+    src_audio_path: srcAudio,
+    thinking: false,
+    extract_codes_only: false,
+    analysis_only: parsed.depth === 'standard',
+    full_analysis_only: parsed.depth === 'full',
+    batch_size: 1,
+    audio_format: 'wav',
+  };
+  const response = await client.releaseTask(workerPayload as Release, { idempotencyKey: operationId });
+  return {
+    taskId: response.task_id,
+    status: response.status,
+    songId: parsed.songId,
+    depth: parsed.depth,
     model,
   };
 }
@@ -181,7 +213,7 @@ export const latentEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/latent/morph', async (request, reply) => {
     try {
       const parsed = latentMorphSchema.parse(request.body);
-      const { userAddress, song } = await readSong(request, parsed.songId);
+      const { userAddress, song } = await readSong(request, parsed.songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -197,7 +229,7 @@ export const latentEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/latent/repaint', async (request, reply) => {
     try {
       const parsed = latentRepaintSchema.parse(request.body);
-      const { userAddress, song } = await readSong(request, parsed.songId);
+      const { userAddress, song } = await readSong(request, parsed.songId, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
@@ -213,7 +245,7 @@ export const latentEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/latent/codes', async (request, reply) => {
     try {
       const parsed = latentCodesSchema.parse(request.body);
-      const { song } = await readSong(request, parsed.songId);
+      const { song } = await readSong(request, parsed.songId, { allowRole: 'viewer' });
       const res = await dispatchSemanticCodes(parsed, song.url);
       return reply.status(202).send(res);
     } catch (err: any) {
@@ -223,31 +255,15 @@ export const latentEditingRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/latent', async (request, reply) => {
+  fastify.post('/latent/analysis', async (request, reply) => {
     try {
-      const raw = (request.body ?? {}) as Record<string, unknown>;
-      const mode = raw.mode;
-      if (mode === 'morph') {
-        const parsed = latentMorphSchema.parse(raw);
-        const { userAddress, song } = await readSong(request, parsed.songId);
-        if (song?.metadata_cid) return reply.status(409).send({ error: 'Open an editable version before changing this song' });
-        return reply.status(202).send(await dispatchFlowMorph(parsed, userAddress));
-      }
-      if (mode === 'repaint') {
-        const parsed = latentRepaintSchema.parse(raw);
-        const { userAddress, song } = await readSong(request, parsed.songId);
-        if (song?.metadata_cid) return reply.status(409).send({ error: 'Open an editable version before changing this song' });
-        return reply.status(202).send(await dispatchLatentRepaint(parsed, userAddress));
-      }
-      if (mode === 'codes' || mode === 'analysis' || mode === 'full-analysis') {
-        const parsed = latentCodesSchema.parse(raw);
-        const { song } = await readSong(request, parsed.songId);
-        return reply.status(202).send(await dispatchSemanticCodes(parsed, song.url));
-      }
-      return reply.status(400).send({ error: 'Latent mode must be morph, repaint, or codes' });
+      const parsed = latentAnalysisSchema.parse(request.body);
+      const { song } = await readSong(request, parsed.songId, { allowRole: 'viewer' });
+      const res = await dispatchLatentAnalysis(parsed, song.url);
+      return reply.status(202).send(res);
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Latent editing failed to initiate',
+        error: err.message || 'Latent analysis failed to initiate',
       });
     }
   });
