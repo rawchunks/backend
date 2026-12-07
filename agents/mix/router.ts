@@ -12,7 +12,7 @@ async function ensureSongReadable(request: FastifyRequest, songId?: string): Pro
   if (!songId) return;
   const song = await getSongById(songId);
   if (song && !isPublicInMode(song)) {
-    await readSong(request, songId);
+    await readSong(request, songId, { allowRole: 'viewer' });
   }
 }
 

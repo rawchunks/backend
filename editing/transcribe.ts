@@ -617,7 +617,7 @@ export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
       const body = transcribeRequestSchema.parse(request.body);
       let resolvedUrl = body.audioUrl ? canonicalUrl(body.audioUrl) : undefined;
       if (body.songId) {
-        const { song } = await readSong(request, body.songId);
+        const { song } = await readSong(request, body.songId, { allowRole: 'viewer' });
         if (!resolvedUrl) resolvedUrl = canonicalUrl(song.url);
       } else {
         readUser(request);

@@ -37,7 +37,7 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
       }
 
       if (scope === 'editor') {
-        await readSong(request, song.id);
+        await readSong(request, song.id, { allowRole: 'viewer' });
         const result = await getEditorLyrics(song.id, language);
         return reply.send({ songId: song.id, ...result });
       }
@@ -52,7 +52,7 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
           isOwner = false;
         }
         if (!isOwner) {
-          await readSong(request, song.id);
+          await readSong(request, song.id, { allowRole: 'viewer' });
         }
       }
 
@@ -76,7 +76,7 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
   fastify.post<{ Params: { id: string } }>('/:id', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const { id } = request.params;
-      const { song } = await readSong(request, id);
+      const { song } = await readSong(request, id, { allowRole: 'editor' });
       if (song?.metadata_cid) {
         return reply.code(409).send({ error: 'Open an editable version before changing this song' });
       }

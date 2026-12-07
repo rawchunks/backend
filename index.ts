@@ -247,6 +247,7 @@ async function main() {
   app.post('/edit', forward('/api/editing/edit'));
   app.post('/layer', forward('/api/editing/layer'));
   app.post('/extend', forward('/api/editing/extend'));
+  app.post('/accompany', forward('/api/editing/accompany'));
   app.post('/remix', forward('/api/editing/remix'));
   app.post('/isolate', forward('/api/editing/isolate'));
   app.post('/reset', forward('/api/editing/reset'));

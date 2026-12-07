@@ -161,6 +161,18 @@ export const extendSchema = z.object({
   editCrossfadeSec: z.number().finite().min(0).optional(),
 });
 
+export const accompanySchema = z.object({
+  ...baseSchema,
+  prompt: z.string().min(1),
+  lyrics: z.string().optional(),
+  trackClasses: z.array(z.string()).optional(),
+  audioDuration: z.number().finite().min(5).optional(),
+  start: z.number().finite().min(0).optional(),
+  end: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
+});
+
 export const remixSchema = z.object({
   ...baseSchema,
   prompt: z.string().min(1),

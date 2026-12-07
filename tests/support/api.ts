@@ -35,7 +35,7 @@ vi.mock('../../generation/router.js', () => ({
 }));
 vi.mock('../../editing/router.js', () => ({
   editingRouter: async (app: FastifyInstance) => {
-    for (const route of ['edit', 'layer', 'extend', 'remix', 'isolate']) app.post(`/${route}`, async req => ({ body: req.body }));
+    for (const route of ['edit', 'layer', 'extend', 'accompany', 'remix', 'isolate']) app.post(`/${route}`, async req => ({ body: req.body }));
   },
   frontierEditingRouter: async () => {},
 }));

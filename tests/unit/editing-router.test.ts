@@ -36,8 +36,8 @@ afterEach(async () => { await app.close(); vi.restoreAllMocks(); });
 describe('editing Fastify task routes and payload contracts', () => {
   it.each([
     ['edit', { start: 0, end: 5 }, 'edit'], ['layer', { prompt: 'add bass' }, 'lego'],
-    ['extend', { audioDuration: 120 }, 'extend'], ['remix', { prompt: 'new style' }, 'remix'],
-    ['apply', { task: 'remix' }, 'remix'],
+    ['extend', { audioDuration: 120 }, 'extend'], ['accompany', { prompt: 'full band backing', trackClasses: ['drums', 'bass'] }, 'complete'],
+    ['remix', { prompt: 'new style' }, 'remix'], ['apply', { task: 'remix' }, 'remix'],
   ])('accepts valid %s and dispatches %s', async (route, extras, task) => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...extras } });
     expect(result.statusCode).toBe(202); expect(m.dispatchEditTask).toHaveBeenCalledWith(expect.objectContaining({ ...base, task }));
@@ -91,6 +91,7 @@ describe('editing Fastify task routes and payload contracts', () => {
     ['edit', { start: 0, end: 5, editLatentCrossfadeFrames: -1 }], ['edit', { start: 0, end: 5, editCrossfadeSec: -1 }],
     ['layer', {}], ['layer', { prompt: '' }], ['layer', { prompt: 'bass', trackClasses: [1] }], ['layer', { prompt: 'bass', audioDuration: 4 }],
     ['layer', { prompt: 'bass', legoContextTrackIds: [1] }], ['extend', { audioDuration: 4 }],
+    ['accompany', {}], ['accompany', { prompt: '' }], ['accompany', { prompt: 'band', trackClasses: [1] }],
     ['remix', { prompt: '' }], ['remix', { prompt: 'style', remixStrength: -1 }], ['remix', { prompt: 'style', remixMode: 'invalid' }],
     ['apply', { task: 'unknown' }], ['apply', { task: 'edit', editStart: -1 }],
     ['commits', { message: '' }], ['commits', { message: 'snapshot', timelineSnapshot: [] }],
@@ -98,12 +99,12 @@ describe('editing Fastify task routes and payload contracts', () => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...controls } });
     expect(result.statusCode).toBe(400); expect(m.dispatchEditTask).not.toHaveBeenCalled(); expect(m.createCommitSnapshot).not.toHaveBeenCalled();
   });
-  it.each(['edit', 'layer', 'extend', 'remix', 'isolate', 'commits', 'apply'])('%s rejects empty bodies with a client error', async route => {
+  it.each(['edit', 'layer', 'extend', 'accompany', 'remix', 'isolate', 'commits', 'apply'])('%s rejects empty bodies with a client error', async route => {
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: {} });
     expect(result.statusCode).toBe(400); expect(result.json()).toHaveProperty('error');
   });
   it.each([
-    ['edit', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'remix' }],
+    ['edit', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['accompany', { prompt: 'band' }], ['remix', { prompt: 'style' }], ['apply', { task: 'remix' }],
   ])('%s returns caught dispatch failures', async (route, controls) => {
     m.dispatchEditTask.mockRejectedValue(new Error('worker failed'));
     const result = await app.inject({ method: 'POST', url: `/api/edit/${route}`, payload: { ...base, ...controls } });
@@ -118,6 +119,7 @@ describe('editing Fastify task routes and payload contracts', () => {
     ['edit', 'dispatchEditTask', { start: 0, end: 5 }, 'Edit failed to initiate'],
     ['layer', 'dispatchEditTask', { prompt: 'bass' }, 'Layer failed to initiate'],
     ['extend', 'dispatchEditTask', { audioDuration: 120 }, 'Extend failed to initiate'],
+    ['accompany', 'dispatchEditTask', { prompt: 'band' }, 'Accompany failed to initiate'],
     ['remix', 'dispatchEditTask', { prompt: 'style' }, 'Remix failed to initiate'],
     ['apply', 'dispatchEditTask', { task: 'remix' }, 'Failed to dispatch edit task'],
     ['isolate', 'separateStems', {}, 'Isolate failed to initiate'],

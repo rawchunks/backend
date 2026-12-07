@@ -29,6 +29,7 @@ import { canonicalUrl } from './lineage.js';
 import { transcribeEditingRoutes } from './transcribe.js';
 import { unmaskEditingRoutes } from './unmask.js';
 import {
+  accompanySchema,
   activateSchema,
   applySchema,
   commitSchema,
@@ -100,16 +101,17 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const body = request.body as Record<string, unknown> | null;
       const query = request.query as Record<string, unknown>;
       const songId = params.songId ?? body?.songId ?? query.songId;
+      const access = { allowRole: (request.method === 'GET' ? 'viewer' : 'editor') as 'viewer' | 'editor' };
       if (typeof songId === 'string' && songId) {
-        const { userAddress, song } = await readSong(request, songId);
+        const { userAddress, song } = await readSong(request, songId, access);
         if (request.method !== 'GET' && song?.metadata_cid) return reply.status(409).send({ error: 'Open an editable version before changing this song' });
         const supplied = body?.userAddress ?? query.userAddress;
         if (typeof supplied === 'string') await checkUser(userAddress, supplied);
       } else if (params.id) {
-        const { song } = await readTake(request, params.id);
+        const { song } = await readTake(request, params.id, undefined, access);
         if (request.method !== 'GET' && song?.metadata_cid) return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       } else if (params.stemId) {
-        const { song } = await readStem(request, params.stemId);
+        const { song } = await readStem(request, params.stemId, access);
         if (request.method !== 'GET' && song?.metadata_cid) return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
     } catch (error: any) {
@@ -222,7 +224,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.get('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await readSong(request, songId);
+      await readSong(request, songId, { allowRole: 'viewer' });
       const wip = await getWipState(songId);
       return reply.send({ wip, ttlSeconds: WIP_TTL_SECONDS });
     } catch (err: any) {
@@ -233,7 +235,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.put('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await readSong(request, songId);
+      await readSong(request, songId, { allowRole: 'editor' });
       const rawBody = (request.body ?? {}) as Record<string, any>;
       const candidate = rawBody.wip && typeof rawBody.wip === 'object' ? rawBody.wip : rawBody;
       const payload = wipPayloadSchema.parse(candidate);
@@ -247,7 +249,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   fastify.delete('/wip/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
-      await readSong(request, songId);
+      await readSong(request, songId, { allowRole: 'editor' });
       const cleared = await deleteWipState(songId);
       return reply.send({ success: true, cleared });
     } catch (err: any) {
@@ -344,6 +346,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     editEnd: rest.editEnd ?? end,
   }));
 
+  registerEditRoute('/accompany', 'complete', accompanySchema, 'Accompany failed to initiate', ({ start, end, ...rest }) => ({
+    ...rest,
+    task: 'complete',
+    editStart: rest.editStart ?? start,
+    editEnd: rest.editEnd ?? end,
+  }));
+
   registerEditRoute('/remix', 'remix', remixSchema, 'Remix failed to initiate', ({ start, end, ...rest }) => ({
     ...rest,
     task: 'remix',
@@ -376,7 +385,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const { jobId } = z.object({ jobId: z.string().min(1).max(256) }).parse(request.params);
       const ctx = await getTaskContext<{ params?: { songId?: string }; model?: string }>(jobId).catch(() => null);
       if (ctx?.params?.songId) {
-        await readSong(request, ctx.params.songId);
+        await readSong(request, ctx.params.songId, { allowRole: 'editor' });
       }
       const cancelled = await service.cancelEditTask(jobId, { model: ctx?.model });
       void settleTaskPayment(jobId, false, { reason: 'Cancelled by user' }).catch(() => {});
@@ -497,7 +506,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     const hintBpm = query.bpm !== undefined && Number.isFinite(Number(query.bpm)) ? Number(query.bpm) : undefined;
     const meter = query.meter !== undefined && Number.isFinite(Number(query.meter)) ? Number(query.meter) : undefined;
     try {
-      const { song } = await readSong(request, songId);
+      const { song } = await readSong(request, songId, { allowRole: 'viewer' });
       if (!song.url) return reply.status(404).send({ error: 'Song audio is not ready yet' });
       const [{ buffer }, takes] = await Promise.all([
         readAudio(song.url),
