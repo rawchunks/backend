@@ -1,8 +1,17 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { getOAuthConfig, isProvider } from './config.js';
 import { renderPopupResultHtml, renderTelegramCallbackHtml } from './popup.js';
 import { buildAuthorizationUrl, exchangeGoogleCode, exchangeProviderCode, verifyTelegramAuthData } from './providers.js';
 import { finalizeOAuthSession, verifyOAuthState } from './session.js';
+
+function isAllowedClientId(clientId: string): boolean {
+  const expected = (process.env.THIRDWEB_CLIENT_ID || '').trim();
+  if (!expected || !clientId) return false;
+  const a = Buffer.from(clientId, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 function sendPopupError(reply: FastifyReply, errorString: string, targetOrigin?: string | null, statusCode = 400) {
   return reply
@@ -20,6 +29,9 @@ export async function oauthRouter(app: FastifyInstance) {
     const clientId = (query.clientId ?? '').trim();
     if (!clientId) {
       return sendPopupError(reply, 'Missing clientId');
+    }
+    if (!isAllowedClientId(clientId)) {
+      return sendPopupError(reply, 'Invalid clientId', query.origin, 403);
     }
     if (!isProvider(normalized)) {
       return sendPopupError(reply, `Unsupported OAuth provider: ${provider}`);
@@ -97,6 +109,13 @@ export async function oauthRouter(app: FastifyInstance) {
     if (!redirectUri) {
       return reply.code(400).send({ error: 'Missing redirectUri' });
     }
+    const clientId = (body.clientId ?? '').trim();
+    if (!clientId) {
+      return reply.code(400).send({ error: 'Missing clientId' });
+    }
+    if (!isAllowedClientId(clientId)) {
+      return reply.code(403).send({ error: 'Invalid clientId' });
+    }
     try {
       const profile = await exchangeGoogleCode({
         code,
@@ -104,10 +123,6 @@ export async function oauthRouter(app: FastifyInstance) {
         clientId: config.google.clientId,
         clientSecret: config.google.clientSecret,
       });
-      const clientId = (body.clientId ?? '').trim();
-      if (!clientId) {
-        return reply.code(400).send({ error: 'Missing clientId' });
-      }
       return await finalizeOAuthSession(profile, clientId);
     } catch (err: any) {
       return reply
@@ -124,7 +139,11 @@ export async function oauthRouter(app: FastifyInstance) {
     };
     const config = getOAuthConfig();
 
-    let resolvedClientId = (body.clientId ?? '').trim();
+    const suppliedClientId = (body.clientId ?? '').trim();
+    if (suppliedClientId && !isAllowedClientId(suppliedClientId)) {
+      return reply.code(403).send({ error: 'Invalid clientId' });
+    }
+    let resolvedClientId = suppliedClientId;
     if (body.state) {
       const statePayload = verifyOAuthState(body.state, 'telegram');
       if (!statePayload) {
@@ -134,6 +153,9 @@ export async function oauthRouter(app: FastifyInstance) {
     }
     if (!resolvedClientId) {
       return reply.code(400).send({ error: 'Missing clientId' });
+    }
+    if (!isAllowedClientId(resolvedClientId)) {
+      return reply.code(403).send({ error: 'Invalid clientId' });
     }
 
     let authData: Record<string, any> | null = null;

@@ -72,7 +72,7 @@ export const authRouter: FastifyPluginAsync = async (app) => {
   app.post('/challenge', async (request, reply) => {
     try {
       const { address } = challengeBodySchema.parse(request.body || {});
-      return reply.send(createChallenge(address));
+      return reply.send(await createChallenge(address));
     } catch (error) {
       return fail(request, reply, error, 'Failed to create sign-in challenge');
     }

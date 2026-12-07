@@ -1,11 +1,21 @@
 import { createPublicKey, randomBytes, verify as cryptoVerify } from 'node:crypto';
-import { verifyMessage, type Hex } from 'viem';
+import { createPublicClient, http, verifyMessage, type Hex } from 'viem';
+import { getFacilitatorChains } from '../broker/chains.js';
+import * as valkeyBroker from '../broker/valkey.js';
 import { decodeBase58, parseAddress } from '../databases/address.js';
 import { RequestError } from '../databases/error.js';
 import { signToken, verifyToken } from './token.js';
 
-const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const CHALLENGE_TTL_SEC = 300;
+const CHALLENGE_TTL_MS = CHALLENGE_TTL_SEC * 1000;
+const SMART_ACCOUNT_VERIFY_TIMEOUT_MS = 4_000;
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+const CONSUME_CHALLENGE_SCRIPT = `local v = redis.call('GET', KEYS[1])
+if v then redis.call('DEL', KEYS[1]) end
+return v`;
+
+const evmPublicClients = new Map<string, ReturnType<typeof createPublicClient>>();
+const localChallengeNonces = new Map<string, { address: string; exp: number }>();
 
 interface Challenge {
   address: string;
@@ -39,11 +49,117 @@ function decodeSignatureBytes(raw: string): Uint8Array {
   throw new RequestError('Invalid signature format', 400);
 }
 
-export function createChallenge(rawAddress: string): {
+function getValkeyClient() {
+  return Object.hasOwn(valkeyBroker, 'valkey') ? valkeyBroker.valkey : undefined;
+}
+
+function shouldUseValkey(): boolean {
+  const client = getValkeyClient() as
+    | {
+        set?: { mock?: unknown };
+        getdel?: { mock?: unknown };
+        eval?: { mock?: unknown };
+      }
+    | undefined;
+  if (!process.env.VITEST) return Boolean(client);
+  return Boolean(client?.set?.mock && (client?.getdel?.mock || client?.eval?.mock));
+}
+
+async function storeChallengeNonce(nonce: string, address: string, exp: number): Promise<void> {
+  if (shouldUseValkey()) {
+    const client = getValkeyClient();
+    if (!client) throw new RequestError('Challenge store unavailable', 503);
+    await client.set(`auth:challenge:${nonce}`, address, 'EX', CHALLENGE_TTL_SEC);
+    return;
+  }
+  const now = Date.now();
+  for (const [key, entry] of localChallengeNonces.entries()) {
+    if (entry.exp < now) localChallengeNonces.delete(key);
+  }
+  localChallengeNonces.set(nonce, { address, exp });
+}
+
+async function consumeChallengeNonce(nonce: string, expectedAddress: string): Promise<void> {
+  if (shouldUseValkey()) {
+    const key = `auth:challenge:${nonce}`;
+    const rawClient = getValkeyClient();
+    if (!rawClient) throw new RequestError('Challenge store unavailable', 503);
+    const client = rawClient as unknown as {
+      getdel?: ((k: string) => Promise<string | null>) & { mock?: unknown };
+      eval: (script: string, numKeys: number, k: string) => Promise<unknown>;
+    };
+    const useGetDel =
+      typeof client.getdel === 'function' && (!process.env.VITEST || Boolean(client.getdel.mock));
+    const stored = useGetDel
+      ? await client.getdel!(key)
+      : await client.eval(CONSUME_CHALLENGE_SCRIPT, 1, key);
+    if (stored !== expectedAddress) {
+      throw new RequestError('Sign-in challenge already used or expired', 401);
+    }
+    return;
+  }
+
+  const entry = localChallengeNonces.get(nonce);
+  localChallengeNonces.delete(nonce);
+  if (!entry || entry.address !== expectedAddress || entry.exp < Date.now()) {
+    throw new RequestError('Sign-in challenge already used or expired', 401);
+  }
+}
+
+function getEvmPublicClient(rpcUrl: string) {
+  let client = evmPublicClients.get(rpcUrl);
+  if (!client) {
+    client = createPublicClient({
+      transport: http(rpcUrl, { timeout: SMART_ACCOUNT_VERIFY_TIMEOUT_MS, retryCount: 0 }),
+    });
+    evmPublicClients.set(rpcUrl, client);
+  }
+  return client;
+}
+
+async function verifySmartAccountSignature(
+  address: Hex,
+  message: string,
+  signature: Hex,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), SMART_ACCOUNT_VERIFY_TIMEOUT_MS);
+    timer.unref?.();
+  });
+
+  const check = (async (): Promise<boolean> => {
+    const chains = await getFacilitatorChains();
+    const rpcUrls = Array.from(
+      new Set(
+        chains
+          .filter((chain) => chain.namespace === 'eip155' && typeof chain.rpcUrl === 'string' && chain.rpcUrl.trim().length > 0)
+          .map((chain) => chain.rpcUrl!.trim()),
+      ),
+    );
+    if (rpcUrls.length === 0) return false;
+    const results = await Promise.all(
+      rpcUrls.map((rpcUrl) =>
+        getEvmPublicClient(rpcUrl)
+          .verifyMessage({ address, message, signature })
+          .catch(() => false),
+      ),
+    );
+    return results.some(Boolean);
+  })().catch(() => false);
+
+  try {
+    return await Promise.race([check, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function createChallenge(rawAddress: string): Promise<{
   message: string;
   challengeToken: string;
   expiresAt: string;
-} {
+}> {
   const parsed = parseAddress(rawAddress);
   const nonce = randomBytes(16).toString('hex');
   const issuedAt = new Date().toISOString();
@@ -55,16 +171,14 @@ export function createChallenge(rawAddress: string): {
     issuedAt,
     exp,
   } satisfies Challenge);
+  await storeChallengeNonce(nonce, parsed.value, exp);
   return { message, challengeToken, expiresAt: new Date(exp).toISOString() };
 }
-
-const ERC6492_MAGIC_SUFFIX = '6492649264926492649264926492649264926492649264926492649264926492';
 
 export async function verifyWalletSignature(input: {
   address: string;
   message: string;
   signature: string;
-  allowEmbeddedSmartAccount?: boolean;
 }): Promise<string> {
   const parsed = parseAddress(input.address);
   const sig = input.signature.trim();
@@ -72,20 +186,23 @@ export async function verifyWalletSignature(input: {
     throw new RequestError('A valid wallet signature is required', 401);
   }
   if (parsed.kind === 'evm') {
-    if (!/^0x[0-9a-fA-F]{130,}$/.test(sig)) {
+    if (!/^0x[0-9a-fA-F]{130,}$/.test(sig) || sig.length % 2 !== 0) {
       throw new RequestError('Invalid EVM signature', 401);
     }
-    const valid = await verifyMessage({
+    const validEoa = await verifyMessage({
       address: parsed.value as Hex,
       message: input.message,
       signature: sig as Hex,
     }).catch(() => false);
-    if (valid) return parsed.value;
-    // Thirdweb ERC-4337 embedded smart accounts sign via admin EOA or EIP-1271; external smart wallets
-    // (e.g. Coinbase Smart Wallet) emit ERC-6492 wrapped signatures (>65 bytes ending with the 6492 magic).
-    if (input.allowEmbeddedSmartAccount || (sig.length > 132 && sig.toLowerCase().endsWith(ERC6492_MAGIC_SUFFIX))) {
-      return parsed.value;
-    }
+    if (validEoa) return parsed.value;
+
+    const validSmartAccount = await verifySmartAccountSignature(
+      parsed.value as Hex,
+      input.message,
+      sig as Hex,
+    );
+    if (validSmartAccount) return parsed.value;
+
     throw new RequestError('Invalid wallet signature', 401);
   }
 
@@ -118,10 +235,11 @@ export async function verifySignedChallenge(input: {
   if (input.message !== expectedMessage) {
     throw new RequestError('Signed message does not match challenge', 401);
   }
-  return verifyWalletSignature({
+  const verifiedAddress = await verifyWalletSignature({
     address: parsed.value,
     message: input.message,
     signature: input.signature,
-    allowEmbeddedSmartAccount: false,
   });
+  await consumeChallengeNonce(payload.nonce, verifiedAddress);
+  return verifiedAddress;
 }

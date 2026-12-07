@@ -40,7 +40,7 @@ export async function resolveEmbeddedWalletToken(
   requestedAddress?: string | null,
 ): Promise<Embedded> {
   const entry = await fetchEmbeddedWallets(typeof token === 'string' ? token.trim() : '', {
-    strict: false,
+    strict: process.env.CREDITS_ENABLED === 'true',
   });
 
   let matched = entry.pairs[0];
@@ -100,8 +100,18 @@ async function resolveFromSignedToken(rawToken: string, via: 'cookie' | 'bearer'
  * Never throws so public routes stay unaffected; protected routes enforce it via `readUser()`.
  */
 export async function hydrateVerifiedSession(request: FastifyRequest): Promise<void> {
-  const req = request as FastifyRequest & { verifiedSession?: Payload };
+  const req = request as FastifyRequest & { verifiedSession?: Payload; authDurMs?: number };
   if (req.verifiedSession?.sub) return;
+  const tAuthStart = performance.now();
+  try {
+    await hydrateVerifiedSessionInner(req);
+  } finally {
+    req.authDurMs = performance.now() - tAuthStart;
+  }
+}
+
+async function hydrateVerifiedSessionInner(request: FastifyRequest & { verifiedSession?: Payload }): Promise<void> {
+  const req = request;
 
   const rawReqAddr =
     typeof request.headers['x-session-user-address'] === 'string'
