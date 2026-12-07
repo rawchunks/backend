@@ -712,3 +712,47 @@ export async function dispatchEditTask(
   if (response.task_id !== intentId) await setTaskContext(intentId, { ...ctx, workerTaskId: response.task_id }, { terminal: true });
   return { taskId: response.task_id, status: response.status, songId: params.songId, stemId: params.stemId, task: params.task };
 }
+
+export async function cancelEditTask(
+  jobId: string,
+  options: { model?: string } = {},
+): Promise<{ jobId: string; status: string; cancelled: boolean; workerResponse?: unknown }> {
+  const cleanId = jobId.trim();
+  if (!cleanId) throw failure('Job identifier is required', 400);
+  const ctx = await getTaskContext<Context>(cleanId).catch(() => null);
+  const resolvedId = ctx?.workerTaskId || cleanId;
+  const targetModel = options.model ?? ctx?.model;
+  const workerBase =
+    typeof (client as any).endpointForModel === 'function'
+      ? (client as any).endpointForModel(targetModel)
+      : (process.env.ACESTEP_API_URL || '').replace(/\/+$/, '');
+  let workerResponse: unknown;
+  if (workerBase) {
+    const apiKey = process.env.ACESTEP_API_KEY || '';
+    try {
+      const res = await fetch(`${workerBase}/v1/cancel/${encodeURIComponent(resolvedId)}`, {
+        method: 'POST',
+        headers: {
+          ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+          'Content-Type': 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) {
+        workerResponse = await res.json().catch(() => ({}));
+      }
+    } catch {
+      // Cooperative cancel still records terminal status locally if worker already finished or unreachable.
+    }
+  }
+  if (ctx && !ctx.result) {
+    ctx.result = { status: 'error', progress: 0, error: 'Cancelled by user', cancelled: true };
+    await setTaskContext(resolvedId, ctx, { terminal: true }).catch(() => {});
+  }
+  return {
+    jobId: resolvedId,
+    status: 'cancelled',
+    cancelled: true,
+    ...(workerResponse !== undefined ? { workerResponse } : {}),
+  };
+}
