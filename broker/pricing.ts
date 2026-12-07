@@ -14,6 +14,7 @@ export type Resolver = (req: FastifyRequest) => Promise<Config | null> | Config 
 export interface Options {
   isExempt?: (req: FastifyRequest) => Promise<boolean> | boolean;
   metered?: boolean;
+  overlap?: boolean;
 }
 
 export const SKETCH_ATOMICS = 5000n;
@@ -24,6 +25,8 @@ export const BPS_DENOMINATOR = 10000n;
 export const PRICING = {
   vibe: { amountWei: '50000', priceUsd: 0.05, action: 'vibe' },
   composer: { amountWei: '50000', priceUsd: 0.05, action: 'composer' },
+  assistant: { amountWei: '10000', priceUsd: 0.01, action: 'editor-assistant' },
+  companion: { amountWei: '20000', priceUsd: 0.02, action: 'editor-companion' },
   conceptsAll: { amountWei: '50000', priceUsd: 0.05, action: 'video-concepts-all' },
   conceptsSingle: { amountWei: '20000', priceUsd: 0.02, action: 'video-concepts-single' },
   storyboard: { amountWei: '20000', priceUsd: 0.02, action: 'video-storyboard' },
@@ -35,8 +38,77 @@ export const PRICING = {
   generationFast: { amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' },
   generationMaster: { amountWei: '100000', priceUsd: 0.1, action: 'generation-master' },
   edit: { amountWei: '20000', priceUsd: 0.02, action: 'edit' },
+  isolate2Stem: { amountWei: '20000', priceUsd: 0.02, action: 'isolate-2stem' },
+  isolate6Stem: { amountWei: '30000', priceUsd: 0.03, action: 'isolate-6stem' },
   voiceTrain: { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' },
 } as const satisfies Record<string, Config>;
+
+export type Tier = 'fast' | 'balanced' | 'master';
+
+const EDIT_TIER_ATOMICS: Record<Tier, bigint> = {
+  fast: 20_000n,
+  balanced: 30_000n,
+  master: 40_000n,
+};
+
+export function priceGeneration(params: {
+  modelVariant?: string | null;
+  qualityTier?: string | null;
+}): Config {
+  const variant = String(params.modelVariant || '').trim().toLowerCase();
+  const tier = String(params.qualityTier || '').trim().toLowerCase();
+  return variant === 'sft' || (!variant && tier === 'master')
+    ? PRICING.generationMaster
+    : PRICING.generationFast;
+}
+
+export function priceEdit(params: {
+  qualityTier?: string | null;
+  modelQuality?: string | null;
+  modelVariant?: string | null;
+  batchSize?: number | null;
+  variations?: number | null;
+  action?: string;
+}): Config {
+  const tierRaw = params.qualityTier ?? (
+    params.modelQuality === 'turbo' || params.modelVariant === 'turbo'
+      ? 'fast'
+      : params.modelQuality === 'sft' || params.modelVariant === 'sft'
+        ? 'master'
+        : 'balanced'
+  );
+  const tier: Tier = tierRaw === 'master' ? 'master' : tierRaw === 'fast' ? 'fast' : 'balanced';
+  const rawBatch = Number(params.batchSize ?? params.variations ?? 1);
+  const batch = Number.isFinite(rawBatch) ? Math.max(1, Math.min(2, Math.floor(rawBatch))) : 1;
+  const atomics = EDIT_TIER_ATOMICS[tier] * BigInt(batch);
+  return {
+    amountWei: String(atomics),
+    priceUsd: Number(atomics) / 1_000_000,
+    action: params.action ?? 'edit',
+  };
+}
+
+export function priceIsolate(params: {
+  stemType?: string | null;
+  separatorMode?: string | null;
+  separatorModel?: string | null;
+}): Config {
+  const model = (params.separatorModel || '').toLowerCase();
+  const mode = (params.separatorMode || '').toLowerCase();
+  const stem = (params.stemType || '').toLowerCase();
+  if (
+    model.includes('6stem') ||
+    model.includes('drum_kit') ||
+    mode.includes('6-stem') ||
+    mode.includes('6stem') ||
+    mode.includes('drum') ||
+    stem === '6stem' ||
+    stem === 'drum_kit'
+  ) {
+    return PRICING.isolate6Stem;
+  }
+  return PRICING.isolate2Stem;
+}
 
 export function computeCreatorShare(gross: bigint, prevGross?: bigint): bigint {
   const cumulative = (gross * CREATOR_SHARE_BPS) / BPS_DENOMINATOR;
