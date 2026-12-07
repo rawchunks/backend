@@ -441,6 +441,164 @@ function extractLayerExpressions(
   return { layers };
 }
 
+interface ParsedCall {
+  name: string;
+  rawArg: string;
+  stringArg: string | null;
+}
+
+function parseLayerCalls(expr: string): { calls: ParsedCall[]; error?: string } {
+  let cursor = skipWhitespace(expr, 0);
+  if (cursor >= expr.length || !isIdentStart(expr[cursor])) {
+    return {
+      calls: [],
+      error: `Invalid expression "${expr}". Every pattern layer must start with s("..."), sound("..."), note("..."), n("..."), or chord("...").`,
+    };
+  }
+
+  const rootStart = cursor;
+  while (cursor < expr.length && isIdentChar(expr[cursor])) cursor++;
+  const rootName = expr.slice(rootStart, cursor);
+  cursor = skipWhitespace(expr, cursor);
+
+  if (!GENERATOR_SET.has(rootName) || cursor >= expr.length || expr[cursor] !== '(') {
+    return {
+      calls: [],
+      error: `Invalid expression "${expr}". Every pattern layer must start with s("..."), sound("..."), note("..."), n("..."), or chord("...").`,
+    };
+  }
+
+  const rootClose = findMatchingParen(expr, cursor);
+  if (rootClose === -1) {
+    return { calls: [], error: `Unbalanced parentheses in ${rootName}(...)` };
+  }
+
+  const rootRawArg = expr.slice(cursor + 1, rootClose);
+  const rootStrArg = parseQuotedString(rootRawArg);
+  if (rootStrArg === null || !rootStrArg.trim()) {
+    return {
+      calls: [],
+      error: `${rootName}(...) requires a non-empty quoted mini-notation string`,
+    };
+  }
+
+  const calls: ParsedCall[] = [{ name: rootName, rawArg: rootRawArg, stringArg: rootStrArg }];
+  cursor = rootClose + 1;
+
+  while (cursor < expr.length) {
+    cursor = skipWhitespace(expr, cursor);
+    if (cursor >= expr.length) break;
+    if (expr[cursor] === ';') {
+      cursor++;
+      continue;
+    }
+    if (expr[cursor] !== '.') {
+      return {
+        calls: [],
+        error: `Unexpected token "${expr.slice(cursor, cursor + 24).trim()}" in layer expression (separate stack layers with commas).`,
+      };
+    }
+    cursor = skipWhitespace(expr, cursor + 1);
+    if (cursor >= expr.length || !isIdentStart(expr[cursor])) {
+      return { calls: [], error: 'Expected method name after "."' };
+    }
+    const methodStart = cursor;
+    while (cursor < expr.length && isIdentChar(expr[cursor])) cursor++;
+    const methodName = expr.slice(methodStart, cursor);
+    cursor = skipWhitespace(expr, cursor);
+
+    if (cursor >= expr.length || expr[cursor] !== '(') {
+      return {
+        calls: [],
+        error: `Invalid property access ".${methodName}" — expected a chained method call.`,
+      };
+    }
+
+    const methodClose = findMatchingParen(expr, cursor);
+    if (methodClose === -1) {
+      return { calls: [], error: `Unbalanced parentheses in .${methodName}(...)` };
+    }
+    const rawArg = expr.slice(cursor + 1, methodClose);
+    calls.push({
+      name: methodName,
+      rawArg,
+      stringArg: parseQuotedString(rawArg),
+    });
+    cursor = methodClose + 1;
+  }
+
+  return { calls };
+}
+
+function stripMiniTokenModifiers(raw: string): string {
+  let token = raw.trim();
+  let prev = '';
+  while (token !== prev) {
+    prev = token;
+    token = token
+      .replace(/\?[\d.]*$/, '')
+      .replace(/\/[\d.]+$/, '')
+      .replace(/\*[\d.]+$/, '')
+      .replace(/@[\d.]+$/, '')
+      .replace(/!\d+$/, '')
+      .trim();
+  }
+  return token;
+}
+
+function analyzeMiniNotation(content: string, isDrumOnly: boolean): string | null {
+  if (/(?:\.scale\s*\(|\.s\s*\(|\bn\s*\(|\bnote\s*\(|\bsound\s*\()/i.test(content)) {
+    return 'Do not put n(...), .scale(...), or .s(...) inside a quoted string. Write n("0 2 4 6").scale("Root:mode").s("sine") as chained method calls.';
+  }
+  if (/\bx\(\s*\d+\s*,\s*\d+/.test(content)) {
+    return 'Replace placeholder "x(k,n)" with a valid drum token such as hh(5,8,1), bd(3,8), cp(3,8,2), or perc(5,16).';
+  }
+  if (/<[^>]+>\s+<[^>]+>\s+<[^>]+>\s+<[^>]+>/.test(content)) {
+    return 'To sequence a 4-bar progression across 4 cycles, use ONE outer angle-bracket group containing 4 bracketed bars: "<[bar1] [bar2] [bar3] [bar4]>", not 4 separate "<...> <...> <...> <...>" groups in the same bar.';
+  }
+
+  // Expand or resolve Euclidean notation token(k,n[,r]) before atom inspection
+  const expanded = content.replace(
+    /(\[[^\]]+\]|[a-zA-Z0-9_#-]+)\(\s*(-?\d+)\s*,\s*(-?\d+)(?:\s*,\s*(-?\d+))?\s*\)/g,
+    (_, target: string, kStr: string, nStr: string) => {
+      const k = parseInt(kStr, 10);
+      const n = parseInt(nStr, 10);
+      if (!Number.isFinite(k) || !Number.isFinite(n) || n <= 0 || k <= 0) return '~';
+      return target;
+    }
+  );
+
+  // Reject any leftover malformed parentheses inside mini-notation
+  if (/[()]/.test(expanded)) {
+    return 'Malformed Euclidean notation inside mini-notation string. Use token(k,n) or token(k,n,r) with positive integers.';
+  }
+
+  const rawAtoms = expanded
+    .replace(/[\[\]<>,|]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let playableCount = 0;
+  for (const rawAtom of rawAtoms) {
+    const atom = stripMiniTokenModifiers(rawAtom);
+    if (!atom || REST_TOKENS.has(atom.toLowerCase())) continue;
+    playableCount++;
+
+    if (isDrumOnly) {
+      const base = atom.split(':')[0].toLowerCase();
+      if (!DRUM_TOKEN_SET.has(base)) {
+        return `Unsupported sound token "${base}" in s("..."). Use supported drum tokens (bd, sd, cp, hh, oh, rim, tom, perc, shaker, ride, crash) or melodic note("...").s("sawtooth"|"square"|"triangle"|"sine").`;
+      }
+    }
+  }
+
+  if (playableCount === 0) {
+    return 'Pattern produces 0 playable events (contains only rests).';
+  }
+
+  return null;
+}
+
 export function validateGeneratedStrudelPattern(code: string): { valid: boolean; error?: string } {
   const trimmed = code.trim();
   if (!trimmed) {
