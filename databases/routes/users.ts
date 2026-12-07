@@ -14,6 +14,7 @@ import {
   putUserConsent,
   putUserGuides,
   putWalletPair,
+  searchUsers,
   socialLinkSchema,
   updateProfile,
 } from '../users.js';
@@ -95,8 +96,19 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
 
   app.get('/users', async (request, reply) => {
     try {
+      const { addresses, q, limit } = request.query as {
+        addresses?: string;
+        q?: string;
+        limit?: string;
+      };
+      if (typeof q === 'string') {
+        reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=30');
+        const trimmed = q.trim();
+        if (!trimmed) return reply.send([]);
+        const parsedLimit = limit !== undefined && Number.isFinite(Number(limit)) ? Number(limit) : 5;
+        return reply.send(await searchUsers(trimmed, parsedLimit));
+      }
       reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
-      const { addresses } = request.query as { addresses?: string };
       if (!addresses || typeof addresses !== 'string') return reply.send([]);
       const rawList = Array.from(new Set(addresses.split(',').map((s) => s.trim()).filter(Boolean))).slice(0, 100);
       return reply.send(await getWalletPairsByAddresses(rawList));

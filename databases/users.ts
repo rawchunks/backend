@@ -671,6 +671,97 @@ export function ensureSessionPairLinked(addrs: string[], allowRebind = false): v
   });
 }
 
+export interface UserPreview {
+  evmAddress: string;
+  svmAddress: string;
+  nickname: string | null;
+  avatar: string | null;
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+export async function searchUsers(rawQuery: string, limit = 5): Promise<UserPreview[]> {
+  const clean = safeDecodeUri(rawQuery || '').trim().replace(/^@+/, '').trim();
+  if (!clean || clean.length > 128) return [];
+  const lower = clean.toLowerCase();
+  const cappedLimit = Math.max(1, Math.min(10, Math.floor(limit || 5)));
+  const escapedLower = escapeLike(lower);
+  const escapedRaw = escapeLike(clean);
+  const prefixLower = `${escapedLower}%`;
+  const prefixRaw = `${escapedRaw}%`;
+  const wordStartLower = `% ${escapedLower}%`;
+  const containsLower = `%${escapedLower}%`;
+  const tokens = lower
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 4);
+  const tokenPatterns = tokens.map((t) => `%${escapeLike(t)}%`);
+
+  const rows = await userSql`
+    SELECT evm_address, svm_address, nickname, avatar
+    FROM public.wallet_pairs
+    WHERE (evm_address IS NOT NULL OR svm_address IS NOT NULL)
+      AND (
+        LOWER(TRIM(COALESCE(nickname, ''))) LIKE ${containsLower} ESCAPE '\\'
+        OR LOWER(COALESCE(bio, '')) LIKE ${containsLower} ESCAPE '\\'
+        OR LOWER(COALESCE(evm_address, '')) LIKE ${prefixLower} ESCAPE '\\'
+        OR COALESCE(svm_address, '') LIKE ${prefixRaw} ESCAPE '\\'
+        OR (
+          jsonb_typeof(socials) = 'array'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(socials) AS s
+            WHERE LOWER(COALESCE(s->>'handle', '')) LIKE ${containsLower} ESCAPE '\\'
+          )
+        )
+        OR (
+          cardinality(${tokenPatterns}::text[]) > 1
+          AND LOWER(COALESCE(nickname, '') || ' ' || COALESCE(bio, '')) LIKE ALL(${tokenPatterns}::text[])
+        )
+      )
+    ORDER BY
+      CASE
+        WHEN LOWER(TRIM(COALESCE(nickname, ''))) = ${lower}
+          OR LOWER(COALESCE(evm_address, '')) = ${lower}
+          OR COALESCE(svm_address, '') = ${clean} THEN 0
+        WHEN LOWER(TRIM(COALESCE(nickname, ''))) LIKE ${prefixLower} ESCAPE '\\' THEN 1
+        WHEN LOWER(COALESCE(nickname, '')) LIKE ${wordStartLower} ESCAPE '\\' THEN 2
+        WHEN LOWER(COALESCE(evm_address, '')) LIKE ${prefixLower} ESCAPE '\\'
+          OR COALESCE(svm_address, '') LIKE ${prefixRaw} ESCAPE '\\' THEN 3
+        WHEN LOWER(COALESCE(nickname, '')) LIKE ${containsLower} ESCAPE '\\' THEN 4
+        WHEN jsonb_typeof(socials) = 'array'
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(socials) AS s
+            WHERE LOWER(COALESCE(s->>'handle', '')) LIKE ${containsLower} ESCAPE '\\'
+          ) THEN 5
+        ELSE 6
+      END ASC,
+      CASE WHEN nickname IS NOT NULL AND TRIM(nickname) <> '' THEN 0 ELSE 1 END ASC,
+      CASE WHEN avatar IS NOT NULL AND TRIM(avatar) <> '' THEN 0 ELSE 1 END ASC,
+      LENGTH(COALESCE(nickname, '')) ASC,
+      LOWER(COALESCE(nickname, '')) ASC
+    LIMIT ${cappedLimit}
+  `;
+
+  const out: UserPreview[] = [];
+  for (const row of rows) {
+    const evm = row.evm_address ? parseAddress(row.evm_address).value : '';
+    const svm = row.svm_address ? parseAddress(row.svm_address).value : '';
+    if (!evm && !svm) continue;
+    out.push({
+      evmAddress: evm,
+      svmAddress: svm,
+      nickname: typeof row.nickname === 'string' && row.nickname.trim() ? row.nickname.trim() : null,
+      avatar: typeof row.avatar === 'string' && row.avatar.trim() ? row.avatar.trim() : null,
+    });
+  }
+  return out;
+}
+
 export async function listRoleMembers(search?: string): Promise<WalletPair[]> {
   const clean = search?.trim();
   const rows = clean
