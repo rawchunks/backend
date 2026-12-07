@@ -24,7 +24,9 @@ describe('bounded and valid database operations', () => {
     await expect(listAllSongs(limit)).rejects.toThrow(); expect(mocks.driver).not.toHaveBeenCalled();
   });
   it('retains valid large explicit catalog limits without an invented cap', async () => {
-    await listAllSongs(1000000); expect(mocks.driver.mock.calls[0][1]).toEqual([true, 1000000]);
+    await listAllSongs(1000000);
+    expect(mocks.driver.mock.calls[0][1][0]).toBe(true);
+    expect(mocks.driver.mock.calls[0][1].at(-1)).toBe(1000000);
   });
   it.each([['song', createSong], ['voice', createVoice]])('normalizes EVM creator before %s insert', async (_name, create) => {
     await (create as any)({ id: 'fixture', title: 'Fixture', name: 'Fixture', creator: evm, url: 'https://fixture.invalid/audio' });

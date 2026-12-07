@@ -179,9 +179,14 @@ describe('stem, take and commit query semantics', () => {
     expect(params()).toEqual([0, 0, false, false, stem.id]);
   });
   it('returns null for mixer update of a missing stem', async () => expect(await updateStemMixer('missing', { volume: 1 })).toBeNull());
-  it.each([[deleteSong, 'songs'], [deleteTake, 'takes']])('deletes %s using a bound ID', async (remove, tableName) => {
-    expect(await remove('fixture-id')).toBe(false);
-    expect(query()).toBe(`delete from "${tableName}" where "${tableName}"."id" = $1 returning "id"`);
+  it('deletes songs using a bound ID after checking snippet assets', async () => {
+    expect(await deleteSong('fixture-id')).toBe(false);
+    expect(query(1)).toBe('delete from "songs" where "songs"."id" = $1 returning "id"');
+    expect(params(1)).toEqual(['fixture-id']);
+  });
+  it('deletes takes using a bound ID', async () => {
+    expect(await deleteTake('fixture-id')).toBe(false);
+    expect(query()).toBe('delete from "takes" where "takes"."id" = $1 returning "id", "song_id"');
     expect(params()).toEqual(['fixture-id']);
   });
   it.each([deleteSong, deleteTake])('propagates delete failures', async (remove) => {

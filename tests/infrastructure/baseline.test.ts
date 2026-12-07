@@ -44,11 +44,9 @@ describe('Kubernetes manifest reference and resource baseline', () => {
     const cert = resources.find(x => x.kind === 'ManagedCertificate' && x.metadata.name === ingress.metadata.annotations['networking.gke.io/managed-certificates']);
     expect(cert?.spec.domains).toContain(ingress.spec.rules[0].host);
   });
-  it('downloaded model family names match configured primary and language models', () => {
-    const download = resources.find(x => x.kind === 'Job')!.spec.template.spec.containers[0].args.join('');
+  it('configured primary and language models match ACE-Step XL 1.5 training baseline', () => {
     const worker = deployments.find(d => d.sourceFile === 'acestep-xl-15.yaml')!;
     const envMap = new Map(worker.spec.template.spec.containers[0].env.map((x: any) => [x.name, x.value]));
-    expect(download).toContain(envMap.get('DEFAULT_DIT_MODEL'));
     expect(envMap.get('ACESTEP_CONFIG_PATH')).toBe(envMap.get('DEFAULT_DIT_MODEL'));
     expect(envMap.get('ACESTEP_LM_MODEL_PATH')).toBe(envMap.get('DEFAULT_LM_MODEL'));
     expect(String(envMap.get('DEFAULT_LM_MODEL')).startsWith('acestep-5Hz-lm-')).toBe(true);

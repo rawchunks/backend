@@ -1,5 +1,9 @@
 import Fastify, { type FastifyInstance } from 'fastify';
+import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import { privateKeyToAccount } from 'viem/accounts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { verifyTelegramAuthData } from '../../oauth/providers.js';
+import { attachTestSessionHook, tokenForAddress } from '../support/session.js';
 const mocks = vi.hoisted(() => ({
   getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
   getSongById: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(), preserveLicensedRemixesBeforeDelete: vi.fn(), incrementSongPlay: vi.fn(),
@@ -15,16 +19,30 @@ vi.mock('../../databases/albums.js', async original => ({ ...await original<any>
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
-const evm = `0x${'a'.repeat(40)}`;
-const svm = 'So11111111111111111111111111111111111111112';
+const testEvmAccount = privateKeyToAccount('0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
+const evm = testEvmAccount.address.toLowerCase();
+const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+function toBase58(bytes: Uint8Array): string {
+  let num = 0n;
+  for (const b of bytes) num = (num << 8n) + BigInt(b);
+  let out = '';
+  while (num > 0n) { out = B58[Number(num % 58n)] + out; num /= 58n; }
+  for (const b of bytes) { if (b === 0) out = '1' + out; else break; }
+  return out || '1';
+}
+const svmKeys = generateKeyPairSync('ed25519');
+const svm = toBase58(svmKeys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32));
+const signSvm = (msg: string) => toBase58(cryptoSign(null, Buffer.from(msg, 'utf8'), svmKeys.privateKey));
+let evmTermsSig = '';
 let app: FastifyInstance;
 beforeEach(async () => {
   process.env.NETWORK_MODE = 'testnet';
+  if (!evmTermsSig) evmTermsSig = await testEvmAccount.signMessage({ message: 'terms' });
   for (const fn of Object.values(mocks)) fn.mockReset();
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
   mocks.getWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
   mocks.getUserConsent.mockResolvedValue(null);
-  mocks.putUserConsent.mockResolvedValue({ evmAddress: evm, signature: 'fixture' });
+  mocks.putUserConsent.mockResolvedValue({ evmAddress: evm, signature: evmTermsSig });
   mocks.listSongsByCreator.mockResolvedValue([]); mocks.listAllSongs.mockResolvedValue([]);
   mocks.getSongById.mockImplementation(async id => ({ id, creator: evm, public: true }));
   mocks.getFullSongProject.mockResolvedValue({ song: { id: 'song-1' }, stems: [], takes: [] });
@@ -32,7 +50,10 @@ beforeEach(async () => {
   mocks.incrementSongPlay.mockResolvedValue({ id: 'song-1', plays: 1, last_played_at: null });
   mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
   mocks.listStemsBySong.mockResolvedValue([]); mocks.listTakesBySong.mockResolvedValue([]); mocks.deleteTake.mockResolvedValue(true);
-  app = Fastify({ logger: false }); app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= evm; }); await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
+  app = Fastify({ logger: false });
+  app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= evm; });
+  attachTestSessionHook(app);
+  await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
 });
 afterEach(async () => app.close());
 
@@ -95,18 +116,39 @@ describe('wallet and consent HTTP routes', () => {
     expect((await app.inject(`/api/user/consent/${evm}`)).json()).toEqual({ error: 'Failed to check consent' });
   });
   it.each(['POST', 'PUT'] as const)('records consent through %s with defaults and recognized optional fields', async (method) => {
-    const response = await app.inject({ method, url: '/api/user/consent', payload: { evmAddress: evm, svmAddress: svm, signature: 'fixture', message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', ignored: true } });
+    const response = await app.inject({ method, url: '/api/user/consent', payload: { evmAddress: evm, svmAddress: svm, signature: evmTermsSig, message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', ignored: true } });
     expect(response.statusCode).toBe(200);
-    expect(mocks.putUserConsent).toHaveBeenCalledWith({ address: evm, svmAddress: svm, signature: 'fixture', message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', policyVersion: '1.0.0', chainId: undefined });
+    expect(mocks.putUserConsent).toHaveBeenCalledWith({ address: evm, svmAddress: svm, signature: evmTermsSig, message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', policyVersion: '1.0.0', chainId: undefined });
   });
   it.each([{ address: evm }, { evmAddress: evm }, { svmAddress: svm }])('chooses the supported consent address alias %j', async (address) => {
-    const response = await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': address.address ?? address.evmAddress ?? address.svmAddress! }, payload: { ...address, signature: 'fixture' } });
+    const targetAddr = address.address ?? address.evmAddress ?? address.svmAddress!;
+    const sig = targetAddr === svm ? signSvm('terms') : evmTermsSig;
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': targetAddr }, payload: { ...address, signature: sig, message: 'terms' } });
     expect(response.statusCode).toBe(200);
-    expect(mocks.putUserConsent.mock.calls[0][0].address).toBe(address.address ?? address.evmAddress ?? address.svmAddress);
+    expect(mocks.putUserConsent.mock.calls[0][0].address).toBe(targetAddr);
   });
   it('prefers explicit address when multiple aliases are supplied', async () => {
-    await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': svm }, payload: { address: svm, evmAddress: evm, signature: 'fixture' } });
+    await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': svm }, payload: { address: svm, evmAddress: evm, signature: signSvm('terms'), message: 'terms' } });
     expect(mocks.putUserConsent.mock.calls[0][0].address).toBe(svm);
+  });
+  it('rejects forged consent signatures for external wallets', async () => {
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: `0x${'11'.repeat(65)}`, message: 'terms' } });
+    expect(response.statusCode).toBe(401);
+    expect(mocks.putUserConsent).not.toHaveBeenCalled();
+  });
+  it('blocks an external Solana wallet from grafting onto an unlinked external EVM account', async () => {
+    mocks.getWalletPair.mockResolvedValueOnce({ evmAddress: evm, svmAddress: '' });
+    const response = await app.inject({
+      method: 'PUT',
+      url: '/api/user',
+      headers: { 'x-session-user-address': svm, 'x-session-token': tokenForAddress(svm) },
+      payload: { evmAddress: evm, svmAddress: svm },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(mocks.putWalletPair).not.toHaveBeenCalled();
+  });
+  it('rejects expired Telegram OAuth auth_date replays', () => {
+    expect(() => verifyTelegramAuthData({ id: '42', auth_date: Math.floor(Date.now() / 1000) - 3600, hash: 'deadbeef' }, 'bot-token')).toThrow(/Expired or invalid Telegram/);
   });
   it.each([{}, { signature: 'fixture' }, { address: evm, signature: '' }, { address: evm, signature: 1 }, { address: evm, signature: 'fixture', metadata: [] }, { address: '', signature: 'fixture' }])('rejects malformed consent body %j before write', async (payload) => {
     expect((await app.inject({ method: 'POST', url: '/api/user/consent', payload })).statusCode).toBe(400);
@@ -114,11 +156,11 @@ describe('wallet and consent HTTP routes', () => {
   });
   it('returns 500 for consent transport errors', async () => {
     mocks.putUserConsent.mockRejectedValueOnce(new Error('fixture wallet not paired'));
-    expect((await app.inject({ method: 'PUT', url: '/api/user/consent', payload: { address: evm, signature: 'fixture' } })).statusCode).toBe(500);
+    expect((await app.inject({ method: 'PUT', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: 'terms' } })).statusCode).toBe(500);
   });
   it('uses consent-write fallback message for errors without message', async () => {
     mocks.putUserConsent.mockRejectedValueOnce({});
-    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: 'fixture' } });
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: 'terms' } });
     expect(response.json()).toEqual({ error: 'Failed to record consent' });
   });
   it('rejects malformed JSON in Fastify before route execution', async () => {

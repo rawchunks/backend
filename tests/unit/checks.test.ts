@@ -145,6 +145,7 @@ import * as webhook from '../../checks/webhook.js';
 import * as checkStore from '../../checks/store.js';
 import { ChecksService, checksService } from '../../checks/service.js';
 import { checksRouter } from '../../checks/router.js';
+import { attachTestSessionHook } from '../support/session.js';
 
 const OWNER_EVM = `0x${'a'.repeat(40)}`;
 const OWNER_SVM = 'So11111111111111111111111111111111111111112';
@@ -212,6 +213,7 @@ beforeEach(async () => {
   });
 
   app = Fastify({ logger: false });
+  attachTestSessionHook(app);
   installPaymentLifecycle(app);
   installCreditBilling(app);
   await app.register(checksRouter, { prefix: '/api/checks' });

@@ -67,6 +67,7 @@ import {
   reorderAlbumSongs,
 } from '../../databases/albums.js';
 import { cacheSet, l1Del, l1Get } from '../../databases/cache.js';
+import { attachTestSessionHook } from '../support/session.js';
 
 const ownerEvm = `0x${'a'.repeat(40)}`;
 const ownerSvm = 'So11111111111111111111111111111111111111112';
@@ -87,6 +88,7 @@ beforeEach(async () => {
   vi.clearAllMocks();
   await clearPostgres();
   app = Fastify({ logger: false });
+  attachTestSessionHook(app);
   await app.register(databaseRouter, { prefix: '/api' });
   await app.ready();
 });
@@ -395,9 +397,9 @@ describe('album security, dual ownership, draft privacy, headers, and cache inva
     await addSongToAlbum(publicAlbum.id, testnetTrack.id);
     await addSongToAlbum(publicAlbum.id, mainnetOnlyTrack.id);
 
-    // Private album requires owner (400 unauthenticated, 403 non-owner, 200 owner).
+    // Private album requires owner (401 unauthenticated, 403 non-owner, 200 owner).
     const privUnauth = await app.inject(`/api/albums/${privateAlbum.id}`);
-    expect(privUnauth.statusCode).toBe(400);
+    expect(privUnauth.statusCode).toBe(401);
     expect(privUnauth.headers.vary).toBe(VARY_EXPECTED);
 
     const privOther = await app.inject({

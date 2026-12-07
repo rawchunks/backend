@@ -24,7 +24,7 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     const userTables = (await postgres.user.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     const songTables = (await postgres.song.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     expect(userTables.sort()).toEqual(['blog_posts', 'follows', 'wallet_pairs']);
-    expect(songTables.sort()).toEqual(['album_songs', 'albums', 'checks', 'comments', 'commits', 'genre_covers', 'likes', 'playlists', 'song_earnings', 'songs', 'stems', 'takes', 'voice_adapters', 'voices']);
+    expect(songTables.sort()).toEqual(['album_songs', 'albums', 'blobs', 'branches', 'checks', 'comments', 'commits', 'genre_covers', 'lanes', 'likes', 'members', 'playlists', 'schema_migrations', 'snapshots', 'song_earnings', 'songs', 'stems', 'takes', 'voice_adapters', 'voices']);
   });
   it('repairs stale active flags by matching the persisted lane URL without changing any audio', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake({ ...f.take, url: f.stem.url });
