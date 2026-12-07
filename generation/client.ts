@@ -403,11 +403,6 @@ export class Client {
     return { formatted_caption: data.formatted_caption ?? data.caption ?? caption, formatted_lyrics: data.formatted_lyrics ?? data.lyrics ?? lyrics ?? '' };
   }
 
-  async createRandomSample(query: string): Promise<{ caption: string; lyrics: string; bpm: number; key_scale: string; audio_duration: number }> {
-    const data = this.unwrap(await this.request('/create_random_sample', { query }));
-    return { caption: data.caption ?? '', lyrics: data.lyrics ?? '', bpm: data.bpm, key_scale: data.key_scale, audio_duration: data.audio_duration };
-  }
-
   async createSample(query: string, instrumental = false, vocalLanguage?: string): Promise<{ caption: string; lyrics: string; bpm?: number; key_scale?: string; duration?: number }> {
     const data = this.unwrap(await this.request('/v1/create_sample', { query, instrumental, ...(vocalLanguage ? { vocal_language: vocalLanguage } : {}) }));
     return { caption: data.caption ?? '', lyrics: data.lyrics ?? '', bpm: data.bpm, key_scale: data.keyscale ?? data.key_scale, duration: data.duration };
@@ -415,8 +410,3 @@ export class Client {
 }
 
 export const client = new Client();
-export type ReleaseTaskPayload = Release;
-export type ReleaseTaskResponse = Result;
-export type QueryResultItem = Item;
-export type QueryResultResponse = Query;
-export const acestepClient = client;

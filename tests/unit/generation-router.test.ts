@@ -3,10 +3,11 @@ import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn() }));
 vi.mock('../../broker/valkey.js', () => ({ subscribeTask: m.subscribeTask }));
-vi.mock('../../generation/service.js', () => ({ generationService: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
-vi.mock('../../generation/client.js', () => ({ acestepClient: { formatInput: m.formatInput, createSample: m.createSample } }));
+vi.mock('../../generation/service.js', () => ({ service: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
+vi.mock('../../generation/client.js', () => ({ client: { formatInput: m.formatInput, createSample: m.createSample } }));
 vi.mock('../../databases/songs.js', () => ({ getFullSongProject: m.getFullSongProject }));
-vi.mock('../../databases/users.js', () => ({ readSong: m.readSong, readUser: vi.fn() }));
+vi.mock('../../databases/guard.js', () => ({ readSong: m.readSong, readUser: vi.fn(), checkUserOrPair: vi.fn(async () => {}) }));
+vi.mock('../../storage/bucket.js', () => ({ getR2Url: m.getR2Url }));
 vi.mock('../../storage/r2.js', () => ({
   uploadToR2: m.uploadToR2,
   resolveInFlightAudio: m.resolveInFlightAudio,
@@ -261,7 +262,7 @@ describe('generation Fastify routing and schemas', () => {
     [{ ...base, voiceReferenceUrl: 'not-a-url' }], [{ ...base, voiceCoverStrength: -1 }],
     [{ ...base, voiceCoverStrength: 1.01 }], [{ ...base, tags: [1] }], [{}], [null],
   ])('rejects invalid generation body %j without invoking the service', async (payload) => {
-    const result = await app.inject({ method: 'POST', url: '/api/generate', payload });
+    const result = await app.inject({ method: 'POST', url: '/api/generate', payload: payload as any });
     expect(result.statusCode).toBe(400); expect(m.initiateGeneration).not.toHaveBeenCalled();
     expect(result.json()).toHaveProperty('error');
   });

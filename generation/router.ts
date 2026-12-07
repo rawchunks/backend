@@ -1,32 +1,33 @@
-import { stateStreams } from '../broker/stream.js';
-import { subscribeTask } from '../broker/valkey.js';
 import type { FastifyPluginAsync } from 'fastify';
+import type {} from '@fastify/multipart';
 import { z } from 'zod';
+import { extractSessionToken, verifyComposeToken } from '../broker/compose.js';
+import { bindTaskPayment, deferPayment, requireSessionPayment } from '../broker/payment.js';
+import { PRICING } from '../broker/pricing.js';
+import { stateStreams, streamTask } from '../broker/stream.js';
+import { subscribeTask } from '../broker/valkey.js';
+import { checkUserOrPair, readUser } from '../databases/guard.js';
+import { getR2Url } from '../storage/bucket.js';
+import { serveMedia } from '../storage/r2.js';
+import { client } from './client.js';
+import { resolveCoverContext } from './context.js';
+import { coverSchema, generateCoverArt, storeCover } from './cover.js';
 import { generateSchema } from './schema.js';
-import { generationService } from './service.js';
-import { acestepClient } from './client.js';
-import { getR2Url, serveMedia } from '../storage/r2.js';
-import { bindTaskPayment, deferPayment, extractSessionToken, verifyComposeToken, requireSessionPayment } from '../broker/payment.js';
-import { checkUserOrPair, readUser } from '../databases/users.js';
-import { coverSchema, generateCoverArt, resolveCoverContext, storeCover } from './cover.js';
+import { service } from './service.js';
 
-const requireUserUnlessUnitTest = async (request: any) => {
+const requireUserUnlessUnitTest = (request: any) => {
   const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
   if (!isTestMode || request.headers['x-test-require-session']) {
-    const { readUser } = await import('../databases/users.js');
     readUser(request);
   }
 };
 
-const generationPricing = (request: any) => {
-  const isMaster = request.body?.modelVariant === 'sft';
-  return isMaster
-    ? { amountWei: '100000', priceUsd: 0.10, action: 'generation-master' }
-    : { amountWei: '50000', priceUsd: 0.05, action: 'generation-fast' };
-};
+const generationPricing = (request: any) =>
+  request.body?.modelVariant === 'sft' ? PRICING.generationMaster : PRICING.generationFast;
 
 export const generationRouter: FastifyPluginAsync = async (fastify) => {
   const streamState = stateStreams(fastify);
+
   fastify.post('/generate', {
     preHandler: [
       async (request, reply) => {
@@ -64,7 +65,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
       }
       const parsed = (request as any).validatedGeneration ?? generateSchema.parse(request.body);
       deferPayment(request);
-      const result = await generationService.initiateGeneration(parsed);
+      const result = await service.initiateGeneration(parsed);
       await bindTaskPayment(request, { kind: 'generate', taskId: result.taskId, songId: result.songId });
       return reply.status(202).send(result);
     } catch (err: any) {
@@ -77,7 +78,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { taskId } = z.object({ taskId: z.string().min(1) }).parse(request.params);
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.query);
-      const result = await generationService.checkStatusAndFinalize(taskId, songId);
+      const result = await service.checkStatusAndFinalize(taskId, songId);
       return reply.send(result);
     } catch (err: any) {
       request.log.error(err);
@@ -90,52 +91,21 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     try {
       ({ taskId } = z.object({ taskId: z.string().min(1).max(256) }).parse(request.params));
       ({ songId } = z.object({ songId: z.string().min(1) }).parse(request.query));
-    } catch (error: any) { return reply.code(400).send({ error: error.message }); }
-    let finalizingTimer: ReturnType<typeof setInterval> | undefined;
-    const clearFinalizingTimer = () => {
-      if (finalizingTimer) {
-        clearInterval(finalizingTimer);
-        finalizingTimer = undefined;
-      }
-    };
-    reply.raw.on('close', clearFinalizingTimer);
-    return streamState(request, reply, {
-      read: async () => {
-        try {
-          return await generationService.checkStatusAndFinalize(taskId, songId);
-        } finally {
-          clearFinalizingTimer();
-        }
-      },
-      terminal: result => ['ready', 'error'].includes(result.status),
+    } catch (error: any) {
+      return reply.code(400).send({ error: error.message });
+    }
+    return streamTask(streamState, request, reply, {
+      read: () => service.checkStatusAndFinalize(taskId, songId),
       subscribe: (message, error) => subscribeTask(taskId, message, error),
       intervalMs: 3000,
-      event: (value, send, update) => {
-        const event = JSON.parse(value);
-        if (['succeeded', 'failed'].includes(event.status)) {
-          if (event.status === 'succeeded' && !finalizingTimer) {
-            let synthProgress = 89;
-            finalizingTimer = setInterval(() => {
-              if (synthProgress < 98) {
-                synthProgress = Math.min(98, synthProgress + 2);
-                send({ status: 'processing', progress: synthProgress });
-              }
-            }, 600);
-            finalizingTimer.unref?.();
-          }
-          void update();
-        } else {
-          send({ status: event.status === 'running' ? 'processing' : 'pending', progress: Math.round((event.progress ?? 0) * 100) });
-        }
-      },
     });
   });
 
   fastify.post('/format', async (request, reply) => {
     try {
-      await requireUserUnlessUnitTest(request);
+      requireUserUnlessUnitTest(request);
       const { prompt, lyrics } = z.object({ prompt: z.string().refine((value) => value.trim().length > 0), lyrics: z.string().optional() }).parse(request.body);
-      return reply.send(await acestepClient.formatInput(prompt, lyrics));
+      return reply.send(await client.formatInput(prompt, lyrics));
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Failed to format input' });
     }
@@ -143,9 +113,9 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
 
   fastify.post('/sample', async (request, reply) => {
     try {
-      await requireUserUnlessUnitTest(request);
+      requireUserUnlessUnitTest(request);
       const { query, instrumental, vocalLanguage } = z.object({ query: z.string().optional(), instrumental: z.boolean().optional(), vocalLanguage: z.string().optional() }).parse(request.body);
-      return reply.send(await acestepClient.createSample(query || 'electronic', instrumental ?? false, vocalLanguage));
+      return reply.send(await client.createSample(query || 'electronic', instrumental ?? false, vocalLanguage));
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({ error: err.message || 'Failed to create sample' });
     }
@@ -153,7 +123,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
 
   fastify.post('/cover', async (request, reply) => {
     try {
-      await requireUserUnlessUnitTest(request);
+      requireUserUnlessUnitTest(request);
       if (request.isMultipart()) {
         let image: { bytes: Buffer; mimeType: string } | undefined;
         for await (const file of request.files({ limits: { files: 1 } })) {

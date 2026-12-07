@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('dotenv', () => ({ config: vi.fn() }));
-import { Client, client, acestepClient, cleanAudioPath } from '../../generation/client.js';
+import { Client, client, cleanAudioPath } from '../../generation/client.js';
 
 const reply = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
 let fetchMock: ReturnType<typeof vi.fn>;
@@ -26,7 +26,7 @@ describe('generation Client: audio path decoding', () => {
     expect(cleanAudioPath(input)).toBe(expected);
     expect(fetchMock).not.toHaveBeenCalled();
   });
-  it('exports the compatibility client alias as the same singleton', () => expect(acestepClient).toBe(client));
+  it('exports a singleton client instance', () => expect(client).toBeInstanceOf(Client));
 });
 
 describe('generation Client: connected transport and release contracts', () => {
@@ -175,13 +175,6 @@ describe('generation Client: separation, format and sample endpoints', () => {
     fetchMock.mockResolvedValue(reply({}));
     expect((await api.formatInput('caption')).formatted_lyrics).toBe('');
   });
-  it.each([true, false])('reads %s wrapped random sample metadata', async (wrapped) => {
-    const data = { caption: 'dance', lyrics: 'song', bpm: 140, key_scale: 'D minor', audio_duration: 45 };
-    fetchMock.mockResolvedValue(reply(wrapped ? { data } : data));
-    expect(await api.createRandomSample('dance')).toEqual(data);
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ query: 'dance' });
-    expect(fetchMock.mock.calls[0][0]).toBe('http://worker.test:8001/create_random_sample');
-  });
   it.each(['keyscale', 'key_scale'])('normalizes sample %s metadata and forwards language', async (key) => {
     fetchMock.mockResolvedValue(reply({ data: { caption: 'pop', lyrics: 'ciao', bpm: 120, [key]: 'C major', duration: 60 } }));
     expect(await api.createSample('pop', true, 'it')).toEqual({ caption: 'pop', lyrics: 'ciao', bpm: 120, key_scale: 'C major', duration: 60 });
@@ -199,7 +192,7 @@ describe('generation Client: failure propagation', () => {
   const calls: Array<[string, (client: Client) => Promise<unknown>]> = [
     ['health', c => c.health()], ['release', c => c.releaseTask({ model: 'acestep-v15-xl-turbo' })],
     ['query', c => c.queryResult(['t'])], ['separate', c => c.separate({ src_audio_path: 's.wav' })],
-    ['format', c => c.formatInput('caption')], ['random sample', c => c.createRandomSample('query')],
+    ['format', c => c.formatInput('caption')],
     ['sample', c => c.createSample('query')],
   ];
   it.each(calls)('%s rejects non-success HTTP responses', async (_name, call) => {

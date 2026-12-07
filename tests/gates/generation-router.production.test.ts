@@ -1,8 +1,8 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn() }));
-vi.mock('../../generation/service.js', () => ({ generationService: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
-vi.mock('../../generation/client.js', () => ({ acestepClient: { formatInput: m.formatInput, createSample: m.createSample } }));
+vi.mock('../../generation/service.js', () => ({ service: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
+vi.mock('../../generation/client.js', () => ({ client: { formatInput: m.formatInput, createSample: m.createSample } }));
 import { generationRouter } from '../../generation/router.js';
 let app: FastifyInstance;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };
@@ -22,11 +22,11 @@ describe('generation API validation and dispatch fidelity', () => {
     expect((await app.inject({ method: 'POST', url: '/api/generate', payload: base })).statusCode).toBeGreaterThanOrEqual(500);
   });
   it.each([null, { prompt: 23 }, { prompt: ['caption'] }, { prompt: '   ' }, { prompt: 'caption', lyrics: false }])('rejects invalid formatting body %j before contacting the worker', async payload => {
-    const result = await app.inject({ method: 'POST', url: '/api/format', payload });
+    const result = await app.inject({ method: 'POST', url: '/api/format', payload: payload as any });
     expect(result.statusCode).toBe(400); expect(m.formatInput).not.toHaveBeenCalled();
   });
   it.each([null, { query: 123 }, { instrumental: 'false' }, { vocalLanguage: 42 }])('rejects invalid sample body %j before contacting the worker', async payload => {
-    const result = await app.inject({ method: 'POST', url: '/api/sample', payload });
+    const result = await app.inject({ method: 'POST', url: '/api/sample', payload: payload as any });
     expect(result.statusCode).toBe(400); expect(m.createSample).not.toHaveBeenCalled();
   });
 });

@@ -4,19 +4,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(), resolveVoice: vi.fn(), persistAudioToR2: vi.fn() }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult } }));
 vi.mock('../../databases/songs.js', () => ({ createSong: m.createSong, finalizeSong: m.finalizeSong, getSongById: m.getSongById, countUntitledSongsByCreator: m.countUntitledSongsByCreator }));
-vi.mock('../../voice/service.js', () => ({
-  resolveVoice: m.resolveVoice,
-  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
-    const tag = triggerTag?.trim();
-    if (!tag) return prompt;
-    const clean = prompt.trim();
-    if (!clean) return tag;
-    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
-  },
-}));
-vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2 }));
+vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {}) }));
+vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
+vi.mock('../../voice/service.js', async () => {
+  const actual = await vi.importActual<any>('../../voice/service.js');
+  return {
+    resolveVoice: m.resolveVoice,
+    applyVoiceTrigger: actual.applyVoiceTrigger,
+    attachVoice: (payload: any, opts: any) => actual.attachVoice(payload, opts, m.resolveVoice),
+  };
+});
+vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, isInFlightAudio: () => false }));
 import { Service } from '../../generation/service.js';
-import { STRUCTURED_TAGS, createBlock, serializeBlocksToLyrics } from '../../../app/src/lib/lyrics.js';
+import { LYRICS_CANVAS_TAGS } from '../../agents/vibe/lyrics.js';
 let api: Service;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song', lyrics: 'lyrics' };
 const task = (extras = {}) => ({ results: { 'task-1': { task_id: 'task-1', status: 'ready', audio_urls: ['raw.wav'], ...extras } } });
@@ -133,7 +133,10 @@ describe('generation finalization invariants', () => {
 describe('generation dispatch and voice integrity', () => {
   it('preserves every Lyrics Canvas directive and its section order through finalization', async () => {
     contexts.delete('task-1');
-    const lyrics = serializeBlocksToLyrics(STRUCTURED_TAGS.map((tag, index) => createBlock([tag.token], `Line ${index + 1}`)));
+    const lyrics = Object.values(LYRICS_CANVAS_TAGS)
+      .flat()
+      .map((tag, index) => `${tag.token}\nLine ${index + 1}`)
+      .join('\n\n');
     const initial = await api.initiateGeneration({ ...base, lyrics });
     expect(m.releaseTask.mock.calls[0][0].lyrics).toBe(lyrics);
     await api.checkStatusAndFinalize(initial.taskId, initial.songId);

@@ -1,5 +1,7 @@
 import { broker, contexts, resetContexts, generationContext, editContext } from '../support/task-context.js';
 vi.mock('../../broker/valkey.js', () => broker);
+vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {}) }));
+vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
@@ -9,18 +11,16 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: mocks.releaseTask, queryResult: mocks.queryResult } }));
 vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
 vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: mocks.addSongToAlbum, getAlbumById: mocks.getAlbumById }));
-vi.mock('../../voice/service.js', () => ({
-  resolveVoice: mocks.resolveVoice,
-  applyVoiceTrigger: (prompt: string, triggerTag?: string) => {
-    const tag = triggerTag?.trim();
-    if (!tag) return prompt;
-    const clean = prompt.trim();
-    if (!clean) return tag;
-    return clean.toLowerCase().includes(tag.toLowerCase()) ? clean : `${tag}, ${clean}`;
-  },
-}));
+vi.mock('../../voice/service.js', async () => {
+  const actual = await vi.importActual<typeof import('../../voice/service.js')>('../../voice/service.js');
+  return {
+    ...actual,
+    resolveVoice: mocks.resolveVoice,
+    attachVoice: (payload: any, opts: any) => actual.attachVoice(payload, opts, mocks.resolveVoice),
+  };
+});
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: mocks.persistAudioToR2 }));
-import { Service, generationService, service } from '../../generation/service.js';
+import { Service, service } from '../../generation/service.js';
 
 const base = { creatorAddress: '0xABCDEF012345', prompt: 'a soulful song', lyrics: '  [Verse]\nHello  ' };
 const parent = { id: 'song-1', title: 'Song', creator: 'creator', duration: 45, tags: ['SOUL'] };
@@ -45,7 +45,7 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('generation Service: model, lyrics and initial song', () => {
-  it('exports stable service aliases', () => expect(generationService).toBe(service));
+  it('exports the singleton generation service instance', () => expect(service).toBeInstanceOf(Service));
   it.each([
     [undefined, 'acestep-v15-xl-turbo', 8, 1], ['turbo', 'acestep-v15-xl-turbo', 8, 1], ['sft', 'acestep-v15-xl-sft', 50, 7],
   ])('routes %s generation with its model, step count and guidance', async (modelVariant, model, inference_steps, guidance_scale) => {

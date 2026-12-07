@@ -87,7 +87,7 @@ describe('finite worker transport lifetime', () => {
   it.each([
     ['health', (c: Client) => c.health()], ['release', (c: Client) => c.releaseTask({ model: 'acestep-v15-xl-turbo' })],
     ['query', (c: Client) => c.queryResult(['t'])], ['separate', (c: Client) => c.separate({ src_audio_path: 'song.wav' })],
-    ['format', (c: Client) => c.formatInput('caption')], ['random sample', (c: Client) => c.createRandomSample('query')],
+    ['format', (c: Client) => c.formatInput('caption')],
     ['sample', (c: Client) => c.createSample('query')],
   ])('%s attaches an abort deadline so a stalled worker cannot hold the API forever', async (_name, call) => {
     fetchMock.mockResolvedValue(reply({ task_id: 't', data: [], stems: {} }));

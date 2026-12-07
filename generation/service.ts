@@ -1,15 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { getTaskContext, setTaskContext, withJobLock, enqueueSnippet } from '../broker/valkey.js';
+import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { enqueueSnippet } from '../broker/queues.js';
 import { settleTaskPayment } from '../broker/payment.js';
 import { generateSchema } from './schema.js';
 import { client, refinementShift, type Release, type AudioMeta } from './client.js';
 import { createSong, finalizeSong, getSongById, countUntitledSongsByCreator } from '../databases/songs.js';
 import { addSongToAlbum, getAlbumById } from '../databases/albums.js';
-import { checkUserOrPair, parseAddress } from '../databases/users.js';
-import { resolveVoice, applyVoiceTrigger } from '../voice/service.js';
+import { parseAddress } from '../databases/address.js';
+import { checkUserOrPair } from '../databases/guard.js';
+import { attachVoice } from '../voice/service.js';
 import { isInFlightAudio, persistAudioToR2 } from '../storage/r2.js';
-import { scribeQueue } from '../scribe/service.js';
-import { partitionSongTags } from '../options.js';
+import { scribeQueue } from '../scribe/queue.js';
+import { partitionSongTags } from '../options/tags.js';
 
 export const VARIATIONS = 2;
 
@@ -124,20 +126,14 @@ export class Service {
     let voiceProvenance: Record<string, unknown> | undefined;
     if (params.voiceId) {
       if (!params.voiceMode) throw failure('Choose reference audio or a prepared saved voice');
-      const strength = params.voiceCoverStrength ?? 0.7;
-      const voice = await resolveVoice(params.voiceId, model, params.voiceMode, strength, params.creatorAddress);
-      if (voice.artifactUrl && voice.artifactDigest) {
-        payload.lora_manifest_url = voice.artifactUrl;
-        payload.lora_manifest_digest = voice.artifactDigest;
-        payload.lora_alpha = strength;
-        if (voice.triggerTag) {
-          payload.prompt = applyVoiceTrigger(payload.prompt ?? '', voice.triggerTag);
-        }
-      } else {
-        payload.reference_audio_path = voice.sampleUrl;
-        payload.audio_cover_strength = strength;
-      }
-      voiceProvenance = voice.provenance;
+      voiceProvenance = await attachVoice(payload, {
+        voiceId: params.voiceId,
+        model,
+        mode: params.voiceMode,
+        strength: params.voiceCoverStrength ?? 0.7,
+        creator: params.creatorAddress,
+        coverStrengthOnReference: true,
+      });
     } else if (params.voiceReferenceUrl) {
       payload.reference_audio_path = params.voiceReferenceUrl;
       payload.audio_cover_strength = params.voiceCoverStrength ?? 0.65;
@@ -442,6 +438,3 @@ export class Service {
 }
 
 export const service = new Service();
-export const generationService = service;
-export type GenerateParams = Generate;
-export type GenerationService = Service;
