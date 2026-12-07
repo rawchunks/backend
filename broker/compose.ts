@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import {
   ComposeSDK,
@@ -19,6 +19,7 @@ export type Body = Record<string, unknown>;
 export interface KeyPayload {
   sub: string;
   keyId: string;
+  purpose?: 'session' | 'api' | 'credit';
   network?: string;
   budgetLimit: number;
   budgetUsed: number;
@@ -31,6 +32,7 @@ export interface State {
   token: string;
   userAddress: string;
   network: string;
+  purpose?: 'session' | 'api' | 'credit';
   amountWei: string;
   action: string;
   resource: string;
@@ -52,6 +54,17 @@ export interface Settlement {
   finalAmountWei: string;
   txHash?: string;
   budget?: Snapshot;
+}
+
+export interface Receipt {
+  paymentIntentId: string;
+  action: string;
+  status: 'prepared' | 'settled' | 'aborted' | 'deferred';
+  network?: string;
+  payer?: string;
+  amountWei?: string;
+  finalAmountWei?: string;
+  txHash?: string;
 }
 
 export class PaymentError extends Error {
@@ -84,7 +97,9 @@ export function revokeToken(token: string): void {
   const clean = token.startsWith('Bearer ') ? token.slice(7).trim() : token.trim();
   const hash = createHash('sha256').update(clean).digest('hex');
   revokedSessionTokens.set(hash, Date.now() + 30 * 60 * 1000);
-  void cacheDel(`id:cmp:${hash}`).catch(() => {});
+  void cacheDel(`id:cmp:${hash}`).catch((err) => {
+    console.warn('[Compose] Failed to clear revoked token cache entry:', err instanceof Error ? err.message : String(err));
+  });
 }
 
 export function extractSessionToken(req: FastifyRequest): string | null {
@@ -111,19 +126,13 @@ export function parseComposeToken(token: string): KeyPayload | null {
   try {
     const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')) as { alg?: string };
     if (!header || typeof header !== 'object' || String(header.alg || '').toLowerCase() === 'none') return null;
-    const secret = process.env.COMPOSE_JWT_SECRET || process.env.COMPOSE_SESSION_SECRET;
-    if (secret) {
-      const expected = createHmac('sha256', secret).update(`${parts[0]}.${parts[1]}`).digest('base64url');
-      if (expected.length !== parts[2].length || !timingSafeEqual(Buffer.from(expected), Buffer.from(parts[2]))) {
-        return null;
-      }
-    }
     const jsonStr = Buffer.from(parts[1], 'base64url').toString('utf8');
     const payload = JSON.parse(jsonStr) as KeyPayload;
     if (!payload.sub || !payload.keyId) return null;
     if (!payload.network || !getActiveNetworkSet().has(payload.network)) return null;
     return payload;
-  } catch {
+  } catch (err) {
+    console.warn('[Compose] Failed to parse Compose token payload:', err instanceof Error ? err.message : String(err));
     return null;
   }
 }
@@ -131,7 +140,7 @@ export function parseComposeToken(token: string): KeyPayload | null {
 /**
  * Cryptographically verifies a `compose-*` session token against Compose (`GET /api/keys/:keyId`),
  * caching verified active payloads briefly in L1+Valkey to avoid per-request latency while
- * closing unsigned JWT spoofing when no local signing secret is configured.
+ * closing unsigned JWT spoofing.
  */
 export async function verifyComposeToken(token: string): Promise<KeyPayload | null> {
   if (!token || typeof token !== 'string') return null;
@@ -140,18 +149,14 @@ export async function verifyComposeToken(token: string): Promise<KeyPayload | nu
   if (!payload || !payload.network) return null;
   const network = payload.network;
   const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.exp && payload.exp < nowSec) return null;
-
-  if (process.env.COMPOSE_JWT_SECRET || process.env.COMPOSE_SESSION_SECRET) {
-    return payload;
-  }
+  if (payload.purpose !== 'credit' && payload.exp && payload.exp < nowSec) return null;
 
   const hash = createHash('sha256').update(clean).digest('hex');
   const cacheKey = `id:cmp:${hash}`;
   const cached = await cacheGet<KeyPayload | false>(cacheKey, COMPOSE_TOKEN_L1_TTL_MS);
   if (cached !== undefined) {
     if (!cached) return null;
-    if (cached.exp && cached.exp < Math.floor(Date.now() / 1000)) return null;
+    if (cached.purpose !== 'credit' && cached.exp && cached.exp < Math.floor(Date.now() / 1000)) return null;
     return cached;
   }
 
@@ -163,21 +168,29 @@ export async function verifyComposeToken(token: string): Promise<KeyPayload | nu
         network,
       });
       const record = await client.keys.get(payload.keyId);
+      const recordPurpose = record ? (record as { purpose?: unknown }).purpose : undefined;
+      const isCredit = payload.purpose === 'credit' || recordPurpose === 'credit';
+      const isExpiredRecord =
+        typeof record?.expiresAt === 'number' &&
+        !(isCredit && record.expiresAt === 0) &&
+        record.expiresAt <= Date.now();
       if (
         !record ||
         record.keyId !== payload.keyId ||
         Boolean(record.revokedAt) ||
-        (typeof record.expiresAt === 'number' && record.expiresAt <= Date.now())
+        isExpiredRecord
       ) {
         await cacheSet<false>(cacheKey, false, 30, 15_000);
         return null;
       }
-      const remainingSec = typeof record.expiresAt === 'number'
-        ? Math.max(1, Math.floor((record.expiresAt - Date.now()) / 1000))
-        : COMPOSE_TOKEN_MAX_TTL_SEC;
+      const verifiedPayload: KeyPayload = isCredit && !payload.purpose ? { ...payload, purpose: 'credit' } : payload;
+      const remainingSec =
+        typeof record.expiresAt === 'number' && record.expiresAt > 0
+          ? Math.max(1, Math.floor((record.expiresAt - Date.now()) / 1000))
+          : COMPOSE_TOKEN_MAX_TTL_SEC;
       const ttlSec = Math.min(COMPOSE_TOKEN_MAX_TTL_SEC, remainingSec);
-      await cacheSet(cacheKey, payload, ttlSec, Math.min(COMPOSE_TOKEN_L1_TTL_MS, ttlSec * 1000));
-      return payload;
+      await cacheSet(cacheKey, verifiedPayload, ttlSec, Math.min(COMPOSE_TOKEN_L1_TTL_MS, ttlSec * 1000));
+      return verifiedPayload;
     } catch (error) {
       if (error instanceof APIError && (error.status === 401 || error.status === 403 || error.status === 404)) {
         await cacheSet<false>(cacheKey, false, 30, 15_000);
@@ -209,6 +222,21 @@ export function buildPaymentRequiredHeader(
     resource: {
       url: resource,
     },
+  };
+  return Buffer.from(JSON.stringify(payload)).toString('base64');
+}
+
+export function buildPaymentResponseHeader(receipt: Receipt): string {
+  const payload = {
+    x402Version: 2,
+    paymentIntentId: receipt.paymentIntentId,
+    action: receipt.action,
+    status: receipt.status,
+    ...(receipt.network ? { network: receipt.network } : {}),
+    ...(receipt.payer ? { payer: receipt.payer } : {}),
+    ...(receipt.amountWei !== undefined ? { amountWei: receipt.amountWei } : {}),
+    ...(receipt.finalAmountWei !== undefined ? { finalAmountWei: receipt.finalAmountWei } : {}),
+    ...(receipt.txHash ? { txHash: receipt.txHash } : {}),
   };
   return Buffer.from(JSON.stringify(payload)).toString('base64');
 }
@@ -343,10 +371,11 @@ export function splitRoyalties(
 export function buildDirectSettleBody(state: State, finalAmountWei?: string): Body {
   const totalWei = clampFinalAmountWei(state.amountWei, finalAmountWei);
   const { creatorWei, treasuryWei } = splitRoyalties(totalWei, state.creatorAddress);
+  const isEvmCredit = state.purpose === 'credit' && !state.network.startsWith('solana:');
   const settleBody: Body = {
     paymentIntentId: state.paymentIntentId,
     finalAmountWei: totalWei.toString(),
-    executeImmediately: true,
+    executeImmediately: !isEvmCredit,
     royalties: {
       creator: state.creatorAddress,
       treasury: state.payTo,

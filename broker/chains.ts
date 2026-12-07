@@ -44,7 +44,7 @@ export function getPlatformTreasury(network: string): string {
   const isSolana = network.startsWith('solana:');
   const address = isSolana
     ? process.env.RAWCHUNKS_SOLANA_TREASURY_ADDRESS
-    : (process.env.RAWCHUNKS_TREASURY_ADDRESS || process.env.PAY_TO_ADDRESS);
+    : process.env.RAWCHUNKS_TREASURY_ADDRESS;
   if (!address) {
     throw new Error(`Platform treasury address not configured for network: ${network}`);
   }
