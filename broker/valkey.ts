@@ -1,9 +1,14 @@
 import { Redis } from 'ioredis';
 import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
 import * as dotenv from 'dotenv';
 import { resolve } from 'node:path';
 
 dotenv.config({ path: resolve(process.cwd(), '.env') });
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 function buildUri(serviceUri: string | undefined, host: string | undefined, password: string | undefined, fallback: string): string {
   if (serviceUri) return serviceUri;
@@ -11,25 +16,70 @@ function buildUri(serviceUri: string | undefined, host: string | undefined, pass
   return fallback;
 }
 
+function buildTlsOptions(targetUri: string): { rejectUnauthorized: true; servername?: string } | undefined {
+  if (!targetUri.startsWith('rediss://')) return undefined;
+  let servername: string | undefined;
+  try {
+    const host = new URL(targetUri).hostname;
+    if (host && isIP(host) === 0) {
+      servername = host;
+    }
+  } catch (err) {
+    console.warn('[Valkey] Unable to parse TLS servername:', formatError(err));
+  }
+  return servername ? { rejectUnauthorized: true, servername } : { rejectUnauthorized: true };
+}
+
+function shouldReconnect(err: Error): boolean | 1 | 2 {
+  const msg = err.message || '';
+  if (msg.includes('READONLY')) return 2;
+  if (
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('EPIPE') ||
+    msg.includes('LOADING')
+  ) {
+    return 1;
+  }
+  return false;
+}
+
+interface Options {
+  maxRetriesPerRequest?: number;
+  connectTimeout?: number;
+  commandTimeout?: number;
+  socketTimeout?: number;
+  keepAlive?: number;
+  enableOfflineQueue?: boolean;
+  autoResendUnfulfilledCommands?: boolean;
+}
+
 function createRedis(
   targetUri: string,
   label: string,
-  options: { maxRetriesPerRequest?: number; connectTimeout?: number; commandTimeout?: number } = {},
+  options: Options = {},
 ): Redis {
+  const commandTimeout = options.commandTimeout ?? 10000;
+  const socketTimeout = options.socketTimeout ?? Math.max(commandTimeout + 2000, 12000);
   const client = new Redis(targetUri, {
     maxRetriesPerRequest: options.maxRetriesPerRequest ?? 3,
     connectTimeout: options.connectTimeout ?? 10000,
-    commandTimeout: options.commandTimeout ?? 10000,
-    keepAlive: 30000,
+    commandTimeout,
+    socketTimeout,
+    keepAlive: options.keepAlive ?? 10000,
+    noDelay: true,
+    enableOfflineQueue: options.enableOfflineQueue ?? true,
+    autoResendUnfulfilledCommands: options.autoResendUnfulfilledCommands ?? true,
+    reconnectOnError: shouldReconnect,
     retryStrategy: times => Math.min(times * 100, 3000),
-    tls: targetUri.startsWith('rediss://') ? { rejectUnauthorized: true } : undefined,
+    tls: buildTlsOptions(targetUri),
   });
   client.on('error', err => console.warn(label, err.message));
   return client;
 }
 
 const uri = buildUri(
-  process.env.VALKEY_URI || process.env.VALKEY_REQUESTS_SERVICE_URI,
+  process.env.VALKEY_REQUESTS_SERVICE_URI,
   process.env.VALKEY_REQUESTS_HOST,
   process.env.VALKEY_REQUESTS_PASSWORD,
   'redis://127.0.0.1:6379',
@@ -42,23 +92,52 @@ const wipsUri = !isTestValkey
   : uri;
 const wipsReplicaUri = !isTestValkey ? (process.env.VALKEY_WIPS_REPLICA_URI || wipsUri) : uri;
 
-export const valkeyWips = wipsUri !== uri ? createRedis(wipsUri, '[Valkey]') : valkey;
-export const valkeyWipsReader = wipsReplicaUri !== wipsUri ? createRedis(wipsReplicaUri, '[Valkey]') : valkeyWips;
+const wipsOptions: Options = {
+  maxRetriesPerRequest: 3,
+  connectTimeout: 10000,
+  commandTimeout: 15000,
+  socketTimeout: 18000,
+  keepAlive: 10000,
+};
+export const valkeyWips = wipsUri !== uri ? createRedis(wipsUri, '[Valkey Wips]', wipsOptions) : valkey;
+export const valkeyWipsReader =
+  wipsReplicaUri !== wipsUri ? createRedis(wipsReplicaUri, '[Valkey Wips Reader]', wipsOptions) : valkeyWips;
 
 const cacheUri = !isTestValkey
   ? buildUri(process.env.VALKEY_CACHE_SERVICE_URI, process.env.VALKEY_CACHE_HOST, process.env.VALKEY_CACHE_PASSWORD, uri)
   : uri;
 export const valkeyCache = cacheUri !== uri
-  ? createRedis(cacheUri, '[Valkey Cache]', { maxRetriesPerRequest: 2, connectTimeout: 5000, commandTimeout: 5000 })
+  ? createRedis(cacheUri, '[Valkey Cache]', {
+      maxRetriesPerRequest: 1,
+      connectTimeout: 8000,
+      commandTimeout: 8000,
+      socketTimeout: 10000,
+      keepAlive: 10000,
+      enableOfflineQueue: false,
+      autoResendUnfulfilledCommands: false,
+    })
   : valkey;
 
 export async function closeWips(): Promise<void> {
-  if (valkeyWipsReader !== valkeyWips) await valkeyWipsReader.quit().catch(() => {});
-  if (valkeyWips !== valkey) await valkeyWips.quit().catch(() => {});
-  if (valkeyCache !== valkey && valkeyCache !== valkeyWips) await valkeyCache.quit().catch(() => {});
+  if (valkeyWipsReader !== valkeyWips) {
+    await valkeyWipsReader.quit().catch((err) => {
+      console.warn('[Valkey] Failed to close wips reader:', formatError(err));
+    });
+  }
+  if (valkeyWips !== valkey) {
+    await valkeyWips.quit().catch((err) => {
+      console.warn('[Valkey] Failed to close wips client:', formatError(err));
+    });
+  }
+  if (valkeyCache !== valkey && valkeyCache !== valkeyWips) {
+    await valkeyCache.quit().catch((err) => {
+      console.warn('[Valkey] Failed to close cache client:', formatError(err));
+    });
+  }
 }
 
 const retention = 86400;
+const activeRetention = 7 * retention;
 
 export function assertId(id: string): void {
   if (typeof id !== 'string' || !id.trim() || id.length > 256) throw new Error('Invalid job identifier');
@@ -86,8 +165,7 @@ export async function setTaskContext(taskId: string, context: unknown, options: 
   if (raw === undefined) throw new Error('Task context is required');
   await runContextHooks(taskId, context);
   const key = `context:${taskId}`;
-  if (options.terminal) await valkey.set(key, raw, 'EX', retention);
-  else await valkey.set(key, raw);
+  await valkey.set(key, raw, 'EX', options.terminal ? retention : activeRetention);
 }
 
 export async function getTaskContext<T>(taskId: string): Promise<T | null> {
@@ -109,8 +187,7 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) 
 return 0`;
 const saveContextScript = `-- save_context
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-if ARGV[3] == '1' then redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[4])
-else redis.call('SET', KEYS[2], ARGV[2]) end
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3] == '1' and ARGV[4] or ARGV[5])
 return 1`;
 
 export interface JobLease {
@@ -134,7 +211,10 @@ export async function withJobLock<T>(resource: string, operation: (assertLease: 
     if (!renewing) {
       renewing = valkey.eval(renewScript, 1, key, token, leaseMs)
         .then(result => { if (result !== 1) lost = true; })
-        .catch(() => { lost = true; })
+        .catch((err) => {
+          console.warn('[Valkey] Job lease renewal failed:', key, formatError(err));
+          lost = true;
+        })
         .finally(() => { renewing = undefined; });
     }
   }, leaseMs / 3);
@@ -151,7 +231,7 @@ export async function withJobLock<T>(resource: string, operation: (assertLease: 
         if (raw === undefined) throw new Error('Task context is required');
         await runContextHooks(taskId, context);
         if (renewing) await renewing;
-        if (lost || await valkey.eval(saveContextScript, 2, key, `context:${taskId}`, token, raw, options.terminal ? '1' : '0', retention) !== 1) {
+        if (lost || await valkey.eval(saveContextScript, 2, key, `context:${taskId}`, token, raw, options.terminal ? '1' : '0', retention, activeRetention) !== 1) {
           throw new Error('Finalization lease lost');
         }
       },
@@ -170,6 +250,130 @@ export async function withJobLock<T>(resource: string, operation: (assertLease: 
   }
 }
 
+export interface LeaderLease {
+  start(): void;
+  stop(): Promise<void>;
+  isLeader(): boolean;
+}
+
+export function createLeaderLease(options: {
+  name: string;
+  ttlMs?: number;
+  renewMs?: number;
+  onPromote: () => void | Promise<void>;
+  onDemote: () => void | Promise<void>;
+  onError?: (error: unknown) => void;
+}): LeaderLease {
+  assertId(options.name);
+  const key = `leader:${options.name}`;
+  const token = randomUUID();
+  const ttlMs = Math.max(3_000, options.ttlMs ?? 30_000);
+  const renewMs = Math.max(1_000, Math.min(options.renewMs ?? Math.floor(ttlMs / 3), Math.floor(ttlMs / 2)));
+
+  let stopped = true;
+  let leader = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let inFlight: Promise<void> | undefined;
+
+  const scheduleNext = () => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void runTick();
+    }, renewMs);
+    timer.unref?.();
+  };
+
+  const stepDown = async () => {
+    if (!leader) return;
+    leader = false;
+    try {
+      await options.onDemote();
+    } catch (err) {
+      options.onError?.(err);
+    }
+  };
+
+  const tick = async () => {
+    if (stopped) return;
+    if (leader) {
+      try {
+        const renewed = await valkey.eval(renewScript, 1, key, token, ttlMs);
+        if (stopped) return;
+        if (renewed !== 1) {
+          await stepDown();
+        }
+      } catch (err) {
+        options.onError?.(err);
+        await stepDown();
+      }
+      return;
+    }
+
+    try {
+      const acquired = await valkey.set(key, token, 'PX', ttlMs, 'NX');
+      if (acquired === 'OK') {
+        if (stopped) {
+          await valkey.eval(releaseScript, 1, key, token).catch((err) => {
+            console.warn('[Valkey] Failed to release stopped leader lease:', key, formatError(err));
+          });
+          return;
+        }
+        leader = true;
+        try {
+          await options.onPromote();
+        } catch (err) {
+          options.onError?.(err);
+          await stepDown();
+          await valkey.eval(releaseScript, 1, key, token).catch((releaseErr) => {
+            console.warn('[Valkey] Failed to release leader lease after promote error:', key, formatError(releaseErr));
+          });
+        }
+      }
+    } catch (err) {
+      options.onError?.(err);
+    }
+  };
+
+  const runTick = async () => {
+    if (stopped || inFlight) return;
+    const current = tick().finally(() => {
+      if (inFlight === current) inFlight = undefined;
+      scheduleNext();
+    });
+    inFlight = current;
+    await current;
+  };
+
+  return {
+    start() {
+      if (!stopped) return;
+      stopped = false;
+      void runTick();
+    },
+    async stop() {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      if (inFlight) {
+        await inFlight.catch((err) => {
+          console.warn('[Valkey] In-flight leader tick failed during stop:', key, formatError(err));
+        });
+      }
+      const wasLeader = leader;
+      await stepDown();
+      if (wasLeader) {
+        await valkey.eval(releaseScript, 1, key, token).catch((err) => {
+          console.warn('[Valkey] Failed to release leader lease on stop:', key, formatError(err));
+        });
+      }
+    },
+    isLeader: () => leader,
+  };
+}
+
 const subscriptions = new Map<string, Set<{ message: (value: string) => void; error: (error: Error) => void }>>();
 let subscriber: Redis | undefined;
 
@@ -179,7 +383,13 @@ export async function subscribeChannel(
   error: (error: Error) => void,
 ): Promise<() => Promise<void>> {
   if (!subscriber) {
-    subscriber = valkey.duplicate();
+    subscriber = valkey.duplicate({
+      maxRetriesPerRequest: null,
+      commandTimeout: undefined,
+      socketTimeout: undefined,
+      enableOfflineQueue: true,
+      keepAlive: 10000,
+    });
     subscriber.on('message', (ch, value) => { for (const observer of subscriptions.get(ch) ?? []) observer.message(value); });
     subscriber.on('ready', () => { for (const observers of subscriptions.values()) for (const observer of observers) observer.message('reconnected'); });
     subscriber.on('error', cause => { for (const observers of subscriptions.values()) for (const observer of observers) observer.error(cause); });
@@ -248,12 +458,12 @@ export async function subscribeCacheInvalidation(
         if (parsed.pod === CACHE_POD_ID || !Array.isArray(parsed.keys)) return;
         const keys = parsed.keys.filter((k): k is string => typeof k === 'string' && k.length > 0);
         if (keys.length) onKeys(keys);
-      } catch {
-        // Ignore malformed eviction notices
+      } catch (err) {
+        console.warn('[Valkey Cache] Malformed cache eviction payload:', formatError(err));
       }
     },
-    () => {
-      // Errors trigger reconnect -> full L1 clear on 'ready'
+    (err) => {
+      console.warn('[Valkey Cache] Eviction subscriber error:', err.message);
     },
   );
 }

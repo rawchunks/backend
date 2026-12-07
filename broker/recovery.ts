@@ -3,6 +3,7 @@ import {
   PaymentError,
   RECOVERY_SET,
   clampFinalAmountWei,
+  revokeToken,
   type State,
 } from './compose.js';
 import {
@@ -20,15 +21,67 @@ import { getTaskContext, valkey, withJobLock } from './valkey.js';
 
 let recoveryCursor = '0';
 
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isExpiredComposeToken(token: unknown): boolean {
+  if (typeof token !== 'string' || !token.startsWith('compose-')) return false;
+  const parts = token.slice('compose-'.length).split('.');
+  if (parts.length !== 3 || !parts[1]) return false;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      exp?: unknown;
+      purpose?: unknown;
+    };
+    if (payload?.purpose === 'credit') return false;
+    if (payload?.exp === undefined || payload?.exp === null || payload?.exp === 0) return false;
+    return typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp <= Math.floor(Date.now() / 1000);
+  } catch (err) {
+    console.warn('[Payment] Failed to decode recovery token payload:', formatError(err));
+    return false;
+  }
+}
+
+async function deleteContextKey(id: string): Promise<void> {
+  if (typeof valkey.del !== 'function') return;
+  try {
+    await valkey.del(`context:${id}`);
+  } catch (err) {
+    console.warn('[Payment] Failed to delete recovery context:', id, formatError(err));
+  }
+}
+
+async function removeRecoveryId(id: string): Promise<void> {
+  try {
+    await valkey.srem(RECOVERY_SET, id);
+  } catch (err) {
+    console.warn('[Payment] Failed to remove entry from recovery set:', id, formatError(err));
+  }
+}
+
+async function evictRecoveryEntry(id: string, reason: string, token?: string): Promise<void> {
+  if (typeof token === 'string' && token.startsWith('compose-')) {
+    revokeToken(token);
+  }
+  await deleteContextKey(id);
+  await removeRecoveryId(id);
+  console.warn('[Payment] Evicted unrecoverable session from recovery:', id, reason);
+}
+
 export async function recoverPayments(): Promise<void> {
   const [cursor, ids] = await valkey.sscan(RECOVERY_SET, recoveryCursor, 'COUNT', 30);
   recoveryCursor = cursor;
   for (const id of ids) {
+    let entryToken: string | undefined;
     try {
       const peek = await getTaskContext<PlaybackState | Pending | Task | Director>(id);
       if (!peek) {
-        await valkey.srem(RECOVERY_SET, id);
+        await removeRecoveryId(id);
         continue;
+      }
+      if (typeof peek.token === 'string') {
+        entryToken = peek.token;
       }
       if (peek.kind === 'task') {
         const terminal = await pollTaskTerminalState(peek.task, { createdAt: peek.createdAt });
@@ -45,14 +98,21 @@ export async function recoverPayments(): Promise<void> {
       await withJobLock(id, async (lease) => {
         const entry = await getTaskContext<PlaybackState | Pending | Director>(id);
         if (!entry) {
-          await valkey.srem(RECOVERY_SET, id);
+          await removeRecoveryId(id);
           return;
         }
+        if (typeof entry.token === 'string') {
+          entryToken = entry.token;
+        }
         if (entry.kind === 'settlement') {
+          if (isExpiredComposeToken(entry.token)) {
+            await evictRecoveryEntry(id, 'expired-token', entry.token);
+            return;
+          }
           const { result } = await sendPayment(entry, 'settle', entry.settle);
           if (DURABLE_STATUSES.has(String(result.status || ''))) {
-            await valkey.del(`context:${id}`).catch(() => {});
-            await valkey.srem(RECOVERY_SET, id);
+            await deleteContextKey(id);
+            await removeRecoveryId(id);
           }
           return;
         }
@@ -75,6 +135,7 @@ export async function recoverPayments(): Promise<void> {
             token: entry.token,
             userAddress: entry.account,
             network: entry.network,
+            ...(entry.purpose ? { purpose: entry.purpose } : {}),
             amountWei: entry.amountWei,
             action: entry.action,
             resource: entry.resource,
@@ -89,11 +150,19 @@ export async function recoverPayments(): Promise<void> {
           } else {
             await abortPreparedPayment(state, 'Director job ended without billable output');
           }
-          await valkey.del(`context:${id}`).catch(() => {});
-          await valkey.srem(RECOVERY_SET, id);
+          await deleteContextKey(id);
+          await removeRecoveryId(id);
           return;
         }
         const state = entry;
+        if (!state.intent && !state.pending && state.obligations.length === 0 && state.observedMs === 0) {
+          await evictRecoveryEntry(id, 'unadmitted-playback', state.token);
+          return;
+        }
+        if (isExpiredComposeToken(state.token)) {
+          await evictRecoveryEntry(id, 'expired-token', state.token);
+          return;
+        }
         await drainPayment(state, lease);
         for (const item of state.obligations) {
           if (item.receipt?.status === 'confirmed' || !item.settle) continue;
@@ -118,15 +187,25 @@ export async function recoverPayments(): Promise<void> {
         }
         await lease.save(id, state);
         if (state.closed && state.obligations.every((item) => item.receipt?.status === 'confirmed')) {
-          await valkey.srem(RECOVERY_SET, id);
+          await removeRecoveryId(id);
         }
       });
     } catch (error) {
-      if (error instanceof PaymentError && (error.statusCode === 404 || error.statusCode === 410)) {
-        await valkey.srem(RECOVERY_SET, id).catch(() => {});
-        console.warn('[Payment] Evicted missing session from recovery:', id, error.statusCode);
+      if (
+        error instanceof PaymentError &&
+        (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 404 || error.statusCode === 410)
+      ) {
+        await evictRecoveryEntry(
+          id,
+          `status-${error.statusCode}`,
+          error.statusCode === 401 || error.statusCode === 403 ? entryToken : undefined,
+        );
       } else {
-        console.warn('[Payment] Recovery will retry:', error instanceof PaymentError ? error.statusCode : 'unavailable');
+        console.warn(
+          '[Payment] Recovery will retry:',
+          id,
+          error instanceof PaymentError ? error.statusCode : formatError(error),
+        );
       }
     }
   }
