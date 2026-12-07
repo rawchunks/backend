@@ -5,12 +5,24 @@ const data = vi.hoisted(() => ({ songSql: vi.fn(), userSql: vi.fn(), getSongById
 vi.mock('../../databases/client.js', () => ({ songSql: data.songSql, userSql: data.userSql }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: data.getSongById }));
 import { readUser, checkUser, readSong, readTake } from '../../databases/guard.js';
+import { ensureTestSessionSecret, tokenForAddress } from '../support/session.js';
 
 const evm = `0x${'ab'.repeat(20)}`;
 const svm = 'So11111111111111111111111111111111111111112';
-const request = (headers = {}) => ({ headers }) as FastifyRequest;
-const header = (value: unknown) => request({ 'x-session-user-address': value });
+const request = (headers: Record<string, unknown> = {}) => ({ headers }) as FastifyRequest;
+const header = (value: unknown) => {
+  const headers: Record<string, unknown> = { 'x-session-user-address': value };
+  if (typeof value === 'string' && value.trim()) {
+    try {
+      headers['x-session-token'] = tokenForAddress(value);
+    } catch {
+      // keep invalid address unauthenticated
+    }
+  }
+  return request(headers);
+};
 beforeEach(() => {
+  ensureTestSessionSecret();
   vi.clearAllMocks();
   data.songSql.mockResolvedValue([]);
   data.userSql.mockReset().mockResolvedValue([]);
@@ -29,10 +41,15 @@ describe('SDK userAddress header', () => {
     expect(() => readUser(header(value))).toThrow();
   });
   it('uses the selected userAddress when unrelated headers are present', () => {
-    expect(readUser(request({ 'x-session-user-address': evm, 'x-network-id': 'eip155:8453', 'x-account-address': 'invalid' }))).toBe(evm);
+    expect(readUser(request({
+      'x-session-user-address': evm,
+      'x-session-token': tokenForAddress(evm),
+      'x-network-id': 'eip155:8453',
+      'x-account-address': 'invalid',
+    }))).toBe(evm);
   });
-  it('requires the canonical SDK header', () => {
-    expect(() => readUser(request({ 'x-account-address': evm }))).toThrow('userAddress header is required');
+  it('requires verified session authentication when canonical SDK header is absent', () => {
+    expect(() => readUser(request({ 'x-account-address': evm }))).toThrow('Verified session authentication is required');
   });
   it('compares normalized resource addresses', () => {
     expect(() => checkUser(evm, evm.toUpperCase().replace('0X', '0x'))).not.toThrow();
@@ -72,8 +89,8 @@ describe('song and take scope', () => {
   it('reports a missing song', async () => {
     await expect(readSong(header(evm), 'missing')).rejects.toMatchObject({ statusCode: 404 });
   });
-  it('checks the header before querying a song', async () => {
-    await expect(readSong(request(), 'song')).rejects.toMatchObject({ statusCode: 400 });
+  it('checks session authentication before querying a song', async () => {
+    await expect(readSong(request(), 'song')).rejects.toMatchObject({ statusCode: 401 });
     expect(data.getSongById).not.toHaveBeenCalled();
   });
   it('rejects a take from another parent before querying its song', async () => {

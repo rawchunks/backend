@@ -1,5 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { verifyWalletSignature } from '../../auth/challenge.js';
+import type { Payload } from '../../auth/token.js';
 import { RequestError } from '../error.js';
 import { parseAddress } from '../address.js';
 import { checkUserOrPair, readUser } from '../guard.js';
@@ -66,6 +68,24 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
       const svmVal = parsed.svmAddress ? parseAddress(parsed.svmAddress).value : null;
       if (userAddress !== evmVal && userAddress !== svmVal) {
         throw new RequestError('userAddress does not match this pair', 403);
+      }
+      if (evmVal && svmVal) {
+        const session = (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession;
+        const sessionProvesBoth = session?.evm === evmVal && session?.svm === svmVal;
+        if (!sessionProvesBoth) {
+          if (userAddress !== evmVal) {
+            const existingEvm = await getWalletPair(evmVal);
+            if (existingEvm && existingEvm.svmAddress !== svmVal) {
+              throw new RequestError('Only the EVM wallet owner can link a Solana address to this account', 403);
+            }
+          }
+          if (userAddress !== svmVal) {
+            const existingSvm = await getWalletPair(svmVal);
+            if (existingSvm && existingSvm.evmAddress !== evmVal) {
+              throw new RequestError('Only the Solana wallet owner can link an EVM address to this account', 403);
+            }
+          }
+        }
       }
       return reply.send(await putWalletPair(parsed));
     } catch (error) {
@@ -154,6 +174,16 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
       const userAddress = readUser(request);
       const signingAddress = parsed.address ?? parsed.evmAddress ?? parsed.svmAddress!;
       await checkUserOrPair(userAddress, signingAddress);
+      if (!parsed.message?.trim()) {
+        throw new RequestError('A signed consent message is required', 400);
+      }
+      const session = (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession;
+      await verifyWalletSignature({
+        address: signingAddress,
+        message: parsed.message,
+        signature: parsed.signature,
+        allowEmbeddedSmartAccount: Boolean(session?.emb),
+      });
       const record = await putUserConsent({
         address: signingAddress,
         svmAddress: parsed.svmAddress,

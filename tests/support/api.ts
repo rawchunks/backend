@@ -36,7 +36,21 @@ vi.mock('../../generation/router.js', () => ({
 vi.mock('../../editing/router.js', () => ({
   editingRouter: async (app: FastifyInstance) => {
     for (const route of ['edit', 'layer', 'extend', 'remix', 'isolate']) app.post(`/${route}`, async req => ({ body: req.body }));
-  }
+  },
+  frontierEditingRouter: async () => {},
+}));
+vi.mock('../../storage/router.js', () => ({
+  storageRouter: async () => {},
+  ipfsRouter: async () => {},
+}));
+vi.mock('../../broker/rooms.js', () => ({
+  roomsRouter: async () => {},
+}));
+vi.mock('../../agents/studio/router.js', () => ({
+  studioRouter: async () => {},
+}));
+vi.mock('../../agents/mix/router.js', () => ({
+  mixRouter: async () => {},
 }));
 vi.mock('../../voice/service.js', () => ({ voiceService: { start: vi.fn(), stop: vi.fn(async () => { }) } }));
 vi.mock('../../voice/router.js', () => ({
