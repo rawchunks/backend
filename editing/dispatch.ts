@@ -206,7 +206,17 @@ function resolveSeparatorChoice(
 }
 
 export async function separateStems(
-  params: { songId: string; stemType?: string; srcAudioUrl?: string; userAddress?: string; refresh?: boolean; refreshMasterUrl?: string },
+  params: {
+    songId: string;
+    stemType?: string;
+    srcAudioUrl?: string;
+    userAddress?: string;
+    refresh?: boolean;
+    refreshMasterUrl?: string;
+    separatorMode?: SeparatorMode;
+    separatorModel?: SeparatorModel;
+    audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
+  },
   finalize: Finalizer,
 ): Promise<any> {
   const requestedStem = (params.stemType || 'all').trim().toLowerCase();
@@ -226,6 +236,7 @@ export async function separateStems(
         trackName: requestedStem,
         srcAudioUrl: srcAudio,
         modelQuality: 'base',
+        audioFormat: params.audioFormat,
       },
       refreshMeta,
       finalize,
@@ -233,17 +244,31 @@ export async function separateStems(
   }
   await waitForInFlightAudio(srcAudio);
   const operationId = `sep-${randomUUID()}`;
-  const payload = { src_audio_path: srcAudio, stem_type: requestedStem };
+  const { workerModel, modelLabel } = resolveSeparatorChoice(params.separatorMode, params.separatorModel);
+  const payload: { src_audio_path: string; stem_type: string; model?: SeparatorModel; audio_format?: string } = {
+    src_audio_path: srcAudio,
+    stem_type: requestedStem,
+    ...(workerModel ? { model: workerModel } : {}),
+    ...(params.audioFormat && params.audioFormat !== 'wav' ? { audio_format: params.audioFormat } : {}),
+  };
   const ctx: Context = {
     kind: 'edit',
-    params: { songId: params.songId, userAddress, task: 'extract', srcAudioUrl: srcAudio },
-    model: 'demucs-htdemucs',
+    params: {
+      songId: params.songId,
+      userAddress,
+      task: 'extract',
+      srcAudioUrl: srcAudio,
+      ...(params.separatorMode ? { separatorMode: params.separatorMode } : {}),
+      ...(params.separatorModel ? { separatorModel: params.separatorModel } : {}),
+      ...(params.audioFormat ? { audioFormat: params.audioFormat } : {}),
+    },
+    model: modelLabel,
     dispatch: payload,
     dispatched: true,
     ...(refreshMeta ?? {}),
   };
   await setTaskContext(operationId, ctx);
-  const response = await client.separate(payload, { idempotencyKey: operationId });
+  const response = await client.separate(payload as any, { idempotencyKey: operationId });
   const taskId = response.task_id || operationId;
   if (response.status === 'ready') {
     const stems = Object.fromEntries(Object.entries(response.stems ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === 'string' && !!entry[1]));
