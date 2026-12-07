@@ -100,7 +100,7 @@ export function resolveViewerAddresses(request: FastifyRequest): string[] {
 export async function requireSongReader(request: FastifyRequest, id: string) {
   const song = await getSongById(id);
   if (!song) throw new RequestError('Song not found', 404);
-  if (!isPublicInMode(song)) await readSong(request, id);
+  if (!isPublicInMode(song)) await readSong(request, id, { allowRole: 'viewer' });
   return song;
 }
 

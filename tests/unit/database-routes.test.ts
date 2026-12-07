@@ -5,12 +5,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { verifyTelegramAuthData } from '../../oauth/providers.js';
 import { attachTestSessionHook, tokenForAddress } from '../support/session.js';
 const mocks = vi.hoisted(() => ({
-  getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
+  getWalletPair: vi.fn(), putWalletPair: vi.fn(), searchUsers: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
   getSongById: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(), preserveLicensedRemixesBeforeDelete: vi.fn(), incrementSongPlay: vi.fn(),
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
+  getMemberRole: vi.fn(),
 }));
 vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks }));
+vi.mock('../../databases/dag.js', async original => ({ ...await original<any>(), getMemberRole: mocks.getMemberRole }));
 vi.mock('../../databases/guard.js', async original => ({ ...await original<any>(), readTake: async () => ({ song: { id: 'song-1' } }) }));
 vi.mock('../../databases/songs.js', async original => ({ ...await original<any>(), ...mocks }));
 vi.mock('../../databases/market.js', async original => ({ ...await original<any>(), listAllSongs: mocks.listAllSongs }));
@@ -41,6 +43,7 @@ beforeEach(async () => {
   for (const fn of Object.values(mocks)) fn.mockReset();
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
   mocks.getWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
+  mocks.searchUsers.mockResolvedValue([]);
   mocks.getUserConsent.mockResolvedValue(null);
   mocks.putUserConsent.mockResolvedValue({ evmAddress: evm, signature: evmTermsSig });
   mocks.listSongsByCreator.mockResolvedValue([]); mocks.listAllSongs.mockResolvedValue([]);
@@ -49,6 +52,7 @@ beforeEach(async () => {
   mocks.updateSong.mockResolvedValue({ id: 'song-1' }); mocks.deleteSong.mockResolvedValue(true);
   mocks.incrementSongPlay.mockResolvedValue({ id: 'song-1', plays: 1, last_played_at: null });
   mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
+  mocks.getMemberRole.mockResolvedValue(null);
   mocks.listStemsBySong.mockResolvedValue([]); mocks.listTakesBySong.mockResolvedValue([]); mocks.deleteTake.mockResolvedValue(true);
   app = Fastify({ logger: false });
   app.addHook('onRequest', async request => { request.headers['x-session-user-address'] ??= evm; });
@@ -252,5 +256,51 @@ describe('song/project/take HTTP route coverage', () => {
     const responses = await Promise.all(ids.map((id) => app.inject(`/api/songs/${id}/takes`)));
     expect(responses.every((response) => response.statusCode === 200)).toBe(true);
     expect(mocks.listTakesBySong.mock.calls.map(([id]) => id).sort()).toEqual(ids.sort());
+  });
+  it('allows invited room collaborators to open private songs while keeping owner-only mutations locked', async () => {
+    const editor = `0x${'1'.repeat(40)}`;
+    const viewer = `0x${'2'.repeat(40)}`;
+    const outsider = `0x${'3'.repeat(40)}`;
+    mocks.getSongById.mockResolvedValue({ id: 'priv-1', creator: evm, public: false });
+    mocks.getFullSongProject.mockResolvedValue({
+      song: { id: 'priv-1', creator: evm, public: false },
+      stems: [],
+      takes: [],
+    });
+    mocks.getMemberRole.mockImplementation(async (songId: string, addr: string) => {
+      if (songId !== 'priv-1') return null;
+      if (addr.toLowerCase() === editor) return 'editor';
+      if (addr.toLowerCase() === viewer) return 'viewer';
+      return null;
+    });
+
+    const editorHeaders = { 'x-session-user-address': editor, authorization: `Bearer ${tokenForAddress(editor)}` };
+    const viewerHeaders = { 'x-session-user-address': viewer, authorization: `Bearer ${tokenForAddress(viewer)}` };
+    const outsiderHeaders = { 'x-session-user-address': outsider, authorization: `Bearer ${tokenForAddress(outsider)}` };
+
+    // Invited editor & viewer can read private song + stems + takes
+    expect((await app.inject({ method: 'GET', url: '/api/songs/priv-1', headers: editorHeaders })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/songs/priv-1/stems', headers: editorHeaders })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/songs/priv-1/takes', headers: editorHeaders })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'GET', url: '/api/songs/priv-1', headers: viewerHeaders })).statusCode).toBe(200);
+
+    // Outsider stays blocked with 403
+    expect((await app.inject({ method: 'GET', url: '/api/songs/priv-1', headers: outsiderHeaders })).statusCode).toBe(403);
+
+    // Owner-only mutations remain strictly blocked for invited editors
+    expect((await app.inject({ method: 'PATCH', url: '/api/songs/priv-1', headers: editorHeaders, payload: { title: 'Hijack' } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'DELETE', url: '/api/songs/priv-1', headers: editorHeaders })).statusCode).toBe(403);
+  });
+
+  it('serves instant ranked user search previews at GET /api/users?q=...&limit=5', async () => {
+    mocks.searchUsers.mockResolvedValueOnce([
+      { evmAddress: evm, svmAddress: svm, nickname: 'malysh', avatar: 'https://cdn.rawchunks.space/malysh.png' },
+    ]);
+    const response = await app.inject('/api/users?q=mal&limit=5');
+    expect(response.statusCode).toBe(200);
+    expect(mocks.searchUsers).toHaveBeenCalledWith('mal', 5);
+    expect(response.json()).toEqual([
+      { evmAddress: evm, svmAddress: svm, nickname: 'malysh', avatar: 'https://cdn.rawchunks.space/malysh.png' },
+    ]);
   });
 });

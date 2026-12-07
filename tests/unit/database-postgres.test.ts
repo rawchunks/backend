@@ -6,7 +6,7 @@ vi.mock('../../databases/client.js', async () => {
 });
 import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
-import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, updateProfile } from '../../databases/users.js';
+import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, searchUsers, updateProfile } from '../../databases/users.js';
 import { STARTER_SONG_ID } from '../../databases/starter.js';
 import { createSong, deleteSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
 import { listAllSongs } from '../../databases/market.js';
@@ -242,5 +242,35 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
       message: 'Updated signup policy',
     });
     expect(await listSongsByCreator(f.evm)).toHaveLength(1);
+  });
+
+  it('searches users semantically across nicknames, bios, social handles, and wallet prefixes with ranking', async () => {
+    const u1 = `0x${'1'.repeat(40)}`;
+    const u2 = `0x${'2'.repeat(40)}`;
+    const u3 = `0x${'3'.repeat(40)}`;
+    const u4 = `0x${'4'.repeat(40)}`;
+    await updateProfile({ address: u1, nickname: 'malysh', avatar: 'https://cdn.rawchunks.space/malysh.png', bio: 'Dark ambient vocalist' });
+    await updateProfile({ address: u2, nickname: 'Malyshka Beats', bio: 'Drum producer' });
+    await updateProfile({ address: u3, nickname: 'Jelly The Fish', bio: 'Synthwave and techno producer', socials: [{ platform: 'x', handle: 'mal_synth', url: 'https://x.com/mal_synth' }] });
+    await updateProfile({ address: u4, nickname: 'Nocturne', bio: 'Collaborator with malysh on club tracks' });
+
+    const byPrefix = await searchUsers('mal', 5);
+    expect(byPrefix.map((u) => u.nickname)).toEqual(['malysh', 'Malyshka Beats', 'Jelly The Fish', 'Nocturne']);
+    expect(byPrefix[0]).toEqual({
+      evmAddress: u1,
+      svmAddress: '',
+      nickname: 'malysh',
+      avatar: 'https://cdn.rawchunks.space/malysh.png',
+    });
+
+    const byMultiWord = await searchUsers('jelly fish', 5);
+    expect(byMultiWord[0]?.nickname).toBe('Jelly The Fish');
+
+    const byWalletPrefix = await searchUsers('0x2222', 5);
+    expect(byWalletPrefix.map((u) => u.evmAddress)).toEqual([u2]);
+
+    const limited = await searchUsers('mal', 2);
+    expect(limited).toHaveLength(2);
+    expect(await searchUsers('   ', 5)).toEqual([]);
   });
 });

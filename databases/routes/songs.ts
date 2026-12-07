@@ -156,7 +156,7 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
   }
   if (verifiedCreator) return null;
   if (!publicInMode) {
-    await readSong(request, song.id);
+    await readSong(request, song.id, { allowRole: 'viewer' });
     return null;
   }
   const rate = Math.round(song.stream_price * 1000000);
@@ -321,14 +321,16 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       }
       if (!existing) return reply.status(404).send({ error: 'Song not found' });
       let viewerIsOwner = false;
+      let isPrivateRead = false;
       if (!isPublicInMode(existing)) {
-        await readSong(request, existing.id);
-        viewerIsOwner = true;
+        const access = await readSong(request, existing.id, { allowRole: 'viewer' });
+        viewerIsOwner = (access.role ?? 'owner') === 'owner';
+        isPrivateRead = true;
       } else {
         viewerIsOwner = await isAuthenticatedOwner(request, existing.creator);
       }
       reply.header('Vary', OWNER_VARY_HEADER);
-      if (viewerIsOwner) {
+      if (viewerIsOwner || isPrivateRead) {
         reply.header('Cache-Control', OWNER_CACHE_CONTROL);
       }
       const project = await getFullSongProject(existing.id);
@@ -575,7 +577,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/songs/:id/takes/:takeId', async (request, reply) => {
     try {
       const { id, takeId } = request.params as { id: string; takeId: string };
-      const { song } = await readTake(request, takeId, id);
+      const { song } = await readTake(request, takeId, id, { allowRole: 'editor' });
       if (song?.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
       return (await deleteTake(takeId, id))
         ? reply.send({ success: true, id: takeId })
@@ -588,7 +590,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
   app.delete('/takes/:id', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
-      const { song } = await readTake(request, id);
+      const { song } = await readTake(request, id, undefined, { allowRole: 'editor' });
       if (song.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
       return (await deleteTake(id, song.id))
         ? reply.send({ success: true, id })
