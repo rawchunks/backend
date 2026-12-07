@@ -242,6 +242,11 @@ export function compileShotPrompt(shot: Shot, bibleLook: string, bpm?: number, a
   return compiled.length > 2600 ? compiled.slice(0, 2600).trimEnd() : compiled;
 }
 
+const inFlightEmbedPrewarm = new Set<string>();
+const inFlightAudioPrewarm = new Set<string>();
+const lastFleetWarmAt = new Map<string, number>();
+const FLEET_WARM_DEDUP_MS = 30_000;
+
 /**
  * Non-blocking post-storyboard pre-warm:
  * 1. Pre-encodes all shot prompts on Anchor into EmbedCache.
@@ -261,53 +266,68 @@ export function prewarmRenderAssets(opts: {
   if (shots.length === 0) return;
   const bibleLook = `${opts.plan.bible.look} ${opts.plan.bible.palette}`.trim();
 
-  warmVideoFleet(opts.songId, desiredBurstForPlan(opts.plan));
+  const now = Date.now();
+  const prevWarm = lastFleetWarmAt.get(opts.songId) ?? 0;
+  if (now - prevWarm >= FLEET_WARM_DEDUP_MS) {
+    lastFleetWarmAt.set(opts.songId, now);
+    warmVideoFleet(opts.songId, desiredBurstForPlan(opts.plan));
+  }
 
-  void (async () => {
-    try {
-      const existing = await getCachedPromptEmbeds(opts.songId);
-      const missingHashes: string[] = [];
-      const missingPrompts: string[] = [];
-      const seen = new Set<string>();
-      for (const sh of shots) {
-        const compiled = compileShotPrompt(sh, bibleLook, opts.bpm, opts.plan.bible.assets);
-        const h = sha16(compiled);
-        if (existing[h] || seen.has(h)) continue;
-        seen.add(h);
-        missingHashes.push(h);
-        missingPrompts.push(compiled);
-      }
-      if (missingPrompts.length > 0) {
-        const embedIds = await encodePromptsBatch(missingPrompts);
-        if (embedIds && embedIds.length === missingPrompts.length) {
-          const patch: Record<string, string> = {};
-          missingHashes.forEach((h, i) => {
-            patch[h] = embedIds[i];
-          });
-          await mergeCachedPromptEmbeds(opts.songId, patch);
+  if (!inFlightEmbedPrewarm.has(opts.songId)) {
+    inFlightEmbedPrewarm.add(opts.songId);
+    void (async () => {
+      try {
+        const existing = await getCachedPromptEmbeds(opts.songId);
+        const missingHashes: string[] = [];
+        const missingPrompts: string[] = [];
+        const seen = new Set<string>();
+        for (const sh of shots) {
+          const compiled = compileShotPrompt(sh, bibleLook, opts.bpm, opts.plan.bible.assets);
+          const h = sha16(compiled);
+          if (existing[h] || seen.has(h)) continue;
+          seen.add(h);
+          missingHashes.push(h);
+          missingPrompts.push(compiled);
         }
+        if (missingPrompts.length > 0) {
+          const embedIds = await encodePromptsBatch(missingPrompts);
+          if (embedIds && embedIds.length === missingPrompts.length) {
+            const patch: Record<string, string> = {};
+            missingHashes.forEach((h, i) => {
+              patch[h] = embedIds[i];
+            });
+            await mergeCachedPromptEmbeds(opts.songId, patch);
+          }
+        }
+      } catch {
+        // Non-fatal background pre-warm
+      } finally {
+        inFlightEmbedPrewarm.delete(opts.songId);
       }
-    } catch {
-      // Non-fatal background pre-warm
-    }
-  })();
+    })();
+  }
 
-  void (async () => {
-    try {
-      const dbStems = await loadSongStems(opts.songId);
-      const resolvedStems: Record<string, string> = { ...dbStems, ...(opts.stems ?? {}) };
-      if (opts.vocalStemUrl && !resolvedStems.vocals) resolvedStems.vocals = opts.vocalStemUrl;
-      const urls = new Set<string>();
-      if (opts.songAudioUrl) urls.add(opts.songAudioUrl);
-      for (const sh of shots) {
-        const { key } = resolveShotStemKey(sh, (k) => Boolean(resolvedStems[k]));
-        if (key && resolvedStems[key]) urls.add(resolvedStems[key]);
+  if (!inFlightAudioPrewarm.has(opts.songId)) {
+    inFlightAudioPrewarm.add(opts.songId);
+    void (async () => {
+      try {
+        const dbStems = await loadSongStems(opts.songId);
+        const resolvedStems: Record<string, string> = { ...dbStems, ...(opts.stems ?? {}) };
+        if (opts.vocalStemUrl && !resolvedStems.vocals) resolvedStems.vocals = opts.vocalStemUrl;
+        const urls = new Set<string>();
+        if (opts.songAudioUrl) urls.add(opts.songAudioUrl);
+        for (const sh of shots) {
+          const { key } = resolveShotStemKey(sh, (k) => Boolean(resolvedStems[k]));
+          if (key && resolvedStems[key]) urls.add(resolvedStems[key]);
+        }
+        await Promise.allSettled(Array.from(urls).map((u) => readOrWarmAudioWav(u)));
+      } catch {
+        // Non-fatal background pre-warm
+      } finally {
+        inFlightAudioPrewarm.delete(opts.songId);
       }
-      await Promise.allSettled(Array.from(urls).map((u) => readOrWarmAudioWav(u)));
-    } catch {
-      // Non-fatal background pre-warm
-    }
-  })();
+    })();
+  }
 }
 
 /**

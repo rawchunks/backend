@@ -48,6 +48,7 @@ interface Entry {
   jobId: string;
   startedAt: number;
   ac: AbortController;
+  task?: Promise<unknown>;
 }
 
 const songControllers = new Map<string, Set<Entry>>();
@@ -187,7 +188,14 @@ export async function subscribeJobEvents(
 export function createJobSignal(
   songId: string,
   jobId = `job-${Date.now().toString(36)}`
-): { signal: AbortSignal; startedAt: number; jobId: string; checkCancelled: () => Promise<boolean>; dispose: () => void } {
+): {
+  signal: AbortSignal;
+  startedAt: number;
+  jobId: string;
+  checkCancelled: () => Promise<boolean>;
+  track: (promise: Promise<unknown>) => void;
+  dispose: () => void;
+} {
   ensureCancelSubscription();
   const ac = new AbortController();
   const startedAt = Date.now();
@@ -221,6 +229,9 @@ export function createJobSignal(
     startedAt,
     jobId,
     checkCancelled: async () => ac.signal.aborted || (await isCancelled(songId, jobId, startedAt)),
+    track: (promise: Promise<unknown>) => {
+      entry.task = promise;
+    },
     dispose: () => {
       clearInterval(timer);
       const bucket = songControllers.get(songId);
@@ -270,15 +281,28 @@ export async function abortSongJobs(songId: string): Promise<void> {
   await valkey.publish(CANCEL_CHANNEL, JSON.stringify({ songId, ts })).catch(() => {});
 }
 
-export function abortAllDirectorJobs(): void {
+export async function abortAllDirectorJobs(timeoutMs = 15_000): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
   for (const bucket of songControllers.values()) {
     for (const entry of [...bucket]) {
+      if (entry.task) tasks.push(entry.task);
       try {
         if (!entry.ac.signal.aborted) entry.ac.abort(new CancelledError());
       } catch {
         // ignore
       }
     }
+  }
+  if (tasks.length > 0 && timeoutMs > 0) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(tasks),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
   }
   songControllers.clear();
   eventListeners.clear();
