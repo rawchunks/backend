@@ -106,7 +106,7 @@ describe('Latent Operator / STFT Spectral Restoration (declip, dereverb, unmask,
     expect(bandEnergy(restored.target, 6000)).toBeGreaterThan(bandEnergy(blWav, 6000));
   });
 
-  it('serves POST /api/editing/unmask over Fastify', async () => {
+  it('serves strongly-typed nested POST /api/editing/unmask/* routes over Fastify', async () => {
     const rate = 16000;
     const samples = new Float32Array(rate / 2);
     for (let i = 0; i < samples.length; i++) samples[i] = 0.4 * Math.sin((2 * Math.PI * 1200 * i) / rate);
@@ -117,12 +117,11 @@ describe('Latent Operator / STFT Spectral Restoration (declip, dereverb, unmask,
     await app.ready();
 
     try {
-      const res = await app.inject({
+      const bandRes = await app.inject({
         method: 'POST',
-        url: '/api/editing/unmask',
+        url: '/api/editing/unmask/band',
         payload: {
           wavBase64: wav.toString('base64'),
-          mode: 'unmask',
           startSec: 0,
           endSec: 0.5,
           lowHz: 900,
@@ -130,12 +129,43 @@ describe('Latent Operator / STFT Spectral Restoration (declip, dereverb, unmask,
           gainDb: -24,
         },
       });
-      expect(res.statusCode).toBe(200);
-      const body = res.json();
-      expect(body.metrics.mode).toBe('unmask');
+      expect(bandRes.statusCode).toBe(200);
+      const body = bandRes.json();
+      expect(body.metrics.mode).toBe('band');
       expect(body.metrics.nullResidualDb).toBeLessThan(-110);
       expect(typeof body.targetWavBase64).toBe('string');
       expect(typeof body.residualWavBase64).toBe('string');
+
+      const bwRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/unmask/bandwidth',
+        payload: { wavBase64: wav.toString('base64'), startSec: 0, endSec: 0.5, cutoffHz: 4000, strength: 0.6 },
+      });
+      expect(bwRes.statusCode).toBe(200);
+      expect(bwRes.json().metrics.mode).toBe('bandwidth');
+
+      const declipRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/unmask/declip',
+        payload: { wavBase64: wav.toString('base64'), threshold: 0.98 },
+      });
+      expect(declipRes.statusCode).toBe(200);
+      expect(declipRes.json().metrics.mode).toBe('declip');
+
+      const derevRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/unmask/dereverb',
+        payload: { wavBase64: wav.toString('base64'), strength: 0.5 },
+      });
+      expect(derevRes.statusCode).toBe(200);
+      expect(derevRes.json().metrics.mode).toBe('dereverb');
+
+      const flatRemoved = await app.inject({
+        method: 'POST',
+        url: '/api/editing/unmask',
+        payload: { wavBase64: wav.toString('base64') },
+      });
+      expect(flatRemoved.statusCode).toBe(404);
     } finally {
       await app.close();
     }

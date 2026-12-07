@@ -7,7 +7,7 @@ import { decodeWave, encodeWave, readSample, readWave, type Wave } from './audio
 import { canonicalUrl } from './lineage.js';
 import { audioUrlSchema } from './schema.js';
 
-export type UnmaskMode = 'declip' | 'dereverb' | 'unmask' | 'bandwidth-restore';
+export type UnmaskMode = 'declip' | 'dereverb' | 'band' | 'bandwidth';
 
 export interface UnmaskMetrics {
   mode: UnmaskMode;
@@ -21,20 +21,38 @@ export interface UnmaskMetrics {
   nullResidualDb?: number;
 }
 
-const unmaskRequestSchema = z.object({
+const unmaskBaseFields = {
   songId: z.string().min(1).optional(),
   audioUrl: audioUrlSchema.optional(),
   wavBase64: z.string().min(1).optional(),
-  mode: z.enum(['declip', 'dereverb', 'unmask', 'bandwidth-restore']).default('unmask'),
   startSec: z.number().finite().min(0).default(0),
   endSec: z.number().finite().positive().optional(),
+  persist: z.boolean().default(false),
+};
+
+export const unmaskDeclipSchema = z.object({
+  ...unmaskBaseFields,
+  threshold: z.number().finite().min(0.7).max(0.9999).default(0.985),
+});
+
+export const unmaskDereverbSchema = z.object({
+  ...unmaskBaseFields,
+  lowHz: z.number().finite().min(20).max(24000).default(200),
+  highHz: z.number().finite().min(40).max(24000).default(4000),
+  strength: z.number().finite().min(0).max(1).default(0.65),
+});
+
+export const unmaskBandSchema = z.object({
+  ...unmaskBaseFields,
   lowHz: z.number().finite().min(20).max(24000).default(200),
   highHz: z.number().finite().min(40).max(24000).default(4000),
   gainDb: z.number().finite().min(-48).max(18).default(-18),
-  strength: z.number().finite().min(0).max(1).default(0.65),
-  threshold: z.number().finite().min(0.7).max(0.9999).default(0.985),
+});
+
+export const unmaskBandwidthSchema = z.object({
+  ...unmaskBaseFields,
   cutoffHz: z.number().finite().min(2000).max(18000).default(8000),
-  persist: z.boolean().default(false),
+  strength: z.number().finite().min(0).max(1).default(0.4),
 });
 
 function round3(v: number): number {
@@ -410,7 +428,7 @@ export function unmaskBandWave(
     target: targetBuf,
     residual: residualBuf,
     metrics: {
-      mode: 'unmask',
+      mode: 'band',
       sampleRate: wave.rate,
       channels: wave.channels,
       durationSec: round3(wave.duration),
@@ -468,7 +486,7 @@ export function restoreBandwidthWave(
     target: writeChannelSamples(wave, restored),
     residual: writeChannelSamples(wave, residual),
     metrics: {
-      mode: 'bandwidth-restore',
+      mode: 'bandwidth',
       sampleRate: wave.rate,
       channels: wave.channels,
       durationSec: round3(wave.duration),
@@ -479,77 +497,111 @@ export function restoreBandwidthWave(
   };
 }
 
+async function resolveUnmaskWave(
+  request: Parameters<typeof readSong>[0],
+  body: { songId?: string; audioUrl?: string; wavBase64?: string },
+): Promise<Buffer> {
+  let resolvedUrl = body.audioUrl ? canonicalUrl(body.audioUrl) : undefined;
+  if (body.songId) {
+    const { song } = await readSong(request, body.songId, { allowRole: 'editor' });
+    if (!resolvedUrl) resolvedUrl = canonicalUrl(song.url);
+  } else {
+    readUser(request);
+  }
+  if (body.wavBase64) return decodeWave(Buffer.from(body.wavBase64, 'base64'));
+  if (resolvedUrl) return decodeWave((await readAudio(resolvedUrl)).buffer);
+  throw Object.assign(new Error('Audio source (songId, audioUrl, or wavBase64) is required'), { statusCode: 400 });
+}
+
+async function formatUnmaskResponse(
+  output: { target: Buffer; residual: Buffer; metrics: UnmaskMetrics },
+  persist: boolean,
+) {
+  if (persist) {
+    const opId = randomUUID();
+    const [targetAudioUrl, residualAudioUrl] = await Promise.all([
+      stageToR2('versions', `edits/unmask-${opId}-target.wav`, output.target, 'audio/wav'),
+      stageToR2('versions', `edits/unmask-${opId}-residual.wav`, output.residual, 'audio/wav'),
+    ]);
+    return { metrics: output.metrics, targetAudioUrl, residualAudioUrl };
+  }
+  return {
+    metrics: output.metrics,
+    targetWavBase64: output.target.toString('base64'),
+    residualWavBase64: output.residual.toString('base64'),
+  };
+}
+
 export const unmaskEditingRoutes: FastifyPluginAsync = async (fastify) => {
-  fastify.post('/unmask', async (request, reply) => {
+  fastify.post('/unmask/declip', async (request, reply) => {
     try {
-      const body = unmaskRequestSchema.parse(request.body);
-      let resolvedUrl = body.audioUrl ? canonicalUrl(body.audioUrl) : undefined;
-      if (body.songId) {
-        const { song } = await readSong(request, body.songId);
-        if (!resolvedUrl) resolvedUrl = canonicalUrl(song.url);
-      } else {
-        readUser(request);
-      }
-
-      let wavBuffer: Buffer;
-      if (body.wavBase64) {
-        wavBuffer = await decodeWave(Buffer.from(body.wavBase64, 'base64'));
-      } else if (resolvedUrl) {
-        wavBuffer = await decodeWave((await readAudio(resolvedUrl)).buffer);
-      } else {
-        return reply.status(400).send({ error: 'Audio source (songId, audioUrl, or wavBase64) is required' });
-      }
-
-      let output: { target: Buffer; residual: Buffer; metrics: UnmaskMetrics };
-      if (body.mode === 'declip') {
-        output = declipWave(wavBuffer, { startSec: body.startSec, endSec: body.endSec, threshold: body.threshold });
-      } else if (body.mode === 'dereverb') {
-        output = dereverbWave(wavBuffer, {
-          startSec: body.startSec,
-          endSec: body.endSec,
-          lowHz: body.lowHz,
-          highHz: body.highHz,
-          strength: body.strength,
-        });
-      } else if (body.mode === 'bandwidth-restore') {
-        output = restoreBandwidthWave(wavBuffer, {
-          startSec: body.startSec,
-          endSec: body.endSec,
-          cutoffHz: body.cutoffHz,
-          strength: body.strength,
-        });
-      } else {
-        output = unmaskBandWave(wavBuffer, {
-          startSec: body.startSec,
-          endSec: body.endSec,
-          lowHz: body.lowHz,
-          highHz: body.highHz,
-          gainDb: body.gainDb,
-        });
-      }
-
-      let targetAudioUrl: string | undefined;
-      let residualAudioUrl: string | undefined;
-      if (body.persist) {
-        const opId = randomUUID();
-        [targetAudioUrl, residualAudioUrl] = await Promise.all([
-          stageToR2('versions', `edits/unmask-${opId}-target.wav`, output.target, 'audio/wav'),
-          stageToR2('versions', `edits/unmask-${opId}-residual.wav`, output.residual, 'audio/wav'),
-        ]);
-      }
-
-      return reply.send({
-        metrics: output.metrics,
-        ...(targetAudioUrl
-          ? { targetAudioUrl, residualAudioUrl }
-          : {
-              targetWavBase64: output.target.toString('base64'),
-              residualWavBase64: output.residual.toString('base64'),
-            }),
+      const body = unmaskDeclipSchema.parse(request.body);
+      const wavBuffer = await resolveUnmaskWave(request, body);
+      const output = declipWave(wavBuffer, {
+        startSec: body.startSec,
+        endSec: body.endSec,
+        threshold: body.threshold,
       });
+      return reply.send(await formatUnmaskResponse(output, body.persist));
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Spectral restoration failed',
+        error: err.message || 'Declip restoration failed',
+      });
+    }
+  });
+
+  fastify.post('/unmask/dereverb', async (request, reply) => {
+    try {
+      const body = unmaskDereverbSchema.parse(request.body);
+      const wavBuffer = await resolveUnmaskWave(request, body);
+      const output = dereverbWave(wavBuffer, {
+        startSec: body.startSec,
+        endSec: body.endSec,
+        lowHz: body.lowHz,
+        highHz: body.highHz,
+        strength: body.strength,
+      });
+      return reply.send(await formatUnmaskResponse(output, body.persist));
+    } catch (err: any) {
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
+        error: err.message || 'Dereverb restoration failed',
+      });
+    }
+  });
+
+  fastify.post('/unmask/band', async (request, reply) => {
+    try {
+      const body = unmaskBandSchema.parse(request.body);
+      const wavBuffer = await resolveUnmaskWave(request, body);
+      const output = unmaskBandWave(wavBuffer, {
+        startSec: body.startSec,
+        endSec: body.endSec,
+        lowHz: body.lowHz,
+        highHz: body.highHz,
+        gainDb: body.gainDb,
+      });
+      return reply.send(await formatUnmaskResponse(output, body.persist));
+    } catch (err: any) {
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
+        error: err.message || 'Band unmasking failed',
+      });
+    }
+  });
+
+  fastify.post('/unmask/bandwidth', async (request, reply) => {
+    try {
+      const body = unmaskBandwidthSchema.parse(request.body);
+      const wavBuffer = await resolveUnmaskWave(request, body);
+      const output = restoreBandwidthWave(wavBuffer, {
+        startSec: body.startSec,
+        endSec: body.endSec,
+        cutoffHz: body.cutoffHz,
+        strength: body.strength,
+      });
+      return reply.send(await formatUnmaskResponse(output, body.persist));
+    } catch (err: any) {
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
+        error: err.message || 'Bandwidth restoration failed',
       });
     }
   });
