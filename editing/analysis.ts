@@ -438,6 +438,82 @@ export function matchChromaToChord(chroma: number[]): { chord: string; root: str
 }
 
 /**
+ * Enrich Librosa Rhythm into a normalized SongScore (sections, chords, words)
+ * while preserving every Rhythm field verbatim.
+ */
+export function buildSongScore(rhythm: Rhythm, words: ScoreWord[] = []): SongScore {
+  const duration = Math.max(0, rhythm.durationSec || 0);
+  const rawBounds = [
+    0,
+    ...(rhythm.segments || []).filter((t) => Number.isFinite(t) && t > 0.5 && t < duration - 0.5),
+    duration,
+  ].sort((a, b) => a - b);
+  const bounds: number[] = [];
+  for (const t of rawBounds) {
+    if (bounds.length === 0 || t - bounds[bounds.length - 1] >= 0.5) bounds.push(round3(t));
+  }
+  if (bounds.length < 2 && duration > 0) {
+    bounds.splice(0, bounds.length, 0, round3(duration));
+  }
+
+  const sectionEnergies = bounds.slice(0, -1).map((startSec, idx) => {
+    const endSec = bounds[idx + 1];
+    const inSec = (rhythm.bars || []).filter((b) => b.startSec < endSec && b.endSec > startSec);
+    const energy = inSec.length ? inSec.reduce((acc, b) => acc + (b.energy || 0), 0) / inSec.length : 0.5;
+    return { startSec, endSec, energy: round3(energy) };
+  });
+  const maxEnergy = sectionEnergies.reduce((m, s) => Math.max(m, s.energy), 0.001);
+  const sections: ScoreSection[] = sectionEnergies.map((s, idx) => {
+    const ratio = s.energy / maxEnergy;
+    const isFirst = idx === 0;
+    const isLast = idx === sectionEnergies.length - 1 && sectionEnergies.length > 2;
+    const label = isFirst && ratio < 0.72
+      ? 'Intro'
+      : isLast && ratio < 0.75
+        ? 'Outro'
+        : ratio >= 0.85
+          ? 'Chorus'
+          : ratio < 0.55
+            ? 'Bridge'
+            : 'Verse';
+    return {
+      id: `sec-${idx + 1}`,
+      label,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      energy: s.energy,
+    };
+  });
+
+  const chords: ScoreChord[] = [];
+  for (const bar of rhythm.bars || []) {
+    const matched = matchChromaToChord(bar.chroma);
+    if (!matched) continue;
+    const prev = chords[chords.length - 1];
+    if (prev && prev.chord === matched.chord && Math.abs(prev.endSec - bar.startSec) <= 0.15) {
+      prev.endSec = round3(bar.endSec);
+      prev.confidence = round3((prev.confidence + matched.confidence) / 2);
+    } else {
+      chords.push({
+        chord: matched.chord,
+        root: matched.root,
+        quality: matched.quality,
+        startSec: round3(bar.startSec),
+        endSec: round3(bar.endSec),
+        confidence: matched.confidence,
+      });
+    }
+  }
+
+  return {
+    ...rhythm,
+    sections,
+    chords,
+    words,
+  };
+}
+
+/**
  * Snap a timestamp to the nearest bar boundary (within tolerance) or beat boundary.
  */
 export function snapToGrid(t: number, bars: Bar[], beats: Beat[], durationSec: number): number {
