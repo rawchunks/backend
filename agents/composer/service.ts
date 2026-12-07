@@ -126,7 +126,7 @@ export const STRUDEL_AGENT_TOOLS = [
           reasoning: {
             type: 'string',
             description:
-              'Concise 1-sentence musical arrangement rationale (how the pattern locks to key, groove16/syncSlots, and section energy).',
+              'Concise 1-sentence musical arrangement rationale (how the pattern locks to key, tempo/pocket, and section energy).',
           },
           code: {
             type: 'string',
@@ -141,9 +141,34 @@ export const STRUDEL_AGENT_TOOLS = [
   },
 ];
 
+function mergeSongTags(song: {
+  tags?: unknown;
+  genres?: unknown;
+  production?: unknown;
+  mood?: unknown;
+  vocal?: unknown;
+} | null | undefined): string[] | undefined {
+  if (!song) return undefined;
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const field of [song.tags, song.genres, song.production, song.mood, song.vocal]) {
+    if (!Array.isArray(field)) continue;
+    for (const raw of field) {
+      if (typeof raw !== 'string') continue;
+      const clean = raw.trim();
+      if (!clean) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(clean);
+    }
+  }
+  return merged.length > 0 ? merged : undefined;
+}
+
 /**
  * Resolves song-level metadata (BPM, Key/Scale, Time Signature, Style, Active Section, Active Lyrics)
- * from the database for the current timeline window.
+ * from the database and cached Librosa rhythm analysis for the current timeline window.
  */
 export async function resolveSongStrudelMetadata(
   songId?: string,
@@ -157,13 +182,15 @@ export async function resolveSongStrudelMetadata(
       { listTakesBySong },
       { listCommitsBySong },
       { listStemsBySong },
-      { sourceSettings },
+      { canonicalUrl, sourceSettings },
+      { peekCachedRhythm },
     ] = await Promise.all([
       import('../../databases/songs.js'),
       import('../../databases/takes.js'),
       import('../../databases/commits.js'),
       import('../../databases/stems.js'),
       import('../../editing/lineage.js'),
+      import('../../editing/analysis.js'),
     ]);
 
     const [song, takes, commits, stems] = await Promise.all([
@@ -182,6 +209,11 @@ export async function resolveSongStrudelMetadata(
       takes[0];
 
     const inherited = baseTake ? sourceSettings(baseTake, takes, commits) : {};
+
+    const rhythmTargetUrl = (song?.url || baseTake?.url || '').trim();
+    const cachedRhythm = rhythmTargetUrl
+      ? await peekCachedRhythm(canonicalUrl(rhythmTargetUrl)).catch(() => null)
+      : null;
 
     const alignment = readStoredAlignment(takes);
 
@@ -223,15 +255,33 @@ export async function resolveSongStrudelMetadata(
       .map((s) => s.name)
       .filter((name) => name && name.toLowerCase() !== 'master');
 
+    const resolvedBpm =
+      typeof inherited.bpm === 'number' && Number.isFinite(inherited.bpm)
+        ? inherited.bpm
+        : typeof cachedRhythm?.bpm === 'number' && Number.isFinite(cachedRhythm.bpm) && cachedRhythm.bpm > 0
+          ? Math.round(cachedRhythm.bpm)
+          : undefined;
+
+    const resolvedKeyScale =
+      typeof inherited.keyScale === 'string' && inherited.keyScale.trim()
+        ? inherited.keyScale.trim()
+        : typeof cachedRhythm?.keyScale === 'string' && cachedRhythm.keyScale.trim()
+          ? cachedRhythm.keyScale.trim()
+          : undefined;
+
+    const resolvedTimeSignature =
+      typeof inherited.timeSignature === 'string' && inherited.timeSignature.trim()
+        ? inherited.timeSignature.trim()
+        : typeof cachedRhythm?.meter === 'number' && cachedRhythm.meter >= 2 && cachedRhythm.meter <= 7
+          ? `${Math.round(cachedRhythm.meter)}/4`
+          : undefined;
+
     return {
       stylePrompt: inherited.prompt || baseTake?.prompt || undefined,
-      tags: Array.isArray(song?.tags) ? (song!.tags as string[]) : undefined,
-      bpm: typeof inherited.bpm === 'number' && Number.isFinite(inherited.bpm) ? inherited.bpm : undefined,
-      keyScale: typeof inherited.keyScale === 'string' && inherited.keyScale.trim() ? inherited.keyScale.trim() : undefined,
-      timeSignature:
-        typeof inherited.timeSignature === 'string' && inherited.timeSignature.trim()
-          ? inherited.timeSignature.trim()
-          : undefined,
+      tags: mergeSongTags(song),
+      bpm: resolvedBpm,
+      keyScale: resolvedKeyScale,
+      timeSignature: resolvedTimeSignature,
       stems: stemNames.length > 0 ? stemNames : undefined,
       activeSection,
       activeLyrics,
@@ -255,6 +305,16 @@ function getActiveToolsForGraph(
   });
 }
 
+const DEFAULT_COMPOSER_TURN_TIMEOUT_MS = 45_000;
+const COMPOSER_MAX_TOKENS = 1400;
+
+function createAbortError(): Error {
+  return Object.assign(new Error('Composer request aborted'), {
+    name: 'AbortError',
+    statusCode: 499,
+  });
+}
+
 /**
  * Orchestrates the Algorithmic Composer (/strudel) workflow using a Directed-Graph + ReAct architecture:
  * 1. Resolves song & timeline metadata (key, tempo, active section, aligned lyrics).
@@ -265,8 +325,13 @@ export async function runStrudelAgentStream(params: {
   request: ComposeStrudelParams;
   emit: (event: Event) => void;
   signal?: AbortSignal;
+  timeoutMs?: number;
 }): Promise<{ code: string; reasoning: string; graph: ComposerGraphResolution }> {
-  const { request, emit, signal } = params;
+  const { request, emit, signal, timeoutMs = DEFAULT_COMPOSER_TURN_TIMEOUT_MS } = params;
+
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
 
   const windowStart = request.selection?.start ?? request.playhead ?? 0;
   const windowEnd =
@@ -275,6 +340,10 @@ export async function runStrudelAgentStream(params: {
       : windowStart + 8;
 
   const songMeta = await resolveSongStrudelMetadata(request.songId, windowStart, windowEnd);
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
+
   const graph = resolveComposerGraph(request, songMeta);
 
   emit({
@@ -300,10 +369,22 @@ export async function runStrudelAgentStream(params: {
 
   const handleReActTool = (call: ToolCall): string => {
     let args: Record<string, any> = {};
-    try {
-      args = call.arguments ? JSON.parse(call.arguments) : {};
-    } catch {
-      args = {};
+    if (call.arguments && call.arguments.trim()) {
+      try {
+        const parsed = JSON.parse(call.arguments);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Tool arguments must be a JSON object');
+        }
+        args = parsed;
+      } catch (err: any) {
+        const detail = err?.message || 'Malformed JSON arguments';
+        if (call.name === 'set_strudel_pattern') {
+          lastValidationError = `Malformed tool JSON: ${detail}`;
+          emit({ type: 'status', step: 'Repairing truncated tool JSON...' });
+          return `json_parse_error: ${detail}. Your tool arguments were malformed or truncated. Call set_strudel_pattern again with complete valid JSON containing "reasoning" and "code".`;
+        }
+        return `json_parse_error: ${detail}. Retry ${call.name} with valid JSON arguments.`;
+      }
     }
 
     switch (call.name) {
@@ -354,7 +435,7 @@ export async function runStrudelAgentStream(params: {
         if (!validation.valid) {
           lastValidationError = validation.error || 'Invalid Strudel syntax';
           emit({ type: 'status', step: `Repairing pattern syntax: ${lastValidationError}` });
-          return `validation_error: ${lastValidationError}. Fix the syntax immediately and call set_strudel_pattern with valid Rawchunks Strudel code using only supported methods (.s(), .scale(), .fast(), .slow(), .rev(), .gain(), .lpf(), .hpf(), .pan(), .room(), .delay()).`;
+          return `validation_error: ${lastValidationError}. Fix the syntax immediately and call set_strudel_pattern with valid Rawchunks Strudel code using only allowed methods (.s(), .scale(), .fast(), .slow(), .speed(), .rev(), .gain(), .lpf(), .hpf(), .pan(), .room(), .delay()) and never chain modifiers directly onto stack(...).`;
         }
 
         committedCode = cleaned;
@@ -376,6 +457,10 @@ export async function runStrudelAgentStream(params: {
   // Turn 1 typically calls set_strudel_pattern directly (since the Directed Graph pre-mounted the required slices).
   // If Turn 1 calls an unmounted read_*_library tool or hits an AST validation error inside set_strudel_pattern, Turn 2/3 completes it.
   for (let turn = 0; turn < 3; turn++) {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+
     const toolOutputs: { call: ToolCall; output: string }[] = [];
     const activeTools = getActiveToolsForGraph(Array.from(activeMountedLibraries));
     const { calls, textContent } = await streamToolTurn({
@@ -384,9 +469,11 @@ export async function runStrudelAgentStream(params: {
       tools: activeTools,
       toolChoice: 'required',
       temperature: 0.4,
-      maxTokens: 900,
+      maxTokens: COMPOSER_MAX_TOKENS,
+      timeoutMs,
       errorPrefix: 'Nemotron Strudel composer turn',
       onToolCallReady: async (call) => {
+        if (signal?.aborted) return;
         if (call.name === 'read_drums_library') activeMountedLibraries.add('drums');
         if (call.name === 'read_harmony_library') activeMountedLibraries.add('harmony');
         if (call.name === 'read_synths_library') activeMountedLibraries.add('synths');
@@ -396,6 +483,10 @@ export async function runStrudelAgentStream(params: {
       },
       signal,
     });
+
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
 
     if (committedCode) {
       break;
@@ -438,6 +529,10 @@ export async function runStrudelAgentStream(params: {
         content: output,
       });
     }
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError();
   }
 
   if (!committedCode) {

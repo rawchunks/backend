@@ -80,11 +80,26 @@ function buildComposeParams(p: Input): ComposeStrudelParams {
   };
 }
 
+async function ensureSongReadable(request: FastifyRequest, songId?: string): Promise<void> {
+  if (!songId) return;
+  const song = await getSongById(songId);
+  if (song && !isPublicInMode(song)) {
+    await readSong(request, songId);
+  }
+}
+
 async function validateComposeBody(request: FastifyRequest, reply: FastifyReply) {
   const parsed = strudelComposeSchema.safeParse(request.body);
   if (!parsed.success) {
     return reply.status(400).send({
       error: parsed.error.issues[0]?.message || 'Invalid compose request',
+    });
+  }
+  try {
+    await ensureSongReadable(request, parsed.data.songId);
+  } catch (err: any) {
+    return reply.status(err?.statusCode || 403).send({
+      error: err?.message || 'Unauthorized access to private song',
     });
   }
   (request as FastifyRequest & { composeInput?: Input }).composeInput = parsed.data;
@@ -114,7 +129,19 @@ export async function strudelRouter(fastify: FastifyInstance) {
 
         if (wantsStream) {
           deferPayment(request);
+          const controller = new AbortController();
+          let completed = false;
+          let clientDisconnected = false;
+
           const ndjson = openNdjson(reply, {
+            onClose: () => {
+              if (!completed) {
+                clientDisconnected = true;
+                if (!controller.signal.aborted) {
+                  controller.abort();
+                }
+              }
+            },
             onFinishError: (err) => {
               request.log.warn(err, '[StrudelRouter] Background payment finalization failed');
             },
@@ -126,16 +153,36 @@ export async function strudelRouter(fastify: FastifyInstance) {
             try {
               await runStrudelAgentStream({
                 request: composeParams,
+                signal: controller.signal,
                 emit: (event) => {
-                  ndjson.send(event as unknown as Record<string, unknown>);
+                  if (!ndjson.closed && !controller.signal.aborted) {
+                    ndjson.send(event as unknown as Record<string, unknown>);
+                  }
                 },
               });
-              ok = true;
+              if (!clientDisconnected && !controller.signal.aborted && !ndjson.closed) {
+                completed = true;
+                ok = true;
+              } else {
+                errorMessage = 'Client disconnected before completion';
+              }
             } catch (err: any) {
-              request.log.error(err, '[StrudelRouter] Agent stream failed');
-              errorMessage = err?.message || 'Algorithmic Composer agent failed';
-              ndjson.send({ type: 'error', message: errorMessage });
+              const aborted =
+                clientDisconnected ||
+                controller.signal.aborted ||
+                err?.name === 'AbortError';
+              if (aborted) {
+                errorMessage = 'Client disconnected';
+                request.log.info('[StrudelRouter] Agent stream aborted by client disconnect');
+              } else {
+                request.log.error(err, '[StrudelRouter] Agent stream failed');
+                errorMessage = err?.message || 'Algorithmic Composer agent failed';
+                if (!ndjson.closed) {
+                  ndjson.send({ type: 'error', message: errorMessage });
+                }
+              }
             } finally {
+              completed = true;
               ndjson.close(async () => {
                 await finalizePayment(
                   request,
@@ -149,26 +196,41 @@ export async function strudelRouter(fastify: FastifyInstance) {
           return reply.send(ndjson.stream);
         }
 
-        const result = await runStrudelAgentStream({
-          request: composeParams,
-          emit: () => {},
-        });
+        const controller = new AbortController();
+        const onDisconnect = () => {
+          if (!reply.raw.writableEnded && !controller.signal.aborted) {
+            controller.abort();
+          }
+        };
+        reply.raw.once('close', onDisconnect);
+        try {
+          const result = await runStrudelAgentStream({
+            request: composeParams,
+            signal: controller.signal,
+            emit: () => {},
+          });
 
-        return reply.send({
-          code: result.code,
-          reasoning: result.reasoning || undefined,
-          graph: {
-            intent: result.graph.intent,
-            targetLayers: result.graph.targetLayers,
-            mountedLibraries: result.graph.mountedLibraries,
-            archetypeId: result.graph.archetypeId,
-            archetypeLabel: result.graph.archetypeLabel,
-            refRole: result.graph.refRole,
-            sectionNode: result.graph.sectionNode,
-            estimatedTokens: result.graph.estimatedTokens,
-          },
-        });
+          return reply.send({
+            code: result.code,
+            reasoning: result.reasoning || undefined,
+            graph: {
+              intent: result.graph.intent,
+              targetLayers: result.graph.targetLayers,
+              mountedLibraries: result.graph.mountedLibraries,
+              archetypeId: result.graph.archetypeId,
+              archetypeLabel: result.graph.archetypeLabel,
+              refRole: result.graph.refRole,
+              sectionNode: result.graph.sectionNode,
+              estimatedTokens: result.graph.estimatedTokens,
+            },
+          });
+        } finally {
+          reply.raw.removeListener('close', onDisconnect);
+        }
       } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          return reply.status(499).send({ error: 'Client disconnected' });
+        }
         request.log.error(err, '[StrudelRouter] Generation error');
         return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
           error: err.message || 'Failed to generate Strudel pattern',
@@ -227,12 +289,7 @@ export async function strudelRouter(fastify: FastifyInstance) {
   fastify.post('/graph', async (request, reply) => {
     try {
       const p = strudelComposeSchema.parse(request.body);
-      if (p.songId) {
-        const song = await getSongById(p.songId);
-        if (song && !isPublicInMode(song)) {
-          await readSong(request, p.songId);
-        }
-      }
+      await ensureSongReadable(request, p.songId);
       const windowStart = p.selection?.start ?? p.playhead ?? 0;
       const windowEnd =
         p.selection?.end && p.selection.end > windowStart ? p.selection.end : windowStart + 8;
