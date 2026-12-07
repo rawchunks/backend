@@ -181,6 +181,266 @@ export function cleanGeneratedStrudelCode(rawText: string): string {
   return cleaned;
 }
 
+function isIdentStart(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isIdentChar(ch: string): boolean {
+  const c = ch.charCodeAt(0);
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+
+function isWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function skipWhitespace(str: string, pos: number): number {
+  let i = pos;
+  while (i < str.length && isWhitespace(str[i])) i++;
+  return i;
+}
+
+function findMatchingParen(str: string, openIdx: number): number {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if ((inSingle || inDouble) && ch === '\\' && i + 1 < str.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseQuotedString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length < 2) return null;
+  const quote = trimmed[0];
+  if (quote !== '"' && quote !== "'") return null;
+  let content = '';
+  for (let i = 1; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '\\' && i + 1 < trimmed.length) {
+      content += trimmed[i + 1];
+      i++;
+      continue;
+    }
+    if (ch === quote) {
+      return i === trimmed.length - 1 ? content : null;
+    }
+    content += ch;
+  }
+  return null;
+}
+
+function checkBalancedDelimiters(code: string): string | null {
+  let paren = 0;
+  let bracket = 0;
+  let angle = 0;
+  let brace = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let miniParen = 0;
+  let miniBracket = 0;
+  let miniAngle = 0;
+  let miniBrace = 0;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if ((inSingle || inDouble) && ch === '\\' && i + 1 < code.length) {
+      i++;
+      continue;
+    }
+
+    if (ch === "'" && !inDouble) {
+      if (inSingle) {
+        if (miniBracket !== 0) return 'Unbalanced square brackets "[]" inside mini-notation string';
+        if (miniAngle !== 0) return 'Unbalanced angle brackets "<>" inside mini-notation string';
+        if (miniParen !== 0) return 'Unbalanced parentheses "()" inside mini-notation string';
+        if (miniBrace !== 0) return 'Unbalanced curly braces "{}" inside mini-notation string';
+      } else {
+        miniParen = 0;
+        miniBracket = 0;
+        miniAngle = 0;
+        miniBrace = 0;
+      }
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      if (inDouble) {
+        if (miniBracket !== 0) return 'Unbalanced square brackets "[]" inside mini-notation string';
+        if (miniAngle !== 0) return 'Unbalanced angle brackets "<>" inside mini-notation string';
+        if (miniParen !== 0) return 'Unbalanced parentheses "()" inside mini-notation string';
+        if (miniBrace !== 0) return 'Unbalanced curly braces "{}" inside mini-notation string';
+      } else {
+        miniParen = 0;
+        miniBracket = 0;
+        miniAngle = 0;
+        miniBrace = 0;
+      }
+      inDouble = !inDouble;
+      continue;
+    }
+
+    if (inSingle || inDouble) {
+      if (ch === '[') miniBracket++;
+      else if (ch === ']') miniBracket--;
+      else if (ch === '<') miniAngle++;
+      else if (ch === '>') miniAngle--;
+      else if (ch === '(') miniParen++;
+      else if (ch === ')') miniParen--;
+      else if (ch === '{') miniBrace++;
+      else if (ch === '}') miniBrace--;
+
+      if (miniBracket < 0) return 'Unbalanced closing bracket "]" inside mini-notation string';
+      if (miniAngle < 0) return 'Unbalanced closing angle bracket ">" inside mini-notation string';
+      if (miniParen < 0) return 'Unbalanced closing parenthesis ")" inside mini-notation string';
+      if (miniBrace < 0) return 'Unbalanced closing brace "}" inside mini-notation string';
+      continue;
+    }
+
+    if (ch === '(') paren++;
+    else if (ch === ')') paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket--;
+    else if (ch === '<') angle++;
+    else if (ch === '>') angle--;
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace--;
+
+    if (paren < 0) return 'Unbalanced closing parenthesis ")"';
+    if (bracket < 0) return 'Unbalanced closing bracket "]"';
+    if (angle < 0) return 'Unbalanced closing angle bracket ">"';
+    if (brace < 0) return 'Unbalanced closing brace "}"';
+  }
+
+  if (inSingle || inDouble) return 'Unclosed string literal quote';
+  if (paren !== 0) return 'Unbalanced parentheses "()"';
+  if (bracket !== 0) return 'Unbalanced square brackets "[]"';
+  if (angle !== 0) return 'Unbalanced angle brackets "<>"';
+  if (brace !== 0) return 'Unbalanced curly braces "{}"';
+  return null;
+}
+
+function splitTopLevelItems(code: string, insideStack: boolean): string[] {
+  const items: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < code.length; i++) {
+    const ch = code[i];
+    if ((inSingle || inDouble) && ch === '\\' && i + 1 < code.length) {
+      i++;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth++;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+
+    if (depth === 0) {
+      if (insideStack && ch === ',') {
+        const piece = code.slice(start, i).trim();
+        if (piece) items.push(piece);
+        start = i + 1;
+      } else if (!insideStack && (ch === ';' || ch === '\n')) {
+        const nextNonWs = skipWhitespace(code, i + 1);
+        if (ch === '\n' && nextNonWs < code.length && code[nextNonWs] === '.') {
+          continue;
+        }
+        const piece = code.slice(start, i).trim();
+        if (piece) items.push(piece);
+        start = i + 1;
+      }
+    }
+  }
+
+  const tail = code.slice(start).trim();
+  if (tail) items.push(tail);
+  return items;
+}
+
+function extractLayerExpressions(
+  code: string,
+  insideStack = false
+): { layers: string[]; error?: string } {
+  const rawItems = splitTopLevelItems(code, insideStack);
+  const layers: string[] = [];
+
+  for (const item of rawItems) {
+    const trimmed = item.replace(/;+$/, '').trim();
+    if (!trimmed) continue;
+
+    if (/^stack\s*\(/i.test(trimmed)) {
+      const openIdx = trimmed.indexOf('(');
+      const closeIdx = findMatchingParen(trimmed, openIdx);
+      if (closeIdx === -1) {
+        return { layers: [], error: 'Unbalanced parentheses in stack(...)' };
+      }
+      const trailing = trimmed.slice(closeIdx + 1).replace(/;+$/, '').trim();
+      if (trailing.length > 0) {
+        if (trailing.startsWith('.')) {
+          return {
+            layers: [],
+            error: 'Do not chain modifiers directly onto stack(...). Apply modifiers like .gain(), .lpf(), or .room() to individual layers inside stack(...).',
+          };
+        }
+        return {
+          layers: [],
+          error: `Unexpected tokens "${trailing.slice(0, 24)}" after stack(...)`,
+        };
+      }
+      const inner = trimmed.slice(openIdx + 1, closeIdx).trim();
+      if (!inner) {
+        return { layers: [], error: 'stack() must contain at least one pattern layer' };
+      }
+      const nested = extractLayerExpressions(inner, true);
+      if (nested.error) return nested;
+      layers.push(...nested.layers);
+      continue;
+    }
+
+    layers.push(trimmed);
+  }
+
+  return { layers };
+}
+
 export function validateGeneratedStrudelPattern(code: string): { valid: boolean; error?: string } {
   const trimmed = code.trim();
   if (!trimmed) {
