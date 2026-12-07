@@ -235,7 +235,58 @@ export async function listR2Objects(bucket: R2Bucket): Promise<R2ObjectInfo[]> {
   return results;
 }
 
-export async function hasR2Object(bucket: R2Bucket, key: string): Promise<boolean> {
+/**
+ * O(1) metadata lookup via Cloudflare R2 REST prefix query.
+ * Cloudflare's REST object endpoint returns 405 on HTTP HEAD, so querying with
+ * exact `prefix=<cleanKey>&per_page=1` avoids both 405 and full-bucket scans.
+ */
+export async function headR2Object(bucket: R2Bucket, key: string): Promise<R2ObjectInfo | null> {
   const cleanKey = objectKey(key);
-  return (await listR2Objects(bucket)).some(object => object.key === cleanKey);
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const url = new URL(apiUrl(bucket));
+    url.searchParams.set('prefix', cleanKey);
+    url.searchParams.set('per_page', '1');
+    if (cursor) url.searchParams.set('cursor', cursor);
+    const data = await request(
+      url.toString(),
+      { method: 'GET', headers: { Authorization: `Bearer ${cfToken()}` } },
+      res => providerResult(res, `Failed to inspect object in R2 bucket "${bucket}"`),
+    );
+    if (!Array.isArray(data.result)) throw new Error('Invalid R2 object metadata');
+    const matched = data.result.find(
+      (item: unknown): item is Record<string, unknown> =>
+        Boolean(item && typeof item === 'object' && (item as Record<string, unknown>).key === cleanKey),
+    );
+    if (matched) {
+      if (
+        (matched.size !== undefined && (typeof matched.size !== 'number' || !Number.isSafeInteger(matched.size) || matched.size < 0)) ||
+        (matched.last_modified !== undefined && typeof matched.last_modified !== 'string') ||
+        (matched.etag !== undefined && typeof matched.etag !== 'string')
+      ) {
+        throw new Error('Invalid R2 object metadata');
+      }
+      return {
+        key: cleanKey,
+        size: (matched.size as number | undefined) ?? 0,
+        lastModified: (matched.last_modified as string | undefined) ?? '',
+        etag: matched.etag as string | undefined,
+      };
+    }
+    const info = data.result_info;
+    if (info !== undefined && (!info || typeof info !== 'object' || (info.is_truncated !== undefined && typeof info.is_truncated !== 'boolean'))) {
+      throw new Error('Invalid R2 pagination metadata');
+    }
+    cursor = info?.is_truncated ? info.cursor : undefined;
+    if (info?.is_truncated && (typeof cursor !== 'string' || !cursor || cursors.has(cursor))) {
+      throw new Error('Invalid or repeated R2 cursor');
+    }
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return null;
+}
+
+export async function hasR2Object(bucket: R2Bucket, key: string): Promise<boolean> {
+  return (await headR2Object(bucket, key)) !== null;
 }

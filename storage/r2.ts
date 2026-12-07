@@ -1,4 +1,5 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
+import { blake3 } from '@noble/hashes/blake3.js';
 import { extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
 import { assertPublicUrl, isPrivateHost, readBoundedBody } from './http.js';
 import {
@@ -9,13 +10,18 @@ import {
   encodedKey,
   getR2Object,
   getR2Url,
+  hasR2Object,
+  headR2Object,
   objectKey,
   parseR2Url,
   putR2Object,
   request,
   useAuthenticatedR2Read,
   type R2Bucket,
+  type R2ObjectInfo,
 } from './bucket.js';
+
+export { hasR2Object, headR2Object, type R2Bucket, type R2ObjectInfo };
 
 interface InFlightUpload {
   buffer: Buffer;
@@ -326,9 +332,18 @@ export async function serveMedia(
   }
   const { buffer, contentType } = inFlight;
   const total = buffer.byteLength;
+  const etag = `"${Buffer.from(blake3(buffer)).toString('hex')}"`;
   reply.header('Accept-Ranges', 'bytes');
   reply.header('Cache-Control', 'no-store');
   reply.header('Content-Type', contentType || defaultContentType);
+  reply.header('ETag', etag);
+  const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : '';
+  if (ifNoneMatch) {
+    const tags = ifNoneMatch.split(',').map((t) => t.trim().replace(/^W\//i, ''));
+    if (tags.includes('*') || tags.includes(etag)) {
+      return reply.status(304).send();
+    }
+  }
   const range = typeof request.headers.range === 'string' ? request.headers.range : '';
   const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
   if (match) {
