@@ -1,16 +1,18 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 import {
-  buildAlignedLyrics,
-  buildScribeLyrics,
   extractKeyterms,
   parseLyrics,
-  prepareVocalStemWavForElevenLabs,
-  readStoredAlignment,
   stripBracketedText,
+} from '../../scribe/parse.js';
+import {
+  buildAlignedLyrics,
+  buildScribeLyrics,
   toPublicAlignment,
-  type AlignmentChar,
-} from '../../scribe/service.js';
+  type Char as AlignmentChar,
+} from '../../scribe/align.js';
+import { prepareVocalStemWavForElevenLabs } from '../../scribe/client.js';
+import { readStoredAlignment } from '../../scribe/store.js';
 
 function makeCharsFromText(text: string, stepSec = 0.08): AlignmentChar[] {
   const chars: AlignmentChar[] = [];

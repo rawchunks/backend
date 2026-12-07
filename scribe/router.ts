@@ -1,7 +1,9 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { getSongById, getSongByTitleSlug, isPublicInMode } from '../databases/songs.js';
-import { checkUserOrPair, readSong, readUser, RequestError } from '../databases/users.js';
+import { getSongById } from '../databases/songs.js';
+import { getSongByTitleSlug, isPublicInMode } from '../databases/market.js';
+import { RequestError } from '../databases/error.js';
+import { checkUserOrPair, readSong, readUser } from '../databases/guard.js';
 import { getEditorLyrics, getPublicLyrics, processSongLyrics } from './service.js';
 
 const syncBody = z.object({
