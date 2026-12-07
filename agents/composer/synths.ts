@@ -1,5 +1,53 @@
 export const SUPPORTED_OSCILLATORS = ['sawtooth', 'square', 'triangle', 'sine'] as const;
 
+export const SUPPORTED_DRUM_TOKENS = [
+  'bd',
+  'kick',
+  'sd',
+  'snare',
+  'cp',
+  'clap',
+  'rim',
+  'hh',
+  'hihat',
+  'hi-hat',
+  'ch',
+  'oh',
+  'openhat',
+  'lt',
+  'mt',
+  'ht',
+  'tom',
+  'perc',
+  'cb',
+  'shaker',
+  'ride',
+  'crash',
+  'cr',
+  'cymbal',
+] as const;
+
+export const ALLOWED_GENERATORS = ['s', 'sound', 'note', 'n', 'chord'] as const;
+
+export const ALLOWED_CHAIN_METHODS = [
+  's',
+  'sound',
+  'note',
+  'n',
+  'chord',
+  'scale',
+  'fast',
+  'slow',
+  'speed',
+  'rev',
+  'gain',
+  'lpf',
+  'hpf',
+  'pan',
+  'room',
+  'delay',
+] as const;
+
 export const SUPPORTED_METHODS = [
   '.s("sawtooth" | "square" | "triangle" | "sine")',
   '.scale("Root:mode")',
@@ -19,10 +67,23 @@ export const UNSUPPORTED_METHODS = [
   'off', 'arp', 'voicing', 'struct', 'mask', 'euclid', 'degrade', 'degradeBy', 'ply',
   'striate', 'chop', 'slice', 'splice', 'loopAt', 'hurry', 'iter', 'palindrome',
   'superimpose', 'layer', 'cat', 'seq', 'slowcat', 'fastcat', 'timeCat', 'polyrhythm',
+  'cutoff', 'resonance', 'fm', 'adsr', 'bank', 'cpm', 'swing', 'octave', 'transpose', 'clip',
 ] as const;
+
+const OSCILLATOR_SET = new Set<string>(SUPPORTED_OSCILLATORS);
+const DRUM_TOKEN_SET = new Set<string>(SUPPORTED_DRUM_TOKENS);
+const GENERATOR_SET = new Set<string>(ALLOWED_GENERATORS);
+const CHAIN_METHOD_SET = new Set<string>(ALLOWED_CHAIN_METHODS);
+const NUMERIC_METHODS = new Set<string>(['fast', 'slow', 'speed', 'gain', 'lpf', 'hpf', 'pan', 'room', 'delay']);
+const POSITIVE_METHODS = new Set<string>(['fast', 'slow', 'speed', 'lpf']);
+const NON_NEGATIVE_METHODS = new Set<string>(['gain', 'hpf', 'room', 'delay']);
+const STRING_METHODS = new Set<string>(['s', 'sound', 'scale', 'note', 'n', 'chord']);
+const REST_TOKENS = new Set<string>(['~', '.', '_', 'rest']);
 
 export const SYNTHS_LIBRARY = {
   oscillators: SUPPORTED_OSCILLATORS,
+  drumTokens: SUPPORTED_DRUM_TOKENS,
+  allowedMethods: ALLOWED_CHAIN_METHODS,
   methods: SUPPORTED_METHODS,
   unsupportedMethods: UNSUPPORTED_METHODS,
   mixRecipes: {
@@ -54,8 +115,45 @@ export function getSynthsLibraryContext(role: SynthTargetRole = 'full'): string 
   } else {
     lines.push('- Mix: drums .gain(0.85) | bass .s("sawtooth").lpf(850).gain(0.75) | chords .s("triangle").lpf(1600).room(0.35).gain(0.45) | arp .s("sine").hpf(800).delay(0.25).pan(0.3).gain(0.5)');
   }
-  lines.push('- Forbidden: .every(), .jux(), .off(), .crush(), .shape(), .arp(), .voicing(), .struct(), .euclid(), cat().');
+  lines.push('- Strictly forbidden: unlisted methods (.cutoff/.fm/.adsr/.bank/.every/.jux/.crush/.euclid) or chaining modifiers onto stack(...).');
   return lines.join('\n');
+}
+
+function stripCommentsQuoteAware(code: string): string {
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  let i = 0;
+
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+
+    if (!inSingle && !inDouble && ch === '/' && next === '/') {
+      while (i < code.length && code[i] !== '\n') i++;
+      continue;
+    }
+    if (!inSingle && !inDouble && ch === '/' && next === '*') {
+      i += 2;
+      while (i < code.length && !(code[i] === '*' && code[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    if ((inSingle || inDouble) && ch === '\\' && i + 1 < code.length) {
+      out += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+    }
+    out += ch;
+    i++;
+  }
+
+  return out;
 }
 
 export function cleanGeneratedStrudelCode(rawText: string): string {
@@ -68,15 +166,14 @@ export function cleanGeneratedStrudelCode(rawText: string): string {
     cleaned = fenceMatch[1].trim();
   } else {
     cleaned = cleaned
-      .replace(/^```(?:javascript|js|strudel|ts)?\s*/i, '')
+      .replace(/^```(?:javascript|js|strudel|ts|tidal)?\s*/i, '')
       .replace(/\s*```$/i, '')
       .trim();
   }
 
-  // Strip line comments and leading "$:" prefixes
-  cleaned = cleaned
+  cleaned = stripCommentsQuoteAware(cleaned)
     .split('\n')
-    .map((line) => line.replace(/\/\/.*$/, '').replace(/^\s*\$[a-zA-Z0-9_]*\s*:\s*/, '').trim())
+    .map((line) => line.replace(/^\s*(?:\$[a-zA-Z0-9_]*|d\d+)\s*:\s*/, '').trim())
     .filter(Boolean)
     .join('\n')
     .trim();
