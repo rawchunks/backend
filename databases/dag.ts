@@ -541,3 +541,120 @@ export async function mergeBranch(params: {
     lanes: mergedLanes,
   };
 }
+
+async function restoreLanesFromSnapshot(songId: string, branchId: string, snapshot: Snapshot): Promise<Lane[]> {
+  const snapshotLanes = (snapshot.state as Record<string, unknown> | null)?.lanes;
+  if (Array.isArray(snapshotLanes)) {
+    return saveLanes(songId, snapshotLanes as LaneInput[], branchId);
+  }
+  return listLanes(songId, branchId);
+}
+
+export async function revertLast(params: {
+  songId: string;
+  author: string;
+  branchId?: string;
+}): Promise<{
+  reverted: boolean;
+  branch: Branch;
+  previousHeadId: string | null;
+  snapshot: Snapshot | null;
+  lanes: Lane[];
+}> {
+  const all = await listBranches(params.songId);
+  const target = params.branchId
+    ? all.find((b) => b.id === params.branchId)
+    : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+  if (!target) throw new RequestError('Branch not found', 404);
+  if (!target.head_snapshot_id) {
+    return { reverted: false, branch: target, previousHeadId: null, snapshot: null, lanes: await listLanes(params.songId, target.id) };
+  }
+
+  const head = await getSnapshotById(params.songId, target.head_snapshot_id);
+  if (!head || !head.parent_id) {
+    return {
+      reverted: false,
+      branch: target,
+      previousHeadId: head?.id ?? null,
+      snapshot: head,
+      lanes: await listLanes(params.songId, target.id),
+    };
+  }
+
+  const parent = await getSnapshotById(params.songId, head.parent_id);
+  if (!parent) throw new RequestError('Parent snapshot not found', 404);
+
+  const updatedRows = await songSql`
+    UPDATE branches SET head_snapshot_id = ${parent.id}, updated_at = NOW()
+    WHERE id = ${target.id} AND song_id = ${params.songId}
+    RETURNING *;
+  `;
+  const updatedBranch = (updatedRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: parent.id };
+  const lanes = await restoreLanesFromSnapshot(params.songId, target.id, parent);
+  return {
+    reverted: true,
+    branch: updatedBranch,
+    previousHeadId: head.id,
+    snapshot: parent,
+    lanes,
+  };
+}
+
+export async function revertAll(params: {
+  songId: string;
+  author: string;
+  branchId?: string;
+}): Promise<{
+  reverted: boolean;
+  branch: Branch;
+  previousHeadId: string | null;
+  snapshot: Snapshot | null;
+  lanes: Lane[];
+}> {
+  const all = await listBranches(params.songId);
+  const target = params.branchId
+    ? all.find((b) => b.id === params.branchId)
+    : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+  if (!target) throw new RequestError('Branch not found', 404);
+
+  const previousHeadId = target.head_snapshot_id ?? null;
+  let root: Snapshot | null = null;
+  if (target.base_snapshot_id) {
+    root = await getSnapshotById(params.songId, target.base_snapshot_id);
+  }
+  if (!root && previousHeadId) {
+    let cursor = await getSnapshotById(params.songId, previousHeadId);
+    const seen = new Set<string>();
+    while (cursor?.parent_id && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      const next = await getSnapshotById(params.songId, cursor.parent_id);
+      if (!next) break;
+      cursor = next;
+    }
+    root = cursor;
+  }
+  if (!root || root.id === previousHeadId) {
+    return {
+      reverted: false,
+      branch: target,
+      previousHeadId,
+      snapshot: root,
+      lanes: await listLanes(params.songId, target.id),
+    };
+  }
+
+  const updatedRows = await songSql`
+    UPDATE branches SET head_snapshot_id = ${root.id}, updated_at = NOW()
+    WHERE id = ${target.id} AND song_id = ${params.songId}
+    RETURNING *;
+  `;
+  const updatedBranch = (updatedRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: root.id };
+  const lanes = await restoreLanesFromSnapshot(params.songId, target.id, root);
+  return {
+    reverted: true,
+    branch: updatedBranch,
+    previousHeadId,
+    snapshot: root,
+    lanes,
+  };
+}
