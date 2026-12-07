@@ -24,6 +24,7 @@
     "editing/**/*",
     "generation/**/*",
     "oauth/**/*",
+    "onramp/**/*",
     "options/**/*",
     "scribe/**/*",
     "snippets/**/*",
