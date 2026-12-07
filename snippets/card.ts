@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import satori from 'satori';
 import { Resvg } from '@resvg/resvg-js';
-import { fetchPublicMedia } from '../storage/r2.js';
+import { runFfmpeg } from '../editing/process.js';
+import { fetchPublicMedia } from '../storage/http.js';
 
 export interface Artwork {
   title: string;
@@ -93,37 +93,18 @@ async function normalizeCoverToPng(raw: Buffer): Promise<string | null> {
     const input = path.join(dir, 'cover');
     const output = path.join(dir, 'cover.png');
     await writeFile(input, raw);
-    await new Promise<void>((resolve, reject) => {
-      const proc = spawn(
-        'ffmpeg',
-        [
-          '-nostdin',
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-i',
-          input,
-          '-frames:v',
-          '1',
-          '-vf',
-          'scale=420:420:force_original_aspect_ratio=increase,crop=420:420',
-          output,
-        ],
-        { stdio: ['ignore', 'ignore', 'pipe'] },
-      );
-      const timer = setTimeout(() => {
-        proc.kill('SIGKILL');
-        reject(new Error('Cover conversion timed out'));
-      }, 15_000);
-      proc.on('error', (err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-      proc.on('exit', (code) => {
-        clearTimeout(timer);
-        code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}`));
-      });
-    });
+    await runFfmpeg(
+      [
+        '-i',
+        input,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=420:420:force_original_aspect_ratio=increase,crop=420:420',
+        output,
+      ],
+      { timeoutMs: 15_000 },
+    );
     const png = await readFile(output);
     return `data:image/png;base64,${png.toString('base64')}`;
   } catch {

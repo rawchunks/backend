@@ -1,15 +1,15 @@
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { FastifyPluginAsync } from 'fastify';
+import { renderEmbedHtml } from './player.js';
+import { resolvePublicCard, type Card } from './service.js';
 import {
   escapeHtml,
-  renderEmbedHtml,
   renderOembedXml,
   renderUnfurlHead,
   renderUnfurlHtml,
   snippetMediaUrl,
-} from './player.js';
-import { resolvePublicCard, type Card } from './service.js';
+} from './unfurl.js';
 
 const APP_ORIGIN = (process.env.APP_BASE_URL || 'https://app.rawchunks.space').replace(/\/+$/, '');
 const API_ORIGIN = (process.env.API_BASE_URL || 'https://api.rawchunks.space').replace(/\/+$/, '');

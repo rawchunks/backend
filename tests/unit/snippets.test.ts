@@ -1,8 +1,8 @@
 import Fastify from 'fastify';
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { analyzeHighlight } from '../../agents/director/rhythm.js';
-import { stopDirectorWorkers } from '../../agents/director/clips.js';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { analyzeHighlight } from '../../editing/analysis.js';
 import { renderSnippetCardPng } from '../../snippets/card.js';
+import { clampSnippetBounds, snippetSourceHash } from '../../snippets/extract.js';
 import type { Card } from '../../snippets/service.js';
 
 const { resolvePublicCardMock } = vi.hoisted(() => ({
@@ -17,7 +17,6 @@ vi.mock('../../snippets/service.js', async (importOriginal) => {
   };
 });
 
-import { clampSnippetBounds, snippetSourceHash } from '../../snippets/service.js';
 import { snippetRouter } from '../../snippets/router.js';
 
 /**
@@ -127,10 +126,6 @@ const SAMPLE_CARD: Card = {
 };
 
 describe('smart snippet highlight extractor, security caps, and OG card renderer', () => {
-  afterAll(async () => {
-    await stopDirectorWorkers();
-  });
-
   it('selects an exact fixed 18s recurring high-energy chorus window and skips silent intro/outro', async () => {
     const wav = buildStructuredSongWav();
     const result = await analyzeHighlight(wav, {
