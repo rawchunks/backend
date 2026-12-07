@@ -358,3 +358,186 @@ export async function switchBranch(params: {
   ]);
   return { branch, headSnapshot, lanes: branchLanes };
 }
+
+export async function commitSnapshot(params: {
+  songId: string;
+  author: string;
+  message: string;
+  state: Record<string, unknown>;
+  branchId?: string;
+  branchName?: string;
+  provenance?: SnapshotProvenance;
+  loroFrontier?: unknown[];
+  loroSnapshotB64?: string;
+  lanes?: LaneInput[];
+}): Promise<{ snapshot: Snapshot; branch: Branch; lanes?: Lane[] }> {
+  const cleanAuthor = normalizeAddress(params.author);
+  const message = params.message.trim();
+  if (!message) throw new RequestError('Commit message is required', 400);
+
+  let target: Branch | undefined;
+  const all = await listBranches(params.songId);
+  if (params.branchId) target = all.find((b) => b.id === params.branchId);
+  else if (params.branchName) target = all.find((b) => b.name === params.branchName!.trim());
+  else target = all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+
+  if (!target) {
+    if (params.branchId || params.branchName) throw new RequestError('Target branch not found', 404);
+    const ensured = await ensureMainBranch(params.songId, cleanAuthor);
+    target = ensured.branch;
+  }
+
+  const parentId = target.head_snapshot_id ?? null;
+  const provenance: SnapshotProvenance = params.provenance ?? 'human';
+  const loroFrontier = Array.isArray(params.loroFrontier) ? params.loroFrontier : [];
+  const stateWithLanes =
+    params.lanes !== undefined ? { ...params.state, lanes: params.lanes } : params.state;
+  const merkleRoot = computeSnapshotHash({
+    songId: params.songId,
+    parentId,
+    state: stateWithLanes,
+    loroFrontier,
+  });
+  const snapshotId = `snap-${randomUUID()}`;
+
+  const snapRows = await songSql`
+    INSERT INTO snapshots (
+      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance,
+      message, merkle_root, loro_frontier, loro_snapshot_b64, state
+    )
+    VALUES (
+      ${snapshotId}, ${params.songId}, ${target.id}, ${parentId}, ${null}, ${cleanAuthor}, ${provenance},
+      ${message}, ${merkleRoot}, ${JSON.stringify(loroFrontier)}::jsonb, ${params.loroSnapshotB64 ?? null},
+      ${JSON.stringify(stateWithLanes)}::jsonb
+    )
+    RETURNING *;
+  `;
+  const branchRows = await songSql`
+    UPDATE branches
+    SET head_snapshot_id = ${snapshotId},
+        base_snapshot_id = COALESCE(base_snapshot_id, ${snapshotId}),
+        updated_at = NOW()
+    WHERE id = ${target.id} AND song_id = ${params.songId}
+    RETURNING *;
+  `;
+  const savedLanes =
+    params.lanes !== undefined ? await saveLanes(params.songId, params.lanes, target.id) : undefined;
+
+  return {
+    snapshot: snapRows[0] as unknown as Snapshot,
+    branch: (branchRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
+    ...(savedLanes ? { lanes: savedLanes } : {}),
+  };
+}
+
+export async function mergeBranch(params: {
+  songId: string;
+  sourceBranchId?: string;
+  sourceBranchName?: string;
+  targetBranchId?: string;
+  targetBranchName?: string;
+  author: string;
+  message?: string;
+  strategy?: 'theirs' | 'ours' | 'merge';
+}): Promise<{ snapshot: Snapshot; targetBranch: Branch; sourceBranch: Branch; lanes: Lane[] }> {
+  const cleanAuthor = normalizeAddress(params.author);
+  const all = await listBranches(params.songId);
+  const source = all.find(
+    (b) =>
+      (params.sourceBranchId && b.id === params.sourceBranchId) ||
+      (params.sourceBranchName && b.name === params.sourceBranchName.trim()),
+  );
+  if (!source) throw new RequestError('Source branch not found', 404);
+
+  const target =
+    all.find(
+      (b) =>
+        (params.targetBranchId && b.id === params.targetBranchId) ||
+        (params.targetBranchName && b.name === params.targetBranchName.trim()),
+    ) ??
+    all.find((b) => b.is_default) ??
+    all.find((b) => b.is_active);
+  if (!target) throw new RequestError('Target branch not found', 404);
+  if (source.id === target.id) throw new RequestError('Cannot merge a branch into itself', 400);
+
+  const [sourceSnap, targetSnap, sourceLanes, targetLanes] = await Promise.all([
+    source.head_snapshot_id ? getSnapshotById(params.songId, source.head_snapshot_id) : Promise.resolve(null),
+    target.head_snapshot_id ? getSnapshotById(params.songId, target.head_snapshot_id) : Promise.resolve(null),
+    listLanes(params.songId, source.id),
+    listLanes(params.songId, target.id),
+  ]);
+
+  const strategy = params.strategy ?? 'merge';
+  const mergedState = mergeStates(
+    (targetSnap?.state ?? {}) as Record<string, unknown>,
+    (sourceSnap?.state ?? {}) as Record<string, unknown>,
+    strategy,
+  );
+  const merkleRoot = computeSnapshotHash({
+    songId: params.songId,
+    parentId: target.head_snapshot_id ?? null,
+    mergeParentId: source.head_snapshot_id ?? null,
+    state: mergedState,
+    loroFrontier: sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? [],
+  });
+  const snapshotId = `snap-${randomUUID()}`;
+  const message = params.message?.trim() || `Merge branch '${source.name}' into '${target.name}'`;
+
+  const snapRows = await songSql`
+    INSERT INTO snapshots (
+      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance,
+      message, merkle_root, loro_frontier, state
+    )
+    VALUES (
+      ${snapshotId}, ${params.songId}, ${target.id}, ${target.head_snapshot_id ?? null}, ${source.head_snapshot_id ?? null},
+      ${cleanAuthor}, 'merge', ${message}, ${merkleRoot},
+      ${JSON.stringify(sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? [])}::jsonb,
+      ${JSON.stringify(mergedState)}::jsonb
+    )
+    RETURNING *;
+  `;
+  const updatedTargetRows = await songSql`
+    UPDATE branches SET head_snapshot_id = ${snapshotId}, updated_at = NOW()
+    WHERE id = ${target.id} AND song_id = ${params.songId}
+    RETURNING *;
+  `;
+
+  let mergedLanes: Lane[];
+  if (strategy === 'ours') {
+    mergedLanes = targetLanes;
+  } else {
+    const laneMap = new Map<string, Lane>();
+    if (strategy === 'merge') {
+      for (const l of targetLanes) laneMap.set(l.track_id, l);
+    }
+    for (const l of sourceLanes) laneMap.set(l.track_id, l);
+    mergedLanes =
+      laneMap.size > 0
+        ? await saveLanes(
+            params.songId,
+            [...laneMap.values()].map((l) => ({
+              trackId: l.track_id,
+              name: l.name,
+              kind: l.kind,
+              position: l.position,
+              blobHash: l.blob_hash,
+              audioUrl: l.audio_url,
+              isActive: l.is_active,
+              isMuted: l.is_muted,
+              isSolo: l.is_solo,
+              volume: l.volume,
+              pan: l.pan,
+              config: (l.config ?? {}) as Record<string, unknown>,
+            })),
+            target.id,
+          )
+        : [];
+  }
+
+  return {
+    snapshot: snapRows[0] as unknown as Snapshot,
+    targetBranch: (updatedTargetRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
+    sourceBranch: source,
+    lanes: mergedLanes,
+  };
+}
