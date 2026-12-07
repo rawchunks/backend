@@ -19,7 +19,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:be9a286e4df231b19520d090f039973de9575e7ef3faf573db020eadee951967
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:018ecebd9e321c118611d777bc47e0319777c0c69a46665f6685a4b7e97792eb
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -192,6 +192,16 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: OAUTH_TELEGRAM_BOT_NAME
+            - name: PINATA_JWT
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: PINATA_JWT
+            - name: PROJECT_DOMAIN
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: PROJECT_DOMAIN
           readinessProbe:
             httpGet:
               path: /health

@@ -101,7 +101,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     });
   });
 
-  fastify.post('/format', async (request, reply) => {
+  fastify.post('/format', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       requireUserUnlessUnitTest(request);
       const { prompt, lyrics } = z.object({ prompt: z.string().refine((value) => value.trim().length > 0), lyrics: z.string().optional() }).parse(request.body);
@@ -111,7 +111,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/sample', async (request, reply) => {
+  fastify.post('/sample', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       requireUserUnlessUnitTest(request);
       const { query, instrumental, vocalLanguage } = z.object({ query: z.string().optional(), instrumental: z.boolean().optional(), vocalLanguage: z.string().optional() }).parse(request.body);
@@ -121,7 +121,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.post('/cover', async (request, reply) => {
+  fastify.post('/cover', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       requireUserUnlessUnitTest(request);
       if (request.isMultipart()) {

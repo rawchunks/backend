@@ -73,7 +73,7 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
    * Serialized under the same Valkey `lock:scribe:${songId}` as the background async queue so
    * Editor actions and background transcription never race or duplicate work.
    */
-  fastify.post<{ Params: { id: string } }>('/:id', async (request, reply) => {
+  fastify.post<{ Params: { id: string } }>('/:id', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const { id } = request.params;
       const { song } = await readSong(request, id);

@@ -3,6 +3,7 @@ import * as dotenv from 'dotenv';
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import multipart from '@fastify/multipart';
+import rateLimit from '@fastify/rate-limit';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
 import { getFacilitatorChains, getNetworkMode } from './broker/chains.js';
@@ -18,11 +19,15 @@ import { databaseRouter } from './databases/router.js';
 import { showcaseRouter } from './databases/showcase.js';
 import { runMigrations } from './databases/migrate.js';
 import { generationRouter } from './generation/router.js';
-import { editingRouter } from './editing/router.js';
+import { editingRouter, frontierEditingRouter } from './editing/router.js';
+import { storageRouter, ipfsRouter } from './storage/router.js';
+import { roomsRouter } from './broker/rooms.js';
 import { scribeRouter } from './scribe/router.js';
 import { scribeQueue } from './scribe/queue.js';
 import { vibeRouter } from './agents/vibe/router.js';
 import { strudelRouter } from './agents/composer/router.js';
+import { studioRouter } from './agents/studio/router.js';
+import { mixRouter } from './agents/mix/router.js';
 import { directorRouter } from './agents/director/router.js';
 import { abortAllDirectorJobs } from './agents/director/jobs.js';
 import { voiceRouter } from './voice/router.js';
@@ -42,6 +47,7 @@ const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 
 const app = Fastify({
+  trustProxy: true,
   bodyLimit: 20 * 1024 * 1024,
   requestTimeout: 0,
   logger: {
@@ -89,6 +95,10 @@ async function main() {
           'x-credit-charged-atomics',
           'x-creator-exempt',
           'x-session-invalid',
+          'Accept-Ranges',
+          'Content-Range',
+          'Content-Length',
+          'ETag',
         ],
         maxAge: 86400,
       });
@@ -104,6 +114,16 @@ async function main() {
 
   // Hydrate verified session identity once per request (~0.01ms local HMAC fast path; cached Thirdweb/Compose fallback)
   app.addHook('preHandler', hydrateVerifiedSession);
+
+  // Zero-I/O in-memory anti-bot rate limiter keyed by verified user (or real client IP behind GCE Ingress)
+  await app.register(rateLimit, {
+    global: true,
+    hook: 'preHandler',
+    max: process.env.VITEST ? 10_000 : 300,
+    timeWindow: '1 minute',
+    allowList: (req) => req.method === 'OPTIONS' || req.url === '/' || req.url === '/health',
+    keyGenerator: (req) => (req as any).verifiedSession?.sub || req.ip,
+  });
 
   // Register Swagger Documentation
   await app.register(fastifySwagger, {
@@ -179,6 +199,12 @@ async function main() {
   await app.register(showcaseRouter, { prefix: '/api' });
   await app.register(generationRouter, { prefix: '/api/generation' });
   await app.register(editingRouter, { prefix: '/api/editing' });
+  await app.register(frontierEditingRouter, { prefix: '/api/editing' });
+  await app.register(storageRouter, { prefix: '/api/storage' });
+  await app.register(ipfsRouter, { prefix: '/api/ipfs' });
+  await app.register(roomsRouter, { prefix: '/api/rooms' });
+  await app.register(studioRouter, { prefix: '/api/studio' });
+  await app.register(mixRouter, { prefix: '/api/mix' });
   await app.register(vibeRouter, { prefix: '/api/vibe' });
   await app.register(vibeRouter, { prefix: '/vibe' });
   await app.register(strudelRouter, { prefix: '/api/strudel' });
@@ -244,7 +270,7 @@ async function main() {
   });
 
   app.addHook('onClose', async () => {
-    abortAllDirectorJobs();
+    await abortAllDirectorJobs(5_000);
     await checksService.stop();
     await snippetQueue.stop();
     await scribeQueue.stop();
@@ -252,8 +278,14 @@ async function main() {
     await closeSubscriptions();
     await valkey.quit();
   });
+  let shuttingDown = false;
   const shutdown = () => {
-    void app.close().catch((error) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void (async () => {
+      await abortAllDirectorJobs(15_000).catch(() => {});
+      await app.close();
+    })().catch((error) => {
       app.log.error(error, 'Failed to drain API connections');
       process.exitCode = 1;
     });
