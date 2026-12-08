@@ -780,3 +780,199 @@ export async function signAudioProvenance(
     manifestBytes: manifestBuf.byteLength,
   };
 }
+
+const UNTRUSTED_VALIDATION_SUFFIXES = [
+  '.mismatch',
+  '.untrusted',
+  '.expired',
+  '.revoked',
+] as const;
+
+function evaluateValidation(
+  storeJson: Record<string, any>,
+  hasTrustAnchor: boolean,
+): { verified: boolean; validationCodes: string[] } {
+  const statusEntries = Array.isArray(storeJson.validation_status) ? storeJson.validation_status : [];
+  const activeResults = storeJson.validation_results?.activeManifest;
+  const successEntries = Array.isArray(activeResults?.success) ? activeResults.success : [];
+  const infoEntries = Array.isArray(activeResults?.informational) ? activeResults.informational : [];
+  const failureEntries = Array.isArray(activeResults?.failure) ? activeResults.failure : [];
+
+  const toCodes = (entries: unknown[]): string[] =>
+    entries
+      .map((entry) => (entry && typeof entry === 'object' ? (entry as { code?: unknown }).code : null))
+      .filter((code): code is string => typeof code === 'string' && code.length > 0);
+
+  const statusCodes = toCodes(statusEntries);
+  const successCodes = toCodes(successEntries);
+  const infoCodes = toCodes(infoEntries);
+  const failureCodes = toCodes(failureEntries);
+  const allCodes = Array.from(new Set([...statusCodes, ...successCodes, ...infoCodes, ...failureCodes]));
+
+  if (!hasTrustAnchor) {
+    return { verified: false, validationCodes: allCodes };
+  }
+
+  const hasInvalidCode = (code: string): boolean => {
+    const lower = code.toLowerCase();
+    if (lower === 'signingcredential.untrusted') return true;
+    return UNTRUSTED_VALIDATION_SUFFIXES.some((suffix) => lower.endsWith(suffix));
+  };
+
+  if (failureCodes.length > 0) {
+    return { verified: false, validationCodes: allCodes };
+  }
+  if (statusCodes.some(hasInvalidCode) || infoCodes.some(hasInvalidCode)) {
+    return { verified: false, validationCodes: allCodes };
+  }
+  const hasTrustedCredential =
+    successCodes.includes('signingCredential.trusted') ||
+    (successCodes.length === 0 && statusCodes.length === 0 && storeJson.validation_state === 'Trusted');
+
+  return { verified: hasTrustedCredential, validationCodes: allCodes };
+}
+
+export async function readProvenance(
+  buffer: Buffer,
+  mimeType?: string,
+  explicitRootCertPem?: Buffer | null,
+): Promise<ProvenanceReading | null> {
+  if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
+    return null;
+  }
+  const normalizedMime = mimeType ? normalizeAudioMime(mimeType) : undefined;
+  const rootPem = explicitRootCertPem === undefined ? getRootCertPem() : explicitRootCertPem;
+  const context = rootPem?.byteLength
+    ? new Context({
+        trust: { trustAnchors: rootPem.toString('utf8') },
+        verify: { verifyTrust: true },
+      })
+    : new Context({ verify: { verifyTrust: true } });
+
+  let reader: Reader | null;
+  try {
+    reader = await Reader.fromAsset(
+      {
+        buffer,
+        ...(normalizedMime ? { mimeType: normalizedMime } : {}),
+      },
+      context,
+    );
+  } catch {
+    return null;
+  }
+  if (!reader) return null;
+
+  const storeJson = reader.json() as Record<string, any>;
+  const active = reader.getActive();
+  if (!active) return null;
+
+  const { verified, validationCodes } = evaluateValidation(storeJson, Boolean(rootPem?.byteLength));
+
+  const assertions = Array.isArray(active.assertions) ? active.assertions : [];
+  const voiceAssertion = assertions.find((item) => item?.label === VOICE_ASSERTION_LABEL);
+  const voiceData =
+    voiceAssertion && voiceAssertion.data && typeof voiceAssertion.data === 'object'
+      ? (voiceAssertion.data as Record<string, unknown>)
+      : null;
+
+  let digitalSourceType: string | null = null;
+  const regionsOfInterest: TemporalRegionOfInterest[] = [];
+  const actionsAssertion = assertions.find(
+    (item) => item?.label === 'c2pa.actions.v2' || item?.label === 'c2pa.actions',
+  );
+  if (actionsAssertion && actionsAssertion.data && typeof actionsAssertion.data === 'object') {
+    const actions = (actionsAssertion.data as { actions?: unknown }).actions;
+    if (Array.isArray(actions)) {
+      if (actions[0] && typeof actions[0] === 'object') {
+        const dst = (actions[0] as { digitalSourceType?: unknown }).digitalSourceType;
+        if (typeof dst === 'string') digitalSourceType = dst;
+      }
+      for (const act of actions) {
+        if (!act || typeof act !== 'object') continue;
+        const rawChanges =
+          (act as { changes?: unknown; regionsOfInterest?: unknown }).changes ??
+          (act as { regionsOfInterest?: unknown }).regionsOfInterest;
+        if (!Array.isArray(rawChanges)) continue;
+        for (const roi of rawChanges) {
+          if (!roi || typeof roi !== 'object') continue;
+          const r = roi as Record<string, unknown>;
+          const rawRegions = Array.isArray(r.region) ? r.region : [];
+          const temporalRanges = rawRegions
+            .filter(
+              (rng): rng is { type: 'temporal'; time: { type?: 'npt'; start: string; end: string } } =>
+                Boolean(
+                  rng &&
+                    typeof rng === 'object' &&
+                    (rng as { type?: unknown }).type === 'temporal' &&
+                    (rng as { time?: unknown }).time &&
+                    typeof ((rng as { time?: { start?: unknown } }).time?.start) === 'string' &&
+                    typeof ((rng as { time?: { end?: unknown } }).time?.end) === 'string',
+                ),
+            )
+            .map((rng) => ({
+              type: 'temporal' as const,
+              time: {
+                ...(rng.time.type === 'npt' ? { type: 'npt' as const } : {}),
+                start: rng.time.start,
+                end: rng.time.end,
+              },
+            }));
+          if (temporalRanges.length > 0) {
+            const roleOrType = typeof r.type === 'string' ? r.type : typeof r.role === 'string' ? r.role : undefined;
+            regionsOfInterest.push({
+              region: temporalRanges,
+              ...(typeof r.name === 'string' ? { name: r.name } : {}),
+              ...(roleOrType ? { type: roleOrType, role: roleOrType } : {}),
+              ...(typeof r.description === 'string' ? { description: r.description } : {}),
+            });
+          }
+        }
+      }
+    }
+  }
+
+  const provenanceAssertion = assertions.find((item) => item?.label === PROVENANCE_ASSERTION_LABEL);
+  const provenanceData =
+    provenanceAssertion && provenanceAssertion.data && typeof provenanceAssertion.data === 'object'
+      ? (provenanceAssertion.data as Record<string, unknown>)
+      : null;
+
+  const softBindingAssertion = assertions.find((item) => item?.label === SOFT_BINDING_ASSERTION_LABEL);
+  const softBindingData =
+    softBindingAssertion && softBindingAssertion.data && typeof softBindingAssertion.data === 'object'
+      ? (softBindingAssertion.data as Record<string, unknown>)
+      : null;
+
+  const generatorInfo = Array.isArray(active.claim_generator_info) ? active.claim_generator_info[0] : null;
+  const specVersion =
+    typeof provenanceData?.specVersion === 'string'
+      ? provenanceData.specVersion
+      : typeof (generatorInfo as { specVersion?: unknown } | null)?.specVersion === 'string'
+        ? String((generatorInfo as { specVersion?: unknown }).specVersion)
+        : null;
+
+  const activeIngredients = Array.isArray(active.ingredients) ? active.ingredients : [];
+
+  return {
+    songId: typeof voiceData?.songId === 'string' ? voiceData.songId : null,
+    takeId: typeof voiceData?.takeId === 'string' ? voiceData.takeId : null,
+    voiceId: typeof voiceData?.voiceId === 'string' ? voiceData.voiceId : null,
+    origin: typeof voiceData?.origin === 'string' ? voiceData.origin : null,
+    attestationId: typeof voiceData?.attestationId === 'string' ? voiceData.attestationId : null,
+    watermarkCode:
+      typeof voiceData?.watermarkCode === 'number' && Number.isInteger(voiceData.watermarkCode)
+        ? voiceData.watermarkCode
+        : null,
+    activeLabel: reader.activeLabel() ?? null,
+    claimGenerator: typeof active.claim_generator === 'string' ? active.claim_generator : null,
+    digitalSourceType,
+    specVersion,
+    merkleRoot: typeof provenanceData?.merkleRoot === 'string' ? provenanceData.merkleRoot : null,
+    ingredientCount: activeIngredients.length,
+    softBindingAlg: typeof softBindingData?.alg === 'string' ? softBindingData.alg : null,
+    regionsOfInterest,
+    verified,
+    validationCodes,
+  };
+}
