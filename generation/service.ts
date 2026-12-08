@@ -18,8 +18,6 @@ import { partitionSongTags } from '../options/tags.js';
 
 export const DEFAULT_VARIATIONS = 2;
 
-export const VARIATIONS = 2;
-
 export interface Generate {
   creatorAddress: string;
   title?: string;
@@ -202,13 +200,75 @@ async function guarded<T>(assertLease: () => Promise<void>, operation: () => Pro
   return operation();
 }
 
+interface GenerationPrep {
+  resolvedVoice?: Awaited<ReturnType<typeof resolveVoice>>;
+  oneshotReady?: boolean;
+  albumVerified?: boolean;
+  untitledCount?: number;
+}
+
+const generationPrepCache = new WeakMap<object, GenerationPrep>();
+
 export class Service {
+  /**
+   * Read-only DB & worker readiness preparation that safely overlaps with billing preparation
+   * strictly before any DB mutation, R2 write, or GPU task dispatch.
+   */
+  async prepareOverlap(params: Generate): Promise<void> {
+    const parsed = generateSchema.parse(params);
+    const variant = parsed.modelVariant;
+    const model = variant === 'sft' ? 'acestep-v15-xl-sft' : 'acestep-v15-xl-turbo';
+    const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
+    const albumId = params.albumId?.trim() || undefined;
+    const hasTitle = Boolean(params.title?.trim());
+
+    const [resolvedVoice, oneshotReady, albumVerified, untitledCount] = await Promise.all([
+      params.voiceId && params.voiceMode
+        ? resolveVoice(
+            params.voiceId,
+            model,
+            params.voiceMode,
+            params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7),
+            params.creatorAddress,
+          )
+        : Promise.resolve(undefined),
+      params.voiceId && params.voiceMode === 'instant'
+        ? typeof client.isVoiceOneshotReady === 'function'
+          ? client.isVoiceOneshotReady()
+          : Promise.resolve(false)
+        : Promise.resolve(undefined),
+      albumId
+        ? (async () => {
+            const album = await getAlbumById(albumId);
+            if (!album) throw failure('Album not found', 404);
+            const normalizedCreator = parseAddress(params.creatorAddress).value;
+            await checkUserOrPair(normalizedCreator, album.creator);
+            return true;
+          })()
+        : Promise.resolve(undefined),
+      !hasTitle ? countUntitledSongsByCreator(creator) : Promise.resolve(undefined),
+    ]);
+
+    generationPrepCache.set(params, {
+      ...(resolvedVoice !== undefined ? { resolvedVoice } : {}),
+      ...(oneshotReady !== undefined ? { oneshotReady } : {}),
+      ...(albumVerified !== undefined ? { albumVerified } : {}),
+      ...(untitledCount !== undefined ? { untitledCount } : {}),
+    });
+  }
+
   async initiateGeneration(params: Generate) {
-    if (params.modelVariant && !['turbo', 'sft'].includes(params.modelVariant)) throw failure(`Invalid modelVariant '${params.modelVariant}'`);
-    generateSchema.parse(params);
-    const sft = params.modelVariant === 'sft';
-    const model = sft ? 'acestep-v15-xl-sft' : 'acestep-v15-xl-turbo';
-    const steps = sft ? 50 : 8;
+    if (params.modelVariant && !['turbo', 'sft'].includes(params.modelVariant)) {
+      throw failure(`Invalid modelVariant '${params.modelVariant}'`);
+    }
+    const prep = generationPrepCache.get(params);
+    generationPrepCache.delete(params);
+    const parsed = generateSchema.parse(params);
+    const variant = parsed.modelVariant;
+    const variations = DEFAULT_VARIATIONS;
+    let model = variant === 'sft' ? 'acestep-v15-xl-sft' : 'acestep-v15-xl-turbo';
+    let steps = variant === 'sft' ? 50 : 8;
+    let guidanceScale = variant === 'turbo' ? 1.0 : 7.0;
     const promptText = params.prompt?.trim() || '';
     const partitioned = partitionSongTags(params);
     const conditioningPrompt = buildConditioningPrompt(promptText, partitioned.allConditioningTags);
@@ -216,6 +276,71 @@ export class Service {
     const sampleMode = !params.instrumental && !lyrics;
     const thinking = params.thinking ?? true;
     const useCotMetas = params.bpm === undefined || !params.keyScale || params.audioDuration === undefined;
+    let voiceProvenance: Record<string, unknown> | undefined;
+    let voiceSwap: VoiceSwapSpec | undefined;
+    let instantRefUrl: string | undefined;
+    let instantCoverStrength: number | undefined;
+    if (params.voiceId) {
+      if (!params.voiceMode) throw failure('Choose instant or trained voice mode');
+      const strength = params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7);
+      const resolved =
+        prep?.resolvedVoice ??
+        (await resolveVoice(params.voiceId, model, params.voiceMode, strength, params.creatorAddress));
+      voiceProvenance = resolved.provenance;
+      if (params.voiceMode === 'trained') {
+        if (!resolved.artifactUrl || !resolved.artifactDigest) {
+          throw failure('Trained voice profile is not ready', 409);
+        }
+        voiceSwap = {
+          kind: 'trained',
+          modelUrl: resolved.artifactUrl,
+          modelDigest: resolved.artifactDigest,
+          ...(resolved.indexUrl ? { indexUrl: resolved.indexUrl } : {}),
+          ...(resolved.indexDigest ? { indexDigest: resolved.indexDigest } : {}),
+          ...(resolved.medianF0Hz !== undefined ? { targetF0Hz: resolved.medianF0Hz } : {}),
+          ...(resolved.targetF0IqrSt !== undefined ? { targetF0IqrSt: resolved.targetF0IqrSt } : {}),
+          pitch: params.voicePitch ?? 'auto',
+          resemblance: params.voiceCoverStrength ?? 0.7,
+          blend: 1.0,
+          keepHarmonies: params.voiceHarmony ?? true,
+          space: 'off',
+          watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
+        };
+      } else {
+        const [cleanUrl, oneshotReady] = await Promise.all([
+          resolved.cleanSampleUrl
+            ? Promise.resolve(resolved.cleanSampleUrl)
+            : ensureCleanInstantSample(resolved.canonicalId),
+          prep?.oneshotReady !== undefined
+            ? Promise.resolve(prep.oneshotReady)
+            : typeof client.isVoiceOneshotReady === 'function'
+              ? client.isVoiceOneshotReady()
+              : Promise.resolve(false),
+        ]);
+        if (oneshotReady) {
+          // Phase 2B zero-shot instant swap: preserve chosen model (incl. 8-step xl-turbo) & omit refer_audio.
+          voiceSwap = {
+            kind: 'instant',
+            refAudioUrl: cleanUrl,
+            ...(resolved.medianF0Hz !== undefined ? { targetF0Hz: resolved.medianF0Hz } : {}),
+            ...(resolved.targetF0IqrSt !== undefined ? { targetF0IqrSt: resolved.targetF0IqrSt } : {}),
+            pitch: params.voicePitch ?? 'auto',
+            resemblance: params.voiceCoverStrength ?? 0.3,
+            blend: 1.0,
+            keepHarmonies: params.voiceHarmony ?? true,
+            space: 'off',
+            watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
+          };
+        } else {
+          // Phase 2A instant voice: never send reference_audio_path to xl-turbo; route cleanly to xl-sft.
+          instantRefUrl = cleanUrl;
+          instantCoverStrength = params.voiceCoverStrength ?? 0.3;
+          model = 'acestep-v15-xl-sft';
+          steps = variant === 'sft' ? 50 : 14;
+          guidanceScale = 7.0;
+        }
+      }
+    }
     const payload: Release = {
       model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics,
       instrumental: !!params.instrumental, sample_mode: sampleMode, sample_query: sampleMode ? conditioningPrompt : undefined,
@@ -223,30 +348,17 @@ export class Service {
       thinking, use_format: false, use_cot_metas: useCotMetas, use_cot_caption: false, use_cot_language: false,
       use_adg: params.useAdg ?? false, lm_cfg_scale: params.lmCfgScale ?? 2.0, lm_temperature: params.lmTemperature ?? 0.85, lm_top_p: 0.9,
       use_random_seed: params.seed === undefined,
-      batch_size: VARIATIONS, inference_steps: steps, guidance_scale: sft ? 7.0 : 1.0, shift: refinementShift(model), audio_format: 'wav',
+      batch_size: variations, inference_steps: steps, guidance_scale: guidanceScale, shift: refinementShift(model), audio_format: 'wav',
       ...(params.audioDuration === undefined ? {} : { audio_duration: params.audioDuration }),
       ...(params.timeSignature === undefined ? {} : { time_signature: params.timeSignature }),
+      ...(instantRefUrl ? { reference_audio_path: instantRefUrl, audio_cover_strength: instantCoverStrength } : {}),
+      ...(voiceSwap ? { skip_watermark: true } : {}),
     };
-    let voiceProvenance: Record<string, unknown> | undefined;
-    if (params.voiceId) {
-      if (!params.voiceMode) throw failure('Choose reference audio or a prepared saved voice');
-      voiceProvenance = await attachVoice(payload, {
-        voiceId: params.voiceId,
-        model,
-        mode: params.voiceMode,
-        strength: params.voiceCoverStrength ?? 0.7,
-        creator: params.creatorAddress,
-        coverStrengthOnReference: true,
-      });
-    } else if (params.voiceReferenceUrl) {
-      payload.reference_audio_path = params.voiceReferenceUrl;
-      payload.audio_cover_strength = params.voiceCoverStrength ?? 0.65;
-    }
 
     const taskId = `gen-${randomUUID()}`;
     const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
     const albumId = params.albumId?.trim() || undefined;
-    if (albumId) {
+    if (albumId && !prep?.albumVerified) {
       const album = await getAlbumById(albumId);
       if (!album) throw failure('Album not found', 404);
       const normalizedCreator = parseAddress(params.creatorAddress).value;
@@ -254,13 +366,24 @@ export class Service {
     }
     let baseTitle = params.title?.trim();
     if (!baseTitle) {
-      const untitledCount = await countUntitledSongsByCreator(creator);
+      const untitledCount =
+        prep?.untitledCount !== undefined ? prep.untitledCount : await countUntitledSongsByCreator(creator);
       baseTitle = `Untitled #${untitledCount + 1}`;
     }
-    const slots: Slot[] = [
-      { id: `sng-${randomUUID()}`, variation: 1, title: `${baseTitle} (#1)` },
-      { id: `sng-${randomUUID()}`, variation: 2, title: `${baseTitle} (#2)` },
-    ];
+    const slots: Slot[] = Array.from({ length: variations }, (_, i) => ({
+      id: `sng-${randomUUID()}`,
+      variation: i + 1,
+      title: `${baseTitle} (#${i + 1})`,
+    }));
+    const watermarkCode =
+      typeof voiceProvenance?.watermark_code === 'number' && Number.isInteger(voiceProvenance.watermark_code)
+        ? voiceProvenance.watermark_code
+        : deriveWatermarkCode(slots[0].id);
+    payload.watermark_code = watermarkCode;
+    if (voiceSwap) {
+      voiceSwap.watermarkCode = watermarkCode;
+    }
+
     const ctx: Context = {
       kind: 'generate',
       songId: slots[0].id,
@@ -272,6 +395,8 @@ export class Service {
       creator,
       submitted: params,
       voice: voiceProvenance,
+      ...(voiceSwap ? { voiceSwap } : {}),
+      watermarkCode,
       dispatch: payload,
     };
 
@@ -283,6 +408,7 @@ export class Service {
             title: slot.title,
             version: 1,
             source: null,
+            origin: 'generated',
             creator,
             url: '',
             licenses: params.licenses ?? 0,
@@ -315,7 +441,9 @@ export class Service {
     if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
     if (response.task_id === taskId) {
       ctx.dispatched = true;
-      void setTaskContext(taskId, ctx).catch(() => {});
+      void setTaskContext(taskId, ctx).catch((err) => {
+        console.warn(`[Generation] Failed to persist dispatched context for ${taskId}:`, err instanceof Error ? err.message : err);
+      });
     } else {
       await withJobLock(`task:${response.task_id}`, async (assertLease) => {
         const existing = await getTaskContext<Context>(response.task_id);
@@ -327,7 +455,7 @@ export class Service {
     }
     return {
       songId: slots[0].id,
-      songBId: slots[1].id,
+      ...(slots[1] ? { songBId: slots[1].id } : {}),
       songs: slots,
       title: baseTitle,
       taskId: response.task_id,
@@ -338,19 +466,41 @@ export class Service {
     };
   }
 
-  async checkStatusAndFinalize(taskId: string, songId: string): Promise<any> {
+  async checkStatusAndFinalize(
+    taskId: string,
+    songId: string,
+    onProgress?: (progress: number) => void,
+  ): Promise<any> {
     const initial = await getTaskContext<Context>(taskId);
     if (!initial || initial.kind !== 'generate') throw failure('Unknown generation task', 404);
-    if (initial.workerTaskId) return this.checkStatusAndFinalize(initial.workerTaskId, songId);
+    if (initial.workerTaskId) return this.checkStatusAndFinalize(initial.workerTaskId, songId, onProgress);
     const matchesSong = initial.songId === songId || Boolean(initial.songs?.some((slot) => slot.id === songId));
     if (!matchesSong) throw failure('Task does not belong to the supplied song', 409);
-    if (initial.result) return initial.result;
+    if (initial.result) {
+      clearFinalizingProgress(taskId);
+      if (initial.result.status === 'error' && typeof initial.result.error === 'string') {
+        return {
+          ...initial.result,
+          error: sanitizeTaskError(initial.result.error, 'Generation failed. Please try again.'),
+        };
+      }
+      return initial.result;
+    }
     const lockSongId = initial.songId;
     return withJobLock(`song:${lockSongId}`, async (assertLease) => {
       const ctx = await getTaskContext<Context>(taskId);
       if (!ctx || ctx.kind !== 'generate') throw failure('Unknown generation task', 404);
       if (ctx.songId !== songId && !ctx.songs?.some((slot) => slot.id === songId)) throw failure('Task does not belong to the supplied song', 409);
-      if (ctx.result) return ctx.result;
+      if (ctx.result) {
+        clearFinalizingProgress(taskId);
+        if (ctx.result.status === 'error' && typeof ctx.result.error === 'string') {
+          return {
+            ...ctx.result,
+            error: sanitizeTaskError(ctx.result.error, 'Generation failed. Please try again.'),
+          };
+        }
+        return ctx.result;
+      }
       const slotIds = ctx.songs?.length ? ctx.songs.map((slot) => slot.id) : [ctx.songId];
       const records = await Promise.all(slotIds.map((id) => getSongById(id)));
       const parent = records[0];
@@ -361,18 +511,37 @@ export class Service {
         const task = (await client.queryResult([taskId], ...(ctx.model && !ctx.model.endsWith('-turbo') ? [ctx.model] : []))).results[taskId];
         if (!task) return { status: 'pending', progress: 0 };
         if (task.status !== 'ready') {
-          const result = { status: task.status, progress: task.progress ?? 0, error: task.error };
+          const rawProgress = task.progress ?? 0;
+          const progress =
+            task.status === 'processing'
+              ? trackFinalizingProgress(taskId, rawProgress, Boolean(ctx.voiceSwap))
+              : rawProgress;
+          if (task.status === 'error' && task.error) {
+            console.error(`[Generation] Task ${taskId} failed:`, task.error);
+          }
+          const safeError =
+            task.error !== undefined
+              ? sanitizeTaskError(task.error, 'Generation failed. Please try again.')
+              : undefined;
+          const result = { status: task.status, progress, error: safeError };
           if (task.status === 'error') {
+            clearFinalizingProgress(taskId);
             ctx.result = result;
             await assertLease.save(taskId, ctx, { terminal: true });
-            void settleTaskPayment(taskId, false, { reason: task.error || 'Generation failed' }).catch(() => {});
+            void settleTaskPayment(taskId, false, { reason: safeError || 'Generation failed' }).catch((err) => {
+              console.warn(`[Generation] Failed to settle failed task payment for ${taskId}:`, err instanceof Error ? err.message : err);
+            });
           }
           return result;
         }
         if (!Array.isArray(task.audio_urls) || !task.audio_urls.length || task.audio_urls.some((url) => typeof url !== 'string' || !url)) {
-          ctx.result = { status: 'error', progress: 0, error: 'Worker completed without valid audio output' };
+          clearFinalizingProgress(taskId);
+          console.error(`[Generation] Task ${taskId} completed without valid audio output`);
+          ctx.result = { status: 'error', progress: 0, error: 'Generation could not be completed. Please try again.' };
           await assertLease.save(taskId, ctx, { terminal: true });
-          void settleTaskPayment(taskId, false, { reason: 'Worker completed without valid audio output' }).catch(() => {});
+          void settleTaskPayment(taskId, false, { reason: 'Generation could not be completed' }).catch((err) => {
+            console.warn(`[Generation] Failed to settle invalid output payment for ${taskId}:`, err instanceof Error ? err.message : err);
+          });
           return ctx.result;
         }
         const fallback = typeof parent.duration === 'number' && Number.isFinite(parent.duration) && parent.duration > 0 ? parent.duration : undefined;
@@ -382,36 +551,129 @@ export class Service {
         ctx.metas = task.metas;
         urlsChanged = true;
       }
-      const urls = ctx.urls;
+      onProgress?.(88);
+      if (ctx.voiceSwap && !ctx.swappedUrls) {
+        onProgress?.(90);
+        const swap = ctx.voiceSwap;
+        try {
+          const swapped = await guarded(assertLease, () =>
+            Promise.all(
+              ctx.urls!.map((srcUrl, index) =>
+                swap.kind === 'instant' || (!swap.modelUrl && swap.refAudioUrl)
+                  ? client.voiceInstant(
+                      {
+                        src_audio_path: srcUrl,
+                        ref_audio_path: swap.refAudioUrl!,
+                        ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                        ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                        pitch: swap.pitch,
+                        blend: swap.blend,
+                        keep_harmonies: swap.keepHarmonies,
+                        space: swap.space,
+                        audio_format: 'wav',
+                        watermark_code: swap.watermarkCode,
+                        wait: true,
+                      },
+                      { idempotencyKey: `${taskId}-instant-${index + 1}` },
+                    )
+                  : client.voiceSwap(
+                      {
+                        src_audio_path: srcUrl,
+                        model_url: swap.modelUrl!,
+                        model_digest: swap.modelDigest,
+                        ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
+                        ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
+                        ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                        ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                        pitch: swap.pitch,
+                        resemblance: swap.resemblance,
+                        blend: swap.blend,
+                        keep_harmonies: swap.keepHarmonies,
+                        space: swap.space,
+                        audio_format: 'wav',
+                        watermark_code: swap.watermarkCode,
+                        wait: true,
+                      },
+                      { idempotencyKey: `${taskId}-swap-${index + 1}` },
+                    ),
+              ),
+            ),
+          );
+          ctx.swappedUrls = swapped.map((item) => item.audio_url);
+          urlsChanged = true;
+          onProgress?.(93);
+        } catch (err: any) {
+          clearFinalizingProgress(taskId);
+          console.error(`[Generation] Voice conversion failed for task ${taskId}:`, err);
+          const reason = sanitizeTaskError(err, 'Voice conversion failed. Please try again.');
+          ctx.result = { status: 'error', progress: 0, error: reason };
+          await assertLease.save(taskId, ctx, { terminal: true });
+          void settleTaskPayment(taskId, false, { reason }).catch((settleErr) => {
+            console.warn(`[Generation] Failed to settle voice swap payment for ${taskId}:`, settleErr instanceof Error ? settleErr.message : settleErr);
+          });
+          return ctx.result;
+        }
+      } else if (ctx.voiceSwap) {
+        onProgress?.(93);
+      }
+      const urls = ctx.swappedUrls ?? ctx.urls;
       const audioUrls = ctx.audioUrls ??= [];
       const identity = createHash('sha256').update(`${ctx.songId}:${taskId}`).digest('hex');
+      const persistGenerated = async (index: number): Promise<string> => {
+        const key = `generated/${identity}/${index + 1}.wav`;
+        return persistAudioToR2('songs', key, urls[index]);
+      };
       const missingIndices = urls.map((_, index) => index).filter((index) => !audioUrls[index]);
       if (missingIndices.length === 1) {
         const index = missingIndices[0];
-        audioUrls[index] = await guarded(assertLease, () => persistAudioToR2('songs', `generated/${identity}/${index + 1}.wav`, urls[index]));
+        audioUrls[index] = await guarded(assertLease, () => persistGenerated(index));
       } else if (missingIndices.length > 1) {
         const uploaded = await guarded(assertLease, () =>
-          Promise.all(
-            missingIndices.map((index) =>
-              persistAudioToR2('songs', `generated/${identity}/${index + 1}.wav`, urls[index]),
-            ),
-          ),
+          Promise.all(missingIndices.map((index) => persistGenerated(index))),
         );
         missingIndices.forEach((index, i) => {
           audioUrls[index] = uploaded[i];
         });
       }
+      if (!ctx.voiceSwap) {
+        onProgress?.(92);
+      }
 
       const isInstrumental = Boolean(ctx.submitted?.instrumental ?? ctx.dispatch?.instrumental);
       const targetCount = Math.min(audioUrls.length, records.filter(Boolean).length);
-      const finalizedTargets: Array<{ id: string; variation: 1 | 2; title: string; url: string; duration?: number }> = [];
+      const finalizedTargets: Array<{
+        id: string;
+        variation: number;
+        title: string;
+        url: string;
+        key: string;
+        takeId: string;
+        duration?: number;
+      }> = [];
 
       try {
+        const finalizeJobs: Array<{
+          targetId: string;
+          output: any;
+          master: any;
+          take: any;
+          summary: {
+            id: string;
+            variation: number;
+            title: string;
+            url: string;
+            key: string;
+            takeId: string;
+            duration?: number;
+          };
+        }> = [];
         for (let index = 0; index < targetCount; index++) {
           const target = records[index];
           if (!target) continue;
           const url = audioUrls[index];
+          const key = `generated/${identity}/${index + 1}.wav`;
           const songIdentity = createHash('sha256').update(`${target.id}:${taskId}:${index + 1}`).digest('hex');
+          const takeId = `take-${songIdentity}-1`;
           const master = {
             id: `stm-master-${songIdentity}`,
             song_id: target.id,
@@ -429,6 +691,7 @@ export class Service {
             version: 1,
             source: null,
             is_remix: false,
+            origin: 'generated' as const,
             creator: target.creator,
             url,
             licenses: target.licenses,
@@ -448,7 +711,7 @@ export class Service {
           const rawCaption = ctx.metas?.[index]?.caption;
           const resolvedCaption = typeof rawCaption === 'string' && rawCaption.trim() ? rawCaption.trim() : undefined;
           const take = {
-            id: `take-${songIdentity}-1`,
+            id: takeId,
             song_id: target.id,
             stem_id: master.id,
             take_number: 1,
@@ -474,33 +737,48 @@ export class Service {
               parameters: {
                 submitted: ctx.submitted ?? ctx.dispatch ?? {},
                 resolved: ctx.metas?.[index] ?? {},
+                ...(typeof ctx.watermarkCode === 'number' && Number.isInteger(ctx.watermarkCode)
+                  ? { watermarkCode: ctx.watermarkCode }
+                  : {}),
                 ...(ctx.voice ? { voice: ctx.voice } : {}),
                 ...(isInstrumental ? { lyricsStatus: 'instrumental' } : {}),
               },
             },
           };
-          await guarded(assertLease, () => finalizeSong(target.id, [output], master, [take]));
-          finalizedTargets.push({
-            id: target.id,
-            variation: (index + 1) as 1 | 2,
-            title: target.title,
-            url,
-            duration: ctx.durations?.[index],
+          finalizeJobs.push({
+            targetId: target.id,
+            output,
+            master,
+            take,
+            summary: {
+              id: target.id,
+              variation: index + 1,
+              title: target.title,
+              url,
+              key,
+              takeId,
+              duration: ctx.durations?.[index],
+            },
           });
+        }
+        if (finalizeJobs.length === 1) {
+          const job = finalizeJobs[0];
+          await guarded(assertLease, () => finalizeSong(job.targetId, [job.output], job.master, [job.take]));
+        } else if (finalizeJobs.length > 1) {
+          await guarded(assertLease, () =>
+            Promise.all(
+              finalizeJobs.map((job) => finalizeSong(job.targetId, [job.output], job.master, [job.take])),
+            ),
+          );
+        }
+        for (const job of finalizeJobs) {
+          finalizedTargets.push(job.summary);
         }
       } catch (err) {
         if (urlsChanged || missingIndices.length > 0) await save();
         throw err;
       }
-
-      for (const item of finalizedTargets) {
-        if (!isInstrumental && item.url) {
-          void scribeQueue.enqueue(item.id, { priority: 'urgent' }).catch(() => {});
-        }
-        if (item.url) {
-          void enqueueSnippet(item.id, { priority: 'urgent' }).catch(() => {});
-        }
-      }
+      onProgress?.(96);
 
       const apiBaseUrl = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
       const playableUrls = audioUrls.map((url, index) =>
@@ -511,7 +789,7 @@ export class Service {
       const completedResult = {
         status: 'ready' as const,
         progress: 100,
-        primaryUrl: audioUrls[0],
+        primaryUrl: playableUrls[0] ?? audioUrls[0],
         audioUrls: playableUrls,
         songAId: finalizedTargets[0]?.id ?? ctx.songId,
         ...(finalizedTargets[1] ? { songBId: finalizedTargets[1].id } : {}),
@@ -535,7 +813,60 @@ export class Service {
         if (urlsChanged || missingIndices.length > 0) await save();
         throw err;
       }
-      void settleTaskPayment(taskId, true).catch(() => {});
+      clearFinalizingProgress(taskId);
+      void settleTaskPayment(taskId, true).catch((err) => {
+        console.warn(`[Generation] Failed to settle completed task payment for ${taskId}:`, err instanceof Error ? err.message : err);
+      });
+
+      const shouldSign = isProvenanceConfigured();
+      const shouldIndexAllowlist = !process.env.VITEST;
+      for (const item of finalizedTargets) {
+        if (!isInstrumental && item.url) {
+          void scribeQueue.enqueue(item.id, { priority: 'urgent' }).catch((err) => {
+            console.warn(`[Generation] Failed to enqueue transcription for ${item.id}:`, err instanceof Error ? err.message : err);
+          });
+        }
+        if (item.url) {
+          void enqueueSnippet(item.id, { priority: 'urgent' }).catch((err) => {
+            console.warn(`[Generation] Failed to enqueue snippet for ${item.id}:`, err instanceof Error ? err.message : err);
+          });
+          if (shouldSign || shouldIndexAllowlist) {
+            enqueuePostFinalize(`post-finalize ${item.id}`, async () => {
+              const audio = await readAudio(item.url, 'audio/wav');
+              let workingBuffer = audio.buffer;
+              if (shouldSign) {
+                try {
+                  const signed = await signProvenanceOffThread(audio.buffer, audio.contentType, {
+                    songId: item.id,
+                    title: item.title,
+                    takeId: item.takeId,
+                    voiceId: typeof ctx.voice?.voice_id === 'string' ? ctx.voice.voice_id : null,
+                    origin: typeof ctx.voice?.origin === 'string' ? ctx.voice.origin : 'generated',
+                    attestationId: typeof ctx.voice?.attestation_id === 'string' ? ctx.voice.attestation_id : null,
+                    watermarkCode: ctx.watermarkCode ?? null,
+                  });
+                  workingBuffer = signed.buffer;
+                  if (signed.signed) {
+                    await uploadToR2('songs', item.key, signed.buffer, audio.contentType);
+                  }
+                } catch (err) {
+                  console.warn(`[Provenance] Background C2PA signing failed for ${item.key}:`, err instanceof Error ? err.message : err);
+                }
+              }
+              if (shouldIndexAllowlist) {
+                const { indexAllowlistAudio } = await import('../checks/samples.js');
+                await indexAllowlistAudio({
+                  buffer: workingBuffer,
+                  title: item.title,
+                  contentType: audio.contentType,
+                  metadata: { songId: item.id, origin: 'generated', creator: ctx.creator },
+                });
+              }
+            });
+          }
+        }
+      }
+
       return completedResult;
     });
   }
