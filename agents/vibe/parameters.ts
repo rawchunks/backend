@@ -1,21 +1,64 @@
 import {
+  DURATION_PRESETS,
   ROOT_NOTES,
   SCALE_MODES,
   TIME_SIGNATURES,
-  DURATION_PRESETS,
+  type Meter,
 } from '../../options/catalog.js';
 
-export { ROOT_NOTES, SCALE_MODES, TIME_SIGNATURES, DURATION_PRESETS };
+export { DURATION_PRESETS, ROOT_NOTES, SCALE_MODES, TIME_SIGNATURES, type Meter };
 
 export const SUPPORTED_LANGUAGES = [
-  'en', 'es', 'fr', 'de', 'it', 'pt', 'ja', 'ko', 'zh', 'ru', 'ar', 'hi', 'nl', 'pl', 'sv', 'tr',
+  'ar', 'az', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'fa', 'fi', 'fr',
+  'he', 'hi', 'hr', 'hu', 'id', 'is', 'it', 'ja', 'kk', 'ko', 'lt', 'lv', 'mk', 'ms',
+  'ne', 'nl', 'no', 'pa', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl', 'sr', 'sv', 'sw', 'ta',
+  'te', 'th', 'tl', 'tr', 'uk', 'ur', 'vi', 'yue', 'zh',
 ] as const;
 
+export type Language = (typeof SUPPORTED_LANGUAGES)[number];
+
+const ROOT_MAP: ReadonlyMap<string, (typeof ROOT_NOTES)[number]> = new Map([
+  ['C', 'C'],
+  ['C#', 'C#'],
+  ['C♯', 'C#'],
+  ['DB', 'C#'],
+  ['D♭', 'C#'],
+  ['D', 'D'],
+  ['D#', 'D#'],
+  ['D♯', 'D#'],
+  ['EB', 'D#'],
+  ['E♭', 'D#'],
+  ['E', 'E'],
+  ['F', 'F'],
+  ['F#', 'F#'],
+  ['F♯', 'F#'],
+  ['GB', 'F#'],
+  ['G♭', 'F#'],
+  ['G', 'G'],
+  ['G#', 'G#'],
+  ['G♯', 'G#'],
+  ['AB', 'G#'],
+  ['A♭', 'G#'],
+  ['A', 'A'],
+  ['A#', 'A#'],
+  ['A♯', 'A#'],
+  ['BB', 'A#'],
+  ['B♭', 'A#'],
+  ['B', 'B'],
+]);
+
+const SCALE_MAP: ReadonlyMap<string, (typeof SCALE_MODES)[number]['id']> = new Map(
+  SCALE_MODES.map((s) => [s.id, s.id]),
+);
+
+const METER_SET: ReadonlySet<Meter> = new Set(TIME_SIGNATURES.map((t) => t.id));
+const LANGUAGE_SET: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES);
+
 export const PARAMETERS_LIBRARY = {
-  bpm: { min: 40, max: 220, default: 120, description: 'Tempo in beats per minute (integer 40-220)' },
+  bpm: { min: 30, max: 300, default: 120, description: 'Tempo in beats per minute (integer 30-300)' },
   timeSignature: {
     values: TIME_SIGNATURES,
-    default: '4',
+    default: '4' as Meter,
     description: 'Meter numerator: "4" (4/4), "3" (3/4), "6" (6/8), or "2" (2/4)',
   },
   keyScale: {
@@ -24,16 +67,16 @@ export const PARAMETERS_LIBRARY = {
     format: '<Root> <scale> (e.g., "A minor", "C major", "F# minor")',
   },
   audioDuration: {
-    min: 30,
+    min: 5,
     max: 300,
     step: 5,
     presets: DURATION_PRESETS,
     default: 120,
-    description: 'Song duration in seconds (30-300, step 5)',
+    description: 'Song duration in seconds (5-300, step 5)',
   },
   vocalLanguage: {
     codes: SUPPORTED_LANGUAGES,
-    description: '2-letter ISO language code for vocals (default "en")',
+    description: 'ISO language code for vocals (e.g. "en", "es", "ja", "ko", "yue", "zh")',
   },
   instrumental: {
     type: 'boolean',
@@ -42,51 +85,45 @@ export const PARAMETERS_LIBRARY = {
 };
 
 export function normalizeKeyScale(raw: unknown): string | undefined {
-  if (typeof raw !== 'string' || !raw.trim()) return undefined;
-  const parts = raw.trim().split(/\s+/);
-  const rawRoot = parts[0]?.toUpperCase() || '';
-  const flatToSharp: Record<string, string> = {
-    DB: 'C#',
-    EB: 'D#',
-    GB: 'F#',
-    AB: 'G#',
-    BB: 'A#',
-  };
-  const root = (ROOT_NOTES as readonly string[]).includes(rawRoot)
-    ? rawRoot
-    : flatToSharp[rawRoot];
-  if (!root) return undefined;
-  const rawScale = (parts[1] || 'minor').toLowerCase();
-  const scale = SCALE_MODES.some((s) => s.id === rawScale) ? rawScale : 'minor';
+  if (typeof raw !== 'string') return undefined;
+  const parts = raw
+    .trim()
+    .split(' ')
+    .filter((token) => token.length > 0);
+  if (parts.length !== 2) return undefined;
+  const root = ROOT_MAP.get(parts[0].toUpperCase());
+  const scale = SCALE_MAP.get(parts[1].toLowerCase());
+  if (!root || !scale) return undefined;
   return `${root} ${scale}`;
 }
 
 export function normalizeBpm(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
   const num = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(num)) return undefined;
-  return Math.max(40, Math.min(220, Math.round(num)));
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.max(PARAMETERS_LIBRARY.bpm.min, Math.min(PARAMETERS_LIBRARY.bpm.max, Math.round(num)));
 }
 
-export function normalizeTimeSignature(raw: unknown): '2' | '3' | '4' | '6' | undefined {
+export function normalizeTimeSignature(raw: unknown): Meter | undefined {
   if (raw === undefined || raw === null) return undefined;
-  const str = String(raw).trim();
-  const numPart = str.split('/')[0]?.trim() || '';
-  if (numPart === '2' || numPart === '3' || numPart === '4' || numPart === '6') {
-    return numPart;
-  }
-  return undefined;
+  const numPart = String(raw).trim().split('/')[0]?.trim() ?? '';
+  return METER_SET.has(numPart as Meter) ? (numPart as Meter) : undefined;
 }
 
 export function normalizeDuration(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
   const num = typeof raw === 'number' ? raw : Number(raw);
-  if (!Number.isFinite(num)) return undefined;
-  return Math.max(15, Math.min(300, Math.round(num / 5) * 5));
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  const rounded = Math.round(num / PARAMETERS_LIBRARY.audioDuration.step) * PARAMETERS_LIBRARY.audioDuration.step;
+  return Math.max(PARAMETERS_LIBRARY.audioDuration.min, Math.min(PARAMETERS_LIBRARY.audioDuration.max, rounded));
 }
 
-export function normalizeLanguage(raw: unknown): string {
-  if (typeof raw !== 'string' || !raw.trim()) return 'en';
-  const code = raw.trim().toLowerCase().slice(0, 2);
-  return (SUPPORTED_LANGUAGES as readonly string[]).includes(code) ? code : 'en';
+export function normalizeLanguage(raw: unknown): Language | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  const base = trimmed.split('-')[0].split('_')[0];
+  return LANGUAGE_SET.has(base) ? (base as Language) : undefined;
 }
 
 export function getParametersLibraryContext(): string {
@@ -95,8 +132,8 @@ export function getParametersLibraryContext(): string {
     `- bpm: integer ${PARAMETERS_LIBRARY.bpm.min}-${PARAMETERS_LIBRARY.bpm.max}`,
     `- timeSignature: meter numerator in ["4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), "2" (2/4 March)]`,
     `- keyScale: "<Root> <scale>" where Root in [${ROOT_NOTES.join(', ')}] and scale in [${SCALE_MODES.map((s) => s.id).join(', ')}]`,
-    `- audioDuration: integer seconds in [${DURATION_PRESETS.map((d) => d.val).join(', ')}] (or 15-300 step 5)`,
-    `- vocalLanguage: 2-letter ISO code in [${SUPPORTED_LANGUAGES.join(', ')}]`,
-    `- instrumental: boolean (true only if user asks for instrumental/beat without vocals)`,
+    `- audioDuration: integer seconds ${PARAMETERS_LIBRARY.audioDuration.min}-${PARAMETERS_LIBRARY.audioDuration.max} (step ${PARAMETERS_LIBRARY.audioDuration.step}; common presets [${DURATION_PRESETS.map((d) => d.val).join(', ')}])`,
+    `- vocalLanguage: ISO code in [${SUPPORTED_LANGUAGES.join(', ')}]`,
+    `- instrumental: boolean (true only if user explicitly asks for instrumental/beat without vocals)`,
   ].join('\n');
 }

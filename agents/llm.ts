@@ -1,9 +1,70 @@
-export const NEBIUS_API_URL = 'https://api.studio.nebius.com/v1/chat/completions';
+export const NEBIUS_API_URL = 'https://api.tokenfactory.nebius.com/v1/chat/completions';
 
 export interface ToolCall {
   id: string;
   name: string;
   arguments: string;
+}
+
+export type Effort = 'none' | 'low' | 'medium' | 'high';
+
+export interface Usage {
+  promptTokens?: number;
+  cachedTokens?: number;
+  completionTokens?: number;
+}
+
+function extractUsage(raw: any): Usage | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const promptTokens = typeof raw.prompt_tokens === 'number' ? raw.prompt_tokens : undefined;
+  const cachedTokens =
+    typeof raw.prompt_tokens_details?.cached_tokens === 'number'
+      ? raw.prompt_tokens_details.cached_tokens
+      : typeof raw.prompt_cache_hit_tokens === 'number'
+        ? raw.prompt_cache_hit_tokens
+        : undefined;
+  const completionTokens = typeof raw.completion_tokens === 'number' ? raw.completion_tokens : undefined;
+  if (promptTokens === undefined && cachedTokens === undefined && completionTokens === undefined) {
+    return undefined;
+  }
+  const usage: Usage = {};
+  if (promptTokens !== undefined) usage.promptTokens = promptTokens;
+  if (cachedTokens !== undefined) usage.cachedTokens = cachedTokens;
+  if (completionTokens !== undefined) usage.completionTokens = completionTokens;
+  return usage;
+}
+
+function buildChatTemplateKwargs(
+  enableThinking?: boolean,
+  forceNonemptyContent?: boolean,
+): Record<string, boolean> {
+  const kwargs: Record<string, boolean> = {
+    enable_thinking: enableThinking ?? false,
+  };
+  if (forceNonemptyContent !== undefined) {
+    kwargs.force_nonempty_content = forceNonemptyContent;
+  }
+  return kwargs;
+}
+
+function applyOptionalBodyParams(
+  body: Record<string, unknown>,
+  params: {
+    topP?: number;
+    frequencyPenalty?: number;
+    presencePenalty?: number;
+    responseFormat?: Record<string, unknown>;
+    reasoningEffort?: Effort;
+    onUsage?: (usage: Usage) => void;
+  },
+  isStream: boolean,
+): void {
+  if (params.topP !== undefined) body.top_p = params.topP;
+  if (params.frequencyPenalty !== undefined) body.frequency_penalty = params.frequencyPenalty;
+  if (params.presencePenalty !== undefined) body.presence_penalty = params.presencePenalty;
+  if (params.responseFormat !== undefined) body.response_format = params.responseFormat;
+  if (params.reasoningEffort !== undefined) body.reasoning_effort = params.reasoningEffort;
+  if (isStream && params.onUsage) body.stream_options = { include_usage: true };
 }
 
 function getNebiusApiKey(): string {
@@ -39,35 +100,49 @@ export async function streamToolTurn(params: {
   tools: any[];
   toolChoice?: 'auto' | 'required';
   temperature?: number;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  responseFormat?: Record<string, unknown>;
+  enableThinking?: boolean;
+  reasoningEffort?: Effort;
+  forceNonemptyContent?: boolean;
   maxTokens?: number;
   onToolCallReady?: (call: ToolCall) => Promise<void> | void;
+  onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<{ calls: ToolCall[]; textContent: string }> {
   const apiKey = getNebiusApiKey();
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    tools: params.tools,
+    tool_choice: params.toolChoice ?? 'required',
+    temperature: params.temperature ?? 0.6,
+    max_tokens: params.maxTokens ?? 1024,
+    stream: true,
+    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
+  };
+  applyOptionalBodyParams(body, params, true);
+
   const response = await fetch(NEBIUS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      tools: params.tools,
-      tool_choice: params.toolChoice ?? 'required',
-      temperature: params.temperature ?? 0.6,
-      max_tokens: params.maxTokens ?? 1024,
-      stream: true,
-      chat_template_kwargs: { enable_thinking: false },
-    }),
+    body: JSON.stringify(body),
     signal: resolveSignal(params.signal, params.timeoutMs),
   });
 
   if (!response.ok || !response.body) {
-    const errText = await response.text().catch(() => '');
-    const err: any = new Error(`${params.errorPrefix ?? 'Nemotron request'} failed (${response.status}): ${errText}`);
+    const errText = await response.text().catch((readErr) => {
+      console.warn('[LLM] Failed to read error body from streamToolTurn:', readErr instanceof Error ? readErr.message : String(readErr));
+      return '';
+    });
+    const err: any = new Error(`${params.errorPrefix ?? 'Model request'} failed (${response.status}): ${errText}`);
     err.statusCode = 502;
     err.upstreamStatus = response.status;
     err.upstreamBody = errText;
@@ -111,6 +186,11 @@ export async function streamToolTurn(params: {
         continue;
       }
 
+      if (params.onUsage && parsed?.usage) {
+        const usage = extractUsage(parsed.usage);
+        if (usage) params.onUsage(usage);
+      }
+
       const delta = parsed?.choices?.[0]?.delta;
       if (typeof delta?.content === 'string' && delta.content.length > 0) {
         textContent += delta.content;
@@ -148,33 +228,46 @@ export async function streamText(params: {
   model: string;
   messages: any[];
   temperature?: number;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  enableThinking?: boolean;
+  reasoningEffort?: Effort;
+  forceNonemptyContent?: boolean;
   maxTokens?: number;
   onDelta: (delta: string) => void;
+  onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<string> {
   const apiKey = getNebiusApiKey();
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    temperature: params.temperature ?? 0.75,
+    max_tokens: params.maxTokens ?? 1200,
+    stream: true,
+    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
+  };
+  applyOptionalBodyParams(body, params, true);
+
   const response = await fetch(NEBIUS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature ?? 0.75,
-      max_tokens: params.maxTokens ?? 1200,
-      stream: true,
-      chat_template_kwargs: { enable_thinking: false },
-    }),
+    body: JSON.stringify(body),
     signal: resolveSignal(params.signal, params.timeoutMs),
   });
 
   if (!response.ok || !response.body) {
-    const errText = await response.text().catch(() => '');
-    const err: any = new Error(`${params.errorPrefix ?? 'Nemotron stream'} failed (${response.status}): ${errText}`);
+    const errText = await response.text().catch((readErr) => {
+      console.warn('[LLM] Failed to read error body from streamText:', readErr instanceof Error ? readErr.message : String(readErr));
+      return '';
+    });
+    const err: any = new Error(`${params.errorPrefix ?? 'Model stream'} failed (${response.status}): ${errText}`);
     err.statusCode = 502;
     err.upstreamStatus = response.status;
     err.upstreamBody = errText;
@@ -206,6 +299,11 @@ export async function streamText(params: {
         continue;
       }
 
+      if (params.onUsage && parsed?.usage) {
+        const usage = extractUsage(parsed.usage);
+        if (usage) params.onUsage(usage);
+      }
+
       const contentDelta = parsed?.choices?.[0]?.delta?.content;
       if (typeof contentDelta === 'string' && contentDelta.length > 0) {
         fullText += contentDelta;
@@ -221,32 +319,46 @@ export async function completeChat(params: {
   model: string;
   messages: any[];
   temperature?: number;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  responseFormat?: Record<string, unknown>;
+  enableThinking?: boolean;
+  reasoningEffort?: Effort;
+  forceNonemptyContent?: boolean;
   maxTokens?: number;
+  onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<string> {
   const apiKey = getNebiusApiKey();
+  const body: Record<string, unknown> = {
+    model: params.model,
+    messages: params.messages,
+    temperature: params.temperature ?? 0.65,
+    max_tokens: params.maxTokens ?? 260,
+    stream: false,
+    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
+  };
+  applyOptionalBodyParams(body, params, false);
+
   const response = await fetch(NEBIUS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: params.model,
-      messages: params.messages,
-      temperature: params.temperature ?? 0.65,
-      max_tokens: params.maxTokens ?? 260,
-      stream: false,
-      chat_template_kwargs: { enable_thinking: false },
-    }),
+    body: JSON.stringify(body),
     signal: resolveSignal(params.signal, params.timeoutMs),
   });
 
   if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    const err: any = new Error(`${params.errorPrefix ?? 'Nemotron completion'} failed (${response.status}): ${errText}`);
+    const errText = await response.text().catch((readErr) => {
+      console.warn('[LLM] Failed to read error body from completeChat:', readErr instanceof Error ? readErr.message : String(readErr));
+      return '';
+    });
+    const err: any = new Error(`${params.errorPrefix ?? 'Model completion'} failed (${response.status}): ${errText}`);
     err.statusCode = 502;
     err.upstreamStatus = response.status;
     err.upstreamBody = errText;
@@ -254,5 +366,9 @@ export async function completeChat(params: {
   }
 
   const data: any = await response.json();
+  if (params.onUsage && data?.usage) {
+    const usage = extractUsage(data.usage);
+    if (usage) params.onUsage(usage);
+  }
   return String(data?.choices?.[0]?.message?.content || '');
 }
