@@ -74,7 +74,10 @@ export class PayPal {
       redirect: 'error',
     });
     if (!response.ok) {
-      const error = (await response.json().catch(() => ({}))) as any;
+      const error = (await response.json().catch((err) => {
+        console.warn('[PayPal] Failed to parse error JSON response:', err instanceof Error ? err.message : String(err));
+        return {};
+      })) as any;
       const issue = typeof error.details?.[0]?.issue === 'string' ? error.details[0].issue : undefined;
       throw Object.assign(fail(`PayPal request failed (${response.status})${issue ? `: ${issue}` : ''}`), {
         providerStatus: response.status,
@@ -192,7 +195,7 @@ export class PayPal {
   private merchant(op: Operation) {
     return {
       id: op.context.merchantId || process.env.PAYPAL_MERCHANT_ID,
-      email: op.context.merchantEmail || (process.env.PAYPAL_MERCHANT_EMAIL || process.env.PAYPAL_EMAIL)?.toLowerCase(),
+      email: op.context.merchantEmail || process.env.PAYPAL_MERCHANT_EMAIL?.toLowerCase(),
     };
   }
 
@@ -230,9 +233,15 @@ export class PayPal {
       throw fail('Order has already been captured; start a new checkout', 409);
     }
     if (op.order_id) {
-      const existingOrder = await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}`).catch(() => null);
+      const existingOrder = await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}`).catch((err) => {
+        console.warn('[PayPal] Failed to inspect existing order during createOrder:', op.order_id, err instanceof Error ? err.message : String(err));
+        return null;
+      });
       if (existingOrder && (existingOrder.status === 'COMPLETED' || existingOrder.status === 'APPROVED' || existingOrder.payment_source?.card)) {
-        await this.reconcile(id).catch(() => null);
+        await this.reconcile(id).catch((err) => {
+          console.warn('[PayPal] Reconciliation retry failed for already-captured order:', id, err instanceof Error ? err.message : String(err));
+          return null;
+        });
         throw fail('Order has already been captured; start a new checkout', 409);
       }
       return { operationId: id, orderId: op.order_id, status: op.status };
@@ -358,7 +367,10 @@ export class PayPal {
       try {
         await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}/capture`, 'POST', {}, `capture-${id}`);
       } catch (error) {
-        const refreshed = await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}`).catch(() => null);
+        const refreshed = await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}`).catch((refreshErr) => {
+          console.warn('[PayPal] Failed to re-check order status after capture error:', op.order_id, refreshErr instanceof Error ? refreshErr.message : String(refreshErr));
+          return null;
+        });
         if (refreshed?.status !== 'COMPLETED') throw error;
       }
       order = await this.request(`/v2/checkout/orders/${encodeURIComponent(op.order_id)}`);
@@ -377,26 +389,5 @@ export class PayPal {
       throw fail('PayPal capture verification failed');
     }
     return this.coinflowCheckout(op, capture.id, order.payer?.email_address);
-  }
-
-  async webhook(headers: Record<string, unknown>, event: any) {
-    if (!process.env.PAYPAL_WEBHOOK_ID) throw fail('PayPal webhook verification unavailable', 503);
-    const verified = await this.request('/v1/notifications/verify-webhook-signature', 'POST', {
-      auth_algo: headers['paypal-auth-algo'],
-      cert_url: headers['paypal-cert-url'],
-      transmission_id: headers['paypal-transmission-id'],
-      transmission_sig: headers['paypal-transmission-sig'],
-      transmission_time: headers['paypal-transmission-time'],
-      webhook_id: process.env.PAYPAL_WEBHOOK_ID,
-      webhook_event: event,
-    });
-    if (verified.verification_status !== 'SUCCESS' || typeof event?.id !== 'string') throw fail('Unverified PayPal webhook', 401);
-    await this.store.tx((c) =>
-      c.query('INSERT INTO credit_events(environment,id,payload) VALUES($1,$2,$3) ON CONFLICT DO NOTHING', [
-        this.store.environment,
-        event.id,
-        JSON.stringify(event),
-      ]),
-    );
   }
 }
