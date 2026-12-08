@@ -29,7 +29,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
     const tagsJson = JSON.stringify(Array.isArray(template.tags) ? template.tags : []);
     const insertedSongs = await songSql`
       INSERT INTO songs (
-        id, title, family, basis, creator, source, version, url, duration, tags,
+        id, title, family, basis, creator, source, origin, version, url, duration, tags,
         licenses, stream_price, license_price, image, public, metadata_cid
       )
       SELECT
@@ -39,6 +39,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
         NULL,
         ${normalized},
         ${template.source ?? null},
+        'starter',
         1,
         ${template.url},
         ${template.duration != null ? Number(template.duration) : null},
@@ -129,12 +130,17 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
       `;
     }
 
+    let latestMappedSnapshot: Record<string, unknown> | null = null;
     for (const commit of commitRows) {
       const newCommitId = idMap[String(commit.id)];
       const mappedParentCommitId = commit.parent_commit_id
         ? (idMap[String(commit.parent_commit_id)] ?? null)
         : null;
-      const mappedSnapshot = JSON.stringify(remapIds(commit.timeline_snapshot ?? {}, idMap));
+      const mappedObj = remapIds(commit.timeline_snapshot ?? {}, idMap);
+      if (mappedObj && typeof mappedObj === 'object' && !Array.isArray(mappedObj)) {
+        latestMappedSnapshot = mappedObj as Record<string, unknown>;
+      }
+      const mappedSnapshot = JSON.stringify(mappedObj);
       await songSql`
         INSERT INTO commits (
           id, song_id, user_address, parent_commit_id, message, timeline_snapshot
@@ -147,6 +153,44 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
           ${mappedSnapshot}::jsonb
         )
       `;
+    }
+
+    // Best-effort DAG bootstrap: seed initial main branch, root snapshot, and lanes if DAG tables exist.
+    try {
+      const { ensureMainBranch, saveLanes } = await import('./dag.js');
+      const initialState: Record<string, unknown> = latestMappedSnapshot ?? {
+        title: template.title ?? 'Playground',
+        url: template.url,
+        ...(template.duration != null ? { duration: Number(template.duration) } : {}),
+      };
+      const { branch } = await ensureMainBranch(newSongId, normalized, initialState);
+      if (stemRows.length > 0) {
+        const laneInputs = stemRows.map((stem, position) => {
+          const newStemId = idMap[String(stem.id)];
+          const stemName = String(stem.name ?? newStemId);
+          const rawVol = Number(stem.volume);
+          const rawPan = Number(stem.pan);
+          return {
+            trackId: newStemId,
+            name: stemName,
+            kind: (stemName.trim().toLowerCase() === 'master' ? 'audio' : 'stem') as 'audio' | 'stem',
+            position,
+            audioUrl: typeof stem.url === 'string' ? stem.url : null,
+            isActive: true,
+            isMuted: Boolean(stem.is_muted),
+            isSolo: Boolean(stem.is_solo),
+            volume: Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 1.0,
+            pan: Number.isFinite(rawPan) ? Math.max(-1, Math.min(1, rawPan)) : 0.0,
+            config: {
+              stemId: newStemId,
+              ...(stem.waveform_peaks_url ? { waveformPeaksUrl: String(stem.waveform_peaks_url) } : {}),
+            },
+          };
+        });
+        await saveLanes(newSongId, laneInputs, branch.id);
+      }
+    } catch {
+      // Best-effort: skip if DAG tables or Drizzle client are unavailable
     }
   } catch {
     // Non-fatal: starter song seeding should never block account creation

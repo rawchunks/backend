@@ -1,5 +1,7 @@
+import { blake3 } from '@noble/hashes/blake3.js';
 import { userSql, songSql } from './client.js';
 import { NON_GENRE_SLUGS, partitionSongTags } from '../options/tags.js';
+import { STARTER_SONG_ID } from './starter.js';
 
 async function migrateUsers(): Promise<void> {
   console.log('Migrating User Database...');
@@ -121,6 +123,7 @@ async function migrateCatalog(): Promise<void> {
       basis TEXT,
       source TEXT,
       is_remix BOOLEAN DEFAULT FALSE NOT NULL,
+      origin TEXT DEFAULT 'generated' NOT NULL,
       parent_chain_song_id TEXT,
       creator TEXT NOT NULL,
       url TEXT NOT NULL,
@@ -363,6 +366,41 @@ async function migrateCatalog(): Promise<void> {
       ON CONFLICT (id) DO NOTHING;
     `;
   }
+
+  await songSql`ALTER TABLE songs ADD COLUMN IF NOT EXISTS origin TEXT DEFAULT 'generated' NOT NULL;`;
+  await songSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'songs_origin_check' AND conrelid = 'songs'::regclass
+      ) THEN
+        ALTER TABLE songs ADD CONSTRAINT songs_origin_check CHECK (origin IN ('generated', 'starter', 'remix'));
+      END IF;
+    END $$;
+  `;
+
+  const originMigrationDone = await songSql`
+    SELECT id FROM schema_migrations WHERE id = '2026_12_songs_origin' LIMIT 1;
+  `;
+  if (originMigrationDone.length === 0) {
+    await songSql`
+      UPDATE songs
+      SET origin = 'remix'
+      WHERE (is_remix = true OR source IS NOT NULL)
+        AND origin <> 'remix';
+    `;
+    await songSql`
+      UPDATE songs
+      SET origin = 'starter'
+      WHERE id <> ${STARTER_SONG_ID}
+        AND origin = 'generated'
+        AND url = (SELECT url FROM songs WHERE id = ${STARTER_SONG_ID} LIMIT 1);
+    `;
+    await songSql`
+      INSERT INTO schema_migrations (id) VALUES ('2026_12_songs_origin')
+      ON CONFLICT (id) DO NOTHING;
+    `;
+  }
 }
 
 async function migrateStudio(): Promise<void> {
@@ -463,23 +501,42 @@ async function migrateStudio(): Promise<void> {
       settings JSONB NOT NULL,
       settings_digest TEXT NOT NULL,
       task_id TEXT NOT NULL UNIQUE,
+      execution_name TEXT,
+      progress_epoch INTEGER,
+      total_epochs INTEGER,
       status TEXT DEFAULT 'queued' NOT NULL,
       artifact_url TEXT,
       artifact_digest TEXT,
+      index_key TEXT,
       metrics JSONB DEFAULT '{}'::jsonb NOT NULL,
       error TEXT,
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
       updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
       CONSTRAINT voice_adapters_status_check CHECK (status IN ('queued', 'training', 'ready', 'error')),
       CONSTRAINT voice_adapters_digest_check CHECK (settings_digest ~ '^[a-f0-9]{64}$' AND (artifact_digest IS NULL OR artifact_digest ~ '^[a-f0-9]{64}$')),
+      CONSTRAINT voice_adapters_progress_check CHECK ((progress_epoch IS NULL OR progress_epoch >= 0) AND (total_epochs IS NULL OR total_epochs >= 1)),
       CONSTRAINT voice_adapters_ready_check CHECK (status <> 'ready' OR (nullif(trim(artifact_url), '') IS NOT NULL AND artifact_digest IS NOT NULL))
     );
   `;
   await songSql`
+    ALTER TABLE voice_adapters
+      ADD COLUMN IF NOT EXISTS execution_name TEXT,
+      ADD COLUMN IF NOT EXISTS progress_epoch INTEGER,
+      ADD COLUMN IF NOT EXISTS total_epochs INTEGER,
+      ADD COLUMN IF NOT EXISTS index_key TEXT;
+  `;
+  await songSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'voice_adapters_progress_check' AND conrelid = 'voice_adapters'::regclass) THEN
+        ALTER TABLE voice_adapters ADD CONSTRAINT voice_adapters_progress_check CHECK ((progress_epoch IS NULL OR progress_epoch >= 0) AND (total_epochs IS NULL OR total_epochs >= 1));
+      END IF;
+    END $$;
+  `;
+  await songSql`
     UPDATE voices voice SET status = CASE WHEN nullif(trim(voice.sample_url), '') IS NOT NULL THEN 'saved' ELSE 'error' END,
-      error = CASE WHEN nullif(trim(voice.sample_url), '') IS NULL THEN coalesce(voice.error, 'Legacy voice has no saved sample') ELSE NULL END
+      error = CASE WHEN nullif(trim(voice.sample_url), '') IS NULL THEN coalesce(voice.error, 'Voice has no saved sample') ELSE NULL END
     WHERE voice.status = 'ready' AND NOT EXISTS (
-      SELECT 1 FROM voice_adapters a WHERE a.training_group = voice.training_group AND a.model = 'acestep-v15-xl-sft' AND a.status = 'ready' AND nullif(trim(a.artifact_url), '') IS NOT NULL AND a.artifact_digest ~ '^[a-f0-9]{64}$'
+      SELECT 1 FROM voice_adapters a WHERE a.training_group = voice.training_group AND a.model = 'hsvc-48k' AND a.status = 'ready' AND nullif(trim(a.artifact_url), '') IS NOT NULL AND a.artifact_digest ~ '^[a-f0-9]{64}$'
     );
   `;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS voice_adapters_identity_idx ON voice_adapters (training_group, model, checkpoint_fingerprint, settings_digest);`;
@@ -602,12 +659,23 @@ export async function ensureDagSchema(): Promise<void> {
       duration_sec REAL,
       sample_rate INTEGER,
       channels INTEGER,
+      scan_id TEXT,
+      scan_status TEXT DEFAULT 'pending' NOT NULL,
+      ai_allowed BOOLEAN DEFAULT FALSE NOT NULL,
       created_by TEXT NOT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-      CONSTRAINT blobs_hash_check CHECK (hash ~ '^[a-f0-9]{64}$')
+      CONSTRAINT blobs_hash_check CHECK (hash ~ '^[a-f0-9]{64}$'),
+      CONSTRAINT blobs_scan_status_check CHECK (scan_status IN ('pending', 'clear', 'caution', 'match', 'exempt'))
     );
   `;
+  await songSql`
+    ALTER TABLE blobs
+      ADD COLUMN IF NOT EXISTS scan_id TEXT,
+      ADD COLUMN IF NOT EXISTS scan_status TEXT DEFAULT 'pending' NOT NULL,
+      ADD COLUMN IF NOT EXISTS ai_allowed BOOLEAN DEFAULT FALSE NOT NULL;
+  `;
   await songSql`CREATE INDEX IF NOT EXISTS blobs_song_idx ON blobs (song_id);`;
+  await songSql`CREATE INDEX IF NOT EXISTS blobs_scan_idx ON blobs (scan_id);`;
 
   await songSql`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -686,12 +754,555 @@ export async function ensureDagSchema(): Promise<void> {
   console.log('✓ DAG schema verified (blobs, snapshots, branches, lanes, members).');
 }
 
+async function migrateVerification(): Promise<void> {
+  console.log('Migrating Verification, Attestation, Artist Voiceprint & Scan Tables...');
+  await songSql`CREATE EXTENSION IF NOT EXISTS vector;`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS scans (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      creator TEXT NOT NULL,
+      song_id TEXT REFERENCES songs(id) ON DELETE SET NULL,
+      audio_hash TEXT NOT NULL,
+      duration_sec REAL,
+      status TEXT DEFAULT 'pending' NOT NULL,
+      risk TEXT,
+      allowlisted BOOLEAN DEFAULT FALSE NOT NULL,
+      shared_loop BOOLEAN DEFAULT FALSE NOT NULL,
+      score REAL,
+      matches JSONB DEFAULT '[]'::jsonb NOT NULL,
+      provider_job_id TEXT,
+      license_proof_url TEXT,
+      license_source TEXT,
+      ai_allowed BOOLEAN DEFAULT FALSE NOT NULL,
+      error TEXT,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      completed_at TIMESTAMPTZ,
+      CONSTRAINT scans_kind_check CHECK (kind IN ('voice', 'sample', 'chunk')),
+      CONSTRAINT scans_hash_check CHECK (audio_hash ~ '^[a-f0-9]{64}$'),
+      CONSTRAINT scans_duration_check CHECK (duration_sec IS NULL OR (duration_sec >= 0 AND duration_sec < 'Infinity'::real)),
+      CONSTRAINT scans_status_check CHECK (status IN ('pending', 'processing', 'ready', 'error')),
+      CONSTRAINT scans_risk_check CHECK (risk IS NULL OR risk IN ('clear', 'caution', 'match', 'exempt')),
+      CONSTRAINT scans_score_check CHECK (score IS NULL OR (score >= 0 AND score <= 100)),
+      CONSTRAINT scans_license_source_check CHECK (license_source IS NULL OR license_source IN ('tracklib', 'splice', 'loopcloud', 'original', 'other'))
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS scans_creator_created_idx ON scans (creator, created_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS scans_song_created_idx ON scans (song_id, created_at DESC);`;
+  await songSql`DROP INDEX IF EXISTS scans_hash_kind_active_idx;`;
+  await songSql`CREATE UNIQUE INDEX IF NOT EXISTS scans_owner_song_hash_kind_active_idx ON scans (audio_hash, kind, creator, COALESCE(song_id, '')) WHERE status IN ('pending', 'processing', 'ready');`;
+  await songSql`CREATE INDEX IF NOT EXISTS scans_hash_kind_active_lookup_idx ON scans (audio_hash, kind, created_at DESC) WHERE status IN ('pending', 'processing', 'ready');`;
+  await songSql`
+    DO $$ BEGIN
+      IF EXISTS (
+        SELECT 1
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = 'scans_provider_job_idx'
+          AND i.indisunique
+      ) THEN
+        DROP INDEX public.scans_provider_job_idx;
+      END IF;
+    END $$;
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS scans_provider_job_idx ON scans (provider_job_id) WHERE provider_job_id IS NOT NULL;`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS verifications (
+      id TEXT PRIMARY KEY,
+      creator TEXT NOT NULL,
+      name TEXT NOT NULL,
+      mode TEXT NOT NULL,
+      stage TEXT DEFAULT 'staged' NOT NULL,
+      staging_url TEXT NOT NULL,
+      sample_hash TEXT NOT NULL,
+      duration_sec REAL,
+      scan_id TEXT REFERENCES scans(id) ON DELETE SET NULL,
+      artist_score REAL,
+      artist_band TEXT,
+      challenge_hash TEXT,
+      attempts INTEGER DEFAULT 0 NOT NULL,
+      liveness_score REAL,
+      speaker_score REAL,
+      biometric_consent_at TIMESTAMPTZ,
+      error TEXT,
+      voice_id TEXT REFERENCES voices(id) ON DELETE SET NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT verifications_mode_check CHECK (mode IN ('self', 'other')),
+      CONSTRAINT verifications_stage_check CHECK (stage IN ('staged', 'scanning', 'challenge', 'screened', 'attesting', 'verified', 'blocked', 'expired')),
+      CONSTRAINT verifications_hash_check CHECK (sample_hash ~ '^[a-f0-9]{64}$'),
+      CONSTRAINT verifications_challenge_hash_check CHECK (challenge_hash IS NULL OR challenge_hash ~ '^[a-f0-9]{64}$'),
+      CONSTRAINT verifications_duration_check CHECK (duration_sec IS NULL OR (duration_sec >= 0 AND duration_sec < 'Infinity'::real)),
+      CONSTRAINT verifications_band_check CHECK (artist_band IS NULL OR artist_band IN ('clear', 'borderline', 'blocked')),
+      CONSTRAINT verifications_attempts_check CHECK (attempts >= 0)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS verifications_creator_created_idx ON verifications (creator, created_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS verifications_expires_idx ON verifications (expires_at) WHERE stage NOT IN ('verified', 'expired');`;
+  await songSql`CREATE INDEX IF NOT EXISTS verifications_scan_idx ON verifications (scan_id) WHERE scan_id IS NOT NULL;`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS attestations (
+      id TEXT PRIMARY KEY,
+      voice_id TEXT NOT NULL,
+      verification_id TEXT NOT NULL REFERENCES verifications(id) ON DELETE RESTRICT,
+      sample_hash TEXT NOT NULL,
+      signer_address TEXT NOT NULL,
+      policy_version TEXT NOT NULL,
+      policy_hash TEXT NOT NULL,
+      nonce TEXT NOT NULL UNIQUE,
+      message TEXT NOT NULL,
+      signature TEXT NOT NULL,
+      prev_hash TEXT,
+      chain_hash TEXT NOT NULL,
+      tsa_token BYTEA,
+      metadata JSONB DEFAULT '{}'::jsonb NOT NULL,
+      signed_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT attestations_hash_check CHECK (
+        sample_hash ~ '^[a-f0-9]{64}$'
+        AND policy_hash ~ '^[a-f0-9]{64}$'
+        AND chain_hash ~ '^[a-f0-9]{64}$'
+        AND (prev_hash IS NULL OR prev_hash ~ '^[a-f0-9]{64}$')
+      )
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS attestations_voice_idx ON attestations (voice_id, signed_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS attestations_verification_idx ON attestations (verification_id);`;
+  await songSql`CREATE INDEX IF NOT EXISTS attestations_signer_idx ON attestations (signer_address, signed_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS attestations_signed_idx ON attestations (signed_at DESC, id DESC);`;
+  await songSql`
+    CREATE OR REPLACE FUNCTION prevent_attestation_mutation()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+    BEGIN
+      RAISE EXCEPTION 'Attestations are immutable and cannot be modified or deleted'
+        USING ERRCODE = '22000';
+    END;
+    $$;
+  `;
+  await songSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_trigger
+        WHERE tgname = 'attestations_immutable'
+          AND tgrelid = 'attestations'::regclass
+      ) THEN
+        CREATE TRIGGER attestations_immutable
+          BEFORE UPDATE OR DELETE ON attestations
+          FOR EACH ROW
+          EXECUTE FUNCTION prevent_attestation_mutation();
+      END IF;
+    END $$;
+  `;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS revocations (
+      id TEXT PRIMARY KEY,
+      voice_id TEXT NOT NULL,
+      attestation_id TEXT REFERENCES attestations(id) ON DELETE RESTRICT,
+      reason TEXT NOT NULL,
+      reporter TEXT,
+      statement TEXT,
+      status TEXT DEFAULT 'open' NOT NULL,
+      purged_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT revocations_reason_check CHECK (reason IN ('self', 'takedown', 'dsa', 'gdpr', 'legal')),
+      CONSTRAINT revocations_status_check CHECK (status IN ('open', 'purged'))
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS revocations_voice_idx ON revocations (voice_id, created_at DESC);`;
+  await songSql`CREATE INDEX IF NOT EXISTS revocations_attestation_idx ON revocations (attestation_id) WHERE attestation_id IS NOT NULL;`;
+
+  await songSql`
+    ALTER TABLE voices
+      ADD COLUMN IF NOT EXISTS origin TEXT DEFAULT 'song' NOT NULL,
+      ADD COLUMN IF NOT EXISTS verification_id TEXT,
+      ADD COLUMN IF NOT EXISTS attestation_id TEXT,
+      ADD COLUMN IF NOT EXISTS watermark_code INTEGER;
+  `;
+  await songSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'voices_origin_check' AND conrelid = 'voices'::regclass) THEN
+        ALTER TABLE voices ADD CONSTRAINT voices_origin_check CHECK (origin IN ('song', 'self', 'other'));
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'voices_watermark_code_check' AND conrelid = 'voices'::regclass) THEN
+        ALTER TABLE voices ADD CONSTRAINT voices_watermark_code_check CHECK (watermark_code IS NULL OR (watermark_code >= 0 AND watermark_code <= 65535));
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'voices_verification_fk' AND conrelid = 'voices'::regclass) THEN
+        ALTER TABLE voices ADD CONSTRAINT voices_verification_fk FOREIGN KEY (verification_id) REFERENCES verifications(id) ON DELETE SET NULL;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'voices_attestation_fk' AND conrelid = 'voices'::regclass) THEN
+        ALTER TABLE voices ADD CONSTRAINT voices_attestation_fk FOREIGN KEY (attestation_id) REFERENCES attestations(id) ON DELETE RESTRICT;
+      END IF;
+    END $$;
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS voices_watermark_code_idx ON voices (watermark_code) WHERE watermark_code IS NOT NULL;`;
+
+  await songSql`
+    ALTER TABLE blobs
+      ADD COLUMN IF NOT EXISTS scan_id TEXT,
+      ADD COLUMN IF NOT EXISTS scan_status TEXT DEFAULT 'pending' NOT NULL,
+      ADD COLUMN IF NOT EXISTS ai_allowed BOOLEAN DEFAULT FALSE NOT NULL;
+  `;
+  await songSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'blobs_scan_fk' AND conrelid = 'blobs'::regclass) THEN
+        ALTER TABLE blobs ADD CONSTRAINT blobs_scan_fk FOREIGN KEY (scan_id) REFERENCES scans(id) ON DELETE SET NULL;
+      END IF;
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'blobs_scan_status_check' AND conrelid = 'blobs'::regclass) THEN
+        ALTER TABLE blobs ADD CONSTRAINT blobs_scan_status_check CHECK (scan_status IN ('pending', 'clear', 'caution', 'match', 'exempt'));
+      END IF;
+    END $$;
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS blobs_scan_idx ON blobs (scan_id);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS artists (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      source TEXT DEFAULT 'optout' NOT NULL,
+      status TEXT DEFAULT 'active' NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT artists_source_check CHECK (source IN ('catalog', 'optout')),
+      CONSTRAINT artists_status_check CHECK (status IN ('active', 'disabled'))
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS artists_source_status_idx ON artists (source, status);`;
+  await songSql`CREATE INDEX IF NOT EXISTS artists_name_idx ON artists (name);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS voiceprints (
+      id TEXT PRIMARY KEY,
+      artist_id TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+      cluster SMALLINT DEFAULT 0 NOT NULL,
+      encoder TEXT DEFAULT 'redimnet2-b6-vox2-lm' NOT NULL,
+      embedding vector(192) NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT voiceprints_cluster_check CHECK (cluster >= 0 AND cluster <= 7)
+    );
+  `;
+  await songSql`CREATE UNIQUE INDEX IF NOT EXISTS voiceprints_artist_cluster_idx ON voiceprints (artist_id, encoder, cluster);`;
+  await songSql`CREATE INDEX IF NOT EXISTS voiceprints_embedding_hnsw_idx ON voiceprints USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS cohort (
+      id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      encoder TEXT DEFAULT 'redimnet2-b6-vox2-lm' NOT NULL,
+      embedding vector(192) NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      CONSTRAINT cohort_kind_check CHECK (kind IN ('speech', 'singing'))
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS cohort_kind_encoder_idx ON cohort (kind, encoder);`;
+  console.log('✓ Verification schema verified (scans, verifications, attestations, revocations, artists, voiceprints, cohort).');
+}
+
+const USER_MIGRATION_LOCK_KEY = 729104201;
+const SONG_MIGRATION_LOCK_KEY = 729104202;
+const DAG_CONSOLIDATION_LOCK_KEY = 20261205;
+
+function canonicalizeForHash(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeForHash);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) out[key] = canonicalizeForHash(v);
+  }
+  return out;
+}
+
+function computeRootSnapshotHash(songId: string, state: Record<string, unknown>): string {
+  const canonical = JSON.stringify(
+    canonicalizeForHash({
+      songId,
+      parentId: null,
+      mergeParentId: null,
+      state,
+      loroFrontier: [],
+    }),
+  );
+  return Buffer.from(blake3(Buffer.from(canonical, 'utf8'))).toString('hex');
+}
+
+export interface DagConsolidationSummary {
+  migratedSongs: number;
+  createdBranches: number;
+  createdSnapshots: number;
+  createdLanes: number;
+}
+
+/**
+ * One-time idempotent Merkle-DAG backfill guarded by pg_advisory_lock(20261205).
+ * Backfills `main` branches, root `snapshots`, and `lanes` for any existing `songs`
+ * lacking a `branches` row via ON CONFLICT DO NOTHING with zero destructive deletes.
+ */
+export async function consolidateLegacyToDag(): Promise<DagConsolidationSummary> {
+  return withAdvisoryLock('SONG_DATABASE_URL', songSql, DAG_CONSOLIDATION_LOCK_KEY, async () => {
+    const unmigratedSongs = await songSql`
+      SELECT s.id, s.creator, s.title, s.url, s.duration, s.created_at
+      FROM songs s
+      WHERE NOT EXISTS (
+        SELECT 1 FROM branches b WHERE b.song_id = s.id
+      )
+      ORDER BY s.created_at ASC, s.id ASC;
+    `;
+    if (!Array.isArray(unmigratedSongs) || unmigratedSongs.length === 0) {
+      return { migratedSongs: 0, createdBranches: 0, createdSnapshots: 0, createdLanes: 0 };
+    }
+
+    const songIds = unmigratedSongs.map((row) => String(row.id));
+    const [stemRows, latestCommitRows] = await Promise.all([
+      songSql`
+        SELECT id, song_id, name, url, waveform_peaks_url, volume, pan, is_muted, is_solo, created_at
+        FROM stems
+        WHERE song_id = ANY(${songIds})
+        ORDER BY created_at ASC, id ASC;
+      `,
+      songSql`
+        SELECT DISTINCT ON (song_id)
+          id, song_id, user_address, message, timeline_snapshot, created_at
+        FROM commits
+        WHERE song_id = ANY(${songIds})
+        ORDER BY song_id, created_at DESC, id DESC;
+      `,
+    ]);
+
+    const stemsBySong = new Map<string, Array<Record<string, unknown>>>();
+    if (Array.isArray(stemRows)) {
+      for (const stem of stemRows) {
+        const sid = String(stem.song_id);
+        const list = stemsBySong.get(sid);
+        if (list) list.push(stem);
+        else stemsBySong.set(sid, [stem]);
+      }
+    }
+
+    const commitBySong = new Map<string, Record<string, unknown>>();
+    if (Array.isArray(latestCommitRows)) {
+      for (const commit of latestCommitRows) {
+        commitBySong.set(String(commit.song_id), commit);
+      }
+    }
+
+    let migratedSongs = 0;
+    let createdBranches = 0;
+    let createdSnapshots = 0;
+    let createdLanes = 0;
+
+    for (const song of unmigratedSongs) {
+      const songId = String(song.id);
+      const creator = String(song.creator);
+      const branchId = `br-main-${songId}`;
+      const snapshotId = `snap-root-${songId}`;
+      const songStems = stemsBySong.get(songId) ?? [];
+      const latestCommit = commitBySong.get(songId);
+
+      const laneEntries = songStems.map((stem, position) => {
+        const stemId = String(stem.id);
+        const stemName = String(stem.name || stemId);
+        const kind = stemName.trim().toLowerCase() === 'master' ? 'audio' : 'stem';
+        const rawVol = Number(stem.volume);
+        const volume = Number.isFinite(rawVol) && rawVol >= 0 ? rawVol : 1.0;
+        const rawPan = Number(stem.pan);
+        const pan = Number.isFinite(rawPan) ? Math.max(-1, Math.min(1, rawPan)) : 0.0;
+        const config: Record<string, unknown> = {
+          stemId,
+          ...(stem.waveform_peaks_url ? { waveformPeaksUrl: String(stem.waveform_peaks_url) } : {}),
+        };
+        return {
+          id: `lane-mig-${stemId}`,
+          trackId: stemId,
+          name: stemName,
+          kind,
+          position,
+          audioUrl: typeof stem.url === 'string' && stem.url ? stem.url : null,
+          isActive: true,
+          isMuted: Boolean(stem.is_muted),
+          isSolo: Boolean(stem.is_solo),
+          volume,
+          pan,
+          config,
+        };
+      });
+
+      const rawCommitState = latestCommit?.timeline_snapshot;
+      const initialState: Record<string, unknown> =
+        rawCommitState && typeof rawCommitState === 'object' && !Array.isArray(rawCommitState)
+          ? { ...(rawCommitState as Record<string, unknown>) }
+          : {
+              title: String(song.title ?? ''),
+              url: String(song.url ?? ''),
+              ...(song.duration != null && Number.isFinite(Number(song.duration))
+                ? { duration: Number(song.duration) }
+                : {}),
+            };
+
+      if (laneEntries.length > 0 && initialState.lanes === undefined) {
+        initialState.lanes = laneEntries.map((l) => ({
+          trackId: l.trackId,
+          name: l.name,
+          kind: l.kind,
+          position: l.position,
+          audioUrl: l.audioUrl,
+          isActive: l.isActive,
+          isMuted: l.isMuted,
+          isSolo: l.isSolo,
+          volume: l.volume,
+          pan: l.pan,
+          config: l.config,
+        }));
+      }
+
+      const snapAuthor = String(latestCommit?.user_address || creator);
+      const snapMessage = String(latestCommit?.message || '').trim() || 'Initial branch state';
+      const merkleRoot = computeRootSnapshotHash(songId, initialState);
+      const stateJson = JSON.stringify(initialState);
+
+      const insertedSnap = await songSql`
+        INSERT INTO snapshots (
+          id, song_id, branch_id, parent_id, merge_parent_id,
+          author, provenance, message, merkle_root, loro_frontier, state
+        ) VALUES (
+          ${snapshotId}, ${songId}, ${branchId}, NULL, NULL,
+          ${snapAuthor}, 'human', ${snapMessage}, ${merkleRoot}, '[]'::jsonb, ${stateJson}::jsonb
+        )
+        ON CONFLICT (id) DO NOTHING
+        RETURNING id;
+      `;
+      if (Array.isArray(insertedSnap) && insertedSnap.length > 0) {
+        createdSnapshots += 1;
+      }
+
+      const insertedBranch = await songSql`
+        INSERT INTO branches (
+          id, song_id, name, head_snapshot_id, base_snapshot_id,
+          is_default, is_active, is_preview, created_by
+        ) VALUES (
+          ${branchId}, ${songId}, 'main', ${snapshotId}, ${snapshotId},
+          TRUE, TRUE, FALSE, ${creator}
+        )
+        ON CONFLICT (song_id, name) DO NOTHING
+        RETURNING id;
+      `;
+      if (!Array.isArray(insertedBranch) || insertedBranch.length === 0) {
+        continue;
+      }
+
+      createdBranches += 1;
+      migratedSongs += 1;
+
+      for (const lane of laneEntries) {
+        const configJson = JSON.stringify(lane.config);
+        const insertedLane = await songSql`
+          INSERT INTO lanes (
+            id, song_id, branch_id, track_id, name, kind, position,
+            blob_hash, audio_url, is_active, is_muted, is_solo, volume, pan, config
+          ) VALUES (
+            ${lane.id}, ${songId}, ${branchId}, ${lane.trackId}, ${lane.name}, ${lane.kind}, ${lane.position},
+            NULL, ${lane.audioUrl}, ${lane.isActive}, ${lane.isMuted}, ${lane.isSolo}, ${lane.volume}, ${lane.pan}, ${configJson}::jsonb
+          )
+          ON CONFLICT (song_id, branch_id, track_id) DO NOTHING
+          RETURNING id;
+        `;
+        if (Array.isArray(insertedLane) && insertedLane.length > 0) {
+          createdLanes += 1;
+        }
+      }
+    }
+
+    if (migratedSongs > 0) {
+      console.log(
+        `✓ Consolidated ${migratedSongs} songs to Merkle-DAG (${createdBranches} branches, ${createdSnapshots} snapshots, ${createdLanes} lanes).`,
+      );
+    }
+
+    return { migratedSongs, createdBranches, createdSnapshots, createdLanes };
+  });
+}
+
+function sanitizeDbUrl(url?: string): string {
+  return (url || '').trim().replace(/^['"]|['"]$/g, '');
+}
+
+function isNeonPoolerHost(connectionString: string): boolean {
+  try {
+    return new URL(connectionString).hostname.includes('-pooler');
+  } catch {
+    return false;
+  }
+}
+
+async function withAdvisoryLock<T>(
+  envVar: 'USER_DATABASE_URL' | 'SONG_DATABASE_URL',
+  sql: typeof userSql,
+  lockKey: number,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const connectionString = sanitizeDbUrl(process.env[envVar]);
+  // In production, Neon HTTP (`neon()`) is stateless per query; hold the Postgres advisory lock
+  // on a dedicated WebSocket Client session so concurrent multi-pod boots strictly serialize DDL.
+  if (connectionString && !process.env.VITEST) {
+    const [{ Client, neonConfig }, { default: ws }] = await Promise.all([
+      import('@neondatabase/serverless'),
+      import('ws'),
+    ]);
+    neonConfig.webSocketConstructor = ws;
+    const client = new Client({ connectionString });
+    await client.connect();
+    const pooled = isNeonPoolerHost(connectionString);
+    let locked = false;
+    try {
+      if (pooled) {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+        locked = true;
+      } else {
+        await client.query('SELECT pg_advisory_lock($1::bigint)', [lockKey]);
+        locked = true;
+      }
+      return await fn();
+    } finally {
+      if (locked) {
+        if (pooled) {
+          await client.query('COMMIT').catch(() => client.query('ROLLBACK').catch(() => {}));
+        } else {
+          await client.query('SELECT pg_advisory_unlock($1::bigint)', [lockKey]).catch(() => {});
+        }
+      }
+      await client.end().catch(() => {});
+    }
+  }
+
+  let locked = false;
+  try {
+    await sql`SELECT pg_advisory_lock(${lockKey}::bigint);`;
+    locked = true;
+    return await fn();
+  } finally {
+    if (locked) {
+      await sql`SELECT pg_advisory_unlock(${lockKey}::bigint);`.catch(() => {});
+    }
+  }
+}
+
 export async function runMigrations() {
   console.log('--- Initializing Neon Databases ---');
-  await migrateUsers();
-  await migrateCatalog();
-  await migrateStudio();
-  await ensureDagSchema();
+  await withAdvisoryLock('USER_DATABASE_URL', userSql, USER_MIGRATION_LOCK_KEY, () => migrateUsers());
+  await withAdvisoryLock('SONG_DATABASE_URL', songSql, SONG_MIGRATION_LOCK_KEY, async () => {
+    await migrateCatalog();
+    await migrateStudio();
+    await ensureDagSchema();
+    await migrateVerification();
+  });
+  await consolidateLegacyToDag();
   console.log('--- All Neon Databases successfully migrated ---');
 }
 
