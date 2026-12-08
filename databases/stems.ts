@@ -31,7 +31,11 @@ export async function createStem(stemData: NewStem): Promise<Stem> {
     })
     .returning();
   if (!result[0]) throw new Error('Stem ID belongs to another song');
-  await invalidateStemsCache(stemData.song_id);
+  await cacheDel(
+    stemsCacheKey(stemData.song_id),
+    `lyrics:public:${stemData.song_id}`,
+    `lyrics:editor:${stemData.song_id}`,
+  );
   return result[0];
 }
 
@@ -98,7 +102,15 @@ export async function createStemsBatch(
     createdStems.push(row);
   }
   const createdCommit = commitIndex >= 0 ? (results[commitIndex] as Commit[])?.[0] : undefined;
-  await cacheDel(stemsCacheKey(songId), `takes:song:${songId}`);
+  await cacheDel(
+    stemsCacheKey(songId),
+    `takes:song:${songId}`,
+    `commits:song:${songId}`,
+    `songs:id:${songId}`,
+    `snippet:card:${songId}`,
+    `lyrics:public:${songId}`,
+    `lyrics:editor:${songId}`,
+  );
   return { stems: createdStems, ...(createdCommit ? { commit: createdCommit } : {}) };
 }
 

@@ -5,7 +5,7 @@ import { songs } from './schema/songs.js';
 import { stems, type NewStem } from './schema/stems.js';
 import { commits, type NewCommit } from './schema/commits.js';
 import { enqueueSnippet } from '../broker/queues.js';
-import { cached, cacheDel } from './cache.js';
+import { cached, cacheDel, l1Get } from './cache.js';
 
 const TAKES_L2_TTL = 120;
 const TAKES_L1_TTL_MS = 15_000;
@@ -54,9 +54,73 @@ export async function listTakesBySong(songId: string): Promise<Take[]> {
   );
 }
 
+export async function listTakesForDispatch(
+  songId: string,
+  extraIds?: string[],
+  sourceUrl?: string,
+): Promise<Take[]> {
+  const l1Hit = l1Get<Take[]>(takesCacheKey(songId));
+  if (l1Hit !== undefined) return l1Hit;
+
+  const cleanExtraIds = Array.from(
+    new Set((extraIds ?? []).filter((id): id is string => typeof id === 'string' && id.length > 0)),
+  );
+  const cleanSourceUrl = typeof sourceUrl === 'string' && sourceUrl.trim() ? sourceUrl.trim() : '';
+  const conditions = [
+    sql`${takes.is_active}`,
+    sql`${takes.task} = 'text2music'`,
+    sql`(${takes.lyrics} IS NOT NULL AND ${takes.lyrics} <> '' AND lower(trim(${takes.lyrics})) <> '[instrumental]')`,
+  ];
+  if (cleanExtraIds.length > 0) conditions.push(inArray(takes.id, cleanExtraIds));
+  if (cleanSourceUrl) conditions.push(eq(takes.url, cleanSourceUrl));
+  const keepFull = sql.join(conditions, sql` OR `);
+
+  return songDb
+    .select({
+      id: takes.id,
+      song_id: takes.song_id,
+      stem_id: takes.stem_id,
+      take_number: takes.take_number,
+      model: takes.model,
+      task: takes.task,
+      prompt: sql<string | null>`CASE WHEN (${keepFull}) THEN ${takes.prompt} ELSE NULL END`,
+      lyrics: sql<string | null>`CASE WHEN (${keepFull}) THEN ${takes.lyrics} ELSE NULL END`,
+      editing_start: takes.editing_start,
+      editing_end: takes.editing_end,
+      url: takes.url,
+      waveform_url: takes.waveform_url,
+      is_active: takes.is_active,
+      seed: takes.seed,
+      provenance: sql<Take['provenance']>`CASE WHEN (${keepFull}) THEN ${takes.provenance} ELSE NULL END`.mapWith(
+        (value: unknown) => (typeof value === 'string' ? JSON.parse(value) : value) as Take['provenance'],
+      ),
+      created_at: takes.created_at,
+    })
+    .from(takes)
+    .where(eq(takes.song_id, songId));
+}
+
 export async function getTakeById(id: string): Promise<Take | null> {
   const result = await songDb.select().from(takes).where(eq(takes.id, id)).limit(1);
   return result[0] ?? null;
+}
+
+export async function getNextTakeNumber(songId: string): Promise<number> {
+  const result = await songDb
+    .select({ next: sql<number>`coalesce(max(${takes.take_number}), 0) + 1` })
+    .from(takes)
+    .where(eq(takes.song_id, songId));
+  const next = Number(result[0]?.next);
+  return Number.isInteger(next) && next > 0 ? next : 1;
+}
+
+export async function listTakesByIds(songId: string, ids: string[]): Promise<Take[]> {
+  const cleanIds = ids.filter((id): id is string => typeof id === 'string' && id.length > 0);
+  if (cleanIds.length === 0) return [];
+  return songDb
+    .select()
+    .from(takes)
+    .where(and(eq(takes.song_id, songId), inArray(takes.id, cleanIds)));
 }
 
 export async function listTakesByStem(songId: string, stemId: string): Promise<Take[]> {
@@ -91,7 +155,15 @@ export async function activateTake(songId: string, stemId: string | null, takeId
     if (merge.master) statements.push(songDb.update(songs).set({ url: sql`(select url from takes where id = ${takeId} and song_id = ${songId})`, ...(merge.duration === undefined ? {} : { duration: merge.duration }) }).where(eq(songs.id, songId)));
     statements.push(songDb.insert(commits).values(merge.commit));
     await songDb.batch(statements as [any, ...any[]]);
-    await cacheDel(takesCacheKey(songId), `stems:song:${songId}`);
+    await cacheDel(
+      takesCacheKey(songId),
+      `stems:song:${songId}`,
+      `commits:song:${songId}`,
+      `songs:id:${songId}`,
+      `snippet:card:${songId}`,
+      `lyrics:public:${songId}`,
+      `lyrics:editor:${songId}`,
+    );
     if (merge.master) {
       void enqueueSnippet(songId, { priority: 'urgent', force: true }).catch(() => { });
     }
@@ -109,7 +181,13 @@ export async function activateTake(songId: string, stemId: string | null, takeId
     )`)),
     songDb.update(takes).set({ is_active: true }).where(target),
   ]);
-  await invalidateTakesCache(songId);
+  await cacheDel(
+    takesCacheKey(songId),
+    `songs:id:${songId}`,
+    `snippet:card:${songId}`,
+    `lyrics:public:${songId}`,
+    `lyrics:editor:${songId}`,
+  );
 }
 
 function takeScope(songId: string, stemId: string | null) {
@@ -132,6 +210,6 @@ export async function updateTakeLyrics(id: string, songId: string, lyrics: strin
       ...(provenance !== undefined ? { provenance } : {}),
     })
     .where(and(eq(takes.id, id), eq(takes.song_id, songId)));
-  await invalidateTakesCache(songId);
+  await cacheDel(takesCacheKey(songId), `lyrics:public:${songId}`, `lyrics:editor:${songId}`);
 }
 

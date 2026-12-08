@@ -1,15 +1,72 @@
 import { randomUUID } from 'node:crypto';
 import { blake3 } from '@noble/hashes/blake3.js';
-import { songSql } from './client.js';
+import { and, eq, notInArray, sql } from 'drizzle-orm';
+import { LoroDoc } from 'loro-crdt';
+import * as valkeyBroker from '../broker/valkey.js';
+import { songDb, songSql } from './client.js';
+import * as cache from './cache.js';
+import { cached, cacheDel, cacheGet } from './cache.js';
 import { RequestError } from './error.js';
 import { normalizeAddress } from './address.js';
 import { getSongById } from './songs.js';
 import { resolveIdentityAddresses } from './users.js';
 import type { BlobRecord } from './schema/blobs.js';
-import type { Branch } from './schema/branches.js';
-import type { Lane, LaneKind } from './schema/lanes.js';
+import { branches, type Branch } from './schema/branches.js';
+import { lanes, type Lane, type LaneKind, type NewLane } from './schema/lanes.js';
 import type { Member, MemberRole } from './schema/members.js';
-import type { Snapshot, SnapshotProvenance } from './schema/snapshots.js';
+import { snapshots, type Snapshot, type SnapshotProvenance } from './schema/snapshots.js';
+import type { Song } from './schema/songs.js';
+
+const DAG_L2_TTL = 120;
+const DAG_L1_TTL_MS = 30_000;
+const dagLocalLocks = new Map<string, Promise<void>>();
+
+async function withDagLock<T>(songId: string, fn: () => Promise<T>): Promise<T> {
+  const lockFn = Object.hasOwn(valkeyBroker, 'withJobLock') ? valkeyBroker.withJobLock : undefined;
+  const mockedLock = Boolean((lockFn as unknown as { mock?: unknown } | undefined)?.mock);
+  if (!process.env.VITEST || mockedLock) {
+    if (typeof lockFn !== 'function') {
+      throw new Error('Distributed DAG lock unavailable');
+    }
+    return lockFn(`dag:${songId}`, () => fn());
+  }
+  const prev = dagLocalLocks.get(songId) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => next);
+  dagLocalLocks.set(songId, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (dagLocalLocks.get(songId) === tail) {
+      dagLocalLocks.delete(songId);
+    }
+  }
+}
+
+export function dagBranchesCacheKey(songId: string): string {
+  return `dag:branches:${songId}`;
+}
+
+export function dagSnapshotsCacheKey(songId: string, branchId?: string | null): string {
+  return `dag:snapshots:${songId}:${branchId || 'all'}`;
+}
+
+export function dagLanesCacheKey(songId: string, branchId?: string | null): string {
+  return `dag:lanes:${songId}:${branchId || 'all'}`;
+}
+
+export function dagMembersCacheKey(songId: string): string {
+  return `dag:members:${songId}`;
+}
+
+export function dagRoleCacheKey(songId: string, canonicalAddr: string): string {
+  return `dag:role:${songId}:${canonicalAddr}`;
+}
 
 export interface LaneInput {
   id?: string;
@@ -68,6 +125,70 @@ export function validateBranchName(raw: string): string {
   return name;
 }
 
+function decodeLoroBase64(raw: string): Uint8Array {
+  const trimmed = raw.trim();
+  if (!trimmed) return new Uint8Array(0);
+  const buf = Buffer.from(trimmed, 'base64');
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+/**
+ * Merges one or more base64-encoded Loro snapshots and optional binary updates into
+ * a real LoroDoc and returns a compacted snapshot + serialized OpId frontiers.
+ */
+export function mergeLoroSnapshots(
+  snapshotsB64: Array<string | null | undefined>,
+  updatesB64: Array<string | null | undefined> = [],
+): { snapshotB64: string; frontier: unknown[] } {
+  const doc = new LoroDoc();
+  try {
+    for (const raw of snapshotsB64) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const bytes = decodeLoroBase64(raw);
+      if (bytes.byteLength === 0) continue;
+      try {
+        doc.import(bytes);
+      } catch {
+        throw new RequestError('Invalid Loro CRDT snapshot payload', 400);
+      }
+    }
+    for (const raw of updatesB64) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const bytes = decodeLoroBase64(raw);
+      if (bytes.byteLength === 0) continue;
+      try {
+        doc.import(bytes);
+      } catch {
+        throw new RequestError('Invalid Loro CRDT update payload', 400);
+      }
+    }
+    const compacted = doc.export({ mode: 'snapshot' });
+    const frontier = doc.frontiers() as unknown[];
+    return {
+      snapshotB64: Buffer.from(compacted).toString('base64'),
+      frontier,
+    };
+  } finally {
+    try {
+      doc.free();
+    } catch (err) {
+      console.warn('[DAG] Failed to free temporary LoroDoc:', err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+function mergeFallbackFrontiers(targetFrontier: unknown[] = [], sourceFrontier: unknown[] = []): unknown[] {
+  const seen = new Set<string>();
+  const out: unknown[] = [];
+  for (const item of [...targetFrontier, ...sourceFrontier]) {
+    const key = JSON.stringify(canonicalize(item));
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
 function mergeStates(
   targetState: Record<string, unknown>,
   sourceState: Record<string, unknown>,
@@ -87,22 +208,19 @@ function mergeStates(
 }
 
 export async function listBranches(songId: string): Promise<Branch[]> {
-  const rows = await songSql`
-    SELECT * FROM branches
-    WHERE song_id = ${songId}
-    ORDER BY is_default DESC, created_at ASC;
-  `;
-  return rows as unknown as Branch[];
+  return cached(dagBranchesCacheKey(songId), DAG_L2_TTL, DAG_L1_TTL_MS, async () => {
+    const rows = await songSql`
+      SELECT * FROM branches
+      WHERE song_id = ${songId}
+      ORDER BY is_default DESC, created_at ASC;
+    `;
+    return rows as unknown as Branch[];
+  });
 }
 
 export async function getActiveBranch(songId: string): Promise<Branch | null> {
-  const rows = await songSql`
-    SELECT * FROM branches
-    WHERE song_id = ${songId}
-    ORDER BY is_active DESC, is_default DESC, created_at ASC
-    LIMIT 1;
-  `;
-  return (rows[0] as unknown as Branch | undefined) ?? null;
+  const all = await listBranches(songId);
+  return all.find((b) => b.is_active) ?? all[0] ?? null;
 }
 
 export async function getSnapshotById(songId: string, snapshotId: string): Promise<Snapshot | null> {
@@ -119,58 +237,54 @@ export async function listSnapshots(
   options: { branchId?: string; limit?: number } = {},
 ): Promise<Snapshot[]> {
   const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)));
-  if (options.branchId) {
-    const rows = await songSql`
+  const branchId = options.branchId;
+  const rows = await cached(dagSnapshotsCacheKey(songId, branchId), DAG_L2_TTL, DAG_L1_TTL_MS, async () => {
+    if (branchId) {
+      const found = await songSql`
+        SELECT * FROM snapshots
+        WHERE song_id = ${songId} AND branch_id = ${branchId}
+        ORDER BY created_at DESC
+        LIMIT 200;
+      `;
+      return found as unknown as Snapshot[];
+    }
+    const found = await songSql`
       SELECT * FROM snapshots
-      WHERE song_id = ${songId} AND branch_id = ${options.branchId}
+      WHERE song_id = ${songId}
       ORDER BY created_at DESC
-      LIMIT ${limit};
+      LIMIT 200;
     `;
-    return rows as unknown as Snapshot[];
-  }
-  const rows = await songSql`
-    SELECT * FROM snapshots
-    WHERE song_id = ${songId}
-    ORDER BY created_at DESC
-    LIMIT ${limit};
-  `;
-  return rows as unknown as Snapshot[];
+    return found as unknown as Snapshot[];
+  });
+  return rows.slice(0, limit);
 }
 
 export async function listLanes(songId: string, branchId?: string | null): Promise<Lane[]> {
-  if (branchId) {
+  const targetBranchId = branchId ?? (await getActiveBranch(songId))?.id ?? null;
+  return cached(dagLanesCacheKey(songId, targetBranchId), DAG_L2_TTL, DAG_L1_TTL_MS, async () => {
+    if (targetBranchId) {
+      const rows = await songSql`
+        SELECT * FROM lanes
+        WHERE song_id = ${songId} AND branch_id = ${targetBranchId}
+        ORDER BY position ASC, created_at ASC;
+      `;
+      return rows as unknown as Lane[];
+    }
     const rows = await songSql`
       SELECT * FROM lanes
-      WHERE song_id = ${songId} AND branch_id = ${branchId}
+      WHERE song_id = ${songId}
       ORDER BY position ASC, created_at ASC;
     `;
     return rows as unknown as Lane[];
-  }
-  const active = await getActiveBranch(songId);
-  if (active) {
-    const rows = await songSql`
-      SELECT * FROM lanes
-      WHERE song_id = ${songId} AND branch_id = ${active.id}
-      ORDER BY position ASC, created_at ASC;
-    `;
-    return rows as unknown as Lane[];
-  }
-  const rows = await songSql`
-    SELECT * FROM lanes
-    WHERE song_id = ${songId}
-    ORDER BY position ASC, created_at ASC;
-  `;
-  return rows as unknown as Lane[];
+  });
 }
 
-export async function saveLanes(
+function buildLaneWriteQueries(
   songId: string,
   inputs: LaneInput[],
-  branchId?: string | null,
-): Promise<Lane[]> {
-  const targetBranchId = branchId ?? (await getActiveBranch(songId))?.id ?? null;
-  const saved: Lane[] = [];
-  const keepTrackIds = new Set<string>();
+  targetBranchId: string | null,
+) {
+  const deduped = new Map<string, NewLane>();
 
   for (let index = 0; index < inputs.length; index++) {
     const lane = inputs[index];
@@ -181,49 +295,114 @@ export async function saveLanes(
     const volume = typeof lane.volume === 'number' && Number.isFinite(lane.volume) && lane.volume >= 0 ? lane.volume : 1.0;
     const pan = typeof lane.pan === 'number' && Number.isFinite(lane.pan) ? Math.max(-1, Math.min(1, lane.pan)) : 0.0;
     const id = lane.id?.trim() || `lane-${randomUUID()}`;
-    const configJson = JSON.stringify(lane.config ?? {});
-    keepTrackIds.add(trackId);
-
-    const rows = await songSql`
-      INSERT INTO lanes (
-        id, song_id, branch_id, track_id, name, kind, position,
-        blob_hash, audio_url, is_active, is_muted, is_solo, volume, pan, config, updated_at
-      )
-      VALUES (
-        ${id}, ${songId}, ${targetBranchId}, ${trackId}, ${lane.name.trim() || trackId}, ${kind}, ${position},
-        ${lane.blobHash ?? null}, ${lane.audioUrl ?? null}, ${lane.isActive ?? true},
-        ${lane.isMuted ?? false}, ${lane.isSolo ?? false}, ${volume}, ${pan}, ${configJson}::jsonb, NOW()
-      )
-      ON CONFLICT (song_id, branch_id, track_id) DO UPDATE SET
-        name = EXCLUDED.name,
-        kind = EXCLUDED.kind,
-        position = EXCLUDED.position,
-        blob_hash = EXCLUDED.blob_hash,
-        audio_url = EXCLUDED.audio_url,
-        is_active = EXCLUDED.is_active,
-        is_muted = EXCLUDED.is_muted,
-        is_solo = EXCLUDED.is_solo,
-        volume = EXCLUDED.volume,
-        pan = EXCLUDED.pan,
-        config = EXCLUDED.config,
-        updated_at = NOW()
-      RETURNING *;
-    `;
-    if (rows[0]) saved.push(rows[0] as unknown as Lane);
+    deduped.set(trackId, {
+      id,
+      song_id: songId,
+      branch_id: targetBranchId,
+      track_id: trackId,
+      name: lane.name.trim() || trackId,
+      kind,
+      position,
+      blob_hash: lane.blobHash ?? null,
+      audio_url: lane.audioUrl ?? null,
+      is_active: lane.isActive ?? true,
+      is_muted: lane.isMuted ?? false,
+      is_solo: lane.isSolo ?? false,
+      volume,
+      pan,
+      config: lane.config ?? {},
+      updated_at: new Date(),
+    });
   }
 
-  if (targetBranchId) {
-    const existing = await listLanes(songId, targetBranchId);
-    for (const row of existing) {
-      if (!keepTrackIds.has(row.track_id)) {
-        await songSql`DELETE FROM lanes WHERE id = ${row.id} AND song_id = ${songId};`;
-      }
-    }
+  const values = [...deduped.values()];
+  const keepTrackIds = [...deduped.keys()];
+
+  const upsertQuery =
+    values.length > 0
+      ? songDb
+          .insert(lanes)
+          .values(values)
+          .onConflictDoUpdate({
+            target: [lanes.song_id, lanes.branch_id, lanes.track_id],
+            set: {
+              name: sql`excluded.name`,
+              kind: sql`excluded.kind`,
+              position: sql`excluded.position`,
+              blob_hash: sql`excluded.blob_hash`,
+              audio_url: sql`excluded.audio_url`,
+              is_active: sql`excluded.is_active`,
+              is_muted: sql`excluded.is_muted`,
+              is_solo: sql`excluded.is_solo`,
+              volume: sql`excluded.volume`,
+              pan: sql`excluded.pan`,
+              config: sql`excluded.config`,
+              updated_at: sql`NOW()`,
+            },
+          })
+          .returning()
+      : null;
+
+  const pruneQuery = targetBranchId
+    ? keepTrackIds.length > 0
+      ? songDb
+          .delete(lanes)
+          .where(
+            and(
+              eq(lanes.song_id, songId),
+              eq(lanes.branch_id, targetBranchId),
+              notInArray(lanes.track_id, keepTrackIds),
+            ),
+          )
+      : songDb.delete(lanes).where(and(eq(lanes.song_id, songId), eq(lanes.branch_id, targetBranchId)))
+    : null;
+
+  return { upsertQuery, pruneQuery };
+}
+
+function laneRowToInput(l: Lane): LaneInput {
+  return {
+    trackId: l.track_id,
+    name: l.name,
+    kind: l.kind,
+    position: l.position,
+    blobHash: l.blob_hash,
+    audioUrl: l.audio_url,
+    isActive: l.is_active,
+    isMuted: l.is_muted,
+    isSolo: l.is_solo,
+    volume: l.volume,
+    pan: l.pan,
+    config: (l.config ?? {}) as Record<string, unknown>,
+  };
+}
+
+export async function saveLanes(
+  songId: string,
+  inputs: LaneInput[],
+  branchId?: string | null,
+): Promise<Lane[]> {
+  const targetBranchId = branchId ?? (await getActiveBranch(songId))?.id ?? null;
+  const { upsertQuery, pruneQuery } = buildLaneWriteQueries(songId, inputs, targetBranchId);
+  let saved: Lane[] = [];
+
+  if (upsertQuery && pruneQuery) {
+    const [upserted] = await songDb.batch([upsertQuery, pruneQuery]);
+    saved = upserted as Lane[];
+  } else if (upsertQuery) {
+    saved = (await upsertQuery) as Lane[];
+  } else if (pruneQuery) {
+    await pruneQuery;
   }
+
+  await cacheDel(
+    dagLanesCacheKey(songId),
+    ...(targetBranchId ? [dagLanesCacheKey(songId, targetBranchId)] : []),
+  );
   return saved;
 }
 
-export async function ensureMainBranch(
+async function ensureMainBranchUnlocked(
   songId: string,
   author: string,
   initialState: Record<string, unknown> = {},
@@ -239,29 +418,55 @@ export async function ensureMainBranch(
   const snapshotId = `snap-${randomUUID()}`;
   const merkleRoot = computeSnapshotHash({ songId, parentId: null, state: initialState });
 
-  const snapRows = await songSql`
-    INSERT INTO snapshots (
-      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance, message, merkle_root, loro_frontier, state
-    )
-    VALUES (
-      ${snapshotId}, ${songId}, ${branchId}, ${null}, ${null}, ${cleanAuthor}, 'human', 'Initial branch state',
-      ${merkleRoot}, '[]'::jsonb, ${JSON.stringify(initialState)}::jsonb
-    )
-    RETURNING *;
-  `;
-  const branchRows = await songSql`
-    INSERT INTO branches (
-      id, song_id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by
-    )
-    VALUES (
-      ${branchId}, ${songId}, 'main', ${snapshotId}, ${snapshotId}, true, true, false, ${cleanAuthor}
-    )
-    RETURNING *;
-  `;
+  const [snapRows, branchRows] = await songDb.batch([
+    songDb
+      .insert(snapshots)
+      .values({
+        id: snapshotId,
+        song_id: songId,
+        branch_id: branchId,
+        parent_id: null,
+        merge_parent_id: null,
+        author: cleanAuthor,
+        provenance: 'human',
+        message: 'Initial branch state',
+        merkle_root: merkleRoot,
+        loro_frontier: [],
+        state: initialState,
+      })
+      .returning(),
+    songDb
+      .insert(branches)
+      .values({
+        id: branchId,
+        song_id: songId,
+        name: 'main',
+        head_snapshot_id: snapshotId,
+        base_snapshot_id: snapshotId,
+        is_default: true,
+        is_active: true,
+        is_preview: false,
+        created_by: cleanAuthor,
+      })
+      .returning(),
+  ]);
+  await cacheDel(
+    dagBranchesCacheKey(songId),
+    dagSnapshotsCacheKey(songId),
+    dagSnapshotsCacheKey(songId, branchId),
+  );
   return {
     branch: branchRows[0] as unknown as Branch,
     snapshot: (snapRows[0] as unknown as Snapshot) ?? null,
   };
+}
+
+export async function ensureMainBranch(
+  songId: string,
+  author: string,
+  initialState: Record<string, unknown> = {},
+): Promise<{ branch: Branch; snapshot: Snapshot | null }> {
+  return withDagLock(songId, () => ensureMainBranchUnlocked(songId, author, initialState));
 }
 
 export async function createBranch(params: {
@@ -274,63 +479,81 @@ export async function createBranch(params: {
 }): Promise<{ branch: Branch; lanes: Lane[] }> {
   const name = validateBranchName(params.name);
   const cleanAuthor = normalizeAddress(params.author);
-  const existing = await listBranches(params.songId);
-  if (existing.some((b) => b.name === name)) {
-    throw new RequestError(`Branch '${name}' already exists`, 409);
-  }
 
-  let active = existing.find((b) => b.is_active) ?? existing.find((b) => b.is_default);
-  if (!active) {
-    const ensured = await ensureMainBranch(params.songId, cleanAuthor);
-    active = ensured.branch;
-  }
+  return withDagLock(params.songId, async () => {
+    const existing = await listBranches(params.songId);
+    if (existing.some((b) => b.name === name)) {
+      throw new RequestError(`Branch '${name}' already exists`, 409);
+    }
 
-  let baseSnapshotId = params.fromSnapshotId ?? active.head_snapshot_id ?? null;
-  if (baseSnapshotId) {
-    const snap = await getSnapshotById(params.songId, baseSnapshotId);
-    if (!snap) throw new RequestError('Base snapshot not found', 404);
-  }
+    let active = existing.find((b) => b.is_active) ?? existing.find((b) => b.is_default);
+    if (!active) {
+      const ensured = await ensureMainBranchUnlocked(params.songId, cleanAuthor);
+      active = ensured.branch;
+    }
 
-  const branchId = `br-${randomUUID()}`;
-  const activate = params.activate ?? false;
-  if (activate) {
-    await songSql`UPDATE branches SET is_active = false, updated_at = NOW() WHERE song_id = ${params.songId};`;
-  }
-  const rows = await songSql`
-    INSERT INTO branches (
-      id, song_id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by
-    )
-    VALUES (
-      ${branchId}, ${params.songId}, ${name}, ${baseSnapshotId}, ${baseSnapshotId},
-      false, ${activate}, ${Boolean(params.isPreview)}, ${cleanAuthor}
-    )
-    RETURNING *;
-  `;
-  const branch = rows[0] as unknown as Branch;
+    const baseSnapshotId = params.fromSnapshotId ?? active.head_snapshot_id ?? null;
+    if (baseSnapshotId) {
+      const snap = await getSnapshotById(params.songId, baseSnapshotId);
+      if (!snap) throw new RequestError('Base snapshot not found', 404);
+    }
 
-  const sourceLanes = active ? await listLanes(params.songId, active.id) : [];
-  let clonedLanes: Lane[] = [];
-  if (sourceLanes.length > 0) {
-    clonedLanes = await saveLanes(
-      params.songId,
-      sourceLanes.map((l) => ({
-        trackId: l.track_id,
-        name: l.name,
-        kind: l.kind,
-        position: l.position,
-        blobHash: l.blob_hash,
-        audioUrl: l.audio_url,
-        isActive: l.is_active,
-        isMuted: l.is_muted,
-        isSolo: l.is_solo,
-        volume: l.volume,
-        pan: l.pan,
-        config: (l.config ?? {}) as Record<string, unknown>,
-      })),
-      branch.id,
+    const branchId = `br-${randomUUID()}`;
+    const activate = params.activate ?? false;
+    const sourceLanes = active ? await listLanes(params.songId, active.id) : [];
+
+    const insertBranchQuery = songDb
+      .insert(branches)
+      .values({
+        id: branchId,
+        song_id: params.songId,
+        name,
+        head_snapshot_id: baseSnapshotId,
+        base_snapshot_id: baseSnapshotId,
+        is_default: false,
+        is_active: activate,
+        is_preview: Boolean(params.isPreview),
+        created_by: cleanAuthor,
+      })
+      .returning();
+
+    const cloneQueries =
+      sourceLanes.length > 0
+        ? buildLaneWriteQueries(params.songId, sourceLanes.map(laneRowToInput), branchId)
+        : { upsertQuery: null, pruneQuery: null };
+
+    const stmts: any[] = [];
+    if (activate) {
+      stmts.push(
+        songDb
+          .update(branches)
+          .set({ is_active: false, updated_at: sql`NOW()` })
+          .where(eq(branches.song_id, params.songId)),
+      );
+    }
+    const branchResultIdx = stmts.length;
+    stmts.push(insertBranchQuery);
+    let lanesResultIdx = -1;
+    if (cloneQueries.upsertQuery) {
+      lanesResultIdx = stmts.length;
+      stmts.push(cloneQueries.upsertQuery);
+    }
+
+    const batchResults =
+      stmts.length > 1
+        ? await songDb.batch(stmts as [any, ...any[]])
+        : [await insertBranchQuery];
+
+    const branch = (batchResults[branchResultIdx] as Branch[])[0];
+    const clonedLanes = lanesResultIdx >= 0 ? (batchResults[lanesResultIdx] as Lane[]) : [];
+
+    await cacheDel(
+      dagBranchesCacheKey(params.songId),
+      dagLanesCacheKey(params.songId),
+      dagLanesCacheKey(params.songId, branch.id),
     );
-  }
-  return { branch, lanes: clonedLanes };
+    return { branch, lanes: clonedLanes };
+  });
 }
 
 export async function switchBranch(params: {
@@ -338,26 +561,34 @@ export async function switchBranch(params: {
   branchId?: string;
   branchName?: string;
 }): Promise<{ branch: Branch; headSnapshot: Snapshot | null; lanes: Lane[] }> {
-  const branchesList = await listBranches(params.songId);
-  const target = branchesList.find(
-    (b) =>
-      (params.branchId && b.id === params.branchId) ||
-      (params.branchName && b.name === params.branchName.trim()),
-  );
-  if (!target) throw new RequestError('Branch not found', 404);
+  return withDagLock(params.songId, async () => {
+    const branchesList = await listBranches(params.songId);
+    const target = branchesList.find(
+      (b) =>
+        (params.branchId && b.id === params.branchId) ||
+        (params.branchName && b.name === params.branchName.trim()),
+    );
+    if (!target) throw new RequestError('Branch not found', 404);
 
-  await songSql`UPDATE branches SET is_active = false, updated_at = NOW() WHERE song_id = ${params.songId};`;
-  const updated = await songSql`
-    UPDATE branches SET is_active = true, updated_at = NOW()
-    WHERE id = ${target.id} AND song_id = ${params.songId}
-    RETURNING *;
-  `;
-  const branch = (updated[0] as unknown as Branch) ?? { ...target, is_active: true };
-  const [headSnapshot, branchLanes] = await Promise.all([
-    branch.head_snapshot_id ? getSnapshotById(params.songId, branch.head_snapshot_id) : Promise.resolve(null),
-    listLanes(params.songId, branch.id),
-  ]);
-  return { branch, headSnapshot, lanes: branchLanes };
+    const [, updated] = await songDb.batch([
+      songDb
+        .update(branches)
+        .set({ is_active: false, updated_at: sql`NOW()` })
+        .where(eq(branches.song_id, params.songId)),
+      songDb
+        .update(branches)
+        .set({ is_active: true, updated_at: sql`NOW()` })
+        .where(and(eq(branches.id, target.id), eq(branches.song_id, params.songId)))
+        .returning(),
+    ]);
+    await cacheDel(dagBranchesCacheKey(params.songId));
+    const branch = (updated[0] as unknown as Branch) ?? { ...target, is_active: true };
+    const [headSnapshot, branchLanes] = await Promise.all([
+      branch.head_snapshot_id ? getSnapshotById(params.songId, branch.head_snapshot_id) : Promise.resolve(null),
+      listLanes(params.songId, branch.id),
+    ]);
+    return { branch, headSnapshot, lanes: branchLanes };
+  });
 }
 
 export async function commitSnapshot(params: {
@@ -370,65 +601,124 @@ export async function commitSnapshot(params: {
   provenance?: SnapshotProvenance;
   loroFrontier?: unknown[];
   loroSnapshotB64?: string;
+  loroUpdatesB64?: string[];
   lanes?: LaneInput[];
 }): Promise<{ snapshot: Snapshot; branch: Branch; lanes?: Lane[] }> {
   const cleanAuthor = normalizeAddress(params.author);
   const message = params.message.trim();
   if (!message) throw new RequestError('Commit message is required', 400);
 
-  let target: Branch | undefined;
-  const all = await listBranches(params.songId);
-  if (params.branchId) target = all.find((b) => b.id === params.branchId);
-  else if (params.branchName) target = all.find((b) => b.name === params.branchName!.trim());
-  else target = all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+  return withDagLock(params.songId, async () => {
+    let target: Branch | undefined;
+    const all = await listBranches(params.songId);
+    if (params.branchId) target = all.find((b) => b.id === params.branchId);
+    else if (params.branchName) target = all.find((b) => b.name === params.branchName!.trim());
+    else target = all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
 
-  if (!target) {
-    if (params.branchId || params.branchName) throw new RequestError('Target branch not found', 404);
-    const ensured = await ensureMainBranch(params.songId, cleanAuthor);
-    target = ensured.branch;
-  }
+    if (!target) {
+      if (params.branchId || params.branchName) throw new RequestError('Target branch not found', 404);
+      const ensured = await ensureMainBranchUnlocked(params.songId, cleanAuthor);
+      target = ensured.branch;
+    }
 
-  const parentId = target.head_snapshot_id ?? null;
-  const provenance: SnapshotProvenance = params.provenance ?? 'human';
-  const loroFrontier = Array.isArray(params.loroFrontier) ? params.loroFrontier : [];
-  const stateWithLanes =
-    params.lanes !== undefined ? { ...params.state, lanes: params.lanes } : params.state;
-  const merkleRoot = computeSnapshotHash({
-    songId: params.songId,
-    parentId,
-    state: stateWithLanes,
-    loroFrontier,
+    const parentId = target.head_snapshot_id ?? null;
+    const parentSnap = parentId ? await getSnapshotById(params.songId, parentId) : null;
+    const provenance: SnapshotProvenance = params.provenance ?? 'human';
+    const parentLoroB64 = parentSnap?.loro_snapshot_b64 ?? null;
+    const incomingLoroB64 =
+      typeof params.loroSnapshotB64 === 'string' && params.loroSnapshotB64.trim()
+        ? params.loroSnapshotB64.trim()
+        : null;
+    const incomingUpdates = Array.isArray(params.loroUpdatesB64)
+      ? params.loroUpdatesB64.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : [];
+
+    let loroSnapshotB64: string | null = null;
+    let loroFrontier: unknown[] = Array.isArray(params.loroFrontier) ? params.loroFrontier : [];
+    if (parentLoroB64 || incomingLoroB64 || incomingUpdates.length > 0) {
+      const compacted = mergeLoroSnapshots([parentLoroB64, incomingLoroB64], incomingUpdates);
+      loroSnapshotB64 = compacted.snapshotB64;
+      if (compacted.frontier.length > 0 || loroFrontier.length === 0) {
+        loroFrontier = compacted.frontier;
+      }
+    }
+
+    const stateWithLanes =
+      params.lanes !== undefined ? { ...params.state, lanes: params.lanes } : params.state;
+    const merkleRoot = computeSnapshotHash({
+      songId: params.songId,
+      parentId,
+      state: stateWithLanes,
+      loroFrontier,
+    });
+    const snapshotId = `snap-${randomUUID()}`;
+
+    const insertSnapQuery = songDb
+      .insert(snapshots)
+      .values({
+        id: snapshotId,
+        song_id: params.songId,
+        branch_id: target.id,
+        parent_id: parentId,
+        merge_parent_id: null,
+        author: cleanAuthor,
+        provenance,
+        message,
+        merkle_root: merkleRoot,
+        loro_frontier: loroFrontier,
+        loro_snapshot_b64: loroSnapshotB64,
+        state: stateWithLanes,
+      })
+      .returning();
+
+    const updateBranchQuery = songDb
+      .update(branches)
+      .set({
+        head_snapshot_id: snapshotId,
+        base_snapshot_id: sql`COALESCE(${branches.base_snapshot_id}, ${snapshotId})`,
+        updated_at: sql`NOW()`,
+      })
+      .where(and(eq(branches.id, target.id), eq(branches.song_id, params.songId)))
+      .returning();
+
+    const stmts: any[] = [insertSnapQuery, updateBranchQuery];
+    let laneUpsertIdx = -1;
+    if (params.lanes !== undefined) {
+      const { upsertQuery, pruneQuery } = buildLaneWriteQueries(params.songId, params.lanes, target.id);
+      if (upsertQuery) {
+        laneUpsertIdx = stmts.length;
+        stmts.push(upsertQuery);
+      }
+      if (pruneQuery) {
+        stmts.push(pruneQuery);
+      }
+    }
+
+    const batchResults = await songDb.batch(stmts as [any, ...any[]]);
+    const snapRows = batchResults[0] as Snapshot[];
+    const branchRows = batchResults[1] as Branch[];
+    const savedLanes =
+      params.lanes !== undefined
+        ? laneUpsertIdx >= 0
+          ? (batchResults[laneUpsertIdx] as Lane[])
+          : []
+        : undefined;
+
+    await cacheDel(
+      dagBranchesCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId, target.id),
+      ...(params.lanes !== undefined
+        ? [dagLanesCacheKey(params.songId), dagLanesCacheKey(params.songId, target.id)]
+        : []),
+    );
+
+    return {
+      snapshot: snapRows[0] as unknown as Snapshot,
+      branch: (branchRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
+      ...(savedLanes ? { lanes: savedLanes } : {}),
+    };
   });
-  const snapshotId = `snap-${randomUUID()}`;
-
-  const snapRows = await songSql`
-    INSERT INTO snapshots (
-      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance,
-      message, merkle_root, loro_frontier, loro_snapshot_b64, state
-    )
-    VALUES (
-      ${snapshotId}, ${params.songId}, ${target.id}, ${parentId}, ${null}, ${cleanAuthor}, ${provenance},
-      ${message}, ${merkleRoot}, ${JSON.stringify(loroFrontier)}::jsonb, ${params.loroSnapshotB64 ?? null},
-      ${JSON.stringify(stateWithLanes)}::jsonb
-    )
-    RETURNING *;
-  `;
-  const branchRows = await songSql`
-    UPDATE branches
-    SET head_snapshot_id = ${snapshotId},
-        base_snapshot_id = COALESCE(base_snapshot_id, ${snapshotId}),
-        updated_at = NOW()
-    WHERE id = ${target.id} AND song_id = ${params.songId}
-    RETURNING *;
-  `;
-  const savedLanes =
-    params.lanes !== undefined ? await saveLanes(params.songId, params.lanes, target.id) : undefined;
-
-  return {
-    snapshot: snapRows[0] as unknown as Snapshot,
-    branch: (branchRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
-    ...(savedLanes ? { lanes: savedLanes } : {}),
-  };
 }
 
 export async function mergeBranch(params: {
@@ -442,113 +732,161 @@ export async function mergeBranch(params: {
   strategy?: 'theirs' | 'ours' | 'merge';
 }): Promise<{ snapshot: Snapshot; targetBranch: Branch; sourceBranch: Branch; lanes: Lane[] }> {
   const cleanAuthor = normalizeAddress(params.author);
-  const all = await listBranches(params.songId);
-  const source = all.find(
-    (b) =>
-      (params.sourceBranchId && b.id === params.sourceBranchId) ||
-      (params.sourceBranchName && b.name === params.sourceBranchName.trim()),
-  );
-  if (!source) throw new RequestError('Source branch not found', 404);
 
-  const target =
-    all.find(
+  return withDagLock(params.songId, async () => {
+    const all = await listBranches(params.songId);
+    const source = all.find(
       (b) =>
-        (params.targetBranchId && b.id === params.targetBranchId) ||
-        (params.targetBranchName && b.name === params.targetBranchName.trim()),
-    ) ??
-    all.find((b) => b.is_default) ??
-    all.find((b) => b.is_active);
-  if (!target) throw new RequestError('Target branch not found', 404);
-  if (source.id === target.id) throw new RequestError('Cannot merge a branch into itself', 400);
+        (params.sourceBranchId && b.id === params.sourceBranchId) ||
+        (params.sourceBranchName && b.name === params.sourceBranchName.trim()),
+    );
+    if (!source) throw new RequestError('Source branch not found', 404);
 
-  const [sourceSnap, targetSnap, sourceLanes, targetLanes] = await Promise.all([
-    source.head_snapshot_id ? getSnapshotById(params.songId, source.head_snapshot_id) : Promise.resolve(null),
-    target.head_snapshot_id ? getSnapshotById(params.songId, target.head_snapshot_id) : Promise.resolve(null),
-    listLanes(params.songId, source.id),
-    listLanes(params.songId, target.id),
-  ]);
+    const target =
+      all.find(
+        (b) =>
+          (params.targetBranchId && b.id === params.targetBranchId) ||
+          (params.targetBranchName && b.name === params.targetBranchName.trim()),
+      ) ??
+      all.find((b) => b.is_default) ??
+      all.find((b) => b.is_active);
+    if (!target) throw new RequestError('Target branch not found', 404);
+    if (source.id === target.id) throw new RequestError('Cannot merge a branch into itself', 400);
 
-  const strategy = params.strategy ?? 'merge';
-  const mergedState = mergeStates(
-    (targetSnap?.state ?? {}) as Record<string, unknown>,
-    (sourceSnap?.state ?? {}) as Record<string, unknown>,
-    strategy,
-  );
-  const merkleRoot = computeSnapshotHash({
-    songId: params.songId,
-    parentId: target.head_snapshot_id ?? null,
-    mergeParentId: source.head_snapshot_id ?? null,
-    state: mergedState,
-    loroFrontier: sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? [],
-  });
-  const snapshotId = `snap-${randomUUID()}`;
-  const message = params.message?.trim() || `Merge branch '${source.name}' into '${target.name}'`;
+    const [sourceSnap, targetSnap, sourceLanes, targetLanes] = await Promise.all([
+      source.head_snapshot_id ? getSnapshotById(params.songId, source.head_snapshot_id) : Promise.resolve(null),
+      target.head_snapshot_id ? getSnapshotById(params.songId, target.head_snapshot_id) : Promise.resolve(null),
+      listLanes(params.songId, source.id),
+      listLanes(params.songId, target.id),
+    ]);
 
-  const snapRows = await songSql`
-    INSERT INTO snapshots (
-      id, song_id, branch_id, parent_id, merge_parent_id, author, provenance,
-      message, merkle_root, loro_frontier, state
-    )
-    VALUES (
-      ${snapshotId}, ${params.songId}, ${target.id}, ${target.head_snapshot_id ?? null}, ${source.head_snapshot_id ?? null},
-      ${cleanAuthor}, 'merge', ${message}, ${merkleRoot},
-      ${JSON.stringify(sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? [])}::jsonb,
-      ${JSON.stringify(mergedState)}::jsonb
-    )
-    RETURNING *;
-  `;
-  const updatedTargetRows = await songSql`
-    UPDATE branches SET head_snapshot_id = ${snapshotId}, updated_at = NOW()
-    WHERE id = ${target.id} AND song_id = ${params.songId}
-    RETURNING *;
-  `;
+    const strategy = params.strategy ?? 'merge';
+    const mergedState = mergeStates(
+      (targetSnap?.state ?? {}) as Record<string, unknown>,
+      (sourceSnap?.state ?? {}) as Record<string, unknown>,
+      strategy,
+    );
+    const targetLoroB64 = targetSnap?.loro_snapshot_b64 ?? null;
+    const sourceLoroB64 = sourceSnap?.loro_snapshot_b64 ?? null;
+    let mergedLoroSnapshotB64: string | null = null;
+    let mergedFrontier: unknown[] = [];
 
-  let mergedLanes: Lane[];
-  if (strategy === 'ours') {
-    mergedLanes = targetLanes;
-  } else {
-    const laneMap = new Map<string, Lane>();
-    if (strategy === 'merge') {
-      for (const l of targetLanes) laneMap.set(l.track_id, l);
+    if (strategy === 'ours') {
+      if (targetLoroB64 || sourceLoroB64) {
+        const compacted = mergeLoroSnapshots([targetLoroB64 ?? sourceLoroB64]);
+        mergedLoroSnapshotB64 = compacted.snapshotB64;
+        mergedFrontier =
+          compacted.frontier.length > 0
+            ? compacted.frontier
+            : (targetSnap?.loro_frontier ?? sourceSnap?.loro_frontier ?? []);
+      } else {
+        mergedFrontier = targetSnap?.loro_frontier ?? sourceSnap?.loro_frontier ?? [];
+      }
+    } else if (strategy === 'theirs') {
+      if (sourceLoroB64 || targetLoroB64) {
+        const compacted = mergeLoroSnapshots([sourceLoroB64 ?? targetLoroB64]);
+        mergedLoroSnapshotB64 = compacted.snapshotB64;
+        mergedFrontier =
+          compacted.frontier.length > 0
+            ? compacted.frontier
+            : (sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? []);
+      } else {
+        mergedFrontier = sourceSnap?.loro_frontier ?? targetSnap?.loro_frontier ?? [];
+      }
+    } else if (targetLoroB64 || sourceLoroB64) {
+      const compacted = mergeLoroSnapshots([targetLoroB64, sourceLoroB64]);
+      mergedLoroSnapshotB64 = compacted.snapshotB64;
+      mergedFrontier = compacted.frontier;
+    } else {
+      mergedFrontier = mergeFallbackFrontiers(targetSnap?.loro_frontier, sourceSnap?.loro_frontier);
     }
-    for (const l of sourceLanes) laneMap.set(l.track_id, l);
-    mergedLanes =
-      laneMap.size > 0
-        ? await saveLanes(
-            params.songId,
-            [...laneMap.values()].map((l) => ({
-              trackId: l.track_id,
-              name: l.name,
-              kind: l.kind,
-              position: l.position,
-              blobHash: l.blob_hash,
-              audioUrl: l.audio_url,
-              isActive: l.is_active,
-              isMuted: l.is_muted,
-              isSolo: l.is_solo,
-              volume: l.volume,
-              pan: l.pan,
-              config: (l.config ?? {}) as Record<string, unknown>,
-            })),
-            target.id,
-          )
-        : [];
-  }
 
-  return {
-    snapshot: snapRows[0] as unknown as Snapshot,
-    targetBranch: (updatedTargetRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
-    sourceBranch: source,
-    lanes: mergedLanes,
-  };
-}
+    const merkleRoot = computeSnapshotHash({
+      songId: params.songId,
+      parentId: target.head_snapshot_id ?? null,
+      mergeParentId: source.head_snapshot_id ?? null,
+      state: mergedState,
+      loroFrontier: mergedFrontier,
+    });
+    const snapshotId = `snap-${randomUUID()}`;
+    const message = params.message?.trim() || `Merge branch '${source.name}' into '${target.name}'`;
 
-async function restoreLanesFromSnapshot(songId: string, branchId: string, snapshot: Snapshot): Promise<Lane[]> {
-  const snapshotLanes = (snapshot.state as Record<string, unknown> | null)?.lanes;
-  if (Array.isArray(snapshotLanes)) {
-    return saveLanes(songId, snapshotLanes as LaneInput[], branchId);
-  }
-  return listLanes(songId, branchId);
+    const insertSnapQuery = songDb
+      .insert(snapshots)
+      .values({
+        id: snapshotId,
+        song_id: params.songId,
+        branch_id: target.id,
+        parent_id: target.head_snapshot_id ?? null,
+        merge_parent_id: source.head_snapshot_id ?? null,
+        author: cleanAuthor,
+        provenance: 'merge',
+        message,
+        merkle_root: merkleRoot,
+        loro_frontier: mergedFrontier,
+        loro_snapshot_b64: mergedLoroSnapshotB64,
+        state: mergedState,
+      })
+      .returning();
+
+    const updateTargetQuery = songDb
+      .update(branches)
+      .set({ head_snapshot_id: snapshotId, updated_at: sql`NOW()` })
+      .where(and(eq(branches.id, target.id), eq(branches.song_id, params.songId)))
+      .returning();
+
+    const stmts: any[] = [insertSnapQuery, updateTargetQuery];
+    let laneUpsertIdx = -1;
+    let shouldWriteLanes = false;
+
+    if (strategy !== 'ours') {
+      const laneMap = new Map<string, Lane>();
+      if (strategy === 'merge') {
+        for (const l of targetLanes) laneMap.set(l.track_id, l);
+      }
+      for (const l of sourceLanes) laneMap.set(l.track_id, l);
+      if (laneMap.size > 0) {
+        shouldWriteLanes = true;
+        const { upsertQuery, pruneQuery } = buildLaneWriteQueries(
+          params.songId,
+          [...laneMap.values()].map(laneRowToInput),
+          target.id,
+        );
+        if (upsertQuery) {
+          laneUpsertIdx = stmts.length;
+          stmts.push(upsertQuery);
+        }
+        if (pruneQuery) {
+          stmts.push(pruneQuery);
+        }
+      }
+    }
+
+    const batchResults = await songDb.batch(stmts as [any, ...any[]]);
+    const snapRows = batchResults[0] as Snapshot[];
+    const updatedTargetRows = batchResults[1] as Branch[];
+    const mergedLanes =
+      strategy === 'ours'
+        ? targetLanes
+        : shouldWriteLanes && laneUpsertIdx >= 0
+          ? (batchResults[laneUpsertIdx] as Lane[])
+          : [];
+
+    await cacheDel(
+      dagBranchesCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId, target.id),
+      dagLanesCacheKey(params.songId),
+      dagLanesCacheKey(params.songId, target.id),
+    );
+
+    return {
+      snapshot: snapRows[0] as unknown as Snapshot,
+      targetBranch: (updatedTargetRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: snapshotId },
+      sourceBranch: source,
+      lanes: mergedLanes,
+    };
+  });
 }
 
 export async function revertLast(params: {
@@ -563,45 +901,84 @@ export async function revertLast(params: {
   snapshot: Snapshot | null;
   lanes: Lane[];
 }> {
-  const all = await listBranches(params.songId);
-  const target = params.branchId
-    ? all.find((b) => b.id === params.branchId)
-    : params.branchName
-      ? all.find((b) => b.name === params.branchName)
-      : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
-  if (!target) throw new RequestError('Branch not found', 404);
-  if (!target.head_snapshot_id) {
-    return { reverted: false, branch: target, previousHeadId: null, snapshot: null, lanes: await listLanes(params.songId, target.id) };
-  }
+  return withDagLock(params.songId, async () => {
+    const all = await listBranches(params.songId);
+    const target = params.branchId
+      ? all.find((b) => b.id === params.branchId)
+      : params.branchName
+        ? all.find((b) => b.name === params.branchName)
+        : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+    if (!target) throw new RequestError('Branch not found', 404);
+    if (!target.head_snapshot_id) {
+      return { reverted: false, branch: target, previousHeadId: null, snapshot: null, lanes: await listLanes(params.songId, target.id) };
+    }
 
-  const head = await getSnapshotById(params.songId, target.head_snapshot_id);
-  if (!head || !head.parent_id) {
+    const head = await getSnapshotById(params.songId, target.head_snapshot_id);
+    if (!head || !head.parent_id) {
+      return {
+        reverted: false,
+        branch: target,
+        previousHeadId: head?.id ?? null,
+        snapshot: head,
+        lanes: await listLanes(params.songId, target.id),
+      };
+    }
+
+    const parent = await getSnapshotById(params.songId, head.parent_id);
+    if (!parent) throw new RequestError('Parent snapshot not found', 404);
+
+    const updateBranchQuery = songDb
+      .update(branches)
+      .set({ head_snapshot_id: parent.id, updated_at: sql`NOW()` })
+      .where(and(eq(branches.id, target.id), eq(branches.song_id, params.songId)))
+      .returning();
+
+    const snapshotLanes = (parent.state as Record<string, unknown> | null)?.lanes;
+    let updatedRows: Branch[];
+    let restoredLanes: Lane[];
+
+    if (Array.isArray(snapshotLanes)) {
+      const { upsertQuery, pruneQuery } = buildLaneWriteQueries(
+        params.songId,
+        snapshotLanes as LaneInput[],
+        target.id,
+      );
+      const stmts: any[] = [updateBranchQuery];
+      let laneUpsertIdx = -1;
+      if (upsertQuery) {
+        laneUpsertIdx = stmts.length;
+        stmts.push(upsertQuery);
+      }
+      if (pruneQuery) {
+        stmts.push(pruneQuery);
+      }
+      const batchResults =
+        stmts.length > 1
+          ? await songDb.batch(stmts as [any, ...any[]])
+          : [await updateBranchQuery];
+      updatedRows = batchResults[0] as Branch[];
+      restoredLanes = laneUpsertIdx >= 0 ? (batchResults[laneUpsertIdx] as Lane[]) : [];
+    } else {
+      updatedRows = (await updateBranchQuery) as Branch[];
+      restoredLanes = await listLanes(params.songId, target.id);
+    }
+
+    const updatedBranch = updatedRows[0] ?? { ...target, head_snapshot_id: parent.id };
+    await cacheDel(
+      dagBranchesCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId, target.id),
+      dagLanesCacheKey(params.songId),
+      dagLanesCacheKey(params.songId, target.id),
+    );
     return {
-      reverted: false,
-      branch: target,
-      previousHeadId: head?.id ?? null,
-      snapshot: head,
-      lanes: await listLanes(params.songId, target.id),
+      reverted: true,
+      branch: updatedBranch,
+      previousHeadId: head.id,
+      snapshot: parent,
+      lanes: restoredLanes,
     };
-  }
-
-  const parent = await getSnapshotById(params.songId, head.parent_id);
-  if (!parent) throw new RequestError('Parent snapshot not found', 404);
-
-  const updatedRows = await songSql`
-    UPDATE branches SET head_snapshot_id = ${parent.id}, updated_at = NOW()
-    WHERE id = ${target.id} AND song_id = ${params.songId}
-    RETURNING *;
-  `;
-  const updatedBranch = (updatedRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: parent.id };
-  const lanes = await restoreLanesFromSnapshot(params.songId, target.id, parent);
-  return {
-    reverted: true,
-    branch: updatedBranch,
-    previousHeadId: head.id,
-    snapshot: parent,
-    lanes,
-  };
+  });
 }
 
 export async function revertAll(params: {
@@ -616,63 +993,104 @@ export async function revertAll(params: {
   snapshot: Snapshot | null;
   lanes: Lane[];
 }> {
-  const all = await listBranches(params.songId);
-  const target = params.branchId
-    ? all.find((b) => b.id === params.branchId)
-    : params.branchName
-      ? all.find((b) => b.name === params.branchName)
-      : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
-  if (!target) throw new RequestError('Branch not found', 404);
+  return withDagLock(params.songId, async () => {
+    const all = await listBranches(params.songId);
+    const target = params.branchId
+      ? all.find((b) => b.id === params.branchId)
+      : params.branchName
+        ? all.find((b) => b.name === params.branchName)
+        : all.find((b) => b.is_active) ?? all.find((b) => b.is_default);
+    if (!target) throw new RequestError('Branch not found', 404);
 
-  const previousHeadId = target.head_snapshot_id ?? null;
-  let root: Snapshot | null = null;
-  if (target.base_snapshot_id) {
-    root = await getSnapshotById(params.songId, target.base_snapshot_id);
-  }
-  if (!root && previousHeadId) {
-    let cursor = await getSnapshotById(params.songId, previousHeadId);
-    const seen = new Set<string>();
-    while (cursor?.parent_id && !seen.has(cursor.id)) {
-      seen.add(cursor.id);
-      const next = await getSnapshotById(params.songId, cursor.parent_id);
-      if (!next) break;
-      cursor = next;
+    const previousHeadId = target.head_snapshot_id ?? null;
+    let root: Snapshot | null = null;
+    if (target.base_snapshot_id) {
+      root = await getSnapshotById(params.songId, target.base_snapshot_id);
     }
-    root = cursor;
-  }
-  if (!root || root.id === previousHeadId) {
+    if (!root && previousHeadId) {
+      let cursor = await getSnapshotById(params.songId, previousHeadId);
+      const seen = new Set<string>();
+      while (cursor?.parent_id && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        const next = await getSnapshotById(params.songId, cursor.parent_id);
+        if (!next) break;
+        cursor = next;
+      }
+      root = cursor;
+    }
+    if (!root || root.id === previousHeadId) {
+      return {
+        reverted: false,
+        branch: target,
+        previousHeadId,
+        snapshot: root,
+        lanes: await listLanes(params.songId, target.id),
+      };
+    }
+
+    const updateBranchQuery = songDb
+      .update(branches)
+      .set({ head_snapshot_id: root.id, updated_at: sql`NOW()` })
+      .where(and(eq(branches.id, target.id), eq(branches.song_id, params.songId)))
+      .returning();
+
+    const snapshotLanes = (root.state as Record<string, unknown> | null)?.lanes;
+    let updatedRows: Branch[];
+    let restoredLanes: Lane[];
+
+    if (Array.isArray(snapshotLanes)) {
+      const { upsertQuery, pruneQuery } = buildLaneWriteQueries(
+        params.songId,
+        snapshotLanes as LaneInput[],
+        target.id,
+      );
+      const stmts: any[] = [updateBranchQuery];
+      let laneUpsertIdx = -1;
+      if (upsertQuery) {
+        laneUpsertIdx = stmts.length;
+        stmts.push(upsertQuery);
+      }
+      if (pruneQuery) {
+        stmts.push(pruneQuery);
+      }
+      const batchResults =
+        stmts.length > 1
+          ? await songDb.batch(stmts as [any, ...any[]])
+          : [await updateBranchQuery];
+      updatedRows = batchResults[0] as Branch[];
+      restoredLanes = laneUpsertIdx >= 0 ? (batchResults[laneUpsertIdx] as Lane[]) : [];
+    } else {
+      updatedRows = (await updateBranchQuery) as Branch[];
+      restoredLanes = await listLanes(params.songId, target.id);
+    }
+
+    const updatedBranch = updatedRows[0] ?? { ...target, head_snapshot_id: root.id };
+    await cacheDel(
+      dagBranchesCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId),
+      dagSnapshotsCacheKey(params.songId, target.id),
+      dagLanesCacheKey(params.songId),
+      dagLanesCacheKey(params.songId, target.id),
+    );
     return {
-      reverted: false,
-      branch: target,
+      reverted: true,
+      branch: updatedBranch,
       previousHeadId,
       snapshot: root,
-      lanes: await listLanes(params.songId, target.id),
+      lanes: restoredLanes,
     };
-  }
-
-  const updatedRows = await songSql`
-    UPDATE branches SET head_snapshot_id = ${root.id}, updated_at = NOW()
-    WHERE id = ${target.id} AND song_id = ${params.songId}
-    RETURNING *;
-  `;
-  const updatedBranch = (updatedRows[0] as unknown as Branch) ?? { ...target, head_snapshot_id: root.id };
-  const lanes = await restoreLanesFromSnapshot(params.songId, target.id, root);
-  return {
-    reverted: true,
-    branch: updatedBranch,
-    previousHeadId,
-    snapshot: root,
-    lanes,
-  };
+  });
 }
 
 export async function listMembers(songId: string): Promise<Member[]> {
-  const rows = await songSql`
-    SELECT * FROM members
-    WHERE song_id = ${songId}
-    ORDER BY created_at ASC;
-  `;
-  return rows as unknown as Member[];
+  return cached(dagMembersCacheKey(songId), DAG_L2_TTL, DAG_L1_TTL_MS, async () => {
+    const rows = await songSql`
+      SELECT * FROM members
+      WHERE song_id = ${songId}
+      ORDER BY created_at ASC;
+    `;
+    return rows as unknown as Member[];
+  });
 }
 
 export async function upsertMember(params: {
@@ -691,6 +1109,11 @@ export async function upsertMember(params: {
       invited_by = COALESCE(EXCLUDED.invited_by, members.invited_by)
     RETURNING *;
   `;
+  const addrs = await expandIdentitySet(addr);
+  await cacheDel(
+    dagMembersCacheKey(params.songId),
+    ...addrs.map((a) => dagRoleCacheKey(params.songId, a)),
+  );
   return rows[0] as unknown as Member;
 }
 
@@ -700,13 +1123,21 @@ async function expandIdentitySet(userAddress: string, extraAddresses: string[] =
     if (!raw) continue;
     try {
       candidates.add(normalizeAddress(raw));
-    } catch {}
-  }
-  try {
-    for (const resolved of await resolveIdentityAddresses(userAddress)) {
-      candidates.add(normalizeAddress(resolved));
+    } catch (err) {
+      console.warn('[DAG] Skipping invalid candidate address in expandIdentitySet:', err instanceof Error ? err.message : err);
     }
-  } catch {}
+  }
+  const hasEvm = Array.from(candidates).some((addr) => addr.startsWith('0x'));
+  const hasSvm = Array.from(candidates).some((addr) => !addr.startsWith('0x'));
+  if (!(hasEvm && hasSvm)) {
+    try {
+      for (const resolved of await resolveIdentityAddresses(userAddress)) {
+        candidates.add(normalizeAddress(resolved));
+      }
+    } catch (err) {
+      console.warn('[DAG] Failed to expand linked wallet identity:', err instanceof Error ? err.message : err);
+    }
+  }
   return [...candidates];
 }
 
@@ -718,6 +1149,10 @@ export async function removeMember(songId: string, userAddress: string): Promise
     WHERE song_id = ${songId} AND user_address = ANY(${addrs})
     RETURNING user_address;
   `;
+  await cacheDel(
+    dagMembersCacheKey(songId),
+    ...addrs.map((a) => dagRoleCacheKey(songId, a)),
+  );
   return rows.length > 0;
 }
 
@@ -725,30 +1160,77 @@ export async function getMemberRole(
   songId: string,
   userAddress: string,
   extraAddresses: string[] = [],
+  prefetchedSong?: Song,
 ): Promise<MemberRole | null> {
-  const addrs = await expandIdentitySet(userAddress, extraAddresses);
-  if (addrs.length === 0) return null;
-  const candidateSet = new Set(addrs);
-
-  const song = await getSongById(songId);
-  if (!song) return null;
-
-  const creatorNorm = normalizeAddress(song.creator);
-  if (candidateSet.has(creatorNorm)) return 'owner';
-
-  const creatorAddrs = await expandIdentitySet(song.creator);
-  if (creatorAddrs.some((addr) => candidateSet.has(addr))) {
-    return 'owner';
+  let canonicalAddr: string;
+  try {
+    canonicalAddr = normalizeAddress(userAddress);
+  } catch {
+    return null;
   }
 
-  const rows = await songSql`
-    SELECT role FROM members
-    WHERE song_id = ${songId} AND user_address = ANY(${addrs})
-    LIMIT 1;
-  `;
-  const role = rows[0]?.role;
-  if (role === 'owner' || role === 'editor' || role === 'viewer') return role;
-  return null;
+  const normalizedExtras: string[] = [];
+  for (const raw of extraAddresses) {
+    if (!raw) continue;
+    try {
+      const norm = normalizeAddress(raw);
+      if (norm !== canonicalAddr && !normalizedExtras.includes(norm)) {
+        normalizedExtras.push(norm);
+      }
+    } catch (err) {
+      console.warn('[DAG] Ignoring invalid extra session address during role lookup:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  const cacheKey = dagRoleCacheKey(songId, canonicalAddr);
+  const cachedRole = await cacheGet<{ role: MemberRole | null; checked?: string[] }>(cacheKey, DAG_L1_TTL_MS);
+  if (cachedRole !== undefined) {
+    if (cachedRole.role !== null) return cachedRole.role;
+    if (
+      normalizedExtras.length === 0 ||
+      (Array.isArray(cachedRole.checked) && normalizedExtras.every((addr) => cachedRole.checked!.includes(addr)))
+    ) {
+      return null;
+    }
+  }
+
+  const [addrs, song, membersList] = await Promise.all([
+    expandIdentitySet(userAddress, normalizedExtras),
+    prefetchedSong && prefetchedSong.id === songId ? Promise.resolve(prefetchedSong) : getSongById(songId),
+    listMembers(songId),
+  ]);
+  if (addrs.length === 0 || !song) return null;
+  const candidateSet = new Set(addrs);
+
+  let resolvedRole: MemberRole | null = null;
+  const creatorNorm = normalizeAddress(song.creator);
+  if (candidateSet.has(creatorNorm)) {
+    resolvedRole = 'owner';
+  } else {
+    const creatorIsEvm = creatorNorm.startsWith('0x');
+    const candidateHasSameKind = addrs.some((addr) => addr.startsWith('0x') === creatorIsEvm);
+    if (!candidateHasSameKind) {
+      const creatorAddrs = await expandIdentitySet(song.creator);
+      if (creatorAddrs.some((addr) => candidateSet.has(addr))) {
+        resolvedRole = 'owner';
+      }
+    }
+  }
+
+  if (!resolvedRole) {
+    const matched = membersList.find((m) => candidateSet.has(normalizeAddress(m.user_address)));
+    const role = matched?.role;
+    if (role === 'owner' || role === 'editor' || role === 'viewer') {
+      resolvedRole = role;
+    }
+  }
+
+  if (typeof cache.cacheSetAsync === 'function') {
+    cache.cacheSetAsync(cacheKey, { role: resolvedRole, checked: addrs }, DAG_L2_TTL, DAG_L1_TTL_MS);
+  } else if (typeof cache.cacheSet === 'function') {
+    await cache.cacheSet(cacheKey, { role: resolvedRole, checked: addrs }, DAG_L2_TTL, DAG_L1_TTL_MS);
+  }
+  return resolvedRole;
 }
 
 export async function recordBlob(params: {
