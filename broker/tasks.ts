@@ -27,6 +27,12 @@ export async function pollTaskTerminalState(
     }
     if (spec.kind === 'voice') {
       const { voiceService } = await import('../voice/service.js');
+      const adapterStatus = await voiceService.getTrainingJobStatus(spec.taskId);
+      if (adapterStatus) {
+        if (adapterStatus === 'ready') return 'ready';
+        if (adapterStatus === 'error') return 'error';
+        return null;
+      }
       const voice = await voiceService.getVoice(spec.taskId);
       if (!voice) return 'error';
       if (voice.status === 'saved' || voice.status === 'ready') return 'ready';
