@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { RequestError } from '../error.js';
-import { checkUserOrPair, readUser } from '../guard.js';
+import { checkUserOrPair, readSong, readUser } from '../guard.js';
 import { isPublicInMode, projectSongs } from '../market.js';
+import type { Song } from '../schema/songs.js';
+import { getSongById } from '../songs.js';
 import {
   addSongToPlaylist,
   createPlaylist,
@@ -53,6 +55,31 @@ async function requireOwnedPlaylist(request: FastifyRequest, id: string) {
   return playlist;
 }
 
+async function canViewerAccessSong(request: FastifyRequest, song: Song): Promise<boolean> {
+  if (isPublicInMode(song)) return true;
+  if (await isAuthenticatedOwner(request, song.creator)) return true;
+  try {
+    await readSong(request, song.id, { allowRole: 'viewer', prefetchedSong: song });
+    return true;
+  } catch (error) {
+    if (error instanceof RequestError && (error.statusCode === 401 || error.statusCode === 403)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
+async function assertSongsAccessible(request: FastifyRequest, songIds: readonly string[]): Promise<void> {
+  const uniqueIds = Array.from(new Set(songIds.map((s) => s.trim()).filter(Boolean)));
+  for (const songId of uniqueIds) {
+    const song = await getSongById(songId);
+    if (!song) throw new RequestError('Song not found', 404);
+    if (!isPublicInMode(song)) {
+      await readSong(request, songId, { allowRole: 'viewer', prefetchedSong: song });
+    }
+  }
+}
+
 export const playlistRoutes: FastifyPluginAsync = async (app) => {
   app.get('/playlists', async (request, reply) => {
     try {
@@ -83,7 +110,13 @@ export const playlistRoutes: FastifyPluginAsync = async (app) => {
       if (!result.playlist.public && !viewerIsOwner) {
         return reply.status(404).send({ error: 'Playlist not found' });
       }
-      const visibleSongs = viewerIsOwner ? result.songs : result.songs.filter((s) => isPublicInMode(s));
+      const visibleSongs = viewerIsOwner
+        ? (
+            await Promise.all(
+              result.songs.map(async (s) => ((await canViewerAccessSong(request, s)) ? s : null)),
+            )
+          ).filter((s): s is Song => s !== null)
+        : result.songs.filter((s) => isPublicInMode(s));
       reply.header('Vary', OWNER_VARY_HEADER);
       if (viewerIsOwner) reply.header('Cache-Control', OWNER_CACHE_CONTROL);
       return reply.send({ ...result.playlist, songs: await projectSongs(visibleSongs) });
@@ -96,6 +129,9 @@ export const playlistRoutes: FastifyPluginAsync = async (app) => {
     try {
       const body = playlistCreate.parse(request.body);
       await checkUserOrPair(readUser(request), body.creator);
+      if (body.song_ids?.length) {
+        await assertSongsAccessible(request, body.song_ids);
+      }
       const id = `pl_${randomUUID()}`;
       const playlist = await createPlaylist({
         id,
@@ -117,6 +153,9 @@ export const playlistRoutes: FastifyPluginAsync = async (app) => {
       const { id } = request.params as { id: string };
       await requireOwnedPlaylist(request, id);
       const updates = playlistPatch.parse(request.body);
+      if (updates.song_ids?.length) {
+        await assertSongsAccessible(request, updates.song_ids);
+      }
       const updated = await updatePlaylist(id, updates);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
       return reply.send(updated);
@@ -132,6 +171,7 @@ export const playlistRoutes: FastifyPluginAsync = async (app) => {
       const { id } = request.params as { id: string };
       await requireOwnedPlaylist(request, id);
       const { songId } = songIdBody.parse(request.body);
+      await assertSongsAccessible(request, [songId]);
       const updated = await addSongToPlaylist(id, songId);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
       return reply.send(updated);
@@ -155,9 +195,14 @@ export const playlistRoutes: FastifyPluginAsync = async (app) => {
   app.post('/playlists/:id/play', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      const existing = await getPlaylistById(id);
+      if (!existing) return reply.status(404).send({ error: 'Playlist not found' });
+      if (!existing.public && !(await isAuthenticatedOwner(request, existing.creator))) {
+        return reply.status(404).send({ error: 'Playlist not found' });
+      }
       const updated = await incrementPlaylistPlay(id);
       if (!updated) return reply.status(404).send({ error: 'Playlist not found' });
-      return reply.send(updated);
+      return reply.send({ id: updated.id, plays: updated.plays });
     } catch (error) {
       return failure(request, reply, error, 'Failed to record playlist play');
     }

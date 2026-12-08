@@ -37,7 +37,8 @@ import { extractSessionToken, verifyComposeToken } from '../../broker/compose.js
 import { requireSessionPayment } from '../../broker/payment.js';
 import { settleStreamCheckpoint } from '../../broker/playback.js';
 import { readSignedSessionToken } from '../../auth/token.js';
-import { waitForInFlightAudio } from '../../storage/r2.js';
+import { parseR2Url } from '../../storage/bucket.js';
+import { filterInFlightUrls, playableUrl, waitForInFlightAudio } from '../../storage/r2.js';
 import {
   OWNER_CACHE_CONTROL,
   OWNER_VARY_HEADER,
@@ -74,9 +75,6 @@ const songPatch = z
   .object({
     title: text.optional(),
     version: z.number().int().positive().optional(),
-    source: text.nullable().optional(),
-    is_remix: z.boolean().optional(),
-    url: text.optional(),
     licenses: z.number().int().nonnegative().optional(),
     stream_price: z.number().finite().nonnegative().optional(),
     license_price: z.number().finite().nonnegative().optional(),
@@ -96,6 +94,49 @@ const songPatch = z
   })
   .strict()
   .refine((data) => Object.keys(data).length > 0, 'At least one song field is required');
+
+const EDITING_PREFIXES = ['stems/', 'sections/', 'edits/', 'sources/'] as const;
+
+function resolveInFlightRoutePrefix(url: string): '/api/generation/audio' | '/api/editing/audio' | null {
+  const parsed = parseR2Url(url);
+  if (!parsed) return null;
+  if (parsed.bucket === 'songs' && parsed.key.startsWith('generated/')) {
+    const segments = parsed.key.split('/');
+    if (segments.length === 3 && segments[1].length === 64 && segments[2].endsWith('.wav')) {
+      return '/api/generation/audio';
+    }
+    return null;
+  }
+  if (
+    parsed.bucket === 'versions' &&
+    EDITING_PREFIXES.some((prefix) => parsed.key.startsWith(prefix)) &&
+    parsed.key.toLowerCase().endsWith('.wav')
+  ) {
+    return '/api/editing/audio';
+  }
+  return null;
+}
+
+async function resolveInFlightProjectUrls(urls: Iterable<string | null | undefined>): Promise<Set<string>> {
+  if (typeof filterInFlightUrls !== 'function' || typeof playableUrl !== 'function') {
+    return new Set();
+  }
+  const candidates: string[] = [];
+  for (const url of urls) {
+    if (typeof url === 'string' && url && resolveInFlightRoutePrefix(url)) {
+      candidates.push(url);
+    }
+  }
+  if (candidates.length === 0) return new Set();
+  return filterInFlightUrls(candidates);
+}
+
+function presentInFlightUrl<T extends string | null | undefined>(url: T, inFlight: ReadonlySet<string>): T {
+  if (typeof url !== 'string' || !url || !inFlight.has(url)) return url;
+  const prefix = resolveInFlightRoutePrefix(url);
+  if (!prefix) return url;
+  return playableUrl(url, prefix, inFlight) as T;
+}
 
 async function projectFolds(folds: Folds) {
   const [newReleasesSongs, popularSongs, genres, creators] = await Promise.all([
@@ -156,7 +197,7 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
   }
   if (verifiedCreator) return null;
   if (!publicInMode) {
-    await readSong(request, song.id, { allowRole: 'viewer' });
+    await readSong(request, song.id, { allowRole: 'viewer', prefetchedSong: song });
     return null;
   }
   const rate = Math.round(song.stream_price * 1000000);
@@ -186,7 +227,35 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           query.limit === undefined && query.offset === undefined
             ? await listSongsByCreator(query.creator)
             : await listSongsByCreator(query.creator, query.limit, query.offset);
-        return reply.send(await projectSongs(rows, { includePrivateAlbums: true }));
+        const projected = await projectSongs(rows, { includePrivateAlbums: true });
+        if (typeof filterInFlightUrls === 'function' && typeof playableUrl === 'function') {
+          const candidates: string[] = [];
+          const scanLimit = projected.length <= 20 ? projected.length : 10;
+          for (let i = 0; i < scanLimit; i++) {
+            const url = projected[i]?.url;
+            if (typeof url !== 'string' || !url) continue;
+            const parsed = parseR2Url(url);
+            if (parsed?.bucket === 'songs' && parsed.key.startsWith('generated/')) {
+              const segments = parsed.key.split('/');
+              if (segments.length === 3 && segments[1].length === 64 && segments[2].endsWith('.wav')) {
+                candidates.push(url);
+              }
+            }
+          }
+          if (candidates.length > 0) {
+            const inFlight = await filterInFlightUrls(candidates);
+            if (inFlight.size > 0) {
+              return reply.send(
+                projected.map((song) =>
+                  typeof song.url === 'string' && inFlight.has(song.url)
+                    ? { ...song, url: playableUrl(song.url, '/api/generation/audio', inFlight) }
+                    : song,
+                ),
+              );
+            }
+          }
+        }
+        return reply.send(projected);
       }
       if (query.paginated === 'true' || query.sort || query.genre || query.search || query.sinceMinutes) {
         reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
@@ -323,7 +392,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       let viewerIsOwner = false;
       let isPrivateRead = false;
       if (!isPublicInMode(existing)) {
-        const access = await readSong(request, existing.id, { allowRole: 'viewer' });
+        const access = await readSong(request, existing.id, { allowRole: 'viewer', prefetchedSong: existing });
         viewerIsOwner = (access.role ?? 'owner') === 'owner';
         isPrivateRead = true;
       } else {
@@ -332,12 +401,41 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       reply.header('Vary', OWNER_VARY_HEADER);
       if (viewerIsOwner || isPrivateRead) {
         reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+      } else {
+        reply.header('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
       }
       const project = await getFullSongProject(existing.id);
       if (!project?.song) return reply.status(404).send({ error: 'Song not found' });
+      const [song] = await projectSongs([project.song], {
+        includePrivateAlbums: viewerIsOwner,
+        ...(project.song.id
+          ? { takesBySong: new Map([[project.song.id, project.takes ?? []]]) }
+          : {}),
+      });
+      const inFlight = await resolveInFlightProjectUrls([
+        song?.url,
+        ...(project.stems ?? []).map((stem) => stem.url),
+        ...(project.takes ?? []).map((take) => take.url),
+      ]);
+      if (inFlight.size > 0) {
+        return reply.send({
+          ...project,
+          song: song && typeof song.url === 'string' ? { ...song, url: presentInFlightUrl(song.url, inFlight) } : song,
+          stems: (project.stems ?? []).map((stem) =>
+            typeof stem.url === 'string' && inFlight.has(stem.url)
+              ? { ...stem, url: presentInFlightUrl(stem.url, inFlight) }
+              : stem,
+          ),
+          takes: (project.takes ?? []).map((take) =>
+            typeof take.url === 'string' && inFlight.has(take.url)
+              ? { ...take, url: presentInFlightUrl(take.url, inFlight) }
+              : take,
+          ),
+        });
+      }
       return reply.send({
         ...project,
-        song: await projectOne(project.song, { includePrivateAlbums: viewerIsOwner }),
+        song,
       });
     } catch (error) {
       return failure(request, reply, error, 'Failed to retrieve song');
@@ -446,7 +544,17 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { id } = request.params as { id: string };
       await requireSongReader(request, id);
-      return reply.send(await listStemsBySong(id));
+      const stems = await listStemsBySong(id);
+      const inFlight = await resolveInFlightProjectUrls(stems.map((stem) => stem.url));
+      return reply.send(
+        inFlight.size > 0
+          ? stems.map((stem) =>
+              typeof stem.url === 'string' && inFlight.has(stem.url)
+                ? { ...stem, url: presentInFlightUrl(stem.url, inFlight) }
+                : stem,
+            )
+          : stems,
+      );
     } catch (error) {
       return failure(request, reply, error, 'Failed to retrieve stems');
     }
@@ -568,7 +676,17 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { id } = request.params as { id: string };
       await requireSongReader(request, id);
-      return reply.send(await listTakesBySong(id));
+      const takes = await listTakesBySong(id);
+      const inFlight = await resolveInFlightProjectUrls(takes.map((take) => take.url));
+      return reply.send(
+        inFlight.size > 0
+          ? takes.map((take) =>
+              typeof take.url === 'string' && inFlight.has(take.url)
+                ? { ...take, url: presentInFlightUrl(take.url, inFlight) }
+                : take,
+            )
+          : takes,
+      );
     } catch (error) {
       return failure(request, reply, error, 'Failed to retrieve takes');
     }

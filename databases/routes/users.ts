@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { verifyWalletSignature } from '../../auth/challenge.js';
-import type { Payload } from '../../auth/token.js';
+import { verifySignedChallenge, verifyWalletSignature } from '../../auth/challenge.js';
+import { readSignedSessionToken, type Payload } from '../../auth/token.js';
 import { RequestError } from '../error.js';
 import { parseAddress } from '../address.js';
 import { checkUserOrPair, readUser } from '../guard.js';
@@ -21,10 +21,18 @@ import {
 import { getCreatorEarnings } from '../earnings/report.js';
 import { PUBLIC_CACHE_CONTROL, address, failure, text } from './shared.js';
 
+const counterpartProofSchema = z.object({
+  address,
+  message: z.string().min(1),
+  signature: z.string().min(1),
+  challengeToken: z.string().min(1),
+});
+
 const pairBody = z
   .object({
     evmAddress: address.optional(),
     svmAddress: address.optional(),
+    counterpartProof: counterpartProofSchema.optional(),
   })
   .refine((data) => Boolean(data.evmAddress || data.svmAddress), 'At least one wallet address is required');
 
@@ -37,6 +45,7 @@ const profileBody = z.object({
   socials: z.array(socialLinkSchema).max(16).nullable().optional(),
   svmAddress: address.optional(),
   evmAddress: address.optional(),
+  counterpartProof: counterpartProofSchema.optional(),
 });
 
 const consentBody = z
@@ -44,6 +53,7 @@ const consentBody = z
     address: address.optional(),
     evmAddress: address.optional(),
     svmAddress: address.optional(),
+    counterpartProof: counterpartProofSchema.optional(),
     disclaimerType: text.optional(),
     policyVersion: text.default('1.0.0'),
     signature: text,
@@ -53,12 +63,124 @@ const consentBody = z
   })
   .refine((data) => data.address || data.evmAddress || data.svmAddress, 'At least one address must be provided');
 
+async function requireCounterpartProof(
+  proof: z.infer<typeof counterpartProofSchema> | undefined,
+  counterpartAddr: string,
+): Promise<void> {
+  if (!proof || parseAddress(proof.address).value !== counterpartAddr) {
+    throw new RequestError(
+      'A signed challenge proving ownership of the counterpart wallet is required',
+      403,
+    );
+  }
+  try {
+    const verified = await verifySignedChallenge(proof);
+    if (verified !== counterpartAddr) {
+      throw new RequestError('Counterpart wallet ownership verification failed', 403);
+    }
+  } catch (err) {
+    if (err instanceof RequestError && err.statusCode === 403) throw err;
+    throw new RequestError(
+      err instanceof Error ? err.message : 'Counterpart wallet ownership verification failed',
+      403,
+    );
+  }
+}
+
 const guidesBody = z.object({
   address: address.optional(),
   guides: z.array(text).max(32),
 });
 
 const consentQuery = z.object({ version: text.optional(), type: text.optional() });
+
+const MAX_CONSENT_AGE_MS = 15 * 60 * 1000;
+const MAX_CONSENT_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
+function parseConsentFields(message: string): Map<string, string> {
+  const fields = new Map<string, string>();
+  for (const rawLine of message.split('\n')) {
+    const line = rawLine.trim();
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (key && value && !fields.has(key)) {
+      fields.set(key, value);
+    }
+  }
+  return fields;
+}
+
+export function assertValidConsentMessage(
+  message: string,
+  signingAddress: string,
+  policyVersion?: string,
+  nowMs = Date.now(),
+): void {
+  const trimmed = message.trim();
+  if (!trimmed) {
+    throw new RequestError('A signed consent message is required', 400);
+  }
+  const lines = trimmed
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const firstLine = (lines[0] ?? '').toLowerCase();
+  const fields = parseConsentFields(trimmed);
+
+  const domainField = (fields.get('domain') ?? fields.get('purpose') ?? '').toLowerCase();
+  const hasDomain = firstLine.includes('rawchunks') || domainField.includes('rawchunks');
+  const hasPurpose =
+    firstLine.includes('disclaimer') ||
+    firstLine.includes('terms') ||
+    firstLine.includes('consent') ||
+    domainField.includes('disclaimer') ||
+    domainField.includes('terms') ||
+    domainField.includes('consent');
+  if (!hasDomain || !hasPurpose) {
+    throw new RequestError('Consent message must bind to RawChunks consent terms', 400);
+  }
+
+  const signerRaw = fields.get('signer address') ?? fields.get('address') ?? '';
+  if (!signerRaw) {
+    throw new RequestError('Consent message must include Signer Address', 400);
+  }
+  let msgSigner: string;
+  try {
+    msgSigner = parseAddress(signerRaw).value;
+  } catch (err) {
+    throw new RequestError(
+      err instanceof Error ? `Invalid consent Signer Address: ${err.message}` : 'Invalid consent Signer Address',
+      400,
+    );
+  }
+  const expectedSigner = parseAddress(signingAddress).value;
+  if (msgSigner !== expectedSigner) {
+    throw new RequestError('Consent message signer does not match signing address', 400);
+  }
+
+  const versionLine = fields.get('policy version');
+  if (policyVersion && versionLine) {
+    const versionToken = versionLine.split(' ')[0]?.trim() ?? '';
+    if (versionToken !== policyVersion.trim()) {
+      throw new RequestError('Consent message policy version does not match request', 400);
+    }
+  }
+
+  const tsRaw = fields.get('timestamp') ?? fields.get('issued at') ?? '';
+  if (!tsRaw) {
+    throw new RequestError('Consent message must include a fresh Timestamp', 400);
+  }
+  const parsedTs = Date.parse(tsRaw);
+  if (!Number.isFinite(parsedTs)) {
+    throw new RequestError('Consent message contains an invalid Timestamp', 400);
+  }
+  const ageMs = nowMs - parsedTs;
+  if (ageMs > MAX_CONSENT_AGE_MS || ageMs < -MAX_CONSENT_FUTURE_SKEW_MS) {
+    throw new RequestError('Consent message timestamp is expired or invalid', 400);
+  }
+}
 
 export const userRoutes: FastifyPluginAsync = async (app) => {
   app.put('/user', async (request, reply) => {
@@ -71,24 +193,37 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
         throw new RequestError('userAddress does not match this pair', 403);
       }
       if (evmVal && svmVal) {
-        const session = (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession;
+        const session =
+          (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession ??
+          readSignedSessionToken(request);
         const sessionProvesBoth = session?.evm === evmVal && session?.svm === svmVal;
         if (!sessionProvesBoth) {
-          if (userAddress !== evmVal) {
-            const existingEvm = await getWalletPair(evmVal);
-            if (existingEvm && existingEvm.svmAddress !== svmVal) {
-              throw new RequestError('Only the EVM wallet owner can link a Solana address to this account', 403);
+          const existingSelf = await getWalletPair(userAddress);
+          const alreadyLinked = Boolean(
+            existingSelf && existingSelf.evmAddress === evmVal && existingSelf.svmAddress === svmVal,
+          );
+          if (!alreadyLinked) {
+            const counterpartAddr = userAddress === evmVal ? svmVal : evmVal;
+            const existingCounterpart = await getWalletPair(counterpartAddr);
+            if (
+              existingCounterpart &&
+              ((counterpartAddr === evmVal &&
+                existingCounterpart.svmAddress &&
+                existingCounterpart.svmAddress !== svmVal) ||
+                (counterpartAddr === svmVal &&
+                  existingCounterpart.evmAddress &&
+                  existingCounterpart.evmAddress !== evmVal))
+            ) {
+              throw new RequestError('Wallet address is already linked to a different account', 409);
             }
-          }
-          if (userAddress !== svmVal) {
-            const existingSvm = await getWalletPair(svmVal);
-            if (existingSvm && existingSvm.evmAddress !== evmVal) {
-              throw new RequestError('Only the Solana wallet owner can link an EVM address to this account', 403);
-            }
+            await requireCounterpartProof(parsed.counterpartProof, counterpartAddr);
           }
         }
       }
-      return reply.send(await putWalletPair(parsed));
+      const pairInput: { evmAddress?: string; svmAddress?: string } = {};
+      if (parsed.evmAddress !== undefined) pairInput.evmAddress = parsed.evmAddress;
+      if (parsed.svmAddress !== undefined) pairInput.svmAddress = parsed.svmAddress;
+      return reply.send(await putWalletPair(pairInput));
     } catch (error) {
       return failure(request, reply, error, 'Failed to register wallet pair');
     }
@@ -144,6 +279,11 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
       const userAddress = readUser(request);
       const targetAddress = parsed.address || userAddress;
       await checkUserOrPair(userAddress, targetAddress);
+      const session =
+        (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession ??
+        readSignedSessionToken(request);
+      const verifiedCounterparts =
+        session?.evm && session?.svm ? new Set<string>([session.evm, session.svm]) : undefined;
       const pair = await updateProfile({
         address: targetAddress,
         nickname: parsed.nickname,
@@ -153,6 +293,8 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
         socials: parsed.socials,
         svmAddress: parsed.svmAddress,
         evmAddress: parsed.evmAddress,
+        counterpartProof: parsed.counterpartProof,
+        verifiedCounterparts,
       });
       return reply.send(pair);
     } catch (error) {
@@ -189,16 +331,87 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
       if (!parsed.message?.trim()) {
         throw new RequestError('A signed consent message is required', 400);
       }
-      const session = (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession;
+      assertValidConsentMessage(parsed.message, signingAddress, parsed.policyVersion);
       await verifyWalletSignature({
         address: signingAddress,
         message: parsed.message,
         signature: parsed.signature,
-        allowEmbeddedSmartAccount: Boolean(session?.emb),
       });
+      const parsedSigning = parseAddress(signingAddress);
+      const expectedKind: 'evm' | 'svm' = parsedSigning.kind === 'evm' ? 'svm' : 'evm';
+      const metaEvm =
+        typeof parsed.metadata?.evmAddress === 'string' && parsed.metadata.evmAddress.trim()
+          ? parsed.metadata.evmAddress.trim()
+          : undefined;
+      const metaSvm =
+        typeof parsed.metadata?.svmAddress === 'string' && parsed.metadata.svmAddress.trim()
+          ? parsed.metadata.svmAddress.trim()
+          : undefined;
+      if (
+        expectedKind === 'evm' &&
+        parsed.evmAddress &&
+        metaEvm &&
+        parseAddress(parsed.evmAddress).value !== parseAddress(metaEvm).value
+      ) {
+        throw new RequestError('Invalid wallet pair', 400);
+      }
+      if (
+        expectedKind === 'svm' &&
+        parsed.svmAddress &&
+        metaSvm &&
+        parseAddress(parsed.svmAddress).value !== parseAddress(metaSvm).value
+      ) {
+        throw new RequestError('Invalid wallet pair', 400);
+      }
+      const counterpartRaw =
+        expectedKind === 'svm'
+          ? (parsed.svmAddress ?? metaSvm)
+          : (metaEvm ?? parsed.evmAddress);
+      let counterpartVerified = false;
+      if (counterpartRaw) {
+        const parsedCounterpart = parseAddress(counterpartRaw);
+        if (parsedCounterpart.kind !== expectedKind) {
+          throw new RequestError('Invalid wallet pair', 400);
+        }
+        const expectedEvm = expectedKind === 'evm' ? parsedCounterpart.value : parsedSigning.value;
+        const expectedSvm = expectedKind === 'svm' ? parsedCounterpart.value : parsedSigning.value;
+        const session =
+          (request as FastifyRequest & { verifiedSession?: Payload }).verifiedSession ??
+          readSignedSessionToken(request);
+        const sessionProvesBoth = Boolean(
+          session?.evm &&
+            session?.svm &&
+            parseAddress(session.evm).value === expectedEvm &&
+            parseAddress(session.svm).value === expectedSvm,
+        );
+        const existingPair = await getWalletPair(parsedSigning.value);
+        const alreadyPaired = Boolean(
+          existingPair &&
+            existingPair.evmAddress === expectedEvm &&
+            existingPair.svmAddress === expectedSvm,
+        );
+        if (!sessionProvesBoth && !alreadyPaired) {
+          await requireCounterpartProof(parsed.counterpartProof, parsedCounterpart.value);
+          const existingCounterpart = await getWalletPair(parsedCounterpart.value);
+          if (
+            existingCounterpart &&
+            ((expectedKind === 'evm' &&
+              existingCounterpart.svmAddress &&
+              existingCounterpart.svmAddress !== parsedSigning.value) ||
+              (expectedKind === 'svm' &&
+                existingCounterpart.evmAddress &&
+                existingCounterpart.evmAddress !== parsedSigning.value))
+          ) {
+            throw new RequestError('Wallet address is already linked to a different account', 409);
+          }
+        }
+        counterpartVerified = true;
+      }
       const record = await putUserConsent({
         address: signingAddress,
+        ...(parsed.evmAddress !== undefined ? { evmAddress: parsed.evmAddress } : {}),
         svmAddress: parsed.svmAddress,
+        ...(counterpartVerified ? { counterpartVerified: true } : {}),
         chainId: parsed.chainId,
         disclaimerType: parsed.disclaimerType,
         policyVersion: parsed.policyVersion,

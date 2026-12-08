@@ -12,6 +12,7 @@ import {
   parseComposeToken,
   verifyComposeToken,
 } from '../../broker/compose.js';
+import { sanitizeClientError } from '../../broker/errors.js';
 import { readSignedSessionToken } from '../../auth/token.js';
 
 export const PUBLIC_CACHE_CONTROL = 'public, max-age=15, stale-while-revalidate=60';
@@ -23,7 +24,10 @@ export const address = text.refine((value) => {
   try {
     parseAddress(value);
     return true;
-  } catch {
+  } catch (err) {
+    if (!(err instanceof Error)) {
+      console.warn('[DatabaseRoutes] Unexpected wallet address validation failure:', err);
+    }
     return false;
   }
 }, 'Invalid wallet address');
@@ -66,7 +70,11 @@ export async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress
     try {
       await checkUserOrPair(parseAddress(signedSession.sub).value, ownerAddress);
       return true;
-    } catch {
+    } catch (error) {
+      if (error instanceof RequestError || (error instanceof Error && error.message === 'Invalid wallet address')) {
+        return false;
+      }
+      request.log.warn({ err: error }, '[DatabaseRoutes] Signed session owner check failed');
       return false;
     }
   }
@@ -118,9 +126,13 @@ export function failure(request: FastifyRequest, reply: FastifyReply, error: unk
     return reply.status(error.statusCode).send(error.body);
   }
   if (error && typeof error === 'object' && 'statusCode' in error && typeof error.statusCode === 'number') {
-    return reply.status(error.statusCode).send({ error: error instanceof Error ? error.message : 'Payment request failed' });
+    if (error.statusCode >= 500) request.log.error(error);
+    return reply.status(error.statusCode).send({ error: sanitizeClientError(error, message) });
   }
-  if (error instanceof RequestError) return reply.status(error.statusCode).send({ error: error.message });
+  if (error instanceof RequestError) {
+    if (error.statusCode >= 500) request.log.error(error);
+    return reply.status(error.statusCode).send({ error: sanitizeClientError(error, message) });
+  }
   request.log.error(error);
   let cause: any = error;
   while (cause?.cause) cause = cause.cause;
