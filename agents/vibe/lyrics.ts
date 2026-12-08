@@ -1,12 +1,12 @@
-export type LyricTagCategory = 'structure' | 'intensity' | 'solo' | 'vocal';
+export type Kind = 'structure' | 'intensity' | 'solo' | 'vocal';
 
-export interface LyricTagDefinition {
-  token: string;
-  category: LyricTagCategory;
-  description: string;
+export interface Cue {
+  readonly token: string;
+  readonly category: Kind;
+  readonly description: string;
 }
 
-export const LYRICS_CANVAS_TAGS: Record<LyricTagCategory, LyricTagDefinition[]> = {
+export const LYRICS_CANVAS_TAGS: Record<Kind, Cue[]> = {
   structure: [
     { token: '[Intro]', category: 'structure', description: 'Opening atmosphere, light instrumentation or minimal vocals.' },
     { token: '[Verse]', category: 'structure', description: 'Storytelling section with narrative progression.' },
@@ -38,24 +38,33 @@ export const LYRICS_CANVAS_TAGS: Record<LyricTagCategory, LyricTagDefinition[]> 
   ],
 };
 
-export const LYRICS_SYSTEM_PROMPT = `You're a creative songwriter. Create song lyrics based on the user prompt.
-Formatting rules:
-- Place bracketed structural, intensity, solo, and vocal delivery tags on header lines above each stanza (e.g. [Verse 1]\n[whispered], [Chorus]\n[building energy], or combined with a hyphen like [Chorus - anthemic], [Bridge - whispered]). Keep tags concise (1-2 tags per stanza, never cram 4+ adjectives into one tag so tags are never sung as words).
-- Keep tags consistent with the song's style/caption (instruments, mood, vocal style) and put a blank line between every section.
-- NEVER write non-sung sound effects, ambient noises, or visual stage directions in brackets or parentheses (no "[rain falls]", no "[steam hiss]", no "(footsteps)").
-- Use parentheses () ONLY for actual sung backing vocals, harmonies, or echoes (e.g. "We rise tonight (tonight)"). Use UPPERCASE selectively for shouted or high-intensity vocal emphasis.
-- Keep sung lines rhythmic (~6-10 syllables per line), matched to the target duration and BPM so vocals are cleanly articulated and never rushed or cut off.
-- Output ONLY the formatted lyrics with no commentary. Be poetic, rhythmic, and concise. "Show, don't tell"`;
-
-/**
- * Compact, token-efficient summary of the Lyrics Canvas tag library for on-demand agent context.
- */
 export function getLyricsLibraryContext(): string {
   return [
-    'Lyrics Canvas Tag Library — place concise tags in [Square Brackets] on header lines above each stanza (e.g. `[Verse 1]\\n[whispered]`, `[Chorus] [building energy]`, or `[Chorus - anthemic]`; keep to 1-2 concise tags per stanza). Never write non-sung sound-effect stage directions; reserve parentheses () strictly for sung backing vocals and echoes:',
+    'Stacked Section & Delivery Tags — put 2-3 separate [Bracket] tags on consecutive header lines above every sung section, and emit stacked [Bracket] header lines + a blank line for every instrumental/solo section (NEVER use hyphenated combined tags like [Chorus - anthemic]):',
     `- Structure: ${LYRICS_CANVAS_TAGS.structure.map((t) => t.token).join(', ')}`,
     `- Intensity: ${LYRICS_CANVAS_TAGS.intensity.map((t) => t.token).join(', ')}`,
     `- Solo / Instrumental: ${LYRICS_CANVAS_TAGS.solo.map((t) => t.token).join(', ')}`,
-    `- Vocal Style: ${LYRICS_CANVAS_TAGS.vocal.map((t) => t.token).join(', ')}`,
+    `- Vocal Style: ${LYRICS_CANVAS_TAGS.vocal.map((t) => t.token).join(', ')} (plus concise 1-3 word delivery cues aligned to Vocal Direction & genre, e.g. [layered harmonies], [powerful belting], [falsetto], [intimate vocal], [laid-back flow], [call and response], [stripped back], [anthemic], [spoken word], [half-time])`,
   ].join('\n');
 }
+
+export const LYRICS_SYSTEM_PROMPT = [
+  'You are a master lyricist writing original, singable song lyrics.',
+  '',
+  'SONGWRITING CONSTITUTION:',
+  '1. Concrete Sensory Grounding & Arrangement Separation: Anchor every stanza in physical objects, places, gestures, weather, or spoken lines instead of abstract emotion labels. NEVER sing, quote, or describe instruments, drum hits, synth patches, mix cues, tempo numbers, or arrangement directions (e.g., never write "kick and bass", "filtered guitar chops", "sub-bass pulse", "bright piano stabs") from the musical style brief—the style brief is strictly silent production context for phrasing only.',
+  '2. Originality & Everyday Truth: Draw fresh imagery from lived human experience—real rooms, weather, seasons, streets, hands, work, food, memory, and spoken dialogue—matching the song\'s exact world instead of generic futuristic, abstract, or worn-out pop tropes.',
+  '3. Prosody & Stress: Place stressed content syllables on strong beats (1 & 3 in 4/4, 1 & 4 in 6/8, 1 in 3/4). Never end sustained lines on weak function words (the, of, to, and, in). Follow the exact section line counts and syllable ranges in the brief so vocals never rush or clip.',
+  '4. Open-Vowel Peaks: Favor open singable vowels (ah, oh, ay, eye) on Chorus hooks and held climaxes; avoid dense consonant clusters.',
+  '5. Verse-vs-Chorus Contrast: Verses deliver specific narrative detail, tighter cadence, and V1->V2 progression; Chorus opens into wider sustain around the central hook.',
+  '6. Image-to-Metaphor: Step INSIDE the moment before or after visual anchors as a living voice—never narrate what an image "shows".',
+  '7. Hum-to-Prosody: Translate the clip\'s melodic rise, tempo, and mood into one grounded everyday human story, keeping all musical measurements strictly silent.',
+  '',
+  'FORMAT:',
+  '- Include EVERY scheduled section in [STRUCTURAL BUDGET]—including [Intro], mid-song breaks/solos ([Breakdown], [Drum Break], [Guitar Solo], [Piano Interlude], [Build], [Drop], [Instrumental]), and [Outro] / [End]. For instrumental/solo blocks, emit their stacked [Tag] header lines (e.g. `[Intro]\\n[Instrumental]`) followed by one blank line; NEVER omit them and NEVER repeat the exact same [Tag] twice on the same section header (e.g. never `[Instrumental]\\n[Instrumental]`).',
+  '- Give EVERY sung section 2-3 stacked [Bracket] tags on consecutive header lines: Line 1 = Structure tag (`[Verse 1]`, `[Pre-Chorus]`, `[Chorus]`, `[Bridge]`, `[Outro]`); Lines 2-3 = complementary Intensity (`[Build]`, `[Drop]`, `[Breakdown]`, `[Silence]`) and/or Vocal Delivery tags (`[whispered]`, `[raspy vocal]`, `[building energy]`, or 1-3 word cues matching Vocal Direction & genre like `[layered harmonies]`, `[powerful belting]`, `[falsetto]`, `[intimate vocal]`, `[laid-back flow]`, `[call and response]`, `[stripped back]`, `[anthemic]`, `[spoken word]`, `[half-time]`).',
+  '- NEVER write hyphenated combined tags like `[Chorus - anthemic]` and NEVER leave bare single-tag `[Chorus]` or `[Bridge]` headers. ALWAYS stack separate `[Tag]` lines (e.g. `[Chorus]\\n[building energy]\\n[layered harmonies]`), evolve tags dynamically across the song arc, and separate every section with one blank line.',
+  '- Weave idiomatic `(sung backing vocals / echoes / ad-libs)` into hooks and choruses where natural, and use UPPERCASE sparingly for belted peaks. NEVER write non-sung sound effects or stage directions in brackets or parentheses. Output ONLY the formatted lyrics.',
+  '',
+  getLyricsLibraryContext(),
+].join('\n');

@@ -1,7 +1,6 @@
-import { GENRE_TAGS_LIBRARY, MOOD_TAGS_LIBRARY } from './styles.js';
-
-const GENRE_PILLAR_IDS = GENRE_TAGS_LIBRARY.map((c) => c.id);
-const MOOD_PILLAR_IDS = MOOD_TAGS_LIBRARY.map((c) => c.id);
+import { CRAFT_IDS } from './craft.js';
+import { GENRE_IDS } from './genres.js';
+import { PARAMETERS_LIBRARY } from './parameters.js';
 
 export const BRIEF_TOOLS = [
   {
@@ -12,9 +11,13 @@ export const BRIEF_TOOLS = [
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string', description: 'Evocative, concise song title (2-5 words).' },
+          title: {
+            type: 'string',
+            description: 'Evocative, concise song title (2-5 words). Avoid clichés.',
+          },
         },
         required: ['title'],
+        additionalProperties: false,
       },
     },
   },
@@ -22,16 +25,19 @@ export const BRIEF_TOOLS = [
     type: 'function',
     function: {
       name: 'set_prompt',
-      description: 'Populate the Studio musical prompt describing genre, rhythm, arrangement, instruments, and production vibe.',
+      description:
+        'Populate the concise musical arrangement prompt describing instrumentation, groove, dynamics, and sonic texture.',
       parameters: {
         type: 'object',
         properties: {
           prompt: {
             type: 'string',
-            description: 'Rich sonic production prompt for AceStep (max 350 chars). Describe style, groove, instruments, and atmosphere.',
+            description:
+              'Dense, non-redundant sonic and instrumentation texture in 130-190 characters (max 250 chars), written as 1-2 complete, self-contained musical phrases describing specific instruments, groove feel, and arrangement arc without repeating genre, mood, or vocal tag names.',
           },
         },
         required: ['prompt'],
+        additionalProperties: false,
       },
     },
   },
@@ -39,20 +45,23 @@ export const BRIEF_TOOLS = [
     type: 'function',
     function: {
       name: 'set_vocal_config',
-      description: 'Configure whether the song is instrumental and its vocal language.',
+      description: 'Configure whether the track is instrumental and its vocal language.',
       parameters: {
         type: 'object',
         properties: {
           instrumental: {
             type: 'boolean',
-            description: 'true ONLY if the user explicitly asked for an instrumental/beat with no vocals; false otherwise.',
+            description:
+              'true ONLY if the user explicitly asked for an instrumental/beat with no vocals; false otherwise.',
           },
           vocalLanguage: {
             type: 'string',
-            description: '2-letter ISO language code. Default to "en" (or the language the user wrote the prompt in) unless the user explicitly asks for lyrics in another language.',
+            description:
+              'Authoritative ISO language code (e.g. "en", "es", "ja", "ko", "yue", "zh"). Match the language of the user input unless another language is requested.',
           },
         },
         required: ['instrumental', 'vocalLanguage'],
+        additionalProperties: false,
       },
     },
   },
@@ -60,120 +69,107 @@ export const BRIEF_TOOLS = [
     type: 'function',
     function: {
       name: 'set_global_parameters',
-      description: 'Populate the global musical parameters (BPM, time signature, key & scale, and duration in seconds).',
+      description:
+        'Populate global musical parameters (BPM, time signature, key & scale, and duration in seconds) using the genre BPM/meter priors unless measured audio overrides.',
       parameters: {
         type: 'object',
         properties: {
-          bpm: { type: 'integer', description: 'Tempo in BPM (40-220).' },
+          bpm: {
+            type: 'integer',
+            minimum: PARAMETERS_LIBRARY.bpm.min,
+            maximum: PARAMETERS_LIBRARY.bpm.max,
+            description: `Tempo in BPM (${PARAMETERS_LIBRARY.bpm.min}-${PARAMETERS_LIBRARY.bpm.max}).`,
+          },
           timeSignature: {
             type: 'string',
             enum: ['2', '3', '4', '6'],
-            description: 'Meter numerator: "4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), or "2" (2/4 March).',
+            description:
+              'Meter numerator: "4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), or "2" (2/4 March).',
           },
-          keyScale: { type: 'string', description: 'Musical key and scale, e.g. "A minor", "C major", "F# minor".' },
-          audioDuration: { type: 'integer', description: 'Song duration in seconds (e.g. 90, 120, 180).' },
+          keyScale: {
+            type: 'string',
+            description: 'Musical key and scale, e.g. "A minor", "C major", "F# minor".',
+          },
+          audioDuration: {
+            type: 'integer',
+            minimum: PARAMETERS_LIBRARY.audioDuration.min,
+            maximum: PARAMETERS_LIBRARY.audioDuration.max,
+            description: `Song duration in seconds (${PARAMETERS_LIBRARY.audioDuration.min}-${PARAMETERS_LIBRARY.audioDuration.max}, step 5; e.g. 90, 120, 150, 180).`,
+          },
         },
         required: ['bpm', 'timeSignature', 'keyScale', 'audioDuration'],
+        additionalProperties: false,
       },
     },
   },
   {
     type: 'function',
     function: {
-      name: 'open_style_pillars',
-      description: 'Select 1 to 3 Genre pillar IDs and 1 to 3 Mood pillar IDs from the Tier-1 index to progressively disclose their full tag libraries.',
+      name: 'set_creative_blueprint',
+      description:
+        'Select the exact Genre and Craft profiles and lock the concrete thematic/hook blueprint for songwriting and tagging.',
       parameters: {
         type: 'object',
         properties: {
-          genrePillars: {
-            type: 'array',
-            items: { type: 'string', enum: GENRE_PILLAR_IDS },
-            description: '1 to 3 Genre pillar IDs from the Tier-1 index.',
+          genre: {
+            type: 'string',
+            enum: [...GENRE_IDS],
+            description: 'Primary Genre profile ID owning rhythm, tempo pocket, and section timeline.',
           },
-          moodPillars: {
+          blend: {
+            type: 'string',
+            enum: [...GENRE_IDS],
+            description: 'Optional secondary Genre profile ID for genre fusions.',
+          },
+          craft: {
+            type: 'string',
+            enum: [...CRAFT_IDS],
+            description: 'Orthogonal Creative Writing Craft voice ID.',
+          },
+          vocalProfile: {
+            type: 'string',
+            description:
+              'Concise vocal timbre and delivery direction (e.g. "warm breathy alto, close-mic phrasing"); use "instrumental" when instrumental=true.',
+          },
+          storySeed: {
+            type: 'string',
+            description:
+              'One concrete human premise and POV grounded in a real moment (mandatory for hum-only or image-only inputs; zero acoustic or production jargon).',
+          },
+          sensoryAnchors: {
             type: 'array',
-            items: { type: 'string', enum: MOOD_PILLAR_IDS },
-            description: '1 to 3 Mood pillar IDs from the Tier-1 index.',
+            minItems: 3,
+            maxItems: 3,
+            items: { type: 'string' },
+            description:
+              'Exactly 3 concrete physical objects, places, lighting textures, or gestures to ground the lyrics.',
+          },
+          hookLine: {
+            type: 'string',
+            description:
+              'One punchy, open-vowel central chorus hook line (3-7 words) contrasting with verse cadence.',
+          },
+          inputKind: {
+            type: 'string',
+            enum: ['lyrics', 'hum', 'speech_brief'],
+            description:
+              'Optional classification when audio input was attached: sung/spoken lyrics, non-lexical hum, or spoken creative brief.',
           },
         },
-        required: ['genrePillars', 'moodPillars'],
+        required: ['genre', 'craft', 'vocalProfile', 'storySeed', 'sensoryAnchors', 'hookLine'],
+        additionalProperties: false,
       },
     },
   },
 ];
 
-export const GENRE_MOOD_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'read_style_pillar',
-      description: 'Disclose the full tag library of an additional Genre or Mood pillar from the Tier-1 index if needed.',
-      parameters: {
-        type: 'object',
-        properties: {
-          dimension: { type: 'string', enum: ['genre', 'mood'] },
-          pillarId: { type: 'string', enum: [...GENRE_PILLAR_IDS, ...MOOD_PILLAR_IDS] },
-        },
-        required: ['dimension', 'pillarId'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_genre_and_mood',
-      description: 'Populate Genres & Sub-Genres (1-3 exact tags) and Mood & Atmosphere (1-3 exact tags) from the disclosed full tag libraries.',
-      parameters: {
-        type: 'object',
-        properties: {
-          genres: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '1 to 3 exact Genre / Sub-Genre tags from the disclosed GENRES pillars.',
-          },
-          mood: {
-            type: 'array',
-            items: { type: 'string' },
-            description: '1 to 3 exact Mood & Atmosphere tags from the disclosed MOOD pillars.',
-          },
-        },
-        required: ['genres', 'mood'],
-      },
-    },
-  },
-];
-
-export const PRODUCTION_VOCAL_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'set_production_and_vocal',
-      description: 'Populate segmented Production & Sound tags (at most 1 per section: Timbre, Production, Mix, Era) and, when non-instrumental, segmented Vocal Characteristics (at most 1 per section: Type, Register, Timbre, Delivery).',
-      parameters: {
-        type: 'object',
-        properties: {
-          production: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'Up to 4 Production & Sound tags (at most 1 per section: Timbre, Production, Mix, Era).',
-          },
-          vocal: {
-            type: 'array',
-            items: { type: 'string' },
-            description: 'When non-instrumental, up to 4 Vocal Characteristics tags (at most 1 per section: Type, Register, Timbre, Delivery).',
-          },
-        },
-        required: ['production'],
-      },
-    },
-  },
-];
-
-export function parseToolArgs(raw: string): Record<string, any> {
+export function parseToolArgs(raw: string): Record<string, unknown> {
   if (!raw) return {};
   try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
