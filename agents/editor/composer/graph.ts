@@ -16,7 +16,7 @@ export type StrudelLayerType = 'drums' | 'bass' | 'chords' | 'arp';
 export type ReferenceRoleEdge = 'drums' | 'bass' | 'vocals' | 'keys' | 'master';
 export type SectionEnergyNode = 'intro' | 'verse' | 'build' | 'drop' | 'breakdown';
 
-export interface SongStrudelMetadata {
+export interface SongMetadata {
   stylePrompt?: string;
   tags?: string[];
   bpm?: number;
@@ -103,7 +103,7 @@ const SECTION_ENERGY_EDGES: Record<SectionEnergyNode, string> = {
  */
 export function resolveComposerGraph(
   params: ComposeStrudelParams,
-  songMeta: SongStrudelMetadata = {}
+  songMeta: SongMetadata = {}
 ): ComposerGraphResolution {
   const bpm = params.bpm ?? songMeta.bpm ?? 120;
   const keyScale = params.keyScale || songMeta.keyScale || 'C minor';
@@ -214,19 +214,18 @@ export function resolveComposerGraph(
 
   const trackSummary = params.tracks?.length
     ? params.tracks
-        .map((t) => {
-          const flags = [t.solo ? 'SOLO' : '', t.muted ? 'MUTE' : ''].filter(Boolean).join(',');
-          return `${t.name}(${t.type}${flags ? `:${flags}` : ''})`;
-        })
-        .join(', ')
+      .map((t) => {
+        const flags = [t.solo ? 'SOLO' : '', t.muted ? 'MUTE' : ''].filter(Boolean).join(',');
+        return `${t.name}(${t.type}${flags ? `:${flags}` : ''})`;
+      })
+      .join(', ')
     : '';
 
   const userLines = [
     `USER REQUEST: ${prompt}`,
-    `REFERENCE TRACK: ${refTrack} | ACTIVE SECTION: [${activeSection}] | WINDOW: ${
-      params.selection
-        ? `${params.selection.start.toFixed(2)}s-${params.selection.end.toFixed(2)}s`
-        : `${(params.playhead ?? 0).toFixed(2)}s`
+    `REFERENCE TRACK: ${refTrack} | ACTIVE SECTION: [${activeSection}] | WINDOW: ${params.selection
+      ? `${params.selection.start.toFixed(2)}s-${params.selection.end.toFixed(2)}s`
+      : `${(params.playhead ?? 0).toFixed(2)}s`
     }`,
     stylePrompt ? `SONG STYLE: ${stylePrompt}` : '',
     tags.length ? `TAGS: ${tags.join(', ')}` : '',
@@ -269,7 +268,7 @@ export function resolveComposerGraph(
  */
 export function buildStrudelComposerMessages(
   params: ComposeStrudelParams,
-  songMeta: SongStrudelMetadata = {}
+  songMeta: SongMetadata = {}
 ): Array<{ role: 'system' | 'user'; content: string }> {
   return resolveComposerGraph(params, songMeta).messages;
 }
