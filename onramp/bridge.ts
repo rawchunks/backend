@@ -1998,3 +1998,60 @@ export class Bridge {
     }
   }
 }
+
+export function startOnrampRecovery(
+  app: FastifyInstance,
+  storeInstance: Store,
+  bridgeInstance?: Bridge,
+): () => void {
+  const bridge =
+    bridgeInstance ??
+    new Bridge({
+      mode: storeInstance.mode,
+      store: storeInstance,
+      logger: {
+        warn: (obj, msg) => app.log.warn(obj, msg),
+        error: (obj, msg) => app.log.error(obj, msg),
+      },
+    });
+
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await bridge.runRecoveryTick();
+    } catch (error) {
+      app.log.error(
+        { error: error instanceof Error ? error.message : String(error) },
+        'Onramp recovery loop unavailable',
+      );
+    } finally {
+      running = false;
+    }
+  };
+
+  const timer = setInterval(() => {
+    void tick();
+  }, 30_000);
+  timer.unref();
+  return () => {
+    clearInterval(timer);
+  };
+}
+
+export function resolveOwnerAddresses(owner: string, addresses: readonly string[]): string[] {
+  const unique = new Set<string>();
+  const addNormalized = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    try {
+      unique.add(parseAddress(trimmed).value);
+    } catch (_error) {
+      unique.add(trimmed);
+    }
+  };
+  addNormalized(owner);
+  for (const addr of addresses) addNormalized(addr);
+  return [...unique];
+}
