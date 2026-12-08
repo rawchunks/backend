@@ -1395,3 +1395,658 @@ function parseTransactionLimits(raw: unknown): Limits | null {
   }
   return Object.keys(out).length > 0 ? out : null;
 }
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export class Client {
+  private readonly fetchFn: typeof fetch;
+  private readonly nowFn: () => number;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private readonly logger: Logger;
+
+  constructor(private readonly mode: Mode, options: Options = {}) {
+    this.fetchFn = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.nowFn = options.now ?? (() => Date.now());
+    this.sleepFn = options.sleep ?? defaultSleep;
+    this.logger = options.logger ?? {
+      warn: (obj, msg) => console.warn('[onramp/stripe]', msg ?? '', obj),
+      error: (obj, msg) => console.error('[onramp/stripe]', msg ?? '', obj),
+    };
+  }
+
+  config(): Config {
+    return resolveStripeConfig(this.mode);
+  }
+
+  private retryDelayMs(attempt: number): number {
+    const jitter = Math.floor(Math.random() * RETRY_JITTER_MS);
+    return RETRY_BASE_MS * (2 ** attempt) + jitter;
+  }
+
+  private canRetryResponse(url: string, method: string, hasIdempotencyKey: boolean, status: number, headers: Headers): boolean {
+    const shouldRetry = headers.get('stripe-should-retry')?.trim().toLowerCase();
+    if (shouldRetry === 'false') return false;
+    const isStripeApi = url.startsWith(STRIPE_API_BASE);
+    const idempotent = method === 'GET' || method === 'DELETE' || hasIdempotencyKey;
+    if (shouldRetry === 'true') return idempotent;
+    if (status === 409 && isStripeApi) return idempotent;
+    if (status === 429) return idempotent;
+    if (status >= 500 && status < 600) return idempotent;
+    return false;
+  }
+
+  private logFailureResponse(url: string, status: number, headers: Headers, body: unknown): void {
+    let pathname = '';
+    try {
+      pathname = new URL(url).pathname;
+    } catch (_error) {
+      pathname = 'unknown';
+    }
+    const requestId = headers.get('request-id') ?? undefined;
+    const rateLimitedReason = headers.get('stripe-rate-limited-reason') ?? undefined;
+    const code = extractStripeErrorCode(body);
+    this.logger.warn(
+      {
+        status,
+        path: pathname,
+        ...(requestId ? { requestId } : {}),
+        ...(code ? { code } : {}),
+        ...(rateLimitedReason ? { rateLimitedReason } : {}),
+      },
+      'Upstream card provider returned non-2xx status',
+    );
+  }
+
+  private async requestJson(url: string, init: RequestInit): Promise<Reply> {
+    const method = (init.method ?? 'GET').toUpperCase();
+    const headerBag = new Headers(init.headers);
+    const hasIdempotencyKey = Boolean(headerBag.get('idempotency-key'));
+    const canRetryNetwork = method === 'GET' || hasIdempotencyKey;
+
+    for (let attempt = 0; attempt <= MAX_HTTP_RETRIES; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.fetchFn(url, {
+          ...init,
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        });
+      } catch (_error) {
+        if (canRetryNetwork && attempt < MAX_HTTP_RETRIES) {
+          await this.sleepFn(this.retryDelayMs(attempt));
+          continue;
+        }
+        throw new Failure('Card checkout is temporarily unavailable. Please try again shortly.', 503, 'onramp_unavailable', true);
+      }
+
+      const rawText = await response.text();
+      let body: unknown = {};
+      if (rawText.trim().length > 0) {
+        try {
+          body = JSON.parse(rawText) as unknown;
+        } catch (_error) {
+          if (!response.ok) {
+            this.logFailureResponse(url, response.status, response.headers, null);
+            if (attempt < MAX_HTTP_RETRIES && this.canRetryResponse(url, method, hasIdempotencyKey, response.status, response.headers)) {
+              await this.sleepFn(this.retryDelayMs(attempt));
+              continue;
+            }
+            throw mapStripeError(response.status, null);
+          }
+          throw new Failure('Invalid payment provider response.', 502, 'invalid_response', true);
+        }
+      }
+
+      if (!response.ok) {
+        if (attempt < MAX_HTTP_RETRIES && this.canRetryResponse(url, method, hasIdempotencyKey, response.status, response.headers)) {
+          await this.sleepFn(this.retryDelayMs(attempt));
+          continue;
+        }
+        this.logFailureResponse(url, response.status, response.headers, body);
+      }
+
+      return { status: response.status, body, headers: response.headers };
+    }
+
+    throw new Failure('Card checkout is temporarily unavailable. Please try again shortly.', 503, 'onramp_unavailable', true);
+  }
+
+  private apiHeaders(cfg: Config, accessToken?: string, idempotencyKey?: string): Record<string, string> {
+    return {
+      Authorization: `Bearer ${cfg.secretKey}`,
+      'Stripe-Version': STRIPE_API_VERSION,
+      ...(accessToken ? { 'Stripe-OAuth-Token': accessToken } : {}),
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    };
+  }
+
+  async createLinkIntent(email: string): Promise<Intent> {
+    const cfg = this.config();
+    const { status, body } = await this.requestJson(`${LINK_AUTH_BASE}/v1/link_auth_intent`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.secretKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        email,
+        oauth_client_id: cfg.clientId,
+        oauth_scopes: LINK_OAUTH_SCOPES,
+      }),
+    });
+
+    if (status === 404) {
+      return { exists: false };
+    }
+    if (status === 409) {
+      throw new Failure('Please sign in again to reconnect your card checkout account.', 409, 'reconsent_required', false);
+    }
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    if (!isRecord(body) || typeof body.id !== 'string' || body.id.trim().length === 0) {
+      throw new Failure('Invalid authentication intent response.', 502, 'invalid_response', true);
+    }
+    return {
+      exists: true,
+      authIntentId: body.id.trim(),
+      ...(typeof body.expires_at === 'number' && Number.isFinite(body.expires_at) ? { expiresAt: body.expires_at } : {}),
+    };
+  }
+
+  async exchangeLinkTokens(authIntentId: string): Promise<Tokens> {
+    const cfg = this.config();
+    const { status, body } = await this.requestJson(
+      `${LINK_AUTH_BASE}/v1/link_auth_intent/${encodeURIComponent(authIntentId)}/tokens`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.secretKey}`,
+        },
+      },
+    );
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    return this.parseTokens(body);
+  }
+
+  async refreshLinkTokens(refreshToken: string): Promise<Tokens> {
+    const cfg = this.config();
+    const params = new URLSearchParams();
+    params.set('grant_type', 'refresh_token');
+    params.set('refresh_token', refreshToken);
+    params.set('client_id', cfg.clientId);
+    params.set('client_secret', cfg.clientSecret);
+    params.set('scope', LINK_OAUTH_SCOPES);
+
+    const { status, body } = await this.requestJson(`${LINK_AUTH_BASE}/auth/token`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.secretKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    });
+    if (status === 400 || status === 401 || status === 403) {
+      throw new Failure('Your card checkout sign-in expired. Please sign in again.', 401, 'auth_required', false);
+    }
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    return this.parseTokens(body);
+  }
+
+  private parseTokens(body: unknown): Tokens {
+    if (!isRecord(body)) {
+      throw new Failure('Invalid authentication token response.', 502, 'invalid_response', true);
+    }
+    const accessToken = typeof body.access_token === 'string' ? body.access_token.trim() : '';
+    const expiresIn =
+      typeof body.expires_in === 'number' && Number.isFinite(body.expires_in) && body.expires_in > 0
+        ? Math.floor(body.expires_in)
+        : 0;
+    if (!accessToken || expiresIn <= 0) {
+      throw new Failure('Invalid authentication token response.', 502, 'invalid_response', true);
+    }
+
+    const refreshObj = isRecord(body.refresh) ? body.refresh : null;
+    const refreshToken =
+      refreshObj && typeof refreshObj.refresh_token === 'string' && refreshObj.refresh_token.trim().length > 0
+        ? refreshObj.refresh_token.trim()
+        : typeof body.refresh_token === 'string' && body.refresh_token.trim().length > 0
+          ? body.refresh_token.trim()
+          : undefined;
+    const refreshExpiresIn =
+      refreshObj && typeof refreshObj.expires_in === 'number' && Number.isFinite(refreshObj.expires_in) && refreshObj.expires_in > 0
+        ? Math.floor(refreshObj.expires_in)
+        : undefined;
+
+    return {
+      accessToken,
+      expiresIn,
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(refreshExpiresIn ? { refreshExpiresIn } : {}),
+      ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+    };
+  }
+
+  async getCustomer(customerId: string, accessToken: string): Promise<Customer> {
+    const cfg = this.config();
+    const headers = this.apiHeaders(cfg, accessToken);
+    const encoded = encodeURIComponent(customerId);
+    const [profileRes, walletsRes, tokensRes] = await Promise.all([
+      this.requestJson(`${STRIPE_API_BASE}/v1/crypto/customers/${encoded}`, { method: 'GET', headers }),
+      this.requestJson(`${STRIPE_API_BASE}/v1/crypto/customers/${encoded}/crypto_consumer_wallets?limit=100`, {
+        method: 'GET',
+        headers,
+      }),
+      this.requestJson(`${STRIPE_API_BASE}/v1/crypto/customers/${encoded}/payment_tokens?limit=100`, {
+        method: 'GET',
+        headers,
+      }),
+    ]);
+
+    if (profileRes.status < 200 || profileRes.status >= 300) {
+      throw mapStripeError(profileRes.status, profileRes.body);
+    }
+    if (walletsRes.status < 200 || walletsRes.status >= 300) {
+      throw mapStripeError(walletsRes.status, walletsRes.body);
+    }
+    if (tokensRes.status < 200 || tokensRes.status >= 300) {
+      throw mapStripeError(tokensRes.status, tokensRes.body);
+    }
+
+    const projected = projectTiers(profileRes.body);
+    const wallets = parseWalletList(walletsRes.body);
+    const paymentTokens = parsePaymentTokenList(tokensRes.body);
+
+    return {
+      id: customerId,
+      kycRegion: projected.kycRegion,
+      kycTiers: projected.kycTiers,
+      l2FallbackEligible: projected.l2FallbackEligible,
+      providedFields: projected.providedFields,
+      verifications: projected.verifications,
+      wallets,
+      paymentTokens,
+    };
+  }
+
+  async getTransactionLimits(
+    accessToken: string,
+    input: {
+      destinationNetwork?: 'base' | 'solana';
+      walletAddress?: string;
+      customerIpAddress?: string;
+    } = {},
+  ): Promise<Limits | null> {
+    const cfg = this.config();
+    const query = new URLSearchParams();
+    if (input.destinationNetwork) {
+      query.set('destination_network', input.destinationNetwork);
+    }
+    if (input.walletAddress && input.walletAddress.trim().length > 0) {
+      query.set('wallet_address', input.walletAddress.trim());
+    }
+    const publicIp = normalizePublicIp(input.customerIpAddress);
+    if (publicIp) {
+      query.set('customer_ip_address', publicIp);
+    }
+    const qs = query.toString();
+    const url = `${STRIPE_API_BASE}/v1/crypto/onramp_transaction_limits${qs ? `?${qs}` : ''}`;
+
+    let res: Reply;
+    try {
+      res = await this.requestJson(url, {
+        method: 'GET',
+        headers: this.apiHeaders(cfg, accessToken),
+      });
+    } catch (error) {
+      this.logger.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'Transaction limits lookup unavailable',
+      );
+      return null;
+    }
+
+    if (res.status === 401) {
+      throw mapStripeError(res.status, res.body);
+    }
+    if (res.status < 200 || res.status >= 300) {
+      return null;
+    }
+    return parseTransactionLimits(res.body);
+  }
+
+  async deletePaymentToken(customerId: string, paymentTokenId: string, accessToken: string): Promise<void> {
+    const cfg = this.config();
+    const { status, body } = await this.requestJson(
+      `${STRIPE_API_BASE}/v1/crypto/customers/${encodeURIComponent(customerId)}/payment_tokens/${encodeURIComponent(paymentTokenId)}`,
+      {
+        method: 'DELETE',
+        headers: this.apiHeaders(cfg, accessToken),
+      },
+    );
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+  }
+
+  async getQuote(input: {
+    network: string;
+    destinationAmount: string;
+    sourceCurrency?: string;
+  }): Promise<Quote> {
+    const sourceCurrency = (input.sourceCurrency ?? 'usd').trim().toLowerCase();
+    const target = resolveStripeTarget(input.network);
+    if (!target) {
+      return {
+        available: false,
+        network: input.network,
+        asset: '',
+        destinationAmount: input.destinationAmount,
+        sourceCurrency,
+      };
+    }
+
+    const cfg = this.config();
+    const query = new URLSearchParams();
+    query.set('ui_mode', 'headless');
+    query.set('destination_amount', input.destinationAmount);
+    query.set('source_currency', sourceCurrency);
+    query.append('destination_currencies[]', target.currency);
+    query.append('destination_networks[]', target.network);
+
+    const { status, body } = await this.requestJson(
+      `${STRIPE_API_BASE}/v1/crypto/onramp_quotes?${query.toString()}`,
+      {
+        method: 'GET',
+        headers: this.apiHeaders(cfg),
+      },
+    );
+
+    if (status === 400 && extractStripeErrorCode(body) === 'crypto_onramp_quote_invalid_destination_currencies_and_networks') {
+      return {
+        available: false,
+        network: input.network,
+        asset: target.currency.toUpperCase(),
+        destinationAmount: input.destinationAmount,
+        sourceCurrency,
+      };
+    }
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    if (!isRecord(body) || !isRecord(body.destination_network_quotes)) {
+      throw new Failure('Invalid price quote response.', 502, 'invalid_quote', true);
+    }
+
+    let matched: Record<string, unknown> | null = null;
+    for (const bucket of Object.values(body.destination_network_quotes)) {
+      if (!Array.isArray(bucket)) continue;
+      for (const item of bucket) {
+        if (!isRecord(item)) continue;
+        if (item.destination_network === target.network && item.destination_currency === target.currency) {
+          matched = item;
+          break;
+        }
+      }
+      if (matched) break;
+    }
+
+    if (!matched) {
+      return {
+        available: false,
+        network: input.network,
+        asset: target.currency.toUpperCase(),
+        destinationAmount: input.destinationAmount,
+        sourceCurrency,
+      };
+    }
+
+    const destAmt = matched.destination_amount;
+    const totalAmt = matched.source_total_amount;
+    const feesObj = isRecord(matched.fees) ? matched.fees : null;
+    const rawNetFee = feesObj
+      ? (feesObj.network_fee_monetary !== undefined ? feesObj.network_fee_monetary : feesObj.network_fee_amount)
+      : undefined;
+    const rawTxFee = feesObj
+      ? (feesObj.transaction_fee_monetary !== undefined ? feesObj.transaction_fee_monetary : feesObj.transaction_fee_amount)
+      : undefined;
+    const rawSourceAmt = matched.source_amount !== undefined ? matched.source_amount : body.source_amount;
+
+    if (
+      !isDecimalValue(destAmt, 18) ||
+      !isDecimalValue(totalAmt, 8) ||
+      !isDecimalValue(rawSourceAmt, 8) ||
+      !isDecimalValue(rawNetFee, 8) ||
+      !isDecimalValue(rawTxFee, 8)
+    ) {
+      throw new Failure('Invalid price quote response.', 502, 'invalid_quote', true);
+    }
+
+    const expiresAt =
+      typeof matched.quote_expiration === 'number' && Number.isFinite(matched.quote_expiration)
+        ? matched.quote_expiration
+        : undefined;
+
+    return {
+      available: true,
+      network: input.network,
+      asset: target.currency.toUpperCase(),
+      destinationAmount: destAmt,
+      sourceCurrency,
+      sourceAmount: rawSourceAmt,
+      sourceTotalAmount: totalAmt,
+      networkFee: rawNetFee,
+      transactionFee: rawTxFee,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+    };
+  }
+
+  async createSession(input: Create): Promise<Session> {
+    const target = resolveStripeTarget(input.network);
+    if (!target) {
+      throw new Failure('Card checkout is unavailable for this option.', 400, 'unsupported_network', false);
+    }
+    const cfg = this.config();
+    const params = new URLSearchParams();
+    params.set('ui_mode', 'headless');
+    params.set('crypto_customer_id', input.customerId);
+    params.set('payment_token', input.paymentToken);
+    params.set('wallet_address', input.walletAddress);
+    params.set('destination_amount', input.destinationAmount);
+    params.set('source_currency', (input.sourceCurrency ?? 'usd').trim().toLowerCase());
+    params.set('destination_currency', target.currency);
+    params.append('destination_currencies[]', target.currency);
+    params.set('destination_network', target.network);
+    params.append('destination_networks[]', target.network);
+    params.set('settlement_speed', 'instant');
+    const publicIp = normalizePublicIp(input.customerIpAddress);
+    if (publicIp) {
+      params.set('customer_ip_address', publicIp);
+    }
+    if (input.metadata) {
+      for (const [key, val] of Object.entries(input.metadata)) {
+        params.set(`metadata[${key}]`, val);
+      }
+    }
+
+    const idempotencyKey = input.idempotencyKey?.trim() || `onramp-create:${randomUUID()}`;
+    const { status, body } = await this.requestJson(`${STRIPE_API_BASE}/v1/crypto/onramp_sessions`, {
+      method: 'POST',
+      headers: {
+        ...this.apiHeaders(cfg, input.accessToken, idempotencyKey),
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    });
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    return parseSession(body, { requireTransactionDetails: true });
+  }
+
+  async refreshQuote(sessionId: string, accessToken: string, idempotencyKey?: string): Promise<Session> {
+    const cfg = this.config();
+    const key = idempotencyKey?.trim() || `onramp-quote:${sessionId}:${randomUUID()}`;
+    const { status, body } = await this.requestJson(
+      `${STRIPE_API_BASE}/v1/crypto/onramp_sessions/${encodeURIComponent(sessionId)}/quote`,
+      {
+        method: 'POST',
+        headers: this.apiHeaders(cfg, accessToken, key),
+      },
+    );
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    return parseSession(body, { requireTransactionDetails: true });
+  }
+
+  async checkoutSession(
+    sessionId: string,
+    accessToken: string,
+    mandate?: Mandate,
+    idempotencyKey?: string,
+  ): Promise<Session> {
+    const cfg = this.config();
+    const key = idempotencyKey?.trim() || `onramp-checkout:${sessionId}:${randomUUID()}`;
+    const headers: Record<string, string> = this.apiHeaders(cfg, accessToken, key);
+    let bodyPayload: string | undefined;
+    if (mandate) {
+      const params = new URLSearchParams();
+      params.set('mandate_data[customer_acceptance][type]', 'online');
+      params.set('mandate_data[customer_acceptance][accepted_at]', String(mandate.acceptedAt));
+      params.set('mandate_data[customer_acceptance][online][ip_address]', mandate.ipAddress);
+      params.set('mandate_data[customer_acceptance][online][user_agent]', mandate.userAgent);
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+      bodyPayload = params.toString();
+    }
+
+    const { status, body } = await this.requestJson(
+      `${STRIPE_API_BASE}/v1/crypto/onramp_sessions/${encodeURIComponent(sessionId)}/checkout`,
+      {
+        method: 'POST',
+        headers,
+        ...(bodyPayload ? { body: bodyPayload } : {}),
+      },
+    );
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    const parsed = parseSession(body, { requireTransactionDetails: false });
+    if (!parsed.clientSecret) {
+      throw new Failure('Checkout confirmation secret is missing.', 502, 'invalid_session', true);
+    }
+    return parsed;
+  }
+
+  async fetchSession(sessionId: string, accessToken?: string): Promise<Session> {
+    const cfg = this.config();
+    const { status, body } = await this.requestJson(
+      `${STRIPE_API_BASE}/v1/crypto/onramp_sessions/${encodeURIComponent(sessionId)}`,
+      {
+        method: 'GET',
+        headers: this.apiHeaders(cfg, accessToken),
+      },
+    );
+    if (status < 200 || status >= 300) {
+      throw mapStripeError(status, body);
+    }
+    return parseSession(body, { requireTransactionDetails: false });
+  }
+
+  verifyWebhook(rawBody: string, signatureHeader: string | undefined, toleranceSec = WEBHOOK_TOLERANCE_SEC): Webhook {
+    const cfg = this.config();
+    if (typeof rawBody !== 'string' || rawBody.length === 0) {
+      throw new Failure('Event payload must be raw text.', 400, 'invalid_webhook', false);
+    }
+    if (typeof signatureHeader !== 'string' || signatureHeader.trim().length === 0) {
+      throw new Failure('Missing event signature.', 401, 'invalid_signature', false);
+    }
+
+    let timestampRaw: string | null = null;
+    const candidates: string[] = [];
+    for (const segment of signatureHeader.split(',')) {
+      const trimmed = segment.trim();
+      const eqIdx = trimmed.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = trimmed.slice(0, eqIdx).trim();
+      const val = trimmed.slice(eqIdx + 1).trim();
+      if (key === 't') {
+        timestampRaw = val;
+      } else if (key === 'v1' && isHexOfLength(val, 64)) {
+        candidates.push(val.toLowerCase());
+      }
+    }
+
+    if (!timestampRaw || !isUnsignedDigits(timestampRaw) || candidates.length === 0) {
+      throw new Failure('Malformed event signature header.', 401, 'invalid_signature', false);
+    }
+
+    const timestamp = Number.parseInt(timestampRaw, 10);
+    const nowSec = Math.floor(this.nowFn() / 1000);
+    if (!Number.isSafeInteger(timestamp) || Math.abs(nowSec - timestamp) > toleranceSec) {
+      throw new Failure('Event signature timestamp is outside the allowed window.', 401, 'invalid_signature', false);
+    }
+
+    const expectedHex = createHmac('sha256', cfg.webhookSecret)
+      .update(`${timestamp}.${rawBody}`)
+      .digest('hex');
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    let matched = false;
+    for (const candidate of candidates) {
+      const candidateBuf = Buffer.from(candidate, 'hex');
+      if (candidateBuf.length === expectedBuf.length && timingSafeEqual(expectedBuf, candidateBuf)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      throw new Failure('Event signature verification failed.', 401, 'invalid_signature', false);
+    }
+
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch (_error) {
+      throw new Failure('Malformed event payload.', 400, 'invalid_webhook', false);
+    }
+    if (!isRecord(parsedBody)) {
+      throw new Failure('Malformed event payload.', 400, 'invalid_webhook', false);
+    }
+    const eventId = typeof parsedBody.id === 'string' ? parsedBody.id.trim() : '';
+    const eventType = typeof parsedBody.type === 'string' ? parsedBody.type.trim() : '';
+    const created = typeof parsedBody.created === 'number' && Number.isFinite(parsedBody.created) ? parsedBody.created : 0;
+    const livemode = typeof parsedBody.livemode === 'boolean' ? parsedBody.livemode : null;
+    if (!eventId || !eventType || created <= 0 || livemode === null) {
+      throw new Failure('Incomplete event payload.', 400, 'invalid_webhook', false);
+    }
+    if (livemode !== (cfg.mode === 'mainnet')) {
+      throw new Failure('Event environment does not match active mode.', 400, 'mode_mismatch', false);
+    }
+
+    if (eventType !== 'crypto.onramp_session.updated') {
+      return {
+        id: eventId,
+        type: eventType,
+        created,
+        livemode,
+        session: null,
+      };
+    }
+
+    const dataObj = isRecord(parsedBody.data) ? parsedBody.data.object : undefined;
+    const session = parseSession(dataObj, { requireTransactionDetails: false });
+
+    return {
+      id: eventId,
+      type: eventType,
+      created,
+      livemode,
+      session,
+    };
+  }
+}
