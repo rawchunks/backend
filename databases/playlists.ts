@@ -139,7 +139,7 @@ export async function removeSongFromPlaylist(id: string, songId: string): Promis
   return await updatePlaylist(id, { song_ids: current.filter((item) => item !== songId) });
 }
 
-export async function incrementPlaylistPlay(id: string): Promise<Playlist | null> {
+export async function incrementPlaylistPlay(id: string): Promise<{ id: string; plays: number } | null> {
   const [updated] = await songDb
     .update(playlists)
     .set({
@@ -152,10 +152,11 @@ export async function incrementPlaylistPlay(id: string): Promise<Playlist | null
   if (updated) {
     await Promise.all([
       cacheSet(`playlists:id:${id}`, updated, PLAYLIST_CACHE_TTL),
-      cacheDel('playlists:public'),
+      updated.public ? cacheDel('playlists:public') : Promise.resolve(),
     ]);
+    return { id: updated.id, plays: updated.plays };
   }
-  return updated || null;
+  return null;
 }
 
 export async function deletePlaylist(id: string): Promise<boolean> {

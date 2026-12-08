@@ -5,10 +5,12 @@ import { songs, type Song } from './schema/songs.js';
 import { RequestError } from './error.js';
 import { normalizeAddress } from './address.js';
 import { resolveIdentityAddresses } from './users.js';
-import { cacheGet, cacheSet, invalidateAlbumCache } from './cache.js';
+import { cacheGet, cacheMGet, cacheSet, invalidateAlbumCache } from './cache.js';
 import { getActiveNetworkSet, getNetworkMode } from '../broker/chains.js';
 
 const ALBUM_CACHE_TTL = 90;
+const SONG_ALBUMS_L2_TTL = 120;
+const SONG_ALBUMS_L1_TTL_MS = 15_000;
 
 export interface Summary extends Album {
   song_ids: string[];
@@ -97,9 +99,24 @@ export async function getAlbumIdsBySongIds(
   const uniqueIds = Array.from(new Set(songIds.filter(Boolean)));
   if (uniqueIds.length === 0) return result;
 
+  const scope = options?.includePrivateAlbums ? 'all' : 'pub';
+  const keyOf = (songId: string) => `albums:song:${songId}:${scope}`;
+  const cachedMap = await cacheMGet<string[]>(uniqueIds.map(keyOf), SONG_ALBUMS_L1_TTL_MS);
+
+  const missingIds: string[] = [];
+  for (const songId of uniqueIds) {
+    const hit = cachedMap.get(keyOf(songId));
+    if (hit !== undefined) {
+      if (hit.length > 0) result.set(songId, hit);
+    } else {
+      missingIds.push(songId);
+    }
+  }
+  if (missingIds.length === 0) return result;
+
   const whereClause = options?.includePrivateAlbums
-    ? inArray(albumSongs.song_id, uniqueIds)
-    : and(inArray(albumSongs.song_id, uniqueIds), eq(albums.public, true));
+    ? inArray(albumSongs.song_id, missingIds)
+    : and(inArray(albumSongs.song_id, missingIds), eq(albums.public, true));
 
   const rows = await songDb
     .select({
@@ -111,11 +128,22 @@ export async function getAlbumIdsBySongIds(
     .where(whereClause)
     .orderBy(asc(albumSongs.added_at), asc(albumSongs.album_id));
 
+  const fetched = new Map<string, string[]>();
   for (const row of rows) {
-    const list = result.get(row.song_id);
+    const list = fetched.get(row.song_id);
     if (list) list.push(row.album_id);
-    else result.set(row.song_id, [row.album_id]);
+    else fetched.set(row.song_id, [row.album_id]);
   }
+
+  for (const [songId, list] of fetched) {
+    result.set(songId, list);
+  }
+
+  await Promise.all(
+    missingIds.map((songId) =>
+      cacheSet(keyOf(songId), fetched.get(songId) ?? [], SONG_ALBUMS_L2_TTL, SONG_ALBUMS_L1_TTL_MS),
+    ),
+  );
   return result;
 }
 

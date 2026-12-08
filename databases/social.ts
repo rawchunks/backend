@@ -7,8 +7,10 @@ import { resolveIdentityAddresses } from './users.js';
 import { parseAddress, normalizeAddress } from './address.js';
 import { RequestError } from './error.js';
 import { cacheGet, cacheSet, cacheDel, invalidateMarketSongCache } from './cache.js';
+import { valkeyCache } from '../broker/valkey.js';
 
 const PLAY_DEDUP_PREFIX = 'songs:play-dedup:';
+const PLAY_BUFFER_KEY = 'songs:plays:pending';
 const PLAY_DEDUP_TTL = 45;
 const COMMENTS_CACHE_TTL_SEC = 180;
 const LIKES_CACHE_TTL_SEC = 180;
@@ -37,13 +39,35 @@ export async function incrementSongPlay(id: string, viewerKey?: string | string[
         for (const addr of linked) {
           if (creatorAddresses.has(normalizeAddress(addr))) return song;
         }
-      } catch { }
+      } catch (err) {
+        console.warn('[Social] Skipping unparseable viewer address during play dedup:', err instanceof Error ? err.message : String(err));
+      }
     }
 
     const dedupSubject = normalizeAddress(rawViewers[0]);
     const dedupKey = `${PLAY_DEDUP_PREFIX}${id}:${dedupSubject}`;
     if (await cacheGet<number>(dedupKey)) return song;
     await cacheSet(dedupKey, 1, PLAY_DEDUP_TTL);
+  }
+
+  const canBufferPlays =
+    !process.env.VITEST &&
+    Boolean(process.env.VALKEY_CACHE_SERVICE_URI || process.env.VALKEY_CACHE_HOST) &&
+    typeof (valkeyCache as any)?.hincrby === 'function';
+
+  if (canBufferPlays) {
+    try {
+      await valkeyCache.hincrby(PLAY_BUFFER_KEY, id, 1);
+      const nextSong: Song = {
+        ...song,
+        plays: (song.plays ?? 0) + 1,
+        last_played_at: new Date(),
+      };
+      await cacheSet(`songs:id:${id}`, nextSong, 120);
+      return nextSong;
+    } catch (err) {
+      console.warn('[Social] Valkey play buffer unavailable; falling through to DB:', id, err instanceof Error ? err.message : String(err));
+    }
   }
 
   const result = await songDb
@@ -57,12 +81,50 @@ export async function incrementSongPlay(id: string, viewerKey?: string | string[
 
   const updated = result[0] || null;
   if (updated) {
-    await Promise.all([
-      cacheSet(`songs:id:${id}`, updated, 120),
-      invalidateMarketSongCache(),
-    ]);
+    await cacheSet(`songs:id:${id}`, updated, 120);
   }
   return updated;
+}
+
+export async function flushBufferedSongPlays(): Promise<number> {
+  if (typeof (valkeyCache as any)?.hgetall !== 'function') return 0;
+  const entries = await valkeyCache.hgetall(PLAY_BUFFER_KEY).catch((err) => {
+    console.warn('[Social] Failed to read buffered song plays from Valkey:', err instanceof Error ? err.message : String(err));
+    return {} as Record<string, string>;
+  });
+  const pairs = Object.entries(entries).filter(([, raw]) => Number(raw) > 0);
+  if (pairs.length === 0) return 0;
+  let flushed = 0;
+  for (const [songId, rawDelta] of pairs) {
+    const delta = Math.floor(Number(rawDelta));
+    if (!Number.isFinite(delta) || delta <= 0) continue;
+    try {
+      await valkeyCache.hincrby(PLAY_BUFFER_KEY, songId, -delta);
+      const [updated] = await songDb
+        .update(songs)
+        .set({
+          plays: sql`coalesce(${songs.plays}, 0) + ${delta}`,
+          last_played_at: new Date(),
+        })
+        .where(eq(songs.id, songId))
+        .returning();
+      if (updated) {
+        await cacheSet(`songs:id:${songId}`, updated, 120);
+        flushed += delta;
+      }
+    } catch (flushErr) {
+      console.warn('[Social] Play flush failed; restoring Valkey counter:', songId, flushErr instanceof Error ? flushErr.message : String(flushErr));
+      await valkeyCache.hincrby(PLAY_BUFFER_KEY, songId, delta).catch((restoreErr) => {
+        console.warn('[Social] Failed to restore Valkey play counter:', songId, restoreErr instanceof Error ? restoreErr.message : String(restoreErr));
+      });
+    }
+  }
+  if (flushed > 0) {
+    void invalidateMarketSongCache().catch((err) => {
+      console.warn('[Social] Market song cache invalidation failed after play flush:', err instanceof Error ? err.message : String(err));
+    });
+  }
+  return flushed;
 }
 
 export async function getSongComments(songId: string): Promise<SongComment[]> {
@@ -300,7 +362,8 @@ export async function getCreatorFollowStats(
       const viewerList = await getFollowedCreators(viewerAddress);
       const creatorSet = new Set(creatorAddrs.map(normalizeAddress));
       following = viewerList.some((c) => creatorSet.has(normalizeAddress(c)));
-    } catch {
+    } catch (err) {
+      console.warn('[Social] Failed to check follow status for viewer:', err instanceof Error ? err.message : String(err));
       following = false;
     }
   }
