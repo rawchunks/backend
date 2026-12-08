@@ -1201,3 +1201,197 @@ export function parseSession(raw: unknown, options: Parse = { requireTransaction
     metadata,
   };
 }
+
+export function projectTiers(rawCustomer: unknown): {
+  kycRegion: string | null;
+  kycTiers: Tier[];
+  l2FallbackEligible: boolean;
+  providedFields: string[];
+  verifications: Verification[];
+} {
+  if (!isRecord(rawCustomer)) {
+    throw new Failure('Invalid customer identity profile.', 502, 'invalid_customer', true);
+  }
+  const kycRegion =
+    typeof rawCustomer.kyc_region === 'string' && rawCustomer.kyc_region.trim().length > 0
+      ? rawCustomer.kyc_region.trim().toLowerCase()
+      : null;
+
+  const providedFields: string[] = [];
+  if (Array.isArray(rawCustomer.provided_fields)) {
+    for (const item of rawCustomer.provided_fields) {
+      if (typeof item === 'string' && item.trim().length > 0) {
+        providedFields.push(item.trim());
+      }
+    }
+  }
+
+  const verifications: Verification[] = [];
+  if (Array.isArray(rawCustomer.verifications)) {
+    for (const item of rawCustomer.verifications) {
+      if (!isRecord(item)) continue;
+      const name = typeof item.name === 'string' ? item.name.trim() : '';
+      const status = typeof item.status === 'string' ? item.status.trim().toLowerCase() : '';
+      if (!name || !status) continue;
+      const errors: string[] = [];
+      if (Array.isArray(item.errors)) {
+        for (const err of item.errors) {
+          if (typeof err === 'string' && err.trim().length > 0) {
+            errors.push(err.trim());
+          }
+        }
+      }
+      verifications.push({ name, status, errors });
+    }
+  }
+
+  const kycTiers: Tier[] = [];
+  let explicitFallback: boolean | undefined;
+  if (typeof rawCustomer.l2_fallback_eligible === 'boolean') {
+    explicitFallback = rawCustomer.l2_fallback_eligible;
+  }
+
+  if (Array.isArray(rawCustomer.kyc_tiers)) {
+    for (const entry of rawCustomer.kyc_tiers) {
+      if (!isRecord(entry)) continue;
+      const tierName = typeof entry.tier === 'string' ? entry.tier.trim().toLowerCase() : '';
+      if (!KNOWN_TIER_NAMES.has(tierName as Tier['tier'])) continue;
+      const rawStatus =
+        typeof entry.verification_status === 'string'
+          ? entry.verification_status.trim().toLowerCase()
+          : 'unverified';
+      const status: Tier['status'] = KNOWN_TIER_STATUSES.has(rawStatus as Tier['status'])
+        ? (rawStatus as Tier['status'])
+        : 'unverified';
+      const errors: string[] = [];
+      if (Array.isArray(entry.verification_errors)) {
+        for (const err of entry.verification_errors) {
+          if (typeof err === 'string' && err.trim().length > 0) {
+            errors.push(err.trim());
+          }
+        }
+      }
+      if (tierName === 'l1' && typeof entry.l2_fallback_eligible === 'boolean') {
+        explicitFallback = entry.l2_fallback_eligible;
+      }
+      kycTiers.push({
+        tier: tierName as Tier['tier'],
+        status,
+        errors,
+      });
+    }
+  }
+
+  let l2FallbackEligible = false;
+  if (explicitFallback !== undefined) {
+    l2FallbackEligible = explicitFallback;
+  } else {
+    const l1 = kycTiers.find((t) => t.tier === 'l1');
+    const l2 = kycTiers.find((t) => t.tier === 'l2');
+    const l1Errors = new Set(l1?.errors ?? []);
+    l2FallbackEligible =
+      kycRegion === 'us' &&
+      l1?.status === 'rejected' &&
+      !l1Errors.has('address_validation_failed') &&
+      l2?.status !== 'verified' &&
+      l2?.status !== 'not_available';
+  }
+
+  return {
+    kycRegion,
+    kycTiers,
+    l2FallbackEligible,
+    providedFields,
+    verifications,
+  };
+}
+
+function parseWalletList(raw: unknown): Wallet[] {
+  if (!isRecord(raw) || !Array.isArray(raw.data)) {
+    throw new Failure('Invalid saved destination list.', 502, 'invalid_customer', true);
+  }
+  const wallets: Wallet[] = [];
+  for (const item of raw.data) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const address = typeof item.wallet_address === 'string' ? item.wallet_address.trim() : '';
+    const network = typeof item.network === 'string' ? item.network.trim() : '';
+    if (!id || !address || !network) continue;
+    wallets.push({
+      id,
+      address,
+      network,
+      ...(typeof item.verified_ownership === 'boolean' ? { verifiedOwnership: item.verified_ownership } : {}),
+    });
+  }
+  return wallets;
+}
+
+function parsePaymentTokenList(raw: unknown): Method[] {
+  if (!isRecord(raw) || !Array.isArray(raw.data)) {
+    throw new Failure('Invalid saved payment methods response.', 502, 'invalid_customer', true);
+  }
+  const methods: Method[] = [];
+  for (const item of raw.data) {
+    if (!isRecord(item)) continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const type = typeof item.type === 'string' ? item.type.trim() : '';
+    if (!id || !type) continue;
+    const card = isRecord(item.card) ? item.card : null;
+    const cardWallet = card && isRecord(card.wallet) ? card.wallet : null;
+    const bank = isRecord(item.us_bank_account) ? item.us_bank_account : null;
+    methods.push({
+      id,
+      type,
+      ...(card && typeof card.brand === 'string' ? { brand: card.brand } : {}),
+      ...(card && typeof card.funding === 'string' ? { funding: card.funding } : {}),
+      ...(cardWallet && typeof cardWallet.type === 'string' ? { walletType: cardWallet.type } : {}),
+      ...(card && typeof card.last4 === 'string' ? { last4: card.last4 } : {}),
+      ...(card && typeof card.exp_month === 'number' ? { expMonth: card.exp_month } : {}),
+      ...(card && typeof card.exp_year === 'number' ? { expYear: card.exp_year } : {}),
+      ...(bank && typeof bank.bank_name === 'string' ? { bankName: bank.bank_name } : {}),
+      ...(bank && typeof bank.last4 === 'string' ? { last4: bank.last4 } : {}),
+      ...(bank && typeof bank.account_type === 'string' ? { accountType: bank.account_type } : {}),
+    });
+  }
+  return methods;
+}
+
+function parseTransactionLimits(raw: unknown): Limits | null {
+  if (!isRecord(raw) || !isRecord(raw.limits)) return null;
+  const out: Limits = {};
+  for (const [currencyKey, rawMethods] of Object.entries(raw.limits)) {
+    if (!isRecord(rawMethods)) continue;
+    const parsedMethods: Record<string, Limit[]> = {};
+    for (const [methodKey, rawEntries] of Object.entries(rawMethods)) {
+      if (!Array.isArray(rawEntries)) continue;
+      const list: Limit[] = [];
+      for (const entry of rawEntries) {
+        if (!isRecord(entry)) continue;
+        const rawLimit = entry.limit;
+        const limitVal =
+          typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+            ? rawLimit
+            : typeof rawLimit === 'string' && isDecimalValue(rawLimit, 8)
+              ? Number(rawLimit)
+              : null;
+        const speed =
+          typeof entry.settlement_speed === 'string' && entry.settlement_speed.trim().length > 0
+            ? entry.settlement_speed.trim().toLowerCase()
+            : typeof entry.settlementSpeed === 'string' && entry.settlementSpeed.trim().length > 0
+              ? entry.settlementSpeed.trim().toLowerCase()
+              : 'instant';
+        if (limitVal !== null) {
+          list.push({ limit: limitVal, settlementSpeed: speed });
+        }
+      }
+      if (list.length > 0) {
+        parsedMethods[methodKey] = list;
+      }
+    }
+    if (Object.keys(parsedMethods).length > 0) {
+      out[currencyKey] = parsedMethods;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
