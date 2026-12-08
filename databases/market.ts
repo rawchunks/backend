@@ -1,9 +1,10 @@
 import { eq, desc, inArray, sql, and } from 'drizzle-orm';
 import { songDb } from './client.js';
 import { songs, type Song } from './schema/songs.js';
+import type { Take } from './schema/takes.js';
 import { getWalletPairsByAddresses, resolveIdentityAddresses, getWalletPairByAddressOrNickname } from './users.js';
 import { parseAddress, normalizeAddress, normalizeUrlSlug, safeDecodeUri } from './address.js';
-import { validatePagination } from './songs.js';
+import { getInstrumentalSongIds, isSongVoiceEligible, validatePagination } from './songs.js';
 import { getAlbumIdsBySongIds } from './albums.js';
 import { ensureGenreCovers, normalizeGenreSlug } from './genres.js';
 import { cacheGet, cacheSet, MARKET_FOLDS_CACHE_PREFIX } from './cache.js';
@@ -79,6 +80,7 @@ export function projectSong<T extends Partial<Song>>(
   song: T,
   creatorOverride?: string,
   albumIds?: string[],
+  voiceEligible?: boolean,
 ) {
   const mode = getNetworkMode();
   const network = song[mode] ?? null;
@@ -93,6 +95,7 @@ export function projectSong<T extends Partial<Song>>(
     ...(txHash !== null ? { tx_hash: txHash } : 'tx_hash' in song ? { tx_hash: null } : {}),
     ...(typeof song.public === 'boolean' ? { public: isPublicInMode(song) } : {}),
     ...(albumIds !== undefined ? { album_ids: albumIds } : {}),
+    ...(voiceEligible !== undefined ? { voice_eligible: voiceEligible } : {}),
   };
 }
 
@@ -129,28 +132,49 @@ function resolveRowCreator(row: Partial<Song>, overrides: Map<string, string>): 
   return undefined;
 }
 
-/** Project a batch of songs, resolving cross-family paired creator addresses and album memberships. */
+/** Project a batch of songs, resolving cross-family paired creator addresses, album memberships, and voice eligibility. */
 export async function projectSongs<T extends Partial<Song>>(
   rows: T[],
-  options?: { includePrivateAlbums?: boolean },
+  options?: {
+    includePrivateAlbums?: boolean;
+    takesBySong?: ReadonlyMap<string, readonly Pick<Take, 'task' | 'is_active' | 'provenance'>[]>;
+  },
 ) {
   if (rows.length === 0) return [];
   const songIds = rows
     .map((row) => row.id)
     .filter((id): id is string => typeof id === 'string' && id.length > 0);
-  const [overrides, albumIdsBySong] = await Promise.all([
+  const candidateVoiceSongIds = rows
+    .filter(
+      (row): row is T & { id: string } =>
+        typeof row.id === 'string' &&
+        row.id.length > 0 &&
+        !options?.takesBySong?.has(row.id) &&
+        isSongVoiceEligible(row),
+    )
+    .map((row) => row.id);
+  const [overrides, albumIdsBySong, instrumentalSongIds] = await Promise.all([
     resolveModeCreators(rows),
     songIds.length > 0
       ? getAlbumIdsBySongIds(songIds, { includePrivateAlbums: options?.includePrivateAlbums === true })
       : Promise.resolve(new Map<string, string[]>()),
+    candidateVoiceSongIds.length > 0
+      ? getInstrumentalSongIds(candidateVoiceSongIds)
+      : Promise.resolve(new Set<string>()),
   ]);
-  return rows.map((row) =>
-    projectSong(
+  return rows.map((row) => {
+    const hasOriginFields = 'origin' in row || 'is_remix' in row || 'source' in row;
+    const knownTakes = row.id ? options?.takesBySong?.get(row.id) : undefined;
+    const voiceEligible = hasOriginFields
+      ? isSongVoiceEligible(row, knownTakes) && !(row.id && instrumentalSongIds.has(row.id))
+      : undefined;
+    return projectSong(
       row,
       overrides.size > 0 ? resolveRowCreator(row, overrides) : undefined,
       row.id ? (albumIdsBySong.get(row.id) ?? []) : [],
-    ),
-  );
+      voiceEligible,
+    );
+  });
 }
 
 export async function getSongByTitleSlug(raw: string, creator?: string): Promise<Song | null> {

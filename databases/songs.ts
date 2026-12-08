@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { eq, desc, inArray, sql, and } from 'drizzle-orm';
 import { songDb, songSql } from './client.js';
-import { songs, type Song, type NewSong, type Snippet } from './schema/songs.js';
+import { songs, type Song, type NewSong, type Snippet, type SongOrigin } from './schema/songs.js';
 import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
 import { commits } from './schema/commits.js';
@@ -9,7 +9,10 @@ import { RequestError } from './error.js';
 import { normalizeAddress } from './address.js';
 import { getWalletPair, resolveIdentityAddresses } from './users.js';
 import { remapIds } from './starter.js';
-import { cacheSet, cacheDel, invalidateMarketSongCache, invalidateAlbumCache } from './cache.js';
+import * as cacheDb from './cache.js';
+import { cached, cacheSet, cacheDel, invalidateMarketSongCache, invalidateAlbumCache } from './cache.js';
+import { listStemsBySong } from './stems.js';
+import { listTakesBySong } from './takes.js';
 import { ensureGenreCovers } from './genres.js';
 import { partitionSongTags } from '../options/tags.js';
 import { getActiveNetworkSet, getNetworkMode } from '../broker/chains.js';
@@ -25,6 +28,81 @@ export function validatePagination(limit: number | undefined, offset: number): v
   }
 }
 
+function isRecord(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Matches backend/voice/service.ts instrumental detection on take provenance parameters. */
+export function isTakeInstrumental(take: Pick<Take, 'provenance'> | null | undefined): boolean {
+  const params = isRecord(take?.provenance?.parameters) ? take.provenance.parameters : {};
+  const submitted = isRecord(params.submitted) ? params.submitted : params;
+  const resolved = isRecord(params.resolved) ? params.resolved : {};
+  return (
+    submitted.instrumental === true ||
+    resolved.is_instrumental === true ||
+    resolved.instrumental === true ||
+    params.lyricsStatus === 'instrumental'
+  );
+}
+
+export function isInstrumentalSong(
+  songTakes: readonly Pick<Take, 'task' | 'is_active' | 'provenance'>[],
+): boolean {
+  const rootTake = songTakes.find((take) => take.task === 'text2music');
+  if (rootTake && isTakeInstrumental(rootTake)) return true;
+  const activeTake = songTakes.find((take) => take.is_active);
+  if (activeTake && isTakeInstrumental(activeTake)) return true;
+  return !rootTake && !activeTake && songTakes.some((take) => isTakeInstrumental(take));
+}
+
+export function isSongVoiceEligible(
+  song: Pick<Partial<Song>, 'origin' | 'is_remix' | 'source'>,
+  songTakes?: readonly Pick<Take, 'task' | 'is_active' | 'provenance'>[],
+): boolean {
+  if (
+    song.origin !== 'generated' ||
+    song.is_remix ||
+    (song.source !== null && song.source !== undefined)
+  ) {
+    return false;
+  }
+  if (songTakes && isInstrumentalSong(songTakes)) {
+    return false;
+  }
+  return true;
+}
+
+export async function getInstrumentalSongIds(songIds: string[]): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(songIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return new Set();
+  const rows = await songDb
+    .select({
+      song_id: takes.song_id,
+      task: takes.task,
+      is_active: takes.is_active,
+      provenance: takes.provenance,
+    })
+    .from(takes)
+    .where(inArray(takes.song_id, uniqueIds));
+
+  const bySong = new Map<
+    string,
+    Array<{ task: string; is_active: boolean; provenance: Take['provenance'] }>
+  >();
+  for (const row of rows) {
+    const list = bySong.get(row.song_id);
+    if (list) list.push(row);
+    else bySong.set(row.song_id, [row]);
+  }
+  const instrumental = new Set<string>();
+  for (const [songId, songTakes] of bySong) {
+    if (isInstrumentalSong(songTakes)) {
+      instrumental.add(songId);
+    }
+  }
+  return instrumental;
+}
+
 export function buildRemixDraft(
   source: Song,
   creator: string,
@@ -35,6 +113,7 @@ export function buildRemixDraft(
     title: source.title,
     source: source.id,
     is_remix: true,
+    origin: 'remix',
     ...(options?.parentChainSongId !== undefined ? { parent_chain_song_id: options.parentChainSongId } : {}),
     creator,
     url: source.url,
@@ -99,6 +178,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
     tags: songData.tags,
   });
   const isRemix = Boolean(songData.is_remix || songData.source);
+  const origin: SongOrigin = isRemix ? 'remix' : (songData.origin ?? 'generated');
   let inheritedTestnet = songData.testnet ?? null;
   let inheritedMainnet = songData.mainnet ?? null;
   let inheritedParentChainSongId = songData.parent_chain_song_id ?? null;
@@ -121,6 +201,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
     mood: partitioned.mood,
     vocal: partitioned.vocal,
     is_remix: isRemix,
+    origin,
     parent_chain_song_id: inheritedParentChainSongId,
     testnet: inheritedTestnet,
     mainnet: inheritedMainnet,
@@ -171,9 +252,18 @@ export async function createSong(songData: NewSong): Promise<Song> {
     }
   }
   if (partitioned.genres.length > 0) {
-    void ensureGenreCovers(partitioned.genres).catch(() => {});
+    void ensureGenreCovers(partitioned.genres).catch((err) => {
+      console.warn('[Songs] Failed to ensure genre covers after create:', err instanceof Error ? err.message : err);
+    });
   }
-  void invalidateMarketSongCache().catch(() => {});
+  if (created?.id) {
+    invalidateSongReadCache(created.id);
+  }
+  if (created?.public) {
+    void invalidateMarketSongCache().catch((err) => {
+      console.warn('[Songs] Failed to invalidate market cache after create:', err instanceof Error ? err.message : err);
+    });
+  }
   return created;
 }
 
@@ -197,8 +287,8 @@ export async function copySong(id: string): Promise<Song> {
   const statements: any[] = [
     songDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${family}, 0))`),
     songDb.execute(sql`
-    insert into songs (id, title, family, basis, creator, source, is_remix, version, url, duration, tags, genres, production, mood, vocal, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
-    select ${next}, title, ${family}, ${id}, creator, source, is_remix,
+    insert into songs (id, title, family, basis, creator, source, is_remix, origin, version, url, duration, tags, genres, production, mood, vocal, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
+    select ${next}, title, ${family}, ${id}, creator, source, is_remix, origin,
       (select coalesce(max(version), 0) + 1 from songs where coalesce(family, id) = ${family}),
       url, duration, tags, genres, production, mood, vocal,
       case when source is null and not is_remix then licenses else 0 end,
@@ -236,12 +326,88 @@ export async function copySong(id: string): Promise<Song> {
   `));
   statements.push(songDb.select().from(songs).where(sql`${songs.id} = ${destination}`));
   const result = await songDb.batch(statements as [any, ...any[]]);
-  return result[result.length - 1][0] as Song;
+  const copied = result[result.length - 1][0] as Song;
+  if (copied?.id) invalidateSongReadCache(copied.id);
+  return copied;
+}
+
+const SONG_L2_TTL = 120;
+const SONG_L1_TTL_MS = 30_000;
+const SONG_READ_CACHE_TTL_MS = 5_000;
+const MAX_SONG_READ_CACHE = 4_096;
+const SONG_CACHE_PREFIX = 'songs:id:';
+const songReadCache = new Map<string, { song: Song; expiresAt: number }>();
+
+function isSongReadCacheEnabled(): boolean {
+  return !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+}
+
+export function peekSongReadCache(id: string): Song | undefined {
+  if (!id || !isSongReadCacheEnabled()) return undefined;
+  const entry = songReadCache.get(id);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    songReadCache.delete(id);
+    return undefined;
+  }
+  songReadCache.delete(id);
+  songReadCache.set(id, entry);
+  return entry.song;
+}
+
+function setSongReadCache(song: Song | null): void {
+  if (!song?.id || !isSongReadCacheEnabled()) return;
+  if (songReadCache.has(song.id)) {
+    songReadCache.delete(song.id);
+  } else if (songReadCache.size >= MAX_SONG_READ_CACHE) {
+    const now = Date.now();
+    let pruned = 0;
+    for (const [candidate, entry] of songReadCache) {
+      if (entry.expiresAt <= now) {
+        songReadCache.delete(candidate);
+        pruned += 1;
+        if (pruned >= 64) break;
+      }
+    }
+    if (songReadCache.size >= MAX_SONG_READ_CACHE) {
+      const oldest = songReadCache.keys().next().value;
+      if (oldest !== undefined) songReadCache.delete(oldest);
+    }
+  }
+  songReadCache.set(song.id, { song, expiresAt: Date.now() + SONG_READ_CACHE_TTL_MS });
+}
+
+export function invalidateSongReadCache(id: string): void {
+  if (id) songReadCache.delete(id);
+}
+
+export function resetSongReadCache(): void {
+  songReadCache.clear();
+}
+
+if (Object.hasOwn(cacheDb, 'onL1Invalidate') && typeof cacheDb.onL1Invalidate === 'function') {
+  cacheDb.onL1Invalidate((keys) => {
+    if (!keys) {
+      songReadCache.clear();
+      return;
+    }
+    for (const key of keys) {
+      if (key.startsWith(SONG_CACHE_PREFIX)) {
+        songReadCache.delete(key.slice(SONG_CACHE_PREFIX.length));
+      }
+    }
+  });
 }
 
 export async function getSongById(id: string): Promise<Song | null> {
-  const result = await songDb.select().from(songs).where(eq(songs.id, id)).limit(1);
-  return result[0] || null;
+  const fast = peekSongReadCache(id);
+  if (fast !== undefined) return fast;
+  const fetched = await cached(`songs:id:${id}`, SONG_L2_TTL, SONG_L1_TTL_MS, async () => {
+    const result = await songDb.select().from(songs).where(eq(songs.id, id)).limit(1);
+    return result[0] || null;
+  });
+  if (fetched) setSongReadCache(fetched);
+  return fetched;
 }
 
 export async function listSongsByCreator(creatorAddress: string, limit?: number, offset = 0): Promise<Song[]> {
@@ -265,6 +431,7 @@ const IMMUTABLE_PUBLISHED_KEYS = [
   'duration',
   'source',
   'is_remix',
+  'origin',
   'version',
   'family',
   'basis',
@@ -283,7 +450,7 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   if (Object.keys(updates).length === 0) {
     throw new Error('No values to set');
   }
-  if (['id', 'creator', 'created_at', 'published_at'].some((key) => key in updates)) {
+  if (['id', 'creator', 'origin', 'created_at', 'published_at'].some((key) => key in updates)) {
     throw new Error('Song identity and ownership cannot be updated');
   }
   if ('album_id' in updates) {
@@ -348,7 +515,10 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     const wantsSvm = mintNetwork.startsWith('solana:');
     const hasEvm = song.creator.startsWith('0x');
     if ((wantsEvm && !hasEvm) || (wantsSvm && hasEvm)) {
-      const pair = await getWalletPair(song.creator).catch(() => null);
+      const pair = await getWalletPair(song.creator).catch((err) => {
+        console.warn(`[Songs] Failed to resolve wallet pair for creator during mint update (${id}):`, err instanceof Error ? err.message : err);
+        return null;
+      });
       const pairedCreator = wantsEvm ? pair?.evmAddress?.toLowerCase() : pair?.svmAddress;
       if (pairedCreator) normalizedUpdates.creator = pairedCreator;
     }
@@ -387,7 +557,9 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     .where(eq(songs.id, id))
     .returning();
   if (Array.isArray(normalizedUpdates.genres) && normalizedUpdates.genres.length > 0) {
-    void ensureGenreCovers(normalizedUpdates.genres).catch(() => {});
+    void ensureGenreCovers(normalizedUpdates.genres).catch((err) => {
+      console.warn(`[Songs] Failed to ensure genre covers after update (${id}):`, err instanceof Error ? err.message : err);
+    });
   }
   const updated = result[0] || null;
   const mediaChanged =
@@ -395,14 +567,18 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   const publishedNow =
     updates.public === true || Boolean(updates.chain_song_id) || Boolean(updates.tx_hash);
   if (updated && publishedNow) {
-    void enqueueScribe(id, { priority: 'urgent' }).catch(() => {});
+    void enqueueScribe(id, { priority: 'urgent' }).catch((err) => {
+      console.warn(`[Songs] Failed to enqueue scribe after publish (${id}):`, err instanceof Error ? err.message : err);
+    });
   }
   if (updated && updated.url && (mediaChanged || publishedNow)) {
-    void enqueueSnippet(id, { priority: 'urgent', force: mediaChanged }).catch(() => {});
+    void enqueueSnippet(id, { priority: 'urgent', force: mediaChanged }).catch((err) => {
+      console.warn(`[Songs] Failed to enqueue snippet after update (${id}):`, err instanceof Error ? err.message : err);
+    });
   }
+  invalidateSongReadCache(id);
   await Promise.all([
-    cacheDel(`songs:id:${id}`),
-    cacheDel(`snippet:card:${id}`),
+    cacheDel(`songs:id:${id}`, `snippet:card:${id}`, `lyrics:public:${id}`, `lyrics:editor:${id}`),
     invalidateAlbumCache(),
     invalidateMarketSongCache(),
   ]);
@@ -416,9 +592,10 @@ export async function updateSongSnippet(id: string, snippet: Snippet | null): Pr
     .where(eq(songs.id, id))
     .returning();
   const updated = result[0] || null;
+  invalidateSongReadCache(id);
   if (updated) {
     await Promise.all([
-      cacheSet(`songs:id:${id}`, updated, 120),
+      cacheSet(`songs:id:${id}`, updated, SONG_L2_TTL, SONG_L1_TTL_MS),
       cacheDel(`snippet:card:${id}`),
       invalidateMarketSongCache(),
     ]);
@@ -494,11 +671,15 @@ export async function preserveLicensedRemixesBeforeDelete(id: string, licensees?
       .update(songs)
       .set({
         is_remix: true,
+        origin: 'remix',
         parent_chain_song_id: sql`coalesce(${songs.parent_chain_song_id}, ${parentChainSongId})`,
         testnet: sql`coalesce(${songs.testnet}, ${song.testnet ?? null})`,
         mainnet: sql`coalesce(${songs.mainnet}, ${song.mainnet ?? null})`,
       })
       .where(eq(songs.source, id));
+    for (const remix of existingRemixes) {
+      invalidateSongReadCache(remix.id);
+    }
 
     if (sourceStems.length > 0) {
       for (const remix of existingRemixes) {
@@ -531,6 +712,7 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
   }
   const result = await songDb.delete(songs).where(eq(songs.id, id)).returning({ id: songs.id });
   if (result.length > 0) {
+    invalidateSongReadCache(id);
     if (existing?.snippet) {
       const assets = [existing.snippet.url, existing.snippet.video, existing.snippet.image].filter(
         (u): u is string => typeof u === 'string' && u.length > 0,
@@ -538,14 +720,24 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
       for (const assetUrl of assets) {
         const parsed = parseR2Url(assetUrl);
         if (parsed && parsed.key.startsWith(`snippets/${id}/`)) {
-          void deleteFromR2(parsed.bucket, parsed.key).catch(() => {});
+          void deleteFromR2(parsed.bucket, parsed.key).catch((err) => {
+            console.warn(`[Songs] Failed to delete snippet asset ${parsed.key}:`, err instanceof Error ? err.message : err);
+          });
         }
       }
     }
     await Promise.all([
-      cacheDel(`songs:id:${id}`),
-      cacheDel(`snippet:card:${id}`),
-      invalidateAlbumCache(),
+      cacheDel(
+        `songs:id:${id}`,
+        `snippet:card:${id}`,
+        `lyrics:public:${id}`,
+        `lyrics:editor:${id}`,
+        `stems:song:${id}`,
+        `takes:song:${id}`,
+        `commits:song:${id}`,
+        `dag:branches:${id}`,
+      ),
+      invalidateAlbumCache({ songIds: [id] }),
       invalidateMarketSongCache(),
     ]);
   }
@@ -559,8 +751,10 @@ export async function getFullSongProject(id: string): Promise<{
 }> {
   const song = await getSongById(id);
   if (!song) return { song: null, stems: [], takes: [] };
-  const songStems = await songDb.select().from(stems).where(eq(stems.song_id, id));
-  const songTakes = await songDb.select().from(takes).where(eq(takes.song_id, id));
+  const [songStems, songTakes] = await Promise.all([
+    listStemsBySong(id),
+    listTakesBySong(id),
+  ]);
   return { song, stems: songStems, takes: songTakes };
 }
 
@@ -611,5 +805,13 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
     where ${pending} on conflict (id) do nothing
   `));
   await songDb.batch(statements as [any, ...any[]]);
-  await cacheDel(`stems:song:${songId}`, `takes:song:${songId}`);
+  invalidateSongReadCache(songId);
+  await cacheDel(
+    `songs:id:${songId}`,
+    `snippet:card:${songId}`,
+    `stems:song:${songId}`,
+    `takes:song:${songId}`,
+    `lyrics:public:${songId}`,
+    `lyrics:editor:${songId}`,
+  );
 }
