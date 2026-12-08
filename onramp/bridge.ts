@@ -518,3 +518,156 @@ function parseCreditSnapshot(raw: unknown, fundingMode: 'evm-batch' | 'svm-batch
     fundingMode,
   };
 }
+
+function extractApiErrorCode(parsed: unknown): string {
+  if (!isObjectRecord(parsed)) return '';
+  if (typeof parsed.code === 'string' && parsed.code.trim().length > 0) {
+    return parsed.code.trim();
+  }
+  if (isObjectRecord(parsed.error) && typeof parsed.error.code === 'string' && parsed.error.code.trim().length > 0) {
+    return parsed.error.code.trim();
+  }
+  return '';
+}
+
+function normalizeWalletForNetwork(network: string, rawWallet: string): string {
+  const trimmed = rawWallet.trim();
+  if (!trimmed) {
+    throw new Failure('Destination address is required.', 400, 'invalid_wallet', false);
+  }
+  if (network.startsWith('eip155:')) {
+    if (!isValidEvmAddress(trimmed)) {
+      throw new Failure('Destination address is invalid.', 400, 'invalid_wallet', false);
+    }
+    return getAddress(trimmed);
+  }
+  if (network.startsWith('solana:')) {
+    if (!isValidSolanaAddress(trimmed)) {
+      throw new Failure('Destination address is invalid.', 400, 'invalid_wallet', false);
+    }
+    return trimmed;
+  }
+  throw new Failure('Card checkout is unavailable for this option.', 400, 'unsupported_network', false);
+}
+
+export function projectSession(record: Entry): Summary {
+  return {
+    id: record.id,
+    stripeSessionId: record.stripeSessionId,
+    purpose: record.purpose,
+    network: record.network,
+    asset: record.asset,
+    walletAddress: record.walletAddress,
+    destinationAmount: record.destinationAmount,
+    destinationAmountAtomics: record.destinationAmountAtomics,
+    sourceCurrency: record.sourceCurrency,
+    sourceAmount: record.sourceAmount,
+    sourceTotalAmount: record.sourceTotalAmount,
+    networkFee: record.networkFee,
+    transactionFee: record.transactionFee,
+    depositMode: record.depositMode,
+    channelId: record.channelId,
+    status: record.status,
+    stripeStatus: record.stripeStatus,
+    depositTxHash: record.depositTxHash,
+    stripeTxId: record.stripeTxId,
+    attempts: record.attempts,
+    nextRetryAt: record.nextRetryAt ? record.nextRetryAt.toISOString() : null,
+    lastError: record.lastError,
+    credit: record.credit,
+    createdAt: record.createdAt.toISOString(),
+    updatedAt: record.updatedAt.toISOString(),
+  };
+}
+
+async function defaultReadOnchain(_network: string, channelId: `0x${string}`, rpcUrl: string): Promise<Onchain> {
+  const client = createPublicClient({
+    transport: http(rpcUrl, { timeout: HTTP_TIMEOUT_MS }),
+  });
+  const contractAddress = getAddress(BATCH_SETTLEMENT_ADDRESS);
+  const [channelState, withdrawalState] = await Promise.all([
+    client.readContract({
+      address: contractAddress,
+      abi: BATCH_SETTLEMENT_READ_ABI,
+      functionName: 'channels',
+      args: [channelId],
+    }),
+    client.readContract({
+      address: contractAddress,
+      abi: BATCH_SETTLEMENT_READ_ABI,
+      functionName: 'pendingWithdrawals',
+      args: [channelId],
+    }),
+  ]);
+  const [balance, totalClaimed] = channelState as readonly [bigint, bigint];
+  const [pendingAmount, initiatedAt] = withdrawalState as readonly [bigint, number | bigint];
+  return {
+    balance,
+    totalClaimed,
+    pendingAmount,
+    initiatedAt: BigInt(initiatedAt),
+  };
+}
+
+async function defaultVerifyEip3009(input: {
+  network: string;
+  rpcUrl: string;
+  payer: `0x${string}`;
+  to: `0x${string}`;
+  token: `0x${string}`;
+  tokenName: string;
+  tokenVersion: string;
+  amount: bigint;
+  validAfter: bigint;
+  validBefore: bigint;
+  nonce: `0x${string}`;
+  signature: `0x${string}`;
+}): Promise<boolean> {
+  const domain = {
+    name: input.tokenName,
+    version: input.tokenVersion,
+    chainId: evmChainId(input.network),
+    verifyingContract: getAddress(input.token),
+  };
+  const message = {
+    from: getAddress(input.payer),
+    to: getAddress(input.to),
+    value: input.amount,
+    validAfter: input.validAfter,
+    validBefore: input.validBefore,
+    nonce: input.nonce,
+  };
+
+  if (isFixedHex(input.signature, 65)) {
+    try {
+      const digest = hashTypedData({
+        domain,
+        types: RECEIVE_AUTHORIZATION_TYPES,
+        primaryType: 'ReceiveWithAuthorization',
+        message,
+      });
+      const recovered = getAddress(await recoverAddress({ hash: digest, signature: input.signature }));
+      if (recovered === getAddress(input.payer)) {
+        return true;
+      }
+    } catch (_error) {
+      // Fall through to ERC-1271/ERC-6492 RPC verification for smart accounts.
+    }
+  }
+
+  try {
+    const client = createPublicClient({
+      transport: http(input.rpcUrl, { timeout: HTTP_TIMEOUT_MS }),
+    });
+    return await client.verifyTypedData({
+      address: getAddress(input.payer),
+      domain,
+      types: RECEIVE_AUTHORIZATION_TYPES,
+      primaryType: 'ReceiveWithAuthorization',
+      message,
+      signature: input.signature,
+    });
+  } catch (_error) {
+    return false;
+  }
+}
