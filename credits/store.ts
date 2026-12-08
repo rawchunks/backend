@@ -2,6 +2,7 @@ import { Pool as NeonPool, neonConfig } from '@neondatabase/serverless';
 import ws from 'ws';
 import { cacheDel, cacheGet, cacheSet, singleFlight } from '../databases/cache.js';
 import { getNetworkMode } from '../broker/chains.js';
+import { valkey } from '../broker/valkey.js';
 
 const schema = `
 CREATE TABLE IF NOT EXISTS credit_accounts (environment text NOT NULL,owner text NOT NULL,available bigint NOT NULL DEFAULT 0 CHECK(available>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),PRIMARY KEY(environment,owner));
@@ -70,10 +71,19 @@ export class CreditStore {
     return `cr:snap:${this.environment}:${owner.toLowerCase()}`;
   }
 
+  hotAvailKey(owner: string): string {
+    return `credits:avail:${this.environment}:${owner.toLowerCase()}`;
+  }
+
   async invalidateOwner(owner: string, invalidatePromoCount = false): Promise<void> {
     const keys = [this.ownerSnapKey(owner)];
     if (invalidatePromoCount) keys.push(this.promoCountKey());
     await cacheDel(...keys);
+    if (!process.env.VITEST && typeof valkey?.del === 'function') {
+      void valkey.del(this.hotAvailKey(owner)).catch((err) => {
+        console.warn('[CreditStore] Failed to invalidate hot Valkey balance key:', err instanceof Error ? err.message : String(err));
+      });
+    }
   }
 
   async tx<T>(run: (connection: Connection) => Promise<T>): Promise<T> {
@@ -93,6 +103,7 @@ export class CreditStore {
 
   async migrate(): Promise<void> {
     await this.tx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock($1)', [20261001]);
       for (const statement of schema.split(';').filter((part) => part.trim())) {
         await c.query(statement);
       }
@@ -100,6 +111,21 @@ export class CreditStore {
       await c.query("ALTER TABLE credit_holds ADD COLUMN IF NOT EXISTS credit_source text NOT NULL DEFAULT 'card'");
       await c.query("ALTER TABLE credit_holds ALTER COLUMN session_id SET DEFAULT 'pool'");
       await c.query('ALTER TABLE credit_holds DROP CONSTRAINT IF EXISTS credit_holds_environment_session_id_fkey');
+      await c.query(
+        "CREATE INDEX IF NOT EXISTS credit_holds_open_task_idx ON credit_holds (environment, (context->>'taskId')) WHERE NOT closed AND credit_source = 'promo'",
+      );
+      await c.query(
+        "CREATE INDEX IF NOT EXISTS credit_holds_open_recovery_idx ON credit_holds (environment, created_at) WHERE NOT closed AND credit_source = 'promo' AND owner IS NOT NULL",
+      );
+      await c.query(
+        'CREATE INDEX IF NOT EXISTS credit_lots_owner_avail_idx ON credit_lots (environment, owner, created_at, id) WHERE available > 0',
+      );
+      await c.query(
+        'CREATE INDEX IF NOT EXISTS credit_hold_lots_hold_idx ON credit_hold_lots (environment, hold_id)',
+      );
+      await c.query(
+        "CREATE INDEX IF NOT EXISTS credit_ops_pending_idx ON credit_operations (environment, updated_at, created_at) WHERE kind = 'purchase' AND status = 'pending'",
+      );
     });
   }
 
@@ -455,6 +481,96 @@ export class CreditStore {
     await this.invalidateOwner(owner);
   }
 
+  /**
+   * Single-transaction atomic settlement (commit + release remaining + close hold)
+   * collapsing 4 sequential NeonPool round-trips into 1 atomic TX.
+   */
+  async settleHoldAtomic(owner: string, id: string, finalAmountWei?: bigint): Promise<void> {
+    await this.tx(async (c) => {
+      await this.account(c, owner);
+      const hold = (
+        await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
+          this.environment,
+          id,
+          owner,
+        ])
+      ).rows[0];
+      if (!hold || hold.closed) return;
+
+      const maximum = BigInt(hold.maximum);
+      const previous = BigInt(hold.charged);
+      const target =
+        finalAmountWei === undefined
+          ? maximum
+          : finalAmountWei < 0n
+            ? 0n
+            : finalAmountWei > maximum
+              ? maximum
+              : finalAmountWei;
+
+      const delta = target > previous ? target - previous : 0n;
+      const lots = (
+        await c.query(
+          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 ORDER BY lot_id FOR UPDATE',
+          [this.environment, id],
+        )
+      ).rows;
+
+      if (delta > 0n) {
+        if (await this.posting(c, owner, `charge:${id}:${target}`, delta, 'service-charge')) {
+          let toSpend = delta;
+          for (const lot of lots) {
+            const lotRem = BigInt(lot.remaining);
+            const take = lotRem < toSpend ? lotRem : toSpend;
+            if (!take) break;
+            lot.remaining = String(lotRem - take);
+            await c.query(
+              'UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2',
+              [this.environment, lot.lot_id, String(take)],
+            );
+            toSpend -= take;
+          }
+          await c.query('UPDATE credit_accounts SET spent=spent+$3 WHERE environment=$1 AND owner=$2', [
+            this.environment,
+            owner,
+            String(delta),
+          ]);
+          await c.query('UPDATE credit_holds SET charged=$3 WHERE environment=$1 AND id=$2', [
+            this.environment,
+            id,
+            String(target),
+          ]);
+        }
+      }
+
+      const finalCharged = target > previous ? target : previous;
+      const toRelease = maximum - finalCharged;
+      if (await this.posting(c, owner, `release:${id}`, toRelease, 'service-release')) {
+        for (const lot of lots) {
+          const lotRem = BigInt(lot.remaining);
+          if (lotRem <= 0n) continue;
+          await c.query(
+            'UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2',
+            [this.environment, lot.lot_id, String(lotRem)],
+          );
+        }
+        await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [
+          this.environment,
+          id,
+        ]);
+        if (toRelease > 0n) {
+          await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
+            this.environment,
+            owner,
+            String(toRelease),
+          ]);
+        }
+        await c.query('UPDATE credit_holds SET closed=true WHERE environment=$1 AND id=$2', [this.environment, id]);
+      }
+    });
+    await this.invalidateOwner(owner);
+  }
+
   async completeOperation(owner: string, id: string, captureId: string, contextPatch?: Record<string, unknown>) {
     await this.tx(async (c) => {
       await this.account(c, owner);
@@ -486,7 +602,7 @@ export function creditStore(): CreditStore {
     throw new Error("PAYPAL_ENV conflicts with NETWORK_MODE='testnet'");
   }
   if (store && store.environment === environment) return store;
-  const url = process.env.CREDITS_DATABASE_URL || process.env.USER_DATABASE_URL;
+  const url = process.env.USER_DATABASE_URL;
   if (!url) throw new Error('Credits database unavailable');
   neonConfig.webSocketConstructor = ws;
   store = new CreditStore(new NeonPool({ connectionString: url, max: 8 }) as Pool, environment);
