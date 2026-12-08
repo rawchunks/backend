@@ -1,6 +1,12 @@
-import { extractBracketTags } from '../../scribe/parse.js';
-import { readStoredAlignment } from '../../scribe/store.js';
-import { streamToolTurn, type ToolCall } from '../llm.js';
+import { extractBracketTags } from '../../../scribe/parse.js';
+import { getSongById } from '../../../databases/songs.js';
+import { listTakesBySong } from '../../../databases/takes.js';
+import { listCommitsBySong } from '../../../databases/commits.js';
+import { listStemsBySong } from '../../../databases/stems.js';
+import { canonicalUrl, sourceSettings } from '../../../editing/lineage.js';
+import { peekCachedRhythm } from '../../../editing/analysis.js';
+import { readStoredAlignment } from '../../../scribe/store.js';
+import { streamToolTurn, type ToolCall } from '../../llm.js';
 import { getArchetypeContext, matchStrudelArchetype, type ArchetypeId } from './archetypes.js';
 import { getDrumsLibraryContext } from './drums.js';
 import {
@@ -9,7 +15,7 @@ import {
   type ComposerGraphResolution,
   type ReferenceRoleEdge,
   type SectionEnergyNode,
-  type SongStrudelMetadata,
+  type SongMetadata,
   type StrudelLayerType,
 } from './graph.js';
 import {
@@ -29,16 +35,16 @@ export const ALGORITHMIC_COMPOSER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
 export type Event =
   | { type: 'status'; step: string }
   | {
-      type: 'graph';
-      intent: 'compose' | 'transform';
-      targetLayers: StrudelLayerType[];
-      mountedLibraries: Array<'drums' | 'harmony' | 'synths' | 'archetypes'>;
-      archetypeId: ArchetypeId;
-      archetypeLabel: string;
-      refRole: ReferenceRoleEdge;
-      sectionNode: SectionEnergyNode;
-      estimatedTokens: number;
-    }
+    type: 'graph';
+    intent: 'compose' | 'transform';
+    targetLayers: StrudelLayerType[];
+    mountedLibraries: Array<'drums' | 'harmony' | 'synths' | 'archetypes'>;
+    archetypeId: ArchetypeId;
+    archetypeLabel: string;
+    refRole: ReferenceRoleEdge;
+    sectionNode: SectionEnergyNode;
+    estimatedTokens: number;
+  }
   | { type: 'reasoning'; text: string }
   | { type: 'code'; code: string }
   | { type: 'done'; code: string; reasoning?: string }
@@ -166,39 +172,74 @@ function mergeSongTags(song: {
   return merged.length > 0 ? merged : undefined;
 }
 
+function raceMetadataWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createAbortError());
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      onAbort = () => reject(createAbortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 /**
  * Resolves song-level metadata (BPM, Key/Scale, Time Signature, Style, Active Section, Active Lyrics)
  * from the database and cached Librosa rhythm analysis for the current timeline window.
  */
-export async function resolveSongStrudelMetadata(
+export async function resolveSongMetadata(
   songId?: string,
   windowStartSec = 0,
-  windowEndSec = 8
-): Promise<SongStrudelMetadata> {
+  windowEndSec = 8,
+  prefetchedSong?: {
+    id: string;
+    url?: string | null;
+    title?: string | null;
+    prompt?: string | null;
+    duration?: number | null;
+    tags?: unknown;
+    genres?: unknown;
+    production?: unknown;
+    mood?: unknown;
+    vocal?: unknown;
+  } | null,
+  signal?: AbortSignal,
+): Promise<SongMetadata> {
+  if (signal?.aborted) {
+    throw createAbortError();
+  }
   if (!songId) return {};
   try {
-    const [
-      { getSongById },
-      { listTakesBySong },
-      { listCommitsBySong },
-      { listStemsBySong },
-      { canonicalUrl, sourceSettings },
-      { peekCachedRhythm },
-    ] = await Promise.all([
-      import('../../databases/songs.js'),
-      import('../../databases/takes.js'),
-      import('../../databases/commits.js'),
-      import('../../databases/stems.js'),
-      import('../../editing/lineage.js'),
-      import('../../editing/analysis.js'),
-    ]);
-
-    const [song, takes, commits, stems] = await Promise.all([
-      getSongById(songId).catch(() => null),
-      listTakesBySong(songId).catch(() => []),
-      listCommitsBySong(songId).catch(() => []),
-      listStemsBySong(songId).catch(() => []),
-    ]);
+    const [song, takes, commits, stems] = await raceMetadataWithSignal(
+      Promise.all([
+        prefetchedSong !== undefined
+          ? Promise.resolve(prefetchedSong)
+          : getSongById(songId).catch((err) => {
+              console.warn('[Composer] getSongById failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+              return null;
+            }),
+        listTakesBySong(songId).catch((err) => {
+          console.warn('[Composer] listTakesBySong failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+          return [];
+        }),
+        listCommitsBySong(songId).catch((err) => {
+          console.warn('[Composer] listCommitsBySong failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+          return [];
+        }),
+        listStemsBySong(songId).catch((err) => {
+          console.warn('[Composer] listStemsBySong failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+          return [];
+        }),
+      ]),
+      signal,
+    );
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
 
     if (!song && takes.length === 0) return {};
 
@@ -212,8 +253,17 @@ export async function resolveSongStrudelMetadata(
 
     const rhythmTargetUrl = (song?.url || baseTake?.url || '').trim();
     const cachedRhythm = rhythmTargetUrl
-      ? await peekCachedRhythm(canonicalUrl(rhythmTargetUrl)).catch(() => null)
+      ? await raceMetadataWithSignal(
+          peekCachedRhythm(canonicalUrl(rhythmTargetUrl)).catch((err) => {
+            console.warn('[Composer] peekCachedRhythm failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+            return null;
+          }),
+          signal,
+        )
       : null;
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
 
     const alignment = readStoredAlignment(takes);
 
@@ -286,7 +336,11 @@ export async function resolveSongStrudelMetadata(
       activeSection,
       activeLyrics,
     };
-  } catch {
+  } catch (err) {
+    if (signal?.aborted || (err as { name?: string })?.name === 'AbortError') {
+      throw err;
+    }
+    console.warn('[Composer] resolveSongMetadata failed:', songId, err instanceof Error ? err.message : err);
     return {};
   }
 }
@@ -324,10 +378,14 @@ function createAbortError(): Error {
 export async function runStrudelAgentStream(params: {
   request: ComposeStrudelParams;
   emit: (event: Event) => void;
+  precomputed?: {
+    songMeta: SongMetadata;
+    graph: ComposerGraphResolution;
+  };
   signal?: AbortSignal;
   timeoutMs?: number;
 }): Promise<{ code: string; reasoning: string; graph: ComposerGraphResolution }> {
-  const { request, emit, signal, timeoutMs = DEFAULT_COMPOSER_TURN_TIMEOUT_MS } = params;
+  const { request, emit, precomputed, signal, timeoutMs = DEFAULT_COMPOSER_TURN_TIMEOUT_MS } = params;
 
   if (signal?.aborted) {
     throw createAbortError();
@@ -339,12 +397,14 @@ export async function runStrudelAgentStream(params: {
       ? request.selection.end
       : windowStart + 8;
 
-  const songMeta = await resolveSongStrudelMetadata(request.songId, windowStart, windowEnd);
+  const songMeta =
+    precomputed?.songMeta ??
+    (await resolveSongMetadata(request.songId, windowStart, windowEnd, undefined, signal));
   if (signal?.aborted) {
     throw createAbortError();
   }
 
-  const graph = resolveComposerGraph(request, songMeta);
+  const graph = precomputed?.graph ?? resolveComposerGraph(request, songMeta);
 
   emit({
     type: 'graph',
@@ -358,9 +418,10 @@ export async function runStrudelAgentStream(params: {
     estimatedTokens: graph.estimatedTokens,
   });
 
+  const layerLabel = graph.targetLayers.length ? graph.targetLayers.join(' + ') : 'arrangement';
   emit({
     type: 'status',
-    step: `Graph routed [${graph.targetLayers.join('+').toUpperCase()}] • ${graph.archetypeLabel} (${graph.estimatedTokens} tok)`,
+    step: `Composing ${layerLabel} (${graph.archetypeLabel})...`,
   });
 
   let committedCode = '';
@@ -407,9 +468,9 @@ export async function runStrudelAgentStream(params: {
         emit({ type: 'status', step: 'Reading Synth & Filter Library...' });
         const role: SynthTargetRole =
           args.role === 'bass' ||
-          args.role === 'chords' ||
-          args.role === 'arp' ||
-          args.role === 'transform'
+            args.role === 'chords' ||
+            args.role === 'arp' ||
+            args.role === 'transform'
             ? args.role
             : 'full';
         return getSynthsLibraryContext(role);
@@ -471,7 +532,7 @@ export async function runStrudelAgentStream(params: {
       temperature: 0.4,
       maxTokens: COMPOSER_MAX_TOKENS,
       timeoutMs,
-      errorPrefix: 'Nemotron Strudel composer turn',
+      errorPrefix: 'Pattern generation failed',
       onToolCallReady: async (call) => {
         if (signal?.aborted) return;
         if (call.name === 'read_drums_library') activeMountedLibraries.add('drums');
