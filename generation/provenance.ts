@@ -589,3 +589,194 @@ export function classifyDagProvenance(input: DagProvenanceInput): DagClassificat
     hasAiStems,
   };
 }
+
+export async function signAudioProvenance(
+  buffer: Buffer,
+  mimeType: string,
+  meta: ProvenanceMetadata,
+  explicitMaterials?: ProvenanceMaterials | null,
+): Promise<SignResult> {
+  const materials = explicitMaterials === undefined ? loadProvenanceMaterials() : explicitMaterials;
+  if (!materials) {
+    return { buffer, signed: false };
+  }
+
+  const normalizedMime = normalizeAudioMime(mimeType);
+  if (!SIGNABLE_AUDIO_MIMES.has(normalizedMime)) {
+    return { buffer, signed: false };
+  }
+
+  const resolvedDst = meta.digitalSourceType || TRAINED_ALGORITHMIC_MEDIA_URI;
+  const when = meta.createdAt ?? new Date().toISOString();
+  const softwareAgent = { name: 'RawChunks', version: '2.5.0' };
+  const normalizedRegions: TemporalRegionOfInterest[] = (meta.regionsOfInterest ?? [])
+    .filter((roi) => Array.isArray(roi?.region) && roi.region.length > 0)
+    .map((roi) => {
+      const resolvedType = roi.type ?? roi.role;
+      return {
+        region: roi.region.map((rng) => ({
+          type: 'temporal' as const,
+          time: {
+            type: 'npt' as const,
+            start: rng.time.start,
+            end: rng.time.end,
+          },
+        })),
+        ...(roi.name ? { name: roi.name } : {}),
+        ...(resolvedType ? { type: resolvedType } : {}),
+        ...(roi.description ? { description: roi.description } : {}),
+      };
+    });
+
+  const requestedAction = meta.action ?? 'c2pa.created';
+  const c2paActions: Array<Record<string, unknown>> =
+    requestedAction === 'c2pa.created'
+      ? [
+          {
+            action: 'c2pa.created',
+            digitalSourceType: resolvedDst,
+            softwareAgent,
+            when,
+            ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
+          },
+        ]
+      : [
+          {
+            action: 'c2pa.created',
+            digitalSourceType: resolvedDst,
+            softwareAgent,
+            when,
+          },
+          {
+            action: requestedAction,
+            digitalSourceType: resolvedDst,
+            softwareAgent,
+            when,
+            ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
+          },
+        ];
+
+  const assertions: NonNullable<ManifestDefinition['assertions']> = [
+    {
+      label: 'c2pa.actions.v2',
+      data: {
+        actions: c2paActions,
+      },
+    },
+    {
+      label: VOICE_ASSERTION_LABEL,
+      data: {
+        songId: meta.songId,
+        takeId: meta.takeId ?? null,
+        voiceId: meta.voiceId ?? null,
+        origin: meta.origin ?? 'generated',
+        attestationId: meta.attestationId ?? null,
+        watermarkCode: meta.watermarkCode ?? null,
+      },
+    },
+  ];
+
+  // Soft-bind AudioSeal 0.2.1 payload on AI / composite assets only (never human-only recordings).
+  if (
+    typeof meta.watermarkCode === 'number' &&
+    Number.isInteger(meta.watermarkCode) &&
+    !isHumanSourceType(resolvedDst)
+  ) {
+    const codeBytes = Buffer.from([(meta.watermarkCode >> 8) & 0xff, meta.watermarkCode & 0xff]);
+    assertions.push({
+      label: SOFT_BINDING_ASSERTION_LABEL,
+      data: {
+        alg: 'audioseal.0.2.1',
+        blocks: [
+          {
+            scope: {},
+            value: codeBytes.toString('base64'),
+          },
+        ],
+      },
+    });
+  }
+
+  if (
+    meta.merkleRoot ||
+    meta.branchId ||
+    meta.snapshotId ||
+    (meta.ingredients && meta.ingredients.length > 0) ||
+    normalizedRegions.length > 0
+  ) {
+    assertions.push({
+      label: PROVENANCE_ASSERTION_LABEL,
+      data: {
+        specVersion: C2PA_SPEC_VERSION,
+        songId: meta.songId,
+        merkleRoot: meta.merkleRoot ?? null,
+        branchId: meta.branchId ?? null,
+        snapshotId: meta.snapshotId ?? null,
+        digitalSourceType: resolvedDst,
+        ingredients: (meta.ingredients ?? []).map((ing) => ({
+          id: ing.id,
+          title: ing.title,
+          role: ing.role,
+          origin: ing.origin,
+          digitalSourceType: ing.digitalSourceType,
+          blobHash: ing.blobHash ?? null,
+          watermarkCode: ing.origin !== 'human' ? (ing.watermarkCode ?? null) : null,
+        })),
+        ...(normalizedRegions.length > 0 ? { regionsOfInterest: normalizedRegions } : {}),
+      },
+    });
+  }
+
+  const ingredients: NonNullable<ManifestDefinition['ingredients']> | undefined =
+    meta.ingredients && meta.ingredients.length > 0
+      ? meta.ingredients.map((ing) => ({
+          title: ing.title,
+          format: ing.format ?? 'audio/wav',
+          instance_id: ing.id,
+          relationship: 'componentOf',
+          digital_source_type: ing.digitalSourceType,
+          ...(ing.blobHash ? { hash: ing.blobHash } : {}),
+          description: `${ing.role}:${ing.origin}`,
+        }))
+      : undefined;
+
+  const manifest: ManifestDefinition = {
+    claim_version: 2,
+    claim_generator_info: [{ name: 'RawChunks', version: '2.5.0', specVersion: C2PA_SPEC_VERSION }],
+    title: meta.title || meta.songId,
+    format: normalizedMime,
+    ...(ingredients ? { ingredients } : {}),
+    assertions,
+  };
+
+  const tsaUrl = materials.tsaUrl === undefined ? DEFAULT_C2PA_TSA_URL : materials.tsaUrl || undefined;
+  const certs = splitPemCertificates(materials.certChainPem);
+  const privateKey = createPrivateKey({ key: materials.privateKeyPem, format: 'pem' });
+  const builder = await Builder.withJsonAsync(manifest);
+  const signer = CallbackSigner.newSigner(
+    {
+      alg: 'es256',
+      certs,
+      reserveSize: CALLBACK_SIGNER_RESERVE_BYTES,
+      tsaUrl,
+      directCoseHandling: false,
+    },
+    async (data) => {
+      const sign = createSign('SHA256');
+      sign.update(data);
+      sign.end();
+      return sign.sign(privateKey);
+    },
+  );
+
+  const output: { buffer: Buffer | null } = { buffer: null };
+  const manifestBuf = await builder.signAsync(signer, { buffer, mimeType: normalizedMime }, output);
+  if (!output.buffer || !output.buffer.byteLength) {
+    throw new Error('C2PA signing produced an empty audio buffer');
+  }
+  return {
+    buffer: output.buffer,
+    signed: true,
+    manifestBytes: manifestBuf.byteLength,
+  };
+}
