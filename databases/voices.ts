@@ -70,6 +70,13 @@ export async function listPendingVoices(limit = 20, statuses?: Voice['status'][]
   return songDb.select().from(voices).where(statuses ? inArray(voices.status, statuses) : notInArray(voices.status, ['ready', 'error'])).orderBy(sql`${voices.metadata}->>'reconciled_at' asc nulls first`, voices.created_at).limit(limit);
 }
 export async function listVoiceInventory(): Promise<Voice[]> { return songDb.select().from(voices).orderBy(voices.created_at); }
+export async function findVoicesByWatermarkCode(code: number): Promise<Voice[]> {
+  return songDb.select().from(voices).where(eq(voices.watermark_code, code)).orderBy(desc(voices.created_at));
+}
+export async function deleteVoice(id: string): Promise<boolean> {
+  const rows = await songDb.delete(voices).where(eq(voices.id, id)).returning({ id: voices.id });
+  return rows.length > 0;
+}
 export async function updateVoice(id: string, updates: Partial<NewVoice>): Promise<Voice | null> {
   if (['id', 'creator', 'created_at'].some(key => key in updates)) throw new Error('Voice identity and ownership cannot be updated');
   return (await songDb.update(voices).set(updates).where(eq(voices.id, id)).returning())[0] ?? null;
@@ -86,6 +93,15 @@ export async function consolidateVoiceSample(id: string, updates: Pick<NewVoice,
 }
 export async function listAdaptersByGroup(group: string): Promise<VoiceAdapter[]> {
   return songDb.select().from(voiceAdapters).where(eq(voiceAdapters.training_group, group)).orderBy(desc(voiceAdapters.created_at));
+}
+export async function getVoiceAdapterById(id: string): Promise<VoiceAdapter | null> {
+  return (await songDb.select().from(voiceAdapters).where(eq(voiceAdapters.id, id)).limit(1))[0] ?? null;
+}
+export async function getVoiceAdapterByTaskId(taskId: string): Promise<VoiceAdapter | null> {
+  return (await songDb.select().from(voiceAdapters).where(eq(voiceAdapters.task_id, taskId)).limit(1))[0] ?? null;
+}
+export async function listVoicesByTrainingGroup(group: string): Promise<Voice[]> {
+  return songDb.select().from(voices).where(eq(voices.training_group, group)).orderBy(desc(voices.created_at));
 }
 export async function createVoiceAdapter(data: NewVoiceAdapter): Promise<VoiceAdapter> {
   try {
