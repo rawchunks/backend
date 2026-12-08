@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { sanitizeTaskError } from '../broker/errors.js';
 import { enqueueSnippet } from '../broker/queues.js';
 import { settleTaskPayment } from '../broker/payment.js';
 import { generateSchema } from './schema.js';
@@ -8,10 +9,14 @@ import { createSong, finalizeSong, getSongById, countUntitledSongsByCreator } fr
 import { addSongToAlbum, getAlbumById } from '../databases/albums.js';
 import { parseAddress } from '../databases/address.js';
 import { checkUserOrPair } from '../databases/guard.js';
-import { attachVoice } from '../voice/service.js';
-import { isInFlightAudio, persistAudioToR2 } from '../storage/r2.js';
+import { ensureCleanInstantSample, resolveVoice, deriveWatermarkCode } from '../voice/service.js';
+import { isInFlightAudio, persistAudioToR2, readAudio, uploadToR2 } from '../storage/r2.js';
+import { runDspTask } from '../editing/pool.js';
+import { isProvenanceConfigured, signAudioProvenance } from './provenance.js';
 import { scribeQueue } from '../scribe/queue.js';
 import { partitionSongTags } from '../options/tags.js';
+
+export const DEFAULT_VARIATIONS = 2;
 
 export const VARIATIONS = 2;
 
@@ -30,9 +35,10 @@ export interface Generate {
   audioDuration?: number;
   seed?: number;
   voiceId?: string;
-  voiceMode?: 'reference' | 'trained';
-  voiceReferenceUrl?: string;
+  voiceMode?: 'instant' | 'trained';
   voiceCoverStrength?: number;
+  voicePitch?: 'auto' | number;
+  voiceHarmony?: boolean;
   tags?: string[];
   genres?: string[];
   production?: string[];
@@ -50,7 +56,7 @@ export interface Generate {
 
 export interface Slot {
   id: string;
-  variation: 1 | 2;
+  variation: number;
   title: string;
 }
 
@@ -60,6 +66,23 @@ function buildConditioningPrompt(promptText: string, tags: string[]): string {
   const missing = tags.filter(tag => !lowerPrompt.includes(tag.toLowerCase()));
   if (!missing.length) return promptText;
   return promptText ? `${promptText}, ${missing.join(', ')}` : missing.join(', ');
+}
+
+interface VoiceSwapSpec {
+  kind?: 'trained' | 'instant';
+  modelUrl?: string;
+  modelDigest?: string;
+  indexUrl?: string;
+  indexDigest?: string;
+  refAudioUrl?: string;
+  targetF0Hz?: number;
+  targetF0IqrSt?: number;
+  pitch: 'auto' | number;
+  resemblance: number;
+  blend: number;
+  keepHarmonies: boolean;
+  space: 'off' | 'front' | 'wide' | 'close';
+  watermarkCode: number;
 }
 
 interface Context {
@@ -76,11 +99,92 @@ interface Context {
   creator: string;
   submitted?: Generate;
   urls?: string[];
+  swappedUrls?: string[];
   durations?: Array<number | undefined>;
   metas?: AudioMeta[];
   audioUrls?: string[];
   voice?: Record<string, unknown>;
+  voiceSwap?: VoiceSwapSpec;
+  watermarkCode?: number;
   result?: any;
+}
+
+const FINALIZING_START_PROGRESS = 88;
+const FINALIZING_STAGE_2_MS = 500;
+const FINALIZING_STAGE_3_MS = 1_100;
+const MAX_TRACKED_FINALIZING_TASKS = 2048;
+const C2PA_WORKER_TIMEOUT_MS = 60_000;
+
+const finalizingSince = new Map<string, number>();
+let postFinalizeChain: Promise<void> = Promise.resolve();
+
+function trackFinalizingProgress(taskId: string, reported: number, hasVoiceSwap = false): number {
+  if (!Number.isFinite(reported) || reported < FINALIZING_START_PROGRESS) {
+    return reported;
+  }
+  if (hasVoiceSwap) {
+    return Math.min(89, Math.max(FINALIZING_START_PROGRESS, Math.round(reported)));
+  }
+  const now = Date.now();
+  let started = finalizingSince.get(taskId);
+  if (started === undefined) {
+    if (finalizingSince.size >= MAX_TRACKED_FINALIZING_TASKS) {
+      const oldest = finalizingSince.keys().next().value;
+      if (oldest !== undefined) finalizingSince.delete(oldest);
+    }
+    started = now;
+    finalizingSince.set(taskId, started);
+  }
+  const elapsed = now - started;
+  const milestone =
+    elapsed >= FINALIZING_STAGE_3_MS
+      ? 96
+      : elapsed >= FINALIZING_STAGE_2_MS
+        ? 92
+        : 88;
+  return Math.min(96, Math.max(Math.round(reported), milestone));
+}
+
+function clearFinalizingProgress(taskId: string): void {
+  finalizingSince.delete(taskId);
+}
+
+function enqueuePostFinalize(label: string, job: () => Promise<void>): void {
+  postFinalizeChain = postFinalizeChain.then(
+    () =>
+      new Promise<void>((resolve) => {
+        setImmediate(() => {
+          void job()
+            .catch((err) => {
+              console.warn(`[Generation] ${label} failed:`, err instanceof Error ? err.message : err);
+            })
+            .finally(resolve);
+        });
+      }),
+  );
+}
+
+export function flushPostFinalize(): Promise<void> {
+  return postFinalizeChain;
+}
+
+async function signProvenanceOffThread(
+  buffer: Buffer,
+  contentType: string,
+  meta: Parameters<typeof signAudioProvenance>[2],
+) {
+  const raw = await runDspTask<{ buffer: Uint8Array | Buffer; signed: boolean; manifestBytes?: number }>(
+    'c2pa',
+    { audio: buffer, mimeType: contentType, meta },
+    () => signAudioProvenance(buffer, contentType, meta),
+    C2PA_WORKER_TIMEOUT_MS,
+  );
+  return {
+    ...raw,
+    buffer: Buffer.isBuffer(raw.buffer)
+      ? raw.buffer
+      : Buffer.from(raw.buffer.buffer, raw.buffer.byteOffset, raw.buffer.byteLength),
+  };
 }
 
 function failure(message: string, statusCode = 400): Error {
