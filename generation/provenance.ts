@@ -312,3 +312,280 @@ function splitPemCertificates(chainPem: Buffer): Buffer[] {
   }
   return certs;
 }
+
+const SIGNABLE_AUDIO_MIMES = new Set(['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/m4a']);
+
+const AI_GENERATION_TASKS = new Set([
+  'text2music',
+  'repaint',
+  'edit',
+  'extend',
+  'lego',
+  'layer',
+  'complete',
+  'accompany',
+  'remix',
+  'cover',
+  'extract',
+]);
+const HUMAN_LANE_KINDS = new Set(['midi', 'synth', 'drums', 'sampler', 'pattern']);
+const VOCAL_ROLE_NAMES = new Set(['vocals', 'vocal', 'lead', 'backing', 'backing_vocals', 'choir', 'voice']);
+const AI_POST_MODELS = new Set(['dereverb', 'debleed', 'hsvc-48k']);
+
+function isHumanSourceType(uri: string): boolean {
+  return uri === DIGITAL_CAPTURE_URI || uri === DIGITAL_CREATION_URI;
+}
+
+function digitalSourceTypeForOrigin(origin: StemOrigin, kind?: string): string {
+  if (origin === 'human') {
+    return kind && HUMAN_LANE_KINDS.has(kind) ? DIGITAL_CREATION_URI : DIGITAL_CAPTURE_URI;
+  }
+  if (origin === 'composite') {
+    return COMPOSITE_WITH_TRAINED_ALGORITHMIC_MEDIA_URI;
+  }
+  return TRAINED_ALGORITHMIC_MEDIA_URI;
+}
+
+function inferRole(name: string, kind?: string): DisclosureCategory {
+  const lower = name.trim().toLowerCase();
+  if (VOCAL_ROLE_NAMES.has(lower)) return 'vocals';
+  if (kind === 'bus') return 'postProduction';
+  return 'instrumentation';
+}
+
+function isAiModel(model?: string | null): boolean {
+  if (!model) return false;
+  const lower = model.trim().toLowerCase();
+  return lower.startsWith('acestep') || lower.startsWith('hsvc') || lower.startsWith('demucs') || lower.startsWith('bs-roformer') || lower.startsWith('duality');
+}
+
+function isAiTake(take: { task?: string | null; model?: string | null }): boolean {
+  if ((take.model ?? '').trim().toLowerCase() === 'slice') return false;
+  const task = (take.task ?? '').trim().toLowerCase();
+  return AI_GENERATION_TASKS.has(task) || isAiModel(take.model);
+}
+
+function combineCategoryOrigin(origins: StemOrigin[]): CategoryOrigin {
+  if (origins.length === 0) return 'none';
+  const hasHuman = origins.includes('human');
+  const hasAi = origins.includes('ai');
+  const hasComposite = origins.includes('composite');
+  if (hasComposite || (hasHuman && hasAi)) return 'ai-assisted';
+  if (hasAi) return 'ai-generated';
+  return 'human';
+}
+
+export interface DagProvenanceInput {
+  songOrigin?: string | null;
+  merkleRoot?: string | null;
+  lanes?: ReadonlyArray<{
+    id: string;
+    track_id?: string;
+    name: string;
+    kind?: string;
+    blob_hash?: string | null;
+    audio_url?: string | null;
+    config?: Record<string, unknown> | null;
+  }>;
+  takes?: ReadonlyArray<{
+    id: string;
+    stem_id?: string | null;
+    task?: string | null;
+    model?: string | null;
+    url?: string | null;
+    is_active?: boolean | null;
+    provenance?: {
+      layerName?: string;
+      parameters?: Record<string, unknown>;
+    } | null;
+  }>;
+  blobs?: ReadonlyMap<
+    string,
+    {
+      hash: string;
+      content_type?: string | null;
+      scan_id?: string | null;
+      scan_status?: string | null;
+      ai_allowed?: boolean | null;
+    }
+  >;
+  snapshots?: ReadonlyArray<{
+    provenance?: string | null;
+  }>;
+}
+
+/**
+ * Classifies per-stem and song-level provenance strictly from Neon Merkle-DAG
+ * records (`lanes`, `blobs`, `takes`, `snapshots`) for C2PA v2.5 and DDEX ERN 4.3.
+ */
+export function classifyDagProvenance(input: DagProvenanceInput): DagClassification {
+  const lanes = input.lanes ?? [];
+  const takes = input.takes ?? [];
+  const blobs = input.blobs ?? new Map();
+  const snapshots = input.snapshots ?? [];
+
+  const takesByUrl = new Map<string, (typeof takes)[number]>();
+  const takesByStem = new Map<string, (typeof takes)[number]>();
+  for (const take of takes) {
+    if (take.url && (!takesByUrl.has(take.url) || take.is_active)) {
+      takesByUrl.set(take.url, take);
+    }
+    if (take.stem_id && (!takesByStem.has(take.stem_id) || take.is_active)) {
+      takesByStem.set(take.stem_id, take);
+    }
+  }
+
+  const ingredients: StemIngredient[] = [];
+  const vocalOrigins: StemOrigin[] = [];
+  const instOrigins: StemOrigin[] = [];
+  const matchedTakeIds = new Set<string>();
+
+  for (const lane of lanes) {
+    const kind = lane.kind ?? 'audio';
+    const config = lane.config && typeof lane.config === 'object' ? lane.config : {};
+    const explicitOrigin = config.origin === 'human' || config.origin === 'composite' || config.origin === 'ai'
+      ? config.origin
+      : null;
+    const blob = lane.blob_hash ? blobs.get(lane.blob_hash) : undefined;
+    const matchedTake =
+      (lane.audio_url ? takesByUrl.get(lane.audio_url) : undefined) ??
+      (lane.track_id ? takesByStem.get(lane.track_id) : undefined);
+    if (matchedTake) {
+      matchedTakeIds.add(matchedTake.id);
+    }
+
+    let origin: StemOrigin;
+    if (explicitOrigin) {
+      origin = explicitOrigin;
+    } else if (matchedTake && isAiTake(matchedTake)) {
+      origin = blob?.scan_id ? 'composite' : 'ai';
+    } else if (HUMAN_LANE_KINDS.has(kind)) {
+      origin = 'human';
+    } else if (blob && (blob.scan_id || blob.scan_status === 'exempt')) {
+      origin = 'human';
+    } else if (input.songOrigin === 'uploaded' || input.songOrigin === 'recorded') {
+      origin = 'human';
+    } else {
+      origin = 'ai';
+    }
+
+    const role = inferRole(lane.name, kind);
+    const params = matchedTake?.provenance?.parameters as Record<string, unknown> | undefined;
+    const wmRaw = params?.watermarkCode ?? params?.watermark_code ?? config.watermarkCode;
+    const watermarkCode =
+      origin !== 'human' && typeof wmRaw === 'number' && Number.isInteger(wmRaw) ? wmRaw : null;
+
+    const ingredient: StemIngredient = {
+      id: lane.id,
+      title: lane.name,
+      role,
+      kind,
+      origin,
+      digitalSourceType: digitalSourceTypeForOrigin(origin, kind),
+      blobHash: lane.blob_hash ?? null,
+      format: blob?.content_type ?? 'audio/wav',
+      watermarkCode,
+      model: matchedTake?.model ?? null,
+    };
+    ingredients.push(ingredient);
+    if (role === 'vocals') vocalOrigins.push(origin);
+    else if (role === 'instrumentation') instOrigins.push(origin);
+  }
+
+  if (ingredients.length === 0 && takes.length > 0) {
+    for (const take of takes) {
+      const isAi = isAiTake(take);
+      const origin: StemOrigin = isAi
+        ? 'ai'
+        : input.songOrigin === 'uploaded' || input.songOrigin === 'recorded'
+          ? 'human'
+          : 'ai';
+      const title = take.provenance?.layerName || take.task || take.id;
+      const role = inferRole(title);
+      const params = take.provenance?.parameters as Record<string, unknown> | undefined;
+      const wmRaw = params?.watermarkCode ?? params?.watermark_code;
+      const watermarkCode =
+        origin !== 'human' && typeof wmRaw === 'number' && Number.isInteger(wmRaw) ? wmRaw : null;
+      ingredients.push({
+        id: take.id,
+        title,
+        role,
+        kind: 'audio',
+        origin,
+        digitalSourceType: digitalSourceTypeForOrigin(origin),
+        blobHash: null,
+        format: 'audio/wav',
+        watermarkCode,
+        model: take.model ?? null,
+      });
+      if (role === 'vocals') vocalOrigins.push(origin);
+      else if (role === 'instrumentation') instOrigins.push(origin);
+    }
+  } else if (takes.length > 0) {
+    for (const take of takes) {
+      if (matchedTakeIds.has(take.id) || !isAiTake(take)) continue;
+      const title = take.provenance?.layerName || take.task || take.id;
+      const role = inferRole(title);
+      const params = take.provenance?.parameters as Record<string, unknown> | undefined;
+      const wmRaw = params?.watermarkCode ?? params?.watermark_code;
+      const watermarkCode =
+        typeof wmRaw === 'number' && Number.isInteger(wmRaw) ? wmRaw : null;
+      ingredients.push({
+        id: take.id,
+        title,
+        role,
+        kind: 'audio',
+        origin: 'ai',
+        digitalSourceType: digitalSourceTypeForOrigin('ai'),
+        blobHash: null,
+        format: 'audio/wav',
+        watermarkCode,
+        model: take.model ?? null,
+      });
+      if (role === 'vocals') vocalOrigins.push('ai');
+      else if (role === 'instrumentation') instOrigins.push('ai');
+    }
+  }
+
+  const hasHumanStems = ingredients.some((item) => item.origin === 'human' || item.origin === 'composite');
+  const hasAiStems = ingredients.some((item) => item.origin === 'ai' || item.origin === 'composite');
+
+  let classification: StemOrigin;
+  if (hasHumanStems && hasAiStems) {
+    classification = 'composite';
+  } else if (hasHumanStems && !hasAiStems) {
+    classification = 'human';
+  } else if (!hasHumanStems && hasAiStems) {
+    classification = 'ai';
+  } else {
+    classification = input.songOrigin === 'uploaded' || input.songOrigin === 'recorded' ? 'human' : 'ai';
+  }
+
+  const hasAiCompositionTake = takes.some((t) => t.task === 'text2music' || t.task === 'complete');
+  const hasAiEditTake = takes.some((t) => t.task === 'edit' || t.task === 'repaint' || t.task === 'extend' || t.task === 'lego' || t.task === 'remix');
+  const composition: CategoryOrigin =
+    hasAiCompositionTake && !hasHumanStems
+      ? 'ai-generated'
+      : hasAiCompositionTake || hasAiEditTake || hasAiStems
+        ? (hasHumanStems ? 'ai-assisted' : 'ai-generated')
+        : 'human';
+
+  const hasCopilotSnapshot = snapshots.some((s) => s.provenance === 'copilot');
+  const hasAiPostTake = takes.some((t) => AI_POST_MODELS.has((t.model ?? '').toLowerCase()));
+  const postProduction: CategoryOrigin = hasCopilotSnapshot || hasAiPostTake ? 'ai-assisted' : 'human';
+
+  return {
+    classification,
+    digitalSourceType: digitalSourceTypeForOrigin(classification),
+    merkleRoot: input.merkleRoot ?? null,
+    ingredients,
+    categories: {
+      vocals: combineCategoryOrigin(vocalOrigins),
+      instrumentation: combineCategoryOrigin(instOrigins),
+      composition,
+      postProduction,
+    },
+    hasHumanStems,
+    hasAiStems,
+  };
+}
