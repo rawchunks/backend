@@ -6,10 +6,7 @@ export async function resolveCoverContext(input: Cover, request?: any): Promise<
   if (!input.songId) return input;
 
   if (request) {
-    const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
-    if (!isTestMode || request.headers?.['x-test-require-session']) {
-      await readSong(request, input.songId);
-    }
+    await readSong(request, input.songId);
   }
 
   const project = await getFullSongProject(input.songId);

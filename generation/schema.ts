@@ -4,18 +4,22 @@ export const generateSchema = z.object({
   creatorAddress: z.string().min(10), prompt: z.string().optional().default(''),
   licenses: z.number().int().nonnegative().optional(), stream_price: z.number().finite().nonnegative().optional(), license_price: z.number().finite().nonnegative().optional(),
   title: z.string().optional(), image: z.string().optional(), albumId: z.string().optional(), lyrics: z.string().optional(), instrumental: z.boolean().optional(),
-  modelVariant: z.enum(['turbo', 'sft']).default('turbo'), vocalLanguage: z.string().optional(),
+  modelVariant: z.enum(['turbo', 'sft']).default('turbo'),
+  vocalLanguage: z.string().optional(),
   bpm: z.number().finite().min(30).max(300).optional(), keyScale: z.string().optional(),
   audioDuration: z.number().finite().min(5).max(300).optional(), seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(), voiceId: z.string().min(1).optional(),
-  voiceReferenceUrl: z.string().url().optional(), voiceCoverStrength: z.number().finite().min(0).max(1).optional(), tags: z.array(z.string()).optional(),
+  voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
+  voicePitch: z.union([z.literal('auto'), z.number().int().min(-12).max(12)]).optional(),
+  voiceHarmony: z.boolean().optional(),
+  tags: z.array(z.string()).optional(),
   genres: z.array(z.string()).optional(), production: z.array(z.string()).optional(), mood: z.array(z.string()).optional(), vocal: z.array(z.string()).optional(),
   timeSignature: z.enum(['2', '3', '4', '6']).optional(),
-  voiceMode: z.enum(['reference', 'trained']).optional(),
+  voiceMode: z.enum(['instant', 'trained']).optional(),
   thinking: z.boolean().optional(),
   useAdg: z.boolean().optional(),
   lmCfgScale: z.number().finite().min(1).max(5).optional(),
   lmTemperature: z.number().finite().min(0.1).max(2).optional(),
-}).superRefine((value, context) => {
+}).strict().superRefine((value, context) => {
   const promptTrimmed = (value.prompt ?? '').trim();
   if (promptTrimmed.length > 0 && promptTrimmed.length < 3) {
     context.addIssue({ code: 'custom', path: ['prompt'], message: 'Prompt must be at least 3 characters' });
@@ -29,8 +33,7 @@ export const generateSchema = z.object({
   } else if (!value.instrumental && !hasPrompt && !hasLyrics && !hasTags) {
     context.addIssue({ code: 'custom', path: ['prompt'], message: 'Either prompt or lyrics is required for non-instrumental songs' });
   }
-  if (value.voiceId && value.voiceReferenceUrl) context.addIssue({ code: 'custom', path: ['voiceReferenceUrl'], message: 'Choose a saved voice or direct reference audio' });
-  if (value.voiceId && !value.voiceMode) context.addIssue({ code: 'custom', path: ['voiceMode'], message: 'Choose reference audio or a prepared saved voice' });
+  if (value.voiceId && !value.voiceMode) context.addIssue({ code: 'custom', path: ['voiceMode'], message: 'Choose instant or trained voice mode' });
   if (value.voiceMode === 'trained' && !value.voiceId) context.addIssue({ code: 'custom', path: ['voiceId'], message: 'A trained voice requires its saved voice ID' });
-  if (value.voiceMode === 'reference' && !value.voiceId && !value.voiceReferenceUrl) context.addIssue({ code: 'custom', path: ['voiceId'], message: 'A reference voice requires saved or direct audio' });
+  if (value.voiceMode === 'instant' && !value.voiceId) context.addIssue({ code: 'custom', path: ['voiceId'], message: 'An instant voice requires its saved voice ID' });
 });
