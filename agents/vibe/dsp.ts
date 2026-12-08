@@ -1,44 +1,69 @@
-import { readSample, readWave } from '../../editing/audio.js';
-import { ROOT_NOTES, normalizeBpm, normalizeKeyScale } from './parameters.js';
+import { decodeWave, readSample, readWave, type Wave } from '../../editing/audio.js';
+import { ROOT_NOTES } from '../../options/catalog.js';
 
-export interface Features {
+export interface Acoustic {
   durationSec: number;
   bpm: number;
   keyScale: string;
-  scaleMode: 'major' | 'minor';
-  meanPitchHz: number;
+  keyConfidence: number;
   pitchRangeSemitones: number;
-  contour: string;
-  groove: string;
+  contour: 'arch' | 'ascending' | 'descending' | 'steady' | 'undulating';
   onsetRatePerSec: number;
-  energyLevel: 'soft' | 'moderate' | 'high';
-  energyTrend: 'steady' | 'building' | 'fading';
-  vocalTone: string;
-  mood: string;
+  energyLevel: 'quiet' | 'moderate' | 'loud';
+  energyTrend: 'building' | 'steady' | 'fading';
 }
 
 // Krumhansl-Kessler key profiles (C, C#, D, D#, E, F, F#, G, G#, A, A#, B)
 const MAJOR_PROFILE = [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88];
 const MINOR_PROFILE = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17];
 
-function parseWavBuffer(buffer: Buffer): { samples: Float32Array; sampleRate: number } | null {
-  let wave;
-  try {
-    wave = readWave(buffer);
-  } catch {
-    return null;
-  }
-  if (wave.frames <= 0) return null;
+const MIN_BPM = 30;
+const MAX_BPM = 300;
+const SILENCE_PEAK_THRESHOLD = 0.005;
+const SILENCE_RMS_THRESHOLD = 0.002;
 
-  const samples = new Float32Array(wave.frames);
-  for (let i = 0; i < wave.frames; i++) {
-    let monoSum = 0;
-    for (let ch = 0; ch < wave.channels; ch++) {
-      monoSum += readSample(wave, i, ch);
+async function loadWave(buffer: Buffer): Promise<Wave | null> {
+  if (!buffer || buffer.length < 32) return null;
+  try {
+    return readWave(buffer);
+  } catch {
+    try {
+      const decoded = await decodeWave(buffer);
+      return readWave(decoded);
+    } catch {
+      return null;
     }
-    samples[i] = Math.max(-1, Math.min(1, monoSum / wave.channels));
   }
-  return { samples, sampleRate: Math.max(8000, wave.rate) };
+}
+
+function extractMonoSamples(wave: Wave): { samples: Float32Array; sampleRate: number; durationSec: number } | null {
+  if (wave.frames <= 0 || wave.channels <= 0 || wave.rate <= 0) return null;
+  const durationSec = Number((wave.frames / wave.rate).toFixed(2));
+  if (!Number.isFinite(durationSec) || durationSec < 0.25) return null;
+
+  const decimate = wave.rate > 22050 ? Math.max(1, Math.round(wave.rate / 16000)) : 1;
+  const outFrames = Math.floor(wave.frames / decimate);
+  if (outFrames < 400) return null;
+
+  const samples = new Float32Array(outFrames);
+  const invChannels = 1 / wave.channels;
+  const invDecimate = 1 / decimate;
+
+  for (let outIdx = 0; outIdx < outFrames; outIdx++) {
+    let blockSum = 0;
+    const base = outIdx * decimate;
+    for (let k = 0; k < decimate; k++) {
+      let monoSum = 0;
+      for (let ch = 0; ch < wave.channels; ch++) {
+        monoSum += readSample(wave, base + k, ch);
+      }
+      blockSum += monoSum * invChannels;
+    }
+    const value = blockSum * invDecimate;
+    samples[outIdx] = value < -1 ? -1 : value > 1 ? 1 : value;
+  }
+
+  return { samples, sampleRate: Math.max(8000, wave.rate / decimate), durationSec };
 }
 
 function estimateFramePitchYin(frame: Float32Array, sampleRate: number): { f0: number; clarity: number } {
@@ -124,74 +149,57 @@ function correlateChroma(chroma: number[], profile: number[], shift: number): nu
 }
 
 /**
- * Extracts musical & paralinguistic features (BPM, Key/Scale, Melodic Contour, Groove, Energy, Vocal Timbre, Mood)
- * from a WAV buffer in <15ms with zero external binary dependencies.
+ * Extracts structured mathematical acoustic features (duration, BPM, key/scale + correlation confidence,
+ * pitch range, melodic contour, onset density, energy level & trend) from WAV or container audio.
+ * Returns null if the buffer is unreadable, too short, or silent.
  */
-export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
-  const parsed = parseWavBuffer(buffer);
-  if (!parsed || parsed.samples.length < 400) {
-    return {
-      durationSec: 4,
-      bpm: 115,
-      keyScale: 'A minor',
-      scaleMode: 'minor',
-      meanPitchHz: 220,
-      pitchRangeSemitones: 5,
-      contour: 'flowing melodic motif',
-      groove: 'steady rhythmic pulse',
-      onsetRatePerSec: 1.8,
-      energyLevel: 'moderate',
-      energyTrend: 'steady',
-      vocalTone: 'natural, expressive vocal delivery',
-      mood: 'reflective, emotional and atmospheric',
-    };
-  }
+export async function extractAcousticFeatures(
+  buffer: Buffer,
+  _mimeType?: string,
+): Promise<Acoustic | null> {
+  const wave = await loadWave(buffer);
+  if (!wave) return null;
 
-  const { samples, sampleRate } = parsed;
-  const durationSec = Math.max(0.5, Number((samples.length / sampleRate).toFixed(2)));
+  const mono = extractMonoSamples(wave);
+  if (!mono) return null;
+
+  const { samples, sampleRate, durationSec } = mono;
 
   let peakAbs = 0;
+  let totalSq = 0;
   for (let i = 0; i < samples.length; i++) {
-    const a = Math.abs(samples[i]);
+    const s = samples[i];
+    const a = Math.abs(s);
     if (a > peakAbs) peakAbs = a;
+    totalSq += s * s;
   }
-  const normGain = peakAbs > 0.01 ? 0.85 / peakAbs : 1;
+  const overallRms = Math.sqrt(totalSq / samples.length);
+  if (peakAbs < SILENCE_PEAK_THRESHOLD || overallRms < SILENCE_RMS_THRESHOLD) {
+    return null;
+  }
 
-  const frameSize = Math.floor(sampleRate * 0.032);
-  const hopSize = Math.floor(sampleRate * 0.016);
-  const numFrames = Math.max(1, Math.floor((samples.length - frameSize) / hopSize));
+  const normGain = 0.85 / peakAbs;
+  const frameSize = Math.max(128, Math.floor(sampleRate * 0.032));
+  const hopSize = Math.max(64, Math.floor(sampleRate * 0.016));
+  const numFrames = Math.floor((samples.length - frameSize) / hopSize);
+  if (numFrames < 4) return null;
 
   const rmsEnv = new Float32Array(numFrames);
-  const zcrEnv = new Float32Array(numFrames);
-  const hfRatioEnv = new Float32Array(numFrames);
-  const chroma = new Array(12).fill(0);
-  const voicedMidiNotes: { frameIdx: number; midi: number; hz: number; weight: number }[] = [];
+  const chroma = new Array<number>(12).fill(0);
+  const voicedMidiNotes: { frameIdx: number; midi: number; weight: number }[] = [];
   const frameBuf = new Float32Array(frameSize);
 
   for (let f = 0; f < numFrames; f++) {
     const start = f * hopSize;
     let sumSq = 0;
-    let diffSq = 0;
-    let zeroCrossings = 0;
-
     for (let i = 0; i < frameSize; i++) {
       const s = samples[start + i] * normGain;
       frameBuf[i] = s;
       sumSq += s * s;
-      if (i > 0) {
-        const prev = frameBuf[i - 1];
-        const d = s - prev;
-        diffSq += d * d;
-        if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) {
-          zeroCrossings++;
-        }
-      }
     }
 
     const rms = Math.sqrt(sumSq / frameSize);
     rmsEnv[f] = rms;
-    zcrEnv[f] = zeroCrossings / frameSize;
-    hfRatioEnv[f] = sumSq > 1e-7 ? Math.sqrt(diffSq / Math.max(1e-7, sumSq)) : 0;
 
     if (rms > 0.045 && f % 2 === 0) {
       const { f0, clarity } = estimateFramePitchYin(frameBuf, sampleRate);
@@ -200,7 +208,7 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
         const pitchClass = ((Math.round(midi) % 12) + 12) % 12;
         const weight = rms * clarity;
         chroma[pitchClass] += weight;
-        voicedMidiNotes.push({ frameIdx: f, midi, hz: f0, weight });
+        voicedMidiNotes.push({ frameIdx: f, midi, weight });
       }
     }
   }
@@ -219,7 +227,8 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
     if (v > maxOnset) maxOnset = v;
   }
 
-  const minPeakGapFrames = Math.max(2, Math.floor(0.11 / 0.016));
+  const fps = sampleRate / hopSize;
+  const minPeakGapFrames = Math.max(2, Math.floor(0.11 * fps));
   const onsetFrames: number[] = [];
   const peakThreshold = Math.max(0.015, maxOnset * 0.26);
   let lastPeakFrame = -minPeakGapFrames;
@@ -237,12 +246,11 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
   }
 
   const onsetRatePerSec = Number((onsetFrames.length / durationSec).toFixed(2));
-  const fps = sampleRate / hopSize;
   const minLag = Math.max(2, Math.floor((fps * 60) / 180));
   const maxLag = Math.min(numFrames - 2, Math.ceil((fps * 60) / 60));
-  let bestBpm = 110;
-  let bestScore = -1;
 
+  let bestBpm = 0;
+  let bestScore = 0;
   for (let lag = minLag; lag <= maxLag; lag++) {
     let ac = 0;
     for (let f = 0; f + lag < numFrames; f++) {
@@ -257,40 +265,17 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
       bestBpm = Math.round(candidateBpm);
     }
   }
+  const bpm = bestScore > 0 ? Math.max(MIN_BPM, Math.min(MAX_BPM, bestBpm)) : 0;
 
-  if (onsetRatePerSec < 1.1 && bestBpm > 108) {
-    bestBpm = Math.round(bestBpm * 0.75);
-  } else if (onsetRatePerSec > 3.2 && bestBpm < 105) {
-    bestBpm = Math.round(bestBpm * 1.35);
-  }
-  const bpm = normalizeBpm(bestBpm) || 115;
-
-  let ioiCv = 0.25;
-  if (onsetFrames.length >= 3) {
-    const iois: number[] = [];
-    for (let i = 1; i < onsetFrames.length; i++) {
-      iois.push((onsetFrames[i] - onsetFrames[i - 1]) / fps);
-    }
-    const meanIoi = iois.reduce((a, b) => a + b, 0) / iois.length;
-    const variance = iois.reduce((a, b) => a + (b - meanIoi) ** 2, 0) / iois.length;
-    ioiCv = meanIoi > 0 ? Math.sqrt(variance) / meanIoi : 0.25;
-  }
-
-  const groove =
-    onsetRatePerSec < 1.1
-      ? 'slow, spacious legato phrasing with sustained notes'
-      : ioiCv > 0.38
-        ? 'syncopated, bouncy rhythmic cadence with expressive swing'
-        : onsetRatePerSec > 2.8
-          ? 'fast, driving, punchy rhythmic pulse'
-          : 'steady, locked-in rhythmic groove';
-
-  let bestKeyRoot = 'A';
-  let bestScaleMode: 'major' | 'minor' = 'minor';
+  let keyScale = '';
+  let keyConfidence = 0;
   const totalChromaWeight = chroma.reduce((a, b) => a + b, 0);
 
   if (totalChromaWeight > 1e-4) {
+    let bestKeyRoot = '';
+    let bestScaleMode: 'major' | 'minor' = 'minor';
     let maxCorr = -Infinity;
+
     for (let rootIdx = 0; rootIdx < 12; rootIdx++) {
       const majCorr = correlateChroma(chroma, MAJOR_PROFILE, rootIdx);
       if (majCorr > maxCorr) {
@@ -305,75 +290,57 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
         bestScaleMode = 'minor';
       }
     }
+
+    if (Number.isFinite(maxCorr) && maxCorr > 0 && bestKeyRoot) {
+      keyConfidence = Number(Math.max(0, Math.min(1, maxCorr)).toFixed(3));
+      keyScale = `${bestKeyRoot} ${bestScaleMode}`;
+    }
   }
-  const keyScale = normalizeKeyScale(`${bestKeyRoot} ${bestScaleMode}`) || 'A minor';
 
-  let meanPitchHz = 220;
-  let pitchRangeSemitones = 5;
-  let contour = 'flowing melodic motif';
+  let pitchRangeSemitones = 0;
+  let contour: Acoustic['contour'] = 'steady';
 
-  if (voicedMidiNotes.length >= 3) {
+  if (voicedMidiNotes.length >= 2) {
     const sortedMidis = voicedMidiNotes.map((n) => n.midi).sort((a, b) => a - b);
     const p10 = sortedMidis[Math.floor(sortedMidis.length * 0.1)];
     const p90 = sortedMidis[Math.floor(sortedMidis.length * 0.9)];
-    pitchRangeSemitones = Math.max(1, Math.round(p90 - p10));
-    meanPitchHz = Math.round(
-      voicedMidiNotes.reduce((acc, n) => acc + n.hz, 0) / voicedMidiNotes.length,
-    );
+    pitchRangeSemitones = Math.max(0, Math.round(p90 - p10));
+  }
 
+  if (voicedMidiNotes.length >= 3) {
     const third = Math.max(1, Math.floor(voicedMidiNotes.length / 3));
-    const startMidi =
-      voicedMidiNotes.slice(0, third).reduce((a, b) => a + b.midi, 0) / third;
-    const midMidi =
-      voicedMidiNotes.slice(third, third * 2).reduce((a, b) => a + b.midi, 0) /
-      Math.max(1, voicedMidiNotes.slice(third, third * 2).length);
-    const endMidi =
-      voicedMidiNotes.slice(-third).reduce((a, b) => a + b.midi, 0) / third;
+    const startMidi = voicedMidiNotes.slice(0, third).reduce((a, b) => a + b.midi, 0) / third;
+    const midSlice = voicedMidiNotes.slice(third, third * 2);
+    const midMidi = midSlice.reduce((a, b) => a + b.midi, 0) / Math.max(1, midSlice.length);
+    const endMidi = voicedMidiNotes.slice(-third).reduce((a, b) => a + b.midi, 0) / third;
 
     const deltaStartMid = midMidi - startMidi;
     const deltaMidEnd = endMidi - midMidi;
     const deltaTotal = endMidi - startMidi;
 
     if (deltaStartMid > 1.2 && deltaMidEnd < -1.2) {
-      contour = 'arch-shaped melodic motif (rising to a peak then resolving downward)';
+      contour = 'arch';
     } else if (deltaStartMid < -1.2 && deltaMidEnd > 1.2) {
-      contour = 'dipping wave motif (falling then lifting upward at the end)';
+      contour = 'undulating';
     } else if (deltaTotal > 1.5) {
-      contour = 'ascending, uplifting melodic line building in pitch';
+      contour = 'ascending';
     } else if (deltaTotal < -1.5) {
-      contour = 'descending, sighing melodic line resolving lower';
+      contour = 'descending';
+    } else if (pitchRangeSemitones > 3) {
+      contour = 'undulating';
     } else {
-      contour =
-        pitchRangeSemitones <= 3
-          ? 'hypnotic, chant-like motif centered on a tight pitch anchor'
-          : 'rolling, balanced melodic hook';
+      contour = 'steady';
     }
   }
 
   let rawRmsSum = 0;
-  let voicedZcrSum = 0;
-  let voicedHfSum = 0;
-  let voicedCount = 0;
-
   for (let f = 0; f < numFrames; f++) {
     rawRmsSum += rmsEnv[f] / normGain;
-    if (rmsEnv[f] > 0.05) {
-      voicedZcrSum += zcrEnv[f];
-      voicedHfSum += hfRatioEnv[f];
-      voicedCount++;
-    }
   }
-
   const avgRawRms = rawRmsSum / numFrames;
-  const avgZcr = voicedCount > 0 ? voicedZcrSum / voicedCount : 0.06;
-  const avgHf = voicedCount > 0 ? voicedHfSum / voicedCount : 0.35;
 
-  const energyLevel: 'soft' | 'moderate' | 'high' =
-    avgRawRms < 0.045 && onsetRatePerSec < 1.6
-      ? 'soft'
-      : avgRawRms > 0.14 || onsetRatePerSec > 2.6
-        ? 'high'
-        : 'moderate';
+  const energyLevel: Acoustic['energyLevel'] =
+    avgRawRms < 0.045 ? 'quiet' : avgRawRms > 0.14 ? 'loud' : 'moderate';
 
   const halfFrames = Math.max(1, Math.floor(numFrames / 2));
   let firstHalfRms = 0;
@@ -383,52 +350,22 @@ export function extractAudioFeaturesFromWav(buffer: Buffer): Features {
   firstHalfRms /= halfFrames;
   secondHalfRms /= Math.max(1, numFrames - halfFrames);
 
-  const energyTrend: 'steady' | 'building' | 'fading' =
+  const energyTrend: Acoustic['energyTrend'] =
     secondHalfRms > firstHalfRms * 1.22
       ? 'building'
       : secondHalfRms < firstHalfRms * 0.78
         ? 'fading'
         : 'steady';
 
-  const isBright = avgHf > 0.42 || meanPitchHz > 260;
-  const isBreathy = avgZcr > 0.085 || energyLevel === 'soft';
-
-  const vocalTone = [
-    energyLevel === 'soft' ? 'soft, intimate' : energyLevel === 'high' ? 'energetic, projected' : 'warm, natural',
-    isBreathy ? 'breathy' : 'focused',
-    isBright ? 'bright-toned' : 'mellow, low-mid rich',
-  ].join(', ');
-
-  let mood = 'reflective, atmospheric and emotional';
-  if (bestScaleMode === 'minor') {
-    if (bpm < 100 || energyLevel === 'soft') {
-      mood = 'melancholic, wistful, intimate and nocturnal';
-    } else if (energyLevel === 'high' || bpm >= 122) {
-      mood = 'dark, driving, urgent and hypnotic';
-    } else {
-      mood = 'moody, introspective, soulful and bittersweet';
-    }
-  } else if (bpm >= 116 || energyLevel === 'high') {
-    mood = 'upbeat, cheerful, energetic and carefree';
-  } else if (energyLevel === 'soft') {
-    mood = 'tender, dreamy, warm and serene';
-  } else {
-    mood = 'uplifting, hopeful, warm and melodic';
-  }
-
   return {
     durationSec,
     bpm,
     keyScale,
-    scaleMode: bestScaleMode,
-    meanPitchHz,
+    keyConfidence,
     pitchRangeSemitones,
     contour,
-    groove,
     onsetRatePerSec,
     energyLevel,
     energyTrend,
-    vocalTone,
-    mood,
   };
 }
