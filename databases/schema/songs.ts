@@ -1,6 +1,8 @@
 import { pgTable, text, integer, real, boolean, timestamp, jsonb, bigint, index, check, primaryKey } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 
+export type SongOrigin = 'generated' | 'starter' | 'remix';
+
 export type Modes = {
   testnet?: string;
   mainnet?: string;
@@ -25,6 +27,7 @@ export const songs = pgTable('songs', {
   basis: text('basis'),
   source: text('source'), // Original song ID if forked / remixed
   is_remix: boolean('is_remix').default(false).notNull(),
+  origin: text('origin').$type<SongOrigin>().default('generated').notNull(),
   parent_chain_song_id: text('parent_chain_song_id'), // Preserved on-chain parent ID if original source is deleted
   creator: text('creator').notNull(), // User EVM or SVM address
   url: text('url').notNull(), // Master stereo audio URL
@@ -63,6 +66,7 @@ export const songs = pgTable('songs', {
   index('songs_family_idx').on(table.family, table.version),
   index('songs_basis_idx').on(table.basis),
   check('songs_values_check', sql`${table.version} > 0 and ${table.licenses} >= 0 and ${table.stream_price} >= 0 and ${table.stream_price} < 'Infinity'::real and ${table.license_price} >= 0 and ${table.license_price} < 'Infinity'::real and (${table.duration} is null or (${table.duration} >= 0 and ${table.duration} < 'Infinity'::real))`),
+  check('songs_origin_check', sql`${table.origin} in ('generated', 'starter', 'remix')`),
 ]);
 
 export const songEarnings = pgTable('song_earnings', {
