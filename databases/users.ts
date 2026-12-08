@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { verifySignedChallenge } from '../auth/challenge.js';
 import { userSql } from './client.js';
 import { cacheGet, cacheMGet, cacheSet, cacheDel, singleFlight } from './cache.js';
 import { RequestError } from './error.js';
@@ -74,7 +75,9 @@ export interface Consent {
 
 export interface Proof {
   address: string;
+  evmAddress?: string;
   svmAddress?: string;
+  counterpartVerified?: boolean;
   disclaimerType?: string;
   policyVersion?: string;
   signature: string;
@@ -89,6 +92,13 @@ export interface Lookup {
   policyVersion?: string;
 }
 
+export interface CounterpartProof {
+  address: string;
+  message: string;
+  signature: string;
+  challengeToken: string;
+}
+
 export interface Patch {
   address: string;
   nickname?: string | null;
@@ -98,6 +108,8 @@ export interface Patch {
   socials?: SocialLinkRecord[] | null;
   svmAddress?: string | null;
   evmAddress?: string | null;
+  counterpartProof?: CounterpartProof | null;
+  verifiedCounterparts?: ReadonlySet<string>;
 }
 
 const VALID_SOCIAL_PLATFORMS = new Set<SocialPlatform>(SOCIAL_PLATFORMS);
@@ -234,16 +246,48 @@ async function resolveLinkedCounterpart(
   raw: string | null | undefined,
   existing: WalletPair | null,
   selfCounterpart: string,
+  proof?: CounterpartProof | null,
+  verifiedCounterparts?: ReadonlySet<string>,
 ): Promise<string | null> {
   if (!raw) return null;
-  if (existing && (kind === 'svm' ? existing.svmAddress : existing.evmAddress)) return null;
   const parsed = parseAddress(raw);
   if (parsed.kind !== kind) {
     throw new RequestError(kind === 'svm' ? 'svmAddress must be Solana base58' : 'evmAddress must be EVM (0x...)', 400);
   }
+  if (existing && (kind === 'svm' ? existing.svmAddress : existing.evmAddress)) return null;
+  if (parsed.value === selfCounterpart) return null;
   if (existing && (existing.isAdmin || existing.isWriter)) {
     throw new RequestError('Verified authentication is required to link wallets to this account', 403);
   }
+
+  const provenBySession = Boolean(verifiedCounterparts?.has(parsed.value));
+  if (!provenBySession) {
+    if (!proof) {
+      throw new RequestError('A signed challenge proving ownership of the counterpart wallet is required', 403);
+    }
+    let proofAddr: string;
+    try {
+      proofAddr = parseAddress(proof.address).value;
+    } catch {
+      throw new RequestError('Invalid counterpart wallet proof address', 403);
+    }
+    if (proofAddr !== parsed.value) {
+      throw new RequestError('Counterpart proof address does not match requested wallet', 403);
+    }
+    try {
+      const verified = await verifySignedChallenge(proof);
+      if (verified !== parsed.value) {
+        throw new RequestError('Counterpart wallet ownership verification failed', 403);
+      }
+    } catch (err) {
+      if (err instanceof RequestError && err.statusCode === 403) throw err;
+      throw new RequestError(
+        err instanceof Error ? err.message : 'Counterpart wallet ownership verification failed',
+        403,
+      );
+    }
+  }
+
   const conflict = await getWalletPair(parsed.value);
   const conflictCounterpart = kind === 'svm' ? conflict?.evmAddress : conflict?.svmAddress;
   if (conflict && conflictCounterpart && conflictCounterpart !== selfCounterpart) {
@@ -275,8 +319,22 @@ export async function updateProfile(input: Patch): Promise<WalletPair> {
   }
 
   if (existing) {
-    const nextSvm = await resolveLinkedCounterpart('svm', input.svmAddress, existing, existing.evmAddress);
-    const nextEvm = await resolveLinkedCounterpart('evm', input.evmAddress, existing, existing.svmAddress);
+    const nextSvm = await resolveLinkedCounterpart(
+      'svm',
+      input.svmAddress,
+      existing,
+      existing.evmAddress,
+      input.counterpartProof,
+      input.verifiedCounterparts,
+    );
+    const nextEvm = await resolveLinkedCounterpart(
+      'evm',
+      input.evmAddress,
+      existing,
+      existing.svmAddress,
+      input.counterpartProof,
+      input.verifiedCounterparts,
+    );
     const rows = existing.evmAddress
       ? await userSql`
           UPDATE public.wallet_pairs
@@ -311,7 +369,7 @@ export async function updateProfile(input: Patch): Promise<WalletPair> {
   const rows = parsed.kind === 'evm'
     ? await userSql`
         INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar, bio, banner, socials)
-        VALUES (${parsed.value}, ${await resolveLinkedCounterpart('svm', input.svmAddress, null, parsed.value)}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
+        VALUES (${parsed.value}, ${await resolveLinkedCounterpart('svm', input.svmAddress, null, parsed.value, input.counterpartProof, input.verifiedCounterparts)}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
         ON CONFLICT (evm_address) DO UPDATE SET
           svm_address = COALESCE(wallet_pairs.svm_address, EXCLUDED.svm_address),
           nickname = CASE WHEN ${hasNickname} THEN EXCLUDED.nickname ELSE wallet_pairs.nickname END,
@@ -323,7 +381,7 @@ export async function updateProfile(input: Patch): Promise<WalletPair> {
       `
     : await userSql`
         INSERT INTO public.wallet_pairs (evm_address, svm_address, nickname, avatar, bio, banner, socials)
-        VALUES (${await resolveLinkedCounterpart('evm', input.evmAddress, null, parsed.value)}, ${parsed.value}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
+        VALUES (${await resolveLinkedCounterpart('evm', input.evmAddress, null, parsed.value, input.counterpartProof, input.verifiedCounterparts)}, ${parsed.value}, ${nickname ?? null}, ${avatar ?? null}, ${bio ?? null}, ${banner ?? null}, ${socialsJson}::jsonb)
         ON CONFLICT (svm_address) DO UPDATE SET
           evm_address = COALESCE(wallet_pairs.evm_address, EXCLUDED.evm_address),
           nickname = CASE WHEN ${hasNickname} THEN EXCLUDED.nickname ELSE wallet_pairs.nickname END,
@@ -553,29 +611,39 @@ export async function putUserConsent(input: Proof): Promise<Consent> {
   }
   let pair = await getWalletPair(parsed.value);
   const isNewAccount = !pair || !pair.consentedAt;
+  const candidateEvm =
+    input.evmAddress ??
+    (typeof input.metadata?.evmAddress === 'string' ? input.metadata.evmAddress : undefined);
+  const candidateSvm =
+    input.svmAddress ??
+    (typeof input.metadata?.svmAddress === 'string' ? input.metadata.svmAddress : undefined);
 
   if (!pair) {
-    const rawEvm = parsed.kind === 'evm' ? parsed.value : (typeof input.metadata?.evmAddress === 'string' ? input.metadata.evmAddress : undefined);
-    const rawSvm = parsed.kind === 'svm' ? parsed.value : input.svmAddress;
+    const rawEvm = parsed.kind === 'evm' ? parsed.value : (input.counterpartVerified ? candidateEvm : undefined);
+    const rawSvm = parsed.kind === 'svm' ? parsed.value : (input.counterpartVerified ? candidateSvm : undefined);
     const evm = rawEvm ? parseAddress(rawEvm) : null;
     const svm = rawSvm ? parseAddress(rawSvm) : null;
     if ((evm && evm.kind !== 'evm') || (svm && svm.kind !== 'svm') || (parsed.value !== evm?.value && parsed.value !== svm?.value)) {
       throw new RequestError('Invalid wallet pair');
     }
     pair = await putWalletPair({ evmAddress: evm?.value ?? null, svmAddress: svm?.value ?? null });
-  } else if (!pair.svmAddress && input.svmAddress) {
-    const evm = parseAddress(pair.evmAddress || input.metadata?.evmAddress);
-    const svm = parseAddress(input.svmAddress);
+  } else if (input.counterpartVerified && !pair.svmAddress && candidateSvm) {
+    const evm = parseAddress(pair.evmAddress || candidateEvm);
+    const svm = parseAddress(candidateSvm);
     if (evm.kind !== 'evm' || svm.kind !== 'svm') throw new RequestError('Invalid wallet pair');
     pair = await putWalletPair({ evmAddress: evm.value, svmAddress: svm.value });
-  } else if (!pair.evmAddress && typeof input.metadata?.evmAddress === 'string') {
-    const evm = parseAddress(input.metadata.evmAddress);
+  } else if (input.counterpartVerified && !pair.evmAddress && candidateEvm) {
+    const evm = parseAddress(candidateEvm);
     const svm = parseAddress(pair.svmAddress);
     if (evm.kind !== 'evm' || svm.kind !== 'svm') throw new RequestError('Invalid wallet pair');
     pair = await putWalletPair({ evmAddress: evm.value, svmAddress: svm.value });
   }
 
-  if (!pair || (input.svmAddress && pair.svmAddress && parseAddress(input.svmAddress).value !== pair.svmAddress)) {
+  if (
+    !pair ||
+    (candidateSvm && pair.svmAddress && parseAddress(candidateSvm).value !== pair.svmAddress) ||
+    (candidateEvm && pair.evmAddress && parseAddress(candidateEvm).value !== pair.evmAddress)
+  ) {
     throw new RequestError('Wallet pair not found');
   }
 
