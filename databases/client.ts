@@ -10,6 +10,11 @@ import * as albumSchema from './schema/albums.js';
 import * as playlistSchema from './schema/playlists.js';
 import * as genreSchema from './schema/genres.js';
 import * as checksSchema from './schema/checks.js';
+import * as scansSchema from './schema/scans.js';
+import * as verificationsSchema from './schema/verifications.js';
+import * as attestationsSchema from './schema/attestations.js';
+import * as artistsSchema from './schema/artists.js';
+import * as blobsSchema from './schema/blobs.js';
 import * as voiceSchema from './schema/voices.js';
 
 // Load .env from backend directory
@@ -42,6 +47,11 @@ export const songDb = drizzle(songSql, {
     ...playlistSchema,
     ...genreSchema,
     ...checksSchema,
+    ...scansSchema,
+    ...verificationsSchema,
+    ...attestationsSchema,
+    ...artistsSchema,
+    ...blobsSchema,
     ...voiceSchema,
   },
 });

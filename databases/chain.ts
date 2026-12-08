@@ -33,7 +33,6 @@ function getEvmClient(rpcUrl: string) {
 
 function resolveEvmFactoryAddress(network: string): `0x${string}` {
   const defaultAddr = (
-    process.env.LICENSE_FACTORY_ADDRESS ||
     process.env.FACTORY_ADDRESS ||
     process.env.VITE_FACTORY_ADDRESS ||
     '0x4Ac838b970D44AB9056b4201e9ED3c1Ce271545e'
@@ -123,7 +122,10 @@ export async function verifyOnChainRemixLicense(
   candidateAddresses: string[],
 ): Promise<boolean> {
   if (!network || !chainSongId || !candidateAddresses.length) return false;
-  const chains = await getFacilitatorChains().catch(() => []);
+  const chains = await getFacilitatorChains().catch((err) => {
+    console.warn('[Chain] Failed to load facilitator chains for license verification:', err instanceof Error ? err.message : String(err));
+    return [];
+  });
   const rpcUrl = chains.find((c) => c.network === network)?.rpcUrl ?? null;
   if (!rpcUrl) return false;
 
@@ -147,7 +149,8 @@ export async function verifyOnChainRemixLicense(
         const acctSongId = view.getBigUint64(8, true);
         const acctUser = getAddressDecoder().decode(raw.subarray(16, 48));
         if (acctSongId === songIdBig && acctUser === addr) return true;
-      } catch {
+      } catch (err) {
+        console.warn('[Chain] Solana remix license PDA lookup failed:', addr, err instanceof Error ? err.message : String(err));
         continue;
       }
     }
@@ -168,7 +171,8 @@ export async function verifyOnChainRemixLicense(
         args: [songIdBig, addr as `0x${string}`],
       });
       if (owned) return true;
-    } catch {
+    } catch (err) {
+      console.warn('[Chain] EVM remix license lookup failed:', addr, err instanceof Error ? err.message : String(err));
       continue;
     }
   }
@@ -211,7 +215,8 @@ export async function readEvmSongState(
       licensePrice: BigInt(raw.licensePrice),
       streamPrice: BigInt(raw.streamPrice),
     };
-  } catch {
+  } catch (err) {
+    console.warn('[Chain] Failed to read EVM song state:', network, chainSongId, err instanceof Error ? err.message : String(err));
     return null;
   }
 }
@@ -257,7 +262,8 @@ export async function readSolanaSongState(
       licensePrice: BigInt(raw.licensePrice),
       streamPrice: BigInt(raw.streamPrice),
     };
-  } catch {
+  } catch (err) {
+    console.warn('[Chain] Failed to read Solana song state:', chainSongId, err instanceof Error ? err.message : String(err));
     return null;
   }
 }
@@ -309,8 +315,8 @@ export async function getActiveChainMap(): Promise<Map<string, FacilitatorChain>
     for (const chain of chains) {
       map.set(chain.network, chain);
     }
-  } catch {
-    // Facilitator temporarily unreachable; DB earnings still render without on-chain RPC augmentation
+  } catch (err) {
+    console.warn('[Chain] Facilitator chain map unavailable:', err instanceof Error ? err.message : String(err));
   }
   return map;
 }
