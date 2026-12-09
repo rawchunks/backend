@@ -845,15 +845,91 @@ def _compute_peaks(y: np.ndarray, sr: int, start_sec: float, end_sec: float, bin
     return [round3(v) for v in norm]
 
 
+def _decode_pcm_frames(raw_frames: bytes, channels: int, sampwidth: int) -> np.ndarray:
+    frame_bytes = channels * sampwidth
+    usable = (len(raw_frames) // frame_bytes) * frame_bytes
+    if usable <= 0:
+        raise ValueError("Empty audio buffer")
+    view = memoryview(raw_frames)[:usable]
+    if sampwidth == 1:
+        raw = np.frombuffer(view, dtype=np.uint8).reshape(-1, channels)
+        return ((raw.astype(np.float32) - 128.0) / 128.0).astype(np.float32, copy=False)
+    if sampwidth == 2:
+        raw = np.frombuffer(view, dtype="<i2").reshape(-1, channels)
+        return (raw.astype(np.float32) / 32768.0).astype(np.float32, copy=False)
+    if sampwidth == 3:
+        raw = np.frombuffer(view, dtype=np.uint8).reshape(-1, channels, 3)
+        padded = np.zeros((raw.shape[0], channels, 4), dtype=np.uint8)
+        padded[:, :, 1:4] = raw
+        pcm32 = padded.view("<i4").reshape(-1, channels) >> 8
+        return (pcm32.astype(np.float32) / 8388608.0).astype(np.float32, copy=False)
+    if sampwidth == 4:
+        raw = np.frombuffer(view, dtype="<i4").reshape(-1, channels)
+        return (raw.astype(np.float32) / 2147483648.0).astype(np.float32, copy=False)
+    raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+
+def _read_wav_mono(path: str) -> tuple[np.ndarray, int]:
+    try:
+        with wave.open(path, "rb") as wf:
+            sr = int(wf.getframerate())
+            channels = int(wf.getnchannels())
+            sampwidth = int(wf.getsampwidth())
+            total_frames = int(wf.getnframes())
+            if sr <= 0 or channels <= 0 or total_frames <= 0:
+                raise ValueError("Empty audio buffer")
+            raw_frames = wf.readframes(total_frames)
+        audio = _decode_pcm_frames(raw_frames, channels, sampwidth)
+        return audio.mean(axis=1, dtype=np.float32), sr
+    except wave.Error:
+        pass
+    except EOFError as exc:
+        raise ValueError("Truncated or corrupt WAV audio") from exc
+
+    sr_raw, data = wavfile.read(path)
+    sr = int(sr_raw)
+    if sr <= 0 or data.size == 0:
+        raise ValueError("Empty audio buffer")
+    if data.ndim == 1:
+        data = data[:, None]
+    elif data.ndim != 2 or data.shape[1] <= 0:
+        raise ValueError("Unsupported WAV channel layout")
+    if data.dtype == np.uint8:
+        audio = (data.astype(np.float32) - 128.0) / 128.0
+    elif data.dtype == np.int16:
+        audio = data.astype(np.float32) / 32768.0
+    elif data.dtype == np.int32:
+        audio = data.astype(np.float32) / 2147483648.0
+    elif np.issubdtype(data.dtype, np.floating):
+        audio = data.astype(np.float32, copy=False)
+    else:
+        raise ValueError(f"Unsupported WAV dtype: {data.dtype}")
+    return audio.mean(axis=1, dtype=np.float32), sr
+
+
 def _load_audio(path: str, meter: int) -> tuple[np.ndarray, int, float, int]:
-    y, sr = librosa.load(path, sr=_SR_TARGET, mono=True, dtype=np.float32)
-    duration_sec = float(len(y) / sr) if len(y) > 0 else 0.0
+    mono, sr = _read_wav_mono(path)
+    if sr == _SR_TARGET:
+        y = np.ascontiguousarray(mono, dtype=np.float32)
+    else:
+        divisor = math.gcd(_SR_TARGET, sr)
+        y = np.ascontiguousarray(resample_poly(mono, _SR_TARGET // divisor, sr // divisor), dtype=np.float32)
+    if y.size == 0 or not np.all(np.isfinite(y)):
+        raise ValueError("Empty audio buffer")
+    duration_sec = float(len(y) / _SR_TARGET)
     if duration_sec <= 0.0:
         raise ValueError("Empty audio buffer")
-    return y, sr, duration_sec, max(2, min(7, int(meter or 4)))
+    return y, _SR_TARGET, duration_sec, max(2, min(7, int(meter or 4)))
 
 
-def _extract_spectral_beats(y: np.ndarray, sr: int, hint_bpm: float | None) -> dict:
+def _extract_spectral_beats(
+    y: np.ndarray,
+    sr: int,
+    hint_bpm: float | None,
+    meter: int = 4,
+    *,
+    beat_session: Any | None = None,
+) -> dict:
     S = np.abs(librosa.stft(y, n_fft=_N_FFT, hop_length=_HOP_LENGTH)).astype(np.float32)
     S_pow = S ** 2
     M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
@@ -865,21 +941,40 @@ def _extract_spectral_beats(y: np.ndarray, sr: int, hint_bpm: float | None) -> d
         p98_onset = 1.0
     onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
 
-    start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
-    tempo_raw, beat_frames = librosa.beat.beat_track(
-        onset_envelope=onset_env,
-        sr=sr,
-        hop_length=_HOP_LENGTH,
-        start_bpm=start_bpm,
-        trim=False,
-    )
-    detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
-    if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
-        detected_bpm = start_bpm
-    bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
+    resolved_meter = max(2, min(7, int(meter or 4)))
+    downbeat_times: np.ndarray | None = None
+    is_downbeat: np.ndarray | None = None
+    beat_strengths: np.ndarray | None = None
 
-    beat_frames = np.asarray(beat_frames, dtype=int)
-    beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=_HOP_LENGTH) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
+    if beat_session is not None:
+        neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter)
+        bpm = neural["bpm"]
+        resolved_meter = neural["meter"]
+        beat_times = neural["beat_times"]
+        downbeat_times = neural["downbeat_times"]
+        is_downbeat = neural["is_downbeat"]
+        beat_strengths = neural["beat_strengths"]
+        if len(beat_times) > 0:
+            raw_frames = librosa.time_to_frames(beat_times, sr=sr, hop_length=_HOP_LENGTH)
+            beat_frames = np.clip(np.asarray(raw_frames, dtype=int), 0, max(0, n_frames - 1))
+        else:
+            beat_frames = np.array([], dtype=int)
+    else:
+        start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
+        tempo_raw, beat_frames = librosa.beat.beat_track(
+            onset_envelope=onset_env,
+            sr=sr,
+            hop_length=_HOP_LENGTH,
+            start_bpm=start_bpm,
+            trim=False,
+        )
+        detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
+        if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
+            detected_bpm = start_bpm
+        bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
+
+        beat_frames = np.asarray(beat_frames, dtype=int)
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=_HOP_LENGTH) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
 
     rms = librosa.feature.rms(S=S)[0]
     flatness = librosa.feature.spectral_flatness(S=S)[0]
@@ -892,8 +987,12 @@ def _extract_spectral_beats(y: np.ndarray, sr: int, hint_bpm: float | None) -> d
         "onset_env": onset_env,
         "onset_norm": onset_norm,
         "bpm": bpm,
+        "meter": resolved_meter,
         "beat_frames": beat_frames,
         "beat_times": beat_times,
+        "downbeat_times": downbeat_times,
+        "is_downbeat": is_downbeat,
+        "beat_strengths": beat_strengths,
         "rms": rms,
         "flatness": flatness,
         "chroma": chroma,
@@ -908,12 +1007,19 @@ def _build_bar_starts(
     *,
     min_bars: int,
     clamp_period: bool,
+    downbeat_times: np.ndarray | None = None,
 ) -> list[float]:
     bar_starts: list[float] = [0.0]
-    for i in range(0, len(beat_times), meter):
-        t = float(beat_times[i])
-        if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
-            bar_starts.append(t)
+    if downbeat_times is not None and len(downbeat_times) > 0:
+        for t_raw in downbeat_times:
+            t = float(t_raw)
+            if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
+                bar_starts.append(t)
+    else:
+        for i in range(0, len(beat_times), meter):
+            t = float(beat_times[i])
+            if t - bar_starts[-1] >= 0.35 and duration_sec - t >= 0.2:
+                bar_starts.append(t)
     if len(bar_starts) < min_bars:
         bar_period = (60.0 / bpm) * meter
         if clamp_period:
@@ -976,14 +1082,17 @@ def analyze_highlight(
     else:
         fixed_len = max(15.0, min(20.0, float(target_sec)))
 
-    core = _extract_spectral_beats(y, sr, hint_bpm)
+    beat_sess = _get_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
+    core = _extract_spectral_beats(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
     onset_norm = core["onset_norm"]
     bpm = core["bpm"]
+    meter = core["meter"]
     beat_frames = core["beat_frames"]
     beat_times = core["beat_times"]
+    downbeat_times = core["downbeat_times"]
     rms = core["rms"]
     flatness = core["flatness"]
     chroma = core["chroma"]
@@ -1001,7 +1110,15 @@ def analyze_highlight(
     contrast_norm = np.clip((contrast_mean - c_lo) / max(1e-6, c_hi - c_lo), 0.0, 1.0)
 
     mfcc = librosa.feature.mfcc(S=M_db, n_mfcc=13)
-    bar_starts = _build_bar_starts(beat_times, meter, duration_sec, bpm, min_bars=4, clamp_period=True)
+    bar_starts = _build_bar_starts(
+        beat_times,
+        meter,
+        duration_sec,
+        bpm,
+        min_bars=4,
+        clamp_period=True,
+        downbeat_times=downbeat_times,
+    )
 
     segments: list[float] = [0.0]
     frame_recurrence = np.zeros(n_frames, dtype=np.float32)
@@ -1184,15 +1301,21 @@ def estimate_key_from_chroma(chroma: np.ndarray) -> tuple[str | None, float]:
 
 def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> dict:
     y, sr, duration_sec, meter = _load_audio(path, meter)
-    core = _extract_spectral_beats(y, sr, hint_bpm)
+    beat_sess = _get_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
+    skey_sess = _get_model_session(SKEY_MODEL_FILENAME, env_var="SKEY_MODEL_SHA256")
+    core = _extract_spectral_beats(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
     onset_env = core["onset_env"]
     onset_norm = core["onset_norm"]
     bpm = core["bpm"]
+    meter = core["meter"]
     beat_frames = core["beat_frames"]
     beat_times = core["beat_times"]
+    downbeat_times = core["downbeat_times"]
+    is_downbeat = core["is_downbeat"]
+    beat_strengths = core["beat_strengths"]
     rms = core["rms"]
     flatness = core["flatness"]
     chroma = core["chroma"]
@@ -1200,15 +1323,38 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
     pulse_bpm = round(bpm / 2.0, 1) if bpm >= 155.0 else bpm
 
     beats = []
-    for idx, (bf, bt) in enumerate(zip(beat_frames, beat_times)):
-        f_idx = max(0, min(len(onset_norm) - 1, int(bf)))
-        beats.append({
-            "index": idx,
-            "bar": idx // meter,
-            "beatInBar": idx % meter,
-            "t": round3(bt),
-            "strength": round3(onset_norm[f_idx]),
-        })
+    if is_downbeat is not None and beat_strengths is not None and len(is_downbeat) == len(beat_times):
+        has_db = bool(np.any(is_downbeat))
+        bar_idx = -1 if (has_db and bool(is_downbeat[0])) else 0
+        beat_in_bar = 0
+        for idx, (bt, strength, is_db_flag) in enumerate(zip(beat_times, beat_strengths, is_downbeat)):
+            if bool(is_db_flag):
+                bar_idx += 1
+                beat_in_bar = 0
+            beats.append({
+                "index": idx,
+                "bar": bar_idx,
+                "beatInBar": beat_in_bar,
+                "t": round3(bt),
+                "strength": round3(strength),
+            })
+            beat_in_bar += 1
+    else:
+        for idx, (bf, bt) in enumerate(zip(beat_frames, beat_times)):
+            f_idx = max(0, min(len(onset_norm) - 1, int(bf)))
+            beats.append({
+                "index": idx,
+                "bar": idx // meter,
+                "beatInBar": idx % meter,
+                "t": round3(bt),
+                "strength": round3(onset_norm[f_idx]),
+            })
+
+    downbeats = (
+        [round3(t) for t in downbeat_times]
+        if downbeat_times is not None
+        else [b["t"] for b in beats if b["beatInBar"] == 0]
+    )
 
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
@@ -1228,7 +1374,15 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
     centroid = librosa.feature.spectral_centroid(S=S, sr=sr)[0]
     bandwidth = librosa.feature.spectral_bandwidth(S=S, sr=sr)[0]
 
-    bar_starts = _build_bar_starts(beat_times, meter, duration_sec, bpm, min_bars=2, clamp_period=False)
+    bar_starts = _build_bar_starts(
+        beat_times,
+        meter,
+        duration_sec,
+        bpm,
+        min_bars=2,
+        clamp_period=False,
+        downbeat_times=downbeat_times,
+    )
     bar_edges = bar_starts + [duration_sec]
 
     raw_bars = []
@@ -1271,16 +1425,21 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
             synced = librosa.util.sync(feat_z, fixed_beats, aggregate=np.mean)
             _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
 
-    key_scale, key_confidence = estimate_key_from_chroma(chroma)
+    if skey_sess is not None:
+        key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
+    else:
+        key_scale, key_confidence = estimate_key_from_chroma(chroma)
 
     return {
         "bpm": bpm,
         "pulseBpm": pulse_bpm,
         "meter": meter,
+        "timeSignature": _format_time_signature(meter),
         "keyScale": key_scale,
         "keyConfidence": key_confidence,
         "durationSec": round3(duration_sec),
         "beats": beats,
+        "downbeats": downbeats,
         "bars": raw_bars,
         "hits": hits,
         "segments": segments,
