@@ -87,6 +87,7 @@ export interface AnalyzeReport {
     crestDb: number;
     lra: number | null;
     correlation: number | null;
+    bands: number[] | null;
     warnings: string[];
   };
   masking: MaskingFinding[];
@@ -164,7 +165,8 @@ export function analyzeMix(input: AnalyzeInput): AnalyzeReport {
   const masterCrest = deriveCrest(master);
   const masterHeadroom = round1(-masterPeak);
   const lufsDeltaDb = round1(targetLufs - master.lufsI);
-  const masterBands = normalizeBands(master);
+  const rawMasterBands = normalizeBands(master);
+  const masterBands = rawMasterBands && Math.max(...rawMasterBands) > -85 ? rawMasterBands : null;
 
   const masterWarnings: string[] = [];
   if (masterPeak > -0.3) {
@@ -184,14 +186,18 @@ export function analyzeMix(input: AnalyzeInput): AnalyzeReport {
     );
   }
 
-  // Prepare normalized track spectra & roles
-  const enriched = evaluatedTracks.map((track) => ({
-    track,
-    role: resolveTrackRole(track),
-    bands: normalizeBands(track),
-    peak: derivePeak(track),
-    crest: deriveCrest(track),
-  }));
+  // Prepare normalized track spectra & roles (ignore floor-only silence buffers so noise floors never mask real telemetry)
+  const enriched = evaluatedTracks.map((track) => {
+    const rawBands = normalizeBands(track);
+    const bands = rawBands && Math.max(...rawBands) > -85 ? rawBands : null;
+    return {
+      track,
+      role: resolveTrackRole(track),
+      bands,
+      peak: derivePeak(track),
+      crest: deriveCrest(track),
+    };
+  });
 
   // 1. Pairwise spectral masking analysis
   const masking: MaskingFinding[] = [];
@@ -380,14 +386,19 @@ export function analyzeMix(input: AnalyzeInput): AnalyzeReport {
     tonalBalance * 0.24 + clarity * 0.26 + dynamics * 0.22 + stereo * 0.14 + loudness * 0.14
   );
 
+  const tracksWithBands = enriched.filter((e) => e.bands !== null).length;
   const summaryParts: string[] = [];
   if (topMasking.length > 0) {
     const top = topMasking[0];
     summaryParts.push(
       `Measured +${top.overlapDb} dB overlap at ${top.freqRangeHz[0]}–${top.freqRangeHz[1]} Hz between ${top.primaryName} & ${top.maskerName}`
     );
+  } else if (tracksWithBands >= 2) {
+    summaryParts.push(`Clean stem separation across ${tracksWithBands} measured tracks`);
+  } else if (evaluatedTracks.length > 0) {
+    summaryParts.push(`Measured loudness & headroom across ${evaluatedTracks.length} active tracks`);
   } else {
-    summaryParts.push(`Clean stem separation across ${evaluatedTracks.length} active tracks`);
+    summaryParts.push('Measured master loudness & tonal telemetry');
   }
   summaryParts.push(
     `Master at ${round1(master.lufsI)} LUFS / ${round1(masterPeak)} dBTP (target ${targetLufs.toFixed(1)} LUFS)`
@@ -404,6 +415,7 @@ export function analyzeMix(input: AnalyzeInput): AnalyzeReport {
       crestDb: masterCrest,
       lra: typeof master.lra === 'number' ? round1(master.lra) : null,
       correlation: typeof master.correlation === 'number' ? round2(master.correlation) : null,
+      bands: masterBands,
       warnings: masterWarnings,
     },
     masking: topMasking,
