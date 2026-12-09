@@ -43,6 +43,13 @@ function isValidWipMediaKey(key: string): boolean {
   return !key.split('/').some((part) => !part || part === '.' || part === '..');
 }
 
+function extractWipMediaSongId(key: string): string | null {
+  if (!isValidWipMediaKey(key)) return null;
+  const parts = key.split('/');
+  if (parts.length < 4 || parts[0] !== 'videos' || parts[1] !== 'wip' || !parts[2]) return null;
+  return parts[2];
+}
+
 export function registerWipRoutes(fastify: FastifyInstance): void {
   /**
    * GET /video/wip/:songId
@@ -277,8 +284,15 @@ export function registerWipRoutes(fastify: FastifyInstance): void {
     } catch {
       return reply.status(400).send({ error: 'Invalid video media identifier' });
     }
-    if (!isValidWipMediaKey(key)) {
+    const songId = extractWipMediaSongId(key);
+    if (!songId) {
       return reply.status(400).send({ error: 'Invalid video media identifier' });
+    }
+    try {
+      await readSong(request, songId, { allowRole: 'viewer' });
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Access denied' });
     }
     const ext = key.split('.').pop()?.toLowerCase();
     const defaultCt = ext === 'mp4' ? 'video/mp4' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { deferPayment, finalizeDirectorPayment } from '../../../broker/payment.js';
+import { applyExposedHeaders, PaymentError } from '../../../broker/compose.js';
+import { deferPayment, ensurePaymentPrepared, finalizeDirectorPayment } from '../../../broker/payment.js';
 import { openNdjson, type Ndjson } from '../../../broker/stream.js';
 import { withJobLock } from '../../../broker/valkey.js';
 import { filterInFlightUrls, playableUrl } from '../../../storage/r2.js';
@@ -342,7 +343,7 @@ export interface Context {
  * Enforces payment deferral, Valkey event broadcast, cooperative cancellation,
  * settlement-before-terminal-status ordering, and idempotent finally cleanup.
  */
-export function runStreamJob(opts: {
+export async function runStreamJob(opts: {
   request: FastifyRequest;
   reply: FastifyReply;
   songId: string;
@@ -360,6 +361,17 @@ export function runStreamJob(opts: {
 }) {
   const { request, reply, songId, jobRec } = opts;
   deferPayment(request);
+  try {
+    await ensurePaymentPrepared(request, reply);
+  } catch (err: any) {
+    if (err instanceof PaymentError) {
+      applyExposedHeaders(reply, err.headers);
+      return reply.code(err.statusCode).send(err.body);
+    }
+    return reply.code(typeof err?.statusCode === 'number' ? err.statusCode : 503).send({
+      error: formatUserError(err, 'Payment authorization failed'),
+    });
+  }
   const conn = openNdjsonStream(reply);
   const emitBoth = (ev: Record<string, unknown>) => {
     const tagged = { ...ev, jobId: jobRec.id };

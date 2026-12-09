@@ -1,6 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import type { z } from 'zod';
-import { registerDirectorPayment, requireSessionPayment, updateDirectorPayment } from '../../../broker/payment.js';
+import { applyExposedHeaders, PaymentError } from '../../../broker/compose.js';
+import {
+  abortPreparedPayment,
+  ensurePaymentPrepared,
+  registerDirectorPayment,
+  requireSessionPayment,
+  updateDirectorPayment,
+} from '../../../broker/payment.js';
 import { PRICING, priceVideoDuration, type Config } from '../../../broker/pricing.js';
 import { valkey, withJobLock } from '../../../broker/valkey.js';
 import { RequestError } from '../../../databases/error.js';
@@ -15,7 +22,7 @@ import type { Event } from '../gemini.js';
 import { CancelledError } from '../jobs.js';
 import { mergeRenderedShotInPlace, mutateWip, selectRenderTargets } from '../plan.js';
 import { planEdl } from '../producer.js';
-import { analyzeSong, awaitDirectorSongContext } from '../song.js';
+import { analyzeSong, analyzeSongFast, awaitDirectorSongContext } from '../song.js';
 import { allShots, createCoalescedSaver, findShot, getWip, pushTake, saveWip, upsertJob } from '../state.js';
 import { reflectAndRepairTake } from '../storyboard.js';
 import type { BBox, Edit, Edl, Job, Quality, Resolution, Score, Shot, Wip } from '../types.js';
@@ -193,7 +200,10 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
           state.wip = cur;
           if (input.shotId) {
             const lockHeld = Boolean(
-              await valkey.get(`lock:video:shot:${input.songId}:${input.shotId}`).catch(() => null)
+              await valkey.get(`lock:video:shot:${input.songId}:${input.shotId}`).catch((lockErr) => {
+                request.log.warn({ err: lockErr, songId: input.songId, shotId: input.shotId }, '[DirectorRender] Shot lock check failed');
+                return null;
+              })
             );
             if (lockHeld) {
               state.shotRenderLocked = true;
@@ -225,7 +235,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               ? 'video-render-section'
               : 'video-render-all';
           return priceVideoDuration(totalSec, action);
-        }),
+        }, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -442,14 +452,19 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               jobRec.detail = isSingleShot
                 ? 'Rendering'
                 : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready · ${shotTag}`;
-              const snap = await persist().catch(() => null);
+              const snap = await persist().catch((persistErr) => {
+                request.log.warn({ err: persistErr, songId, shotId: shot.id }, '[DirectorRender] Failed to persist shot rendering state');
+                return null;
+              });
               emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', ...(snap ? { wip: snap } : {}) });
             },
             onShotDone: async (shot, res) => {
               if (job.signal.aborted) return;
               const evicted = pushTake(shot, res.take);
               for (const key of evicted) {
-                void deleteFromR2('versions', key).catch(() => {});
+                void deleteFromR2('versions', key).catch((delErr) => {
+                  request.log.warn({ err: delErr, key }, '[DirectorRender] Failed to delete evicted take key');
+                });
               }
               shot.chainedFromPrev = Boolean(res.chainedFromPrev);
               shot.editTurns = 0;
@@ -581,7 +596,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
           const shot = getDirectorState(request).editShot;
           if (!shot) return null;
           return priceVideoDuration(Math.max(0.4, shot.endSec - shot.startSec), 'video-edit');
-        }),
+        }, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -593,6 +608,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
         const analyzed = await analyzeSong(songId, { useCache: true });
         if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
 
+        await ensurePaymentPrepared(request, reply);
         const jobRec = createJobRecord('edit', `Editing ${shotId.toUpperCase()}`, 'Rendering', [shotId]);
 
         const wip = await withJobLock(`video:shot:${songId}:${shotId}`, async () => {
@@ -650,7 +666,9 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               if (!targetHit) throw new Error('Shot not found');
               const evicted = pushTake(targetHit.shot, res.take);
               for (const key of evicted) {
-                void deleteFromR2('versions', key).catch(() => {});
+                void deleteFromR2('versions', key).catch((delErr) => {
+                  request.log.warn({ err: delErr, key }, '[DirectorRender] Failed to delete evicted edited take key');
+                });
               }
               targetHit.shot.editTurns += 1;
               targetHit.shot.chainedFromPrev = false;
@@ -673,13 +691,20 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               }
               upsertJob(latest, { ...jobRec, status: 'error', detail: message });
               return saveWip(latest);
-            }).catch(() => {});
+            }).catch((wipErr) => {
+              request.log.warn({ err: wipErr, songId, shotId }, '[DirectorRender] Failed to persist shot edit error state');
+            });
             throw err;
           }
         });
 
         return reply.send({ wip: await presentWipAsync(wip) });
       } catch (err: any) {
+        if (err instanceof PaymentError) {
+          applyExposedHeaders(reply, err.headers);
+          return reply.code(err.statusCode).send(err.body);
+        }
+        await abortPreparedPayment(request, err?.message || 'Clip edit failed');
         if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
         return reply.code(400).send({ error: formatUserError(err, 'Clip edit failed') });
       }
@@ -688,7 +713,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
 
   /**
    * POST /video/assemble
-   * Phase 3 — Producer EDL + optional 1080p/4K upscale + FFmpeg master mount.
+   * Phase 3 — Producer EDL + optional 1080p/4K upscale + OpenH264 master mount.
    */
   fastify.post(
     '/assemble',
@@ -707,7 +732,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
         requireSessionPayment(async (request): Promise<Config | null> => {
           const input = getDirectorState(request).input as z.infer<typeof assembleBody>;
           return input.upscale && input.upscale !== 'none' ? PRICING.assembleUpscale : PRICING.assemble;
-        }),
+        }, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -715,8 +740,8 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
       const { songId } = input;
       if (!(await authorizeSongOrReply(request, reply, songId))) return;
 
-      const analyzed = await awaitDirectorSongContext(songId);
-      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+      const fastSong = await analyzeSongFast(songId);
+      if (!fastSong) return reply.code(404).send({ error: 'Song not found' });
 
       const jobRec = createJobRecord('assemble', 'Assembling master video', 'Preparing');
 
@@ -734,6 +759,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
         run: async (ctx) => {
           const { job, emitBoth, settle } = ctx;
           if (await job.checkCancelled()) throw new CancelledError();
+          const analyzed = (await awaitDirectorSongContext(songId, job.signal)) ?? fastSong;
           const cur = await getWip(songId, { consistent: true });
           if (!cur?.plan) {
             await settle({ type: 'error', message: 'Create a storyboard before assembling', wip: cur ?? undefined }, false, {
@@ -836,7 +862,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
             return reply.code(400).send({ error: 'Render at least one clip before upscaling' });
           }
         }),
-        requireSessionPayment(PRICING.upscale),
+        requireSessionPayment(PRICING.upscale, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -845,8 +871,8 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
       >;
       if (!(await authorizeSongOrReply(request, reply, songId))) return;
 
-      const analyzed = await awaitDirectorSongContext(songId);
-      if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
+      const fastSong = await analyzeSongFast(songId);
+      if (!fastSong) return reply.code(404).send({ error: 'Song not found' });
 
       const targetUpper = upscaleTarget.toUpperCase();
       const jobRec = createJobRecord('upscale', `Upscaling master (${targetUpper})`, `Upscaling to ${targetUpper}`);
@@ -865,6 +891,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
         run: async (ctx) => {
           const { job, emitBoth, settle } = ctx;
           if (await job.checkCancelled()) throw new CancelledError();
+          const analyzed = (await awaitDirectorSongContext(songId, job.signal)) ?? fastSong;
           const cur = await getWip(songId, { consistent: true });
           if (!cur?.plan) {
             await settle({ type: 'error', message: 'Create a storyboard before upscaling', wip: cur ?? undefined }, false, {
