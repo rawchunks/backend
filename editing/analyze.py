@@ -1491,15 +1491,25 @@ async def _send_json(send, status: int, body: dict) -> None:
     await send({"type": "http.response.body", "body": payload})
 
 
-def _authorized(headers: dict[bytes, bytes]) -> bool:
+MAX_ANALYZE_BYTES = 64 * 1024 * 1024
+
+
+def _check_auth(headers: dict[bytes, bytes]) -> tuple[bool, int, str]:
     expected = (os.getenv("ACESTEP_API_KEY") or "").strip()
     if not expected:
-        return True
+        return False, 503, "Analysis service authentication key is not configured"
     auth = headers.get(b"authorization", b"").decode("utf-8", errors="ignore").strip()
     if not auth.lower().startswith("bearer "):
-        return False
+        return False, 401, "Unauthorized"
     token = auth[7:].strip()
-    return hmac.compare_digest(token, expected)
+    if not hmac.compare_digest(token, expected):
+        return False, 401, "Unauthorized"
+    return True, 200, ""
+
+
+def _authorized(headers: dict[bytes, bytes]) -> bool:
+    ok, _, _ = _check_auth(headers)
+    return ok
 
 
 async def app(scope, receive, send):
@@ -1507,6 +1517,11 @@ async def app(scope, receive, send):
         while True:
             msg = await receive()
             if msg["type"] == "lifespan.startup":
+                try:
+                    get_model_readiness()
+                except Exception as exc:
+                    await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})
+                    return
                 await send({"type": "lifespan.startup.complete"})
             elif msg["type"] == "lifespan.shutdown":
                 await send({"type": "lifespan.shutdown.complete"})
@@ -1520,22 +1535,63 @@ async def app(scope, receive, send):
     headers = {k.lower(): v for k, v in scope.get("headers", [])}
 
     if method == "GET" and path == "/health":
-        await _send_json(send, 200, {"ok": True, "service": "analyze"})
+        try:
+            models = get_model_readiness()
+        except Exception as exc:
+            await _send_json(
+                send,
+                503,
+                {
+                    "ok": False,
+                    "status": "error",
+                    "service": "analyze",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "models": {"skey_clean": False, "beat_this_live": False},
+                },
+            )
+            return
+        await _send_json(
+            send,
+            200,
+            {
+                "ok": True,
+                "status": "ok",
+                "service": "analyze",
+                "models": models,
+            },
+        )
         return
 
-    if not _authorized(headers):
-        await _send_json(send, 401, {"error": "Unauthorized"})
+    authed, auth_status, auth_error = _check_auth(headers)
+    if not authed:
+        await _send_json(send, auth_status, {"error": auth_error})
         return
 
     if method != "POST" or path not in ("/rhythm", "/highlight"):
         await _send_json(send, 404, {"error": "Not found"})
         return
 
+    raw_length = headers.get(b"content-length")
+    if raw_length is not None:
+        try:
+            declared = int(raw_length.decode("ascii").strip())
+        except ValueError:
+            await _send_json(send, 400, {"error": "Invalid content-length header"})
+            return
+        if declared > MAX_ANALYZE_BYTES:
+            await _send_json(send, 413, {"error": "Audio payload exceeds maximum allowed size"})
+            return
+
     chunks: list[bytes] = []
+    total_bytes = 0
     while True:
         msg = await receive()
         body = msg.get("body", b"")
         if body:
+            total_bytes += len(body)
+            if total_bytes > MAX_ANALYZE_BYTES:
+                await _send_json(send, 413, {"error": "Audio payload exceeds maximum allowed size"})
+                return
             chunks.append(body)
         if not msg.get("more_body", False):
             break
