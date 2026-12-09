@@ -1,0 +1,300 @@
+import { execFile, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFile, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+
+const execFileAsync = promisify(execFile);
+
+export const IAMF_VERSION = '2.0.0' as const;
+export const OAR_VERSION = '1.0' as const;
+
+export const IAMF_PROFILES = ['Base-Advanced', 'Advanced-2'] as const;
+export type IamfProfile = (typeof IAMF_PROFILES)[number];
+
+export const IAMF_CODECS = ['lpcm', 'flac', 'opus'] as const;
+export type IamfCodec = (typeof IAMF_CODECS)[number];
+
+export const EXPORT_FORMATS = ['iamf-opus', 'iamf-flac', 'iamf-lpcm', 'adm-bwf', 'binaural-wav'] as const;
+export type Format = (typeof EXPORT_FORMATS)[number];
+
+export const ADM_CONTAINERS = ['rf64', 'bw64', 'riff'] as const;
+export type Container = (typeof ADM_CONTAINERS)[number];
+
+export const BINAURAL_FILTERS = ['direct', 'ambient', 'reverberant'] as const;
+export type Filter = (typeof BINAURAL_FILTERS)[number];
+
+export const PROFILE_MAX_CHANNELS: Record<IamfProfile, number> = {
+  'Base-Advanced': 18,
+  'Advanced-2': 28,
+};
+
+const MAX_SCENE_DURATION_SEC = 600;
+const NATIVE_TIMEOUT_MS = 120_000;
+const NATIVE_MAX_STDOUT_BYTES = 1024 * 1024;
+
+export const iamfProfileSchema = z.enum(IAMF_PROFILES);
+export const iamfCodecSchema = z.enum(IAMF_CODECS);
+
+export const oarKeyframeSchema = z.object({
+  timeSec: z.number().finite().min(0).max(MAX_SCENE_DURATION_SEC),
+  azimuthDeg: z.number().finite().min(-180).max(180),
+  elevationDeg: z.number().finite().min(-90).max(90),
+  distance: z.number().finite().min(0.2).max(10).default(1.0),
+  spread: z.number().finite().min(0).max(1).default(0),
+  interpolation: z.enum(['INTER_BEZIER', 'LINEAR', 'STEP']).default('INTER_BEZIER'),
+  controlPointTime: z.number().finite().min(0).max(1).default(0.5),
+  controlPointAzimuthDeg: z.number().finite().min(-180).max(180).optional(),
+  controlPointElevationDeg: z.number().finite().min(-90).max(90).optional(),
+});
+
+export type OarKeyframe = z.infer<typeof oarKeyframeSchema>;
+
+export const iamfBedSchema = z
+  .object({
+    kind: z.enum(['stereo', '5.1', '7.1.4', 'hoa']).default('stereo'),
+    order: z.union([z.literal(1), z.literal(2), z.literal(3)]).optional(),
+    label: z.string().min(1).max(64).default('Bed'),
+    gainDb: z.number().finite().min(-60).max(12).default(0),
+    audioBase64: z.string().min(1).optional(),
+  })
+  .superRefine((bed, ctx) => {
+    if (bed.kind === 'hoa' && bed.order === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['order'],
+        message: 'HOA bed requires ambisonic order 1, 2, or 3 (ACN/SN3D)',
+      });
+    }
+    if (bed.kind !== 'hoa' && bed.order !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['order'],
+        message: 'Ambisonic order is only valid when bed.kind is "hoa"',
+      });
+    }
+  });
+
+export type IamfBed = z.infer<typeof iamfBedSchema>;
+
+export const iamfObjectSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().min(1).max(64),
+  gainDb: z.number().finite().min(-60).max(12).default(0),
+  azimuthDeg: z.number().finite().min(-180).max(180).default(0),
+  elevationDeg: z.number().finite().min(-90).max(90).default(0),
+  distance: z.number().finite().min(0.2).max(10).default(1.0),
+  spread: z.number().finite().min(0).max(1).default(0),
+  keyframes: z.array(oarKeyframeSchema).max(512).default([]),
+  audioBase64: z.string().min(1).optional(),
+});
+
+export type IamfObject = z.infer<typeof iamfObjectSchema>;
+
+export const iamfLoudnessSchema = z.object({
+  integratedLufs: z.number().finite().min(-70).max(0).default(-14.0),
+  digitalPeakDbfs: z.number().finite().min(-70).max(0).default(-1.0),
+  truePeakDbtp: z.number().finite().min(-70).max(3).default(-1.0),
+});
+
+function validateSceneChannels(
+  scene: { bed: Pick<IamfBed, 'kind' | 'order'>; objects: Array<{ id: string }>; profile?: IamfProfile },
+  ctx: z.RefinementCtx,
+): void {
+  const bedCh = bedChannelCount(scene.bed);
+  const totalCh = bedCh + scene.objects.length;
+  if (totalCh > PROFILE_MAX_CHANNELS['Advanced-2']) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['objects'],
+      message: `Total channel count (${totalCh}) exceeds IAMF v2.0.0 Advanced-2 limit of 28 channels`,
+    });
+  }
+  if (scene.profile && totalCh > PROFILE_MAX_CHANNELS[scene.profile]) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['profile'],
+      message: `Total channel count (${totalCh}) exceeds ${scene.profile} limit of ${PROFILE_MAX_CHANNELS[scene.profile]} channels`,
+    });
+  }
+  const seenIds = new Set<string>();
+  for (let i = 0; i < scene.objects.length; i++) {
+    const obj = scene.objects[i];
+    if (seenIds.has(obj.id)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['objects', i, 'id'],
+        message: `Duplicate spatial object id "${obj.id}"`,
+      });
+    }
+    seenIds.add(obj.id);
+  }
+}
+
+export const iamfSceneSchema = z
+  .object({
+    title: z.string().min(1).max(128).default('Spatial Mix'),
+    profile: iamfProfileSchema.optional(),
+    codec: iamfCodecSchema.default('lpcm'),
+    sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).default(48000),
+    bitDepth: z.union([z.literal(16), z.literal(24)]).default(24),
+    opusBitrateBps: z.number().int().min(32000).max(510000).optional(),
+    filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
+    durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
+    bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
+    objects: z.array(iamfObjectSchema).max(26).default([]),
+    loudness: iamfLoudnessSchema.optional(),
+  })
+  .superRefine((scene, ctx) => {
+    if (scene.codec === 'opus' && scene.sampleRate !== 48000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sampleRate'],
+        message: 'Opus IAMF encoding requires 48000 Hz sampleRate',
+      });
+    }
+    validateSceneChannels(scene, ctx);
+  });
+
+export type IamfSceneInput = z.input<typeof iamfSceneSchema>;
+export type IamfScene = z.infer<typeof iamfSceneSchema>;
+
+export const admSceneSchema = z
+  .object({
+    title: z.string().min(1).max(128).default('Spatial Mix'),
+    sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).default(48000),
+    bitDepth: z.union([z.literal(16), z.literal(24), z.literal(32)]).default(24),
+    container: z.enum(ADM_CONTAINERS).default('riff'),
+    filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
+    durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
+    bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
+    objects: z.array(iamfObjectSchema).max(26).default([]),
+    loudness: iamfLoudnessSchema.optional(),
+  })
+  .superRefine((scene, ctx) => {
+    validateSceneChannels(scene, ctx);
+  });
+
+export type AdmInput = z.input<typeof admSceneSchema>;
+export type AdmScene = z.infer<typeof admSceneSchema>;
+
+export const binauralSceneSchema = z
+  .object({
+    title: z.string().min(1).max(128).default('Binaural Preview'),
+    sampleRate: z.union([z.literal(44100), z.literal(48000), z.literal(96000)]).default(48000),
+    bitDepth: z.union([z.literal(16), z.literal(24), z.literal(32)]).default(24),
+    filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
+    ceilingDbtp: z.number().finite().min(-12).max(0).default(-1.0),
+    durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
+    bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
+    objects: z.array(iamfObjectSchema).max(26).default([]),
+  })
+  .superRefine((scene, ctx) => {
+    validateSceneChannels(scene, ctx);
+  });
+
+export type BinauralInput = z.input<typeof binauralSceneSchema>;
+export type BinauralScene = z.infer<typeof binauralSceneSchema>;
+
+export interface IamfEncodeResult {
+  buffer: Buffer;
+  format: 'iamf-v2.0.0';
+  profile: IamfProfile;
+  codec: IamfCodec;
+  channels: number;
+  bedChannels: number;
+  objectCount: number;
+  sampleRate: number;
+  bitDepth: 16 | 24;
+  durationSec: number;
+  temporalUnits: number;
+  bytes: number;
+  sha256: string;
+  integratedLufs: number;
+  digitalPeakDbfs: number;
+  truePeakDbtp: number;
+}
+
+export interface AdmResult {
+  buffer: Buffer;
+  format: 'adm-bwf';
+  container: Container;
+  channels: number;
+  bedChannels: number;
+  objectCount: number;
+  sampleRate: number;
+  bitDepth: 16 | 24 | 32;
+  durationSec: number;
+  bytes: number;
+  sha256: string;
+  axmlBytes: number;
+  chnaTracks: number;
+  integratedLufs: number;
+  digitalPeakDbfs: number;
+  truePeakDbtp: number;
+}
+
+export interface BinauralResult {
+  buffer: Buffer;
+  format: 'binaural-wav';
+  channels: 2;
+  sampleRate: number;
+  bitDepth: 16 | 24 | 32;
+  durationSec: number;
+  bytes: number;
+  sha256: string;
+  integratedLufs: number;
+  digitalPeakDbfs: number;
+  truePeakDbtp: number;
+}
+
+export interface ParsedIamfInfo {
+  majorBrand: string;
+  compatibleBrands: string[];
+  topLevelBoxes: string[];
+  hasIacb: boolean;
+  iacbConfigurationVersion: number;
+  descriptorObuTypes: number[];
+  mdatBytes: number;
+  sampleCount: number;
+}
+
+export interface ParsedAdm {
+  magic: string;
+  hasDs64: boolean;
+  hasBext: boolean;
+  bextBytes: number;
+  hasFmt: boolean;
+  hasChna: boolean;
+  hasAxml: boolean;
+  hasData: boolean;
+  chnaTracks: number;
+  chnaUids: number;
+  axml: string;
+}
+
+export function bedChannelCount(bed: Pick<IamfBed, 'kind' | 'order'>): number {
+  if (bed.kind === 'hoa') {
+    const order = bed.order ?? 1;
+    return (order + 1) * (order + 1);
+  }
+  if (bed.kind === '5.1') return 6;
+  if (bed.kind === '7.1.4') return 12;
+  return 2;
+}
+
+export function resolveIamfProfile(totalChannels: number, requested?: IamfProfile): IamfProfile {
+  if (requested) {
+    if (totalChannels > PROFILE_MAX_CHANNELS[requested]) {
+      throw new Error(`Channel count ${totalChannels} exceeds ${requested} maximum (${PROFILE_MAX_CHANNELS[requested]})`);
+    }
+    return requested;
+  }
+  if (totalChannels <= PROFILE_MAX_CHANNELS['Base-Advanced']) return 'Base-Advanced';
+  if (totalChannels <= PROFILE_MAX_CHANNELS['Advanced-2']) return 'Advanced-2';
+  throw new Error(`Channel count ${totalChannels} exceeds IAMF v2.0.0 maximum (28)`);
+}
