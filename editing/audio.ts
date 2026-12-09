@@ -1,7 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { runFfmpeg } from './process.js';
+import { decodeToWave } from './codec.js';
 
 export interface Wave {
   format: number;
@@ -168,24 +165,28 @@ export function spliceWave(sourceData: Buffer, generatedData: Buffer, region: { 
   if (maxCf > 0) {
     const leftCf = startFrame > 0 ? Math.min(maxCf, startFrame, source.frames - startFrame) : 0;
     for (let i = 0; i < leftCf; i++) {
-      const alpha = 0.5 * (1 - Math.cos((Math.PI * (i + 1)) / (leftCf + 1)));
+      const theta = (0.5 * Math.PI * (i + 1)) / (leftCf + 1);
+      const srcGain = Math.cos(theta);
+      const genGain = Math.sin(theta);
       const sFrame = startFrame + i;
       const gFrame = generatedStart + i;
       for (let ch = 0; ch < source.channels; ch++) {
         const srcVal = readSample(source, sFrame, ch);
         const genVal = readSample(generated, gFrame, ch);
-        writeSampleValue(source, samples, sFrame, ch, (1 - alpha) * srcVal + alpha * genVal);
+        writeSampleValue(source, samples, sFrame, ch, srcGain * srcVal + genGain * genVal);
       }
     }
     const rightCf = endFrame < source.frames ? Math.min(maxCf, source.frames - endFrame, regionFrames) : 0;
     for (let i = 0; i < rightCf; i++) {
-      const alpha = 0.5 * (1 + Math.cos((Math.PI * (i + 1)) / (rightCf + 1)));
+      const theta = (0.5 * Math.PI * (i + 1)) / (rightCf + 1);
+      const genGain = Math.cos(theta);
+      const srcGain = Math.sin(theta);
       const sFrame = endFrame - rightCf + i;
       const gFrame = generatedEnd - rightCf + i;
       for (let ch = 0; ch < source.channels; ch++) {
         const srcVal = readSample(source, sFrame, ch);
         const genVal = readSample(generated, gFrame, ch);
-        writeSampleValue(source, samples, sFrame, ch, (1 - alpha) * srcVal + alpha * genVal);
+        writeSampleValue(source, samples, sFrame, ch, srcGain * srcVal + genGain * genVal);
       }
     }
   }
@@ -193,26 +194,14 @@ export function spliceWave(sourceData: Buffer, generatedData: Buffer, region: { 
 }
 
 async function transcode(data: Buffer, target?: Wave): Promise<Buffer> {
-  const directory = await mkdtemp(join(tmpdir(), 'rawchunks-edit-'));
-  try {
-    const input = join(directory, 'input'), output = join(directory, 'decoded.wav');
-    await writeFile(input, data);
-    const codec = !target || target.format === 3 ? target?.bits === 64 ? 'pcm_f64le' : 'pcm_f32le' : `pcm_${target.bits === 8 ? 'u8' : `s${target.bits}le`}`;
-    const args = ['-i', input, '-map', '0:a:0', '-vn', '-c:a', codec, ...(target ? ['-ar', String(target.rate), '-ac', String(target.channels)] : []), output];
-    try {
-      await runFfmpeg(args, { timeoutMs: 60_000, maxStderrBytes: 2048 });
-    } catch (error: any) {
-      if (error?.name === 'TimeoutError') throw new Error('Audio decoding timed out');
-      if (error?.code === 'ENOENT') throw new Error(`Audio decoder unavailable: ${error.message}`);
-      throw new Error(`Audio decoding failed: ${error?.message || ''}`);
-    }
-    return await readFile(output);
-  } finally { await rm(directory, { recursive: true, force: true }); }
+  return decodeToWave(data, target);
 }
 
 export async function decodeWave(data: Buffer): Promise<Buffer> {
   try { readWave(data); return data; } catch { return transcode(data); }
 }
+
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
 
 function measureWaveRmsAndPeak(
   wave: Wave,
@@ -232,19 +221,160 @@ function measureWaveRmsAndPeak(
   let sumSq = 0;
   let activeCount = 0;
   let peak = 0;
-  for (let frame = startFrame; frame < endFrame; frame += stride) {
-    for (let ch = 0; ch < wave.channels; ch++) {
-      const a = Math.abs(readSample(wave, frame, ch));
-      if (a > peak) peak = a;
-      if (a >= gate) {
-        sumSq += a * a;
-        activeCount++;
+  const channels = wave.channels;
+
+  if (IS_LITTLE_ENDIAN && wave.format === 1 && wave.bits === 16 && (wave.samples.byteOffset & 1) === 0) {
+    const view = new Int16Array(wave.samples.buffer, wave.samples.byteOffset, wave.frames * channels);
+    const invScale = 1 / 32768;
+    const step = stride * channels;
+    const endIdx = endFrame * channels;
+    for (let base = startFrame * channels; base < endIdx; base += step) {
+      for (let ch = 0; ch < channels; ch++) {
+        const raw = view[base + ch];
+        const a = (raw < 0 ? -raw : raw) * invScale;
+        if (a > peak) peak = a;
+        if (a >= gate) {
+          sumSq += a * a;
+          activeCount++;
+        }
+      }
+    }
+  } else if (IS_LITTLE_ENDIAN && wave.format === 3 && wave.bits === 32 && (wave.samples.byteOffset & 3) === 0) {
+    const view = new Float32Array(wave.samples.buffer, wave.samples.byteOffset, wave.frames * channels);
+    const step = stride * channels;
+    const endIdx = endFrame * channels;
+    for (let base = startFrame * channels; base < endIdx; base += step) {
+      for (let ch = 0; ch < channels; ch++) {
+        const raw = view[base + ch];
+        const a = raw < 0 ? -raw : raw;
+        if (a > peak) peak = a;
+        if (a >= gate) {
+          sumSq += a * a;
+          activeCount++;
+        }
+      }
+    }
+  } else {
+    for (let frame = startFrame; frame < endFrame; frame += stride) {
+      for (let ch = 0; ch < channels; ch++) {
+        const a = Math.abs(readSample(wave, frame, ch));
+        if (a > peak) peak = a;
+        if (a >= gate) {
+          sumSq += a * a;
+          activeCount++;
+        }
       }
     }
   }
+
   return {
     rms: activeCount > 0 ? Math.sqrt(sumSq / activeCount) : 0,
     peak,
+  };
+}
+
+export interface Activity {
+  durationSec: number;
+  activeSec: number;
+  peakDbfs: number;
+  rmsDbfs: number;
+}
+
+const ACTIVITY_FRAME_SEC = 0.1;
+const ACTIVITY_GATE_LINEAR = 10 ** (-45 / 20);
+const ACTIVITY_GATE_SQ = ACTIVITY_GATE_LINEAR * ACTIVITY_GATE_LINEAR;
+
+function linearToDbfs(value: number): number {
+  return value > 0 ? 20 * Math.log10(value) : -Infinity;
+}
+
+/**
+ * Measures duration, active vocal/audio duration (100 ms frames exceeding -45 dBFS RMS),
+ * peak dBFS, and overall RMS dBFS directly from a PCM/IEEE-float WAV buffer.
+ */
+export function analyzeWaveActivity(data: Buffer): Activity {
+  const wave = readWave(data);
+  if (wave.frames <= 0 || wave.channels <= 0 || wave.rate <= 0) {
+    return { durationSec: 0, activeSec: 0, peakDbfs: -Infinity, rmsDbfs: -Infinity };
+  }
+
+  const channels = wave.channels;
+  const totalFrames = wave.frames;
+  const windowFrames = Math.max(1, Math.round(wave.rate * ACTIVITY_FRAME_SEC));
+  let activeFrames = 0;
+  let peak = 0;
+  let totalSumSq = 0;
+  let totalSamples = 0;
+
+  if (IS_LITTLE_ENDIAN && wave.format === 1 && wave.bits === 16 && (wave.samples.byteOffset & 1) === 0) {
+    const view = new Int16Array(wave.samples.buffer, wave.samples.byteOffset, totalFrames * channels);
+    const invScale = 1 / 32768;
+    for (let wStart = 0; wStart < totalFrames; wStart += windowFrames) {
+      const wEnd = Math.min(totalFrames, wStart + windowFrames);
+      const startIdx = wStart * channels;
+      const endIdx = wEnd * channels;
+      let winSumSq = 0;
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const s = view[idx] * invScale;
+        const abs = s < 0 ? -s : s;
+        if (abs > peak) peak = abs;
+        winSumSq += s * s;
+      }
+      const winCount = endIdx - startIdx;
+      totalSumSq += winSumSq;
+      totalSamples += winCount;
+      if (winCount > 0 && winSumSq / winCount >= ACTIVITY_GATE_SQ) {
+        activeFrames += wEnd - wStart;
+      }
+    }
+  } else if (IS_LITTLE_ENDIAN && wave.format === 3 && wave.bits === 32 && (wave.samples.byteOffset & 3) === 0) {
+    const view = new Float32Array(wave.samples.buffer, wave.samples.byteOffset, totalFrames * channels);
+    for (let wStart = 0; wStart < totalFrames; wStart += windowFrames) {
+      const wEnd = Math.min(totalFrames, wStart + windowFrames);
+      const startIdx = wStart * channels;
+      const endIdx = wEnd * channels;
+      let winSumSq = 0;
+      for (let idx = startIdx; idx < endIdx; idx++) {
+        const s = view[idx];
+        const abs = s < 0 ? -s : s;
+        if (abs > peak) peak = abs;
+        winSumSq += s * s;
+      }
+      const winCount = endIdx - startIdx;
+      totalSumSq += winSumSq;
+      totalSamples += winCount;
+      if (winCount > 0 && winSumSq / winCount >= ACTIVITY_GATE_SQ) {
+        activeFrames += wEnd - wStart;
+      }
+    }
+  } else {
+    for (let wStart = 0; wStart < totalFrames; wStart += windowFrames) {
+      const wEnd = Math.min(totalFrames, wStart + windowFrames);
+      let winSumSq = 0;
+      let winCount = 0;
+      for (let frame = wStart; frame < wEnd; frame++) {
+        for (let ch = 0; ch < channels; ch++) {
+          const s = readSample(wave, frame, ch);
+          const abs = s < 0 ? -s : s;
+          if (abs > peak) peak = abs;
+          winSumSq += s * s;
+          winCount++;
+        }
+      }
+      totalSumSq += winSumSq;
+      totalSamples += winCount;
+      if (winCount > 0 && winSumSq / winCount >= ACTIVITY_GATE_SQ) {
+        activeFrames += wEnd - wStart;
+      }
+    }
+  }
+
+  const rms = totalSamples > 0 ? Math.sqrt(totalSumSq / totalSamples) : 0;
+  return {
+    durationSec: wave.duration,
+    activeSec: activeFrames / wave.rate,
+    peakDbfs: linearToDbfs(peak),
+    rmsDbfs: linearToDbfs(rms),
   };
 }
 
@@ -286,7 +416,6 @@ export function matchLoudness(
   const gain = Math.max(minGain, Math.min(maxGain, rawGain));
   if (Math.abs(gain - 1.0) < 0.03) return generatedData;
 
-  const outSamples = Buffer.from(gen.samples);
   const startFrame = options.applyRegion
     ? Math.max(0, Math.min(gen.frames, Math.floor(Math.max(0, options.applyRegion.start) * gen.rate)))
     : 0;
@@ -301,10 +430,126 @@ export function matchLoudness(
       : 0;
   const leftRamp = startFrame > 0 ? rampFrames : 0;
   const rightRamp = endFrame < gen.frames ? rampFrames : 0;
+  const flatStartFrame = startFrame + leftRamp;
+  const flatEndFrame = endFrame - rightRamp;
 
   const knee = 0.891;    // -1.0 dBFS
   const ceiling = 0.97;  // -0.26 dBFS
   const headroom = ceiling - knee;
+  const invHeadroom = 1 / headroom;
+  const channels = gen.channels;
+
+  // Allocate an 8-byte aligned copy for zero-overhead Int16Array / Float32Array in-place vectorization
+  const outSamples = Buffer.allocUnsafeSlow(gen.samples.length);
+  gen.samples.copy(outSamples);
+
+  if (IS_LITTLE_ENDIAN && gen.format === 1 && gen.bits === 16) {
+    const view = new Int16Array(outSamples.buffer, outSamples.byteOffset, gen.frames * channels);
+    const scale = 32768;
+    const invScale = 1 / scale;
+    const processInt16Frame = (frame: number, effGain: number) => {
+      const base = frame * channels;
+      const softThreshold = (knee * scale) / effGain;
+      for (let ch = 0; ch < channels; ch++) {
+        const s = view[base + ch];
+        const absS = s < 0 ? -s : s;
+        if (absS <= softThreshold) {
+          const v = Math.round(s * effGain);
+          view[base + ch] = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+        } else {
+          const scaled = s * invScale * effGain;
+          const absVal = scaled < 0 ? -scaled : scaled;
+          const limited = (scaled < 0 ? -1 : 1) * (knee + headroom * Math.tanh((absVal - knee) * invHeadroom));
+          const intVal = Math.round(limited * scale);
+          view[base + ch] = intVal < -32768 ? -32768 : intVal > 32767 ? 32767 : intVal;
+        }
+      }
+    };
+
+    for (let frame = startFrame; frame < flatStartFrame; frame++) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (frame - startFrame + 1)) / (leftRamp + 1)));
+      processInt16Frame(frame, 1 + (gain - 1) * alpha);
+    }
+
+    if (flatEndFrame > flatStartFrame) {
+      const softThreshold = (knee * scale) / gain;
+      const flatStartIdx = flatStartFrame * channels;
+      const flatEndIdx = flatEndFrame * channels;
+      for (let idx = flatStartIdx; idx < flatEndIdx; idx++) {
+        const s = view[idx];
+        const absS = s < 0 ? -s : s;
+        if (absS <= softThreshold) {
+          const v = Math.round(s * gain);
+          view[idx] = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+        } else {
+          const scaled = s * invScale * gain;
+          const absVal = scaled < 0 ? -scaled : scaled;
+          const limited = (scaled < 0 ? -1 : 1) * (knee + headroom * Math.tanh((absVal - knee) * invHeadroom));
+          const intVal = Math.round(limited * scale);
+          view[idx] = intVal < -32768 ? -32768 : intVal > 32767 ? 32767 : intVal;
+        }
+      }
+    }
+
+    for (let frame = flatEndFrame; frame < endFrame; frame++) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (endFrame - frame)) / (rightRamp + 1)));
+      processInt16Frame(frame, 1 + (gain - 1) * alpha);
+    }
+
+    return encodeWave(gen, outSamples);
+  }
+
+  if (IS_LITTLE_ENDIAN && gen.format === 3 && gen.bits === 32) {
+    const view = new Float32Array(outSamples.buffer, outSamples.byteOffset, gen.frames * channels);
+    const processFloat32Frame = (frame: number, effGain: number) => {
+      const base = frame * channels;
+      const softThreshold = knee / effGain;
+      for (let ch = 0; ch < channels; ch++) {
+        const s = view[base + ch];
+        const absS = s < 0 ? -s : s;
+        if (absS <= softThreshold) {
+          const v = s * effGain;
+          view[base + ch] = v < -1 ? -1 : v > 1 ? 1 : v;
+        } else {
+          const scaled = s * effGain;
+          const absVal = scaled < 0 ? -scaled : scaled;
+          const limited = (scaled < 0 ? -1 : 1) * (knee + headroom * Math.tanh((absVal - knee) * invHeadroom));
+          view[base + ch] = limited < -1 ? -1 : limited > 1 ? 1 : limited;
+        }
+      }
+    };
+
+    for (let frame = startFrame; frame < flatStartFrame; frame++) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (frame - startFrame + 1)) / (leftRamp + 1)));
+      processFloat32Frame(frame, 1 + (gain - 1) * alpha);
+    }
+
+    if (flatEndFrame > flatStartFrame) {
+      const softThreshold = knee / gain;
+      const flatStartIdx = flatStartFrame * channels;
+      const flatEndIdx = flatEndFrame * channels;
+      for (let idx = flatStartIdx; idx < flatEndIdx; idx++) {
+        const s = view[idx];
+        const absS = s < 0 ? -s : s;
+        if (absS <= softThreshold) {
+          const v = s * gain;
+          view[idx] = v < -1 ? -1 : v > 1 ? 1 : v;
+        } else {
+          const scaled = s * gain;
+          const absVal = scaled < 0 ? -scaled : scaled;
+          const limited = (scaled < 0 ? -1 : 1) * (knee + headroom * Math.tanh((absVal - knee) * invHeadroom));
+          view[idx] = limited < -1 ? -1 : limited > 1 ? 1 : limited;
+        }
+      }
+    }
+
+    for (let frame = flatEndFrame; frame < endFrame; frame++) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (endFrame - frame)) / (rightRamp + 1)));
+      processFloat32Frame(frame, 1 + (gain - 1) * alpha);
+    }
+
+    return encodeWave(gen, outSamples);
+  }
 
   for (let frame = startFrame; frame < endFrame; frame++) {
     let effGain = gain;
@@ -317,11 +562,11 @@ export function matchLoudness(
       const alpha = 0.5 * (1 - Math.cos((Math.PI * (fromEnd + 1)) / (rightRamp + 1)));
       effGain = 1 + (gain - 1) * alpha;
     }
-    for (let ch = 0; ch < gen.channels; ch++) {
+    for (let ch = 0; ch < channels; ch++) {
       let val = readSample(gen, frame, ch) * effGain;
       const absVal = Math.abs(val);
       if (absVal > knee) {
-        val = Math.sign(val) * (knee + headroom * Math.tanh((absVal - knee) / headroom));
+        val = Math.sign(val) * (knee + headroom * Math.tanh((absVal - knee) * invHeadroom));
       }
       writeSampleValue(gen, outSamples, frame, ch, val);
     }
@@ -329,7 +574,14 @@ export function matchLoudness(
   return encodeWave(gen, outSamples);
 }
 
-export async function composeEdit(sourceData: Buffer, generatedData: Buffer, region: { start: number; end: number }, offset = region.start, floating = false): Promise<Buffer> {
+export async function composeEdit(
+  sourceData: Buffer,
+  generatedData: Buffer,
+  region: { start: number; end: number },
+  offset = region.start,
+  floating = false,
+  crossfadeSec = 0.025,
+): Promise<Buffer> {
   let sourceDataWave = await decodeWave(sourceData), source = readWave(sourceDataWave);
   if (floating && (source.format !== 3 || source.bits !== 32)) {
     sourceDataWave = floatWave(sourceDataWave);
@@ -341,7 +593,7 @@ export async function composeEdit(sourceData: Buffer, generatedData: Buffer, reg
     generated = readWave(generatedDataWave);
   }
   if ([source.format, source.channels, source.rate, source.bits].some((value, index) => value !== [generated.format, generated.channels, generated.rate, generated.bits][index])) generatedDataWave = await transcode(generatedData, source);
-  return spliceWave(sourceDataWave, generatedDataWave, region, offset);
+  return spliceWave(sourceDataWave, generatedDataWave, region, offset, crossfadeSec);
 }
 
 export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
@@ -390,6 +642,66 @@ export async function mixWaves(buffers: Buffer[]): Promise<Buffer> {
   return encodeWave(base, samples);
 }
 
+export function muteWaveRanges(
+  data: Buffer,
+  ranges: Array<{ start: number; end: number }>,
+  crossfadeSec = 0.025,
+): Buffer {
+  const source = readWave(data);
+  const cleaned = ranges
+    .filter((r) => Number.isFinite(r.start) && Number.isFinite(r.end) && r.end > r.start)
+    .map((r) => ({
+      start: Math.max(0, Math.min(source.duration, r.start)),
+      end: Math.max(0, Math.min(source.duration, r.end)),
+    }))
+    .filter((r) => r.end > r.start)
+    .sort((a, b) => a.start - b.start);
+  if (!cleaned.length) return data;
+  const merged: Array<{ start: number; end: number }> = [cleaned[0]];
+  for (let i = 1; i < cleaned.length; i++) {
+    const prev = merged[merged.length - 1];
+    if (cleaned[i].start <= prev.end) {
+      prev.end = Math.max(prev.end, cleaned[i].end);
+    } else {
+      merged.push({ ...cleaned[i] });
+    }
+  }
+  const samples = Buffer.from(source.samples);
+  const zeroByte = source.format === 1 && source.bits === 8 ? 128 : 0;
+  for (const range of merged) {
+    const startFrame = Math.max(0, Math.min(source.frames, Math.round(range.start * source.rate)));
+    const endFrame = Math.max(startFrame, Math.min(source.frames, Math.round(range.end * source.rate)));
+    const regionFrames = endFrame - startFrame;
+    if (regionFrames <= 0) continue;
+    const maxCf =
+      source.rate >= 1000 && crossfadeSec > 0
+        ? Math.min(Math.round(crossfadeSec * source.rate), Math.floor(regionFrames / 4))
+        : 0;
+    const leftCf = startFrame > 0 ? Math.min(maxCf, startFrame, source.frames - startFrame) : 0;
+    const rightCf = endFrame < source.frames ? Math.min(maxCf, source.frames - endFrame, regionFrames) : 0;
+    for (let i = 0; i < leftCf; i++) {
+      const alpha = 0.5 * (1 - Math.cos((Math.PI * (i + 1)) / (leftCf + 1)));
+      const frame = startFrame + i;
+      for (let ch = 0; ch < source.channels; ch++) {
+        writeSampleValue(source, samples, frame, ch, (1 - alpha) * readSample(source, frame, ch));
+      }
+    }
+    const muteStart = startFrame + leftCf;
+    const muteEnd = endFrame - rightCf;
+    if (muteEnd > muteStart) {
+      samples.fill(zeroByte, muteStart * source.frameBytes, muteEnd * source.frameBytes);
+    }
+    for (let i = 0; i < rightCf; i++) {
+      const alpha = 0.5 * (1 + Math.cos((Math.PI * (i + 1)) / (rightCf + 1)));
+      const frame = endFrame - rightCf + i;
+      for (let ch = 0; ch < source.channels; ch++) {
+        writeSampleValue(source, samples, frame, ch, (1 - alpha) * readSample(source, frame, ch));
+      }
+    }
+  }
+  return encodeWave(source, samples);
+}
+
 export function extractWavBipolarPeaks(
   data: Buffer,
   numBins = 512
@@ -428,19 +740,50 @@ export function extractWavBipolarPeaks(
   };
 }
 
+export async function extractPeaks(
+  data: Buffer,
+  numBins = 512,
+): Promise<{ mins: number[]; maxs: number[]; duration: number }> {
+  const wav = await decodeWave(data);
+  return extractWavBipolarPeaks(wav, numBins);
+}
+
 const inMemoryPeaksCache = new Map<string, { mins: number[]; maxs: number[]; duration: number }>();
 
-export function setInMemoryPeaks(url: string, peaks: { mins: number[]; maxs: number[]; duration: number }): void {
+function peaksKey(url: string, bins = 512): string {
+  const sep = url.lastIndexOf('|');
+  if (sep > 0) {
+    const tail = url.slice(sep + 1);
+    const parsed = Number(tail);
+    if (tail.length > 0 && Number.isInteger(parsed) && parsed > 0 && String(parsed) === tail) {
+      return url;
+    }
+  }
+  return `${url}|${bins}`;
+}
+
+export function setInMemoryPeaks(
+  url: string,
+  peaks: { mins: number[]; maxs: number[]; duration: number },
+  bins = 512,
+): void {
   if (!url) return;
-  if (inMemoryPeaksCache.size >= 256) {
+  const key = peaksKey(url, bins);
+  if (inMemoryPeaksCache.has(key)) {
+    inMemoryPeaksCache.delete(key);
+  } else if (inMemoryPeaksCache.size >= 256) {
     const oldest = inMemoryPeaksCache.keys().next().value;
     if (oldest !== undefined) inMemoryPeaksCache.delete(oldest);
   }
-  inMemoryPeaksCache.set(url, peaks);
+  inMemoryPeaksCache.set(key, peaks);
 }
 
-export function getInMemoryPeaks(url: string): { mins: number[]; maxs: number[]; duration: number } | undefined {
-  return inMemoryPeaksCache.get(url);
+export function getInMemoryPeaks(
+  url: string,
+  bins = 512,
+): { mins: number[]; maxs: number[]; duration: number } | undefined {
+  if (!url) return undefined;
+  return inMemoryPeaksCache.get(peaksKey(url, bins));
 }
 
 

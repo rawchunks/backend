@@ -102,11 +102,3 @@ export function runProcess(
     });
   });
 }
-
-export function runFfmpeg(args: string[], opts: Options = {}): Promise<Output> {
-  return runProcess(
-    'ffmpeg',
-    ['-nostdin', '-hide_banner', '-loglevel', 'error', ...args],
-    { captureStdout: false, ...opts },
-  );
-}
