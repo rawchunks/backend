@@ -1,10 +1,15 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
+import { sanitizeClientError } from '../broker/errors.js';
+import { DEFAULT_WIP_BRANCH, deleteWipState, getWipState } from '../broker/wip.js';
 import { readSong } from '../databases/guard.js';
+import { listTakesBySong } from '../databases/takes.js';
+import { buildDdexDisclosure, renderDdexXml } from './ddex.js';
 import {
   commitSnapshot,
   createBranch,
   ensureMainBranch,
+  getBlob,
   listBranches,
   listLanes,
   listSnapshots,
@@ -15,6 +20,51 @@ import {
   switchBranch,
   type LaneInput,
 } from '../databases/dag.js';
+
+async function clearBranchWip(
+  songId: string,
+  branch: { id?: string | null; name?: string | null; is_default?: boolean | null } | null | undefined,
+): Promise<void> {
+  const targets = new Set<string>();
+  if (branch?.id) targets.add(branch.id);
+  if (branch?.name) targets.add(branch.name);
+  if (branch?.is_default || targets.size === 0) targets.add(DEFAULT_WIP_BRANCH);
+  await Promise.all(
+    Array.from(targets, (branchKey) =>
+      deleteWipState(songId, branchKey).catch((err) => {
+        console.warn('[DagRoutes] Failed to clear branch WIP state:', songId, branchKey, err instanceof Error ? err.message : err);
+        return false;
+      }),
+    ),
+  );
+}
+
+async function readBranchWip(
+  songId: string,
+  branch: { id?: string | null; name?: string | null; is_default?: boolean | null } | null | undefined,
+) {
+  if (branch?.id) {
+    const byId = await getWipState(songId, branch.id).catch((err) => {
+      console.warn('[DagRoutes] Failed to read branch WIP state by id:', songId, branch.id, err instanceof Error ? err.message : err);
+      return null;
+    });
+    if (byId) return byId;
+  }
+  if (branch?.name && branch.name !== branch.id) {
+    const byName = await getWipState(songId, branch.name).catch((err) => {
+      console.warn('[DagRoutes] Failed to read branch WIP state by name:', songId, branch.name, err instanceof Error ? err.message : err);
+      return null;
+    });
+    if (byName) return byName;
+  }
+  if (branch?.is_default) {
+    return getWipState(songId, DEFAULT_WIP_BRANCH).catch((err) => {
+      console.warn('[DagRoutes] Failed to read default branch WIP state:', songId, err instanceof Error ? err.message : err);
+      return null;
+    });
+  }
+  return null;
+}
 
 const laneInputSchema = z.object({
   id: z.string().min(1).optional(),
@@ -82,6 +132,34 @@ const saveLanesSchema = z.object({
   lanes: z.array(laneInputSchema),
 });
 
+function isNonAudioMetadataType(contentType: string | null | undefined): boolean {
+  if (!contentType) return false;
+  const base = contentType.split(';')[0].trim().toLowerCase();
+  return base === 'application/json' || base.startsWith('text/');
+}
+
+async function assertLaneBlobsAllowed(songId: string, lanes: Array<{ blobHash?: string | null; blob_hash?: string | null }> | undefined): Promise<void> {
+  if (!lanes || lanes.length === 0) return;
+  const checked = new Set<string>();
+  for (const lane of lanes) {
+    const rawHash = lane.blobHash ?? lane.blob_hash;
+    const hash = typeof rawHash === 'string' ? rawHash.trim().toLowerCase() : '';
+    if (!hash || checked.has(hash)) continue;
+    checked.add(hash);
+    const blob = await getBlob(hash);
+    if (!blob) {
+      throw Object.assign(new Error('Referenced audio blob is not registered'), { statusCode: 403 });
+    }
+    if (blob.song_id && blob.song_id !== songId) {
+      throw Object.assign(new Error('Audio blob does not belong to this song'), { statusCode: 403 });
+    }
+    if (!blob.scan_id && isNonAudioMetadataType(blob.content_type)) continue;
+    if (blob.scan_status === 'clear' || blob.scan_status === 'exempt') continue;
+    const statusCode = blob.scan_status === 'match' || blob.scan_status === 'caution' ? 422 : 403;
+    throw Object.assign(new Error('Audio blob has not cleared copyright verification'), { statusCode });
+  }
+}
+
 export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/dag/:songId/branches', async (request, reply) => {
     try {
@@ -99,8 +177,9 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       ]);
       return reply.send({ songId, branches, activeBranch, snapshots, lanes });
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to load DAG branches',
+        error: sanitizeClientError(err, 'Failed to load DAG branches'),
       });
     }
   });
@@ -123,8 +202,9 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       });
       return reply.status(201).send(created);
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to create DAG branch',
+        error: sanitizeClientError(err, 'Failed to create DAG branch'),
       });
     }
   });
@@ -138,10 +218,12 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       }
       const body = switchBranchSchema.parse(request.body);
       const result = await switchBranch({ songId, branchId: body.branchId, branchName: body.branchName });
-      return reply.send(result);
+      const wip = await readBranchWip(songId, result.branch);
+      return reply.send({ ...result, wip });
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to switch DAG branch',
+        error: sanitizeClientError(err, 'Failed to switch DAG branch'),
       });
     }
   });
@@ -154,6 +236,16 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = mergeBranchSchema.parse(request.body);
+      const allBranches = await listBranches(songId);
+      const sourceBranch = allBranches.find(
+        (b) =>
+          (body.sourceBranchId && b.id === body.sourceBranchId) ||
+          (body.sourceBranchName && b.name === body.sourceBranchName.trim()),
+      );
+      if (sourceBranch && body.strategy !== 'ours') {
+        const sourceLanes = await listLanes(songId, sourceBranch.id);
+        await assertLaneBlobsAllowed(songId, sourceLanes);
+      }
       const result = await mergeBranch({
         songId,
         sourceBranchId: body.sourceBranchId,
@@ -164,10 +256,12 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         message: body.message,
         author: userAddress,
       });
+      await clearBranchWip(songId, result.targetBranch);
       return reply.status(201).send(result);
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to merge DAG branch',
+        error: sanitizeClientError(err, 'Failed to merge DAG branch'),
       });
     }
   });
@@ -185,8 +279,9 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       const snapshots = await listSnapshots(songId, query);
       return reply.send({ songId, snapshots });
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to list DAG snapshots',
+        error: sanitizeClientError(err, 'Failed to list DAG snapshots'),
       });
     }
   });
@@ -199,6 +294,10 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = commitSnapshotSchema.parse(request.body);
+      await assertLaneBlobsAllowed(songId, body.lanes as LaneInput[] | undefined);
+      if (Array.isArray(body.state?.lanes)) {
+        await assertLaneBlobsAllowed(songId, body.state.lanes as Array<{ blobHash?: string | null; blob_hash?: string | null }>);
+      }
       const result = await commitSnapshot({
         songId,
         author: userAddress,
@@ -211,10 +310,12 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         loroSnapshotB64: body.loroSnapshotB64,
         lanes: body.lanes as LaneInput[] | undefined,
       });
+      await clearBranchWip(songId, result.branch);
       return reply.status(201).send(result);
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to commit DAG snapshot',
+        error: sanitizeClientError(err, 'Failed to commit DAG snapshot'),
       });
     }
   });
@@ -233,10 +334,14 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         branchId: body.branchId,
         branchName: body.branchName,
       });
+      if (result.reverted) {
+        await clearBranchWip(songId, result.branch);
+      }
       return reply.send(result);
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to revert last DAG snapshot',
+        error: sanitizeClientError(err, 'Failed to revert last DAG snapshot'),
       });
     }
   });
@@ -255,10 +360,14 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         branchId: body.branchId,
         branchName: body.branchName,
       });
+      if (result.reverted) {
+        await clearBranchWip(songId, result.branch);
+      }
       return reply.send(result);
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to revert all DAG snapshots',
+        error: sanitizeClientError(err, 'Failed to revert all DAG snapshots'),
       });
     }
   });
@@ -271,8 +380,9 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       const lanes = await listLanes(songId, branchId);
       return reply.send({ songId, branchId: branchId ?? null, lanes });
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to list track lanes',
+        error: sanitizeClientError(err, 'Failed to list track lanes'),
       });
     }
   });
@@ -285,11 +395,93 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = saveLanesSchema.parse(request.body);
+      await assertLaneBlobsAllowed(songId, body.lanes as LaneInput[]);
       const lanes = await saveLanes(songId, body.lanes as LaneInput[], body.branchId);
       return reply.send({ songId, lanes });
     } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Failed to save track lanes',
+        error: sanitizeClientError(err, 'Failed to save track lanes'),
+      });
+    }
+  });
+
+  fastify.get('/dag/:songId/disclosure', async (request, reply) => {
+    try {
+      const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
+      const query = z
+        .object({
+          format: z.enum(['json', 'xml']).default('json'),
+          branchId: z.string().min(1).optional(),
+        })
+        .parse(request.query ?? {});
+      const { song } = await readSong(request, songId, { allowRole: 'viewer' });
+      const branches = await listBranches(songId);
+      const activeBranch =
+        (query.branchId ? branches.find((b) => b.id === query.branchId) : null) ??
+        branches.find((b) => b.is_active) ??
+        branches[0] ??
+        null;
+
+      const [snapshots, lanes, takes] = await Promise.all([
+        listSnapshots(songId, { branchId: activeBranch?.id, limit: 30 }),
+        listLanes(songId, activeBranch?.id),
+        listTakesBySong(songId),
+      ]);
+
+      const headSnapshot =
+        (activeBranch?.head_snapshot_id
+          ? snapshots.find((s) => s.id === activeBranch.head_snapshot_id)
+          : null) ??
+        snapshots[0] ??
+        null;
+
+      const uniqueHashes = Array.from(
+        new Set(lanes.map((lane) => lane.blob_hash).filter((h): h is string => typeof h === 'string' && h.length > 0)),
+      );
+      const blobRows = await Promise.all(uniqueHashes.map((hash) => getBlob(hash)));
+      const blobs = new Map(
+        blobRows
+          .filter((row): row is NonNullable<typeof row> => Boolean(row))
+          .map((row) => [row.hash, row]),
+      );
+
+      const disclosure = buildDdexDisclosure({
+        song,
+        branch: activeBranch,
+        snapshot: headSnapshot,
+        snapshots,
+        lanes,
+        takes,
+        blobs,
+      });
+
+      if (query.format === 'xml') {
+        const xml = renderDdexXml(disclosure);
+        const safeId = songId
+          .split('')
+          .map((ch) => {
+            const c = ch.charCodeAt(0);
+            const safe =
+              (c >= 48 && c <= 57) ||
+              (c >= 65 && c <= 90) ||
+              (c >= 97 && c <= 122) ||
+              c === 45 ||
+              c === 46 ||
+              c === 95;
+            return safe ? ch : '_';
+          })
+          .join('');
+        reply.header('Content-Type', 'application/xml; charset=utf-8');
+        reply.header('Content-Disposition', `attachment; filename="${safeId}-ern432.xml"`);
+        return reply.send(xml);
+      }
+
+      return reply.send(disclosure);
+    } catch (err: any) {
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
+      return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
+        error: sanitizeClientError(err, 'Failed to generate DDEX ERN 4.3.2 disclosure'),
       });
     }
   });

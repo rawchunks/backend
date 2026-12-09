@@ -2,23 +2,63 @@ import { createHash } from 'node:crypto';
 import { getR2Url } from '../storage/bucket.js';
 import { readStoredAlignment } from '../scribe/store.js';
 
+const ALLOWED_EDITING_AUDIO_DIRS = ['stems/', 'sections/', 'edits/', 'sources/'] as const;
+const ALLOWED_AUDIO_EXTS = ['.wav', '.flac', '.mp3'] as const;
+
+function isSafeRelativeAudioKey(key: string): boolean {
+  if (!key || key.includes('..') || key.includes('\\') || key.startsWith('/')) return false;
+  const lower = key.toLowerCase();
+  if (!ALLOWED_AUDIO_EXTS.some((ext) => lower.endsWith(ext))) return false;
+  for (let i = 0; i < key.length; i++) {
+    const code = key.charCodeAt(i);
+    const isAlphaNum =
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122);
+    const isSafePunct = code === 45 || code === 46 || code === 47 || code === 95;
+    if (!isAlphaNum && !isSafePunct) return false;
+  }
+  return true;
+}
+
+function isHexHashWavKey(rest: string): boolean {
+  const slash = rest.indexOf('/');
+  if (slash !== 64) return false;
+  const hash = rest.slice(0, 64).toLowerCase();
+  for (let i = 0; i < hash.length; i++) {
+    const code = hash.charCodeAt(i);
+    const isHex = (code >= 48 && code <= 57) || (code >= 97 && code <= 102);
+    if (!isHex) return false;
+  }
+  const tail = rest.slice(65).toLowerCase();
+  if (!tail.endsWith('.wav') || tail.length <= 4) return false;
+  const indexPart = tail.slice(0, -4);
+  for (let i = 0; i < indexPart.length; i++) {
+    const code = indexPart.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
 export function canonicalUrl(rawUrl: string): string {
   if (typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
   try {
     const parsed = new URL(rawUrl);
     if (parsed.pathname.startsWith('/api/editing/audio/')) {
       const key = decodeURIComponent(parsed.pathname.slice('/api/editing/audio/'.length));
-      if (/^(?:stems|sections|edits)\/[A-Za-z0-9._/-]+\.wav$/i.test(key)) {
+      if (ALLOWED_EDITING_AUDIO_DIRS.some((dir) => key.startsWith(dir)) && isSafeRelativeAudioKey(key)) {
         return getR2Url('versions', key);
       }
     } else if (parsed.pathname.startsWith('/api/generation/audio/')) {
       const rest = decodeURIComponent(parsed.pathname.slice('/api/generation/audio/'.length));
-      if (/^[0-9a-f]{64}\/\d+\.wav$/i.test(rest)) {
+      if (isHexHashWavKey(rest)) {
         return getR2Url('songs', `generated/${rest}`);
       }
     }
-  } catch {
-    // Non-HTTP relative or plain identifier stays unchanged
+  } catch (err) {
+    if (rawUrl.includes('://')) {
+      console.warn('[Lineage] Failed to canonicalize URL:', rawUrl, err instanceof Error ? err.message : err);
+    }
   }
   return rawUrl;
 }
