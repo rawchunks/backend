@@ -1403,86 +1403,70 @@ export async function transcribeWaveWithMuscriptor(
   });
 }
 
-async function tryMuScriptorWorker(params: {
-  audioUrl?: string;
-  instruments?: string[];
-  bpm?: number;
-  keyScale?: string;
-  meter: number;
-}): Promise<TranscriptionResult | null> {
-  const baseUrl = (process.env.ACESTEP_BASE_API_URL || process.env.ACESTEP_API_URL || '').trim().replace(/\/+$/, '');
-  if (!baseUrl || !params.audioUrl || process.env.VITEST) return null;
-  const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
-  try {
-    const res = await fetch(`${baseUrl}/v1/transcribe`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        src_audio_path: params.audioUrl,
-        instruments: params.instruments,
-        bpm: params.bpm,
-        key_scale: params.keyScale,
-        meter: params.meter,
-      }),
-      signal: AbortSignal.timeout(45_000),
-    });
-    if (!res.ok) return null;
-    const json = (await res.json()) as { data?: Partial<TranscriptionResult> };
-    const data = json?.data;
-    if (!data || !Array.isArray(data.notes)) return null;
-    return {
-      engine: 'muscriptor-worker',
-      bpm: data.bpm ?? params.bpm ?? 120,
-      keyScale: data.keyScale ?? params.keyScale ?? 'C major',
-      meter: data.meter ?? params.meter,
-      durationSec: data.durationSec ?? 0,
-      notes: data.notes,
-      chords: Array.isArray(data.chords) ? data.chords : [],
-      tracks: Array.isArray(data.tracks) ? data.tracks : [],
-      ...(data.midiBase64 ? { midiBase64: data.midiBase64 } : {}),
-      ...(data.musicXml ? { musicXml: data.musicXml } : {}),
-    };
-  } catch {
-    return null;
+export const TRANSCRIBE_WORKER_TIMEOUT_MS = 45_000;
+
+export async function transcribeWaveAsync(
+  wavBuffer: Buffer,
+  options: Parameters<typeof transcribeWave>[1] = {},
+): Promise<TranscriptionResult> {
+  const modelPath = resolveMuscriptorModelPath();
+  if (modelPath) {
+    return transcribeWaveWithMuscriptor(wavBuffer, options, { modelPath });
   }
+  return runDspTask<TranscriptionResult>(
+    'transcribe',
+    { wav: wavBuffer, options },
+    () => transcribeWave(wavBuffer, options),
+    TRANSCRIBE_WORKER_TIMEOUT_MS,
+  );
 }
 
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
-  fastify.post('/transcribe', async (request, reply) => {
+  fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
+      readUser(request);
       const body = transcribeRequestSchema.parse(request.body);
-      let resolvedUrl = body.audioUrl ? canonicalUrl(body.audioUrl) : undefined;
-      if (body.songId) {
-        const { song } = await readSong(request, body.songId, { allowRole: 'viewer' });
-        if (!resolvedUrl) resolvedUrl = canonicalUrl(song.url);
-      } else {
-        readUser(request);
-      }
-
-      if (body.preferWorker && resolvedUrl && !body.wavBase64) {
-        const workerRes = await tryMuScriptorWorker({
-          audioUrl: resolvedUrl,
-          instruments: body.instruments,
-          bpm: body.bpm,
-          keyScale: body.keyScale,
-          meter: body.meter,
+      if (!body.songId) {
+        return reply.status(400).send({
+          error: 'songId is required for audio transcription',
         });
-        if (workerRes) return reply.send(workerRes);
       }
 
-      let wavBuffer: Buffer;
-      if (body.wavBase64) {
-        wavBuffer = await decodeWave(Buffer.from(body.wavBase64, 'base64'));
-      } else if (resolvedUrl) {
-        wavBuffer = await decodeWave((await readAudio(resolvedUrl)).buffer);
+      const { song } = await readSong(request, body.songId, { allowRole: 'editor' });
+      if (song?.metadata_cid) {
+        return reply.status(409).send({ error: 'Open an editable version before changing this song' });
+      }
+
+      let resolvedUrl = body.audioUrl ? canonicalUrl(body.audioUrl) : undefined;
+      if (!resolvedUrl) {
+        resolvedUrl = song.url ? canonicalUrl(song.url) : undefined;
       } else {
+        const [stems, takes] = await Promise.all([
+          listStemsBySong(song.id),
+          listTakesBySong(song.id),
+        ]);
+        const knownUrls = new Set<string>(
+          [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
+            .filter((u): u is string => typeof u === 'string' && u.length > 0)
+            .map(canonicalUrl),
+        );
+        resolvedUrl = await assertSongAudioAllowed({
+          rawUrl: resolvedUrl,
+          songId: song.id,
+          knownUrls,
+          purpose: 'mix',
+        });
+      }
+
+      if (!body.wavBase64 && !resolvedUrl) {
         return reply.status(400).send({ error: 'Audio source (songId, audioUrl, or wavBase64) is required' });
       }
 
-      const result = transcribeWave(wavBuffer, {
+      const wavBuffer = body.wavBase64
+        ? await decodeWave(Buffer.from(body.wavBase64, 'base64'))
+        : await decodeWave((await readAudio(resolvedUrl!)).buffer);
+
+      const result = await transcribeWaveAsync(wavBuffer, {
         bpm: body.bpm,
         keyScale: body.keyScale,
         meter: body.meter,
@@ -1493,8 +1477,10 @@ export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
       });
       return reply.send(result);
     } catch (err: any) {
+      if (reply.sent) return;
+      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: err.message || 'Audio transcription failed',
+        error: sanitizeClientError(err, 'Audio transcription failed'),
       });
     }
   });
