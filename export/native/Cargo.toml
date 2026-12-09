@@ -1,0 +1,29 @@
+[package]
+name = "master"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Spatial mastering engine for IAMF v2.0.0, ITU-R BS.2076 ADM BWF, and OAR binaural rendering"
+
+[dependencies]
+aom-roar = "1.2.0"
+audioadapter = "5.0"
+audioadapter-buffers = "5.1"
+base64 = "0.22"
+flacenc = { version = "0.5.1", default-features = false }
+opus-pure = "0.2.6"
+rubato = "5.1.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+[dev-dependencies]
+claxon = "0.4.3"
+md-5 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
