@@ -1,10 +1,19 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { basename, dirname, extname, join } from 'node:path';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
+import { sanitizeClientError } from '../broker/errors.js';
 import { readSong, readUser } from '../databases/guard.js';
+import { listStemsBySong } from '../databases/stems.js';
+import { listTakesBySong } from '../databases/takes.js';
 import { readAudio } from '../storage/r2.js';
 import { matchChromaToChord, type ScoreChord } from './analysis.js';
 import { decodeWave, readSample, readWave } from './audio.js';
+import { resamplePcm } from './codec.js';
+import { assertSongAudioAllowed } from './dispatch.js';
 import { canonicalUrl } from './lineage.js';
+import { runDspTask } from './pool.js';
 import { audioUrlSchema } from './schema.js';
 
 export interface TranscribedNote {
@@ -27,7 +36,7 @@ export interface TranscriptionTrack {
 }
 
 export interface TranscriptionResult {
-  engine: 'muscriptor-worker' | 'spectral-amt';
+  engine: 'spectral-amt' | 'muscriptor-clean';
   bpm: number;
   keyScale: string;
   meter: number;
@@ -37,6 +46,87 @@ export interface TranscriptionResult {
   tracks: TranscriptionTrack[];
   midiBase64?: string;
   musicXml?: string;
+}
+
+export interface Digest {
+  verified: boolean;
+  sha256: string;
+  expected: string | null;
+}
+
+export interface Spectrogram {
+  data: Float32Array;
+  frames: number;
+  bins: number;
+}
+
+export interface Tensor {
+  data: Float32Array | BigInt64Array;
+  dims: readonly number[];
+}
+
+export interface Session {
+  inputNames?: readonly string[];
+  outputNames?: readonly string[];
+  run(feeds: Record<string, unknown>): Promise<Record<string, Tensor>>;
+}
+
+export interface Roll {
+  onset: Float32Array;
+  frame: Float32Array;
+  offset: Float32Array;
+  velocity: Float32Array;
+  frames: number;
+}
+
+export const MUSCRIPTOR_SAMPLE_RATE = 24_000;
+export const MUSCRIPTOR_N_FFT = 2048;
+export const MUSCRIPTOR_HOP = 480;
+export const MUSCRIPTOR_FPS = MUSCRIPTOR_SAMPLE_RATE / MUSCRIPTOR_HOP;
+export const MUSCRIPTOR_N_MELS = 288;
+export const MUSCRIPTOR_WINDOW_FRAMES = 500;
+export const MUSCRIPTOR_MIDI_MIN = 21;
+export const MUSCRIPTOR_MIDI_MAX = 108;
+export const MUSCRIPTOR_NUM_KEYS = 88;
+export const DEFAULT_MUSCRIPTOR_MODEL_PATH = '/app/models/muscriptor-clean.onnx';
+
+export const MUSCRIPTOR_INSTRUMENTS = [
+  'mix',
+  'piano',
+  'guitar',
+  'bass',
+  'strings',
+  'brass',
+  'winds',
+  'synth',
+  'vocals',
+] as const;
+
+const MUSCRIPTOR_INSTRUMENT_IDS: Record<string, number> = {
+  mix: 0,
+  all: 0,
+  full: 0,
+  piano: 1,
+  keyboard: 1,
+  keys: 1,
+  guitar: 2,
+  bass: 3,
+  strings: 4,
+  brass: 5,
+  winds: 6,
+  woodwinds: 6,
+  synth: 7,
+  vocals: 8,
+  voice: 8,
+  lead: 8,
+  backing: 8,
+  backing_vocals: 8,
+};
+
+export function resolveMuscriptorInstrumentId(instrument?: string): number {
+  if (!instrument) return 0;
+  const key = instrument.trim().toLowerCase();
+  return MUSCRIPTOR_INSTRUMENT_IDS[key] ?? 0;
 }
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'] as const;
@@ -64,9 +154,632 @@ const INSTRUMENT_PROGRAMS: Record<string, number> = {
   vocals: 52,
   synth: 81,
   brass: 61,
+  winds: 73,
   woodwinds: 73,
   drums: 0,
 };
+
+interface Filterbank {
+  starts: Int32Array;
+  lengths: Int32Array;
+  weights: Float32Array;
+  offsets: Int32Array;
+}
+
+const melFilterbankCache = new Map<string, Filterbank>();
+let fftBitRev2048: Uint16Array | null = null;
+let fftHann2048: Float32Array | null = null;
+let fftCosTables2048: Float64Array[] | null = null;
+let fftSinTables2048: Float64Array[] | null = null;
+
+function ensureFftTables2048(): void {
+  if (fftBitRev2048 && fftHann2048 && fftCosTables2048 && fftSinTables2048) return;
+  const n = MUSCRIPTOR_N_FFT;
+  const bits = 11; // 2^11 = 2048
+  const bitRev = new Uint16Array(n);
+  for (let i = 0; i < n; i++) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b++) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    bitRev[i] = r;
+  }
+  const hann = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (n - 1));
+  }
+  const cosTables: Float64Array[] = [];
+  const sinTables: Float64Array[] = [];
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >> 1;
+    const cosT = new Float64Array(half);
+    const sinT = new Float64Array(half);
+    const step = (-2 * Math.PI) / len;
+    for (let j = 0; j < half; j++) {
+      cosT[j] = Math.cos(step * j);
+      sinT[j] = Math.sin(step * j);
+    }
+    cosTables.push(cosT);
+    sinTables.push(sinT);
+  }
+  fftBitRev2048 = bitRev;
+  fftHann2048 = hann;
+  fftCosTables2048 = cosTables;
+  fftSinTables2048 = sinTables;
+}
+
+function computeRfftPower2048(
+  padded: Float32Array,
+  frameStart: number,
+  re: Float64Array,
+  im: Float64Array,
+  mag2: Float32Array,
+): void {
+  ensureFftTables2048();
+  const n = MUSCRIPTOR_N_FFT;
+  const bitRev = fftBitRev2048!;
+  const hann = fftHann2048!;
+  const cosTables = fftCosTables2048!;
+  const sinTables = fftSinTables2048!;
+
+  for (let i = 0; i < n; i++) {
+    re[bitRev[i]] = padded[frameStart + i] * hann[i];
+    im[bitRev[i]] = 0;
+  }
+
+  for (let stage = 0, len = 2; len <= n; stage++, len <<= 1) {
+    const half = len >> 1;
+    const cosT = cosTables[stage];
+    const sinT = sinTables[stage];
+    for (let i = 0; i < n; i += len) {
+      for (let j = 0; j < half; j++) {
+        const uIdx = i + j;
+        const vIdx = uIdx + half;
+        const c = cosT[j];
+        const s = sinT[j];
+        const vr = re[vIdx];
+        const vi = im[vIdx];
+        const tr = vr * c - vi * s;
+        const ti = vr * s + vi * c;
+        const ur = re[uIdx];
+        const ui = im[uIdx];
+        re[uIdx] = ur + tr;
+        im[uIdx] = ui + ti;
+        re[vIdx] = ur - tr;
+        im[vIdx] = ui - ti;
+      }
+    }
+  }
+
+  const bins = (n >> 1) + 1;
+  for (let k = 0; k < bins; k++) {
+    const rk = re[k];
+    const ik = im[k];
+    mag2[k] = rk * rk + ik * ik;
+  }
+}
+
+function getMuscriptorMelFilterbank(
+  sr = MUSCRIPTOR_SAMPLE_RATE,
+  nFft = MUSCRIPTOR_N_FFT,
+  nMels = MUSCRIPTOR_N_MELS,
+): Filterbank {
+  const key = `${sr}:${nFft}:${nMels}`;
+  const cached = melFilterbankCache.get(key);
+  if (cached) return cached;
+
+  const nBins = (nFft >> 1) + 1;
+  const freqs = new Float64Array(nBins);
+  const binHz = sr / nFft;
+  for (let k = 0; k < nBins; k++) {
+    freqs[k] = k * binHz;
+  }
+
+  const hiHz = Math.min(sr * 0.48, 11_500.0);
+  const loMel = 2595.0 * Math.log10(1.0 + 27.5 / 700.0);
+  const hiMel = 2595.0 * Math.log10(1.0 + hiHz / 700.0);
+  const hz = new Float64Array(nMels + 2);
+  for (let i = 0; i < nMels + 2; i++) {
+    const melPt = loMel + ((hiMel - loMel) * i) / (nMels + 1);
+    hz[i] = 700.0 * (Math.pow(10.0, melPt / 2595.0) - 1.0);
+  }
+
+  const starts = new Int32Array(nMels);
+  const lengths = new Int32Array(nMels);
+  const offsets = new Int32Array(nMels);
+  const flatWeights: number[] = [];
+  const row = new Float64Array(nBins);
+
+  for (let m = 0; m < nMels; m++) {
+    const lo = hz[m];
+    const c = hz[m + 1];
+    const hi = hz[m + 2];
+    const upDen = Math.max(c - lo, 1e-6);
+    const dnDen = Math.max(hi - c, 1e-6);
+    let sum = 0;
+    for (let k = 0; k < nBins; k++) {
+      const f = freqs[k];
+      const w = Math.max(0.0, Math.min((f - lo) / upDen, (hi - f) / dnDen));
+      row[k] = w;
+      sum += w;
+    }
+    if (sum <= 0.0) {
+      let bestK = 0;
+      let bestDist = Infinity;
+      for (let k = 0; k < nBins; k++) {
+        const d = Math.abs(freqs[k] - c);
+        if (d < bestDist) {
+          bestDist = d;
+          bestK = k;
+        }
+      }
+      row[bestK] = 1.0;
+    }
+    const slaney = 2.0 / Math.max(hi - lo, 1e-6);
+    let first = -1;
+    let last = -1;
+    for (let k = 0; k < nBins; k++) {
+      if (row[k] > 0.0) {
+        if (first < 0) first = k;
+        last = k;
+      }
+    }
+    starts[m] = first < 0 ? 0 : first;
+    lengths[m] = first < 0 ? 0 : last - first + 1;
+    offsets[m] = flatWeights.length;
+    if (first >= 0) {
+      for (let k = first; k <= last; k++) {
+        flatWeights.push(Math.fround(row[k] * slaney));
+      }
+    }
+  }
+
+  const fb: Filterbank = {
+    starts,
+    lengths,
+    weights: Float32Array.from(flatWeights),
+    offsets,
+  };
+  melFilterbankCache.set(key, fb);
+  return fb;
+}
+
+/** Bit-exact centered 288-bin Slaney log-mel spectrogram at 50 Hz (`n_fft=2048, hop=480 @ 24 kHz`). */
+export function computeMuscriptorLogMel(
+  mono: Float32Array,
+  sampleRate: number,
+  nMels = MUSCRIPTOR_N_MELS,
+): Spectrogram {
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new Error(`Invalid sample rate for MuScriptor preprocessing: ${sampleRate}`);
+  }
+  const arr =
+    sampleRate === MUSCRIPTOR_SAMPLE_RATE
+      ? mono
+      : resamplePcm({ left: mono, right: mono, channels: 1, sampleRate }, MUSCRIPTOR_SAMPLE_RATE).left;
+
+  const halfWin = MUSCRIPTOR_N_FFT >> 1;
+  const padded = new Float32Array(arr.length + MUSCRIPTOR_N_FFT);
+  padded.set(arr, halfWin);
+
+  const frames = Math.floor((padded.length - MUSCRIPTOR_N_FFT) / MUSCRIPTOR_HOP) + 1;
+  const data = new Float32Array(frames * nMels);
+  const fb = getMuscriptorMelFilterbank(MUSCRIPTOR_SAMPLE_RATE, MUSCRIPTOR_N_FFT, nMels);
+  const re = new Float64Array(MUSCRIPTOR_N_FFT);
+  const im = new Float64Array(MUSCRIPTOR_N_FFT);
+  const mag2 = new Float32Array((MUSCRIPTOR_N_FFT >> 1) + 1);
+
+  for (let fi = 0; fi < frames; fi++) {
+    computeRfftPower2048(padded, fi * MUSCRIPTOR_HOP, re, im, mag2);
+    const outBase = fi * nMels;
+    for (let m = 0; m < nMels; m++) {
+      const startBin = fb.starts[m];
+      const len = fb.lengths[m];
+      const wOff = fb.offsets[m];
+      let acc = 0;
+      for (let j = 0; j < len; j++) {
+        acc += mag2[startBin + j] * fb.weights[wOff + j];
+      }
+      data[outBase + m] = Math.log1p(1000.0 * Math.max(acc, 0.0));
+    }
+  }
+
+  return { data, frames, bins: nMels };
+}
+
+function isHex64(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 64) return false;
+  const lower = value.toLowerCase();
+  for (let i = 0; i < 64; i++) {
+    const code = lower.charCodeAt(i);
+    const isDigit = code >= 48 && code <= 57;
+    const isHexAlpha = code >= 97 && code <= 102;
+    if (!isDigit && !isHexAlpha) return false;
+  }
+  return true;
+}
+
+function extractSha256Entry(doc: Record<string, unknown>, filename: string): string | null {
+  const filesMap = doc.files;
+  let entry: unknown;
+  if (filesMap && typeof filesMap === 'object' && !Array.isArray(filesMap) && filename in filesMap) {
+    entry = (filesMap as Record<string, unknown>)[filename];
+  } else if (filename in doc) {
+    entry = doc[filename];
+  } else {
+    const modelsMap = doc.models;
+    if (modelsMap && typeof modelsMap === 'object' && !Array.isArray(modelsMap) && filename in modelsMap) {
+      entry = (modelsMap as Record<string, unknown>)[filename];
+    }
+  }
+  if (typeof entry === 'string') return entry.trim().toLowerCase();
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const cand = (entry as Record<string, unknown>).sha256;
+    if (typeof cand === 'string') return cand.trim().toLowerCase();
+  }
+  return null;
+}
+
+/** Verify ONNX model SHA-256 against configured digest or sidecar sha256.json (fail closed). */
+export function verifyModelSha256(modelPath: string, expectedSha256?: string): Digest {
+  if (!existsSync(modelPath)) {
+    throw new Error(`ONNX model not found: ${modelPath}`);
+  }
+  const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
+  const fileName = basename(modelPath);
+  const envDigest = process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase();
+  const configured = expectedSha256?.trim().toLowerCase() || envDigest || null;
+
+  if (configured !== null) {
+    if (!isHex64(configured)) {
+      throw new Error(`Invalid configured SHA-256 digest for ${fileName}`);
+    }
+    const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(configured, 'hex'));
+    if (!ok) {
+      throw new Error(`SHA-256 mismatch for ${fileName}: expected ${configured.slice(0, 12)}, got ${actual.slice(0, 12)}`);
+    }
+    return { verified: true, sha256: actual, expected: configured };
+  }
+
+  const dir = dirname(modelPath);
+  const ext = extname(fileName);
+  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
+  const sidecarPath = join(dir, `${stem}.sha256.json`);
+  const sharedPath = join(dir, 'sha256.json');
+  const manifestPath = existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null;
+  if (!manifestPath) {
+    return { verified: false, sha256: actual, expected: null };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse SHA-256 manifest ${basename(manifestPath)}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid SHA-256 manifest ${basename(manifestPath)}: expected JSON object`);
+  }
+
+  const expected = extractSha256Entry(parsed as Record<string, unknown>, fileName);
+  if (!isHex64(expected)) {
+    throw new Error(`SHA-256 manifest ${basename(manifestPath)} missing valid digest for ${fileName}`);
+  }
+  const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
+  if (!ok) {
+    throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)}`);
+  }
+  return { verified: true, sha256: actual, expected };
+}
+
+function sigmoidClamped(x: number): number {
+  const c = x < -40 ? -40 : x > 40 ? 40 : x;
+  return 1 / (1 + Math.exp(-c));
+}
+
+interface OrtRuntime {
+  Tensor: new (type: 'float32' | 'int64', data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+  InferenceSession: {
+    create(path: string, options: Record<string, unknown>): Promise<Session>;
+  };
+}
+
+interface CachedSession {
+  fingerprint: string;
+  session: Session;
+  tensorFactory: (type: 'float32' | 'int64', data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+}
+
+const muscriptorSessionCache = new Map<string, CachedSession>();
+
+export function resetMuscriptorSessionCache(): void {
+  muscriptorSessionCache.clear();
+}
+
+export function resolveMuscriptorModelPath(): string | null {
+  const envPath = process.env.MUSCRIPTOR_MODEL_PATH?.trim();
+  if (envPath) return envPath;
+  if (existsSync(DEFAULT_MUSCRIPTOR_MODEL_PATH)) return DEFAULT_MUSCRIPTOR_MODEL_PATH;
+  return null;
+}
+
+function buildModelFingerprint(modelPath: string): string {
+  const st = statSync(modelPath);
+  const dir = dirname(modelPath);
+  const fileName = basename(modelPath);
+  const ext = extname(fileName);
+  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
+  const parts = [
+    String(st.mtimeMs),
+    String(st.size),
+    process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase() ?? '',
+    process.env.ORT_NUM_THREADS?.trim() ?? '1',
+  ];
+  for (const cand of [join(dir, `${stem}.sha256.json`), join(dir, 'sha256.json')]) {
+    if (existsSync(cand)) {
+      const cst = statSync(cand);
+      parts.push(`${basename(cand)}:${cst.mtimeMs}:${cst.size}`);
+    } else {
+      parts.push(`${basename(cand)}:none`);
+    }
+  }
+  return parts.join('|');
+}
+
+async function loadMuscriptorSession(modelPath: string): Promise<CachedSession> {
+  if (!existsSync(modelPath)) {
+    throw new Error(`Configured MuScriptor ONNX model not found: ${modelPath}`);
+  }
+  const fingerprint = buildModelFingerprint(modelPath);
+  const cached = muscriptorSessionCache.get(modelPath);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached;
+  }
+
+  verifyModelSha256(modelPath);
+
+  const rawThreads = (process.env.ORT_NUM_THREADS ?? '1').trim();
+  const parsedThreads = Number(rawThreads);
+  const threads = Number.isInteger(parsedThreads) && parsedThreads >= 1 ? parsedThreads : 1;
+
+  const ortModuleName = 'onnxruntime-node';
+  let ort: OrtRuntime;
+  try {
+    ort = (await import(ortModuleName)) as OrtRuntime;
+  } catch (err) {
+    throw new Error(
+      `onnxruntime-node is required to execute ${basename(modelPath)}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  const session = await ort.InferenceSession.create(modelPath, {
+    executionProviders: ['cpu'],
+    intraOpNumThreads: threads,
+    interOpNumThreads: 1,
+  });
+  const entry: CachedSession = {
+    fingerprint,
+    session,
+    tensorFactory: (type, data, dims) => new ort.Tensor(type, data, dims),
+  };
+  muscriptorSessionCache.set(modelPath, entry);
+  return entry;
+}
+
+/** Run bounded sliding-window overlap-add ONNX inference within the trained 10 s (500-frame) RoPE horizon. */
+export async function inferMuscriptorChunked(
+  session: Session,
+  mel: Spectrogram,
+  options: {
+    instrumentId?: number;
+    windowFrames?: number;
+    hopFrames?: number;
+    tensorFactory?: (type: 'float32' | 'int64', data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+  } = {},
+): Promise<Roll> {
+  const totalFrames = mel.frames;
+  const win = Math.max(16, Math.floor(options.windowFrames ?? MUSCRIPTOR_WINDOW_FRAMES));
+  const hop = Math.max(1, Math.min(win - 1, Math.floor(options.hopFrames ?? Math.floor(win / 2))));
+  const instId = Math.max(
+    0,
+    Math.min(MUSCRIPTOR_INSTRUMENTS.length - 1, Math.floor(options.instrumentId ?? 0)),
+  );
+  const makeTensor =
+    options.tensorFactory ?? ((_type, data, dims) => ({ data, dims }));
+
+  const runChunk = async (s0: number, e0: number): Promise<Roll> => {
+    const chunkFrames = e0 - s0;
+    const chunkMel = mel.data.slice(s0 * mel.bins, e0 * mel.bins);
+    const instArr = new BigInt64Array([BigInt(instId)]);
+    const outputs = await session.run({
+      log_mel: makeTensor('float32', chunkMel, [1, chunkFrames, mel.bins]),
+      instrument_id: makeTensor('int64', instArr, [1]),
+    });
+
+    const onTensor = outputs.onset_logits;
+    const frTensor = outputs.frame_logits;
+    const offTensor = outputs.offset_logits;
+    const velTensor = outputs.velocity_pred;
+    if (!onTensor || !frTensor || !offTensor || !velTensor) {
+      throw new Error('MuScriptor ONNX outputs must include onset_logits, frame_logits, offset_logits, velocity_pred');
+    }
+    const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
+    const onRaw = onTensor.data as Float32Array;
+    const frRaw = frTensor.data as Float32Array;
+    const offRaw = offTensor.data as Float32Array;
+    const velRaw = velTensor.data as Float32Array;
+    if (
+      onRaw.length !== expectedLen ||
+      frRaw.length !== expectedLen ||
+      offRaw.length !== expectedLen ||
+      velRaw.length !== expectedLen
+    ) {
+      throw new Error(`Unexpected MuScriptor ONNX output size: expected ${expectedLen} values per head`);
+    }
+
+    const onset = new Float32Array(expectedLen);
+    const frame = new Float32Array(expectedLen);
+    const offset = new Float32Array(expectedLen);
+    const velocity = new Float32Array(expectedLen);
+    for (let i = 0; i < expectedLen; i++) {
+      onset[i] = sigmoidClamped(onRaw[i]);
+      frame[i] = sigmoidClamped(frRaw[i]);
+      offset[i] = sigmoidClamped(offRaw[i]);
+      const v = velRaw[i];
+      velocity[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+    }
+    return { onset, frame, offset, velocity, frames: chunkFrames };
+  };
+
+  if (totalFrames <= win) {
+    return runChunk(0, totalFrames);
+  }
+
+  const starts: number[] = [];
+  let pos = 0;
+  while (pos + win < totalFrames) {
+    starts.push(pos);
+    pos += hop;
+  }
+  const tailStart = Math.max(0, totalFrames - win);
+  if (starts.length === 0 || starts[starts.length - 1] !== tailStart) {
+    starts.push(tailStart);
+  }
+
+  const totalSize = totalFrames * MUSCRIPTOR_NUM_KEYS;
+  const outOn = new Float32Array(totalSize);
+  const outFr = new Float32Array(totalSize);
+  const outOff = new Float32Array(totalSize);
+  const outVel = new Float32Array(totalSize);
+  let prevEnd = 0;
+
+  for (const s0 of starts) {
+    const e0 = Math.min(totalFrames, s0 + win);
+    const chunk = await runChunk(s0, e0);
+    if (prevEnd === 0) {
+      outOn.set(chunk.onset, s0 * MUSCRIPTOR_NUM_KEYS);
+      outFr.set(chunk.frame, s0 * MUSCRIPTOR_NUM_KEYS);
+      outOff.set(chunk.offset, s0 * MUSCRIPTOR_NUM_KEYS);
+      outVel.set(chunk.velocity, s0 * MUSCRIPTOR_NUM_KEYS);
+      prevEnd = e0;
+      continue;
+    }
+    const ov = prevEnd - s0;
+    if (ov > 0) {
+      for (let fi = 0; fi < ov; fi++) {
+        const alpha = 0.5 * (1 - Math.cos((Math.PI * (fi + 0.5)) / ov));
+        const invA = 1 - alpha;
+        const dstBase = (s0 + fi) * MUSCRIPTOR_NUM_KEYS;
+        const srcBase = fi * MUSCRIPTOR_NUM_KEYS;
+        for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+          outOn[dstBase + k] = invA * outOn[dstBase + k] + alpha * chunk.onset[srcBase + k];
+          outFr[dstBase + k] = invA * outFr[dstBase + k] + alpha * chunk.frame[srcBase + k];
+          outOff[dstBase + k] = invA * outOff[dstBase + k] + alpha * chunk.offset[srcBase + k];
+          outVel[dstBase + k] = invA * outVel[dstBase + k] + alpha * chunk.velocity[srcBase + k];
+        }
+      }
+    }
+    if (e0 > prevEnd) {
+      const srcOff = Math.max(0, ov) * MUSCRIPTOR_NUM_KEYS;
+      const dstOff = prevEnd * MUSCRIPTOR_NUM_KEYS;
+      outOn.set(chunk.onset.subarray(srcOff), dstOff);
+      outFr.set(chunk.frame.subarray(srcOff), dstOff);
+      outOff.set(chunk.offset.subarray(srcOff), dstOff);
+      outVel.set(chunk.velocity.subarray(srcOff), dstOff);
+    }
+    prevEnd = e0;
+  }
+
+  return { onset: outOn, frame: outFr, offset: outOff, velocity: outVel, frames: totalFrames };
+}
+
+/** Decode `[T, 88]` onset/frame/offset/velocity predictions into sorted 88-key (A0..C8) MIDI notes. */
+export function decodeMuscriptorPianoRoll(
+  roll: Roll,
+  options: {
+    frameSec?: number;
+    onsetThresh?: number;
+    frameThresh?: number;
+    offsetThresh?: number;
+    minNoteSec?: number;
+    instrument?: string;
+    stemRole?: string;
+  } = {},
+): TranscribedNote[] {
+  const tLen = roll.frames;
+  const frameSec = options.frameSec ?? 1 / MUSCRIPTOR_FPS;
+  const onsetThresh = options.onsetThresh ?? 0.5;
+  const frameThresh = options.frameThresh ?? 0.4;
+  const offsetThresh = options.offsetThresh ?? 0.5;
+  const minNoteSec = options.minNoteSec ?? 0;
+  const defaultInstrument = (options.stemRole || options.instrument || 'piano').toLowerCase();
+  const stride = MUSCRIPTOR_NUM_KEYS;
+  const notes: TranscribedNote[] = [];
+
+  for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+    const midi = MUSCRIPTOR_MIDI_MIN + k;
+    let t = 0;
+    while (t < tLen) {
+      const onCur = roll.onset[t * stride + k];
+      const isOnset =
+        onCur >= onsetThresh &&
+        (t === 0 || onCur >= roll.onset[(t - 1) * stride + k]) &&
+        (t === tLen - 1 || onCur > roll.onset[(t + 1) * stride + k]);
+      if (!isOnset) {
+        t++;
+        continue;
+      }
+      const startF = t;
+      const onsetConf = onCur;
+      const vel = Math.max(1, Math.min(127, Math.round(roll.velocity[t * stride + k] * 127)));
+      t++;
+      while (t < tLen && roll.frame[t * stride + k] >= frameThresh) {
+        const offCur = roll.offset[t * stride + k];
+        if (offCur >= offsetThresh && (t === tLen - 1 || offCur >= roll.offset[(t + 1) * stride + k])) {
+          t++;
+          break;
+        }
+        const reOn = roll.onset[t * stride + k];
+        if (
+          reOn >= onsetThresh &&
+          reOn > roll.onset[(t - 1) * stride + k] &&
+          (t === tLen - 1 || reOn > roll.onset[(t + 1) * stride + k])
+        ) {
+          break;
+        }
+        t++;
+      }
+      const endF = Math.max(startF + 1, t);
+      const startSec = startF * frameSec;
+      const endSec = endF * frameSec;
+      const durationSec = endSec - startSec;
+      if (durationSec + 1e-6 >= minNoteSec) {
+        const instrument = options.stemRole
+          ? options.stemRole.toLowerCase()
+          : midi < 48 && defaultInstrument === 'mix'
+            ? 'bass'
+            : defaultInstrument;
+        notes.push({
+          midi,
+          pitchName: midiToPitchName(midi),
+          frequencyHz: round3(midiToFreq(midi)),
+          startSec: round3(startSec),
+          endSec: round3(endSec),
+          durationSec: round3(durationSec),
+          velocity: vel,
+          confidence: round3(Math.max(0, Math.min(1, onsetConf))),
+          instrument,
+        });
+      }
+    }
+  }
+
+  notes.sort((a, b) => a.startSec - b.startSec || a.midi - b.midi);
+  return notes;
+}
 
 const transcribeRequestSchema = z.object({
   songId: z.string().min(1).optional(),
