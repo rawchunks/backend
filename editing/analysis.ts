@@ -87,6 +87,11 @@ interface Job {
   resolve: (value: any) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
+  cleanup?: () => void;
+}
+
+function createAnalysisAbortError(): Error {
+  return Object.assign(new Error('Audio analysis aborted'), { name: 'AbortError', statusCode: 499 });
 }
 
 class LibrosaWorker {
@@ -124,6 +129,7 @@ class LibrosaWorker {
         if (!job) return;
         this.pending.delete(msg.id);
         clearTimeout(job.timer);
+        job.cleanup?.();
         if (msg.ok && msg.result) {
           job.resolve(msg.result);
         } else {
@@ -141,6 +147,7 @@ class LibrosaWorker {
     const failAll = (reason: string) => {
       for (const [id, job] of this.pending.entries()) {
         clearTimeout(job.timer);
+        job.cleanup?.();
         job.reject(new Error(reason));
         this.pending.delete(id);
       }
@@ -161,21 +168,43 @@ class LibrosaWorker {
     return child;
   }
 
-  request<T>(payload: Record<string, unknown>): Promise<T> {
+  request<T>(payload: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      return Promise.reject(createAnalysisAbortError());
+    }
     const child = this.ensureProcess();
     const id = randomUUID();
     return new Promise<T>((resolve, reject) => {
+      let onAbort: (() => void) | undefined;
+      const cleanup = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = undefined;
+        }
+      };
       const timer = setTimeout(() => {
         if (this.pending.delete(id)) {
+          cleanup();
           reject(new Error('Librosa analysis timed out'));
         }
       }, 60_000);
       timer.unref?.();
-      this.pending.set(id, { resolve, reject, timer });
+      if (signal) {
+        onAbort = () => {
+          if (this.pending.delete(id)) {
+            clearTimeout(timer);
+            cleanup();
+            reject(createAnalysisAbortError());
+          }
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.pending.set(id, { resolve, reject, timer, cleanup });
       const req = JSON.stringify({ id, ...payload });
       child.stdin.write(`${req}\n`, (err) => {
         if (err && this.pending.delete(id)) {
           clearTimeout(timer);
+          cleanup();
           reject(err);
         }
       });
@@ -248,7 +277,15 @@ export function compactWaveForAnalysis(audioBuffer: Buffer): Buffer {
   }
 }
 
-async function callRemote<T>(endpoint: '/rhythm' | '/highlight', audioBuffer: Buffer, options: Record<string, unknown>): Promise<T> {
+async function callRemote<T>(
+  endpoint: '/rhythm' | '/highlight',
+  audioBuffer: Buffer,
+  options: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
   const baseUrl = (process.env.ANALYZE_API_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
   const payload = compactWaveForAnalysis(audioBuffer);
@@ -257,12 +294,22 @@ async function callRemote<T>(endpoint: '/rhythm' | '/highlight', audioBuffer: Bu
     'x-analyze-options': Buffer.from(JSON.stringify(options), 'utf8').toString('base64'),
   };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  const response = await fetch(`${baseUrl}${endpoint}`, {
-    method: 'POST',
-    headers,
-    body: new Uint8Array(payload),
-    signal: AbortSignal.timeout(60_000),
-  });
+  const timeoutSignal = AbortSignal.timeout(60_000);
+  const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${endpoint}`, {
+      method: 'POST',
+      headers,
+      body: new Uint8Array(payload),
+      signal: fetchSignal,
+    });
+  } catch (err) {
+    if (signal?.aborted) {
+      throw createAnalysisAbortError();
+    }
+    throw err;
+  }
   if (!response.ok) {
     const detail = await response.text().catch(() => response.statusText);
     throw new Error(`Analyze service ${endpoint} failed (${response.status}): ${detail}`);
@@ -276,17 +323,46 @@ function analysisCacheKey(kind: 'rhythm' | 'highlight', audioBuffer: Buffer, opt
   return `analysis:${kind}:${audioHash}:${optsHash}`;
 }
 
-function rhythmUrlCacheKey(canonicalUrl: string): string {
-  return `analysis:rhythm:url:${canonicalUrl}`;
+function normalizeMeter(raw?: string | number): number {
+  let num: number;
+  if (typeof raw === 'string') {
+    const head = raw.trim().split('/')[0];
+    num = Number(head);
+  } else {
+    num = Number(raw);
+  }
+  return Number.isFinite(num) && num >= 2 && num <= 7 ? Math.round(num) : 4;
+}
+
+function normalizeRhythmOptions(options?: { bpm?: number; meter?: string | number }): { bpm?: number; meter: number } {
+  const rawBpm = options?.bpm;
+  const bpm =
+    rawBpm !== undefined && Number.isFinite(Number(rawBpm)) && Number(rawBpm) > 0
+      ? Math.round(Number(rawBpm) * 100) / 100
+      : undefined;
+  const meter = normalizeMeter(options?.meter);
+  return { ...(bpm !== undefined ? { bpm } : {}), meter };
+}
+
+export function rhythmUrlCacheKey(
+  canonicalUrl: string,
+  options?: { bpm?: number; meter?: string | number },
+): string {
+  const normalized = normalizeRhythmOptions(options);
+  const bpmPart = normalized.bpm !== undefined ? String(normalized.bpm) : 'auto';
+  return `analysis:rhythm:url:${canonicalUrl}|bpm=${bpmPart}|m=${normalized.meter}`;
 }
 
 /**
- * Non-blocking cache-only rhythm lookup (<2 ms) for dispatchEditTask hot path.
+ * Non-blocking cache-only rhythm lookup (<2 ms) for dispatchEditTask and /analysis hot paths.
  * Never downloads audio or invokes librosa synchronously.
  */
-export async function peekCachedRhythm(canonicalUrl: string): Promise<Rhythm | null> {
+export async function peekCachedRhythm(
+  canonicalUrl: string,
+  options?: { bpm?: number; meter?: string | number },
+): Promise<Rhythm | null> {
   if (!canonicalUrl) return null;
-  const hit = await cacheGet<Rhythm>(rhythmUrlCacheKey(canonicalUrl), ANALYSIS_L1_TTL_MS);
+  const hit = await cacheGet<Rhythm>(rhythmUrlCacheKey(canonicalUrl, options), ANALYSIS_L1_TTL_MS);
   return hit ?? null;
 }
 
@@ -295,28 +371,42 @@ export async function peekCachedRhythm(canonicalUrl: string): Promise<Rhythm | n
  */
 export async function analyzeRhythm(
   audioBuffer: Buffer,
-  options: { bpm?: number; meter?: number; cacheUrl?: string } = {},
+  options: { bpm?: number; meter?: string | number; cacheUrl?: string; signal?: AbortSignal } = {},
 ): Promise<Rhythm> {
-  const normalized = {
-    ...(options.bpm !== undefined && Number.isFinite(options.bpm) ? { bpm: options.bpm } : {}),
-    meter: options.meter && options.meter >= 2 && options.meter <= 7 ? Math.round(options.meter) : 4,
-  };
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
+  const normalized = normalizeRhythmOptions(options);
   const key = analysisCacheKey('rhythm', audioBuffer, normalized);
   const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if (signal?.aborted) {
+      throw createAnalysisAbortError();
+    }
     if ((process.env.ANALYZE_API_URL || '').trim()) {
-      return callRemote<Rhythm>('/rhythm', audioBuffer, normalized);
+      return callRemote<Rhythm>('/rhythm', audioBuffer, normalized, signal);
     }
     const dir = await mkdtemp(join(tmpdir(), 'rawchunks-librosa-'));
     const filePath = join(dir, 'audio.wav');
     try {
+      if (signal?.aborted) {
+        throw createAnalysisAbortError();
+      }
       await writeFile(filePath, audioBuffer);
-      return await localWorker.request<Rhythm>({ path: filePath, ...normalized });
+      return await localWorker.request<Rhythm>({ path: filePath, ...normalized }, signal);
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rm(dir, { recursive: true, force: true }).catch((rmErr) => {
+        console.warn('[Analysis] Failed to remove temp librosa dir:', dir, rmErr instanceof Error ? rmErr.message : rmErr);
+      });
     }
   });
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
   if (options.cacheUrl) {
-    void cacheSet(rhythmUrlCacheKey(options.cacheUrl), result, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS).catch(() => {});
+    void cacheSet(rhythmUrlCacheKey(options.cacheUrl, normalized), result, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS).catch((cacheErr) => {
+      console.warn('[Analysis] Failed to cache rhythm by URL:', options.cacheUrl, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+    });
   }
   return result;
 }
@@ -334,8 +424,13 @@ export async function analyzeHighlight(
     meter?: number;
     lyricsCues?: Cue[];
     peakBins?: number;
+    signal?: AbortSignal;
   } = {},
 ): Promise<Highlight> {
+  const signal = options.signal;
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
   const normalized = {
     targetSec: options.targetSec ?? 18,
     minSec: options.minSec ?? 15,
@@ -347,16 +442,24 @@ export async function analyzeHighlight(
   };
   const key = analysisCacheKey('highlight', audioBuffer, normalized);
   return cached<Highlight>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if (signal?.aborted) {
+      throw createAnalysisAbortError();
+    }
     if ((process.env.ANALYZE_API_URL || '').trim()) {
-      return callRemote<Highlight>('/highlight', audioBuffer, normalized);
+      return callRemote<Highlight>('/highlight', audioBuffer, normalized, signal);
     }
     const dir = await mkdtemp(join(tmpdir(), 'rawchunks-highlight-'));
     const filePath = join(dir, 'audio.wav');
     try {
+      if (signal?.aborted) {
+        throw createAnalysisAbortError();
+      }
       await writeFile(filePath, audioBuffer);
-      return await localWorker.request<Highlight>({ mode: 'highlight', path: filePath, ...normalized });
+      return await localWorker.request<Highlight>({ mode: 'highlight', path: filePath, ...normalized }, signal);
     } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+      await rm(dir, { recursive: true, force: true }).catch((rmErr) => {
+        console.warn('[Analysis] Failed to remove temp highlight dir:', dir, rmErr instanceof Error ? rmErr.message : rmErr);
+      });
     }
   });
 }
