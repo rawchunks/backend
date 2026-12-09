@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stageToR2 } from '../../storage/r2.js';
 import { CancelledError, isAbortError, withAbort } from './jobs.js';
-import { readAssetBuffer, roleRank, runProcess } from './media.js';
+import { readAssetBuffer, roleRank, runMedia } from './media.js';
 import { getDirectorLimits } from './skills.js';
 import type { Asset, BBox, Frame } from './types.js';
 import { postImage, postNdjsonStream } from './worker.js';
@@ -90,32 +90,27 @@ export async function normalizeAndStoreUpload(
   const { width, height } = dimensionsForSize('1K');
   const maxEdge = klein.width2k;
   const grid = klein.gridPx;
-  const vf =
-    folder === 'assets'
-      ? `scale='max(${grid},round(min(iw,if(gt(iw,ih),${maxEdge},iw*${maxEdge}/max(ih,1)))/${grid})*${grid})':'max(${grid},round(min(ih,if(gt(ih,iw),${maxEdge},ih*${maxEdge}/max(iw,1)))/${grid})*${grid})':flags=lanczos,setsar=1`
-      : `scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1`;
 
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-img-'));
   const inPath = join(dir, 'in.bin');
   const outPath = join(dir, 'out.jpg');
   try {
     await writeFile(inPath, data);
-    await runProcess(
-      'ffmpeg',
+    await runMedia(
       [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-i',
+        'normalize-image',
         inPath,
-        '-vf',
-        vf,
-        '-q:v',
-        '3',
-        '-frames:v',
-        '1',
+        '--mode',
+        folder,
+        '--max-edge',
+        String(maxEdge),
+        '--grid',
+        String(grid),
+        '--width',
+        String(width),
+        '--height',
+        String(height),
+        '--out',
         outPath,
       ],
       30_000

@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runProcess as execProcess } from '../../editing/process.js';
 import { parseR2Url } from '../../storage/bucket.js';
 import { fetchPublicMedia } from '../../storage/http.js';
@@ -98,73 +101,67 @@ export async function runProcess(
   }
 }
 
+let cachedMediaBin: string | null = null;
+
+export function resolveMediaBin(): string {
+  if (cachedMediaBin) return cachedMediaBin;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    '/usr/local/bin/media',
+    join(here, '../../media/target/release/media'),
+    join(here, '../../../media/target/release/media'),
+    join(process.cwd(), 'media/target/release/media'),
+    join(process.cwd(), 'backend/media/target/release/media'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      cachedMediaBin = candidate;
+      return candidate;
+    }
+  }
+  return 'media';
+}
+
+export async function runMedia(
+  args: string[],
+  timeoutMs = 180_000,
+  signal?: AbortSignal
+): Promise<{ stdout: Buffer; stderr: string }> {
+  return runProcess(resolveMediaBin(), args, timeoutMs, signal);
+}
+
 /**
- * Inspect exact VIDEO stream duration (`-select_streams v:0`), never trusting container duration.
+ * Inspect exact VIDEO stream metadata directly from ISO-BMFF MP4 headers via our pure-Rust `media` CLI.
  */
 export async function probeVideoStream(
   filePath: string,
   signal?: AbortSignal
-): Promise<{ durationSec: number; frames: number; width: number; height: number }> {
-  const { stdout } = await runProcess(
-    'ffprobe',
-    [
-      '-v',
-      'error',
-      '-select_streams',
-      'v:0',
-      '-show_entries',
-      'stream=duration,nb_frames,width,height',
-      '-of',
-      'json',
-      filePath,
-    ],
-    20_000,
-    signal
-  );
+): Promise<{ durationSec: number; frames: number; width: number; height: number; fps?: number; hasAudio?: boolean }> {
+  const { stdout } = await runMedia(['probe', filePath], 20_000, signal);
   const parsed = JSON.parse(stdout.toString('utf8')) as {
-    streams?: Array<{ duration?: string; nb_frames?: string; width?: number; height?: number }>;
+    durationSec?: number;
+    frames?: number;
+    width?: number;
+    height?: number;
+    fps?: number;
+    hasAudio?: boolean;
   };
-  const stream = parsed.streams?.[0];
-  let durationSec = stream?.duration ? Number.parseFloat(stream.duration) : NaN;
-  let frames = stream?.nb_frames ? Number.parseInt(stream.nb_frames, 10) : NaN;
+  const frames =
+    typeof parsed.frames === 'number' && Number.isFinite(parsed.frames) && parsed.frames > 0
+      ? Math.round(parsed.frames)
+      : Math.max(1, Math.round((parsed.durationSec || 0) * FPS));
+  const durationSec =
+    typeof parsed.durationSec === 'number' && Number.isFinite(parsed.durationSec) && parsed.durationSec > 0
+      ? parsed.durationSec
+      : frames / FPS;
 
-  if (!Number.isFinite(durationSec) || durationSec <= 0) {
-    const { stdout: pktOut } = await runProcess(
-      'ffprobe',
-      [
-        '-v',
-        'error',
-        '-select_streams',
-        'v:0',
-        '-count_packets',
-        '-show_entries',
-        'stream=nb_read_packets',
-        '-show_entries',
-        'format=duration',
-        '-of',
-        'json',
-        filePath,
-      ],
-      20_000,
-      signal
-    );
-    const p2 = JSON.parse(pktOut.toString('utf8')) as {
-      streams?: Array<{ nb_read_packets?: string }>;
-      format?: { duration?: string };
-    };
-    const pkts = p2.streams?.[0]?.nb_read_packets ? Number.parseInt(p2.streams[0].nb_read_packets, 10) : 0;
-    const fmtDur = p2.format?.duration ? Number.parseFloat(p2.format.duration) : 0;
-    if (!Number.isFinite(frames) || frames <= 0) frames = pkts;
-    durationSec = fmtDur > 0 ? fmtDur : pkts / FPS;
-  }
-  if (!Number.isFinite(frames) || frames <= 0) {
-    frames = Math.max(1, Math.round(durationSec * FPS));
-  }
   return {
     durationSec: round3(durationSec),
     frames,
-    width: stream?.width || 1280,
-    height: stream?.height || 720,
+    width: typeof parsed.width === 'number' && parsed.width > 0 ? parsed.width : 1280,
+    height: typeof parsed.height === 'number' && parsed.height > 0 ? parsed.height : 720,
+    fps: typeof parsed.fps === 'number' && parsed.fps > 0 ? parsed.fps : FPS,
+    hasAudio: Boolean(parsed.hasAudio),
   };
 }
 

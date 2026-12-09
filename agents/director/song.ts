@@ -9,17 +9,22 @@ import { listTakesBySong } from '../../databases/takes.js';
 import { decodeWave } from '../../editing/audio.js';
 import { sourceSettings } from '../../editing/lineage.js';
 import { service } from '../../editing/service.js';
-import { onStemsUpdated } from '../../editing/stems.js';
 import { parseLyrics } from '../../scribe/parse.js';
-import { onLyricsUpdated, processSongLyrics } from '../../scribe/service.js';
+import { processSongLyrics } from '../../scribe/service.js';
 import { readStoredAlignment } from '../../scribe/store.js';
 import { readAudio } from '../../storage/r2.js';
 import { round3 } from './media.js';
 import { analyzeRhythm, snapToGrid, type Rhythm } from './rhythm.js';
 import type { Bar, Beat, Cue, Lyric, Score, Structure } from './types.js';
 
+interface Pending {
+  promise: Promise<{ song: Song; score: Score } | null>;
+  controller: AbortController;
+  waiters: number;
+}
+
 const ANALYSIS_CACHE_TTL_SEC = 24 * 60 * 60;
-const inFlight = new Map<string, Promise<{ song: Song; score: Score } | null>>();
+const inFlight = new Map<string, Pending>();
 
 function cacheKey(songId: string): string {
   return `director:analysis:${songId}`;
@@ -68,23 +73,32 @@ async function readLayeredCache<T>(memKey: string, valkeyKey: string, isValid: (
   if (isValid(mem)) return mem;
   if (process.env.VITEST) return null;
   try {
-    const raw = await valkeyWipsReader.get(valkeyKey).catch(() => valkeyWips.get(valkeyKey));
+    const raw = await valkeyWipsReader.get(valkeyKey).catch((readerErr) => {
+      console.warn('[DirectorSong] Valkey reader unavailable; falling back to primary:', valkeyKey, readerErr instanceof Error ? readerErr.message : readerErr);
+      return valkeyWips.get(valkeyKey);
+    });
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (isValid(parsed)) {
-      await cacheSet(memKey, parsed, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+      await cacheSet(memKey, parsed, ANALYSIS_CACHE_TTL_SEC).catch((cacheErr) => {
+        console.warn('[DirectorSong] Failed to populate in-memory analysis cache:', memKey, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+      });
       return parsed;
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    console.warn('[DirectorSong] Failed to read layered analysis cache:', valkeyKey, err instanceof Error ? err.message : err);
   }
   return null;
 }
 
 async function writeLayeredCache<T>(memKey: string, valkeyKey: string, value: T): Promise<void> {
-  await cacheSet(memKey, value, ANALYSIS_CACHE_TTL_SEC).catch(() => {});
+  await cacheSet(memKey, value, ANALYSIS_CACHE_TTL_SEC).catch((cacheErr) => {
+    console.warn('[DirectorSong] Failed to write in-memory analysis cache:', memKey, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+  });
   if (process.env.VITEST) return;
-  await valkeyWips.set(valkeyKey, JSON.stringify(value), 'EX', WIP_TTL_SECONDS).catch(() => {});
+  await valkeyWips.set(valkeyKey, JSON.stringify(value), 'EX', WIP_TTL_SECONDS).catch((valkeyErr) => {
+    console.warn('[DirectorSong] Failed to write durable analysis cache:', valkeyKey, valkeyErr instanceof Error ? valkeyErr.message : valkeyErr);
+  });
 }
 
 function readCachedScore(songId: string): Promise<Score | null> {
@@ -112,28 +126,22 @@ function writeCachedRhythm(songId: string, audioUrl: string, rhythm: Rhythm): Pr
 }
 
 export async function invalidateAnalysis(songId: string): Promise<void> {
-  await cacheDel(cacheKey(songId)).catch(() => {});
+  await cacheDel(cacheKey(songId)).catch((cacheErr) => {
+    console.warn('[DirectorSong] Failed to delete in-memory analysis cache:', songId, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+  });
   if (!process.env.VITEST) {
-    await valkeyWips.del(durableScoreKey(songId)).catch(() => {});
+    await valkeyWips.del(durableScoreKey(songId)).catch((valkeyErr) => {
+      console.warn('[DirectorSong] Failed to delete durable analysis cache:', songId, valkeyErr instanceof Error ? valkeyErr.message : valkeyErr);
+    });
   }
 }
 
 export function precomputeSongAnalysis(songId: string): void {
   if (process.env.VITEST || !songId) return;
-  void analyzeSong(songId, { useCache: false }).catch(() => {});
+  void analyzeSong(songId, { useCache: false }).catch((err) => {
+    console.warn('[DirectorSong] Background song analysis precompute failed:', songId, err instanceof Error ? err.message : err);
+  });
 }
-
-onLyricsUpdated((songId) => {
-  void invalidateAnalysis(songId).then(() => {
-    precomputeSongAnalysis(songId);
-  });
-});
-
-onStemsUpdated((songId) => {
-  void invalidateAnalysis(songId).then(() => {
-    precomputeSongAnalysis(songId);
-  });
-});
 
 function parseMeter(raw?: string | null): number {
   if (!raw || typeof raw !== 'string') return 4;
@@ -772,10 +780,15 @@ export async function awaitDirectorSongContext(
             bpm: settings.bpm ? Number(settings.bpm) : undefined,
             meter,
             cacheUrl: song.url!,
+            ...(signal ? { signal } : {}),
           });
+          if (signal?.aborted) return null;
           await writeCachedRhythm(songId, song.url!, computed);
           return computed;
-        })().catch(() => null)
+        })().catch((rhythmErr) => {
+          console.warn('[DirectorSong] Rhythm prewarm failed:', songId, rhythmErr instanceof Error ? rhythmErr.message : rhythmErr);
+          return null;
+        })
       : Promise.resolve(cachedRhythm);
 
   const stemsAndLyricsTask = (async () => {
@@ -798,18 +811,83 @@ export async function awaitDirectorSongContext(
         notifiedWait = true;
         onSyncState?.('running');
       }
-      await processSongLyrics(songId).catch(() => null);
+      await processSongLyrics(songId).catch((lyricsErr) => {
+        console.warn('[DirectorSong] Lyrics alignment warmup failed:', songId, lyricsErr instanceof Error ? lyricsErr.message : lyricsErr);
+        return null;
+      });
     }
   })();
 
   await Promise.all([rhythmTask, stemsAndLyricsTask]);
   if (signal?.aborted) return null;
 
-  const analyzed = await analyzeSong(songId, { useCache: !notifiedWait });
+  const analyzed = await analyzeSong(songId, {
+    useCache: !notifiedWait,
+    ...(signal ? { signal } : {}),
+  });
   if (notifiedWait) {
     onSyncState?.('done');
   }
   return analyzed;
+}
+
+function createSongAbortError(): Error {
+  return Object.assign(new Error('Song analysis aborted'), { name: 'AbortError', statusCode: 499 });
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(createSongAbortError());
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    promise,
+    new Promise<T>((_resolve, reject) => {
+      onAbort = () => reject(createSongAbortError());
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
+function attachInFlightWaiter(
+  songId: string,
+  entry: Pending,
+  signal?: AbortSignal,
+): Promise<{ song: Song; score: Score } | null> {
+  if (signal?.aborted) {
+    return Promise.reject(createSongAbortError());
+  }
+  entry.waiters += 1;
+  let released = false;
+  const release = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    entry.waiters = Math.max(0, entry.waiters - 1);
+    if (aborted && entry.waiters === 0 && !entry.controller.signal.aborted) {
+      entry.controller.abort();
+      if (inFlight.get(songId) === entry) {
+        inFlight.delete(songId);
+      }
+    }
+  };
+  if (!signal) {
+    return entry.promise.finally(() => release(false));
+  }
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    entry.promise,
+    new Promise<{ song: Song; score: Score } | null>((_resolve, reject) => {
+      onAbort = () => {
+        release(true);
+        reject(createSongAbortError());
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    release(false);
+  });
 }
 
 /**
@@ -818,24 +896,36 @@ export async function awaitDirectorSongContext(
  */
 export async function analyzeSong(
   songId: string,
-  options: { useCache?: boolean } = {}
+  options: { useCache?: boolean; signal?: AbortSignal } = {}
 ): Promise<{ song: Song; score: Score } | null> {
+  const signal = options.signal;
+  if (signal?.aborted) throw createSongAbortError();
+
   const useCache = options.useCache !== false;
-  const song = await getSongById(songId);
+  const song = await raceWithAbort(getSongById(songId), signal);
+  if (signal?.aborted) throw createSongAbortError();
   if (!song) return null;
 
   if (useCache) {
-    const cached = await readCachedScore(songId);
+    const cached = await raceWithAbort(readCachedScore(songId), signal);
+    if (signal?.aborted) throw createSongAbortError();
     if (cached && cached.songId === songId && cached.bars?.length > 0) {
-      return { song, score: await hydrateCachedStems(songId, cached, false) };
+      return { song, score: await raceWithAbort(hydrateCachedStems(songId, cached, false), signal) };
     }
   }
 
-  const pending = inFlight.get(songId);
-  if (pending) return pending;
+  const existing = inFlight.get(songId);
+  if (existing) return attachInFlightWaiter(songId, existing, signal);
 
+  const controller = new AbortController();
+  const taskSignal = controller.signal;
   const task = (async (): Promise<{ song: Song; score: Score } | null> => {
-    const [takes, stemMap] = await Promise.all([listTakesBySong(songId), loadSongStems(songId)]);
+    if (taskSignal.aborted) throw createSongAbortError();
+    const [takes, stemMap] = await raceWithAbort(
+      Promise.all([listTakesBySong(songId), loadSongStems(songId)]),
+      taskSignal,
+    );
+    if (taskSignal.aborted) throw createSongAbortError();
     const { settings, alignment, rawLyrics, meter } = extractSongMeta(takes);
 
     const audioSource = song.url;
@@ -843,38 +933,60 @@ export async function analyzeSong(
       throw new Error('Song audio is unavailable');
     }
 
-    let rhythm = await readCachedRhythm(songId, audioSource);
+    let rhythm = await raceWithAbort(readCachedRhythm(songId, audioSource), taskSignal);
+    if (taskSignal.aborted) throw createSongAbortError();
     if (!rhythm) {
-      const { buffer } = await readAudio(audioSource);
-      const wav = await decodeWave(buffer);
+      const { buffer } = await raceWithAbort(readAudio(audioSource), taskSignal);
+      if (taskSignal.aborted) throw createSongAbortError();
+      const wav = await raceWithAbort(decodeWave(buffer), taskSignal);
+      if (taskSignal.aborted) throw createSongAbortError();
       rhythm = await analyzeRhythm(wav, {
         bpm: settings.bpm ? Number(settings.bpm) : undefined,
         meter,
         cacheUrl: audioSource,
+        signal: taskSignal,
       });
+      if (taskSignal.aborted) throw createSongAbortError();
       await writeCachedRhythm(songId, audioSource, rhythm);
     }
 
+    if (taskSignal.aborted) throw createSongAbortError();
     const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
     const score = assembleScore({ song, settings, rhythm, sections, tags, stemMap });
 
+    if (taskSignal.aborted) throw createSongAbortError();
     await writeCachedScore(songId, score);
     return { song, score };
   })();
 
-  inFlight.set(songId, task);
-  try {
-    return await task;
-  } finally {
-    inFlight.delete(songId);
-  }
+  const entry: Pending = {
+    promise: task,
+    controller,
+    waiters: 0,
+  };
+  inFlight.set(songId, entry);
+  void task
+    .catch((err) => {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.warn('[DirectorSong] In-flight song analysis failed:', songId, err instanceof Error ? err.message : err);
+      }
+    })
+    .finally(() => {
+      if (inFlight.get(songId) === entry) {
+        inFlight.delete(songId);
+      }
+    });
+  return attachInFlightWaiter(songId, entry, signal);
 }
 
 /**
  * Read persisted song stems directly from Song DB / Song R2 (`listStemsBySong`).
  */
 export async function loadSongStems(songId: string): Promise<Record<string, string>> {
-  const rows = await listStemsBySong(songId).catch(() => []);
+  const rows = await listStemsBySong(songId).catch((err) => {
+    console.warn('[DirectorSong] Failed to load song stems:', songId, err instanceof Error ? err.message : err);
+    return [];
+  });
   const out: Record<string, string> = {};
   for (const s of rows) {
     const name = String(s.name || '').trim().toLowerCase();
