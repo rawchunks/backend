@@ -453,6 +453,368 @@ def predict_key_onnx(y: np.ndarray, sr: int, session: Any) -> tuple[str, float]:
     return SKEY_KEY_NAMES[best_idx], round3(float(probs[best_idx]))
 
 
+def build_beat_mel_filterbank(
+    sr: int = BEAT_SAMPLE_RATE,
+    n_fft: int = BEAT_N_FFT,
+    n_mels: int = BEAT_N_MELS,
+    f_min: float = 30.0,
+    f_max: float = 11000.0,
+) -> np.ndarray:
+    """Bit-exact Slaney area-normalized 128-bin mel filterbank at `n_fft=2048`."""
+    key = (int(sr), int(n_fft), int(n_mels))
+    if key in _BEAT_MEL_FB_CACHE:
+        return _BEAT_MEL_FB_CACHE[key]
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    hi_hz = min(float(f_max), float(sr) * 0.5)
+    lo_mel = 2595.0 * np.log10(1.0 + max(0.0, float(f_min)) / 700.0)
+    hi_mel = 2595.0 * np.log10(1.0 + hi_hz / 700.0)
+    mel_pts = np.linspace(lo_mel, hi_mel, n_mels + 2)
+    hz_pts = 700.0 * (10.0 ** (mel_pts / 2595.0) - 1.0)
+    fb = np.zeros((n_mels, len(freqs)), dtype=np.float32)
+    for m in range(n_mels):
+        lo, c, hi = hz_pts[m], hz_pts[m + 1], hz_pts[m + 2]
+        up = (freqs - lo) / max(c - lo, 1e-6)
+        dn = (hi - freqs) / max(hi - c, 1e-6)
+        w = np.maximum(0.0, np.minimum(up, dn))
+        if float(w.sum()) <= 0.0:
+            nearest = int(np.argmin(np.abs(freqs - c)))
+            w[nearest] = 1.0
+        w = w * (2.0 / max(hi - lo, 1e-6))
+        fb[m] = w.astype(np.float32)
+    _BEAT_MEL_FB_CACHE[key] = fb
+    return fb
+
+
+def compute_beat_log_mel(mono: np.ndarray, sr: int = BEAT_SAMPLE_RATE) -> np.ndarray:
+    """Bit-exact centered Slaney 128-mel spectrogram at 50 Hz (`n_fft=2048, hop=441 @ 22.05 kHz`)."""
+    arr = np.asarray(mono, dtype=np.float32).reshape(-1)
+    if sr != BEAT_SAMPLE_RATE:
+        arr = _resample_audio_polyphase(arr, sr, BEAT_SAMPLE_RATE)
+    half_win = BEAT_N_FFT // 2
+    padded = np.pad(arr, (half_win, half_win), mode="constant")
+    win = np.hanning(BEAT_N_FFT).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, BEAT_N_FFT)[::BEAT_HOP] * win
+    mag2 = (np.abs(np.fft.rfft(frames, axis=1)) ** 2).astype(np.float32)
+    fb = build_beat_mel_filterbank(BEAT_SAMPLE_RATE, BEAT_N_FFT, BEAT_N_MELS)
+    mel = mag2 @ fb.T
+    return np.log1p(1000.0 * np.maximum(mel, 0.0)).astype(np.float32)
+
+
+def _causal_overlap_add_chunks(
+    mel: np.ndarray,
+    run_chunk: Any,
+    *,
+    window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
+    hop_frames: int | None = None,
+) -> np.ndarray:
+    """Bounded 30 s causal sliding-window overlap-add over `[T, 128]` -> `[T, 2]`."""
+    mel_np = np.asarray(mel, dtype=np.float32)
+    total_frames = int(mel_np.shape[0])
+    win = max(16, int(window_frames))
+    hop = max(1, min(win - 1, (win // 2) if hop_frames is None else int(hop_frames)))
+    if total_frames <= win:
+        return np.asarray(run_chunk(mel_np), dtype=np.float32)
+
+    starts: list[int] = []
+    pos = 0
+    while pos + win < total_frames:
+        starts.append(pos)
+        pos += hop
+    tail_start = max(0, total_frames - win)
+    if not starts or starts[-1] != tail_start:
+        starts.append(tail_start)
+
+    out = np.zeros((total_frames, 2), dtype=np.float32)
+    max_fade = max(1, (win - hop) // 2)
+    prev_end = 0
+    for s0 in starts:
+        e0 = min(total_frames, s0 + win)
+        chunk_out = np.asarray(run_chunk(mel_np[s0:e0]), dtype=np.float32)
+        if prev_end == 0:
+            out[s0:e0] = chunk_out
+            prev_end = e0
+            continue
+        ov = prev_end - s0
+        if ov > 0:
+            cf = max(1, min(ov // 2, max_fade)) if ov >= 2 else 1
+            alpha = (0.5 * (1.0 - np.cos(np.pi * (np.arange(cf, dtype=np.float32) + 0.5) / float(cf))))[:, None]
+            fade_dst_start = prev_end - cf
+            fade_src_start = ov - cf
+            out[fade_dst_start:prev_end] = (
+                (1.0 - alpha) * out[fade_dst_start:prev_end] + alpha * chunk_out[fade_src_start:ov]
+            )
+        if e0 > prev_end:
+            out[prev_end:e0] = chunk_out[ov:]
+        prev_end = e0
+    return out
+
+
+def _extract_beat_downbeat_logits(session: Any, outputs: Sequence[Any]) -> np.ndarray:
+    """Normalize single `[1, T, 2]` or dual `(beat_logits, downbeat_logits)` ONNX outputs into `[T, 2]`."""
+    if len(outputs) == 1:
+        arr = np.asarray(outputs[0], dtype=np.float32)
+        if arr.ndim == 3 and arr.shape[0] == 1 and arr.shape[2] == 2:
+            return arr[0]
+        if arr.ndim == 2 and arr.shape[1] == 2:
+            return arr
+        raise ValueError(f"Unexpected beat-live single output shape {arr.shape}")
+    if len(outputs) >= 2:
+        names = [meta.name for meta in session.get_outputs()]
+        by_name = {name: np.asarray(val, dtype=np.float32) for name, val in zip(names, outputs)}
+        beat_arr = by_name.get("beat_logits", np.asarray(outputs[0], dtype=np.float32)).reshape(-1)
+        db_arr = by_name.get("downbeat_logits", np.asarray(outputs[1], dtype=np.float32)).reshape(-1)
+        if beat_arr.size != db_arr.size:
+            raise ValueError(f"Mismatched beat/downbeat output lengths: {beat_arr.size} vs {db_arr.size}")
+        return np.stack([beat_arr, db_arr], axis=-1).astype(np.float32, copy=False)
+    raise ValueError("beat-live ONNX session produced no outputs")
+
+
+def infer_beat_onnx_chunked(
+    session: Any,
+    mel: np.ndarray,
+    *,
+    window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
+    hop_frames: int | None = None,
+) -> np.ndarray:
+    """Run bounded 30 s causal overlap-add ONNXRuntime inference returning framewise probabilities `[T, 2]`."""
+    input_name = session.get_inputs()[0].name
+
+    def _run(chunk_mel: np.ndarray) -> np.ndarray:
+        raw = session.run(None, {input_name: np.ascontiguousarray(chunk_mel[None, :, :], dtype=np.float32)})
+        logits = _extract_beat_downbeat_logits(session, raw)
+        return (1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))).astype(np.float32, copy=False)
+
+    return _causal_overlap_add_chunks(mel, _run, window_frames=window_frames, hop_frames=hop_frames)
+
+
+def _decode_peak_centers(
+    probs: np.ndarray,
+    *,
+    fps: float = BEAT_FPS,
+    threshold: float = 0.50,
+    min_gap_sec: float = 0.20,
+    nms_radius_frames: int = 3,
+) -> list[tuple[float, float]]:
+    """True `±nms_radius_frames` local-maximum peak picker with plateau centering and score-ordered NMS."""
+    p = np.asarray(probs, dtype=np.float32).reshape(-1)
+    n = int(p.size)
+    if n == 0:
+        return []
+    r = max(1, int(nms_radius_frames))
+    padded = np.pad(p, (r, r), mode="constant", constant_values=-np.inf)
+    win_max = np.lib.stride_tricks.sliding_window_view(padded, 2 * r + 1).max(axis=1)
+    is_peak = (p >= float(threshold)) & (p >= win_max)
+    peak_indices = np.flatnonzero(is_peak)
+    if peak_indices.size == 0:
+        return []
+
+    candidates: list[tuple[float, float]] = []
+    run_start = int(peak_indices[0])
+    run_prev = run_start
+    for raw_idx in peak_indices[1:]:
+        idx = int(raw_idx)
+        if idx == run_prev + 1:
+            run_prev = idx
+        else:
+            candidates.append((0.5 * float(run_start + run_prev), float(p[run_start])))
+            run_start = idx
+            run_prev = idx
+    candidates.append((0.5 * float(run_start + run_prev), float(p[run_start])))
+
+    min_gap = float(max(1, int(round(float(min_gap_sec) * float(fps)))))
+    accepted: list[tuple[float, float]] = []
+    for center, prob in sorted(candidates, key=lambda item: (-item[1], item[0])):
+        if all(abs(center - prev_c) >= min_gap for prev_c, _ in accepted):
+            accepted.append((center, prob))
+    accepted.sort(key=lambda item: item[0])
+    return accepted
+
+
+def _build_bar_phase_hmm(
+    meters: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build exact row-stochastic `(log_init, log_trans, is_downbeat_state, state_meters)` for meter-phase Viterbi."""
+    clean_meters = tuple(dict.fromkeys(int(m) for m in meters if int(m) >= 2))
+    if not clean_meters:
+        raise ValueError("meters must contain at least one integer >= 2")
+    state_meta: list[tuple[int, int]] = [(0, -1)]
+    meter_to_start: dict[int, int] = {}
+    for m in clean_meters:
+        meter_to_start[m] = len(state_meta)
+        for pos in range(m):
+            state_meta.append((m, pos))
+    n_states = len(state_meta)
+    is_db = np.asarray([pos == 0 for _m, pos in state_meta], dtype=bool)
+    state_meters = np.asarray([m for m, _pos in state_meta], dtype=np.int32)
+
+    p_none = 0.12
+    p_per_meter = (1.0 - p_none) / float(len(clean_meters))
+    init_p = np.zeros(n_states, dtype=np.float64)
+    init_p[0] = p_none
+    for s_idx, (m, _pos) in enumerate(state_meta):
+        if s_idx > 0:
+            init_p[s_idx] = p_per_meter / float(m)
+
+    trans = np.zeros((n_states, n_states), dtype=np.float64)
+    p_enter_total = 0.02
+    trans[0, 0] = 1.0 - p_enter_total
+    for m in clean_meters:
+        trans[0, meter_to_start[m]] = p_enter_total / float(len(clean_meters))
+
+    p_slip = 0.003
+    p_switch = 0.003
+    p_exit = 0.003
+    for s_idx, (m, pos) in enumerate(state_meta):
+        if s_idx == 0:
+            continue
+        base = meter_to_start[m]
+        nxt = base + ((pos + 1) % m)
+        used = 0.0
+        if pos > 0:
+            trans[s_idx, s_idx] += p_slip
+            used += p_slip
+        skip_pos = (pos + 2) % m
+        skip_dst = base + skip_pos
+        if not (pos == 0 and skip_pos == 0) and skip_dst != nxt and skip_dst != s_idx:
+            trans[s_idx, skip_dst] += p_slip
+            used += p_slip
+        if pos == m - 1:
+            for m2 in clean_meters:
+                if m2 != m:
+                    trans[s_idx, meter_to_start[m2]] += p_switch
+                    used += p_switch
+            trans[s_idx, 0] += p_exit
+            used += p_exit
+        trans[s_idx, nxt] += max(1e-6, 1.0 - used)
+
+    neg_inf = -1e9
+    log_init = np.where(init_p > 0.0, np.log(np.maximum(init_p, 1e-30)), neg_inf)
+    log_trans = np.where(trans > 0.0, np.log(np.maximum(trans, 1e-30)), neg_inf)
+    return log_init, log_trans, is_db, state_meters
+
+
+def decode_beats_and_downbeats(
+    beat_probs: np.ndarray,
+    downbeat_probs: np.ndarray,
+    *,
+    fps: float = BEAT_FPS,
+    beat_threshold: float = 0.50,
+    downbeat_threshold: float = 0.50,
+    min_beat_gap_sec: float = 0.20,
+    nms_radius_frames: int = 3,
+    beat_lock_radius_frames: int = 1,
+    label_shift_frames: int = BEAT_LABEL_SHIFT_FRAMES,
+    meters: Sequence[int] = BEAT_METERS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | None]:
+    """Decode calibrated beats via `±3`-frame local-max NMS and lock downbeats via meter-phase Viterbi DP."""
+    bp = np.asarray(beat_probs, dtype=np.float32).reshape(-1)
+    dp_arr = np.asarray(downbeat_probs, dtype=np.float32).reshape(-1)
+    peaks = _decode_peak_centers(
+        bp,
+        fps=fps,
+        threshold=beat_threshold,
+        min_gap_sec=min_beat_gap_sec,
+        nms_radius_frames=nms_radius_frames,
+    )
+    if not peaks:
+        empty_f = np.zeros((0,), dtype=np.float64)
+        return empty_f, empty_f, empty_f, np.zeros((0,), dtype=bool), None
+
+    shift = float(int(label_shift_frames))
+    inv_fps = 1.0 / float(fps)
+    beat_times = np.asarray([max(0.0, (center - shift) * inv_fps) for center, _ in peaks], dtype=np.float64)
+    beat_strengths = np.asarray([max(0.0, min(1.0, prob)) for _, prob in peaks], dtype=np.float64)
+    n_db = int(dp_arr.size)
+    if n_db == 0:
+        return beat_times, np.zeros((0,), dtype=np.float64), beat_strengths, np.zeros((len(peaks),), dtype=bool), None
+
+    lock_r = max(0, int(beat_lock_radius_frames))
+    sync_probs = np.empty(len(peaks), dtype=np.float64)
+    for idx, (center, _) in enumerate(peaks):
+        lo = max(0, int(math.floor(center)) - lock_r)
+        hi = min(n_db - 1, int(math.ceil(center)) + lock_r)
+        sync_probs[idx] = float(np.max(dp_arr[lo : hi + 1])) if lo <= hi else 0.0
+
+    eps = 1e-6
+    p_clamped = np.clip(sync_probs, eps, 1.0 - eps)
+    thr_clamped = min(1.0 - eps, max(eps, float(downbeat_threshold)))
+    if abs(thr_clamped - 0.5) > 1e-9:
+        z = np.log(p_clamped / (1.0 - p_clamped)) - math.log(thr_clamped / (1.0 - thr_clamped))
+        p_eff = 1.0 / (1.0 + np.exp(-np.clip(z, -30.0, 30.0)))
+    else:
+        p_eff = p_clamped
+    log_p = np.log(np.clip(p_eff, eps, 1.0 - eps))
+    log_1mp = np.log(np.clip(1.0 - p_eff, eps, 1.0 - eps))
+
+    log_init, log_trans, is_db, state_meters = _build_bar_phase_hmm(meters)
+    n_beats = len(peaks)
+    n_states = int(log_init.size)
+    dp_table = np.empty((n_beats, n_states), dtype=np.float64)
+    backptr = np.zeros((n_beats, n_states), dtype=np.int32)
+
+    dp_table[0] = log_init + np.where(is_db, log_p[0], log_1mp[0])
+    state_arange = np.arange(n_states)
+    for k in range(1, n_beats):
+        scores = dp_table[k - 1][:, None] + log_trans
+        best_prev = np.argmax(scores, axis=0)
+        dp_table[k] = scores[best_prev, state_arange] + np.where(is_db, log_p[k], log_1mp[k])
+        backptr[k] = best_prev
+
+    states = np.empty(n_beats, dtype=np.int32)
+    states[n_beats - 1] = int(np.argmax(dp_table[n_beats - 1]))
+    for k in range(n_beats - 2, -1, -1):
+        states[k] = backptr[k + 1, states[k + 1]]
+
+    is_downbeat_beat = is_db[states]
+    downbeat_times = beat_times[is_downbeat_beat]
+    active_meters = [int(state_meters[s]) for s in states if int(state_meters[s]) > 0]
+    inferred_meter = Counter(active_meters).most_common(1)[0][0] if active_meters else None
+    return beat_times, downbeat_times, beat_strengths, is_downbeat_beat, inferred_meter
+
+
+def predict_beats_onnx(
+    y: np.ndarray,
+    sr: int,
+    session: Any,
+    *,
+    hint_bpm: float | None = None,
+    meter: int = 4,
+    window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
+) -> dict[str, Any]:
+    """Run clean-room `beat-live.onnx` chunked inference and decode beats, downbeats, BPM, and meter."""
+    mel = compute_beat_log_mel(y, sr)
+    probs = infer_beat_onnx_chunked(session, mel, window_frames=window_frames)
+    beat_times, downbeat_times, beat_strengths, is_downbeat_beat, inferred_meter = decode_beats_and_downbeats(
+        probs[:, 0],
+        probs[:, 1],
+    )
+    start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
+    detected_bpm = start_bpm
+    if beat_times.size >= 2:
+        diffs = np.diff(beat_times)
+        valid_diffs = diffs[(diffs > 0.20) & (diffs < 1.50)]
+        if valid_diffs.size > 0:
+            med_ibi = float(np.median(valid_diffs))
+            cand_bpm = 60.0 / med_ibi
+            if np.isfinite(cand_bpm) and 45.0 <= cand_bpm <= 240.0:
+                detected_bpm = cand_bpm
+    bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
+    resolved_meter = (
+        max(2, min(7, int(inferred_meter)))
+        if (inferred_meter is not None and downbeat_times.size >= 2)
+        else max(2, min(7, int(meter or 4)))
+    )
+    return {
+        "beat_times": beat_times.astype(np.float32, copy=False),
+        "downbeat_times": downbeat_times.astype(np.float32, copy=False),
+        "beat_strengths": beat_strengths.astype(np.float32, copy=False),
+        "is_downbeat": is_downbeat_beat,
+        "bpm": bpm,
+        "meter": resolved_meter,
+        "time_signature": _format_time_signature(resolved_meter),
+    }
+
+
 def round3(val: float) -> float:
     return round(float(val), 3)
 
