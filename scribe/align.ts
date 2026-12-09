@@ -125,8 +125,73 @@ function attachTagTimestamps(lines: AlignedLine[]): void {
 /**
  * Deterministically maps ElevenLabs Forced Alignment (`POST /v1/forced-alignment`, Cue)
  * character/word timestamps directly back onto the songwriter's exact lines and `[Section]` tags.
- * Splits `characters[]` directly on `'\n'` — zero heuristics, zero regex.
+ * Uses structured line/word tokenization (zero regex) so multi-line alignment remains exact even
+ * when Cue strips or normalizes newline characters from `characters[]`.
  */
+function tokenizeCharacterSpan(chars: readonly Char[], lossTokens: readonly AlignedWord[], startWordIdx: number): {
+  words: AlignedWord[];
+  nextWordIdx: number;
+} {
+  const out: AlignedWord[] = [];
+  let cursor = startWordIdx;
+  let bufText = '';
+  let wordStart: number | null = null;
+  let wordEnd: number | null = null;
+
+  const flush = () => {
+    if (!bufText) return;
+    const matched = lossTokens[cursor];
+    cursor += 1;
+    const start = wordStart ?? matched?.start ?? 0;
+    const end = wordEnd !== null && wordEnd >= start ? wordEnd : matched?.end ?? start;
+    out.push({
+      text: bufText,
+      start: round3(start),
+      end: round3(end),
+      ...(matched?.loss !== undefined ? { loss: matched.loss } : {}),
+    });
+    bufText = '';
+    wordStart = null;
+    wordEnd = null;
+  };
+
+  for (const ch of chars) {
+    if (!ch || typeof ch.text !== 'string') continue;
+    const t = ch.text;
+    if (t === '\n' || t === '\r' || (t.length === 1 && isWhitespace(t))) {
+      flush();
+      continue;
+    }
+    bufText += t;
+    if (typeof ch.start === 'number' && Number.isFinite(ch.start) && wordStart === null) {
+      wordStart = ch.start;
+    }
+    if (typeof ch.end === 'number' && Number.isFinite(ch.end)) {
+      wordEnd = ch.end;
+    }
+  }
+  flush();
+  return { words: out, nextWordIdx: cursor };
+}
+
+function distributeWordsAcrossLines(
+  sungLines: readonly string[],
+  sequentialWords: readonly AlignedWord[],
+): AlignedWord[][] {
+  const groups: AlignedWord[][] = [];
+  let cursor = 0;
+  for (let i = 0; i < sungLines.length; i++) {
+    const expected = splitWords(sungLines[i]).length;
+    const isLast = i === sungLines.length - 1;
+    const slice = isLast
+      ? sequentialWords.slice(cursor)
+      : sequentialWords.slice(cursor, cursor + expected);
+    cursor += slice.length;
+    groups.push(slice);
+  }
+  return groups;
+}
+
 export function buildAlignedLyrics(
   parsed: Lyrics,
   characters?: readonly Char[],
@@ -168,58 +233,22 @@ export function buildAlignedLyrics(
       }
     }
 
-    let wordCursor = 0;
-    sungLineWordGroups = charLineBuckets.map((lineChars) => {
-      const lineWords: AlignedWord[] = [];
-      let bufText = '';
-      let wordStart: number | null = null;
-      let wordEnd: number | null = null;
-
-      const flush = () => {
-        if (!bufText) return;
-        const matched = cleanWordTokens[wordCursor];
-        wordCursor += 1;
-        const start = wordStart ?? matched?.start ?? 0;
-        const end = wordEnd !== null && wordEnd >= start ? wordEnd : matched?.end ?? start;
-        lineWords.push({
-          text: bufText,
-          start: round3(start),
-          end: round3(end),
-          ...(matched?.loss !== undefined ? { loss: matched.loss } : {}),
-        });
-        bufText = '';
-        wordStart = null;
-        wordEnd = null;
-      };
-
-      for (const ch of lineChars) {
-        const t = ch.text ?? '';
-        if (t.length === 1 && isWhitespace(t)) {
-          flush();
-          continue;
-        }
-        bufText += t;
-        if (typeof ch.start === 'number' && Number.isFinite(ch.start) && wordStart === null) {
-          wordStart = ch.start;
-        }
-        if (typeof ch.end === 'number' && Number.isFinite(ch.end)) {
-          wordEnd = ch.end;
-        }
-      }
-      flush();
-      return lineWords;
-    });
-  } else if (cleanWordTokens.length > 0) {
-    let cursor = 0;
-    for (let i = 0; i < parsed.sungLines.length; i++) {
-      const expected = splitWords(parsed.sungLines[i]).length;
-      const isLast = i === parsed.sungLines.length - 1;
-      const slice = isLast
-        ? cleanWordTokens.slice(cursor)
-        : cleanWordTokens.slice(cursor, cursor + expected);
-      cursor += slice.length;
-      sungLineWordGroups.push(slice);
+    if (charLineBuckets.length === parsed.sungLines.length) {
+      let wordCursor = 0;
+      sungLineWordGroups = charLineBuckets.map((lineChars) => {
+        const res = tokenizeCharacterSpan(lineChars, cleanWordTokens, wordCursor);
+        wordCursor = res.nextWordIdx;
+        return res.words;
+      });
+    } else {
+      // Cue normalized/stripped '\n' from characters[]: preserve character-precision word spans
+      // (or cleanWordTokens) and partition deterministically by each sung line's exact word count.
+      const charSequential = tokenizeCharacterSpan(characters, cleanWordTokens, 0).words;
+      const orderedWords = charSequential.length > 0 ? charSequential : cleanWordTokens;
+      sungLineWordGroups = distributeWordsAcrossLines(parsed.sungLines, orderedWords);
     }
+  } else if (cleanWordTokens.length > 0) {
+    sungLineWordGroups = distributeWordsAcrossLines(parsed.sungLines, cleanWordTokens);
   } else {
     return null;
   }

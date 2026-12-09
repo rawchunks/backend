@@ -12,6 +12,7 @@ export interface State {
   alignment: LyricsAlignment | null;
   alignmentSource: 'vocals' | 'master' | null;
   alignmentAudioUrl: string | null;
+  alignmentMasterUrl: string | null;
   recordStatus: Status | null;
   isInstrumental: boolean;
 }
@@ -50,6 +51,7 @@ export function readStoredState(takes: Take[], preferredLanguage?: string): Stat
   let alignment: LyricsAlignment | null = null;
   let alignmentSource: 'vocals' | 'master' | null = null;
   let alignmentAudioUrl: string | null = null;
+  let alignmentMasterUrl: string | null = null;
   let recordStatus: Status | null = null;
   let isInstrumental = false;
 
@@ -93,6 +95,10 @@ export function readStoredState(takes: Take[], preferredLanguage?: string): Stat
           ? params.lyricsAlignmentSource
           : 'master';
       alignmentAudioUrl = params.lyricsAlignmentAudioUrl;
+      alignmentMasterUrl =
+        typeof params.lyricsAlignmentMasterUrl === 'string' && params.lyricsAlignmentMasterUrl.trim()
+          ? params.lyricsAlignmentMasterUrl
+          : null;
     }
   }
 
@@ -104,6 +110,7 @@ export function readStoredState(takes: Take[], preferredLanguage?: string): Stat
     alignment,
     alignmentSource,
     alignmentAudioUrl,
+    alignmentMasterUrl,
     recordStatus,
     isInstrumental,
   };
@@ -145,6 +152,7 @@ export function buildCanonicalProvenance(
   status: Status,
   alignment: LyricsAlignment | null,
   vocalLanguage?: string,
+  masterUrl?: string | null,
 ): TakeProvenance {
   const base: TakeProvenance = existing ?? {
     taskId: `scribe-${songId}`,
@@ -157,15 +165,25 @@ export function buildCanonicalProvenance(
     outputDuration: null,
     parameters: {},
   };
+  const nextParameters: Record<string, unknown> = {
+    ...(base.parameters ?? {}),
+    ...(vocalLanguage ? { vocalLanguage } : {}),
+    lyricsStatus: status,
+    lyricsAlignmentSource: source,
+    lyricsAlignmentAudioUrl: audioUrl,
+  };
+  if (masterUrl) {
+    nextParameters.lyricsAlignmentMasterUrl = masterUrl;
+  } else {
+    delete nextParameters.lyricsAlignmentMasterUrl;
+  }
+  if (alignment) {
+    nextParameters.lyricsAlignment = alignment;
+  } else {
+    delete nextParameters.lyricsAlignment;
+  }
   return {
     ...base,
-    parameters: {
-      ...(base.parameters ?? {}),
-      ...(vocalLanguage ? { vocalLanguage } : {}),
-      lyricsStatus: status,
-      lyricsAlignmentSource: source,
-      lyricsAlignmentAudioUrl: audioUrl,
-      ...(alignment ? { lyricsAlignment: alignment } : {}),
-    },
+    parameters: nextParameters,
   };
 }
