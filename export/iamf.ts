@@ -432,3 +432,168 @@ export async function renderBinauralAsync(rawScene: BinauralInput): Promise<Bina
   const { meta, buffer } = await runNativeAsync<NativeBinauralMeta>('binaural', scene);
   return { ...meta, buffer };
 }
+
+function readUleb128(buf: Buffer, offset: number): { value: number; nextOffset: number } {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length && shift < 35) {
+    const byte = buf[pos++];
+    value |= (byte & 0x7f) << shift;
+    if ((byte & 0x80) === 0) {
+      return { value: value >>> 0, nextOffset: pos };
+    }
+    shift += 7;
+  }
+  throw new Error('Malformed ULEB128 in IAMF stream');
+}
+
+/**
+ * Inspects an ISO-BMFF IAMF v2.0.0 MP4 container and extracts box hierarchy and descriptor OBUs.
+ */
+export function parseIamfMp4(buffer: Buffer): ParsedIamfInfo {
+  const topLevelBoxes: string[] = [];
+  let majorBrand = '';
+  const compatibleBrands: string[] = [];
+  let hasIacb = false;
+  let iacbConfigurationVersion = 0;
+  const descriptorObuTypes: number[] = [];
+  let mdatBytes = 0;
+  let sampleCount = 0;
+
+  const findChild = (buf: Buffer, start: number, end: number, target: string): { start: number; end: number } | null => {
+    for (let pos = start; pos + 8 <= end; ) {
+      const size = buf.readUInt32BE(pos);
+      if (size < 8 || pos + size > end) break;
+      const type = buf.toString('ascii', pos + 4, pos + 8);
+      if (type === target) return { start: pos + 8, end: pos + size };
+      pos += size;
+    }
+    return null;
+  };
+
+  for (let pos = 0; pos + 8 <= buffer.length; ) {
+    const size = buffer.readUInt32BE(pos);
+    if (size < 8 || pos + size > buffer.length) break;
+    const type = buffer.toString('ascii', pos + 4, pos + 8);
+    topLevelBoxes.push(type);
+    const bodyStart = pos + 8;
+    const bodyEnd = pos + size;
+
+    if (type === 'ftyp' && bodyEnd - bodyStart >= 8) {
+      majorBrand = buffer.toString('ascii', bodyStart, bodyStart + 4);
+      for (let b = bodyStart + 8; b + 4 <= bodyEnd; b += 4) {
+        compatibleBrands.push(buffer.toString('ascii', b, b + 4));
+      }
+    } else if (type === 'mdat') {
+      mdatBytes = bodyEnd - bodyStart;
+    } else if (type === 'moov') {
+      const trak = findChild(buffer, bodyStart, bodyEnd, 'trak');
+      const mdia = trak ? findChild(buffer, trak.start, trak.end, 'mdia') : null;
+      const minf = mdia ? findChild(buffer, mdia.start, mdia.end, 'minf') : null;
+      const stbl = minf ? findChild(buffer, minf.start, minf.end, 'stbl') : null;
+      if (stbl) {
+        const stsz = findChild(buffer, stbl.start, stbl.end, 'stsz');
+        if (stsz && stsz.end - stsz.start >= 12) {
+          sampleCount = buffer.readUInt32BE(stsz.start + 8);
+        }
+        const stsd = findChild(buffer, stbl.start, stbl.end, 'stsd');
+        if (stsd && stsd.end - stsd.start >= 8) {
+          const iamf = findChild(buffer, stsd.start + 8, stsd.end, 'iamf');
+          if (iamf && iamf.end - iamf.start >= 28) {
+            const iacb = findChild(buffer, iamf.start + 28, iamf.end, 'iacb');
+            if (iacb && iacb.end - iacb.start >= 2) {
+              hasIacb = true;
+              iacbConfigurationVersion = buffer[iacb.start];
+              const { value: obuSize, nextOffset } = readUleb128(buffer, iacb.start + 1);
+              let cursor = nextOffset;
+              const obuEnd = Math.min(iacb.end, nextOffset + obuSize);
+              while (cursor < obuEnd) {
+                const obuType = (buffer[cursor++] >> 3) & 0x1f;
+                descriptorObuTypes.push(obuType);
+                const len = readUleb128(buffer, cursor);
+                cursor = len.nextOffset + len.value;
+              }
+            }
+          }
+        }
+      }
+    }
+    pos += size;
+  }
+
+  return {
+    majorBrand,
+    compatibleBrands,
+    topLevelBoxes,
+    hasIacb,
+    iacbConfigurationVersion,
+    descriptorObuTypes,
+    mdatBytes,
+    sampleCount,
+  };
+}
+
+/**
+ * Inspects an ITU-R BS.2076 ADM BWF container (RF64/BW64/RIFF) and extracts ds64, chna, and axml chunks.
+ */
+export function parseAdmWav(buffer: Buffer): ParsedAdm {
+  if (buffer.length < 12) {
+    throw new Error('ADM BWF buffer is truncated');
+  }
+  const magic = buffer.toString('ascii', 0, 4);
+  let hasDs64 = false;
+  let hasBext = false;
+  let bextBytes = 0;
+  let hasFmt = false;
+  let hasChna = false;
+  let hasAxml = false;
+  let hasData = false;
+  let chnaTracks = 0;
+  let chnaUids = 0;
+  let axml = '';
+  let ds64DataSize = 0;
+
+  for (let off = 12; off + 8 <= buffer.length; ) {
+    const id = buffer.toString('ascii', off, off + 4);
+    const rawSize = buffer.readUInt32LE(off + 4);
+    const size = id === 'data' && rawSize === 0xffffffff ? ds64DataSize : rawSize;
+    const bodyStart = off + 8;
+    const bodyEnd = bodyStart + size;
+    if (bodyEnd > buffer.length) break;
+
+    if (id === 'ds64' && size >= 24) {
+      hasDs64 = true;
+      ds64DataSize = Number(buffer.readBigUInt64LE(bodyStart + 8));
+    } else if (id === 'bext') {
+      hasBext = true;
+      bextBytes = size;
+    } else if (id === 'fmt ') {
+      hasFmt = true;
+    } else if (id === 'chna' && size >= 4) {
+      hasChna = true;
+      chnaTracks = buffer.readUInt16LE(bodyStart);
+      chnaUids = buffer.readUInt16LE(bodyStart + 2);
+    } else if (id === 'data') {
+      hasData = true;
+    } else if (id === 'axml') {
+      hasAxml = true;
+      axml = buffer.toString('utf8', bodyStart, bodyEnd);
+    }
+    off = bodyEnd + (size % 2);
+  }
+
+  return {
+    magic,
+    hasDs64,
+    hasBext,
+    bextBytes,
+    hasFmt,
+    hasChna,
+    hasAxml,
+    hasData,
+    chnaTracks,
+    chnaUids,
+    axml,
+  };
+}
