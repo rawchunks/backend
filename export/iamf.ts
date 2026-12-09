@@ -298,3 +298,137 @@ export function resolveIamfProfile(totalChannels: number, requested?: IamfProfil
   if (totalChannels <= PROFILE_MAX_CHANNELS['Advanced-2']) return 'Advanced-2';
   throw new Error(`Channel count ${totalChannels} exceeds IAMF v2.0.0 maximum (28)`);
 }
+
+export function resolveMasterBinary(): string {
+  const configured = process.env.EXPORT_NATIVE_BIN?.trim();
+  if (configured) {
+    if (!existsSync(configured)) {
+      throw Object.assign(new Error(`Spatial mastering binary not found at EXPORT_NATIVE_BIN=${configured}`), {
+        statusCode: 503,
+      });
+    }
+    return configured;
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const exportRoot = basename(here) === 'dist' ? dirname(here) : here;
+  const localBin = join(exportRoot, 'native', 'target', 'release', 'master');
+  if (!existsSync(localBin)) {
+    throw Object.assign(
+      new Error(`Spatial mastering binary not compiled at ${localBin}; run cargo build --release in export/native`),
+      { statusCode: 503 },
+    );
+  }
+  return localBin;
+}
+
+function extractStderrError(err: unknown, label: string): Error {
+  const stderr =
+    typeof (err as { stderr?: unknown })?.stderr === 'string'
+      ? (err as { stderr: string }).stderr.trim()
+      : Buffer.isBuffer((err as { stderr?: unknown })?.stderr)
+        ? (err as { stderr: Buffer }).stderr.toString('utf8').trim()
+        : '';
+  const message = stderr || (err instanceof Error ? err.message : `${label} failed`);
+  return Object.assign(new Error(message), { statusCode: 422 });
+}
+
+function runNativeSync<TMeta>(command: 'iamf' | 'adm' | 'binaural', payload: unknown): { meta: TMeta; buffer: Buffer } {
+  const bin = resolveMasterBinary();
+  const id = randomUUID();
+  const inPath = join(tmpdir(), `master-in-${id}.json`);
+  const outPath = join(tmpdir(), `master-out-${id}.bin`);
+  try {
+    writeFileSync(inPath, JSON.stringify(payload), 'utf8');
+    const stdout = execFileSync(bin, [command, '--in', inPath, '--out', outPath], {
+      encoding: 'utf8',
+      timeout: NATIVE_TIMEOUT_MS,
+      maxBuffer: NATIVE_MAX_STDOUT_BYTES,
+    });
+    const meta = JSON.parse(stdout.trim()) as TMeta;
+    const buffer = readFileSync(outPath);
+    return { meta, buffer };
+  } catch (err: unknown) {
+    throw extractStderrError(err, `Native ${command} mastering`);
+  } finally {
+    try {
+      unlinkSync(inPath);
+    } catch {
+      // Ignore cleanup error
+    }
+    try {
+      unlinkSync(outPath);
+    } catch {
+      // Ignore cleanup error
+    }
+  }
+}
+
+async function runNativeAsync<TMeta>(
+  command: 'iamf' | 'adm' | 'binaural',
+  payload: unknown,
+): Promise<{ meta: TMeta; buffer: Buffer }> {
+  const bin = resolveMasterBinary();
+  const id = randomUUID();
+  const inPath = join(tmpdir(), `master-in-${id}.json`);
+  const outPath = join(tmpdir(), `master-out-${id}.bin`);
+  try {
+    await writeFile(inPath, JSON.stringify(payload), 'utf8');
+    const { stdout } = await execFileAsync(bin, [command, '--in', inPath, '--out', outPath], {
+      encoding: 'utf8',
+      timeout: NATIVE_TIMEOUT_MS,
+      maxBuffer: NATIVE_MAX_STDOUT_BYTES,
+    });
+    const meta = JSON.parse(stdout.trim()) as TMeta;
+    const buffer = await readFile(outPath);
+    return { meta, buffer };
+  } catch (err: unknown) {
+    throw extractStderrError(err, `Native ${command} mastering`);
+  } finally {
+    await unlink(inPath).catch(() => {});
+    await unlink(outPath).catch(() => {});
+  }
+}
+
+type NativeIamfMeta = Omit<IamfEncodeResult, 'buffer'>;
+type NativeAdmMeta = Omit<AdmResult, 'buffer'>;
+type NativeBinauralMeta = Omit<BinauralResult, 'buffer'>;
+
+/**
+ * Encodes a validated spatial scene into a spec-compliant ISO-BMFF IAMF v2.0.0 MP4 container
+ * via the compiled zero-GPL Rust spatial mastering binary (real RFC-6716 Opus, compressed LPC FLAC, LPCM).
+ */
+export function encodeIamfMp4(rawScene: IamfSceneInput): IamfEncodeResult {
+  const scene = iamfSceneSchema.parse(rawScene);
+  const { meta, buffer } = runNativeSync<NativeIamfMeta>('iamf', scene);
+  return { ...meta, buffer };
+}
+
+export async function encodeIamfAsync(rawScene: IamfSceneInput): Promise<IamfEncodeResult> {
+  const scene = iamfSceneSchema.parse(rawScene);
+  const { meta, buffer } = await runNativeAsync<NativeIamfMeta>('iamf', scene);
+  return { ...meta, buffer };
+}
+
+export function encodeAdmWav(rawScene: AdmInput): AdmResult {
+  const scene = admSceneSchema.parse(rawScene);
+  const { meta, buffer } = runNativeSync<NativeAdmMeta>('adm', scene);
+  return { ...meta, buffer };
+}
+
+export async function encodeAdmAsync(rawScene: AdmInput): Promise<AdmResult> {
+  const scene = admSceneSchema.parse(rawScene);
+  const { meta, buffer } = await runNativeAsync<NativeAdmMeta>('adm', scene);
+  return { ...meta, buffer };
+}
+
+export function renderBinauralWav(rawScene: BinauralInput): BinauralResult {
+  const scene = binauralSceneSchema.parse(rawScene);
+  const { meta, buffer } = runNativeSync<NativeBinauralMeta>('binaural', scene);
+  return { ...meta, buffer };
+}
+
+export async function renderBinauralAsync(rawScene: BinauralInput): Promise<BinauralResult> {
+  const scene = binauralSceneSchema.parse(rawScene);
+  const { meta, buffer } = await runNativeAsync<NativeBinauralMeta>('binaural', scene);
+  return { ...meta, buffer };
+}
