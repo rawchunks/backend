@@ -792,7 +792,6 @@ const transcribeRequestSchema = z.object({
   meter: z.number().int().min(2).max(7).default(4),
   minNoteMs: z.number().finite().min(25).max(1000).default(70),
   formats: z.array(z.enum(['notes', 'chords', 'midi', 'musicxml'])).default(['notes', 'chords', 'midi', 'musicxml']),
-  preferWorker: z.boolean().default(true),
 });
 
 function round3(v: number): number {
@@ -1096,6 +1095,116 @@ export function encodeMusicXml(
   ].join('\n');
 }
 
+function extractBarChordsAndKey(
+  mono: Float32Array,
+  effectiveRate: number,
+  durationSec: number,
+  bpm: number,
+  meter: number,
+  overrideKeyScale?: string,
+): { chords: ScoreChord[]; keyScale: string } {
+  const barSec = (60 / bpm) * meter;
+  const chords: ScoreChord[] = [];
+  const totalChroma = new Array<number>(12).fill(0);
+  const chordStepSec = Math.min(barSec, Math.max(0.5, durationSec));
+  const chordWindowSamples = Math.min(4096, Math.max(1024, Math.round(effectiveRate * 0.25)));
+  for (let t = 0; t < durationSec - 0.05; t += chordStepSec) {
+    const end = Math.min(durationSec, t + chordStepSec);
+    const startSample = Math.floor(t * effectiveRate);
+    const len = Math.min(chordWindowSamples, mono.length - startSample);
+    if (len < 256) break;
+    const win = mono.subarray(startSample, startSample + len);
+    const chroma = new Array<number>(12).fill(0);
+    for (let pc = 0; pc < 12; pc++) {
+      let energy = 0;
+      for (const octave of [2, 3, 4, 5]) {
+        const midi = (octave + 1) * 12 + pc;
+        energy += goertzelPower(win, effectiveRate, midiToFreq(midi));
+      }
+      chroma[pc] = energy;
+      totalChroma[pc] += energy;
+    }
+    const matched = matchChromaToChord(chroma);
+    if (!matched) continue;
+    const prev = chords[chords.length - 1];
+    if (prev && prev.chord === matched.chord && Math.abs(prev.endSec - t) <= 0.1) {
+      prev.endSec = round3(end);
+    } else {
+      chords.push({
+        chord: matched.chord,
+        root: matched.root,
+        quality: matched.quality,
+        startSec: round3(t),
+        endSec: round3(end),
+        confidence: matched.confidence,
+      });
+    }
+  }
+  const keyMatch = matchChromaToChord(totalChroma);
+  const keyScale =
+    overrideKeyScale ||
+    (keyMatch ? `${keyMatch.root} ${keyMatch.quality === 'min' || keyMatch.quality === 'm7' ? 'minor' : 'major'}` : 'C major');
+  return { chords, keyScale };
+}
+
+function assembleTranscriptionResult(params: {
+  engine: TranscriptionResult['engine'];
+  bpm: number;
+  meter: number;
+  keyScale: string;
+  durationSec: number;
+  defaultInstrument: string;
+  stemRole?: string;
+  notes: TranscribedNote[];
+  chords: ScoreChord[];
+  formats: Set<'notes' | 'chords' | 'midi' | 'musicxml'>;
+}): TranscriptionResult {
+  const byInstrument = new Map<string, TranscribedNote[]>();
+  for (const n of params.notes) {
+    const list = byInstrument.get(n.instrument) ?? [];
+    list.push(n);
+    byInstrument.set(n.instrument, list);
+  }
+  if (byInstrument.size === 0) {
+    byInstrument.set(params.defaultInstrument, []);
+  }
+  let nextChannel = 0;
+  const tracks: TranscriptionTrack[] = [...byInstrument.entries()].map(([instrument, trackNotes]) => {
+    if (nextChannel === 9) nextChannel++; // reserve MIDI ch 10 for drums
+    const channel = instrument === 'drums' ? 9 : nextChannel++ % 16;
+    return {
+      instrument,
+      midiProgram: INSTRUMENT_PROGRAMS[instrument] ?? 0,
+      channel,
+      notes: trackNotes,
+    };
+  });
+
+  const result: TranscriptionResult = {
+    engine: params.engine,
+    bpm: round3(params.bpm),
+    keyScale: params.keyScale,
+    meter: params.meter,
+    durationSec: round3(params.durationSec),
+    notes: params.formats.has('notes') ? params.notes : [],
+    chords: params.formats.has('chords') ? params.chords : [],
+    tracks,
+  };
+  if (params.formats.has('midi')) {
+    result.midiBase64 = encodeStandardMidi(tracks, { bpm: params.bpm, meter: params.meter }).toString('base64');
+  }
+  if (params.formats.has('musicxml')) {
+    result.musicXml = encodeMusicXml(tracks, params.chords, {
+      bpm: params.bpm,
+      meter: params.meter,
+      keyScale: params.keyScale,
+      durationSec: params.durationSec,
+      title: params.stemRole ? `${params.stemRole} transcription` : 'Transcribed Score',
+    });
+  }
+  return result;
+}
+
 /** Real DSP polyphonic/melodic note & chord transcriber over PCM WAV audio. */
 export function transcribeWave(
   wavBuffer: Buffer,
@@ -1110,21 +1219,29 @@ export function transcribeWave(
   } = {},
 ): TranscriptionResult {
   const wave = readWave(wavBuffer);
-  const mono = new Float32Array(wave.frames);
-  for (let f = 0; f < wave.frames; f++) {
+  // Decimate >= 32 kHz PCM via exact integer block-averaging (e.g. 48 kHz -> 16 kHz, 9x faster YIN)
+  // while keeping Nyquist >= 8 kHz (nearly 4x above maxMidi=96 / 2093 Hz) and preserving exact wave.duration.
+  const decim = wave.rate >= 32_000 ? Math.max(1, Math.floor(wave.rate / 16_000)) : 1;
+  const effectiveRate = wave.rate / decim;
+  const outFrames = Math.floor(wave.frames / decim);
+  const mono = new Float32Array(outFrames);
+  const invNorm = 1 / (wave.channels * decim);
+  for (let f = 0; f < outFrames; f++) {
     let sum = 0;
-    for (let ch = 0; ch < wave.channels; ch++) sum += readSample(wave, f, ch);
-    mono[f] = sum / wave.channels;
+    const base = f * decim;
+    for (let d = 0; d < decim; d++) {
+      for (let ch = 0; ch < wave.channels; ch++) sum += readSample(wave, base + d, ch);
+    }
+    mono[f] = sum * invNorm;
   }
 
   const bpm = options.bpm ?? 120;
   const meter = options.meter ?? 4;
   const minNoteSec = (options.minNoteMs ?? 70) / 1000;
-  const formats = new Set(options.formats ?? ['notes', 'chords', 'midi', 'musicxml']);
+  const formats = new Set<'notes' | 'chords' | 'midi' | 'musicxml'>(options.formats ?? ['notes', 'chords', 'midi', 'musicxml']);
 
-  const frameSize = Math.max(512, Math.min(4096, Math.round(wave.rate * 0.05)));
+  const frameSize = Math.max(512, Math.min(4096, Math.round(effectiveRate * 0.05)));
   const hopSize = Math.max(256, Math.round(frameSize / 2));
-  const hopSec = hopSize / wave.rate;
   const defaultInstrument = (options.stemRole || options.instruments?.[0] || 'piano').toLowerCase();
 
   const notes: TranscribedNote[] = [];
@@ -1163,9 +1280,9 @@ export function transcribeWave(
   };
 
   for (let offset = 0; offset + frameSize <= mono.length; offset += hopSize) {
-    const tSec = offset / wave.rate;
+    const tSec = offset / effectiveRate;
     const slice = mono.subarray(offset, offset + frameSize);
-    const detected = detectFramePitch(slice, wave.rate);
+    const detected = detectFramePitch(slice, effectiveRate);
     if (!detected) {
       flushNote(tSec);
       continue;
@@ -1189,92 +1306,101 @@ export function transcribeWave(
   }
   flushNote(wave.duration);
 
-  // Per-bar chroma chord extraction using exact equal-temperament Goertzel bank (octaves 2..5)
-  const barSec = (60 / bpm) * meter;
-  const chords: ScoreChord[] = [];
-  const totalChroma = new Array<number>(12).fill(0);
-  const chordStepSec = Math.min(barSec, Math.max(0.5, wave.duration));
-  for (let t = 0; t < wave.duration - 0.05; t += chordStepSec) {
-    const end = Math.min(wave.duration, t + chordStepSec);
-    const startSample = Math.floor(t * wave.rate);
-    const len = Math.min(4096, mono.length - startSample);
-    if (len < 256) break;
-    const win = mono.subarray(startSample, startSample + len);
-    const chroma = new Array<number>(12).fill(0);
-    for (let pc = 0; pc < 12; pc++) {
-      let energy = 0;
-      for (const octave of [2, 3, 4, 5]) {
-        const midi = (octave + 1) * 12 + pc;
-        energy += goertzelPower(win, wave.rate, midiToFreq(midi));
-      }
-      chroma[pc] = energy;
-      totalChroma[pc] += energy;
-    }
-    const matched = matchChromaToChord(chroma);
-    if (!matched) continue;
-    const prev = chords[chords.length - 1];
-    if (prev && prev.chord === matched.chord && Math.abs(prev.endSec - t) <= 0.1) {
-      prev.endSec = round3(end);
-    } else {
-      chords.push({
-        chord: matched.chord,
-        root: matched.root,
-        quality: matched.quality,
-        startSec: round3(t),
-        endSec: round3(end),
-        confidence: matched.confidence,
-      });
-    }
+  const { chords, keyScale } = extractBarChordsAndKey(mono, effectiveRate, wave.duration, bpm, meter, options.keyScale);
+  return assembleTranscriptionResult({
+    engine: 'spectral-amt',
+    bpm,
+    meter,
+    keyScale,
+    durationSec: wave.duration,
+    defaultInstrument,
+    stemRole: options.stemRole,
+    notes,
+    chords,
+    formats,
+  });
+}
+
+/** Run clean-room `muscriptor-clean.onnx` 88-key polyphonic multi-instrument AMT over PCM WAV audio. */
+export async function transcribeWaveWithMuscriptor(
+  wavBuffer: Buffer,
+  options: Parameters<typeof transcribeWave>[1] = {},
+  runtime: {
+    modelPath?: string;
+    session?: Session;
+    tensorFactory?: (type: 'float32' | 'int64', data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+    nMels?: number;
+  } = {},
+): Promise<TranscriptionResult> {
+  const wave = readWave(wavBuffer);
+  const mono = new Float32Array(wave.frames);
+  const invCh = 1 / wave.channels;
+  for (let f = 0; f < wave.frames; f++) {
+    let sum = 0;
+    for (let ch = 0; ch < wave.channels; ch++) sum += readSample(wave, f, ch);
+    mono[f] = sum * invCh;
   }
 
-  const keyMatch = matchChromaToChord(totalChroma);
-  const keyScale = options.keyScale || (keyMatch ? `${keyMatch.root} ${keyMatch.quality === 'min' || keyMatch.quality === 'm7' ? 'minor' : 'major'}` : 'C major');
+  const bpm = options.bpm ?? 120;
+  const meter = options.meter ?? 4;
+  const minNoteSec = (options.minNoteMs ?? 70) / 1000;
+  const formats = new Set<'notes' | 'chords' | 'midi' | 'musicxml'>(options.formats ?? ['notes', 'chords', 'midi', 'musicxml']);
+  const requestedInstrument = options.stemRole || options.instruments?.[0];
+  const defaultInstrument = (requestedInstrument || 'piano').toLowerCase();
+  const instrumentId = resolveMuscriptorInstrumentId(requestedInstrument);
 
-  // Group notes into instrument tracks
-  const byInstrument = new Map<string, TranscribedNote[]>();
-  for (const n of notes) {
-    const list = byInstrument.get(n.instrument) ?? [];
-    list.push(n);
-    byInstrument.set(n.instrument, list);
+  let session: Session;
+  let tensorFactory = runtime.tensorFactory;
+  if (runtime.session) {
+    session = runtime.session;
+  } else {
+    const modelPath = runtime.modelPath ?? resolveMuscriptorModelPath();
+    if (!modelPath) {
+      throw new Error('MuScriptor ONNX model path is not configured');
+    }
+    const loaded = await loadMuscriptorSession(modelPath);
+    session = loaded.session;
+    tensorFactory = tensorFactory ?? loaded.tensorFactory;
   }
-  if (byInstrument.size === 0) {
-    byInstrument.set(defaultInstrument, []);
-  }
-  let nextChannel = 0;
-  const tracks: TranscriptionTrack[] = [...byInstrument.entries()].map(([instrument, trackNotes]) => {
-    if (nextChannel === 9) nextChannel++; // reserve MIDI ch 10 for drums
-    const channel = instrument === 'drums' ? 9 : nextChannel++ % 16;
-    return {
-      instrument,
-      midiProgram: INSTRUMENT_PROGRAMS[instrument] ?? 0,
-      channel,
-      notes: trackNotes,
-    };
+
+  const mono24k =
+    wave.rate === MUSCRIPTOR_SAMPLE_RATE
+      ? mono
+      : resamplePcm({ left: mono, right: mono, channels: 1, sampleRate: wave.rate }, MUSCRIPTOR_SAMPLE_RATE).left;
+
+  const mel = computeMuscriptorLogMel(mono24k, MUSCRIPTOR_SAMPLE_RATE, runtime.nMels ?? MUSCRIPTOR_N_MELS);
+  const roll = await inferMuscriptorChunked(session, mel, {
+    instrumentId,
+    tensorFactory,
+  });
+  const notes = decodeMuscriptorPianoRoll(roll, {
+    frameSec: 1 / MUSCRIPTOR_FPS,
+    minNoteSec,
+    instrument: defaultInstrument,
+    stemRole: options.stemRole,
   });
 
-  const result: TranscriptionResult = {
-    engine: 'spectral-amt',
-    bpm: round3(bpm),
-    keyScale,
+  const { chords, keyScale } = extractBarChordsAndKey(
+    mono24k,
+    MUSCRIPTOR_SAMPLE_RATE,
+    wave.duration,
+    bpm,
     meter,
-    durationSec: round3(wave.duration),
-    notes: formats.has('notes') ? notes : [],
-    chords: formats.has('chords') ? chords : [],
-    tracks,
-  };
-  if (formats.has('midi')) {
-    result.midiBase64 = encodeStandardMidi(tracks, { bpm, meter }).toString('base64');
-  }
-  if (formats.has('musicxml')) {
-    result.musicXml = encodeMusicXml(tracks, chords, {
-      bpm,
-      meter,
-      keyScale,
-      durationSec: wave.duration,
-      title: options.stemRole ? `${options.stemRole} transcription` : 'Transcribed Score',
-    });
-  }
-  return result;
+    options.keyScale,
+  );
+
+  return assembleTranscriptionResult({
+    engine: 'muscriptor-clean',
+    bpm,
+    meter,
+    keyScale,
+    durationSec: wave.duration,
+    defaultInstrument,
+    stemRole: options.stemRole,
+    notes,
+    chords,
+    formats,
+  });
 }
 
 async function tryMuScriptorWorker(params: {
