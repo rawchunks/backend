@@ -6,7 +6,7 @@ import { expandManualCaption } from '../caption.js';
 import { evaluateClip, evaluateGateA } from '../critic.js';
 import { generateFrame, selectKleinRefs, type Reference } from '../frames.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
-import { downloadClipToDisk, readAssetBuffer, runProcess, sha16 } from '../media.js';
+import { downloadClipToDisk, readAssetBuffer, runMedia, sha16 } from '../media.js';
 import { framesForDuration, resolveShotGuides } from '../rhythm.js';
 import { loadSongStems } from '../song.js';
 import { FPS, type Asset, type BBox, type Edit, type Quality, type Review, type Shot } from '../types.js';
@@ -29,24 +29,8 @@ async function extractClipFrameBuffer(
   const outPath = join(dir, 'frame.jpg');
   try {
     await downloadClipToDisk(clipUrl, clipKey, inPath, signal);
-    await runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-ss',
-        Math.max(0, atSec).toFixed(3),
-        '-i',
-        inPath,
-        '-frames:v',
-        '1',
-        '-q:v',
-        '2',
-        outPath,
-      ],
+    await runMedia(
+      ['frame', inPath, '--at', Math.max(0, atSec).toFixed(3), '--out', outPath],
       25_000,
       signal
     );

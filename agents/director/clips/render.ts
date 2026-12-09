@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { stageToR2 } from '../../../storage/r2.js';
 import { evaluateClip, evaluateGateA, type Gate } from '../critic.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
-import { downloadClipToDisk, probeVideoStream, readAssetBuffer, runPool, runProcess } from '../media.js';
+import { downloadClipToDisk, probeVideoStream, readAssetBuffer, runMedia, runPool } from '../media.js';
 import { framesForDuration, resolveShotGuides } from '../rhythm.js';
 import { FPS, type Asset, type Frame, type Quality, type Review, type Shot, type Take } from '../types.js';
 import {
@@ -89,31 +89,17 @@ export async function extractCarryVideoB64(
     const carryDur = carryFrames / FPS;
     const startSec = Math.max(0, cutSec - carryDur);
 
-    await runProcess(
-      'ffmpeg',
+    await runMedia(
       [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-y',
-        '-ss',
-        startSec.toFixed(4),
-        '-i',
+        'carry',
         inPath,
-        '-frames:v',
+        '--start',
+        startSec.toFixed(4),
+        '--frames',
         String(carryFrames),
-        '-r',
+        '--fps',
         String(FPS),
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '12',
-        '-pix_fmt',
-        'yuv420p',
-        '-an',
+        '--out',
         outPath,
       ],
       30_000,
