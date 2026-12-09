@@ -1,3 +1,4 @@
+import type { Song } from '../databases/schema/songs.js';
 import { cancelEditTask, dispatchEditTask, separateStems, type Edit } from './dispatch.js';
 import { finalizeEditResult } from './finalize.js';
 import { awaitSongStems, type Hooks } from './stems.js';
@@ -29,6 +30,7 @@ export class Service {
     userAddress: string;
     start: number;
     end: number;
+    prefetchedSong?: Song;
   }) {
     return extractSection(params);
   }
@@ -44,8 +46,18 @@ export class Service {
     userAddress?: string;
     refresh?: boolean;
     refreshMasterUrl?: string;
-    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard';
-    separatorModel?: 'htdemucs' | 'bs_roformer' | 'hybrid' | 'stems_cpp';
+    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+    separatorModel?:
+      | 'htdemucs'
+      | 'bs_roformer'
+      | 'duality_kara2'
+      | 'hybrid'
+      | 'stems_cpp'
+      | '6stem'
+      | 'drum_kit'
+      | 'dereverb'
+      | 'debleed';
+    mimoPasses?: number;
     audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }): Promise<any> {
     return separateStems(params, (p) => this.finalizeEditResult(p));
@@ -101,7 +113,7 @@ export class Service {
   }
 
   async getTimelineHistory(songId: string) {
-    return getTimelineHistory(this.hooks, songId);
+    return getTimelineHistory(songId);
   }
 }
 
