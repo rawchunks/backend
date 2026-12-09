@@ -1,9 +1,10 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { getSongById } from '../databases/songs.js';
 import { getSongByTitleSlug, isPublicInMode } from '../databases/market.js';
 import { RequestError } from '../databases/error.js';
-import { checkUserOrPair, readSong, readUser } from '../databases/guard.js';
+import { readSong } from '../databases/guard.js';
+import { ScribeTransientError } from './client.js';
 import { getEditorLyrics, getPublicLyrics, processSongLyrics } from './service.js';
 
 const syncBody = z.object({
@@ -37,23 +38,13 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
       }
 
       if (scope === 'editor') {
-        await readSong(request, song.id, { allowRole: 'viewer' });
+        await readSong(request, song.id, { allowRole: 'viewer', prefetchedSong: song });
         const result = await getEditorLyrics(song.id, language);
         return reply.send({ songId: song.id, ...result });
       }
 
       if (!isPublicInMode(song)) {
-        let isOwner = false;
-        try {
-          const userAddress = readUser(request);
-          await checkUserOrPair(userAddress, song.creator);
-          isOwner = true;
-        } catch {
-          isOwner = false;
-        }
-        if (!isOwner) {
-          await readSong(request, song.id, { allowRole: 'viewer' });
-        }
+        await readSong(request, song.id, { allowRole: 'viewer', prefetchedSong: song });
       }
 
       const result = await getPublicLyrics(song.id, language);
@@ -68,42 +59,76 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
   });
 
   /**
-   * POST /lyrics/:id (or /api/lyrics/:id)
+   * POST /lyrics/:id and POST /lyrics/:id/align (or /api/lyrics/:id[/align])
    * Creator-authenticated on-demand alignment (`mode: 'align'`) or transcription (`mode: 'extract'`).
    * Serialized under the same Valkey `lock:scribe:${songId}` as the background async queue so
    * Editor actions and background transcription never race or duplicate work.
    */
-  fastify.post<{ Params: { id: string } }>('/:id', { config: { rateLimit: { max: 40, timeWindow: '1 minute' } } }, async (request, reply) => {
-    try {
-      const { id } = request.params;
-      const { song } = await readSong(request, id, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
-        return reply.code(409).send({ error: 'Open an editable version before changing this song' });
-      }
+  const lyricsSyncRouteConfig = {
+    config: { rateLimit: { max: 40, timeWindow: '1 minute' } },
+    preHandler: [
+      async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+        try {
+          const { id } = request.params;
+          const { song } = await readSong(request, id, { allowRole: 'editor' });
+          if (song?.metadata_cid) {
+            return reply.code(409).send({ error: 'Open an editable version before changing this song' });
+          }
+          const parsed = syncBody.safeParse(request.body ?? {});
+          if (!parsed.success) {
+            return reply.code(400).send({ error: parsed.error.issues[0]?.message || 'Invalid lyrics sync request' });
+          }
+          (request as any).validatedScribe = { song, body: parsed.data };
+        } catch (err: any) {
+          if (err instanceof RequestError) {
+            return reply.code(err.statusCode).send({ error: err.message });
+          }
+          return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to validate lyrics request' });
+        }
+      },
+    ],
+  };
 
-      const body = syncBody.parse(request.body ?? {});
-      const mode = body.mode ?? (body.lyrics?.trim() ? 'align' : 'extract');
-      const result = await processSongLyrics(song.id, {
-        force: true,
-        mode,
-        lyrics: body.lyrics,
-        languageCode: body.vocalLanguage,
-      });
+  const handleLyricsSync = (defaultMode?: 'align') =>
+    async (request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply) => {
+      try {
+        const validated = (request as any).validatedScribe as { song: any; body: z.infer<typeof syncBody> } | undefined;
+        const song = validated?.song ?? (await readSong(request, request.params.id, { allowRole: 'editor' })).song;
+        const body = validated?.body ?? syncBody.parse(request.body ?? {});
+        const mode = body.mode ?? (defaultMode ?? (body.lyrics?.trim() ? 'align' : 'extract'));
+        const result = await processSongLyrics(song.id, {
+          force: true,
+          mode,
+          lyrics: body.lyrics,
+          languageCode: body.vocalLanguage,
+        });
 
-      if (!result) {
-        return reply.code(409).send({ error: 'No audio available for lyrics processing' });
-      }
+        if (!result) {
+          return reply.code(409).send({ error: 'No audio available for lyrics processing' });
+        }
 
-      return reply.send({ songId: song.id, ...result });
-    } catch (err: any) {
-      if (err instanceof z.ZodError) {
-        return reply.code(400).send({ error: err.message });
+        return reply.send({ songId: song.id, ...result });
+      } catch (err: any) {
+        if (err instanceof z.ZodError) {
+          return reply.code(400).send({ error: err.message });
+        }
+        if (err instanceof RequestError) {
+          return reply.code(err.statusCode).send({ error: err.message });
+        }
+        if (err instanceof ScribeTransientError) {
+          if (err.retryAfterSec !== undefined) {
+            reply.header('Retry-After', String(err.retryAfterSec));
+          }
+          return reply.code(err.statusCode).send({
+            error: 'Lyrics service is temporarily busy. Please retry shortly.',
+            transient: true,
+          });
+        }
+        request.log.error(err, '[ScribeRouter] Failed to process song lyrics');
+        return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to process lyrics' });
       }
-      if (err instanceof RequestError) {
-        return reply.code(err.statusCode).send({ error: err.message });
-      }
-      request.log.error(err, '[ScribeRouter] Failed to process song lyrics');
-      return reply.code(err?.statusCode || 500).send({ error: err?.message || 'Failed to process lyrics' });
-    }
-  });
+    };
+
+  fastify.post<{ Params: { id: string } }>('/:id', lyricsSyncRouteConfig, handleLyricsSync());
+  fastify.post<{ Params: { id: string } }>('/:id/align', lyricsSyncRouteConfig, handleLyricsSync('align'));
 };
