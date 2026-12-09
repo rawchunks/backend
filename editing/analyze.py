@@ -1,16 +1,24 @@
-"""Librosa 1.0.1 musical analysis worker supporting isolated ASGI HTTP and local stdio."""
+"""Musical analysis worker supporting clean-room ONNX models, isolated ASGI HTTP, and local stdio."""
 from __future__ import annotations
 
 import asyncio
 import base64
+from collections import Counter
+from functools import lru_cache
+import hashlib
 import hmac
 import json
 import math
 import os
+from pathlib import Path
 import sys
 import tempfile
 import traceback
+from typing import Any, Mapping, Sequence
+import wave
 import numpy as np
+from scipy.io import wavfile
+from scipy.signal import decimate, firwin, resample_poly
 import librosa
 
 
@@ -128,6 +136,321 @@ _install_numba_cache_guard()
 _SR_TARGET = 22050
 _N_FFT = 2048
 _HOP_LENGTH = 512
+
+DEFAULT_MODELS_DIR = "/app/models"
+SKEY_MODEL_FILENAME = "skey-clean.onnx"
+BEAT_MODEL_FILENAME = "beat-live.onnx"
+
+SKEY_SAMPLE_RATE = 22050
+SKEY_HOP = 2048
+SKEY_BINS_PER_OCTAVE = 36
+SKEY_CQT_OCTAVES = 6
+SKEY_CQT_BINS = SKEY_BINS_PER_OCTAVE * SKEY_CQT_OCTAVES
+SKEY_C1_HZ = 32.70319566257483
+SKEY_KEY_NAMES: tuple[str, ...] = (
+    "C major", "C# major", "D major", "Eb major", "E major", "F major",
+    "F# major", "G major", "Ab major", "A major", "Bb major", "B major",
+    "C minor", "C# minor", "D minor", "Eb minor", "E minor", "F minor",
+    "F# minor", "G minor", "Ab minor", "A minor", "Bb minor", "B minor",
+)
+
+BEAT_SAMPLE_RATE = 22050
+BEAT_N_FFT = 2048
+BEAT_HOP = 441
+BEAT_FPS = BEAT_SAMPLE_RATE / float(BEAT_HOP)
+BEAT_N_MELS = 128
+BEAT_MAX_CONTEXT_FRAMES = 1500
+BEAT_LABEL_SHIFT_FRAMES = 2
+BEAT_METERS: tuple[int, ...] = (2, 3, 4, 6)
+_TIME_SIGNATURE_BY_METER: dict[int, str] = {2: "2/4", 3: "3/4", 4: "4/4", 6: "6/8"}
+
+_CQT_OCTAVE_KERNEL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+_BEAT_MEL_FB_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+_MODEL_SESSION_CACHE: dict[tuple[str, str], tuple[tuple[int, int, tuple[Any, ...]], Any]] = {}
+
+
+def _format_time_signature(meter: int) -> str:
+    m = max(2, min(7, int(meter or 4)))
+    return _TIME_SIGNATURE_BY_METER.get(m, f"{m}/4")
+
+
+def _is_hex64(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value.lower())
+    )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _extract_sha256_entry(sha_doc: Mapping[str, Any], filename: str) -> str | None:
+    files_map = sha_doc.get("files")
+    if isinstance(files_map, Mapping) and filename in files_map:
+        entry = files_map[filename]
+    elif filename in sha_doc:
+        entry = sha_doc[filename]
+    else:
+        models_map = sha_doc.get("models")
+        if isinstance(models_map, Mapping) and filename in models_map:
+            entry = models_map[filename]
+        else:
+            entry = None
+    if isinstance(entry, Mapping):
+        cand = entry.get("sha256")
+        return cand.strip().lower() if isinstance(cand, str) else None
+    if isinstance(entry, str):
+        return entry.strip().lower()
+    return None
+
+
+def _resolve_models_dir(models_dir: Path | str | None = None) -> Path:
+    if models_dir is not None:
+        return Path(models_dir)
+    raw = (os.getenv("ANALYZE_MODELS_DIR") or DEFAULT_MODELS_DIR).strip()
+    return Path(raw or DEFAULT_MODELS_DIR)
+
+
+def _ort_num_threads() -> int:
+    raw = (os.getenv("ORT_NUM_THREADS") or "1").strip()
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ORT_NUM_THREADS value: {raw!r}") from exc
+    return max(1, parsed)
+
+
+def verify_model_sha256(
+    model_path: Path | str,
+    *,
+    expected_sha256: str | None = None,
+    env_var: str | None = None,
+) -> tuple[bool, str]:
+    """Verify ONNX artifact SHA-256 against configured env digest or sibling sha256.json (fail closed)."""
+    path = Path(model_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"ONNX model not found: {path}")
+
+    actual = _sha256_file(path)
+    configured = expected_sha256.strip().lower() if isinstance(expected_sha256, str) and expected_sha256.strip() else None
+    if configured is None and env_var:
+        raw_env = (os.getenv(env_var) or "").strip().lower()
+        if raw_env:
+            configured = raw_env
+
+    if configured is not None:
+        if not _is_hex64(configured):
+            raise ValueError(f"Invalid configured SHA-256 digest for {path.name}")
+        if not hmac.compare_digest(actual, configured):
+            raise ValueError(
+                f"SHA-256 mismatch for {path.name}: expected {configured[:12]}, got {actual[:12]}"
+            )
+        return True, actual
+
+    sidecar = path.parent / f"{path.stem}.sha256.json"
+    shared = path.parent / "sha256.json"
+    manifest_path = sidecar if sidecar.is_file() else (shared if shared.is_file() else None)
+    if manifest_path is None:
+        return False, actual
+
+    try:
+        parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Failed to parse SHA-256 manifest {manifest_path.name}: {exc}") from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"Invalid SHA-256 manifest {manifest_path.name}: expected JSON object")
+
+    expected = _extract_sha256_entry(parsed, path.name)
+    if not _is_hex64(expected):
+        raise ValueError(f"SHA-256 manifest {manifest_path.name} missing valid digest for {path.name}")
+    assert expected is not None
+    if not hmac.compare_digest(actual, expected):
+        raise ValueError(
+            f"SHA-256 mismatch for {path.name}: expected {expected[:12]}, got {actual[:12]}"
+        )
+    return True, actual
+
+
+def _manifest_stat_signature(model_path: Path, env_var: str | None) -> tuple[Any, ...]:
+    sidecar = model_path.parent / f"{model_path.stem}.sha256.json"
+    shared = model_path.parent / "sha256.json"
+    env_digest = (os.getenv(env_var) or "").strip().lower() if env_var else ""
+    sig: list[Any] = [env_digest, _ort_num_threads()]
+    for cand in (sidecar, shared):
+        if cand.is_file():
+            st = cand.stat()
+            sig.append((cand.name, st.st_mtime_ns, st.st_size))
+        else:
+            sig.append((cand.name, None, None))
+    return tuple(sig)
+
+
+def _create_ort_session(
+    model_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    env_var: str | None = None,
+) -> Any:
+    verify_model_sha256(model_path, expected_sha256=expected_sha256, env_var=env_var)
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = _ort_num_threads()
+    opts.inter_op_num_threads = 1
+    return ort.InferenceSession(
+        str(model_path),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+
+
+def reset_model_cache() -> None:
+    _MODEL_SESSION_CACHE.clear()
+
+
+def _get_model_session(
+    filename: str,
+    *,
+    models_dir: Path | str | None = None,
+    env_var: str | None = None,
+) -> Any | None:
+    base_dir = _resolve_models_dir(models_dir)
+    model_path = base_dir / filename
+    cache_key = (str(base_dir.resolve()) if base_dir.exists() else str(base_dir), filename)
+    if not model_path.is_file():
+        _MODEL_SESSION_CACHE.pop(cache_key, None)
+        return None
+    st = model_path.stat()
+    fingerprint = (st.st_mtime_ns, st.st_size, _manifest_stat_signature(model_path, env_var))
+    cached = _MODEL_SESSION_CACHE.get(cache_key)
+    if cached is not None and cached[0] == fingerprint:
+        return cached[1]
+    session = _create_ort_session(model_path, env_var=env_var)
+    _MODEL_SESSION_CACHE[cache_key] = (fingerprint, session)
+    return session
+
+
+def get_model_readiness(models_dir: Path | str | None = None) -> dict[str, bool]:
+    """Verify and report readiness of clean-room ONNX sessions from ANALYZE_MODELS_DIR."""
+    skey_sess = _get_model_session(SKEY_MODEL_FILENAME, models_dir=models_dir, env_var="SKEY_MODEL_SHA256")
+    beat_sess = _get_model_session(BEAT_MODEL_FILENAME, models_dir=models_dir, env_var="BEAT_MODEL_SHA256")
+    return {
+        "skey_clean": skey_sess is not None,
+        "beat_this_live": beat_sess is not None,
+    }
+
+
+@lru_cache(maxsize=64)
+def _get_polyphase_fir(max_rate: int) -> np.ndarray:
+    half_len = 64 * int(max_rate)
+    return firwin(2 * half_len + 1, 0.95 / float(max_rate), window=("kaiser", 12.0))
+
+
+def _resample_audio_polyphase(audio: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
+    src_i, dst_i = int(src_sr), int(dst_sr)
+    arr = np.ascontiguousarray(audio, dtype=np.float32)
+    if src_i == dst_i or arr.size == 0:
+        return arr
+    g = math.gcd(src_i, dst_i)
+    up, down = dst_i // g, src_i // g
+    max_rate = max(up, down)
+    if max_rate <= 256:
+        out = resample_poly(arr, up, down, window=_get_polyphase_fir(max_rate))
+    else:
+        out = resample_poly(arr, up, down, window=("kaiser", 12.0))
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _get_top_octave_cqt_basis(sr: int = SKEY_SAMPLE_RATE, n_fft: int = 2048) -> tuple[np.ndarray, np.ndarray]:
+    key = (int(sr), int(n_fft))
+    if key in _CQT_OCTAVE_KERNEL_CACHE:
+        return _CQT_OCTAVE_KERNEL_CACHE[key]
+    q = 1.0 / (2.0 ** (1.0 / float(SKEY_BINS_PER_OCTAVE)) - 1.0)
+    f_c6 = SKEY_C1_HZ * (2.0 ** (SKEY_CQT_OCTAVES - 1))
+    cos_rows = np.zeros((SKEY_BINS_PER_OCTAVE, n_fft), dtype=np.float32)
+    sin_rows = np.zeros((SKEY_BINS_PER_OCTAVE, n_fft), dtype=np.float32)
+    for b in range(SKEY_BINS_PER_OCTAVE):
+        fk = f_c6 * (2.0 ** (b / float(SKEY_BINS_PER_OCTAVE)))
+        nk = min(n_fft, max(16, int(math.ceil(q * float(sr) / fk))))
+        start = (n_fft - nk) // 2
+        n = np.arange(nk, dtype=np.float64) - 0.5 * (nk - 1)
+        win = np.hanning(nk)
+        win = win / max(float(np.sum(win)), 1e-8)
+        phase = 2.0 * np.pi * fk * n / float(sr)
+        cos_rows[b, start : start + nk] = (win * np.cos(phase)).astype(np.float32)
+        sin_rows[b, start : start + nk] = (-win * np.sin(phase)).astype(np.float32)
+    _CQT_OCTAVE_KERNEL_CACHE[key] = (cos_rows, sin_rows)
+    return cos_rows, sin_rows
+
+
+def compute_cqt216(mono: np.ndarray, sr: int = SKEY_SAMPLE_RATE) -> np.ndarray:
+    """Bit-exact 6-octave 216-bin Constant-Q Transform (`[216, T]`, C1..B6, 36 bins/octave)."""
+    arr = np.asarray(mono, dtype=np.float32).reshape(-1)
+    if sr != SKEY_SAMPLE_RATE:
+        arr = _resample_audio_polyphase(arr, sr, SKEY_SAMPLE_RATE)
+    n_fft = 2048
+    hop = SKEY_HOP
+    min_len = n_fft * (2 ** (SKEY_CQT_OCTAVES - 1))
+    if arr.size < min_len:
+        arr = np.pad(arr, (0, min_len - arr.size), mode="constant")
+    n_frames = max(1, (arr.size - n_fft) // hop + 1)
+    cos_b, sin_b = _get_top_octave_cqt_basis(SKEY_SAMPLE_RATE, n_fft)
+
+    cqt = np.zeros((SKEY_CQT_BINS, n_frames), dtype=np.float32)
+    cur = arr.astype(np.float64, copy=False)
+    cur_hop = hop
+    for oct_down in range(SKEY_CQT_OCTAVES):
+        oct_idx = (SKEY_CQT_OCTAVES - 1) - oct_down
+        need = (n_frames - 1) * cur_hop + n_fft
+        sig = np.pad(cur, (0, need - cur.size), mode="constant") if cur.size < need else cur
+        frames = np.lib.stride_tricks.sliding_window_view(sig, n_fft)[::cur_hop][:n_frames].astype(np.float32)
+        re = frames @ cos_b.T
+        im = frames @ sin_b.T
+        mag = np.sqrt(re * re + im * im + 1e-12)
+        cqt[oct_idx * SKEY_BINS_PER_OCTAVE : (oct_idx + 1) * SKEY_BINS_PER_OCTAVE, :] = mag.T
+        if oct_down < SKEY_CQT_OCTAVES - 1:
+            cur = decimate(cur, 2, ftype="fir", zero_phase=True)
+            cur_hop = max(1, cur_hop // 2)
+
+    out = np.log1p(100.0 * cqt)
+    rms = np.sqrt(np.mean(out * out, axis=0, keepdims=True)) + 1e-6
+    return np.ascontiguousarray(out / rms, dtype=np.float32)
+
+
+def compute_chroma36(mono: np.ndarray, sr: int = SKEY_SAMPLE_RATE) -> np.ndarray:
+    """36-bin high-resolution chroma folded cleanly from the 6-octave 216-bin CQT (`[36, T]`)."""
+    cqt216 = compute_cqt216(mono, sr)
+    chroma = cqt216.reshape(SKEY_CQT_OCTAVES, SKEY_BINS_PER_OCTAVE, -1).mean(axis=0)
+    chroma = chroma / (np.linalg.norm(chroma, axis=0, keepdims=True) + 1e-6)
+    return np.ascontiguousarray(chroma, dtype=np.float32)
+
+
+def predict_key_onnx(y: np.ndarray, sr: int, session: Any) -> tuple[str, float]:
+    """Run clean-room `skey-clean.onnx` inference and return `(keyScale, keyConfidence)`."""
+    inp = session.get_inputs()[0]
+    inp_shape = getattr(inp, "shape", None)
+    use_chroma36 = inp.name == "chroma36" or (
+        isinstance(inp_shape, (list, tuple)) and len(inp_shape) >= 2 and inp_shape[1] == SKEY_BINS_PER_OCTAVE
+    )
+    feat = compute_chroma36(y, sr) if use_chroma36 else compute_cqt216(y, sr)
+    raw = session.run(None, {inp.name: np.ascontiguousarray(feat[None, :, :], dtype=np.float32)})
+    logits = np.asarray(raw[0], dtype=np.float32).reshape(-1)
+    if logits.size != len(SKEY_KEY_NAMES) or not np.all(np.isfinite(logits)):
+        raise ValueError(f"Invalid skey-clean output shape {logits.shape}")
+    shifted = logits - float(np.max(logits))
+    exp_vals = np.exp(shifted)
+    probs = exp_vals / float(np.sum(exp_vals))
+    best_idx = int(np.argmax(probs))
+    return SKEY_KEY_NAMES[best_idx], round3(float(probs[best_idx]))
 
 
 def round3(val: float) -> float:
