@@ -2,11 +2,12 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeWave, readWave, sliceWave } from '../../editing/audio.js';
+import { decodePcm, encodeMp3FromPcm, resampleChannel, type Pcm } from '../../editing/codec.js';
 import { readAudio } from '../../storage/r2.js';
 import { sliceAudioWindow } from './clips/audio.js';
 import { createClient } from './gemini.js';
 import { CancelledError, isAbortError, withAbort } from './jobs.js';
-import { probeVideoStream, readAssetBuffer, round3, runProcess } from './media.js';
+import { probeVideoStream, readAssetBuffer, round3, runMedia } from './media.js';
 import { FPS, MAX_ASSETS, type Quality, type Review, type Shot } from './types.js';
 
 export const DECISION_MODEL = 'gemini-decision-1';
@@ -94,41 +95,221 @@ export function computeCrossCorrelationLag(
   };
 }
 
-async function extractBandpassPcm(inputPath: string, signal?: AbortSignal): Promise<Float32Array | null> {
-  try {
-    const { stdout } = await runProcess(
-      'ffmpeg',
-      [
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-i',
-        inputPath,
-        '-vn',
-        '-ac',
-        '1',
-        '-ar',
-        String(VOCAL_ENV_SR),
-        '-af',
-        'highpass=f=300,lowpass=f=3400',
-        '-f',
-        'f32le',
-        'pipe:1',
-      ],
-      20_000,
-      signal
-    );
-    if (stdout.length < VOCAL_ENV_HOP_SAMPLES * 4 * 8) return null;
-    const count = Math.floor(stdout.length / 4);
-    const arr = new Float32Array(count);
-    for (let i = 0; i < count; i++) {
-      arr[i] = stdout.readFloatLE(i * 4);
-    }
-    return arr;
-  } catch {
-    return null;
+function applyBiquad(samples: Float32Array, b0: number, b1: number, b2: number, a1: number, a2: number): void {
+  let z1 = 0;
+  let z2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const x = samples[i];
+    const y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    samples[i] = y;
   }
+}
+
+export function bandpassVocalPcm(pcm: Pcm): Float32Array | null {
+  const n = pcm.left.length;
+  if (n === 0 || !Number.isFinite(pcm.sampleRate) || pcm.sampleRate <= 0) return null;
+  const monoRaw = new Float32Array(n);
+  if (pcm.channels >= 2) {
+    for (let i = 0; i < n; i++) monoRaw[i] = 0.5 * (pcm.left[i] + pcm.right[i]);
+  } else {
+    monoRaw.set(pcm.left);
+  }
+  const mono =
+    pcm.sampleRate === VOCAL_ENV_SR ? monoRaw : resampleChannel(monoRaw, pcm.sampleRate, VOCAL_ENV_SR);
+  if (mono.length < VOCAL_ENV_HOP_SAMPLES * 8) return null;
+
+  // 2nd-order Butterworth 300 Hz high-pass
+  const wHp = (2 * Math.PI * 300) / VOCAL_ENV_SR;
+  const cHp = Math.cos(wHp);
+  const aHp = Math.sin(wHp) / (2 * Math.SQRT1_2);
+  const a0Hp = 1 + aHp;
+  applyBiquad(
+    mono,
+    (1 + cHp) / (2 * a0Hp),
+    -(1 + cHp) / a0Hp,
+    (1 + cHp) / (2 * a0Hp),
+    (-2 * cHp) / a0Hp,
+    (1 - aHp) / a0Hp
+  );
+
+  // 2nd-order Butterworth 3400 Hz low-pass
+  const wLp = (2 * Math.PI * 3400) / VOCAL_ENV_SR;
+  const cLp = Math.cos(wLp);
+  const aLp = Math.sin(wLp) / (2 * Math.SQRT1_2);
+  const a0Lp = 1 + aLp;
+  applyBiquad(
+    mono,
+    (1 - cLp) / (2 * a0Lp),
+    (1 - cLp) / a0Lp,
+    (1 - cLp) / (2 * a0Lp),
+    (-2 * cLp) / a0Lp,
+    (1 - aLp) / a0Lp
+  );
+
+  return mono;
+}
+
+interface Mp4Box {
+  type: string;
+  start: number;
+  end: number;
+}
+
+function scanMp4Boxes(buf: Buffer, start: number, end: number): Mp4Box[] {
+  const out: Mp4Box[] = [];
+  let pos = start;
+  while (pos + 8 <= end) {
+    const size32 = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    let boxSize = size32;
+    let hdr = 8;
+    if (size32 === 1) {
+      if (pos + 16 > end) break;
+      boxSize = Number(buf.readBigUInt64BE(pos + 8));
+      hdr = 16;
+    } else if (size32 === 0) {
+      boxSize = end - pos;
+    }
+    if (boxSize < hdr || pos + boxSize > end) break;
+    out.push({ type, start: pos + hdr, end: pos + boxSize });
+    pos += boxSize;
+  }
+  return out;
+}
+
+function findMp4Box(buf: Buffer, start: number, end: number, target: string): Mp4Box | null {
+  for (const b of scanMp4Boxes(buf, start, end)) {
+    if (b.type === target) return b;
+  }
+  return null;
+}
+
+/**
+ * Pure-TS ISO-BMFF audio track extractor (`mp4a` MP3 `0x6B`/`0x69` or raw PCM `sowt`/`twos`/`fl32`).
+ */
+export async function extractMp4AudioPcm(mp4: Buffer): Promise<Pcm | null> {
+  if (!Buffer.isBuffer(mp4) || mp4.length < 32) return null;
+  const moov = findMp4Box(mp4, 0, mp4.length, 'moov');
+  if (!moov) return null;
+
+  for (const trak of scanMp4Boxes(mp4, moov.start, moov.end)) {
+    if (trak.type !== 'trak') continue;
+    const mdia = findMp4Box(mp4, trak.start, trak.end, 'mdia');
+    if (!mdia) continue;
+    const hdlr = findMp4Box(mp4, mdia.start, mdia.end, 'hdlr');
+    if (!hdlr || hdlr.end - hdlr.start < 12) continue;
+    if (mp4.toString('ascii', hdlr.start + 8, hdlr.start + 12) !== 'soun') continue;
+
+    const minf = findMp4Box(mp4, mdia.start, mdia.end, 'minf');
+    if (!minf) continue;
+    const stbl = findMp4Box(mp4, minf.start, minf.end, 'stbl');
+    if (!stbl) continue;
+
+    const stsd = findMp4Box(mp4, stbl.start, stbl.end, 'stsd');
+    const stsz = findMp4Box(mp4, stbl.start, stbl.end, 'stsz');
+    const stsc = findMp4Box(mp4, stbl.start, stbl.end, 'stsc');
+    const stco = findMp4Box(mp4, stbl.start, stbl.end, 'stco');
+    const co64 = findMp4Box(mp4, stbl.start, stbl.end, 'co64');
+    if (!stsd || !stsz || !stsc || (!stco && !co64)) continue;
+
+    const entry = scanMp4Boxes(mp4, stsd.start + 8, stsd.end)[0];
+    if (!entry || entry.end - entry.start < 28) continue;
+    const channels = mp4.readUInt16BE(entry.start + 16) || 2;
+    const sampleSizeBits = mp4.readUInt16BE(entry.start + 18) || 16;
+    const sampleRate = (mp4.readUInt32BE(entry.start + 24) >>> 16) || 48000;
+
+    // Sample sizes
+    if (stsz.end - stsz.start < 12) continue;
+    const uniformSize = mp4.readUInt32BE(stsz.start + 4);
+    const sampleCount = mp4.readUInt32BE(stsz.start + 8);
+    if (sampleCount === 0) continue;
+    const sizes: number[] = new Array(sampleCount);
+    if (uniformSize > 0) {
+      sizes.fill(uniformSize);
+    } else {
+      if (stsz.start + 12 + sampleCount * 4 > stsz.end) continue;
+      for (let i = 0; i < sampleCount; i++) sizes[i] = mp4.readUInt32BE(stsz.start + 12 + i * 4);
+    }
+
+    // Chunk offsets
+    const chunkOffsets: number[] = [];
+    if (stco && stco.end - stco.start >= 8) {
+      const cnt = mp4.readUInt32BE(stco.start + 4);
+      for (let i = 0; i < cnt && stco.start + 8 + i * 4 + 4 <= stco.end; i++) {
+        chunkOffsets.push(mp4.readUInt32BE(stco.start + 8 + i * 4));
+      }
+    } else if (co64 && co64.end - co64.start >= 8) {
+      const cnt = mp4.readUInt32BE(co64.start + 4);
+      for (let i = 0; i < cnt && co64.start + 8 + i * 8 + 8 <= co64.end; i++) {
+        chunkOffsets.push(Number(mp4.readBigUInt64BE(co64.start + 8 + i * 8)));
+      }
+    }
+    if (chunkOffsets.length === 0) continue;
+
+    // stsc runs
+    if (stsc.end - stsc.start < 8) continue;
+    const stscCount = mp4.readUInt32BE(stsc.start + 4);
+    const runs: Array<{ firstChunk: number; spc: number }> = [];
+    for (let i = 0; i < stscCount && stsc.start + 8 + i * 12 + 12 <= stsc.end; i++) {
+      runs.push({
+        firstChunk: mp4.readUInt32BE(stsc.start + 8 + i * 12),
+        spc: mp4.readUInt32BE(stsc.start + 8 + i * 12 + 4),
+      });
+    }
+
+    const slices: Buffer[] = [];
+    let sIdx = 0;
+    for (let cIdx = 0; cIdx < chunkOffsets.length && sIdx < sampleCount; cIdx++) {
+      const chunkNum = cIdx + 1;
+      let spc = 1;
+      for (const r of runs) {
+        if (r.firstChunk <= chunkNum) spc = r.spc;
+        else break;
+      }
+      let off = chunkOffsets[cIdx];
+      for (let k = 0; k < spc && sIdx < sampleCount; k++) {
+        const sz = sizes[sIdx++];
+        if (off + sz <= mp4.length) {
+          slices.push(mp4.subarray(off, off + sz));
+        }
+        off += sz;
+      }
+    }
+    if (slices.length === 0) continue;
+    const payload = Buffer.concat(slices);
+
+    if (entry.type === 'mp4a' || entry.type === '.mp3') {
+      try {
+        return await decodePcm(payload);
+      } catch {
+        return null;
+      }
+    }
+    if (entry.type === 'sowt' || entry.type === 'twos' || entry.type === 'fl32') {
+      const bytesPerSample = entry.type === 'fl32' ? 4 : Math.max(1, sampleSizeBits / 8);
+      const frameBytes = channels * bytesPerSample;
+      const frames = Math.floor(payload.length / frameBytes);
+      if (frames <= 0) return null;
+      const left = new Float32Array(frames);
+      const right = new Float32Array(frames);
+      for (let i = 0; i < frames; i++) {
+        for (let ch = 0; ch < Math.min(2, channels); ch++) {
+          const off = i * frameBytes + ch * bytesPerSample;
+          let v = 0;
+          if (entry.type === 'fl32') v = payload.readFloatBE(off);
+          else if (entry.type === 'sowt') v = payload.readInt16LE(off) / 32768;
+          else v = payload.readInt16BE(off) / 32768;
+          if (ch === 0) left[i] = v;
+          else right[i] = v;
+        }
+        if (channels === 1) right[i] = left[i];
+      }
+      return { left, right, channels, sampleRate };
+    }
+  }
+  return null;
 }
 
 /**
@@ -153,14 +334,11 @@ export async function alignVocalEnvelope(opts: {
   if (!opts.masterWavBuffer && !opts.songAudioUrl) {
     return { alignedTrimSec: round3(baseTrim), syncOffsetMs: 0, correlation: 0 };
   }
+  if (opts.signal?.aborted) {
+    return { alignedTrimSec: round3(baseTrim), syncOffsetMs: 0, correlation: 0 };
+  }
 
-  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-vsync-'));
-  const mp4Path = opts.mp4Path ?? join(dir, 'clip.mp4');
-  const wavPath = join(dir, 'song.wav');
   try {
-    if (!opts.mp4Path) {
-      await writeFile(mp4Path, opts.mp4Buffer);
-    }
     const wav = opts.masterWavBuffer
       ? opts.masterWavBuffer
       : await decodeWave((await readAudio(opts.songAudioUrl!)).buffer);
@@ -173,12 +351,13 @@ export async function alignVocalEnvelope(opts: {
       return { alignedTrimSec: round3(baseTrim), syncOffsetMs: 0, correlation: 0 };
     }
     const sliced = sliceWave(wav, { start: actualStart, end: sliceEnd });
-    await writeFile(wavPath, sliced);
 
-    const [candPcm, refRawPcm] = await Promise.all([
-      extractBandpassPcm(mp4Path, opts.signal),
-      extractBandpassPcm(wavPath, opts.signal),
+    const [candRawPcm, refDecodedPcm] = await Promise.all([
+      extractMp4AudioPcm(opts.mp4Buffer),
+      decodePcm(sliced).catch(() => null),
     ]);
+    const candPcm = candRawPcm ? bandpassVocalPcm(candRawPcm) : null;
+    const refRawPcm = refDecodedPcm ? bandpassVocalPcm(refDecodedPcm) : null;
     if (!candPcm || !refRawPcm) {
       return { alignedTrimSec: round3(baseTrim), syncOffsetMs: 0, correlation: 0 };
     }
@@ -199,8 +378,6 @@ export async function alignVocalEnvelope(opts: {
     };
   } catch {
     return { alignedTrimSec: round3(baseTrim), syncOffsetMs: 0, correlation: 0 };
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -309,8 +486,8 @@ interface Probe {
 }
 
 /**
- * Single-pass FFmpeg media probe: decodes `filePath` ONCE for motion, luma, Producer thumbs,
- * and optional Gate-B inspection stills + proxy MP4.
+ * Single-pass zero-GPL media probe: decodes `filePath` ONCE via Cisco `libopenh264` for motion,
+ * luma, Producer thumbs, and optional Gate-B inspection stills + proxy MP4.
  */
 async function probeClipSinglePass(
   filePath: string,
@@ -319,7 +496,7 @@ async function probeClipSinglePass(
 ): Promise<Probe> {
   const probe = await probeVideoStream(filePath, opts.signal);
   const dur = probe.durationSec;
-  const clampTs = (t: number) => Math.max(0, Math.min(Math.max(0, dur - 0.08), t)).toFixed(3);
+  const clampTs = (t: number) => round3(Math.max(0, Math.min(Math.max(0, dur - 0.08), t)));
 
   const grayPath = join(dir, 'gray.raw');
   const startThumbPath = join(dir, 'thumb_start.jpg');
@@ -335,69 +512,48 @@ async function probeClipSinglePass(
         ]
       : [];
 
-  const splitLabels = ['[vg]', '[vts]', '[vtm]'];
-  for (let i = 0; i < stillSpecs.length; i++) splitLabels.push(`[vs${i}]`);
-  if (needProxy) splitLabels.push('[vlow]');
-
   const tStart = clampTs(Math.min(0.25, dur * 0.15));
   const tMid = clampTs(Math.max(Math.min(0.25, dur * 0.15) + 0.05, dur * 0.5));
 
-  const filterParts = [
-    `[0:v]split=${splitLabels.length}${splitLabels.join('')}`,
-    `[vg]fps=${PROBE_FPS},scale=${PROBE_W}:${PROBE_H},format=gray[og]`,
-    `[vts]select='gte(t\\,${tStart})',scale=320:180:force_original_aspect_ratio=decrease[ots]`,
-    `[vtm]select='gte(t\\,${tMid})',scale=320:180:force_original_aspect_ratio=decrease[otm]`,
-  ];
-  stillSpecs.forEach((st, i) => {
-    filterParts.push(`[vs${i}]select='gte(t\\,${st.ts})',scale='min(960,iw)':-2[os${i}]`);
-  });
+  const spec: Record<string, unknown> = {
+    gray: {
+      outPath: grayPath,
+      width: PROBE_W,
+      height: PROBE_H,
+      fps: PROBE_FPS,
+    },
+    startThumb: {
+      outPath: startThumbPath,
+      atSec: tStart,
+      maxWidth: 320,
+      maxHeight: 180,
+      quality: 78,
+    },
+    midThumb: {
+      outPath: midThumbPath,
+      atSec: tMid,
+      maxWidth: 320,
+      maxHeight: 180,
+      quality: 78,
+    },
+    stills: stillSpecs.map((st) => ({
+      outPath: st.path,
+      atSec: st.ts,
+      maxWidth: 960,
+      quality: 92,
+    })),
+  };
   if (needProxy) {
-    filterParts.push('[vlow]fps=12,scale=640:360:force_original_aspect_ratio=decrease[olow]');
+    spec.proxy = {
+      outPath: lowPath,
+      maxWidth: 640,
+      maxHeight: 360,
+      fps: 12,
+      bitrateKbps: 650,
+    };
   }
 
-  const ffArgs = [
-    '-nostdin',
-    '-hide_banner',
-    '-loglevel',
-    'error',
-    '-y',
-    '-i',
-    filePath,
-    '-filter_complex',
-    filterParts.join(';'),
-    '-map',
-    '[og]',
-    '-an',
-    '-f',
-    'rawvideo',
-    grayPath,
-    '-map',
-    '[ots]',
-    '-fps_mode',
-    'vfr',
-    '-frames:v',
-    '1',
-    '-q:v',
-    '7',
-    startThumbPath,
-    '-map',
-    '[otm]',
-    '-fps_mode',
-    'vfr',
-    '-frames:v',
-    '1',
-    '-q:v',
-    '7',
-    midThumbPath,
-  ];
-  stillSpecs.forEach((st, i) => {
-    ffArgs.push('-map', `[os${i}]`, '-fps_mode', 'vfr', '-frames:v', '1', '-q:v', '2', st.path);
-  });
-  if (needProxy) {
-    ffArgs.push('-map', '[olow]', '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '25', '-an', lowPath);
-  }
-
-  await runProcess('ffmpeg', ffArgs, 35_000, opts.signal);
+  await runMedia(['probe-clip', filePath, '--spec', JSON.stringify(spec)], 35_000, opts.signal);
 
   const [rawGray, startThumbBuf, midThumbBuf, lowBuf, stillBufs] = await Promise.all([
     readFile(grayPath).catch(() => Buffer.alloc(0)),
@@ -449,7 +605,7 @@ export async function extractInspectionStills(
   }
 }
 
-async function extractSongAudioSlice(opts: {
+export async function extractSongAudioSlice(opts: {
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   startSec: number;
@@ -457,42 +613,26 @@ async function extractSongAudioSlice(opts: {
   signal?: AbortSignal;
 }): Promise<Buffer | null> {
   if (!opts.masterWavBuffer && !opts.songAudioUrl) return null;
+  if (opts.signal?.aborted) return null;
   try {
     const wav = opts.masterWavBuffer
       ? opts.masterWavBuffer
       : await decodeWave((await readAudio(opts.songAudioUrl!)).buffer);
     const clipped = sliceAudioWindow(wav, opts.startSec, opts.endSec);
     if (!clipped) return null;
-    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-aslice-'));
-    const inPath = join(dir, 'slice.wav');
-    const outPath = join(dir, 'slice.mp3');
-    try {
-      await writeFile(inPath, clipped);
-      await runProcess(
-        'ffmpeg',
-        [
-          '-nostdin',
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-y',
-          '-i',
-          inPath,
-          '-ac',
-          '1',
-          '-ar',
-          '24000',
-          '-b:a',
-          '64k',
-          outPath,
-        ],
-        20_000,
-        opts.signal
-      );
-      return await readFile(outPath);
-    } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    const pcm = await decodePcm(clipped);
+    const len = pcm.left.length;
+    if (len === 0) return null;
+    const mono = new Float32Array(len);
+    if (pcm.channels >= 2) {
+      for (let i = 0; i < len; i++) mono[i] = 0.5 * (pcm.left[i] + pcm.right[i]);
+    } else {
+      mono.set(pcm.left);
     }
+    return await encodeMp3FromPcm(
+      { left: mono, right: mono, channels: 1, sampleRate: pcm.sampleRate },
+      { sampleRate: 32000, kbps: 64 }
+    );
   } catch {
     return null;
   }
@@ -510,7 +650,7 @@ export interface Gate {
 }
 
 /**
- * Fast synchronous Gate A (<250ms, $0, single MP4 write + single combined FFmpeg pass).
+ * Fast synchronous Gate A (<250ms, $0, single MP4 write + single combined media probe pass).
  */
 export async function evaluateGateA(opts: {
   mp4Buffer: Buffer;

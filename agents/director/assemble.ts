@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache } from '../../databases/cache.js';
 import { getSongById, updateSong } from '../../databases/songs.js';
+import { transcodeAudioToMp3 } from '../../editing/codec.js';
 import { deleteFromR2, parseR2Url } from '../../storage/bucket.js';
 import { readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
 import { CancelledError } from './jobs.js';
@@ -13,8 +14,8 @@ import {
   downloadClipToDisk,
   probeVideoStream,
   round3,
+  runMedia,
   runPool,
-  runProcess,
 } from './media.js';
 import {
   FPS,
@@ -40,47 +41,33 @@ const RES_MAX_VIDEO_KBPS: Record<Resolution, number> = {
   '4k': 14000,
 };
 
+export interface VideoProfile {
+  width: number;
+  height: number;
+  fps: number;
+  targetBitrateKbps: number;
+  maxBitrateKbps: number;
+  gopFrames: number;
+}
+
 /**
  * Canonical H.264 stream profile shared by every normalized clip and every xfade run.
- * Dynamic VBV maxrate guarantees the assembled master ALWAYS stays cleanly <= 220 MB.
+ * Dynamic bitrate budget guarantees the assembled master ALWAYS stays cleanly <= 220 MB.
  */
-export function buildUniformH264Args(resolution: Resolution, totalDurationSec: number): string[] {
+export function buildVideoProfile(resolution: Resolution, totalDurationSec: number): VideoProfile {
   const safeDur = Math.max(20, totalDurationSec);
   const budgetKbps = Math.max(1200, Math.floor((220 * 8 * 1024) / safeDur) - 224);
-  const maxKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 4800, budgetKbps);
-  const bufKbps = maxKbps * 2;
-  return [
-    '-c:v',
-    'libx264',
-    '-profile:v',
-    'high',
-    '-level',
-    '4.1',
-    '-preset',
-    'veryfast',
-    '-crf',
-    '21',
-    '-maxrate',
-    `${maxKbps}k`,
-    '-bufsize',
-    `${bufKbps}k`,
-    '-g',
-    String(FPS * 2),
-    '-keyint_min',
-    String(FPS * 2),
-    '-sc_threshold',
-    '0',
-    '-x264-params',
-    'repeat-headers=1',
-    '-pix_fmt',
-    'yuv420p',
-    '-r',
-    String(FPS),
-    '-video_track_timescale',
-    '24000',
-    '-threads',
-    '2',
-  ];
+  const maxBitrateKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 4800, budgetKbps);
+  const targetBitrateKbps = Math.max(900, Math.round(maxBitrateKbps * 0.85));
+  const { width, height } = dimensionsForResolution(resolution);
+  return {
+    width,
+    height,
+    fps: FPS,
+    targetBitrateKbps,
+    maxBitrateKbps,
+    gopFrames: FPS * 2,
+  };
 }
 
 function dimensionsForResolution(resolution: Resolution): { width: number; height: number } {
@@ -132,72 +119,56 @@ function xfadeSpec(
 }
 
 /**
- * Build deterministic beat-locked filters: Zoom Punch, Energy Ramp, WCAG-safe Beat Pulse/Strobe, and EDL Grade.
+ * Compute deterministic WCAG-safe beat hit timestamps (in local segment seconds) for pulse/strobe accents.
  */
-function buildEffectFilters(opts: {
+function computeAccentHitsSec(opts: {
   shot: Shot;
-  transition: Transition;
   accent: Accent;
-  grade?: Grade;
   targetDurationSec: number;
-  width: number;
-  height: number;
   hits: Hit[];
   segments: number[];
-}): string[] {
-  const { shot, transition, accent, grade, targetDurationSec, width, height, hits, segments } = opts;
-  const filters: string[] = [];
+}): number[] {
+  const { shot, accent, targetDurationSec, hits, segments } = opts;
+  if (accent !== 'pulse' && accent !== 'strobe') return [];
 
-  if (transition === 'punch') {
-    filters.push(
-      `zoompan=z='if(lt(on,6),1.08-0.08*on/6,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${width}x${height}:fps=${FPS}`
-    );
-  }
-
-  if (accent === 'ramp') {
-    const dur = Math.max(0.5, targetDurationSec).toFixed(3);
-    filters.push(`eq=contrast='1+0.12*(t/${dur})':saturation='1+0.18*(t/${dur})':eval=frame`);
-  } else if (accent === 'pulse' || accent === 'strobe') {
-    const localHits: number[] = [];
-    for (const segT of segments) {
-      if (segT > shot.startSec + 0.15 && segT < shot.endSec - 0.15) {
-        localHits.push(segT - shot.startSec);
-      }
-    }
-    const strongest = hits
-      .filter((h) => h.t > shot.startSec + 0.2 && h.t < shot.endSec - 0.2 && h.strength >= 0.62)
-      .sort((a, b) => b.strength - a.strength)
-      .slice(0, Math.max(1, Math.floor(targetDurationSec * 1.5)));
-    for (const h of strongest) localHits.push(h.t - shot.startSec);
-
-    localHits.sort((a, b) => a - b);
-    const spaced: number[] = [];
-    for (const t of localHits) {
-      if (spaced.length === 0 || t - spaced[spaced.length - 1] >= 0.4) {
-        spaced.push(round3(t));
-      }
-    }
-
-    if (spaced.length > 0) {
-      const amp = accent === 'strobe' ? 0.14 : 0.08;
-      const terms = spaced.slice(0, 6).map((t0) => `between(t,${t0},${(t0 + 0.083).toFixed(3)})*${amp}`);
-      filters.push(`eq=brightness='${terms.join('+')}':eval=frame`);
+  const localHits: number[] = [];
+  for (const segT of segments) {
+    if (segT > shot.startSec + 0.15 && segT < shot.endSec - 0.15) {
+      localHits.push(segT - shot.startSec);
     }
   }
+  const strongest = hits
+    .filter((h) => h.t > shot.startSec + 0.2 && h.t < shot.endSec - 0.2 && h.strength >= 0.62)
+    .sort((a, b) => b.strength - a.strength)
+    .slice(0, Math.max(1, Math.floor(targetDurationSec * 1.5)));
+  for (const h of strongest) localHits.push(h.t - shot.startSec);
 
-  if (grade) {
-    const b = Math.max(-0.12, Math.min(0.12, grade.brightness));
-    const c = Math.max(0.88, Math.min(1.15, grade.contrast));
-    const s = Math.max(0.85, Math.min(1.2, grade.saturation));
-    if (Math.abs(b) >= 0.005 || Math.abs(c - 1) >= 0.01 || Math.abs(s - 1) >= 0.01) {
-      filters.push(`eq=brightness=${b.toFixed(3)}:contrast=${c.toFixed(3)}:saturation=${s.toFixed(3)}`);
+  localHits.sort((a, b) => a - b);
+  const spaced: number[] = [];
+  for (const t of localHits) {
+    if (spaced.length === 0 || t - spaced[spaced.length - 1] >= 0.4) {
+      spaced.push(round3(t));
     }
   }
-
-  return filters;
+  return spaced.slice(0, 6);
 }
 
-async function downloadMasterAudio(
+function clampGrade(grade?: Grade): Grade | undefined {
+  if (!grade) return undefined;
+  const brightness = Math.max(-0.12, Math.min(0.12, grade.brightness));
+  const contrast = Math.max(0.88, Math.min(1.15, grade.contrast));
+  const saturation = Math.max(0.85, Math.min(1.2, grade.saturation));
+  if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
+    return undefined;
+  }
+  return { brightness: round3(brightness), contrast: round3(contrast), saturation: round3(saturation) };
+}
+
+/**
+ * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
+ * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
+ */
+async function downloadMasterAudioMp3(
   songAudioUrl: string,
   dir: string,
   signal?: AbortSignal
@@ -205,11 +176,12 @@ async function downloadMasterAudio(
   if (!songAudioUrl) return null;
   if (signal?.aborted) throw new CancelledError();
   try {
-    const { buffer, contentType } = await readAudio(songAudioUrl);
+    const { buffer } = await readAudio(songAudioUrl);
     if (!buffer.length) return null;
-    const ext = contentType.includes('mpeg') || contentType.includes('mp3') ? 'mp3' : 'wav';
-    const audioPath = join(dir, `master.${ext}`);
-    await writeFile(audioPath, buffer);
+    if (signal?.aborted) throw new CancelledError();
+    const mp3 = await transcodeAudioToMp3(buffer, { sampleRate: 48000, kbps: 192 });
+    const audioPath = join(dir, 'master.mp3');
+    await writeFile(audioPath, mp3);
     return audioPath;
   } catch {
     return null;
@@ -223,122 +195,46 @@ interface Segment {
 }
 
 /**
- * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic.
+ * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic via our pure-Rust `media` CLI.
+ * Uses lossless H.264 bitstream-copy concat when no crossfade is present, or streaming YUV420p xfade + MP3-in-MP4 mux.
  */
 async function joinSegments(opts: {
   segments: Segment[];
   outPath: string;
-  dir: string;
-  h264Args: string[];
-  audioPath?: string | null;
-  isFinal: boolean;
+  profile: VideoProfile;
+  audioMp3Path?: string | null;
   signal?: AbortSignal;
 }): Promise<Segment> {
-  const { segments, outPath, dir, h264Args, audioPath, isFinal, signal } = opts;
+  const { segments, outPath, profile, audioMp3Path, signal } = opts;
   if (segments.length === 0) {
     throw new Error('Cannot join empty segment list');
   }
 
-  const hasXfade = segments.slice(1).some((seg) => seg.inTx !== null);
-  const copyVideoArgs = ['-c:v', 'copy', ...(isFinal ? ['-movflags', '+faststart'] : [])];
-  const encodeVideoArgs = [...h264Args, ...(isFinal ? ['-movflags', '+faststart'] : [])];
-  const audioMuxArgs = (audioIdx: number) =>
-    audioPath
-      ? ['-map', `${audioIdx}:a:0`, '-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2', '-shortest']
-      : ['-an'];
+  const spec = {
+    segments: segments.map((seg, i) => ({
+      path: seg.path,
+      frames: seg.frames,
+      transition: i > 0 && seg.inTx ? seg.inTx.name : null,
+      transitionFrames: i > 0 && seg.inTx ? seg.inTx.frames : 0,
+    })),
+    outputPath: outPath,
+    width: profile.width,
+    height: profile.height,
+    fps: profile.fps,
+    targetBitrateKbps: profile.targetBitrateKbps,
+    maxBitrateKbps: profile.maxBitrateKbps,
+    gopFrames: profile.gopFrames,
+    audioMp3Path: audioMp3Path ?? null,
+  };
 
-  if (segments.length === 1 || !hasXfade) {
-    let listPath: string | null = null;
-    let inputs: string[];
-    if (segments.length === 1) {
-      inputs = ['-i', segments[0].path, ...(audioPath ? ['-i', audioPath] : [])];
-    } else {
-      listPath = join(dir, `concat_${randomUUID().slice(0, 6)}.txt`);
-      const lines = segments.map((s) => `file '${s.path.split("'").join("'\\''")}'`).join('\n');
-      await writeFile(listPath, lines, 'utf8');
-      inputs = ['-f', 'concat', '-safe', '0', '-i', listPath, ...(audioPath ? ['-i', audioPath] : [])];
-    }
-    try {
-      await runProcess(
-        'ffmpeg',
-        [
-          '-nostdin',
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-y',
-          ...inputs,
-          '-map',
-          '0:v:0',
-          ...audioMuxArgs(1),
-          ...copyVideoArgs,
-          outPath,
-        ],
-        300_000,
-        signal
-      );
-    } finally {
-      if (listPath) await rm(listPath, { force: true }).catch(() => {});
-    }
-    const totalFrames = segments.reduce((sum, s) => sum + s.frames, 0);
-    return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
-  }
+  const { stdout } = await runMedia(['join', '--spec', JSON.stringify(spec)], 300_000, signal);
+  const parsed = JSON.parse(stdout.toString('utf8')) as { frames?: number };
+  const totalFrames =
+    typeof parsed.frames === 'number' && parsed.frames > 0
+      ? parsed.frames
+      : segments.reduce((sum, s) => sum + s.frames, 0);
 
-  const inputs: string[] = [];
-  const chains: string[] = [];
-  for (let i = 0; i < segments.length; i++) {
-    inputs.push('-i', segments[i].path);
-    chains.push(`[${i}:v]settb=AVTB,fps=${FPS},format=yuv420p[v${i}]`);
-  }
-  const audioIdx = segments.length;
-  if (audioPath) {
-    inputs.push('-i', audioPath);
-  }
-
-  let curLabel = 'v0';
-  let curFrames = segments[0].frames;
-
-  for (let i = 1; i < segments.length; i++) {
-    const seg = segments[i];
-    const nextLabel = i === segments.length - 1 ? 'vout' : `vx${i}`;
-    if (seg.inTx) {
-      const safeFrames = Math.max(2, Math.min(seg.inTx.frames, Math.floor(curFrames * 0.25), Math.floor(seg.frames * 0.25)));
-      const offsetFrames = Math.max(1, curFrames - safeFrames);
-      const durSec = safeFrames / FPS;
-      const offsetSec = offsetFrames / FPS;
-      chains.push(
-        `[${curLabel}][v${i}]xfade=transition=${seg.inTx.name}:duration=${durSec.toFixed(6)}:offset=${offsetSec.toFixed(6)},settb=AVTB,fps=${FPS},format=yuv420p[${nextLabel}]`
-      );
-      curFrames = offsetFrames + seg.frames;
-    } else {
-      chains.push(`[${curLabel}][v${i}]concat=n=2:v=1:a=0,settb=AVTB,fps=${FPS},format=yuv420p[${nextLabel}]`);
-      curFrames += seg.frames;
-    }
-    curLabel = nextLabel;
-  }
-
-  await runProcess(
-    'ffmpeg',
-    [
-      '-nostdin',
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-y',
-      ...inputs,
-      '-filter_complex',
-      chains.join(';'),
-      '-map',
-      `[${curLabel}]`,
-      ...audioMuxArgs(audioIdx),
-      ...encodeVideoArgs,
-      outPath,
-    ],
-    300_000,
-    signal
-  );
-
-  return { path: outPath, frames: curFrames, inTx: segments[0].inTx };
+  return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
 }
 
 export interface Options {
@@ -351,7 +247,7 @@ export interface Options {
 }
 
 /**
- * EDL-Driven Beat-Locked FFmpeg Master Assembler.
+ * EDL-Driven Beat-Locked Master Assembler (Cisco OpenH264 + MP3-in-MP4).
  */
 export async function assemblePreview(
   wip: Wip,
@@ -385,12 +281,12 @@ export async function assemblePreview(
   });
 
   const targetResolution: Resolution = opts.outputResolution ?? wip.quality;
-  const { width, height } = dimensionsForResolution(targetResolution);
-  const h264Args = buildUniformH264Args(targetResolution, totalDurationSec);
+  const profile = buildVideoProfile(targetResolution, totalDurationSec);
+  const { width, height } = profile;
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-asm-'));
 
   try {
-    const audioPromise = songAudioUrl ? downloadMasterAudio(songAudioUrl, dir, signal) : Promise.resolve(null);
+    const audioPromise = songAudioUrl ? downloadMasterAudioMp3(songAudioUrl, dir, signal) : Promise.resolve(null);
     const segments: Segment[] = new Array(allPlanShots.length);
     let normalizedCount = 0;
 
@@ -446,56 +342,34 @@ export async function assemblePreview(
                   });
             shot.trimInSec = round3(trimIn);
 
-            const availableOutSec = Math.max(0, clipDurationSec - trimIn) / effectiveSpeed;
-            const padNeeded = Math.max(0, neededDurSec - availableOutSec + 0.15);
+            const grade = clampGrade(cut?.grade);
+            const accentHitsSec = computeAccentHitsSec({
+              shot,
+              accent: effectiveAccent,
+              targetDurationSec: neededDurSec,
+              hits: score.hits,
+              segments: score.segments ?? [],
+            });
 
-            const vfParts = [
-              `scale=${width}:${height}:force_original_aspect_ratio=increase`,
-              `crop=${width}:${height}`,
-              'setsar=1',
-              ...(Math.abs(effectiveSpeed - 1.0) >= 0.005 ? [`setpts=PTS/${effectiveSpeed.toFixed(4)}`] : []),
-              `fps=${FPS}`,
-              ...(padNeeded > 0.04 ? [`tpad=stop_mode=clone:stop_duration=${padNeeded.toFixed(3)}`] : []),
-              'setpts=PTS-STARTPTS',
-              ...buildEffectFilters({
-                shot,
-                transition: effectiveTx,
-                accent: effectiveAccent,
-                grade: cut?.grade,
-                targetDurationSec: neededDurSec,
-                width,
-                height,
-                hits: score.hits,
-                segments: score.segments ?? [],
-              }),
-              'format=yuv420p',
-              'settb=AVTB',
-              'setpts=PTS-STARTPTS',
-            ];
+            const spec = {
+              inputPath: rawPath,
+              outputPath: segPath,
+              trimInSec: round3(trimIn),
+              width,
+              height,
+              fps: profile.fps,
+              frames: neededFrames,
+              speedFactor: effectiveSpeed,
+              targetBitrateKbps: profile.targetBitrateKbps,
+              maxBitrateKbps: profile.maxBitrateKbps,
+              gopFrames: profile.gopFrames,
+              punch: effectiveTx === 'punch',
+              accent: effectiveAccent,
+              accentHitsSec,
+              grade: grade ?? null,
+            };
 
-            await runProcess(
-              'ffmpeg',
-              [
-                '-nostdin',
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-y',
-                '-ss',
-                trimIn.toFixed(3),
-                '-i',
-                rawPath,
-                '-an',
-                '-vf',
-                vfParts.join(','),
-                '-frames:v',
-                String(neededFrames),
-                ...h264Args,
-                segPath,
-              ],
-              120_000,
-              signal
-            );
+            await runMedia(['normalize-segment', '--spec', JSON.stringify(spec)], 120_000, signal);
           } finally {
             await rm(rawPath, { force: true }).catch(() => {});
           }
@@ -503,63 +377,33 @@ export async function assemblePreview(
           const stillPath = join(dir, `still_${i}.jpg`);
           await downloadClipToDisk(shot.startFrame.url, shot.startFrame.key, stillPath, signal);
           try {
-            const vf = [
-              `scale=${width}:${height}:force_original_aspect_ratio=increase`,
-              `crop=${width}:${height}`,
-              'setsar=1',
-              `fps=${FPS}`,
-              'format=yuv420p',
-              'settb=AVTB',
-              'setpts=PTS-STARTPTS',
-            ].join(',');
-            await runProcess(
-              'ffmpeg',
-              [
-                '-nostdin',
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-y',
-                '-loop',
-                '1',
-                '-i',
-                stillPath,
-                '-an',
-                '-vf',
-                vf,
-                '-frames:v',
-                String(neededFrames),
-                ...h264Args,
-                segPath,
-              ],
-              60_000,
-              signal
-            );
+            const spec = {
+              inputPath: stillPath,
+              outputPath: segPath,
+              width,
+              height,
+              fps: profile.fps,
+              frames: neededFrames,
+              targetBitrateKbps: profile.targetBitrateKbps,
+              maxBitrateKbps: profile.maxBitrateKbps,
+              gopFrames: profile.gopFrames,
+            };
+            await runMedia(['still-to-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
           } finally {
             await rm(stillPath, { force: true }).catch(() => {});
           }
         } else {
-          await runProcess(
-            'ffmpeg',
-            [
-              '-nostdin',
-              '-hide_banner',
-              '-loglevel',
-              'error',
-              '-y',
-              '-f',
-              'lavfi',
-              '-i',
-              `color=c=black:s=${width}x${height}:r=${FPS}`,
-              '-an',
-              '-frames:v',
-              String(neededFrames),
-              ...h264Args,
-              segPath,
-            ],
-            60_000,
-            signal
-          );
+          const spec = {
+            outputPath: segPath,
+            width,
+            height,
+            fps: profile.fps,
+            frames: neededFrames,
+            targetBitrateKbps: profile.targetBitrateKbps,
+            maxBitrateKbps: profile.maxBitrateKbps,
+            gopFrames: profile.gopFrames,
+          };
+          await runMedia(['black-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
         }
 
         segments[i] = { path: segPath, frames: neededFrames, inTx: incomingTxList[i] };
@@ -600,10 +444,8 @@ export async function assemblePreview(
           const joined = await joinSegments({
             segments: group,
             outPath: chunkPath,
-            dir,
-            h264Args,
-            audioPath: null,
-            isFinal: false,
+            profile,
+            audioMp3Path: null,
             signal,
           });
           next.push(joined);
@@ -630,10 +472,8 @@ export async function assemblePreview(
     await joinSegments({
       segments: finalSegments,
       outPath,
-      dir,
-      h264Args,
-      audioPath: masterAudioPath,
-      isFinal: true,
+      profile,
+      audioMp3Path: masterAudioPath,
       signal,
     });
 

@@ -10,8 +10,8 @@ import {
   downloadClipToDisk,
   probeVideoStream,
   round3,
+  runMedia,
   runPool,
-  runProcess,
 } from './media.js';
 import { allShots } from './state.js';
 import {
@@ -375,52 +375,31 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
           let midJpeg: Buffer | undefined;
 
           try {
-            const fc = needVisual
-              ? `[0:v]split=3[vg][vs][vm];[vg]select='gte(t\\,${tMid.toFixed(3)})',scale=64:36,format=gray[og];[vs]select='gte(t\\,${tStart.toFixed(3)})',scale=320:180:force_original_aspect_ratio=decrease[os];[vm]select='gte(t\\,${tMid.toFixed(3)})',scale=320:180:force_original_aspect_ratio=decrease[om]`
-              : `[0:v]select='gte(t\\,${tMid.toFixed(3)})',scale=64:36,format=gray[og]`;
-            const args = [
-              '-nostdin',
-              '-hide_banner',
-              '-loglevel',
-              'error',
-              '-y',
-              '-i',
-              rawPath,
-              '-filter_complex',
-              fc,
-              '-map',
-              '[og]',
-              '-fps_mode',
-              'vfr',
-              '-frames:v',
-              '1',
-              '-f',
-              'rawvideo',
-              grayPath,
-            ];
+            const spec: Record<string, unknown> = {
+              gray: {
+                outPath: grayPath,
+                width: 64,
+                height: 36,
+                singleAtSec: round3(tMid),
+              },
+            };
             if (needVisual) {
-              args.push(
-                '-map',
-                '[os]',
-                '-fps_mode',
-                'vfr',
-                '-frames:v',
-                '1',
-                '-q:v',
-                '6',
-                startJpgPath,
-                '-map',
-                '[om]',
-                '-fps_mode',
-                'vfr',
-                '-frames:v',
-                '1',
-                '-q:v',
-                '6',
-                midJpgPath
-              );
+              spec.startThumb = {
+                outPath: startJpgPath,
+                atSec: round3(tStart),
+                maxWidth: 320,
+                maxHeight: 180,
+                quality: 80,
+              };
+              spec.midThumb = {
+                outPath: midJpgPath,
+                atSec: round3(tMid),
+                maxWidth: 320,
+                maxHeight: 180,
+                quality: 80,
+              };
             }
-            await runProcess('ffmpeg', args, 20_000, signal);
+            await runMedia(['probe-clip', rawPath, '--spec', JSON.stringify(spec)], 25_000, signal);
             const [grayBuf, sBuf, mBuf] = await Promise.all([
               readFile(grayPath).catch(() => null),
               needVisual ? readFile(startJpgPath).catch(() => null) : Promise.resolve(null),
