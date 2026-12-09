@@ -1,8 +1,6 @@
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
 import { getSongById } from '../databases/songs.js';
 import { listStemsBySong } from '../databases/stems.js';
-import { listTakesBySong } from '../databases/takes.js';
-import type { TakeProvenance } from '../databases/schema/takes.js';
 import { DEMUCS_STEMS } from '../options/catalog.js';
 import { playableUrl } from '../storage/r2.js';
 import { getInMemoryPeaks } from './audio.js';
@@ -27,8 +25,18 @@ export interface Hooks {
     userAddress?: string;
     refresh?: boolean;
     refreshMasterUrl?: string;
-    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard';
-    separatorModel?: 'htdemucs' | 'bs_roformer' | 'hybrid' | 'stems_cpp';
+    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+    separatorModel?:
+      | 'htdemucs'
+      | 'bs_roformer'
+      | 'duality_kara2'
+      | 'hybrid'
+      | 'stems_cpp'
+      | '6stem'
+      | 'drum_kit'
+      | 'dereverb'
+      | 'debleed';
+    mimoPasses?: number;
     audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }) => Promise<any>;
   finalizeEditResult: (params: {
@@ -102,66 +110,6 @@ function stemRefreshKey(songId: string): string {
   return `stem-refresh:${songId}`;
 }
 
-export function findStaleSeparatedStems(
-  stems: Array<{ id?: string | null; name?: string | null; url?: string | null; created_at?: Date | string | null }>,
-  takes: Array<{ id?: string | null; stem_id?: string | null; task?: string | null; url?: string | null; is_active?: boolean | null; created_at?: Date | string | null; provenance?: TakeProvenance | null }>,
-): { masterUrl: string; staleStems: typeof stems; skipCustomLayers?: ReadonlySet<string> } | null {
-  const separated = stems.filter(isSeparatedStem);
-  if (!separated.length) return null;
-
-  const masterStem = stems.find(isMasterStem);
-  const activeMasterTake = findActiveMasterTake(takes, masterStem);
-  const rawMasterUrl = activeMasterTake?.url || masterStem?.url || '';
-  if (!rawMasterUrl) return null;
-  const canonicalMaster = canonicalUrl(rawMasterUrl);
-
-  const activeMergeParams = (activeMasterTake?.provenance?.parameters ?? {}) as Record<string, any>;
-  const mergedLayerNames = Array.isArray(activeMergeParams.layerNames)
-    ? activeMergeParams.layerNames
-        .filter((n: unknown): n is string => typeof n === 'string' && Boolean(n.trim()))
-        .map((n: string) => n.toLowerCase())
-    : [];
-  const mergedCandidates = Array.isArray(activeMasterTake?.provenance?.candidates) ? activeMasterTake!.provenance!.candidates : [];
-  const preservedSingleLayer =
-    activeMasterTake?.task === 'merge' && mergedCandidates.length === 0 && mergedLayerNames.length === 1
-      ? mergedLayerNames[0]
-      : null;
-
-  const masterCreatedMs = activeMasterTake?.created_at ? new Date(activeMasterTake.created_at).getTime() : NaN;
-  const masterWasModified = Boolean(activeMasterTake && activeMasterTake.task !== 'text2music');
-
-  const staleStems = separated.filter((stem) => {
-    const stemName = stem.name!.toLowerCase();
-    const activeStemTake =
-      takes.find((t) => t?.is_active && t.stem_id === stem.id) ??
-      takes.find((t) => t?.stem_id === stem.id && t.url && stem.url && canonicalUrl(t.url) === canonicalUrl(stem.url));
-
-    const storedMasterUrl = (activeStemTake?.provenance?.parameters as Record<string, any> | undefined)?.sourceMasterUrl;
-    if (typeof storedMasterUrl === 'string' && storedMasterUrl.trim()) {
-      if (preservedSingleLayer && !DEMUCS_STEMS.has(stemName) && stemName === preservedSingleLayer) {
-        return false;
-      }
-      return canonicalUrl(storedMasterUrl) !== canonicalMaster;
-    }
-
-    if (!masterWasModified) return false;
-    if (preservedSingleLayer && !DEMUCS_STEMS.has(stemName) && stemName === preservedSingleLayer) {
-      return false;
-    }
-
-    const stemTimeRaw = activeStemTake?.created_at ?? stem.created_at;
-    const stemCreatedMs = stemTimeRaw ? new Date(stemTimeRaw).getTime() : NaN;
-    if (Number.isFinite(masterCreatedMs) && Number.isFinite(stemCreatedMs)) {
-      return masterCreatedMs > stemCreatedMs + 1000;
-    }
-    return false;
-  });
-
-  if (!staleStems.length) return null;
-  const skipCustomLayers = preservedSingleLayer ? new Set([preservedSingleLayer]) : undefined;
-  return { masterUrl: canonicalMaster, staleStems, skipCustomLayers };
-}
-
 export async function readPendingStemRefreshes(songId: string, expectedMasterUrl?: string): Promise<Refresh[]> {
   try {
     const state = await getTaskContext<State>(stemRefreshKey(songId));
@@ -193,9 +141,21 @@ export async function clearStemRefreshTask(songId: string, taskId: string): Prom
 }
 
 async function completeStemRefresh(hooks: Hooks, songId: string, taskId: string, userAddress: string): Promise<void> {
+  const { subscribeTask } = await import('../broker/valkey.js');
+  const deadline = Date.now() + STEM_REFRESH_TTL_MS;
+  let wake: (() => void) | null = null;
+  const triggerWake = () => {
+    const fn = wake;
+    wake = null;
+    fn?.();
+  };
+  const stopSub = await subscribeTask(
+    taskId,
+    () => triggerWake(),
+    () => triggerWake(),
+  ).catch(() => null);
   try {
-    for (let attempt = 0; attempt < 90; attempt++) {
-      await new Promise((r) => setTimeout(r, 2000));
+    while (Date.now() < deadline) {
       const pending = await readPendingStemRefreshes(songId);
       if (!pending.some((t) => t.taskId === taskId)) return;
       const res = await hooks.finalizeEditResult({
@@ -205,8 +165,24 @@ async function completeStemRefresh(hooks: Hooks, songId: string, taskId: string,
         task: 'extract',
       }).catch(() => null);
       if (!res || res.status === 'ready' || res.status === 'error') break;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (wake === finish) wake = null;
+          resolve();
+        };
+        wake = finish;
+        const timer = setTimeout(finish, Math.min(5000, remaining));
+        timer.unref?.();
+      });
     }
   } finally {
+    await stopSub?.().catch(() => {});
     await clearStemRefreshTask(songId, taskId);
   }
 }
@@ -284,43 +260,6 @@ export async function refreshExistingStems(
     }
   }
   return tasks;
-}
-
-export async function reconcileStemsForHistory(
-  hooks: Hooks,
-  songId: string,
-  stems: any[],
-  takes: any[],
-): Promise<{ stems: any[]; takes: any[]; stemRefreshTasks: Refresh[] }> {
-  const masterStem = stems.find(isMasterStem);
-  const activeMasterTake = findActiveMasterTake(takes, masterStem);
-  const activeMasterUrl = activeMasterTake?.url || masterStem?.url || undefined;
-  const pendingRefreshes = await readPendingStemRefreshes(songId, activeMasterUrl);
-  if (pendingRefreshes.length > 0) {
-    return { stems, takes, stemRefreshTasks: pendingRefreshes };
-  }
-  const stale = findStaleSeparatedStems(stems, takes);
-  if (!stale) {
-    return { stems, takes, stemRefreshTasks: [] };
-  }
-  const song = await getSongById(songId).catch(() => null);
-  const refreshUser = song?.creator;
-  if (!refreshUser) {
-    return { stems, takes, stemRefreshTasks: [] };
-  }
-  const stemRefreshTasks = await refreshExistingStems(
-    hooks,
-    songId,
-    stale.masterUrl,
-    refreshUser,
-    stale.staleStems,
-    stale.skipCustomLayers,
-  );
-  if (stemRefreshTasks.some((t) => t.status === 'ready')) {
-    const [nextStems, nextTakes] = await Promise.all([listStemsBySong(songId), listTakesBySong(songId)]);
-    return { stems: nextStems, takes: nextTakes, stemRefreshTasks };
-  }
-  return { stems, takes, stemRefreshTasks };
 }
 
 export async function awaitSongStems(

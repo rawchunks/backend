@@ -1,19 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { DEFAULT_PEAK_BINS, getCachedPeaksBatch, peaksCacheKey, type CachedPeaks } from '../broker/wip.js';
 import { getSongById } from '../databases/songs.js';
+import type { Song } from '../databases/schema/songs.js';
+import * as takesDb from '../databases/takes.js';
 import { activateTake, createTake, deleteTake as removeTakeRow, getTakeById, listTakesBySong } from '../databases/takes.js';
 import type { TakeProvenance } from '../databases/schema/takes.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../databases/stems.js';
 import { createCommit, listCommitsBySong } from '../databases/commits.js';
+import * as bucket from '../storage/bucket.js';
+import * as r2 from '../storage/r2.js';
 import { filterInFlightUrls, readAudio, stageToR2 } from '../storage/r2.js';
 import { scribeQueue } from '../scribe/queue.js';
-import { composeEdit, decodeWave, readWave, sliceWave } from './audio.js';
+import { composeEdit, decodeWave, getInMemoryPeaks, readWave, setInMemoryPeaks, sliceWave } from './audio.js';
+import { assertSongAudioAllowed } from './dispatch.js';
+import { parseOwnedAudioUrl } from './schema.js';
 import { address, canonicalUrl, failure, guarded, identity, nextTake } from './lineage.js';
 import {
+  findActiveMasterTake,
   isMasterStem,
   isSeparatedStem,
   presentItem,
-  reconcileStemsForHistory,
+  readPendingStemRefreshes,
   refreshExistingStems,
   type Hooks,
 } from './stems.js';
@@ -44,48 +52,137 @@ export async function extractSection(params: {
   userAddress: string;
   start: number;
   end: number;
+  prefetchedSong?: Song;
 }) {
-  return withJobLock(`song:${params.songId}`, async (assertLease) => {
-    const song = await getSongById(params.songId);
-    if (!song) throw failure('Song not found', 404);
-    const stems = await listStemsBySong(song.id);
-    const stem = params.stemId ? stems.find((s) => s.id === params.stemId) : stems.find((s) => s.name.toLowerCase() === 'master');
-    if (params.stemId && !stem) throw failure('Stem does not belong to the song', 409);
-    const takes = await listTakesBySong(song.id);
-    const sourceTake = (params.sourceTakeId ? takes.find((take) => take.id === params.sourceTakeId) : undefined)
-      ?? takes.find((take) => take.is_active && take.stem_id === (stem?.id ?? null));
-    const sourceUrl = params.srcAudioUrl ?? sourceTake?.url ?? stem?.url ?? song.url;
-    const source = await decodeWave((await readAudio(sourceUrl)).buffer);
-    const region = { start: params.start, end: params.end };
-    const section = sliceWave(source, region);
-    const id = randomUUID();
-    const url = await guarded(assertLease, () => stageToR2('versions', `sections/${id}.wav`, section, 'audio/wav'));
-    const take = await guarded(assertLease, () => createTake({
-      id,
-      song_id: song.id,
-      stem_id: stem?.id ?? null,
-      take_number: nextTake(takes),
-      model: 'slice',
-      task: 'extract',
-      url,
-      is_active: false,
-      editing_start: region.start,
-      editing_end: region.end,
-      provenance: {
-        taskId: id,
-        sourceUrl,
-        sourceTakeId: sourceTake?.id ?? null,
-        sourceDuration: readWave(source).duration,
-        outputDuration: readWave(section).duration,
-        audioOffset: 0,
-        target: !stem || stem.name.toLowerCase() === 'master' ? 'master' : 'stem',
-        targetStemId: stem?.id ?? null,
-        region,
-        parameters: params,
-      },
-    }));
-    return { success: true, take: presentItem(take) };
+  const { prefetchedSong, ...takeParams } = params;
+  const region = { start: params.start, end: params.end };
+  const rangeReader = Object.hasOwn(r2, 'readAudioWaveSlice') ? r2.readAudioWaveSlice : undefined;
+  const warmHeader = Object.hasOwn(r2, 'warmWavHeaderCache') ? r2.warmWavHeaderCache : undefined;
+  const dispatchTakesQuery = Object.hasOwn(takesDb, 'listTakesForDispatch') ? takesDb.listTakesForDispatch : undefined;
+
+  // PB-04: Overlap speculative owned WAV Range slice with DB stem/take lookups when slicing default master.
+  let speculativeUrl: string | null = null;
+  let speculativeSlicePromise: Promise<{ buffer: Buffer; sourceDuration: number } | null> | null = null;
+  if (
+    rangeReader &&
+    !params.stemId &&
+    !params.sourceTakeId &&
+    !params.srcAudioUrl &&
+    prefetchedSong?.id === params.songId &&
+    prefetchedSong.url
+  ) {
+    try {
+      const owned = parseOwnedAudioUrl(prefetchedSong.url, params.songId);
+      if (!owned.sampleHash && !owned.chunkHash && owned.key.toLowerCase().endsWith('.wav')) {
+        speculativeUrl = owned.url;
+        speculativeSlicePromise = rangeReader(speculativeUrl, region).catch((specErr) => {
+          console.warn('[EditingTakes] Speculative WAV range slice failed:', speculativeUrl, specErr instanceof Error ? specErr.message : specErr);
+          return null;
+        });
+      }
+    } catch (parseErr) {
+      console.warn('[EditingTakes] Skipping speculative WAV slice for unowned/non-WAV master:', parseErr instanceof Error ? parseErr.message : parseErr);
+    }
+  }
+
+  const [song, stems, takes] = await Promise.all([
+    prefetchedSong && prefetchedSong.id === params.songId
+      ? Promise.resolve(prefetchedSong)
+      : getSongById(params.songId),
+    listStemsBySong(params.songId),
+    dispatchTakesQuery
+      ? dispatchTakesQuery(params.songId, params.sourceTakeId ? [params.sourceTakeId] : undefined)
+      : listTakesBySong(params.songId),
+  ]);
+  if (!song) throw failure('Song not found', 404);
+  const stem = params.stemId ? stems.find((s) => s.id === params.stemId) : stems.find((s) => s.name.toLowerCase() === 'master');
+  if (params.stemId && !stem) throw failure('Stem does not belong to the song', 409);
+  const sourceTake = (params.sourceTakeId ? takes.find((take) => take.id === params.sourceTakeId) : undefined)
+    ?? takes.find((take) => take.is_active && take.stem_id === (stem?.id ?? null));
+  const rawSourceUrl = params.srcAudioUrl ?? sourceTake?.url ?? stem?.url ?? song.url;
+  const knownUrls = new Set<string>(
+    [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
+      .filter((u): u is string => typeof u === 'string' && u.length > 0)
+      .map(canonicalUrl),
+  );
+  const sourceUrl = await assertSongAudioAllowed({
+    rawUrl: rawSourceUrl,
+    songId: song.id,
+    knownUrls,
+    purpose: 'mix',
   });
+  const ranged =
+    speculativeSlicePromise && speculativeUrl && canonicalUrl(sourceUrl) === canonicalUrl(speculativeUrl)
+      ? await speculativeSlicePromise
+      : rangeReader
+        ? await rangeReader(sourceUrl, region)
+        : null;
+  let section: Buffer;
+  let sourceDuration: number;
+  if (ranged) {
+    section = ranged.buffer;
+    sourceDuration = ranged.sourceDuration;
+  } else {
+    const source = await decodeWave((await readAudio(sourceUrl)).buffer);
+    warmHeader?.(sourceUrl, source);
+    sourceDuration = readWave(source).duration;
+    section = sliceWave(source, region);
+  }
+  const id = randomUUID();
+  const sectionKey = `sections/${id}.wav`;
+  const buildTakeRow = (url: string) => ({
+    id,
+    song_id: song.id,
+    stem_id: stem?.id ?? null,
+    take_number: nextTake(takes),
+    model: 'slice',
+    task: 'extract',
+    url,
+    is_active: false,
+    editing_start: region.start,
+    editing_end: region.end,
+    provenance: {
+      taskId: id,
+      sourceUrl,
+      sourceTakeId: sourceTake?.id ?? null,
+      sourceDuration,
+      outputDuration: readWave(section).duration,
+      audioOffset: 0,
+      target: (!stem || stem.name.toLowerCase() === 'master' ? 'master' : 'stem') as 'master' | 'stem',
+      targetStemId: stem?.id ?? null,
+      region,
+      parameters: takeParams,
+    },
+  });
+
+  // PB-04: Overlap R2 staging with Neon createTake using deterministic getR2Url when available.
+  let expectedUrl: string | null = null;
+  const resolveR2Url = Object.hasOwn(bucket, 'getR2Url') ? bucket.getR2Url : undefined;
+  if (typeof resolveR2Url === 'function') {
+    try {
+      const candidate = resolveR2Url('versions', sectionKey);
+      if (typeof candidate === 'string' && candidate.length > 0) {
+        expectedUrl = candidate;
+      }
+    } catch (urlErr) {
+      console.warn('[EditingTakes] Falling back to sequential stageToR2 -> createTake:', urlErr instanceof Error ? urlErr.message : urlErr);
+    }
+  }
+
+  let take: any;
+  if (expectedUrl) {
+    warmHeader?.(expectedUrl, section);
+    const [, created] = await Promise.all([
+      stageToR2('versions', sectionKey, section, 'audio/wav'),
+      createTake(buildTakeRow(expectedUrl)),
+    ]);
+    take = created;
+  } else {
+    const url = await stageToR2('versions', sectionKey, section, 'audio/wav');
+    warmHeader?.(url, section);
+    take = await createTake(buildTakeRow(url));
+  }
+  return { success: true, take: presentItem(take) };
 }
 
 export async function createCommitSnapshot(params: { songId: string; message: string; userAddress: string; timelineSnapshot?: any }) {
@@ -172,7 +269,20 @@ async function mergeCandidates(
     if (regions.length) remaining.push({ id: candidate!.id, provenance: { ...candidate!.provenance!, regions } });
     else consume.push(candidate!.id);
   }
-  const [source, rendered] = await Promise.all([readAudio(song.url), readAudio(canonicalUrl(merge.srcAudioUrl))]);
+  const knownUrls = new Set<string>(
+    [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
+      .filter((u): u is string => typeof u === 'string' && u.length > 0)
+      .map(canonicalUrl),
+  );
+  const verifiedMergeUrl = await assertSongAudioAllowed({
+    rawUrl: merge.srcAudioUrl,
+    songId,
+    knownUrls,
+    purpose: 'mix',
+  });
+  const warmHeader = Object.hasOwn(r2, 'warmWavHeaderCache') ? r2.warmWavHeaderCache : undefined;
+  const [source, rendered] = await Promise.all([readAudio(song.url), readAudio(verifiedMergeUrl)]);
+  warmHeader?.(song.url, source.buffer);
   const renderedWave = readWave(await decodeWave(rendered.buffer));
   const offset = merge.audioOffset !== undefined ? merge.audioOffset : start;
   const spliceRegion = renderedWave.duration - offset > end - start + 0.05 && candidates.some((c) => c?.task === 'extend')
@@ -180,6 +290,7 @@ async function mergeCandidates(
     : merge.region;
   const audio = await composeEdit(source.buffer, rendered.buffer, spliceRegion, offset, true);
   const url = await guarded(assertLease, () => stageToR2('versions', `edits/${id}.wav`, audio, 'audio/wav'));
+  warmHeader?.(url, audio);
   const master = stems.find(isMasterStem);
   const provenance: TakeProvenance = {
     taskId: id,
@@ -232,7 +343,9 @@ async function mergeCandidates(
       ? new Set([merge.layerNames![0].toLowerCase()])
       : undefined;
   if (!hasSeparated || !refreshUser) {
-    void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+    void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch((err) => {
+      console.warn(`[EditingTakes] Failed to enqueue scribe after merge for ${songId}:`, err instanceof Error ? err.message : err);
+    });
   }
   return {
     response: { success: true, activeTakeId: id, take: presentItem(take), commit, versionState: 'merged' },
@@ -261,8 +374,8 @@ export async function switchActiveTake(
     let take = (await listTakesBySong(songId)).find((t) => t.id === takeId);
     if (!take) throw failure('Take not found in this song', 404);
     const isLayerTake = take.task === 'lego' || take.provenance?.target === 'layer';
-    const isFullSongRemix = take.task === 'remix' && !take.provenance?.region;
-    if (stemId !== null && stemId !== take.stem_id && !isLayerTake && !isFullSongRemix) {
+    const isFullSongVersion = (take.task === 'remix' || take.task === 'complete') && !take.provenance?.region;
+    if (stemId !== null && stemId !== take.stem_id && !isLayerTake && !isFullSongVersion) {
       throw failure('Take does not belong to the selected stem', 409);
     }
     if (take.is_active) return { success: true, activeTakeId: takeId, take, versionState: 'merged' };
@@ -279,9 +392,12 @@ export async function switchActiveTake(
     if (action === 'merge' && !take.provenance?.region && !isLayerTake) throw failure('Select a segment to merge');
     const alreadyWorkerSplicedExtend = take.task === 'extend' && Boolean(take.provenance?.workerSpliced) && take.provenance?.sourceUrl === currentUrl;
     if (action === 'merge' && take.provenance?.region && currentUrl && !alreadyWorkerSplicedExtend) {
+      const warmHeader = Object.hasOwn(r2, 'warmWavHeaderCache') ? r2.warmWavHeaderCache : undefined;
       const [current, version] = await Promise.all([readAudio(currentUrl), readAudio(take.url)]);
+      warmHeader?.(currentUrl, current.buffer);
       const composed = await composeEdit(current.buffer, version.buffer, take.provenance.region, take.provenance.audioOffset ?? take.provenance.region.start);
       const url = await guarded(assertLease, () => stageToR2('versions', `edits/${identity(songId, takeId)}/merge-${identity(currentUrl, takeId)}.wav`, composed, 'audio/wav'));
+      warmHeader?.(url, composed);
       take = { ...take, url, provenance: { ...take.provenance, outputDuration: readWave(composed).duration, audioOffset: take.provenance.region.start } };
     }
     const layer = isLayerTake ? {
@@ -296,8 +412,8 @@ export async function switchActiveTake(
       is_solo: existingLayerStem?.is_solo ?? false,
     } : undefined;
     const masterStem = stems.find(isMasterStem);
-    const targetStemId = layer?.id ?? (isFullSongRemix ? (masterStem?.id ?? take.stem_id ?? null) : take.stem_id);
-    const master = !layer && (isFullSongRemix || take.provenance?.target === 'master' || !targetStemId || targetStemId.startsWith('stem-master') || targetStemId.startsWith('stm-master') || stems.some((stem) => stem.id === targetStemId && stem.name.toLowerCase() === 'master'));
+    const targetStemId = layer?.id ?? (isFullSongVersion ? (masterStem?.id ?? take.stem_id ?? null) : take.stem_id);
+    const master = !layer && (isFullSongVersion || take.provenance?.target === 'master' || !targetStemId || targetStemId.startsWith('stem-master') || targetStemId.startsWith('stm-master') || stems.some((stem) => stem.id === targetStemId && stem.name.toLowerCase() === 'master'));
     if (layer) {
       take = {
         ...take,
@@ -317,7 +433,7 @@ export async function switchActiveTake(
           mergedInto: layer.id,
         },
       };
-    } else if (isFullSongRemix) {
+    } else if (isFullSongVersion) {
       take = {
         ...take,
         provenance: {
@@ -342,9 +458,9 @@ export async function switchActiveTake(
       ? takes
           .filter((item) => item.id !== takeId && !item.is_active && (item.task === 'lego' || item.provenance?.target === 'layer') && (item.provenance?.layerName || (item.provenance?.parameters as any)?.trackName || 'instrument').toLowerCase() === layerName)
           .map((item) => item.id)
-      : isFullSongRemix
+      : isFullSongVersion
         ? takes
-            .filter((item) => item.id !== takeId && !item.is_active && item.task === 'remix' && !item.provenance?.region)
+            .filter((item) => item.id !== takeId && !item.is_active && item.task === take.task && !item.provenance?.region)
             .map((item) => item.id)
         : undefined;
     const mergedTake = { ...finalTake, is_active: true, stem_id: targetStemId };
@@ -380,18 +496,19 @@ export async function switchActiveTake(
       if (stems.some(isSeparatedStem) && finalTake.url && refreshUser) {
         refreshPlan = { masterUrl: finalTake.url, userAddress: refreshUser, stems };
       } else {
-        void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+        void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch((err) => {
+          console.warn(`[EditingTakes] Failed to enqueue scribe after take activation for ${songId}:`, err instanceof Error ? err.message : err);
+        });
       }
     }
     return { success: true, activeTakeId: takeId, take: presentItem(mergedTake), commit, versionState: action === 'merge' ? 'merged' : 'active' };
   });
   if (refreshPlan) {
-    const plan = refreshPlan as Plan;
-    const stemRefreshTasks = await refreshExistingStems(hooks, songId, plan.masterUrl, plan.userAddress, plan.stems, plan.skipCustomLayers);
-    if (stemRefreshTasks.length > 0) {
-      return { ...result, stemRefreshTasks };
-    }
-    void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch(() => {});
+    // Do not auto-dispatch unbilled background GPU stem refreshes on master merge;
+    // users trigger /isolate or /extract explicitly when needed.
+    void scribeQueue.enqueue(songId, { priority: 'urgent', force: true }).catch((err) => {
+      console.warn(`[EditingTakes] Failed to enqueue scribe after master merge for ${songId}:`, err instanceof Error ? err.message : err);
+    });
   }
   return result;
 }
@@ -410,18 +527,58 @@ export async function updateTrackMixer(stemId: string, mixer: { volume?: number;
   return updateStemMixer(stemId, mixer);
 }
 
-async function presentHistory(hooks: Hooks, songId: string, stems: any[], takes: any[], commits: any[]) {
-  const reconciled = await reconcileStemsForHistory(hooks, songId, stems, takes);
-  const inFlight = await filterInFlightUrls([...reconciled.stems.map((s) => s.url), ...reconciled.takes.map((t) => t.url)]);
+async function presentHistory(songId: string, stems: any[], takes: any[], commits: any[]) {
+  const masterStem = stems.find(isMasterStem);
+  const activeMasterTake = findActiveMasterTake(takes, masterStem);
+  const activeMasterUrl = activeMasterTake?.url || masterStem?.url || undefined;
+  const allUrls = [...stems.map((s) => s.url), ...takes.map((t) => t.url)];
+  const missingCanonicalByRaw = new Map<string, string>();
+  for (const rawUrl of allUrls) {
+    if (typeof rawUrl !== 'string' || !rawUrl) continue;
+    if (getInMemoryPeaks(rawUrl)) continue;
+    const canon = canonicalUrl(rawUrl);
+    const canonMem = canon !== rawUrl ? getInMemoryPeaks(canon) : undefined;
+    if (canonMem) {
+      setInMemoryPeaks(rawUrl, canonMem);
+      continue;
+    }
+    if (!missingCanonicalByRaw.has(rawUrl)) {
+      missingCanonicalByRaw.set(rawUrl, canon);
+    }
+  }
+
+  const batchTargets = Array.from(new Set(missingCanonicalByRaw.values())).map((url) => ({
+    url,
+    bins: DEFAULT_PEAK_BINS,
+  }));
+  const [inFlight, batchPeaks, stemRefreshTasks] = await Promise.all([
+    filterInFlightUrls(allUrls),
+    batchTargets.length > 0
+      ? getCachedPeaksBatch(batchTargets).catch((err) => {
+          console.warn(`[EditingTakes] Failed to read cached peaks batch for ${songId}:`, err instanceof Error ? err.message : err);
+          return new Map<string, CachedPeaks>();
+        })
+      : Promise.resolve(new Map<string, CachedPeaks>()),
+    readPendingStemRefreshes(songId, activeMasterUrl),
+  ]);
+
+  for (const [rawUrl, canon] of missingCanonicalByRaw) {
+    const peaks = batchPeaks.get(peaksCacheKey(canon, DEFAULT_PEAK_BINS));
+    if (peaks) {
+      setInMemoryPeaks(rawUrl, peaks, DEFAULT_PEAK_BINS);
+      if (canon !== rawUrl) setInMemoryPeaks(canon, peaks, DEFAULT_PEAK_BINS);
+    }
+  }
+
   return {
-    stems: reconciled.stems.map((s) => presentItem(s, inFlight)),
-    takes: reconciled.takes.map((t) => presentItem(t, inFlight)),
+    stems: stems.map((s) => presentItem(s, inFlight)),
+    takes: takes.map((t) => presentItem(t, inFlight)),
     commits,
-    ...(reconciled.stemRefreshTasks.length ? { stemRefreshTasks: reconciled.stemRefreshTasks } : {}),
+    ...(stemRefreshTasks.length ? { stemRefreshTasks } : {}),
   };
 }
 
-export async function getTimelineHistory(hooks: Hooks, songId: string) {
+export async function getTimelineHistory(songId: string) {
   const key = `history:${songId}`;
   const [fastStems, fastTakes, fastCommits, fastContext] = await Promise.all([
     listStemsBySong(songId),
@@ -430,7 +587,7 @@ export async function getTimelineHistory(hooks: Hooks, songId: string) {
     getTaskContext<any>(key),
   ]);
   if (fastContext?.done || (fastStems.length && !fastContext)) {
-    return presentHistory(hooks, songId, fastStems, fastTakes, fastCommits);
+    return presentHistory(songId, fastStems, fastTakes, fastCommits);
   }
 
   const initialized = await withJobLock(`song:${songId}`, async (assertLease) => {
@@ -444,7 +601,7 @@ export async function getTimelineHistory(hooks: Hooks, songId: string) {
       return { stems, takes, commits };
     }
     const song = await getSongById(songId);
-    if (!song?.url) return { stems, takes, commits, skipReconcile: true as const };
+    if (!song?.url) return { stems, takes, commits, skipPresent: true as const };
     const ctx = context ?? {};
     const save = async () => { await guarded(assertLease, () => setTaskContext(key, ctx)); };
     await save();
@@ -469,7 +626,7 @@ export async function getTimelineHistory(hooks: Hooks, songId: string) {
     };
   });
 
-  if (initialized.skipReconcile) {
+  if (initialized.skipPresent) {
     return {
       stems: initialized.stems.map((s) => presentItem(s)),
       takes: initialized.takes.map((t) => presentItem(t)),
@@ -477,5 +634,5 @@ export async function getTimelineHistory(hooks: Hooks, songId: string) {
     };
   }
 
-  return presentHistory(hooks, songId, initialized.stems, initialized.takes, initialized.commits);
+  return presentHistory(songId, initialized.stems, initialized.takes, initialized.commits);
 }
