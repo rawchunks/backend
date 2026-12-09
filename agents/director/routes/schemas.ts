@@ -2,7 +2,7 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { extractSessionToken, verifyComposeToken } from '../../../broker/compose.js';
 import { RequestError } from '../../../databases/error.js';
-import { readSong } from '../../../databases/guard.js';
+import { readSong, readUser } from '../../../databases/guard.js';
 import { MAX_ASSETS, type Shot, type Wip } from '../types.js';
 
 export const qualitySchema = z.enum(['544p', '720p', '1080p']);
@@ -195,6 +195,15 @@ export function prepareDirectorRoute<T extends { songId: string }>(
   precheck?: (input: T, request: FastifyRequest, reply: FastifyReply) => Promise<void> | void
 ) {
   return async function directorPreHandler(request: FastifyRequest, reply: FastifyReply) {
+    const hydrated = await hydrateSessionUserHeader(request);
+    if (!hydrated) {
+      try {
+        readUser(request);
+      } catch (err: any) {
+        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+        return reply.code(401).send({ error: 'Verified session authentication is required' });
+      }
+    }
     const parsed = schema.safeParse(request.body ?? {});
     if (!parsed.success) {
       return reply.code(400).send({ error: invalidMessage });
@@ -202,13 +211,11 @@ export function prepareDirectorRoute<T extends { songId: string }>(
     const state = getDirectorState(request);
     state.input = parsed.data;
 
-    if (await hydrateSessionUserHeader(request)) {
-      try {
-        await readSong(request, parsed.data.songId);
-      } catch (err: any) {
-        if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
-        return reply.code(403).send({ error: 'Unauthorized' });
-      }
+    try {
+      await readSong(request, parsed.data.songId);
+    } catch (err: any) {
+      if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(403).send({ error: 'Unauthorized' });
     }
 
     if (precheck) {

@@ -2,7 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type {} from '@fastify/multipart';
 import type { FastifyInstance } from 'fastify';
 import type { z } from 'zod';
-import { registerDirectorPayment, requireSessionPayment, updateDirectorPayment } from '../../../broker/payment.js';
+import { applyExposedHeaders, PaymentError } from '../../../broker/compose.js';
+import {
+  abortPreparedPayment,
+  ensurePaymentPrepared,
+  registerDirectorPayment,
+  requireSessionPayment,
+  updateDirectorPayment,
+} from '../../../broker/payment.js';
 import { PRICING, priceSketches, SKETCH_ATOMICS, type Config } from '../../../broker/pricing.js';
 import { RequestError } from '../../../databases/error.js';
 import { readSong } from '../../../databases/guard.js';
@@ -54,7 +61,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
             return reply.code(404).send({ error: 'Shot not found' });
           }
         }),
-        requireSessionPayment(PRICING.sketch),
+        requireSessionPayment(PRICING.sketch, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -83,6 +90,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
               : undefined;
             const untouchedAssetPrompt =
               !isEdit && Boolean(existing.prompt?.trim()) && cleanPrompt === existing.prompt!.trim();
+            await ensurePaymentPrepared(request, reply);
             const expanded = await expandManualCaption({
               instruction: cleanPrompt,
               mode,
@@ -114,7 +122,9 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
               if (role) dst.role = role;
               const staleKey = syncReplacedAsset(cur, dst, oldKey);
               if (staleKey) {
-                void deleteFromR2('versions', staleKey).catch(() => {});
+                void deleteFromR2('versions', staleKey).catch((delErr) => {
+                  request.log.warn({ err: delErr, key: staleKey }, '[DirectorMedia] Failed to delete replaced asset key');
+                });
               }
               return saveWip(cur);
             });
@@ -124,6 +134,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
           if (snapshot.plan.bible.assets.length >= MAX_ASSETS) {
             throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
           }
+          await ensurePaymentPrepared(request, reply);
           const expanded = await expandManualCaption({
             instruction: cleanPrompt,
             mode: 'compose',
@@ -148,7 +159,9 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
               cur.plan = createEmptyPlan(analyzed.score);
             }
             if (cur.plan.bible.assets.length >= MAX_ASSETS) {
-              void deleteFromR2('versions', created.key).catch(() => {});
+              void deleteFromR2('versions', created.key).catch((delErr) => {
+                request.log.warn({ err: delErr, key: created.key }, '[DirectorMedia] Failed to clean up excess asset key');
+              });
               throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
             }
             cur.plan.bible.assets.push(created);
@@ -193,6 +206,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
         const authoredFramePrompt = (target === 'end' ? hit.shot.endFramePrompt : hit.shot.startFramePrompt)?.trim();
         const untouchedShotPrompt =
           !isEdit && (cleanPrompt === authoredFramePrompt || cleanPrompt === existingFrame?.prompt?.trim());
+        await ensurePaymentPrepared(request, reply);
         const expanded = await expandManualCaption({
           instruction: cleanPrompt,
           mode,
@@ -228,7 +242,9 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
           if (!curHit) throw new Error('Shot not found');
           const prev = target === 'end' ? curHit.shot.endFrame : curHit.shot.startFrame;
           if (prev?.key && prev.key !== nextFrame.key) {
-            void deleteFromR2('versions', prev.key).catch(() => {});
+            void deleteFromR2('versions', prev.key).catch((delErr) => {
+              request.log.warn({ err: delErr, key: prev.key }, '[DirectorMedia] Failed to delete replaced frame key');
+            });
           }
           if (target === 'end') {
             curHit.shot.endFrame = nextFrame;
@@ -248,6 +264,11 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
 
         return reply.send({ wip: await presentWipAsync(wip) });
       } catch (err: any) {
+        if (err instanceof PaymentError) {
+          applyExposedHeaders(reply, err.headers);
+          return reply.code(err.statusCode).send(err.body);
+        }
+        await abortPreparedPayment(request, err?.message || 'Keyframe generation failed');
         if (err instanceof RequestError) return reply.code(err.statusCode).send({ error: err.message });
         return reply.code(400).send({ error: formatUserError(err, 'Keyframe generation failed') });
       }
@@ -285,7 +306,9 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
 
         if (target === 'asset') {
           if (cur.plan.bible.assets.length >= MAX_ASSETS) {
-            void deleteFromR2('versions', stored.key).catch(() => {});
+            void deleteFromR2('versions', stored.key).catch((delErr) => {
+              request.log.warn({ err: delErr, key: stored.key }, '[DirectorMedia] Failed to delete rejected upload key');
+            });
             throw new Error(`Maximum ${MAX_ASSETS} reference assets allowed`);
           }
           const asset: Asset = {
@@ -303,17 +326,25 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
 
         const shotId = request.query.shotId;
         if (!shotId) {
-          void deleteFromR2('versions', stored.key).catch(() => {});
+          void deleteFromR2('versions', stored.key).catch((delErr) => {
+            request.log.warn({ err: delErr, key: stored.key }, '[DirectorMedia] Failed to delete orphaned frame upload');
+          });
           throw new Error('shotId is required when uploading a keyframe');
         }
         const hit = findShot(cur.plan, shotId);
         if (!hit) {
-          void deleteFromR2('versions', stored.key).catch(() => {});
+          void deleteFromR2('versions', stored.key).catch((delErr) => {
+            request.log.warn({ err: delErr, key: stored.key }, '[DirectorMedia] Failed to delete upload for missing shot');
+          });
           throw new Error('Shot not found');
         }
 
         const prev = target === 'end' ? hit.shot.endFrame : hit.shot.startFrame;
-        if (prev?.key) void deleteFromR2('versions', prev.key).catch(() => {});
+        if (prev?.key) {
+          void deleteFromR2('versions', prev.key).catch((delErr) => {
+            request.log.warn({ err: delErr, key: prev.key }, '[DirectorMedia] Failed to delete replaced uploaded frame');
+          });
+        }
 
         const frame = {
           url: stored.url,
@@ -349,7 +380,11 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
         for (const sh of allShots(cur.plan)) {
           sh.assetIds = sh.assetIds.filter((id) => id !== assetId);
         }
-        if (removed.key) void deleteFromR2('versions', removed.key).catch(() => {});
+        if (removed.key) {
+          void deleteFromR2('versions', removed.key).catch((delErr) => {
+            request.log.warn({ err: delErr, key: removed.key }, '[DirectorMedia] Failed to delete removed asset key');
+          });
+        }
         return saveWip(cur);
       });
 
@@ -385,7 +420,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
         requireSessionPayment(async (request): Promise<Config | null> => {
           const targets = getDirectorState(request).sketchTargets ?? [];
           return priceSketches(targets.length, 'video-sketch');
-        }),
+        }, { overlap: true }),
       ],
     },
     async (request, reply) => {

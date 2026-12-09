@@ -57,9 +57,6 @@ function runConceptsStream(
       opts.isFollowUp ? 'Regenerating 3 visual concepts' : 'Designing 3 visual concepts'
     );
 
-    // Warm burst GPU fleet immediately in parallel with Gemini concept ideation
-    warmVideoFleet(songId, 6);
-
     return runStreamJob({
       request,
       reply,
@@ -79,9 +76,13 @@ function runConceptsStream(
           return saveWip(next);
         });
         await registerDirectorPayment(request, songId, jobRec.id);
+        // Warm burst GPU fleet only after payment admission succeeds
+        warmVideoFleet(songId, 6);
         emitBoth({ type: 'wip', wip });
 
-        void awaitDirectorSongContext(songId, job.signal).catch(() => {});
+        void awaitDirectorSongContext(songId, job.signal).catch((ctxErr) => {
+          request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Background song context warmup failed');
+        });
         if (await job.checkCancelled()) throw new CancelledError();
 
         const res = await proposeConcepts({
@@ -123,7 +124,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
     {
       preHandler: [
         prepareDirectorRoute(conceptsBody, 'Invalid concepts request'),
-        requireSessionPayment(PRICING.conceptsAll),
+        requireSessionPayment(PRICING.conceptsAll, { overlap: true }),
       ],
     },
     (request, reply) => runConceptsStream(request, reply, { isFollowUp: false })
@@ -147,7 +148,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
             if ((board.editsUsed ?? 0) < limit) return null;
           }
           return PRICING.conceptsAll;
-        }),
+        }, { overlap: true }),
       ],
     },
     (request, reply) => runConceptsStream(request, reply, { isFollowUp: true })
@@ -177,7 +178,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
             return null;
           }
           return PRICING.conceptsSingle;
-        }),
+        }, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -211,7 +212,9 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
           await registerDirectorPayment(request, songId, jobRec.id);
           emitBoth({ type: 'wip', wip });
 
-          void awaitDirectorSongContext(songId, job.signal).catch(() => {});
+          void awaitDirectorSongContext(songId, job.signal).catch((ctxErr) => {
+            request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Background song context warmup failed');
+          });
           if (await job.checkCancelled()) throw new CancelledError();
 
           const res = await refineConcept({
@@ -266,7 +269,9 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
       });
 
       for (const key of obsoleteKeys) {
-        void deleteFromR2('versions', key).catch(() => {});
+        void deleteFromR2('versions', key).catch((delErr) => {
+          request.log.warn({ err: delErr, key }, '[DirectorPlan] Failed to delete obsolete concept key');
+        });
       }
 
       return reply.send({ wip: await presentWipAsync(wip) });
@@ -285,7 +290,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
     {
       preHandler: [
         prepareDirectorRoute(storyboardBody, 'Invalid storyboard request'),
-        requireSessionPayment(PRICING.storyboard),
+        requireSessionPayment(PRICING.storyboard, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -335,7 +340,10 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
                   ? 'Syncing stems, rhythm & lyric timestamps'
                   : 'Synced stems, rhythm & lyric timestamps',
             });
-          }).catch(() => null);
+          }).catch((ctxErr) => {
+            request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Song context sync unavailable; falling back to fast score');
+            return null;
+          });
 
           const isFreshPlan =
             !sectionId &&
