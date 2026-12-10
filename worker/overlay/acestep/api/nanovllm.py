@@ -1,13 +1,912 @@
-"""Fast nanovllm decode acceleration and 5Hz LM startup warmup."""
+"""Fast nanovllm decode acceleration, Blackwell sm_120 FlashAttention-2 & FP8 E4M3 KV cache, and 5Hz LM warmup."""
 from __future__ import annotations
 
+import contextvars
+import copy
+import os
+import threading
 import types
-from typing import Any
+from typing import Any, Callable, Optional
 
 try:
     import torch
+    import torch.nn.functional as F
 except ImportError:
     torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+
+FP8_E4M3_MAX = 448.0
+DEFAULT_KV_CACHE_DTYPE = "bf16"
+DEFAULT_KV_MEMORY_UTILIZATION = 0.50
+DEFAULT_CONTINUOUS_BATCH_MAX_SEQS = 32
+FAST_NUCLEUS_TOP_K = 256
+_SUPPORTED_ATTENTION_BACKENDS = ("flash_attn_2", "sdpa")
+_FORBIDDEN_ATTENTION_BACKENDS = ("cutile", "cu_tile", "triton_cutile")
+
+
+def resolve_kv_memory_utilization(explicit: Optional[float] = None) -> float:
+    """Resolve target nanovllm gpu_memory_utilization (default 0.50 on 96 GB GPU -> ~10 GB KV cache)."""
+    if explicit is not None:
+        return max(0.10, min(0.85, float(explicit)))
+    raw = (os.getenv("ACESTEP_LM_GPU_MEMORY_UTILIZATION") or "").strip()
+    if raw:
+        try:
+            return max(0.10, min(0.85, float(raw)))
+        except ValueError:
+            pass
+    return DEFAULT_KV_MEMORY_UTILIZATION
+
+
+def configure_kv_memory_utilization(llm_handler: Any = None, *, target_utilization: Optional[float] = None) -> float:
+    """Raise nanovllm adaptive gpu_memory_utilization floor (0.415 -> 0.50) before LLM initialization."""
+    target = resolve_kv_memory_utilization(target_utilization)
+
+    def _patch_fn(owner: Any, attr: str = "get_gpu_memory_utilization") -> None:
+        orig = getattr(owner, attr, None)
+        if not callable(orig) or getattr(orig, "_rawchunks_kv_util_patched", False):
+            return
+
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            res = orig(*args, **kwargs)
+            if isinstance(res, tuple):
+                if not res:
+                    return res
+                return (max(float(res[0]), target), *res[1:])
+            if isinstance(res, list):
+                if not res:
+                    return res
+                return [max(float(res[0]), target), *res[1:]]
+            return max(float(res), target)
+
+        _wrapped._rawchunks_kv_util_patched = True  # type: ignore[attr-defined]
+        setattr(owner, attr, _wrapped)
+
+    try:
+        import acestep.llm_inference as llm_inf
+
+        _patch_fn(llm_inf)
+    except ImportError:
+        pass
+
+    if llm_handler is not None:
+        _patch_fn(llm_handler)
+    return target
+
+
+def _clone_constrained_processor(proc: Any) -> Any:
+    """Create a thread-isolated copy of a constrained FSM logits processor keeping heavy refs shared."""
+    clone = copy.copy(proc)
+    state = getattr(clone, "__dict__", None)
+    if isinstance(state, dict):
+        for key, val in list(state.items()):
+            if isinstance(val, list):
+                state[key] = list(val)
+            elif isinstance(val, dict):
+                state[key] = dict(val)
+            elif isinstance(val, set):
+                state[key] = set(val)
+            elif isinstance(val, bytearray):
+                state[key] = bytearray(val)
+    return clone
+
+
+class _ThreadLocalProcessorProxy:
+    """Per-thread proxy isolating mutable FSM state (`state`, `target_codes`, `codes_count`) across concurrent requests."""
+
+    def __init__(self, base: Any) -> None:
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "_tls", threading.local())
+
+    def _current(self) -> Any:
+        tls = object.__getattribute__(self, "_tls")
+        inst = getattr(tls, "proc", None)
+        if inst is None:
+            inst = _clone_constrained_processor(object.__getattribute__(self, "_base"))
+            tls.proc = inst
+        return inst
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._current(), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._current(), name, value)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._current()(*args, **kwargs)
+
+
+def _unwrap_sampling_params_for_thread(sampling_params: Any, count: int) -> list[Any]:
+    """Normalize sampling_params to a per-prompt list with concrete thread-isolated logits_processor instances."""
+    sp_list = list(sampling_params) if isinstance(sampling_params, (list, tuple)) else [sampling_params] * count
+    if len(sp_list) == 1 and count > 1:
+        sp_list = [sp_list[0]] * count
+    resolved_proxies: dict[int, Any] = {}
+    out: list[Any] = []
+    for sp in sp_list:
+        lp = getattr(sp, "logits_processor", None)
+        if isinstance(lp, _ThreadLocalProcessorProxy):
+            pid = id(lp)
+            current_inst = lp._current()
+            base_inst = object.__getattribute__(lp, "_base")
+            concrete = resolved_proxies.get(pid)
+            if concrete is None:
+                concrete = _clone_constrained_processor(current_inst)
+                resolved_proxies[pid] = concrete
+            sp_copy = copy.copy(sp)
+            sp_copy.logits_processor = concrete
+            upd = getattr(sp_copy, "logits_processor_update_state", None)
+            upd_self = getattr(upd, "__self__", None) if callable(upd) else None
+            if callable(upd) and (upd_self is lp or upd_self is current_inst or upd_self is base_inst):
+                fn_name = getattr(upd, "__name__", "update_state")
+                sp_copy.logits_processor_update_state = getattr(concrete, fn_name, concrete.update_state)
+            out.append(sp_copy)
+        else:
+            out.append(sp)
+    return out
+
+
+class _BatchRequest:
+    __slots__ = (
+        "prompts",
+        "sampling_params",
+        "unconditional_prompts",
+        "is_cfg",
+        "cancel_check",
+        "seq_ids",
+        "all_seq_objs",
+        "outputs",
+        "result",
+        "error",
+        "done",
+    )
+
+    def __init__(
+        self,
+        prompts: list[Any],
+        sampling_params: list[Any],
+        unconditional_prompts: Optional[list[Any]],
+        cancel_check: Callable[[], None],
+    ) -> None:
+        self.prompts = prompts
+        self.sampling_params = sampling_params
+        self.unconditional_prompts = unconditional_prompts
+        self.is_cfg = unconditional_prompts is not None or any(
+            float(getattr(sp, "cfg_scale", 1.0) or 1.0) > 1.0 for sp in sampling_params
+        )
+        self.cancel_check = cancel_check
+        self.seq_ids: list[int] = []
+        self.all_seq_objs: list[Any] = []
+        self.outputs: dict[int, dict[str, Any]] = {}
+        self.result: Optional[list[dict[str, Any]]] = None
+        self.error: Optional[BaseException] = None
+        self.done = threading.Event()
+
+    @property
+    def slot_cost(self) -> int:
+        return len(self.prompts) * (2 if self.is_cfg else 1)
+
+
+class ContinuousBatchScheduler:
+    """Single-driver-thread continuous-batching scheduler for nanovllm LLMEngine.
+
+    Concurrently arriving requests from multiple HTTP worker threads are queued and
+    batched step-by-step on one dedicated GPU driver thread (preserving strict CFG
+    cohort pairing, per-request FSM isolation, and per-request cancellation without
+    disrupting healthy concurrent generations).
+    """
+
+    def __init__(
+        self,
+        llm: Any,
+        *,
+        reset_context_fn: Optional[Callable[[], None]] = None,
+        cancel_check_fn: Optional[Callable[[], None]] = None,
+        cancel_error_cls: type[BaseException] = RuntimeError,
+        max_batch_seqs: int = DEFAULT_CONTINUOUS_BATCH_MAX_SEQS,
+    ) -> None:
+        self.llm = llm
+        self._reset_context = reset_context_fn
+        self._default_cancel_check = cancel_check_fn
+        self._cancel_error_cls = cancel_error_cls
+        cfg_max = getattr(getattr(llm, "scheduler", None), "max_num_seqs", None)
+        cap = int(cfg_max) if isinstance(cfg_max, int) and cfg_max > 0 else max_batch_seqs
+        self.max_batch_seqs = max(2, min(int(max_batch_seqs), cap))
+        self._cond = threading.Condition(threading.Lock())
+        self._pending: list[_BatchRequest] = []
+        self._stop = False
+        self._driver = threading.Thread(
+            target=self._driver_loop,
+            name="nanovllm-continuous-batch",
+            daemon=True,
+        )
+        self._driver.start()
+
+    def close(self, timeout: float = 5.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        if self._driver.is_alive():
+            self._driver.join(timeout=timeout)
+
+    def _decode_tokens(self, token_ids: list[int]) -> str:
+        tok = getattr(self.llm, "tokenizer", None)
+        decode_fn = getattr(tok, "decode", None) if tok is not None else None
+        if not callable(decode_fn):
+            return ""
+        try:
+            return str(decode_fn(token_ids))
+        except Exception:
+            return ""
+
+    def _add_one_prompt(
+        self,
+        prompt: Any,
+        sp: Any,
+        uncond_prompt: Any,
+    ) -> tuple[int, list[Any]]:
+        scheduler = getattr(self.llm, "scheduler", None)
+        waiting = getattr(scheduler, "waiting", None)
+        before_ids = {getattr(s, "seq_id", None) for s in waiting} if waiting is not None else set()
+
+        if uncond_prompt is not None:
+            ret = self.llm.add_request(prompt, sp, unconditional_prompt=uncond_prompt)
+        else:
+            ret = self.llm.add_request(prompt, sp)
+
+        added_objs: list[Any] = []
+        if waiting is not None:
+            for seq in waiting:
+                sid = getattr(seq, "seq_id", None)
+                if sid is not None and sid not in before_ids:
+                    added_objs.append(seq)
+
+        if isinstance(ret, int):
+            return ret, added_objs
+        if hasattr(ret, "seq_id"):
+            return int(ret.seq_id), added_objs
+        for seq in added_objs:
+            if not getattr(seq, "is_unconditional", False):
+                return int(seq.seq_id), added_objs
+        if added_objs:
+            return int(added_objs[0].seq_id), added_objs
+        raise RuntimeError("nanovllm add_request did not enqueue a sequence with seq_id")
+
+    def _abort_request_sequences(self, req: _BatchRequest, remaining_active: int) -> None:
+        scheduler = getattr(self.llm, "scheduler", None)
+        abort_ids = {getattr(s, "seq_id", None) for s in req.all_seq_objs} | set(req.seq_ids)
+        for seq in list(req.all_seq_objs):
+            paired = getattr(seq, "paired_seq", None)
+            if paired is not None and hasattr(paired, "seq_id"):
+                abort_ids.add(paired.seq_id)
+        abort_ids.discard(None)
+
+        if scheduler is not None and abort_ids:
+            block_manager = getattr(scheduler, "block_manager", None)
+            for queue_name in ("waiting", "running"):
+                q = getattr(scheduler, queue_name, None)
+                if q is None:
+                    continue
+                kept = []
+                removed = []
+                for seq in list(q):
+                    if getattr(seq, "seq_id", None) in abort_ids:
+                        removed.append(seq)
+                    else:
+                        kept.append(seq)
+                if removed:
+                    if hasattr(q, "clear") and hasattr(q, "extend"):
+                        q.clear()
+                        q.extend(kept)
+                    else:
+                        setattr(scheduler, queue_name, type(q)(kept))
+                    for seq in removed:
+                        if block_manager is not None and getattr(seq, "block_table", None):
+                            try:
+                                block_manager.deallocate(seq)
+                            except Exception:
+                                pass
+
+        if remaining_active <= 0:
+            if callable(self._reset_context):
+                try:
+                    self._reset_context()
+                except Exception:
+                    pass
+            if hasattr(self.llm, "reset"):
+                try:
+                    self.llm.reset()
+                except Exception:
+                    pass
+
+    def _driver_loop(self) -> None:
+        active_cohort: Optional[bool] = None
+        last_cohort: Optional[bool] = None
+        active_reqs: list[_BatchRequest] = []
+        seq_to_req: dict[int, tuple[_BatchRequest, int]] = {}
+
+        while True:
+            admitted: list[_BatchRequest] = []
+            with self._cond:
+                while not active_reqs and not self._pending and not self._stop:
+                    self._cond.wait(timeout=0.5)
+                if self._stop and not active_reqs and not self._pending:
+                    return
+                if not active_reqs:
+                    active_cohort = None
+                if self._pending:
+                    starting_fresh = not active_reqs
+                    if active_cohort is None:
+                        if last_cohort is not None and any(r.is_cfg != last_cohort for r in self._pending):
+                            active_cohort = not last_cohort
+                        else:
+                            active_cohort = self._pending[0].is_cfg
+                    opposite_waiting = any(r.is_cfg != active_cohort for r in self._pending)
+                    # Admit a full batch on fresh waves and continuously when homogeneous; once opposite-cohort
+                    # requests wait, drain active_reqs cleanly so non-CFG calls never starve behind CFG load.
+                    if starting_fresh or not opposite_waiting:
+                        used_slots = sum(r.slot_cost for r in active_reqs)
+                        idx = 0
+                        while idx < len(self._pending):
+                            cand = self._pending[idx]
+                            if cand.is_cfg == active_cohort and (
+                                (starting_fresh and not admitted)
+                                or used_slots + cand.slot_cost <= self.max_batch_seqs
+                            ):
+                                admitted.append(self._pending.pop(idx))
+                                used_slots += cand.slot_cost
+                            else:
+                                idx += 1
+                    if admitted or active_reqs:
+                        last_cohort = active_cohort
+
+            # Enqueue admitted cohort requests into nanovllm
+            for req in admitted:
+                try:
+                    req.cancel_check()
+                    uncond_list = req.unconditional_prompts or [None] * len(req.prompts)
+                    for p_idx, (prompt, sp, up) in enumerate(zip(req.prompts, req.sampling_params, uncond_list)):
+                        sid, objs = self._add_one_prompt(prompt, sp, up)
+                        req.seq_ids.append(sid)
+                        req.all_seq_objs.extend(objs)
+                        seq_to_req[sid] = (req, p_idx)
+                    active_reqs.append(req)
+                except BaseException as exc:
+                    for sid in req.seq_ids:
+                        seq_to_req.pop(sid, None)
+                    self._abort_request_sequences(req, len(active_reqs))
+                    req.error = exc
+                    req.done.set()
+
+            if not active_reqs:
+                active_cohort = None
+                continue
+
+            # Cooperative cancellation check per active request before stepping
+            for req in list(active_reqs):
+                try:
+                    req.cancel_check()
+                except BaseException as exc:
+                    active_reqs.remove(req)
+                    for sid in req.seq_ids:
+                        seq_to_req.pop(sid, None)
+                    self._abort_request_sequences(req, len(active_reqs))
+                    req.error = exc
+                    req.done.set()
+
+            if not active_reqs:
+                active_cohort = None
+                continue
+
+            try:
+                outputs, _ = self.llm.step()
+            except BaseException as exc:
+                if callable(self._reset_context):
+                    try:
+                        self._reset_context()
+                    except Exception:
+                        pass
+                if hasattr(self.llm, "reset"):
+                    try:
+                        self.llm.reset()
+                    except Exception:
+                        pass
+                for req in active_reqs:
+                    req.error = exc
+                    req.done.set()
+                active_reqs.clear()
+                seq_to_req.clear()
+                active_cohort = None
+                continue
+
+            for seq_id, token_ids in outputs:
+                entry = seq_to_req.pop(seq_id, None)
+                if entry is None:
+                    continue
+                req, p_idx = entry
+                tok_list = list(token_ids)
+                req.outputs[p_idx] = {
+                    "text": self._decode_tokens(tok_list),
+                    "token_ids": tok_list,
+                }
+                if len(req.outputs) >= len(req.prompts):
+                    req.result = [req.outputs[i] for i in range(len(req.prompts))]
+                    if req in active_reqs:
+                        active_reqs.remove(req)
+                    req.done.set()
+
+            if active_reqs and self.llm.is_finished():
+                for req in list(active_reqs):
+                    req.error = RuntimeError("nanovllm engine finished before all batched sequences completed")
+                    for sid in req.seq_ids:
+                        seq_to_req.pop(sid, None)
+                    active_reqs.remove(req)
+                    req.done.set()
+                active_cohort = None
+
+    def generate_impl(
+        self,
+        prompts: Any,
+        sampling_params: Any,
+        use_tqdm: bool = False,
+        unconditional_prompts: Any = None,
+    ) -> list[dict[str, Any]]:
+        _ = use_tqdm
+        prompt_list = list(prompts) if isinstance(prompts, (list, tuple)) else [prompts]
+        if not prompt_list:
+            return []
+        uncond_list: Optional[list[Any]] = None
+        if unconditional_prompts is not None:
+            uncond_list = (
+                list(unconditional_prompts)
+                if isinstance(unconditional_prompts, (list, tuple))
+                else [unconditional_prompts]
+            )
+            if len(uncond_list) != len(prompt_list):
+                raise ValueError(
+                    f"unconditional_prompts length ({len(uncond_list)}) != prompts length ({len(prompt_list)})"
+                )
+        sp_list = _unwrap_sampling_params_for_thread(sampling_params, len(prompt_list))
+
+        caller_ctx = contextvars.copy_context()
+        base_check = self._default_cancel_check
+
+        def _check_caller_cancel() -> None:
+            if callable(base_check):
+                caller_ctx.run(base_check)
+
+        _check_caller_cancel()
+        req = _BatchRequest(prompt_list, sp_list, uncond_list, _check_caller_cancel)
+        with self._cond:
+            self._pending.append(req)
+            self._cond.notify_all()
+
+        req.done.wait()
+        if req.error is not None:
+            raise req.error
+        return req.result or []
+
+
+def _sync_remaining_fsm_states(seqs: list[Any], out_tokens: Any) -> None:
+    """Propagate FSM update_state to target_seqs[1:] after upstream model_runner.run updates only seqs[0]."""
+    if not isinstance(out_tokens, (list, tuple)) or len(out_tokens) <= 1 or not seqs:
+        return
+    is_cfg_batch = (
+        len(seqs) >= 2
+        and len(seqs) % 2 == 0
+        and float(getattr(seqs[0], "cfg_scale", 1.0) or 1.0) > 1.0
+        and getattr(seqs[0], "paired_seq", None) is not None
+    )
+    target_seqs = seqs[: len(seqs) // 2] if is_cfg_batch else seqs
+    if len(target_seqs) != len(out_tokens):
+        return
+    updated_procs: set[int] = set()
+    first_lp = getattr(target_seqs[0], "logits_processor", None)
+    first_upd = getattr(target_seqs[0], "logits_processor_update_state", None)
+    if first_lp is not None:
+        updated_procs.add(id(first_lp))
+    elif callable(first_upd):
+        updated_procs.add(id(first_upd))
+    for s, tok in zip(target_seqs[1:], out_tokens[1:]):
+        upd = getattr(s, "logits_processor_update_state", None)
+        if callable(upd):
+            lp = getattr(s, "logits_processor", None)
+            proc_id = id(lp) if lp is not None else id(upd)
+            if proc_id not in updated_procs:
+                upd(tok)
+                updated_procs.add(proc_id)
+
+
+def fast_nucleus_sample(
+    logits: torch.Tensor,
+    temperatures: Optional[torch.Tensor] = None,
+    *,
+    top_ks: Optional[torch.Tensor] = None,
+    top_ps: Optional[torch.Tensor] = None,
+    max_k: int = FAST_NUCLEUS_TOP_K,
+) -> torch.Tensor:
+    """GPU-resident top-k/top-p nucleus sampling with exact full-vocab Z and zero CPU .item() sync stalls."""
+    logits_f = logits.float()
+    if temperatures is not None:
+        t = temperatures.to(device=logits_f.device, dtype=logits_f.dtype).clamp_min(1e-6)
+        if t.ndim == 1:
+            t = t.unsqueeze(-1)
+        logits_f = logits_f / t
+
+    vocab = int(logits_f.shape[-1])
+    if top_ks is None and top_ps is None:
+        probs = torch.softmax(logits_f, dim=-1)
+        return probs.div_(torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)).argmax(dim=-1)
+
+    k = min(vocab, max(1, int(max_k)))
+    top_vals, top_idx = torch.topk(logits_f, k=k, dim=-1, largest=True, sorted=True)
+    log_z = torch.logsumexp(logits_f, dim=-1, keepdim=True)
+    top_probs = torch.where(
+        torch.isfinite(top_vals),
+        torch.exp(top_vals - log_z),
+        torch.zeros_like(top_vals),
+    )
+
+    ranks = torch.arange(k, device=logits_f.device, dtype=torch.long).unsqueeze(0)
+    keep = torch.ones_like(top_probs, dtype=torch.bool)
+
+    if top_ks is not None:
+        tk = top_ks.to(device=logits_f.device, dtype=torch.long)
+        if tk.ndim == 1:
+            tk = tk.unsqueeze(-1)
+        tk_eff = torch.where(tk > 0, tk, torch.full_like(tk, k))
+        keep = keep & (ranks < tk_eff)
+
+    if top_ps is not None:
+        tp = top_ps.to(device=logits_f.device, dtype=logits_f.dtype)
+        if tp.ndim == 1:
+            tp = tp.unsqueeze(-1)
+        cum_before = torch.cumsum(top_probs, dim=-1) - top_probs
+        keep = keep & ((tp >= 1.0) | (cum_before < tp))
+
+    keep[:, 0] = True
+    masked_probs = torch.where(keep, top_probs, torch.zeros_like(top_probs))
+    gumbel_scores = masked_probs / torch.empty_like(masked_probs).exponential_(1).clamp_min_(1e-10)
+    picked_rank = gumbel_scores.argmax(dim=-1, keepdim=True)
+    return top_idx.gather(-1, picked_rank).squeeze(-1)
+
+
+def resolve_attention_backend(explicit: Optional[str] = None) -> str:
+    """Resolve and validate the Blackwell sm_120 attention backend (strictly forbids CuTile)."""
+    raw = (explicit if explicit is not None else os.getenv("ACESTEP_ATTENTION_BACKEND", "flash_attn_2")).strip().lower()
+    if not raw:
+        raw = "flash_attn_2"
+    if raw in _FORBIDDEN_ATTENTION_BACKENDS:
+        raise ValueError(
+            f"Unsupported attention backend '{raw}': Blackwell sm_120 (128 KB unified SMEM, 99 KB max dynamic) "
+            "requires flash_attn_2 or sdpa and cannot run CuTile."
+        )
+    if raw not in _SUPPORTED_ATTENTION_BACKENDS:
+        raise ValueError(
+            f"Unsupported ACESTEP_ATTENTION_BACKEND '{raw}'; expected one of {_SUPPORTED_ATTENTION_BACKENDS}"
+        )
+    return raw
+
+
+def resolve_kv_cache_dtype(explicit: Optional[str] = None) -> Any:
+    """Resolve KV-cache storage dtype from ACESTEP_LM_KV_DTYPE (default bf16 for CUDA Graph capture)."""
+    if torch is None:
+        return None
+    raw = (
+        explicit if explicit is not None else os.getenv("ACESTEP_LM_KV_DTYPE", DEFAULT_KV_CACHE_DTYPE)
+    ).strip().lower()
+    if not raw or raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if raw in ("fp16", "float16"):
+        return torch.float16
+    if raw in ("fp8", "fp8_e4m3", "float8_e4m3fn"):
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if fp8_dtype is None:
+            raise RuntimeError("ACESTEP_LM_KV_DTYPE=fp8_e4m3 requested but torch.float8_e4m3fn is unavailable")
+        return fp8_dtype
+    raise ValueError(f"Unsupported ACESTEP_LM_KV_DTYPE '{raw}'; expected bf16, fp16, or fp8_e4m3")
+
+
+class KvQuantizer:
+    """Per-token per-head dynamic FP8 E4M3FN KV-cache quantizer/dequantizer for Blackwell sm_120."""
+
+    def __init__(self, max_val: float = FP8_E4M3_MAX) -> None:
+        self.max_val = float(max_val)
+
+    def quantize(self, tensor: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Quantize [..., head_dim] float tensor -> (fp8_e4m3fn [..., head_dim], fp32 scale [...])."""
+        x_f32 = tensor.float()
+        scale = (x_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) / self.max_val).to(torch.float32)
+        q = (x_f32 / scale).clamp(-self.max_val, self.max_val).to(torch.float8_e4m3fn)
+        return q, scale.squeeze(-1)
+
+    def dequantize(
+        self,
+        quantized: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        dtype: Any = None,
+    ) -> torch.Tensor:
+        """Dequantize fp8_e4m3fn [..., head_dim] with fp32 scale [...] back to compute dtype."""
+        out = quantized.float() * scale.unsqueeze(-1)
+        return out.to(dtype=dtype) if dtype is not None else out
+
+    def store_paged(
+        self,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+        slot_mapping: torch.Tensor,
+    ) -> None:
+        """Quantize incoming K/V [N, H_kv, D] to FP8 E4M3 and scatter into paged KV cache slots."""
+        num_kv_heads, head_dim = int(key.shape[1]), int(key.shape[2])
+        valid_mask = slot_mapping != -1
+        if not bool(valid_mask.any()):
+            return
+        valid_slots = slot_mapping[valid_mask].long()
+        k_valid = key[valid_mask]
+        v_valid = value[valid_mask]
+        k_q, k_s = self.quantize(k_valid)
+        v_q, v_s = self.quantize(v_valid)
+        k_flat = k_cache.reshape(-1, num_kv_heads, head_dim)
+        v_flat = v_cache.reshape(-1, num_kv_heads, head_dim)
+        ks_flat = k_scale.reshape(-1, num_kv_heads)
+        vs_flat = v_scale.reshape(-1, num_kv_heads)
+        k_flat[valid_slots] = k_q
+        v_flat[valid_slots] = v_q
+        ks_flat[valid_slots] = k_s
+        vs_flat[valid_slots] = v_s
+
+    def gather_dequantized(
+        self,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+        block_indices: torch.Tensor,
+        seq_len: int,
+        *,
+        dtype: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather paged FP8 blocks for one sequence and dequantize to [seq_len, H_kv, D]."""
+        num_kv_heads, head_dim = int(k_cache.shape[2]), int(k_cache.shape[3])
+        idx = block_indices.long()
+        kq = k_cache[idx].reshape(-1, num_kv_heads, head_dim)[:seq_len]
+        vq = v_cache[idx].reshape(-1, num_kv_heads, head_dim)[:seq_len]
+        ks = k_scale[idx].reshape(-1, num_kv_heads)[:seq_len]
+        vs = v_scale[idx].reshape(-1, num_kv_heads)[:seq_len]
+        return (
+            self.dequantize(kq, ks, dtype=dtype),
+            self.dequantize(vq, vs, dtype=dtype),
+        )
+
+
+def _run_sdpa_attention(
+    qi: torch.Tensor,
+    ki: torch.Tensor,
+    vi: torch.Tensor,
+    *,
+    scale: float,
+    is_causal: bool,
+    enable_gqa: bool,
+    prefer_flash: bool,
+) -> torch.Tensor:
+    """Execute PyTorch SDPA, preferring FlashAttention-2 SDP kernel on CUDA Blackwell sm_120."""
+    if prefer_flash and qi.is_cuda and hasattr(torch.nn, "attention") and hasattr(torch.nn.attention, "sdpa_kernel"):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            return F.scaled_dot_product_attention(
+                qi, ki, vi, scale=scale, is_causal=is_causal, enable_gqa=enable_gqa
+            )
+    return F.scaled_dot_product_attention(
+        qi, ki, vi, scale=scale, is_causal=is_causal, enable_gqa=enable_gqa
+    )
+
+
+def install_attention_and_kv_cache(
+    runner: Any,
+    *,
+    attention_backend: Optional[str] = None,
+    kv_dtype: Optional[str] = None,
+    get_context_fn: Any = None,
+) -> dict[str, Any]:
+    """Wire Blackwell sm_120 FlashAttention-2 dispatch and active FP8 E4M3 KV-cache hooks into nanovllm Attention layers.
+
+    Every patched Attention layer actively invokes ``KvQuantizer.store_paged`` on KV writes and
+    ``KvQuantizer.gather_dequantized`` on KV reads when ``fp8_e4m3`` is selected (halving KV-cache bytes).
+    """
+    if torch is None:
+        return {"backend": "none", "kv_dtype": "none", "layers": 0}
+    backend = resolve_attention_backend(attention_backend)
+    target_dtype = resolve_kv_cache_dtype(kv_dtype)
+    if get_context_fn is None:
+        from nanovllm.utils.context import get_context as get_context_fn
+
+    attn_modules = [
+        m
+        for m in runner.model.modules()
+        if hasattr(m, "k_cache") and hasattr(m, "v_cache") and callable(getattr(m, "forward", None))
+    ]
+    if not attn_modules:
+        return {"backend": backend, "kv_dtype": str(target_dtype), "layers": 0}
+
+    flash_varlen_fn = None
+    if backend == "flash_attn_2":
+        try:
+            from flash_attn import flash_attn_varlen_func
+
+            flash_varlen_fn = flash_attn_varlen_func
+        except ImportError:
+            flash_varlen_fn = None
+
+    use_fp8 = target_dtype == getattr(torch, "float8_e4m3fn", None)
+    if use_fp8:
+        quantizer = KvQuantizer()
+        first_k = attn_modules[0].k_cache
+        if isinstance(first_k, torch.Tensor) and first_k.numel() > 0:
+            num_layers = len(attn_modules)
+            num_blocks, block_size, num_kv_heads, head_dim = (
+                int(first_k.shape[0]),
+                int(first_k.shape[1]),
+                int(first_k.shape[2]),
+                int(first_k.shape[3]),
+            )
+            cache_dev = first_k.device
+            # Reallocate paged KV cache in 1-byte FP8 E4M3FN (50% reduction vs BF16) + compact FP32 head scales.
+            fp8_kv_cache = torch.zeros(
+                (2, num_layers, num_blocks, block_size, num_kv_heads, head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=cache_dev,
+            )
+            fp8_kv_scales = torch.ones(
+                (2, num_layers, num_blocks, block_size, num_kv_heads),
+                dtype=torch.float32,
+                device=cache_dev,
+            )
+            if hasattr(runner, "kv_cache"):
+                runner.kv_cache = fp8_kv_cache
+            runner.kv_scales = fp8_kv_scales
+            for layer_idx, mod in enumerate(attn_modules):
+                mod.k_cache = fp8_kv_cache[0, layer_idx]
+                mod.v_cache = fp8_kv_cache[1, layer_idx]
+                mod.k_scale = fp8_kv_scales[0, layer_idx]
+                mod.v_scale = fp8_kv_scales[1, layer_idx]
+
+        def _make_fp8_forward(prefer_flash: bool):
+            def _fp8_forward(self_m: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+                context = get_context_fn()
+                k_cache, v_cache = self_m.k_cache, self_m.v_cache
+                k_scale = getattr(self_m, "k_scale", None)
+                v_scale = getattr(self_m, "v_scale", None)
+                if (
+                    isinstance(k_cache, torch.Tensor)
+                    and k_cache.numel() > 0
+                    and k_scale is not None
+                    and v_scale is not None
+                    and context.slot_mapping is not None
+                ):
+                    quantizer.store_paged(k, v, k_cache, v_cache, k_scale, v_scale, context.slot_mapping)
+
+                num_heads = int(self_m.num_heads)
+                num_kv_heads = int(self_m.num_kv_heads)
+                scale = float(self_m.scale)
+                enable_gqa = num_heads != num_kv_heads
+
+                if context.is_prefill:
+                    if context.block_tables is None:
+                        if prefer_flash and flash_varlen_fn is not None and q.is_cuda:
+                            return flash_varlen_fn(
+                                q,
+                                k,
+                                v,
+                                max_seqlen_q=context.max_seqlen_q,
+                                cu_seqlens_q=context.cu_seqlens_q,
+                                max_seqlen_k=context.max_seqlen_k,
+                                cu_seqlens_k=context.cu_seqlens_k,
+                                softmax_scale=scale,
+                                causal=True,
+                                block_table=None,
+                            )
+                        num_seqs = int(context.cu_seqlens_q.shape[0]) - 1
+                        outputs = []
+                        for i in range(num_seqs):
+                            qs = int(context.cu_seqlens_q[i].item())
+                            qe = int(context.cu_seqlens_q[i + 1].item())
+                            ks_i = int(context.cu_seqlens_k[i].item())
+                            ke_i = int(context.cu_seqlens_k[i + 1].item())
+                            qi = q[qs:qe].unsqueeze(0).transpose(1, 2)
+                            ki = k[ks_i:ke_i].unsqueeze(0).transpose(1, 2)
+                            vi = v[ks_i:ke_i].unsqueeze(0).transpose(1, 2)
+                            oi = _run_sdpa_attention(
+                                qi, ki, vi, scale=scale, is_causal=True, enable_gqa=enable_gqa, prefer_flash=prefer_flash
+                            )
+                            outputs.append(oi.transpose(1, 2).squeeze(0))
+                        return torch.cat(outputs, dim=0)
+
+                    block_sz = int(k_cache.shape[1])
+                    num_seqs = int(context.cu_seqlens_q.shape[0]) - 1
+                    outputs = []
+                    for i in range(num_seqs):
+                        qs = int(context.cu_seqlens_q[i].item())
+                        qe = int(context.cu_seqlens_q[i + 1].item())
+                        k_len = int(context.cu_seqlens_k[i + 1].item() - context.cu_seqlens_k[i].item())
+                        num_blocks_needed = (k_len + block_sz - 1) // block_sz
+                        block_indices = context.block_tables[i, :num_blocks_needed]
+                        ki, vi = quantizer.gather_dequantized(
+                            k_cache, v_cache, k_scale, v_scale, block_indices, k_len, dtype=q.dtype
+                        )
+                        qi = q[qs:qe].unsqueeze(0).transpose(1, 2)
+                        oi = _run_sdpa_attention(
+                            qi,
+                            ki.unsqueeze(0).transpose(1, 2),
+                            vi.unsqueeze(0).transpose(1, 2),
+                            scale=scale,
+                            is_causal=True,
+                            enable_gqa=enable_gqa,
+                            prefer_flash=prefer_flash,
+                        )
+                        outputs.append(oi.transpose(1, 2).squeeze(0))
+                    return torch.cat(outputs, dim=0)
+
+                # Decode: dequantize paged FP8 KV blocks for each sequence and attend with query token.
+                q_dec = q.unsqueeze(1) if q.ndim == 3 else q
+                batch_size = int(q_dec.shape[0])
+                block_sz = int(k_cache.shape[1])
+                outputs = []
+                for i in range(batch_size):
+                    ctx_len = int(context.context_lens[i].item())
+                    num_blocks_needed = (ctx_len + block_sz - 1) // block_sz
+                    block_indices = context.block_tables[i, :num_blocks_needed]
+                    ki, vi = quantizer.gather_dequantized(
+                        k_cache, v_cache, k_scale, v_scale, block_indices, ctx_len, dtype=q.dtype
+                    )
+                    qi = q_dec[i].unsqueeze(0).transpose(1, 2)
+                    oi = _run_sdpa_attention(
+                        qi,
+                        ki.unsqueeze(0).transpose(1, 2),
+                        vi.unsqueeze(0).transpose(1, 2),
+                        scale=scale,
+                        is_causal=False,
+                        enable_gqa=enable_gqa,
+                        prefer_flash=prefer_flash,
+                    )
+                    outputs.append(oi.transpose(1, 2).squeeze(0))
+                return torch.stack(outputs, dim=0)
+
+            return _fp8_forward
+
+        fp8_fn = _make_fp8_forward(backend == "flash_attn_2")
+        for mod in attn_modules:
+            mod.forward = types.MethodType(fp8_fn, mod)
+
+        # Invalidate pre-captured BF16 CUDA graphs only when explicitly switching cache tensors to FP8.
+        if hasattr(runner, "graphs") and getattr(runner, "graphs", None):
+            print("[API Server] Warning: ACESTEP_LM_KV_DTYPE=fp8_e4m3 disables CUDA Graphs; use bf16 (default) for fastest Blackwell decode.")
+            runner.graphs = {}
+            runner.enforce_eager = True
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return {"backend": backend, "kv_dtype": "fp8_e4m3", "layers": len(attn_modules)}
+
+    # Default BF16/FP16 native KV path: keep Blackwell CUDA Graphs active with 0 .item() stalls/token.
+    if backend == "sdpa":
+        for mod in attn_modules:
+            sdpa_method = getattr(mod, "_forward_sdpa", None)
+            if callable(sdpa_method):
+                def _sdpa_only_forward(self_m: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+                    from nanovllm.layers.attention import store_kvcache
+
+                    context = get_context_fn()
+                    if self_m.k_cache.numel() and self_m.v_cache.numel():
+                        store_kvcache(k, v, self_m.k_cache, self_m.v_cache, context.slot_mapping)
+                    return self_m._forward_sdpa(q, k, v, self_m.k_cache, self_m.v_cache, context)
+
+                mod.forward = types.MethodType(_sdpa_only_forward, mod)
+
+    return {"backend": backend, "kv_dtype": str(target_dtype).replace("torch.", ""), "layers": len(attn_modules)}
 
 
 def install_fast_nanovllm(llm_handler: Any) -> None:
@@ -19,16 +918,81 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
     if llm is None or runner is None or getattr(runner, "_fast_nanovllm_installed", False):
         return
     try:
-        import torch.nn.functional as F
         from nanovllm.utils.context import get_context, reset_context
         from acestep.constrained_logits_processor import FSMState
 
+        from acestep.api.http.cancel import JobCancelledError, check_active_job_cancelled
+
+        kv_info = install_attention_and_kv_cache(runner, get_context_fn=get_context)
+
+        def _check_cancel() -> None:
+            check_active_job_cancelled()
+
+        def _reset_llm_once(exc: JobCancelledError) -> None:
+            if getattr(exc, "_nanovllm_reset_done", False):
+                return
+            setattr(exc, "_nanovllm_reset_done", True)
+            try:
+                reset_context()
+            except Exception as reset_exc:
+                print(f"[API Server] Warning: nanovllm reset_context failed during cancellation cleanup: {reset_exc}")
+            if hasattr(llm, "reset"):
+                llm.reset()
+
         orig_generate_impl = llm._generate_impl
+        continuous_batch_enabled = os.getenv("ACESTEP_LM_CONTINUOUS_BATCH", "true").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        supports_continuous_batch = (
+            continuous_batch_enabled
+            and callable(getattr(llm, "add_request", None))
+            and callable(getattr(llm, "step", None))
+            and callable(getattr(llm, "is_finished", None))
+            and getattr(llm, "scheduler", None) is not None
+        )
 
-        def _quiet_generate_impl(self_e: Any, prompts: Any, sampling_params: Any, use_tqdm: bool = False, unconditional_prompts: Any = None):
-            return orig_generate_impl(prompts, sampling_params, use_tqdm=False, unconditional_prompts=unconditional_prompts)
+        if supports_continuous_batch:
+            base_proc = getattr(llm_handler, "constrained_processor", None)
+            if base_proc is not None and not isinstance(base_proc, _ThreadLocalProcessorProxy):
+                llm_handler.constrained_processor = _ThreadLocalProcessorProxy(base_proc)
+            batch_scheduler = ContinuousBatchScheduler(
+                llm,
+                reset_context_fn=reset_context,
+                cancel_check_fn=_check_cancel,
+                cancel_error_cls=JobCancelledError,
+            )
+            llm._rawchunks_batch_scheduler = batch_scheduler
 
-        llm._generate_impl = types.MethodType(_quiet_generate_impl, llm)
+            def _batched_generate(
+                self_e: Any,
+                prompts: Any,
+                sampling_params: Any,
+                use_tqdm: bool = False,
+                unconditional_prompts: Any = None,
+            ):
+                return batch_scheduler.generate_impl(
+                    prompts,
+                    sampling_params,
+                    use_tqdm=False,
+                    unconditional_prompts=unconditional_prompts,
+                )
+
+            llm._generate_impl = types.MethodType(_batched_generate, llm)
+            llm.generate = types.MethodType(_batched_generate, llm)
+            llm_handler._rawchunks_continuous_batch = True
+        else:
+            def _quiet_generate_impl(self_e: Any, prompts: Any, sampling_params: Any, use_tqdm: bool = False, unconditional_prompts: Any = None):
+                try:
+                    _check_cancel()
+                    return orig_generate_impl(prompts, sampling_params, use_tqdm=False, unconditional_prompts=unconditional_prompts)
+                except JobCancelledError as exc:
+                    _reset_llm_once(exc)
+                    raise
+
+            llm._generate_impl = types.MethodType(_quiet_generate_impl, llm)
 
         def _fast_prepare_sample(self_r: Any, seqs: list[Any], is_cfg_batch: bool = False):
             target_seqs = seqs[: len(seqs) // 2] if is_cfg_batch else seqs
@@ -106,8 +1070,7 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
 
         orig_run = runner.run
 
-        @torch.inference_mode()
-        def _fast_run(self_r: Any, seqs: list[Any], is_prefill: bool):
+        def _fast_run_body(self_r: Any, seqs: list[Any], is_prefill: bool):
             if (
                 not is_prefill
                 and self_r.rank == 0
@@ -185,8 +1148,16 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                             if ct is not None:
                                 logits_cfg[i].div_(max(float(ct), 1e-6))
                         temperatures, _, top_ks, top_ps, _ = _fast_prepare_sample(self_r, seqs, is_cfg_batch=True)
-                        picked_list = self_r.sampler(
-                            logits_cfg, temperatures, top_ks=top_ks, top_ps=top_ps, repetition_penalties=None
+                        max_req_k = max(
+                            (int(s.top_k) for s in cond_seqs if s.top_k is not None and s.top_k > 0),
+                            default=0,
+                        )
+                        picked_list = fast_nucleus_sample(
+                            logits_cfg,
+                            temperatures,
+                            top_ks=top_ks,
+                            top_ps=top_ps,
+                            max_k=max(FAST_NUCLEUS_TOP_K, max_req_k),
                         ).tolist()
                     else:
                         logits_f = logits_cfg.float()
@@ -223,7 +1194,19 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                                 updated_procs.add(proc_id)
                         out_tokens.append(token_id)
                     return out_tokens
-            return orig_run(seqs, is_prefill)
+            out_tokens = orig_run(seqs, is_prefill)
+            if getattr(self_r, "rank", 0) == 0:
+                _sync_remaining_fsm_states(seqs, out_tokens)
+            return out_tokens
+
+        @torch.inference_mode()
+        def _fast_run(self_r: Any, seqs: list[Any], is_prefill: bool):
+            try:
+                _check_cancel()
+                return _fast_run_body(self_r, seqs, is_prefill)
+            except JobCancelledError as exc:
+                _reset_llm_once(exc)
+                raise
 
         # Unwrap nanovllm Sampler (and any compiled helper methods) from @torch.compile:
         # PyTorch 2.10 TorchInductor SplitScan fails codegen for dynamic-batch cumsum over 217K vocab.
@@ -257,13 +1240,47 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                     setattr(sampler_obj, attr_name, orig_inst)
                     sampler_unwrapped = True
 
+            orig_sampler_forward = getattr(sampler_obj, "forward", None)
+            if callable(orig_sampler_forward) and not getattr(sampler_obj, "_fast_nucleus_installed", False):
+                def _fast_sampler_forward(
+                    self_s: Any,
+                    logits: torch.Tensor,
+                    temperatures: Optional[torch.Tensor] = None,
+                    top_ks: Optional[torch.Tensor] = None,
+                    top_ps: Optional[torch.Tensor] = None,
+                    repetition_penalties: Optional[torch.Tensor] = None,
+                    *args: Any,
+                    **kwargs: Any,
+                ) -> torch.Tensor:
+                    if repetition_penalties is None and not args and not kwargs:
+                        return fast_nucleus_sample(
+                            logits,
+                            temperatures,
+                            top_ks=top_ks,
+                            top_ps=top_ps,
+                        )
+                    return orig_sampler_forward(
+                        logits,
+                        temperatures,
+                        top_ks=top_ks,
+                        top_ps=top_ps,
+                        repetition_penalties=repetition_penalties,
+                        *args,
+                        **kwargs,
+                    )
+
+                sampler_obj.forward = types.MethodType(_fast_sampler_forward, sampler_obj)
+                sampler_obj._fast_nucleus_installed = True
+
         runner.prepare_sample = types.MethodType(_fast_prepare_sample, runner)
         runner.run_model = types.MethodType(_fast_run_model, runner)
         runner.run = types.MethodType(_fast_run, runner)
         runner._fast_nanovllm_installed = True
         print(
             f"[API Server] Fast nanovllm decode installed "
-            f"(zero-sync run_model/prepare_sample, tqdm=off, audio_lm_head={audio_count}@{audio_start}, sampler_eager={sampler_unwrapped})"
+            f"(backend={kv_info['backend']}, kv_dtype={kv_info['kv_dtype']}, layers={kv_info['layers']}, "
+            f"audio_lm_head={audio_count}@{audio_start}, sampler_eager={sampler_unwrapped}, "
+            f"continuous_batch={supports_continuous_batch})"
         )
     except Exception as exc:
         print(f"[API Server] Warning: Fast nanovllm acceleration skipped: {exc}")
