@@ -503,6 +503,50 @@ export async function drainInFlightUploads(timeoutMs = 25_000): Promise<void> {
   }
 }
 
+function isRetryablePersistError(error: unknown): boolean {
+  if (!(error instanceof Error)) return true;
+  const message = error.message;
+  if (
+    message.includes('Unsupported audio source') ||
+    message.includes('Malformed URL') ||
+    message.includes('exceeds upload limit') ||
+    message.includes('not audio') ||
+    message.includes('Not Found') ||
+    message.includes('Forbidden') ||
+    message.includes('Unauthorized') ||
+    message.includes('Bad Request')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function retryPersist<T>(
+  op: () => Promise<T>,
+  label: string,
+  attempts = 3,
+  delaysMs: readonly number[] = [400, 1200],
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await op();
+    } catch (error) {
+      lastError = error;
+      if (attempt >= attempts || !isRetryablePersistError(error)) {
+        throw error;
+      }
+      const delayMs = delaysMs[Math.min(attempt - 1, delaysMs.length - 1)] ?? 400;
+      console.warn(`[r2] Transient error during ${label} (attempt ${attempt}/${attempts}), retrying in ${delayMs}ms:`, error);
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        timer.unref?.();
+      });
+    }
+  }
+  throw lastError;
+}
+
 export function isInFlightAudio(url: string): boolean {
   if (typeof url !== 'string' || !url) return false;
   return Boolean(inFlightUploads.get(url)?.uploading);
@@ -512,13 +556,19 @@ export function playableUrl(
   destination: string,
   routePrefix: string,
   inFlight?: ReadonlySet<string>,
+  options?: { stripPrefix?: string },
 ): string {
   if (typeof destination !== 'string' || !destination) return destination;
   const apiBaseUrl = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!apiBaseUrl || (!isInFlightAudio(destination) && !inFlight?.has(destination))) return destination;
   const parsed = parseR2Url(destination);
   if (!parsed) return destination;
-  return `${apiBaseUrl}${routePrefix.replace(/\/+$/, '')}/${encodedKey(parsed.key)}`;
+  const normalizedPrefix = routePrefix.replace(/\/+$/, '');
+  const strip =
+    options?.stripPrefix ??
+    (normalizedPrefix === '/api/generation/audio' && parsed.bucket === 'songs' ? 'generated/' : '');
+  const key = strip && parsed.key.startsWith(strip) ? parsed.key.slice(strip.length) : parsed.key;
+  return `${apiBaseUrl}${normalizedPrefix}/${encodedKey(key)}`;
 }
 
 export async function filterInFlightUrls(urls: Iterable<string | null | undefined>): Promise<Set<string>> {
@@ -543,46 +593,58 @@ export async function filterInFlightUrls(urls: Iterable<string | null | undefine
       for (let i = 0; i < remote.length; i++) {
         if (flags[i]) active.add(remote[i]);
       }
-    } catch {
-      // Non-fatal cross-replica check
+    } catch (err) {
+      console.warn('[r2] Cross-replica in-flight upload lookup failed:', formatError(err));
     }
   }
   return active;
 }
 
-export async function resolveInFlightAudio(
-  destination: string,
-): Promise<{ buffer: Buffer; contentType: string } | null> {
-  if (typeof destination !== 'string' || !destination) return null;
-  const cached = await readCachedMedia(destination, { valkeyTtlMs: 90_000 });
-  if (cached) return cached;
-  if (!hasValkeyConfig()) return null;
-  try {
-    const { valkeyWips } = await loadValkey();
-    const workerSource = await valkeyWips.get(`r2:inflight:${destination}`);
-    if (workerSource && workerSource !== destination) {
-      return await readAudio(workerSource, 'audio/wav');
-    }
-  } catch {
-    // Fall through to permanent R2 redirect
+function isAsciiDigits(value: string): boolean {
+  if (!value.length) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
   }
-  return null;
+  return true;
 }
 
-export async function serveMedia(
+function parseByteRange(raw: string): { start?: number; end?: number } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.toLowerCase().startsWith('bytes=')) return null;
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(',')) return null;
+  const dash = spec.indexOf('-');
+  if (dash === -1 || spec.indexOf('-', dash + 1) !== -1) return null;
+  const startRaw = spec.slice(0, dash);
+  const endRaw = spec.slice(dash + 1);
+  if (!startRaw && !endRaw) return null;
+  if (startRaw && !isAsciiDigits(startRaw)) return null;
+  if (endRaw && !isAsciiDigits(endRaw)) return null;
+  return {
+    ...(startRaw ? { start: Number(startRaw) } : {}),
+    ...(endRaw ? { end: Number(endRaw) } : {}),
+  };
+}
+
+function setMediaCrossOriginHeaders(reply: FastifyReply): void {
+  reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+  if (!reply.getHeader('access-control-allow-origin')) {
+    reply.header('Access-Control-Allow-Origin', '*');
+  }
+}
+
+function serveBuffer(
   request: FastifyRequest,
   reply: FastifyReply,
   destination: string,
-  defaultContentType = 'application/octet-stream',
-): Promise<FastifyReply> {
-  const inFlight = await resolveInFlightAudio(destination);
-  if (!inFlight) {
-    reply.header('Cache-Control', 'public, max-age=3600');
-    return reply.redirect(destination, 302);
-  }
-  const { buffer, contentType } = inFlight;
+  media: { buffer: Buffer; contentType: string; etag?: string },
+  defaultContentType: string,
+): FastifyReply {
+  const { buffer, contentType } = media;
   const total = buffer.byteLength;
-  const etag = `"${Buffer.from(blake3(buffer)).toString('hex')}"`;
+  const etag = media.etag ?? computeMediaEtag(destination, buffer);
+  setMediaCrossOriginHeaders(reply);
   reply.header('Accept-Ranges', 'bytes');
   reply.header('Cache-Control', 'no-store');
   reply.header('Content-Type', contentType || defaultContentType);
@@ -594,11 +656,26 @@ export async function serveMedia(
       return reply.status(304).send();
     }
   }
-  const range = typeof request.headers.range === 'string' ? request.headers.range : '';
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
-  if (match) {
-    const start = match[1] ? Number(match[1]) : Math.max(0, total - Number(match[2] || 0));
-    const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+  const rawRange = typeof request.headers.range === 'string' ? request.headers.range : '';
+  const parsedRange = rawRange ? parseByteRange(rawRange) : null;
+  if (parsedRange) {
+    let start: number;
+    let end: number;
+    if (parsedRange.start !== undefined) {
+      start = parsedRange.start;
+      end =
+        parsedRange.end !== undefined
+          ? Math.min(total - 1, parsedRange.end)
+          : Math.min(total - 1, start + MAX_OPEN_RANGE_BYTES - 1);
+    } else {
+      const suffix = parsedRange.end ?? 0;
+      if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+        reply.header('Content-Range', `bytes */${total}`);
+        return reply.status(416).send();
+      }
+      start = Math.max(0, total - suffix);
+      end = total - 1;
+    }
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= total) {
       reply.header('Content-Range', `bytes */${total}`);
       return reply.status(416).send();
@@ -610,6 +687,297 @@ export async function serveMedia(
   }
   reply.header('Content-Length', total);
   return reply.status(200).send(buffer);
+}
+
+async function proxyWorkerMedia(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  workerSource: string,
+  defaultContentType: string,
+): Promise<boolean> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30_000);
+  timeout.unref?.();
+  const onClientClose = () => {
+    if (!reply.raw?.writableEnded) {
+      controller.abort();
+    }
+  };
+  reply.raw?.once?.('close', onClientClose);
+  const detachClose = () => {
+    reply.raw?.off?.('close', onClientClose);
+  };
+
+  try {
+    const internalUrl = isInternalPodMediaUrl(workerSource);
+    const rawRange = typeof request.headers.range === 'string' ? request.headers.range.trim() : '';
+    let rangeHeader: string | undefined;
+    if (rawRange) {
+      const parsedRange = parseByteRange(rawRange);
+      if (parsedRange && parsedRange.start !== undefined && parsedRange.end === undefined && Number.isSafeInteger(parsedRange.start) && parsedRange.start >= 0) {
+        rangeHeader = `bytes=${parsedRange.start}-${parsedRange.start + MAX_OPEN_RANGE_BYTES - 1}`;
+      } else {
+        rangeHeader = rawRange;
+      }
+    }
+
+    let res: Response | null = null;
+    if (internalUrl) {
+      const token = internalMediaToken();
+      if (!token) {
+        clearTimeout(timeout);
+        detachClose();
+        return false;
+      }
+      const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+      if (rangeHeader) headers.Range = rangeHeader;
+      const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : '';
+      if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
+      res = await fetch(internalUrl.toString(), {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } else {
+      let { url, workerOrigin } = sourceLocation(workerSource);
+      for (let hop = 0; hop <= 5; hop++) {
+        if (!allowedWorkerOrigins().has(url.origin)) {
+          await assertPublicUrl(url.toString());
+        }
+        const headers: Record<string, string> = {};
+        if (process.env.ACESTEP_API_KEY && url.origin === workerOrigin) {
+          headers.Authorization = `Bearer ${process.env.ACESTEP_API_KEY}`;
+        }
+        if (rangeHeader) {
+          headers.Range = rangeHeader;
+        }
+        const candidate = await fetch(url.toString(), {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+        if ([301, 302, 303, 307, 308].includes(candidate.status)) {
+          const location = candidate.headers.get('location');
+          void candidate.body?.cancel().catch((err) => {
+            console.warn('[r2] Failed to cancel redirected proxy body:', formatError(err));
+          });
+          if (!location || hop === 5) {
+            clearTimeout(timeout);
+            detachClose();
+            return false;
+          }
+          const next = sourceLocation(new URL(location, url).toString());
+          url = next.url;
+          workerOrigin = next.workerOrigin;
+          continue;
+        }
+        res = candidate;
+        break;
+      }
+    }
+
+    clearTimeout(timeout);
+    if (!res) {
+      detachClose();
+      return false;
+    }
+    if (res.status === 304) {
+      setMediaCrossOriginHeaders(reply);
+      const etag = res.headers.get('etag');
+      if (etag) reply.header('ETag', etag);
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel 304 proxy body:', formatError(err));
+      });
+      detachClose();
+      reply.status(304).send();
+      return true;
+    }
+    if (res.status === 416) {
+      setMediaCrossOriginHeaders(reply);
+      const contentRange = res.headers.get('content-range');
+      if (contentRange) reply.header('Content-Range', contentRange);
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel 416 proxy body:', formatError(err));
+      });
+      detachClose();
+      reply.status(416).send();
+      return true;
+    }
+    if (res.status !== 200 && res.status !== 206) {
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel non-2xx proxy body:', formatError(err));
+      });
+      detachClose();
+      return false;
+    }
+
+    const contentType = res.headers.get('content-type') || defaultContentType;
+    const contentRange = res.headers.get('content-range');
+    const contentLength = res.headers.get('content-length');
+    const acceptRanges = res.headers.get('accept-ranges') || 'bytes';
+    const etag = res.headers.get('etag');
+
+    setMediaCrossOriginHeaders(reply);
+    reply.header('Accept-Ranges', acceptRanges);
+    reply.header('Cache-Control', 'no-store');
+    reply.header('Content-Type', contentType);
+    if (etag) reply.header('ETag', etag);
+    if (contentRange) reply.header('Content-Range', contentRange);
+    if (contentLength) reply.header('Content-Length', contentLength);
+
+    if (res.body) {
+      const stream = Readable.fromWeb(res.body as any);
+      stream.once('end', detachClose);
+      stream.once('close', detachClose);
+      stream.once('error', detachClose);
+      reply.status(res.status).send(stream);
+      return true;
+    }
+    const body = Buffer.from(await res.arrayBuffer());
+    detachClose();
+    if (!contentLength) reply.header('Content-Length', body.byteLength);
+    reply.status(res.status).send(body);
+    return true;
+  } catch (err) {
+    clearTimeout(timeout);
+    detachClose();
+    console.warn('[r2] Worker media proxy failed:', workerSource, formatError(err));
+    return false;
+  }
+}
+
+export async function resolveInFlightAudio(
+  destination: string,
+): Promise<{ buffer: Buffer; contentType: string; etag?: string } | null> {
+  if (typeof destination !== 'string' || !destination) return null;
+  const local = await readLocalMedia(destination);
+  if (local) return local;
+  if (!hasValkeyConfig()) return null;
+  try {
+    const { valkeyWips } = await loadValkey();
+    const [workerSource, uploading] = await valkeyWips.mget(
+      `r2:inflight:${destination}`,
+      `r2:uploading:${destination}`,
+    );
+    if (!workerSource && !uploading) return null;
+    if (workerSource && workerSource !== destination) {
+      const internalUrl = isInternalPodMediaUrl(workerSource);
+      let fetched: { buffer: Buffer; contentType: string };
+      if (internalUrl) {
+        const token = internalMediaToken();
+        if (!token) return null;
+        const res = await fetch(internalUrl.toString(), {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (!res.ok) return null;
+        fetched = {
+          buffer: await readBoundedBody(res, MAX_OBJECT_BYTES),
+          contentType: res.headers.get('content-type') || 'audio/wav',
+        };
+      } else {
+        fetched = await readAudio(workerSource, 'audio/wav');
+      }
+      const etag = computeMediaEtag(destination, fetched.buffer);
+      if (!process.env.VITEST) {
+        cacheMediaEntry(destination, fetched.buffer, fetched.contentType, 90_000, etag);
+      }
+      return { ...fetched, etag };
+    }
+    const blob = await readValkeyBlob(destination);
+    if (blob) {
+      const etag = computeMediaEtag(destination, blob.buffer);
+      cacheMediaEntry(destination, blob.buffer, blob.contentType, 90_000, etag);
+      return { ...blob, etag };
+    }
+    const uploadingKey = `r2:uploading:${destination}`;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const stillUploading = await valkeyWips.exists(uploadingKey);
+      if (!stillUploading) break;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  } catch (err) {
+    console.warn('[r2] In-flight audio lookup failed:', destination, formatError(err));
+  }
+  return null;
+}
+
+function resolveServeRedirectCacheControl(destination: string): string {
+  const parsed = parseR2Url(destination);
+  if (parsed) {
+    const resolved = resolveR2CacheControl(parsed.bucket, parsed.key);
+    if (resolved) return resolved;
+  }
+  return 'public, max-age=3600';
+}
+
+export async function serveMedia(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  destination: string,
+  defaultContentType = 'application/octet-stream',
+): Promise<FastifyReply> {
+  const local = await readLocalMedia(destination);
+  if (local) {
+    return serveBuffer(request, reply, destination, local, defaultContentType);
+  }
+  const redirectCacheControl = resolveServeRedirectCacheControl(destination);
+
+  if (hasValkeyConfig()) {
+    let workerSource: string | null = null;
+    let uploading: string | null = null;
+    try {
+      const { valkeyWips } = await loadValkey();
+      [workerSource, uploading] = await valkeyWips.mget(
+        `r2:inflight:${destination}`,
+        `r2:uploading:${destination}`,
+      );
+    } catch (err) {
+      console.warn('[r2] Serve media in-flight check failed:', destination, formatError(err));
+    }
+
+    if (!workerSource && !uploading) {
+      setMediaCrossOriginHeaders(reply);
+      reply.header('Cache-Control', redirectCacheControl);
+      return reply.redirect(destination, 302);
+    }
+
+    if (workerSource && workerSource !== destination) {
+      const proxied = await proxyWorkerMedia(request, reply, workerSource, defaultContentType);
+      if (proxied || reply.sent) return reply;
+      setMediaCrossOriginHeaders(reply);
+      reply.header('Cache-Control', redirectCacheControl);
+      return reply.redirect(destination, 302);
+    }
+
+    if (uploading) {
+      const blob = await readValkeyBlob(destination);
+      if (blob) {
+        const etag = computeMediaEtag(destination, blob.buffer);
+        cacheMediaEntry(destination, blob.buffer, blob.contentType, 90_000, etag);
+        return serveBuffer(request, reply, destination, { ...blob, etag }, defaultContentType);
+      }
+      try {
+        const { valkeyWips } = await loadValkey();
+        const uploadingKey = `r2:uploading:${destination}`;
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const stillUploading = await valkeyWips.exists(uploadingKey);
+          if (!stillUploading) break;
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      } catch (err) {
+        console.warn('[r2] Wait for peer R2 upload failed:', destination, formatError(err));
+      }
+    }
+  }
+
+  setMediaCrossOriginHeaders(reply);
+  reply.header('Cache-Control', redirectCacheControl);
+  return reply.redirect(destination, 302);
 }
 
 export async function readAudio(
