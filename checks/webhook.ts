@@ -1,4 +1,13 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+
+const WEBHOOK_MAX_SKEW_MS = 300_000;
+const WEBHOOK_MAX_SKEW_SEC = 300;
+const SIGNATURE_HEADER_NAMES = [
+  'x-signature',
+  'x-acr-signature',
+  'x-acrcloud-signature',
+  'x-hub-signature-256',
+];
 
 export function deriveWebhookSecret(token: string): string {
   return createHmac('sha256', token).update('checks:webhook').digest('hex');
@@ -13,11 +22,33 @@ function readHeader(headers: Record<string, unknown>, names: string[]): string |
   return null;
 }
 
+export function readWebhookSignatureHeader(headers: Record<string, unknown>): string | null {
+  return readHeader(headers, SIGNATURE_HEADER_NAMES);
+}
+
 function constantTimeEquals(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
   if (bufA.length !== bufB.length) return false;
   return timingSafeEqual(bufA, bufB);
+}
+
+function parseTimestampMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+  }
+  const num = Number(trimmed);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return num >= 1e12 ? num : num * 1000;
+}
+
+function isFreshTimestamp(raw: string, nowMs = Date.now()): boolean {
+  const tsMs = parseTimestampMs(raw);
+  if (tsMs === null) return false;
+  return Math.abs(nowMs - tsMs) <= WEBHOOK_MAX_SKEW_MS;
 }
 
 function parseStructuredHeader(value: string): Map<string, string> | null {
@@ -34,12 +65,7 @@ function parseStructuredHeader(value: string): Map<string, string> | null {
 }
 
 export function describeSignatureShape(headers: Record<string, unknown>): Record<string, unknown> {
-  const sigHeader = readHeader(headers, [
-    'x-signature',
-    'x-acr-signature',
-    'x-acrcloud-signature',
-    'x-hub-signature-256',
-  ]);
+  const sigHeader = readWebhookSignatureHeader(headers);
   if (!sigHeader) return { present: false };
   const kv = parseStructuredHeader(sigHeader);
   if (kv) return { present: true, kind: 'kv', keys: [...kv.keys()], length: sigHeader.length };
@@ -70,32 +96,28 @@ export function verifyWebhookSignature(
   const secret = explicitSecret ?? (pat ? deriveWebhookSecret(pat) : '');
   if (!secret) return false;
 
-  const sigHeader = readHeader(headers, [
-    'x-signature',
-    'x-acr-signature',
-    'x-acrcloud-signature',
-    'x-hub-signature-256',
-  ]);
+  const sigHeader = readWebhookSignatureHeader(headers);
   if (!sigHeader) return false;
 
   const bodyBuf = Buffer.isBuffer(rawBody) ? rawBody : Buffer.from(rawBody, 'utf8');
+  const nowMs = Date.now();
 
   const matchesHmac = (payload: Buffer, provided: string): boolean => {
-    const clean = provided.startsWith('sha256=')
-      ? provided.slice(7).trim()
-      : provided.startsWith('sha1=')
-        ? provided.slice(5).trim()
-        : provided.trim();
+    const clean = provided.startsWith('sha256=') ? provided.slice(7).trim() : provided.trim();
     if (!clean) return false;
     const candidates = [
       createHmac('sha256', secret).update(payload).digest('hex'),
       createHmac('sha256', secret).update(payload).digest('base64'),
       createHmac('sha256', secret).update(payload).digest('base64url'),
-      createHmac('sha1', secret).update(payload).digest('hex'),
-      createHmac('sha1', secret).update(payload).digest('base64'),
     ];
     return candidates.some((expected) => constantTimeEquals(expected, clean));
   };
+
+  // Separate timestamp header: enforce 5-minute replay window whenever present
+  const timestamp = readHeader(headers, ['x-acr-timestamp', 'x-timestamp']);
+  if (timestamp && !isFreshTimestamp(timestamp, nowMs)) {
+    return false;
+  }
 
   // Structured k=v header (e.g. t=...,v1=...,kid=... or kid=...,sig=...)
   const kv = parseStructuredHeader(sigHeader);
@@ -104,22 +126,88 @@ export function verifyWebhookSignature(
       kv.get('v1') ?? kv.get('sig') ?? kv.get('signature') ?? kv.get('s') ?? kv.get('sha256') ?? kv.get('hmac');
     if (provided) {
       const ts = kv.get('t') ?? kv.get('ts') ?? kv.get('timestamp');
-      if (ts) {
+      if (ts !== undefined) {
+        if (!isFreshTimestamp(ts, nowMs)) return false;
         const dotPayload = Buffer.concat([Buffer.from(`${ts}.`, 'utf8'), bodyBuf]);
         const nlPayload = Buffer.concat([Buffer.from(`${ts}\n`, 'utf8'), bodyBuf]);
+        return matchesHmac(dotPayload, provided) || matchesHmac(nlPayload, provided);
+      }
+      if (timestamp) {
+        const dotPayload = Buffer.concat([Buffer.from(`${timestamp}.`, 'utf8'), bodyBuf]);
+        const nlPayload = Buffer.concat([Buffer.from(`${timestamp}\n`, 'utf8'), bodyBuf]);
         if (matchesHmac(dotPayload, provided) || matchesHmac(nlPayload, provided)) return true;
       }
       if (matchesHmac(bodyBuf, provided)) return true;
     }
   }
 
-  // JWS / JWT header (HS256 / HS512)
+  // JWS / JWT header (strictly HS256 or HS512, body binding, and exp/iat claim checks)
   const dotParts = sigHeader.split('.');
-  if (dotParts.length === 3 && dotParts[0] && dotParts[1] && dotParts[2]) {
+  if (dotParts.length === 3) {
+    if (!dotParts[0] || !dotParts[1] || !dotParts[2]) return false;
+    let header: { alg?: unknown };
+    try {
+      const parsedHeader = JSON.parse(Buffer.from(dotParts[0], 'base64url').toString('utf8'));
+      if (!parsedHeader || typeof parsedHeader !== 'object' || Array.isArray(parsedHeader)) return false;
+      header = parsedHeader as { alg?: unknown };
+    } catch {
+      return false;
+    }
+
+    const alg = header.alg;
+    if (alg !== 'HS256' && alg !== 'HS512') return false;
+
+    const hmacAlg = alg === 'HS256' ? 'sha256' : 'sha512';
     const signingInput = Buffer.from(`${dotParts[0]}.${dotParts[1]}`, 'utf8');
-    const hs256 = createHmac('sha256', secret).update(signingInput).digest('base64url');
-    const hs512 = createHmac('sha512', secret).update(signingInput).digest('base64url');
-    if (constantTimeEquals(hs256, dotParts[2]) || constantTimeEquals(hs512, dotParts[2])) return true;
+    const expectedSig = createHmac(hmacAlg, secret).update(signingInput).digest('base64url');
+    if (!constantTimeEquals(expectedSig, dotParts[2])) return false;
+
+    const payloadBuf = Buffer.from(dotParts[1], 'base64url');
+    let bodyMatched = payloadBuf.length === bodyBuf.length && timingSafeEqual(payloadBuf, bodyBuf);
+
+    let parsedPayload: Record<string, unknown> | null = null;
+    try {
+      const candidate = JSON.parse(payloadBuf.toString('utf8'));
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsedPayload = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsedPayload = null;
+    }
+
+    if (!bodyMatched && parsedPayload && typeof parsedPayload.body_sha256 === 'string') {
+      const actualBodyHash = createHash('sha256').update(bodyBuf).digest('hex');
+      bodyMatched = constantTimeEquals(actualBodyHash, parsedPayload.body_sha256.trim().toLowerCase());
+    }
+    if (!bodyMatched) return false;
+
+    if (parsedPayload) {
+      const nowSec = Math.floor(nowMs / 1000);
+      if (parsedPayload.exp !== undefined) {
+        if (typeof parsedPayload.exp !== 'number' || !Number.isFinite(parsedPayload.exp) || parsedPayload.exp <= nowSec) {
+          return false;
+        }
+      }
+      if (parsedPayload.iat !== undefined) {
+        if (
+          typeof parsedPayload.iat !== 'number' ||
+          !Number.isFinite(parsedPayload.iat) ||
+          Math.abs(nowSec - parsedPayload.iat) > WEBHOOK_MAX_SKEW_SEC
+        ) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
+  // Separate timestamped HMAC (freshness already verified above)
+  if (timestamp) {
+    const dotPayload = Buffer.concat([Buffer.from(`${timestamp}.`, 'utf8'), bodyBuf]);
+    const nlPayload = Buffer.concat([Buffer.from(`${timestamp}\n`, 'utf8'), bodyBuf]);
+    if (matchesHmac(dotPayload, sigHeader) || matchesHmac(nlPayload, sigHeader)) return true;
+    return false;
   }
 
   // Direct HMAC (raw or kid:digest)
@@ -128,14 +216,6 @@ export function verifyWebhookSignature(
   if (colonIdx > 0 && colonIdx < 32) {
     const afterColon = sigHeader.slice(colonIdx + 1).trim();
     if (afterColon && matchesHmac(bodyBuf, afterColon)) return true;
-  }
-
-  // Separate timestamp header
-  const timestamp = readHeader(headers, ['x-acr-timestamp', 'x-timestamp']);
-  if (timestamp) {
-    const dotPayload = Buffer.concat([Buffer.from(`${timestamp}.`, 'utf8'), bodyBuf]);
-    const nlPayload = Buffer.concat([Buffer.from(`${timestamp}\n`, 'utf8'), bodyBuf]);
-    if (matchesHmac(dotPayload, sigHeader) || matchesHmac(nlPayload, sigHeader)) return true;
   }
 
   return false;
