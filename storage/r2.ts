@@ -1,6 +1,9 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
+import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { blake3 } from '@noble/hashes/blake3.js';
-import { extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
+import { encodeWave, extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
 import { assertPublicUrl, isPrivateHost, readBoundedBody } from './http.js';
 import {
   MAX_OBJECT_BYTES,
@@ -23,9 +26,51 @@ import {
 
 export { hasR2Object, headR2Object, type R2Bucket, type R2ObjectInfo };
 
+export const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+
+const IMMUTABLE_KEY_PREFIXES = [
+  'covers/',
+  'generated/',
+  'stems/',
+  'edits/',
+  'sections/',
+  'peaks/',
+  'chunks/',
+  'samples/',
+  'sources/',
+  'exports/',
+  'snippets/',
+] as const;
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function resolveR2CacheControl(
+  _bucket: R2Bucket,
+  key: string,
+  explicit?: string,
+): string | undefined {
+  if (typeof explicit === 'string' && explicit.trim().length > 0) {
+    return explicit.trim();
+  }
+  const clean = key.startsWith('/') ? key.slice(1) : key;
+  if (clean.startsWith('staging/') || clean.startsWith('checks-staging/')) {
+    return undefined;
+  }
+  for (const prefix of IMMUTABLE_KEY_PREFIXES) {
+    if (clean.startsWith(prefix)) {
+      return IMMUTABLE_CACHE_CONTROL;
+    }
+  }
+  return undefined;
+}
+
 interface InFlightUpload {
-  buffer: Buffer;
+  buffer: Buffer | null;
+  bufferPromise?: Promise<{ buffer: Buffer; contentType: string }>;
   contentType: string;
+  etag?: string;
   uploadPromise: Promise<string>;
   uploading: boolean;
 }
@@ -33,19 +78,25 @@ interface InFlightUpload {
 interface CachedMedia {
   buffer: Buffer;
   contentType: string;
+  etag?: string;
   expiresAt: number;
 }
 
 const MAX_MEDIA_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ENTRIES = 128;
 const MAX_MEDIA_CACHE_ITEM_BYTES = 48 * 1024 * 1024;
-const MAX_VALKEY_BLOB_BYTES = 48 * 1024 * 1024;
-const SYNC_VALKEY_BLOB_BYTES = 12 * 1024 * 1024;
+const MAX_OPEN_RANGE_BYTES = 2 * 1024 * 1024;
+const MAX_VALKEY_BLOB_BYTES = 8 * 1024 * 1024;
+const SYNC_VALKEY_BLOB_BYTES = 4 * 1024 * 1024;
+const MAX_WORKER_PATH_ENTRIES = 512;
+const WORKER_PATH_TTL_SEC = 600;
+const WORKER_PATH_TTL_MS = WORKER_PATH_TTL_SEC * 1000;
 
 const inFlightUploads = new Map<string, InFlightUpload>();
 const mediaCache = new Map<string, CachedMedia>();
 let mediaCacheBytes = 0;
 const inFlightAudioReads = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
+const workerLocalPaths = new Map<string, { path: string; expiresAt: number }>();
 
 let valkeyModule: Promise<typeof import('../broker/valkey.js')> | null = null;
 let wipModule: Promise<typeof import('../broker/wip.js')> | null = null;
@@ -62,25 +113,81 @@ function hasValkeyConfig(): boolean {
   const uri =
     process.env.VALKEY_WIPS_SERVICE_URI ||
     process.env.VALKEY_REQUESTS_SERVICE_URI ||
-    process.env.VALKEY_URI ||
     process.env.VALKEY_REQUESTS_HOST ||
     '';
   return Boolean(uri && !uri.includes('127.0.0.1:1'));
 }
 
+function internalMediaToken(): string | null {
+  const secret = process.env.ACESTEP_API_KEY || '';
+  if (!secret) return null;
+  return createHmac('sha256', secret).update('media').digest('hex');
+}
+
+function detectPodIp(): string | null {
+  const explicit = process.env.POD_IP?.trim();
+  if (explicit) return explicit;
+  if (!process.env.KUBERNETES_SERVICE_HOST) return null;
+  const ifaces = networkInterfaces();
+  for (const addrs of Object.values(ifaces)) {
+    for (const addr of addrs ?? []) {
+      if (addr.family === 'IPv4' && !addr.internal && isPrivateHost(addr.address)) {
+        return addr.address;
+      }
+    }
+  }
+  return null;
+}
+
+function getLocalPodMediaUrl(destination: string): string | null {
+  const token = internalMediaToken();
+  const ip = detectPodIp();
+  if (!token || !ip) return null;
+  const port = process.env.PORT || '3005';
+  return `http://${ip}:${port}/internal/media?u=${encodeURIComponent(destination)}`;
+}
+
+function isInternalPodMediaUrl(raw: string): URL | null {
+  if (!raw.startsWith('http://')) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' || url.pathname !== '/internal/media' || !url.searchParams.get('u')) return null;
+    if (!isPrivateHost(url.hostname)) return null;
+    return url;
+  } catch (err) {
+    console.warn('[r2] Invalid internal pod media URL:', formatError(err));
+    return null;
+  }
+}
+
+export async function serveInternalMedia(request: FastifyRequest, reply: FastifyReply): Promise<FastifyReply> {
+  const expected = internalMediaToken();
+  const auth = typeof request.headers.authorization === 'string' ? request.headers.authorization : '';
+  const supplied = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  if (
+    !expected ||
+    !supplied ||
+    expected.length !== supplied.length ||
+    !timingSafeEqual(Buffer.from(expected), Buffer.from(supplied))
+  ) {
+    return reply.status(403).send();
+  }
+  const query = request.query as { u?: unknown } | undefined;
+  const destination = typeof query?.u === 'string' ? query.u : '';
+  if (!destination) return reply.status(400).send();
+  const local = await readLocalMedia(destination);
+  if (!local) return reply.status(404).send();
+  return serveBuffer(request, reply, destination, local, 'application/octet-stream');
+}
+
 function allowedWorkerOrigins(): Set<string> {
   const origins = new Set<string>();
-  for (const raw of [
-    process.env.ACESTEP_API_URL,
-    process.env.ACESTEP_TURBO_API_URL,
-    process.env.ACESTEP_SFT_API_URL,
-    process.env.ACESTEP_BASE_API_URL,
-  ]) {
-    if (!raw?.trim()) continue;
+  const raw = process.env.ACESTEP_API_URL;
+  if (raw?.trim()) {
     try {
       origins.add(new URL(raw).origin);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      console.warn('[r2] Ignoring malformed configured worker URL:', formatError(err));
     }
   }
   return origins;
@@ -125,7 +232,78 @@ function sourceLocation(sourceUrl: string): { url: URL; workerOrigin: string } {
   return { url, workerOrigin: workerOrigins.has(url.origin) ? url.origin : worker.origin };
 }
 
-function cacheMediaEntry(destination: string, buffer: Buffer, contentType: string, ttlMs = 180_000): void {
+function isWorkerAudioSource(sourceUrl: string): boolean {
+  try {
+    const { url } = sourceLocation(sourceUrl);
+    return allowedWorkerOrigins().has(url.origin) && /^\/(?:api\/audio|v1\/audio|audio)(?:\/|$)/.test(url.pathname);
+  } catch (err) {
+    console.warn('[r2] Source URL is not a worker audio route:', formatError(err));
+    return false;
+  }
+}
+
+function extractWorkerLocalPath(sourceUrl: string): string | null {
+  try {
+    const { url } = sourceLocation(sourceUrl);
+    if (!allowedWorkerOrigins().has(url.origin)) return null;
+    if (!/^\/(?:api\/audio|v1\/audio|audio)$/.test(url.pathname)) return null;
+    const localPath = url.searchParams.get('path')?.trim() || '';
+    return localPath || null;
+  } catch (err) {
+    console.warn('[r2] Failed to parse worker local path hint:', formatError(err));
+    return null;
+  }
+}
+
+function rememberWorkerLocalPath(destination: string, localPath: string): void {
+  if (!destination || !localPath) return;
+  if (workerLocalPaths.has(destination)) {
+    workerLocalPaths.delete(destination);
+  } else if (workerLocalPaths.size >= MAX_WORKER_PATH_ENTRIES) {
+    const oldest = workerLocalPaths.keys().next().value;
+    if (oldest !== undefined) workerLocalPaths.delete(oldest);
+  }
+  workerLocalPaths.set(destination, { path: localPath, expiresAt: Date.now() + WORKER_PATH_TTL_MS });
+}
+
+export async function peekWorkerLocalPath(url: string): Promise<string | null> {
+  if (typeof url !== 'string' || !url) return null;
+  const cached = workerLocalPaths.get(url);
+  if (cached) {
+    if (cached.expiresAt > Date.now()) {
+      return cached.path;
+    }
+    workerLocalPaths.delete(url);
+  }
+  if (!hasValkeyConfig()) return null;
+  try {
+    const { valkeyWips } = await loadValkey();
+    const hit = await valkeyWips.get(`r2:worker-path:${url}`);
+    if (hit && hit.trim()) {
+      rememberWorkerLocalPath(url, hit.trim());
+      return hit.trim();
+    }
+  } catch (err) {
+    console.warn('[r2] Worker path hint lookup failed:', url, formatError(err));
+  }
+  return null;
+}
+
+function computeMediaEtag(destination: string, buffer: Buffer): string {
+  const head = buffer.subarray(0, Math.min(4096, buffer.byteLength));
+  const tailStart = Math.max(head.byteLength, buffer.byteLength - 4096);
+  const tail = buffer.subarray(tailStart);
+  const meta = Buffer.from(`${destination}:${buffer.byteLength}:`, 'utf8');
+  return `"${Buffer.from(blake3(Buffer.concat([meta, head, tail]))).toString('hex')}"`;
+}
+
+function cacheMediaEntry(
+  destination: string,
+  buffer: Buffer,
+  contentType: string,
+  ttlMs = 180_000,
+  etag?: string,
+): void {
   if (process.env.VITEST || !destination || !buffer.byteLength || buffer.byteLength > MAX_MEDIA_CACHE_ITEM_BYTES) return;
   const existing = mediaCache.get(destination);
   if (existing) {
@@ -143,11 +321,15 @@ function cacheMediaEntry(destination: string, buffer: Buffer, contentType: strin
     mediaCache.delete(oldestKey);
     if (oldest) mediaCacheBytes -= oldest.buffer.byteLength;
   }
-  mediaCache.set(destination, { buffer, contentType, expiresAt: now + ttlMs });
+  mediaCache.set(destination, { buffer, contentType, etag, expiresAt: now + ttlMs });
   mediaCacheBytes += buffer.byteLength;
+  const wavHeader = parseWavRangeHeader(buffer);
+  if (wavHeader) {
+    setCachedWavHeader(destination, wavHeader);
+  }
 }
 
-function readMediaCache(destination: string): { buffer: Buffer; contentType: string } | null {
+function readMediaCache(destination: string): { buffer: Buffer; contentType: string; etag: string } | null {
   const entry = mediaCache.get(destination);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
@@ -157,16 +339,47 @@ function readMediaCache(destination: string): { buffer: Buffer; contentType: str
   }
   mediaCache.delete(destination);
   mediaCache.set(destination, entry);
-  return { buffer: entry.buffer, contentType: entry.contentType };
+  if (!entry.etag) {
+    entry.etag = computeMediaEtag(destination, entry.buffer);
+  }
+  return { buffer: entry.buffer, contentType: entry.contentType, etag: entry.etag };
 }
 
-function readLocalMedia(destination: string): { buffer: Buffer; contentType: string } | null {
+async function readLocalMedia(
+  destination: string,
+): Promise<{ buffer: Buffer; contentType: string; etag: string } | null> {
   const local = inFlightUploads.get(destination);
-  if (local) return { buffer: local.buffer, contentType: local.contentType };
+  if (local) {
+    if (local.buffer) {
+      if (!local.etag) {
+        local.etag = computeMediaEtag(destination, local.buffer);
+      }
+      return { buffer: local.buffer, contentType: local.contentType, etag: local.etag };
+    }
+    if (local.bufferPromise) {
+      try {
+        const fetched = await local.bufferPromise;
+        if (!local.etag) {
+          local.etag = computeMediaEtag(destination, fetched.buffer);
+        }
+        return { buffer: fetched.buffer, contentType: fetched.contentType, etag: local.etag };
+      } catch (err) {
+        console.warn('[r2] In-flight local media read failed:', destination, formatError(err));
+        return null;
+      }
+    }
+  }
   return readMediaCache(destination);
 }
 
 function cacheWavPeaks(destination: string, buf: Buffer): void {
+  if (
+    buf.length < 44 ||
+    buf.toString('ascii', 0, 4) !== 'RIFF' ||
+    buf.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    return;
+  }
   try {
     const peaks = extractWavBipolarPeaks(buf, 512);
     setInMemoryPeaks(destination, peaks);
@@ -179,10 +392,12 @@ function cacheWavPeaks(destination: string, buf: Buffer): void {
             setCachedPeaks(destination, peaks),
           ]),
         )
-        .catch(() => {});
+        .catch((err) => {
+          console.warn('[r2] Failed to persist precomputed WAV peaks to Valkey:', destination, formatError(err));
+        });
     }
-  } catch {
-    // Non-WAV or synthetic payloads skip peak precomputation
+  } catch (err) {
+    console.warn('[r2] Skipping WAV peak precomputation:', destination, formatError(err));
   }
 }
 
@@ -193,7 +408,7 @@ async function readValkeyBlob(destination: string): Promise<{ buffer: Buffer; co
     const blobKey = `r2:blob:${destination}`;
     const ctKey = `r2:blob:ct:${destination}`;
     const pendingKey = `r2:blob:pending:${destination}`;
-    for (let attempt = 0; attempt < 40; attempt++) {
+    for (let attempt = 0; attempt < 160; attempt++) {
       const [buffer, ct] = await Promise.all([
         valkeyCache.getBuffer(blobKey),
         valkeyCache.get(ctKey),
@@ -205,8 +420,8 @@ async function readValkeyBlob(destination: string): Promise<{ buffer: Buffer; co
       if (!pending) return null;
       await new Promise((r) => setTimeout(r, 75));
     }
-  } catch {
-    // Non-fatal L2 blob miss
+  } catch (err) {
+    console.warn('[r2] Valkey L2 blob read failed:', destination, formatError(err));
   }
   return null;
 }
@@ -215,7 +430,7 @@ async function readCachedMedia(
   destination: string,
   options: { checkValkey?: boolean; valkeyTtlMs?: number } = {},
 ): Promise<{ buffer: Buffer; contentType: string } | null> {
-  const local = readLocalMedia(destination);
+  const local = await readLocalMedia(destination);
   if (local) return local;
   if (options.checkValkey !== false) {
     const blob = await readValkeyBlob(destination);
@@ -234,13 +449,19 @@ export async function uploadToR2(
   contentType = 'audio/wav',
   cacheControl?: string,
 ): Promise<string> {
-  const destination = await putR2Object(bucket, key, data, contentType, cacheControl);
-  if (!process.env.VITEST && (bucket === 'versions' || bucket === 'songs')) {
+  const effectiveCacheControl = resolveR2CacheControl(bucket, key, cacheControl);
+  const destination = await putR2Object(bucket, key, data, contentType, effectiveCacheControl);
+  if (bucket === 'versions' || bucket === 'songs') {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     if (/^audio\//i.test(contentType)) {
-      cacheWavPeaks(destination, buf);
+      warmWavHeaderCache(destination, buf);
+      if (!process.env.VITEST) {
+        setImmediate(() => cacheWavPeaks(destination, buf));
+      }
     }
-    cacheMediaEntry(destination, buf, contentType, 180_000);
+    if (!process.env.VITEST) {
+      cacheMediaEntry(destination, buf, contentType, 180_000);
+    }
   }
   return destination;
 }
@@ -249,7 +470,36 @@ export async function waitForInFlightAudio(url: string): Promise<void> {
   if (typeof url !== 'string' || !url) return;
   const local = inFlightUploads.get(url);
   if (local) {
-    await local.uploadPromise.catch(() => {});
+    await local.uploadPromise.catch((err) => {
+      console.warn('[r2] Waited in-flight upload failed:', url, formatError(err));
+    });
+  }
+}
+
+export async function drainInFlightUploads(timeoutMs = 25_000): Promise<void> {
+  const pending: Promise<unknown>[] = [];
+  for (const [destination, entry] of inFlightUploads.entries()) {
+    if (entry.uploading) {
+      pending.push(
+        entry.uploadPromise.catch((err) => {
+          console.warn('[r2] Drained in-flight upload failed:', destination, formatError(err));
+        }),
+      );
+    }
+  }
+  if (pending.length === 0) return;
+  const clamped = Math.max(0, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, clamped);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
