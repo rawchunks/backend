@@ -2,29 +2,23 @@ from __future__ import annotations
 
 import base64
 import gc
-import os
-import subprocess
 import wave
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
+from PIL import Image
 from safetensors.torch import load as safetensors_load
 from safetensors.torch import save as safetensors_save
 
 from ltx_core.color.yuv import yuv420p_bt709_converter_
 from ltx_core.types import Audio
 from ltx_pipelines.chunks import PlaybackSegment
-from ltx_pipelines.utils.media_io import decode_video_from_file
 
-_FFMPEG_BASE = ("ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y")
-_NVENC_BT709 = (
-    "-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "19",
-    "-pix_fmt", "yuv420p", "-colorspace", "bt709", "-color_primaries", "bt709",
-    "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart",
-)
+import mp4
 
 
 def release_cuda_cache() -> None:
@@ -56,35 +50,7 @@ def decode_embeds_b64(
 
 
 def has_audio_stream(src_path: Path) -> bool:
-    probe = subprocess.run(
-        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(src_path)],
-        capture_output=True,
-        text=True,
-    )
-    return "audio" in probe.stdout
-
-
-def nvenc_pipe_cmd(
-    *,
-    width: int,
-    height: int,
-    fps: float,
-    out_path: Path,
-    audio_path: Path | None = None,
-    copy_audio: bool = False,
-) -> list[str]:
-    cmd = [*_FFMPEG_BASE, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{width}x{height}", "-r", f"{fps:.6f}", "-i", "pipe:0"]
-    if audio_path is not None:
-        cmd += ["-i", str(audio_path)]
-        if copy_audio:
-            cmd += ["-map", "0:v:0", "-map", "1:a:0", "-c:a", "copy", "-shortest"]
-    elif copy_audio:
-        cmd += ["-map", "0:v:0", "-an"]
-    cmd += [*_NVENC_BT709]
-    if not copy_audio:
-        cmd += ["-c:a", "aac", "-b:a", "192k", "-shortest"] if audio_path is not None else ["-an"]
-    cmd.append(str(out_path))
-    return cmd
+    return mp4.has_audio_stream(src_path)
 
 
 def write_audio_wav(audio: Audio, wav_path: Path) -> None:
@@ -102,28 +68,22 @@ def write_audio_wav(audio: Audio, wav_path: Path) -> None:
         w.writeframes(pcm.tobytes())
 
 
-def encode_segments_nvenc(
+def encode_segments(
     segments: Iterator[PlaybackSegment],
     *,
     fps: float,
     out_path: Path,
     source_audio: Audio | None = None,
     collect_carry_frames: bool = False,
+    qp: int = 19,
 ) -> torch.Tensor | None:
-    """Hardware-accelerated Blackwell `h264_nvenc` MP4 writer (~0.10s for 97-145f 1080p vs ~3s CPU libx264).
+    """Zero-GPL streaming Cisco OpenH264 BT.709 H.264 + MIT `dsp` MP3-in-MP4 (`0x6B`) `+faststart` writer.
     Converts float RGB `[0, 1]` `(F, H, W, 3)` directly to ITU-R BT.709 `yuv420p` on GPU via
     `ltx_core.color.yuv.yuv420p_bt709_converter_`."""
     collected_frames: list[torch.Tensor] = []
     collected_audio: list[torch.Tensor] = []
     audio_sr: int | None = None
-
-    proc: subprocess.Popen[bytes] | None = None
-    audio_wav_path: Path | None = None
-    video_only_path = out_path.with_name(out_path.stem + ".nvenc_v.mp4")
-
-    if source_audio is not None:
-        audio_wav_path = out_path.with_name(out_path.stem + ".aud.wav")
-        write_audio_wav(source_audio, audio_wav_path)
+    writer: mp4.Mp4Writer | None = None
 
     try:
         for seg in segments:
@@ -159,53 +119,31 @@ def encode_segments_nvenc(
                 collected_audio.append(aw)
                 audio_sr = int(seg.audio.sampling_rate)
 
-            if proc is None:
-                target_out = out_path if audio_wav_path is not None else video_only_path
-                cmd = nvenc_pipe_cmd(width=width, height=height, fps=fps, out_path=target_out, audio_path=audio_wav_path)
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+            if writer is None:
+                writer = mp4.Mp4Writer(
+                    out_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    qp=qp,
+                    audio_waveform=source_audio.waveform if source_audio is not None else None,
+                    audio_sample_rate=int(source_audio.sampling_rate) if source_audio is not None else None,
+                )
 
-            assert proc.stdin is not None
-            proc.stdin.write(i420.numpy().tobytes())
+            writer.write_i420_batch(i420.numpy().tobytes(), int(raw_vid.shape[0]))
 
-        if proc is None:
+        if writer is None:
             raise RuntimeError("Video decode yielded zero frames")
 
-        assert proc.stdin is not None
-        proc.stdin.close()
-        stderr = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-        rc = proc.wait(timeout=60)
-        if rc != 0:
-            raise RuntimeError(f"h264_nvenc encode failed (rc={rc}): {stderr[-300:]}")
+        if source_audio is None and collected_audio and audio_sr:
+            writer.set_audio(audio_waveform=torch.cat(collected_audio, dim=-1), audio_sample_rate=audio_sr)
 
-        if audio_wav_path is None:
-            if collected_audio and audio_sr:
-                gen_wav = out_path.with_name(out_path.stem + ".gen_aud.wav")
-                write_audio_wav(Audio(waveform=torch.cat(collected_audio, dim=-1), sampling_rate=audio_sr), gen_wav)
-                mux = subprocess.run(
-                    [
-                        *_FFMPEG_BASE, "-i", str(video_only_path), "-i", str(gen_wav),
-                        "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart",
-                        str(out_path),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                gen_wav.unlink(missing_ok=True)
-                video_only_path.unlink(missing_ok=True)
-                if mux.returncode != 0:
-                    raise RuntimeError(f"audio mux failed: {mux.stderr[-300:]}")
-            else:
-                os.replace(video_only_path, out_path)
-
+        writer.close()
+        writer = None
         return torch.cat(collected_frames, dim=0) if collected_frames else None
     finally:
-        if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        if audio_wav_path is not None:
-            audio_wav_path.unlink(missing_ok=True)
-        video_only_path.unlink(missing_ok=True)
+        if writer is not None:
+            writer.__exit__(RuntimeError, None, None)
 
 
 def pad_carry_frames(vid: torch.Tensor, expected_frames: int) -> torch.Tensor:
@@ -217,7 +155,7 @@ def pad_carry_frames(vid: torch.Tensor, expected_frames: int) -> torch.Tensor:
 
 
 def decode_carry_mp4(path: Path, expected_frames: int) -> torch.Tensor:
-    frames = list(decode_video_from_file(str(path), device=torch.device("cpu")))
+    frames = list(mp4.decode_video_frames(path, device=torch.device("cpu")))
     if not frames:
         raise ValueError("carry_video contains no decodable frames")
     return pad_carry_frames(torch.cat(frames, dim=0), expected_frames)
@@ -257,41 +195,127 @@ def trim_audio_prefix(source: Audio, drop_frames: int, fps: float) -> Audio:
 
 
 def pad_audio_to_duration(src: Path, dest: Path, target_sec: float) -> Path:
-    pad_dur = f"{target_sec + 0.25:.3f}"
-    subprocess.run(
-        [*_FFMPEG_BASE, "-i", str(src), "-af", f"apad=whole_dur={pad_dur}", "-t", pad_dur, "-ar", "48000", "-ac", "2", str(dest)],
-        check=True,
-        timeout=30,
-    )
-    return dest
+    """Decode any audio/MP4 file, resample to 48 kHz stereo, zero-pad/trim to `target_sec + 0.25s`, and write PCM16 WAV."""
+    decoded = mp4.decode_audio_raw(src)
+    if decoded is None:
+        raise RuntimeError(f"Audio source contains no decodable audio stream: {src}")
+    audio_cf, src_sr = decoded
+    target_sr = 48000
+    resampled = mp4.resample_audio_array(audio_cf, src_sr, target_sr)
+    target_samples = max(1, int(round((float(target_sec) + 0.25) * target_sr)))
+
+    if mp4._has_real_numpy() and not isinstance(resampled, list):
+        arr = np.asarray(resampled, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if arr.shape[0] == 1:
+            stereo = np.repeat(arr, 2, axis=0)
+        else:
+            stereo = np.ascontiguousarray(arr[:2], dtype=np.float32)
+        n_cur = int(stereo.shape[1])
+        if n_cur < target_samples:
+            padded = np.zeros((2, target_samples), dtype=np.float32)
+            padded[:, :n_cur] = stereo
+            stereo = padded
+        else:
+            stereo = np.ascontiguousarray(stereo[:, :target_samples], dtype=np.float32)
+        return mp4.write_wav_pcm(dest, stereo, target_sr)
+
+    ch_lists: list[list[float]] = [list(c) for c in resampled]
+    if len(ch_lists) == 1:
+        ch_lists = [ch_lists[0], list(ch_lists[0])]
+    else:
+        ch_lists = ch_lists[:2]
+    out_lists: list[list[float]] = []
+    for ch in ch_lists:
+        if len(ch) < target_samples:
+            out_lists.append(ch + [0.0] * (target_samples - len(ch)))
+        else:
+            out_lists.append(ch[:target_samples])
+    return mp4.write_wav_pcm(dest, out_lists, target_sr)
+
+
+def _gray_i420_from_pil(img: Any, width: int, height: int) -> bytes:
+    gray = img.convert("L").resize((width, height), Image.Resampling.BILINEAR)
+    y_bytes = gray.tobytes()
+    uv_size = (width // 2) * (height // 2)
+    neutral = b"\x80" * uv_size
+    return y_bytes + neutral + neutral
+
+
+def _scale_cover_crop_pil(img: Any, width: int, height: int) -> Any:
+    rgb = img.convert("RGB")
+    sw, sh = rgb.size
+    if sw == width and sh == height:
+        return rgb
+    scale = max(width / float(sw), height / float(sh))
+    nw = max(width, int(round(sw * scale)))
+    nh = max(height, int(round(sh * scale)))
+    resized = rgb.resize((nw, nh), Image.Resampling.LANCZOS)
+    left = (nw - width) // 2
+    top = (nh - height) // 2
+    return resized.crop((left, top, left + width, top + height))
+
+
+def _rgb_frame_to_pil(frame: Any, width: int, height: int) -> Any:
+    if isinstance(frame, (bytes, bytearray)):
+        return Image.frombytes("RGB", (width, height), bytes(frame))
+    return Image.fromarray(frame, mode="RGB")
 
 
 def prepare_mask_video(src: Path, dest: Path, width: int, height: int, num_frames: int, fps: float) -> Path:
+    """Convert a mask image or video into a `width x height` grayscale BT.709 H.264 MP4 of exact `num_frames`."""
     is_image = src.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
-    inp = ["-loop", "1", "-framerate", str(fps), "-i", str(src)] if is_image else ["-i", str(src)]
-    subprocess.run(
-        [
-            *_FFMPEG_BASE, *inp,
-            "-vf", f"scale={width}:{height}:flags=bilinear,format=gray,format=yuv420p",
-            "-frames:v", str(num_frames), "-r", str(fps),
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12", "-an", str(dest),
-        ],
-        check=True,
-        timeout=30,
-    )
+    if is_image:
+        with Image.open(src) as img:
+            frame_i420 = _gray_i420_from_pil(img, width, height)
+        with mp4.Mp4Writer(dest, width=width, height=height, fps=fps, qp=12) as writer:
+            for _ in range(int(num_frames)):
+                writer.write_i420(frame_i420)
+        return dest
+
+    meta = mp4.probe_video(src)
+    src_fps = float(meta["fps"] or fps)
+    src_w, src_h = int(meta["width"]), int(meta["height"])
+    src_frames: list[Any] = []
+    for chunk in mp4.decode_video_frames(src, device=None, chunk_size=16):
+        if isinstance(chunk, list):
+            src_frames.extend(chunk)
+        else:
+            for i in range(int(chunk.shape[0])):
+                src_frames.append(chunk[i])
+    if not src_frames:
+        raise RuntimeError(f"Mask video contains no decodable frames: {src}")
+
+    n_src = len(src_frames)
+    with mp4.Mp4Writer(dest, width=width, height=height, fps=fps, qp=12) as writer:
+        for out_i in range(int(num_frames)):
+            src_i = min(n_src - 1, int(round(out_i * src_fps / float(fps))))
+            pil_img = _rgb_frame_to_pil(src_frames[src_i], src_w, src_h)
+            writer.write_i420(_gray_i420_from_pil(pil_img, width, height))
     return dest
 
 
 def prepare_source_video(src: Path, dest: Path, width: int, height: int, num_frames: int, fps: float) -> Path:
-    subprocess.run(
-        [
-            *_FFMPEG_BASE, "-i", str(src),
-            "-vf", f"scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},fps={fps},format=yuv420p",
-            "-frames:v", str(num_frames),
-            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "14",
-            "-c:a", "aac", "-b:a", "192k", str(dest),
-        ],
-        check=True,
-        timeout=60,
-    )
+    """Aspect-fill scale+crop, resample to `fps`, truncate/pad to `num_frames`, and write H.264 `+faststart` MP4."""
+    meta = mp4.probe_video(src)
+    src_fps = float(meta["fps"] or fps)
+    src_w, src_h = int(meta["width"]), int(meta["height"])
+    src_frames: list[Any] = []
+    for chunk in mp4.decode_video_frames(src, device=None, chunk_size=16):
+        if isinstance(chunk, list):
+            src_frames.extend(chunk)
+        else:
+            for i in range(int(chunk.shape[0])):
+                src_frames.append(chunk[i])
+    if not src_frames:
+        raise RuntimeError(f"Source video contains no decodable frames: {src}")
+
+    n_src = len(src_frames)
+    copy_audio = src if meta["has_audio"] else None
+    with mp4.Mp4Writer(dest, width=width, height=height, fps=fps, qp=14, copy_audio_from=copy_audio) as writer:
+        for out_i in range(int(num_frames)):
+            src_i = min(n_src - 1, int(round(out_i * src_fps / float(fps))))
+            cropped = _scale_cover_crop_pil(_rgb_frame_to_pil(src_frames[src_i], src_w, src_h), width, height)
+            writer.write_rgb(cropped.tobytes())
     return dest

@@ -11,7 +11,7 @@ import uuid
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 import config
@@ -40,7 +40,7 @@ def _validate_image_dims(width: int, height: int) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-@router.post("/image")
+@router.post("/image", dependencies=[Depends(stream.require_auth)])
 async def generate_image_endpoint(
     request: Request,
     req: ImageRequest,
@@ -144,7 +144,7 @@ async def generate_image_endpoint(
         eng.cancellation_registry.unregister(req_id)
 
 
-@router.post("/sketch-batch")
+@router.post("/sketch-batch", dependencies=[Depends(stream.require_auth)])
 async def sketch_batch_endpoint(
     request: Request,
     req: SketchBatchRequest,
