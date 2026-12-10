@@ -1,0 +1,31 @@
+steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: fetch-ar-token
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        gcloud auth print-access-token > /workspace/.ar_token
+        chmod 600 /workspace/.ar_token
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-worker
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        trap 'rm -f /workspace/.ar_token' EXIT
+        docker build \
+          --secret id=ar_token,src=/workspace/.ar_token \
+          -t "${_IMAGE_TAG}" \
+          .
+        docker push "${_IMAGE_TAG}"
+
+substitutions:
+  _IMAGE_TAG: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/acestep:latest
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
