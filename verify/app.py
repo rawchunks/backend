@@ -1473,3 +1473,272 @@ def _run_orthogonal_gates(
         }
     finally:
         _zero_arrays([audio, wm_audio, active, normalized, ref_embeddings, cohort_embeddings])
+
+
+def create_app(registry: ModelRegistry | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if registry is not None:
+            application.state.models = registry
+        else:
+            models_dir = Path(os.getenv("VERIFY_MODELS_DIR") or "/app/models")
+            application.state.models = await asyncio.to_thread(load_registry, models_dir)
+        yield
+
+    application = FastAPI(title="verify", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    inference_semaphore = asyncio.Semaphore(MAX_CONCURRENT_INFERENCE)
+    application.state.inference_semaphore = inference_semaphore
+
+    @application.get("/health")
+    async def health():
+        models: ModelRegistry = getattr(application.state, "models", ModelRegistry())
+        ready = models.ready()
+        payload = {
+            "ok": ready,
+            "models": models.status(),
+            "encoder": models.encoder_name,
+            "encoder_variant": models.encoder_variant,
+            "commercial_clean": bool(models.commercial_clean),
+            "nap_applied": bool(models.nap_matrix is not None),
+            "dim": models.dim,
+        }
+        return JSONResponse(status_code=200 if ready else 503, content=payload)
+
+    @application.post("/embed", dependencies=[Depends(_require_auth)])
+    async def embed(
+        file: UploadFile = File(...),
+        window_sec: float = Form(4.0),
+        hop_sec: float = Form(2.0),
+        min_active_sec: float = Form(4.0),
+        vad_threshold: float = Form(VAD_DEFAULT_THRESHOLD),
+        min_silence_ms: int = Form(VAD_DEFAULT_MIN_SILENCE_MS),
+        isolation_threshold: float = Form(DEFAULT_ISOLATION_THRESHOLD),
+    ):
+        w_sec = _positive_finite("window_sec", window_sec, minimum=0.5, maximum=30.0)
+        h_sec = _positive_finite("hop_sec", hop_sec, minimum=0.25, maximum=30.0)
+        m_sec = _positive_finite("min_active_sec", min_active_sec, minimum=0.0, maximum=120.0)
+        v_thr = _positive_finite("vad_threshold", vad_threshold, minimum=0.01, maximum=0.99)
+        iso_thr = _positive_finite("isolation_threshold", isolation_threshold, minimum=0.01, maximum=0.99)
+        if min_silence_ms < 50 or min_silence_ms > 5000:
+            raise HTTPException(status_code=400, detail="Invalid parameter: min_silence_ms")
+
+        models: ModelRegistry = application.state.models
+        if models.vad is None or models.encoder is None:
+            raise HTTPException(status_code=503, detail="Verification models unavailable")
+
+        tmp_path = await _stream_upload_to_temp(file)
+        try:
+            async with inference_semaphore:
+                return await asyncio.to_thread(
+                    _run_embed,
+                    models,
+                    tmp_path,
+                    window_sec=w_sec,
+                    hop_sec=h_sec,
+                    min_active_sec=m_sec,
+                    vad_threshold=v_thr,
+                    min_silence_ms=min_silence_ms,
+                    isolation_threshold=iso_thr,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await asyncio.to_thread(_secure_unlink, tmp_path)
+
+    @application.post("/liveness", dependencies=[Depends(_require_auth)])
+    async def liveness(
+        file: UploadFile = File(...),
+        reference_embeddings: str = Form(...),
+        cohort_embeddings: str | None = Form(None),
+        pass_threshold: float | None = Form(None),
+        borderline_threshold: float | None = Form(None),
+        spoof_threshold: float = Form(DEFAULT_SPOOF_THRESHOLD),
+        min_active_sec: float = Form(2.0),
+        window_sec: float = Form(4.0),
+        hop_sec: float = Form(2.0),
+        vad_threshold: float = Form(VAD_DEFAULT_THRESHOLD),
+        min_silence_ms: int = Form(VAD_DEFAULT_MIN_SILENCE_MS),
+    ):
+        s_thr = _positive_finite("spoof_threshold", spoof_threshold, minimum=0.0, maximum=1.0)
+        m_sec = _positive_finite("min_active_sec", min_active_sec, minimum=0.0, maximum=60.0)
+        w_sec = _positive_finite("window_sec", window_sec, minimum=0.5, maximum=30.0)
+        h_sec = _positive_finite("hop_sec", hop_sec, minimum=0.25, maximum=30.0)
+        v_thr = _positive_finite("vad_threshold", vad_threshold, minimum=0.01, maximum=0.99)
+        if min_silence_ms < 50 or min_silence_ms > 5000:
+            raise HTTPException(status_code=400, detail="Invalid parameter: min_silence_ms")
+
+        ref_matrix = parse_embeddings_json(reference_embeddings, field_name="reference_embeddings", allow_empty=False)
+        cohort_matrix: np.ndarray | None = None
+        if cohort_embeddings is not None and cohort_embeddings.strip():
+            parsed_cohort = parse_embeddings_json(cohort_embeddings, field_name="cohort_embeddings", allow_empty=True)
+            if parsed_cohort.shape[0] >= 2:
+                cohort_matrix = parsed_cohort
+            else:
+                zero_array(parsed_cohort)
+
+        use_uas = cohort_matrix is not None
+        eff_pass = (
+            float(pass_threshold)
+            if pass_threshold is not None
+            else (DEFAULT_UAS_PASS if use_uas else DEFAULT_COSINE_PASS)
+        )
+        eff_border = (
+            float(borderline_threshold)
+            if borderline_threshold is not None
+            else (DEFAULT_UAS_BORDERLINE if use_uas else DEFAULT_COSINE_BORDERLINE)
+        )
+        if not math.isfinite(eff_pass) or not math.isfinite(eff_border) or eff_border > eff_pass:
+            _zero_arrays([ref_matrix, cohort_matrix])
+            raise HTTPException(status_code=400, detail="Invalid pass_threshold / borderline_threshold")
+
+        models: ModelRegistry = application.state.models
+        if models.vad is None or models.encoder is None or models.spoof is None:
+            _zero_arrays([ref_matrix, cohort_matrix])
+            raise HTTPException(status_code=503, detail="Liveness models unavailable")
+
+        tmp_path: Path | None = None
+        try:
+            tmp_path = await _stream_upload_to_temp(file)
+            async with inference_semaphore:
+                return await asyncio.to_thread(
+                    _run_liveness,
+                    models,
+                    tmp_path,
+                    ref_matrix,
+                    cohort_matrix,
+                    pass_threshold=eff_pass,
+                    borderline_threshold=eff_border,
+                    spoof_threshold=s_thr,
+                    min_active_sec=m_sec,
+                    window_sec=w_sec,
+                    hop_sec=h_sec,
+                    vad_threshold=v_thr,
+                    min_silence_ms=min_silence_ms,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            _zero_arrays([ref_matrix, cohort_matrix])
+            if tmp_path is not None:
+                await asyncio.to_thread(_secure_unlink, tmp_path)
+
+    @application.post("/watermark/detect", dependencies=[Depends(_require_auth)])
+    async def watermark_detect(
+        file: UploadFile = File(...),
+        sample_sec: float = Form(8.0),
+        threshold: float = Form(0.50),
+    ):
+        s_sec = _positive_finite("sample_sec", sample_sec, minimum=0.5, maximum=60.0)
+        thr = _positive_finite("threshold", threshold, minimum=0.0, maximum=1.0)
+
+        models: ModelRegistry = application.state.models
+        if models.watermark is None:
+            raise HTTPException(status_code=503, detail="Watermark detector unavailable")
+
+        tmp_path = await _stream_upload_to_temp(file)
+        try:
+            async with inference_semaphore:
+                return await asyncio.to_thread(
+                    _run_watermark_detect,
+                    models,
+                    tmp_path,
+                    sample_sec=s_sec,
+                    threshold=thr,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await asyncio.to_thread(_secure_unlink, tmp_path)
+
+    @application.post("/verify/orthogonal", dependencies=[Depends(_require_auth)])
+    async def verify_orthogonal(
+        file: UploadFile = File(...),
+        reference_embeddings: str = Form(...),
+        cohort_embeddings: str | None = Form(None),
+        pass_threshold: float | None = Form(None),
+        borderline_threshold: float | None = Form(None),
+        spoof_threshold: float = Form(DEFAULT_SPOOF_THRESHOLD),
+        watermark_threshold: float = Form(0.50),
+        watermark_sample_sec: float = Form(8.0),
+        min_active_sec: float = Form(2.0),
+        window_sec: float = Form(4.0),
+        hop_sec: float = Form(2.0),
+        vad_threshold: float = Form(VAD_DEFAULT_THRESHOLD),
+        min_silence_ms: int = Form(VAD_DEFAULT_MIN_SILENCE_MS),
+    ):
+        s_thr = _positive_finite("spoof_threshold", spoof_threshold, minimum=0.0, maximum=1.0)
+        wm_thr = _positive_finite("watermark_threshold", watermark_threshold, minimum=0.0, maximum=1.0)
+        wm_sec = _positive_finite("watermark_sample_sec", watermark_sample_sec, minimum=0.5, maximum=60.0)
+        m_sec = _positive_finite("min_active_sec", min_active_sec, minimum=0.0, maximum=60.0)
+        w_sec = _positive_finite("window_sec", window_sec, minimum=0.5, maximum=30.0)
+        h_sec = _positive_finite("hop_sec", hop_sec, minimum=0.25, maximum=30.0)
+        v_thr = _positive_finite("vad_threshold", vad_threshold, minimum=0.01, maximum=0.99)
+        if min_silence_ms < 50 or min_silence_ms > 5000:
+            raise HTTPException(status_code=400, detail="Invalid parameter: min_silence_ms")
+
+        ref_matrix = parse_embeddings_json(reference_embeddings, field_name="reference_embeddings", allow_empty=False)
+        cohort_matrix: np.ndarray | None = None
+        if cohort_embeddings is not None and cohort_embeddings.strip():
+            parsed_cohort = parse_embeddings_json(cohort_embeddings, field_name="cohort_embeddings", allow_empty=True)
+            if parsed_cohort.shape[0] >= 2:
+                cohort_matrix = parsed_cohort
+            else:
+                zero_array(parsed_cohort)
+
+        use_uas = cohort_matrix is not None
+        eff_pass = (
+            float(pass_threshold)
+            if pass_threshold is not None
+            else (DEFAULT_UAS_PASS if use_uas else DEFAULT_COSINE_PASS)
+        )
+        eff_border = (
+            float(borderline_threshold)
+            if borderline_threshold is not None
+            else (DEFAULT_UAS_BORDERLINE if use_uas else DEFAULT_COSINE_BORDERLINE)
+        )
+        if not math.isfinite(eff_pass) or not math.isfinite(eff_border) or eff_border > eff_pass:
+            _zero_arrays([ref_matrix, cohort_matrix])
+            raise HTTPException(status_code=400, detail="Invalid pass_threshold / borderline_threshold")
+
+        models: ModelRegistry = application.state.models
+        if (
+            models.vad is None
+            or models.encoder is None
+            or models.spoof is None
+            or models.watermark is None
+        ):
+            _zero_arrays([ref_matrix, cohort_matrix])
+            raise HTTPException(status_code=503, detail="Orthogonal verification models unavailable")
+
+        tmp_path: Path | None = None
+        try:
+            tmp_path = await _stream_upload_to_temp(file)
+            async with inference_semaphore:
+                return await asyncio.to_thread(
+                    _run_orthogonal_gates,
+                    models,
+                    tmp_path,
+                    ref_matrix,
+                    cohort_matrix,
+                    pass_threshold=eff_pass,
+                    borderline_threshold=eff_border,
+                    spoof_threshold=s_thr,
+                    watermark_threshold=wm_thr,
+                    watermark_sample_sec=wm_sec,
+                    min_active_sec=m_sec,
+                    window_sec=w_sec,
+                    hop_sec=h_sec,
+                    vad_threshold=v_thr,
+                    min_silence_ms=min_silence_ms,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            _zero_arrays([ref_matrix, cohort_matrix])
+            if tmp_path is not None:
+                await asyncio.to_thread(_secure_unlink, tmp_path)
+
+    return application
+
+
+app = create_app()
