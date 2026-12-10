@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
-from typing import Any, Callable, Optional
+import logging
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional, Sequence
 
 from acestep.inference import GenerationConfig, GenerationParams
+
+_log = logging.getLogger(__name__)
 
 # Sentinel value indicating the LM should auto-calculate duration from
 # lyrics length and song structure.  Downstream handlers
@@ -15,11 +18,201 @@ _AUTO_DURATION_SENTINEL: float = -1.0
 
 
 @dataclass
+class GenerationExtras:
+    """Overlay pass-through container preserving fields absent from base GenerationParams."""
+
+    source_repaint_latents: Any = None
+    retake_seed: Any = None
+    retake_variance: float = 0.0
+    flow_edit_morph: bool = False
+    flow_edit_source_caption: str = ""
+    flow_edit_source_lyrics: str = ""
+    flow_edit_n_min: float = 0.0
+    flow_edit_n_max: float = 1.0
+    flow_edit_n_avg: int = 1
+    audio_code_string: str = ""
+    sections: Optional[list[dict[str, Any]]] = None
+    midi_events: Optional[list[dict[str, Any]]] = None
+    lego_context_track_ids: Optional[list[str]] = None
+    music_layout: Optional[dict[str, Any]] = None
+
+
+def _normalize_sections(raw_sections: Any) -> Optional[list[dict[str, Any]]]:
+    if not raw_sections or not isinstance(raw_sections, (list, tuple)):
+        return None
+    normalized: list[dict[str, Any]] = []
+    for item in raw_sections:
+        if hasattr(item, "model_dump"):
+            d = item.model_dump(by_alias=False)
+        elif isinstance(item, dict):
+            d = dict(item)
+        else:
+            continue
+        label = str(d.get("label") or "section").strip()
+        start_bar = int(d.get("start_bar") if d.get("start_bar") is not None else d.get("startBar", 0))
+        end_bar = int(d.get("end_bar") if d.get("end_bar") is not None else d.get("endBar", max(1, start_bar + 1)))
+        chords_raw = d.get("chords") or []
+        chords = [str(c).strip() for c in chords_raw if str(c).strip()] if isinstance(chords_raw, (list, tuple)) else []
+        tracks_raw = d.get("active_tracks") if d.get("active_tracks") is not None else (d.get("activeTracks") or [])
+        active_tracks = [str(t).strip() for t in tracks_raw if str(t).strip()] if isinstance(tracks_raw, (list, tuple)) else []
+        entry: dict[str, Any] = {
+            "label": label,
+            "start_bar": max(0, start_bar),
+            "end_bar": max(start_bar + 1, end_bar),
+            "chords": chords,
+            "active_tracks": active_tracks,
+        }
+        start_sec = d.get("start_sec") if d.get("start_sec") is not None else d.get("startSec")
+        end_sec = d.get("end_sec") if d.get("end_sec") is not None else d.get("endSec")
+        if start_sec is not None:
+            entry["start_sec"] = float(start_sec)
+        if end_sec is not None:
+            entry["end_sec"] = float(end_sec)
+        normalized.append(entry)
+    return normalized or None
+
+
+def _normalize_midi_events(raw_events: Any) -> Optional[list[dict[str, Any]]]:
+    if not raw_events or not isinstance(raw_events, (list, tuple)):
+        return None
+    normalized: list[dict[str, Any]] = []
+    for item in raw_events:
+        if hasattr(item, "model_dump"):
+            d = item.model_dump(by_alias=False)
+        elif isinstance(item, dict):
+            d = dict(item)
+        else:
+            continue
+        pitch_raw = d.get("pitch")
+        start_raw = d.get("start_sec") if d.get("start_sec") is not None else d.get("startSec")
+        end_raw = d.get("end_sec") if d.get("end_sec") is not None else d.get("endSec")
+        if pitch_raw is None or start_raw is None or end_raw is None:
+            continue
+        start_s = max(0.0, float(start_raw))
+        end_s = float(end_raw)
+        if end_s <= start_s:
+            continue
+        pitch = max(0, min(127, int(pitch_raw)))
+        velocity = max(0, min(127, int(d.get("velocity", 100))))
+        channel = max(0, min(15, int(d.get("channel", 0))))
+        role = str(d.get("track_role") or d.get("trackRole") or "melody").strip().lower() or "melody"
+        normalized.append(
+            {
+                "pitch": pitch,
+                "start_sec": start_s,
+                "end_sec": end_s,
+                "velocity": velocity,
+                "channel": channel,
+                "track_role": role,
+            }
+        )
+    normalized.sort(key=lambda e: (e["start_sec"], e["pitch"]))
+    return normalized or None
+
+
+def build_music_layout_plan(
+    sections: Optional[Sequence[dict[str, Any]]],
+    *,
+    midi_events: Optional[Sequence[dict[str, Any]]] = None,
+    lego_context_track_ids: Optional[Sequence[str]] = None,
+    audio_code_string: str = "",
+    bpm: Any = None,
+    key_scale: str = "",
+    beats_per_bar: int = 4,
+) -> Optional[dict[str, Any]]:
+    """Build structured bar-aligned MusicLayout (arXiv:2608.09035) & MIDI-REPA (arXiv:2610.20967) plan.
+
+    Produces structured tokens for the 5Hz-LM (preserving Qwen3-Embedding's 256-token caption budget)
+    and exact time-span metadata for musical provenance without injecting untrained tensors into DiT latents.
+    """
+    sec_list = list(sections) if sections else []
+    midi_list = list(midi_events) if midi_events else []
+    lego_list = [str(t).strip() for t in (lego_context_track_ids or ()) if str(t).strip()]
+    codes = str(audio_code_string or "").strip()
+    if not (sec_list or midi_list or lego_list):
+        return None
+
+    bpm_val: Optional[float] = None
+    if bpm is not None:
+        try:
+            parsed = float(bpm)
+            if parsed > 0.0:
+                bpm_val = parsed
+        except (TypeError, ValueError):
+            bpm_val = None
+    sec_per_bar = (60.0 / bpm_val) * float(max(1, beats_per_bar)) if bpm_val else 2.0
+
+    resolved_sections: list[dict[str, Any]] = []
+    lm_section_tokens: list[str] = []
+    for sec in sec_list:
+        s_bar = int(sec.get("start_bar", 0))
+        e_bar = max(s_bar + 1, int(sec.get("end_bar", s_bar + 1)))
+        s_sec = float(sec["start_sec"]) if sec.get("start_sec") is not None else s_bar * sec_per_bar
+        e_sec = float(sec["end_sec"]) if sec.get("end_sec") is not None else e_bar * sec_per_bar
+        chords = [str(c).strip() for c in (sec.get("chords") or ()) if str(c).strip()]
+        tracks = [str(t).strip() for t in (sec.get("active_tracks") or ()) if str(t).strip()]
+        label = str(sec.get("label") or "section").strip()
+        resolved_sections.append(
+            {
+                "label": label,
+                "start_bar": s_bar,
+                "end_bar": e_bar,
+                "start_sec": round(s_sec, 4),
+                "end_sec": round(e_sec, 4),
+                "chords": chords,
+                "active_tracks": tracks,
+            }
+        )
+        token_parts = [f"{label} {s_bar}-{e_bar}"]
+        if chords:
+            token_parts.append("chords=" + ",".join(chords))
+        if tracks:
+            token_parts.append("tracks=" + ",".join(tracks))
+        lm_section_tokens.append("[" + " | ".join(token_parts) + "]")
+
+    if midi_list:
+        unique_pcs = sorted({int(ev["pitch"]) % 12 for ev in midi_list})
+        roles = sorted({str(ev.get("track_role") or "melody") for ev in midi_list})
+        lm_section_tokens.append(
+            f"[MIDI notes={len(midi_list)} pcs={','.join(str(p) for p in unique_pcs)} roles={','.join(roles)}]"
+        )
+    if lego_list:
+        lm_section_tokens.append(f"[LegoContext {','.join(lego_list)}]")
+
+    return {
+        "sections": resolved_sections,
+        "midi_events": midi_list,
+        "lego_context_track_ids": lego_list,
+        "audio_code_string": codes,
+        "bpm": bpm_val,
+        "key_scale": str(key_scale or "").strip(),
+        "sec_per_bar": sec_per_bar,
+        "lm_control_tokens": lm_section_tokens,
+    }
+
+
+def apply_layout_tokens_to_lyrics(lyrics: str, music_layout: Optional[dict[str, Any]]) -> str:
+    """Inject compact MusicLayout structural markers into the 2048-token lyric/5Hz-LM channel without bloating caption."""
+    if not music_layout:
+        return lyrics
+    tokens = music_layout.get("lm_control_tokens") or []
+    if not tokens:
+        return lyrics
+    base = str(lyrics or "")
+    missing = [tok for tok in tokens if tok not in base]
+    if not missing:
+        return base
+    header = "\n".join(missing)
+    return f"{header}\n{base}" if base.strip() else header
+
+
+@dataclass
 class GenerationSetup:
     """Prepared generation objects for a single API job."""
 
     params: GenerationParams
     config: GenerationConfig
+    extras: GenerationExtras = field(default_factory=GenerationExtras)
 
 
 def _resolve_instruction(
@@ -89,8 +282,8 @@ def _resolve_generation_seeds(req: Any) -> Optional[list[int]]:
                 if value and value != "-1":
                     try:
                         resolved_seeds.append(int(float(value)))
-                    except (ValueError, TypeError):
-                        pass
+                    except (ValueError, TypeError) as exc:
+                        _log.warning("[job_generation_setup] Ignoring non-numeric seed value %r: %s", value, exc)
             if not resolved_seeds:
                 resolved_seeds = None
     return resolved_seeds
@@ -117,6 +310,7 @@ def build_generation_setup(
     is_instrumental: Callable[[str], bool],
     default_dit_instruction: str,
     task_instructions: dict[str, str],
+    store: Any = None,
 ) -> GenerationSetup:
     """Build GenerationParams and GenerationConfig from request and prepared LLM inputs."""
 
@@ -133,15 +327,37 @@ def build_generation_setup(
         else bool(req.enable_normalization)
     )
 
+    sections_norm = _normalize_sections(getattr(req, "sections", None))
+    midi_events_norm = _normalize_midi_events(getattr(req, "midi_events", None))
+    raw_lego_ctx = getattr(req, "lego_context_track_ids", None)
+    lego_ctx_ids = (
+        [str(t).strip() for t in raw_lego_ctx if str(t).strip()]
+        if isinstance(raw_lego_ctx, (list, tuple))
+        else None
+    ) or None
+    audio_code_str = str(getattr(req, "audio_code_string", "") or "")
+    music_layout = build_music_layout_plan(
+        sections_norm,
+        midi_events=midi_events_norm,
+        lego_context_track_ids=lego_ctx_ids,
+        audio_code_string=audio_code_str,
+        bpm=bpm,
+        key_scale=str(key_scale or ""),
+    )
+    # Keep Qwen3-Embedding caption strictly within its 256-token timbre/style budget;
+    # route compact MusicLayout / MIDI-REPA structural cues via the 2048-token lyric/5Hz-LM channel
+    # while keeping midi_events & sections as structured musical provenance.
+    effective_lyrics = apply_layout_tokens_to_lyrics(lyrics, music_layout)
+
     params = GenerationParams(
         task_type=req.task_type,
         instruction=instruction_to_use,
         reference_audio=req.reference_audio_path,
         src_audio=req.src_audio_path,
-        audio_codes=req.audio_code_string if req.audio_code_string else "",
+        audio_codes=audio_code_str,
         caption=caption,
         global_caption=global_caption,
-        lyrics=lyrics,
+        lyrics=effective_lyrics,
         instrumental=is_instrumental(lyrics),
         vocal_language=req.vocal_language,
         bpm=bpm,
@@ -189,26 +405,56 @@ def build_generation_setup(
         use_cot_metas=not sample_mode,
         use_cot_caption=use_cot_caption,
         use_cot_language=use_cot_language,
-        use_constrained_decoding=True,
+        use_constrained_decoding=bool(getattr(req, "constrained_decoding", True)),
     )
 
-    extra_fields = {
-        "source_repaint_latents": getattr(req, "source_repaint_latents", None),
-        "retake_seed": getattr(req, "retake_seed", None),
-        "retake_variance": float(getattr(req, "retake_variance", 0.0) or 0.0),
-        "flow_edit_morph": bool(getattr(req, "flow_edit_morph", False)),
-        "flow_edit_source_caption": getattr(req, "flow_edit_source_caption", "") or "",
-        "flow_edit_source_lyrics": getattr(req, "flow_edit_source_lyrics", "") or "",
-        "flow_edit_n_min": float(getattr(req, "flow_edit_n_min", 0.0) or 0.0),
-        "flow_edit_n_max": float(getattr(req, "flow_edit_n_max", 1.0) if getattr(req, "flow_edit_n_max", None) is not None else 1.0),
-        "flow_edit_n_avg": int(getattr(req, "flow_edit_n_avg", 1) or 1),
-    }
-    supported_param_names = {f.name for f in fields(GenerationParams)} if hasattr(GenerationParams, "__dataclass_fields__") else set()
-    for field_name, field_value in extra_fields.items():
-        if field_value is not None and (not supported_param_names or field_name in supported_param_names):
+    raw_latents = getattr(req, "source_repaint_latents", None)
+    resolved_latents: Any = raw_latents
+    if isinstance(raw_latents, str) and raw_latents.strip():
+        from acestep.core.generation.handler.io_audio import resolve_latent_source
+
+        loaded_latents = resolve_latent_source(raw_latents, store=store)
+        if loaded_latents is not None:
+            resolved_latents = loaded_latents
+
+    extras = GenerationExtras(
+        source_repaint_latents=resolved_latents,
+        retake_seed=getattr(req, "retake_seed", None),
+        retake_variance=float(getattr(req, "retake_variance", 0.0) or 0.0),
+        flow_edit_morph=bool(getattr(req, "flow_edit_morph", False)),
+        flow_edit_source_caption=getattr(req, "flow_edit_source_caption", "") or "",
+        flow_edit_source_lyrics=getattr(req, "flow_edit_source_lyrics", "") or "",
+        flow_edit_n_min=float(getattr(req, "flow_edit_n_min", 0.0) or 0.0),
+        flow_edit_n_max=float(getattr(req, "flow_edit_n_max", 1.0) if getattr(req, "flow_edit_n_max", None) is not None else 1.0),
+        flow_edit_n_avg=int(getattr(req, "flow_edit_n_avg", 1) or 1),
+        audio_code_string=audio_code_str,
+        sections=sections_norm,
+        midi_events=midi_events_norm,
+        lego_context_track_ids=lego_ctx_ids,
+        music_layout=music_layout,
+    )
+    setattr(params, "extras", extras)
+    for field_name, field_value in (
+        ("source_repaint_latents", extras.source_repaint_latents),
+        ("retake_seed", extras.retake_seed),
+        ("retake_variance", extras.retake_variance),
+        ("flow_edit_morph", extras.flow_edit_morph),
+        ("flow_edit_source_caption", extras.flow_edit_source_caption),
+        ("flow_edit_source_lyrics", extras.flow_edit_source_lyrics),
+        ("flow_edit_n_min", extras.flow_edit_n_min),
+        ("flow_edit_n_max", extras.flow_edit_n_max),
+        ("flow_edit_n_avg", extras.flow_edit_n_avg),
+        ("audio_code_string", extras.audio_code_string),
+        ("sections", extras.sections),
+        ("midi_events", extras.midi_events),
+        ("lego_context_track_ids", extras.lego_context_track_ids),
+        ("music_layout", extras.music_layout),
+    ):
+        if field_value is not None:
             setattr(params, field_name, field_value)
 
-    batch_size = req.batch_size if req.batch_size is not None else 2
+    raw_batch = req.batch_size if req.batch_size is not None else 2
+    batch_size = max(1, min(4, int(raw_batch)))
     config = GenerationConfig(
         batch_size=batch_size,
         allow_lm_batch=req.allow_lm_batch,
@@ -218,4 +464,4 @@ def build_generation_setup(
         constrained_decoding_debug=req.constrained_decoding_debug,
     )
 
-    return GenerationSetup(params=params, config=config)
+    return GenerationSetup(params=params, config=config, extras=extras)

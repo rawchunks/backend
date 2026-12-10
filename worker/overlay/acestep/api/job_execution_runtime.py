@@ -7,7 +7,12 @@ import time
 import traceback
 from typing import Any, Awaitable, Callable
 from acestep.api.gpu import run_gpu, lora_job_context, ensure_threadsafe_handlers
-from acestep.api.http.cancel import JobCancelledError, clear_cancelled, is_cancelled
+from acestep.api.http.cancel import (
+    JobCancelledError,
+    cancel_context,
+    clear_cancelled,
+    is_cancelled,
+)
 
 
 async def run_one_job_runtime(
@@ -50,17 +55,17 @@ async def run_one_job_runtime(
     executor = app_state.executor
 
     from acestep.api.adapters import prepare_job_adapter
-    if is_cancelled(job_store, job_id):
-        job_store.mark_failed(job_id, "Cancelled by user")
+    if await asyncio.to_thread(is_cancelled, job_store, job_id):
+        await asyncio.to_thread(job_store.mark_failed, job_id, "Cancelled by user")
         clear_cancelled(job_id)
         return
     await ensure_models_initialized_fn(app_state)
     await prepare_job_adapter(app_state, req)
-    if is_cancelled(job_store, job_id):
-        job_store.mark_failed(job_id, "Cancelled by user")
+    if await asyncio.to_thread(is_cancelled, job_store, job_id):
+        await asyncio.to_thread(job_store.mark_failed, job_id, "Cancelled by user")
         clear_cancelled(job_id)
         return
-    job_store.mark_running(job_id)
+    await asyncio.to_thread(job_store.mark_running, job_id)
     update_progress_job_cache_fn(
         app_state=app_state,
         store=store,
@@ -104,8 +109,16 @@ async def run_one_job_runtime(
             pass
         if is_cancelled(job_store, job_id):
             raise JobCancelledError("Cancelled by user")
-        with lora_job_context(selected_handler, req, app_state=app_state):
-            result = build_blocking_result_fn(selected_handler, selected_model_name)
+        with cancel_context(job_store, job_id):
+            with lora_job_context(selected_handler, req, app_state=app_state, defer_to_diffusion=True):
+                try:
+                    result = build_blocking_result_fn(selected_handler, selected_model_name)
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    if is_cancelled(job_store, job_id):
+                        raise JobCancelledError("Cancelled by user")
+                    raise
         if is_cancelled(job_store, job_id):
             raise JobCancelledError("Cancelled by user")
         return result
@@ -113,14 +126,23 @@ async def run_one_job_runtime(
     t0 = time.time()
     try:
         loop = asyncio.get_running_loop()
-        if getattr(req, "src_audio_path", None) or getattr(req, "reference_audio_path", None):
+        if (
+            getattr(req, "src_audio_path", None)
+            or getattr(req, "reference_audio_path", None)
+            or getattr(req, "source_repaint_latents", None)
+        ):
             from acestep.core.generation.handler.io_audio import resolve_job_audio_inputs
             await asyncio.to_thread(resolve_job_audio_inputs, req, job_store)
+        if await asyncio.to_thread(is_cancelled, job_store, job_id):
+            raise JobCancelledError("Cancelled by user")
         result = await run_gpu(app_state, _blocking_generate, shared=True)
+        if await asyncio.to_thread(is_cancelled, job_store, job_id):
+            raise JobCancelledError("Cancelled by user")
         from acestep.api.media import cache_audio_files
         raw_paths = (result.get("raw_audio_paths") or []) if isinstance(result, dict) else []
-        await asyncio.to_thread(cache_audio_files, job_store, raw_paths)
-        job_store.mark_succeeded(job_id, result)
+        if raw_paths:
+            await asyncio.to_thread(cache_audio_files, job_store, raw_paths)
+        await asyncio.to_thread(job_store.mark_succeeded, job_id, result)
         update_terminal_job_cache_fn(
             app_state=app_state,
             store=store,
@@ -133,7 +155,7 @@ async def run_one_job_runtime(
         )
     except JobCancelledError:
         log_fn(f"[API Server] Job {job_id} CANCELLED by user")
-        job_store.mark_failed(job_id, "Cancelled by user")
+        await asyncio.to_thread(job_store.mark_failed, job_id, "Cancelled by user")
         update_terminal_job_cache_fn(
             app_state=app_state,
             store=store,
@@ -148,7 +170,7 @@ async def run_one_job_runtime(
         error_traceback = traceback.format_exc()
         log_fn(f"[API Server] Job {job_id} FAILED: {exc}")
         log_fn(f"[API Server] Traceback:\n{error_traceback}")
-        job_store.mark_failed(job_id, error_traceback)
+        await asyncio.to_thread(job_store.mark_failed, job_id, error_traceback)
         update_terminal_job_cache_fn(
             app_state=app_state,
             store=store,
@@ -164,15 +186,13 @@ async def run_one_job_runtime(
         try:
             if getattr(selected_handler, "offload_to_cpu", False) and hasattr(selected_handler, "_empty_cache"):
                 await run_gpu(app_state, selected_handler._empty_cache)
-            elif not getattr(selected_handler, "offload_to_cpu", False):
-                pass
-            else:
+            elif getattr(selected_handler, "offload_to_cpu", False):
                 import torch
 
                 if hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
                     torch.mps.empty_cache()
-        except Exception:
-            pass
+        except Exception as cleanup_exc:
+            log_fn(f"[API Server] Warning: Post-job cache cleanup skipped for {job_id}: {cleanup_exc}")
         dt = max(0.0, time.time() - t0)
         async with app_state.stats_lock:
             app_state.recent_durations.append(dt)
