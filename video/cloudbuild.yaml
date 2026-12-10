@@ -1,18 +1,40 @@
 steps:
-  - name: gcr.io/cloud-builders/docker
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: fetch-ar-token
     entrypoint: bash
     args:
-      - -lc
+      - -ceu
       - |
+        gcloud auth print-access-token > /workspace/.ar_token
+        chmod 600 /workspace/.ar_token
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-video
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        trap 'rm -f /workspace/.ar_token' EXIT
         docker pull us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest || true
-        DOCKER_BUILDKIT=1 docker build \
+        docker build \
+          --secret id=ar_token,src=/workspace/.ar_token \
           --cache-from us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest \
           --build-arg BUILDKIT_INLINE_CACHE=1 \
+          -t "${_IMAGE_TAG}" \
           -t us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest \
           .
-images:
-  - us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest
+        docker push "${_IMAGE_TAG}"
+        if [ "${_IMAGE_TAG}" != "us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest" ]; then
+          docker push us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest
+        fi
+
+substitutions:
+  _IMAGE_TAG: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video:latest
+
 options:
-  machineType: E2_HIGHCPU_8
-  diskSizeGb: 100
+  machineType: E2_HIGHCPU_32
+  diskSizeGb: 150
+  logging: CLOUD_LOGGING_ONLY
 timeout: 1800s
