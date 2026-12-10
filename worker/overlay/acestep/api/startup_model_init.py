@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import gc
 import os
 from pathlib import Path
@@ -22,6 +23,16 @@ from acestep.gpu_config import (
 )
 from acestep.api import cache, gcs, kernels, nanovllm
 from acestep.api.startup_llm_init import initialize_llm_at_startup
+
+
+def _resolve_lm_model_name(get_model_name: Callable[[str], str], gpu_memory_gb: float = 96.0) -> str:
+    """Resolve 5Hz LM model name, defaulting unconditionally to MIT acestep-5Hz-lm-4B."""
+    _ = gpu_memory_gb
+    raw = (os.getenv("ACESTEP_LM_MODEL_PATH") or "").strip()
+    if raw:
+        return get_model_name(raw) or raw
+    default_lm = "acestep-5Hz-lm-4B"
+    return get_model_name(default_lm) or default_lm
 
 
 def do_model_initialization(
@@ -84,6 +95,7 @@ def do_model_initialization(
 
     checkpoint_dir = str(get_checkpoints_dir())
     os.makedirs(checkpoint_dir, exist_ok=True)
+    os.environ.setdefault("ACESTEP_CHECKPOINTS_DIR", checkpoint_dir)
 
     init_kwargs = {
         "project_root": project_root,
@@ -104,15 +116,62 @@ def do_model_initialization(
         if slot_config
     ]
     staged_models: set[str] = set()
+    vae_checkpoint = (os.getenv("ACESTEP_VAE_CHECKPOINT") or "").strip()
+    use_custom_vae = bool(vae_checkpoint and vae_checkpoint.lower() not in ("official", "vae"))
+    lm_name = _resolve_lm_model_name(get_model_name, gpu_memory_gb)
+    clean_room_only = env_bool("ACESTEP_CLEAN_ROOM_ONLY", False)
     if gcs_bucket:
         os.makedirs(checkpoint_dir, exist_ok=True)
-        lm_name = get_model_name(os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")) or "acestep-5Hz-lm-1.7B"
-        shared_prefixes = ["vae", "scragvae", "Qwen3-Embedding-0.6B", lm_name, "roformer", "demucs", "modules", "hub"]
+        vae_prefixes = (
+            [vae_checkpoint]
+            if (use_custom_vae and not os.path.isabs(vae_checkpoint))
+            else ([] if use_custom_vae else ["vae"])
+        )
+        msst_latest_prefixes = [
+            "msst/6stem/latest",
+            "msst/drum_kit/latest",
+            "msst/dereverb/latest",
+            "msst/debleed/latest",
+        ]
+        # F6/H3: When ACESTEP_CLEAN_ROOM_ONLY=true, never stage non-clean-room separator prefixes.
+        shared_prefixes = (
+            [*vae_prefixes, "Qwen3-Embedding-0.6B", lm_name, *msst_latest_prefixes, "voice"]
+            if clean_room_only
+            else [*vae_prefixes, "Qwen3-Embedding-0.6B", lm_name, "roformer", *msst_latest_prefixes, "demucs", "modules", "hub", "voice"]
+        )
         first_model = active_slots[0][3] if active_slots else ""
         if first_model and first_model not in shared_prefixes:
             shared_prefixes.append(first_model)
             staged_models.add(first_model)
-        gcs.stage_gcs_prefixes(gcs_bucket, shared_prefixes, checkpoint_dir)
+        gcs.stage_gcs_prefixes(
+            gcs_bucket,
+            shared_prefixes,
+            checkpoint_dir,
+            exclude_prefixes=("voice/duality-kara2/",),
+        )
+        # Fail closed when configured LM weights are missing from GCS (zero silent quality downgrade).
+        if not os.path.isdir(os.path.join(checkpoint_dir, lm_name)):
+            raise FileNotFoundError(
+                f"Configured 5Hz LM checkpoint '{lm_name}' not found in gs://{gcs_bucket}/{lm_name}/ "
+                "(stage weights via backend/worker/stage.py before deploying)."
+            )
+    if not (os.getenv("ACESTEP_LM_MODEL_PATH") or "").strip():
+        os.environ["ACESTEP_LM_MODEL_PATH"] = lm_name
+    if gcs_bucket:
+        for uri_env, default_uri, local_sub in (
+            ("HSVC_BASE_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/checkpoints/latest/", "voice/hsvc-base"),
+            ("HSVC_REF_ENC_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/ref_enc/latest/", "voice/ref_enc"),
+        ):
+            parsed = gcs._parse_gcs_uri(os.getenv(uri_env, default_uri))
+            if parsed is not None:
+                bucket_name, prefix_path = parsed
+                if prefix_path.endswith(".pth"):
+                    prefix_path = os.path.dirname(prefix_path)
+                if prefix_path:
+                    try:
+                        gcs.stage_gcs_prefixes(bucket_name, [prefix_path], os.path.join(checkpoint_dir, local_sub))
+                    except Exception as exc:
+                        print(f"[API Server] Optional voice artifact {uri_env} not staged yet: {exc}", flush=True)
 
     prefetch_pool = ThreadPoolExecutor(max_workers=1) if (gcs_bucket and len(active_slots) > 1) else None
     prefetch_future = None
@@ -137,7 +196,7 @@ def do_model_initialization(
                     staged_models.add(model_name)
                 if model_name:
                     ensure_model_downloaded(model_name, checkpoint_dir)
-                if not suffix:
+                if not suffix and not use_custom_vae:
                     ensure_model_downloaded("vae", checkpoint_dir)
                 slot_init_kwargs = dict(init_kwargs)
                 if suffix and handler is not None and hasattr(handler, "__dict__"):
@@ -205,9 +264,7 @@ def do_model_initialization(
                     if env_bool("ACESTEP_COMPILE_MODEL", True):
                         kernels.install_fused_dit_kernels(slot_handler.model)
                     kernels.warmup_handler_pipeline(slot_handler)
-                if not suffix:
-                    kernels.compile_and_warmup_vae_decoder(slot_handler)
-                elif suffix == "3" and gpu_memory_gb < 64.0:
+                if suffix == "3" and gpu_memory_gb < 64.0:
                     kernels.install_cpu_parked_decoder(slot_handler)
                 elif suffix == "3":
                     print(
@@ -227,6 +284,7 @@ def do_model_initialization(
     app.state._checkpoint_dir = checkpoint_dir
     app.state._ensure_model_downloaded = ensure_model_downloaded
 
+    nanovllm.configure_kv_memory_utilization(llm_handler)
     initialize_llm_at_startup(
         app=app,
         llm_handler=llm_handler,
@@ -239,7 +297,7 @@ def do_model_initialization(
         env_bool=env_bool,
     )
     if gcs_bucket:
-        lm_name = get_model_name(os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-1.7B")) or "acestep-5Hz-lm-1.7B"
+        lm_name = _resolve_lm_model_name(get_model_name, gpu_memory_gb)
         for dir_to_evict in (lm_name, "Qwen3-Embedding-0.6B"):
             gcs.evict_staged_weights(os.path.join(checkpoint_dir, dir_to_evict))
     # nanovllm's ModelRunner.__init__ calls torch.set_default_device("cpu") instead of None,
@@ -252,34 +310,182 @@ def do_model_initialization(
     if torch is not None and hasattr(torch, "set_default_device"):
         torch.set_default_device(None)
 
-    if env_bool("ACESTEP_INIT_DEMUCS", True):
-        try:
-            from acestep.api.http.separate import get_separator
+    # Compile & warm VAE decoder AFTER nanovllm init + set_default_device(None) so
+    # nanovllm's DeviceContext(cpu) never invalidates the compiled Triton VAE graph.
+    if getattr(handler, "vae", None) is not None:
+        kernels.compile_and_warmup_vae_decoder(handler)
+        for extra_handler in (handler2, handler3):
+            if extra_handler is not None and getattr(extra_handler, "vae", None) is not handler.vae:
+                extra_handler.vae = handler.vae
 
-            get_separator()
-            print("[API Server] Demucs htdemucs separator warm-loaded")
+    try:
+        from acestep.api.http import watermark as watermark_mod
+
+        if watermark_mod.is_watermark_enabled():
+            gen = watermark_mod.get_generator()
+            wm_warmup_sec = max(1, int(getattr(watermark_mod, "DEFAULT_CHUNK_SECONDS", 60)))
+            if torch is not None and gen is not None:
+                wm_dev = "cuda" if torch.cuda.is_available() else "cpu"
+                dummy_wm = torch.zeros((2, 48000 * wm_warmup_sec), device=wm_dev, dtype=torch.float32)
+                _ = watermark_mod.watermark_waveform(dummy_wm, sample_rate=48000, generator=gen)
+                del dummy_wm
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            print(f"[API Server] AudioSeal 0.2.1 watermark generator warm-loaded on GPU ({wm_warmup_sec}s chunk)")
+    except Exception as exc:
+        print(f"[API Server] Warning: AudioSeal warm-load skipped: {exc}")
+
+    if not clean_room_only and env_bool("ACESTEP_INIT_DEMUCS", True):
+        try:
+            from acestep.api.http.separate import get_separator, warmup_demucs_separator
+
+            demucs_sep = get_separator()
+            warmup_demucs_separator(demucs_sep)
+            print("[API Server] Demucs htdemucs separator warm-loaded and warmed up on GPU")
         except Exception as exc:
             print(f"[API Server] Warning: Demucs warm-load skipped: {exc}")
 
-    if env_bool("ACESTEP_INIT_ROFORMER", True):
+    if not clean_room_only and env_bool("ACESTEP_INIT_ROFORMER", True):
         roformer_dir = os.getenv("ACESTEP_ROFORMER_DIR", "").strip() or os.path.join(checkpoint_dir, "roformer")
         roformer_model = os.getenv("ACESTEP_ROFORMER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
         if os.path.isfile(os.path.join(roformer_dir, roformer_model)):
             try:
-                from acestep.api.http.separate import get_roformer_separator
+                from acestep.api.http.separate import get_roformer_separator, warmup_roformer_separator
 
                 os.environ.setdefault("ACESTEP_ROFORMER_DIR", roformer_dir)
-                get_roformer_separator(model_dir=Path(roformer_dir), model_file=roformer_model)
-                print("[API Server] BS-RoFormer ep.317 separator warm-loaded on GPU")
+                sep = get_roformer_separator(model_dir=Path(roformer_dir), model_file=roformer_model)
+                warmup_roformer_separator(sep)
+                print("[API Server] BS-RoFormer ep.317 separator warm-loaded and warmed up on GPU")
             except Exception as exc:
                 print(f"[API Server] Warning: BS-RoFormer warm-load skipped: {exc}")
+
+    # H3: duality-kara2 is permanently hard-blocked regardless of ACESTEP_CLEAN_ROOM_ONLY.
+
+    if env_bool("ACESTEP_INIT_SWAPPER", True):
+        try:
+            from acestep.api.http import swap as swap_mod
+
+            if swap_mod.is_hsvc_staged():
+                swapper = swap_mod.get_swapper()
+                import numpy as np
+
+                t_grid = np.arange(48000 * 2, dtype=np.float32) / 48000.0
+                dummy_2s = (0.1 * np.sin(2.0 * np.pi * 220.0 * t_grid)).astype(np.float32)
+                base_model = getattr(swapper, "_base_model", None)
+                base_cfg = getattr(base_model, "config", None)
+                target_sr = int(getattr(base_cfg, "sample_rate", 48000))
+                hop_in = int(getattr(base_cfg, "hop_in", 480))
+                swapper_device = getattr(swapper, "device", "cpu")
+
+                def _warmup_swapper() -> None:
+                    if hasattr(swapper, "_extract_features_swiftf0"):
+                        feats = swapper._extract_features_swiftf0(
+                            dummy_2s,
+                            48000,
+                            target_sr,
+                            hop_in,
+                            index_rate=0.0,
+                            return_v4=True,
+                        )
+                        if (
+                            getattr(swapper, "oneshot_ready", False)
+                            and getattr(swapper, "ref_encoder", None) is not None
+                            and base_model is not None
+                            and hasattr(swapper, "_synthesize")
+                        ):
+                            with swap_mod._autocast_for_module(swapper.ref_encoder, swapper_device):
+                                ref_timbre = swapper.ref_encoder.encode_audio(dummy_2s, 48000)
+                            _ = swapper._synthesize(
+                                base_model,
+                                feats,
+                                pitch_shift_st=0.0,
+                                ref_timbre=ref_timbre,
+                            )
+
+                cuda_ready = (
+                    torch is not None
+                    and torch.cuda.is_available()
+                    and hasattr(torch.cuda, "stream")
+                )
+                swap_stream = swap_mod._get_swap_stream() if (cuda_ready and hasattr(swap_mod, "_get_swap_stream")) else None
+                if swap_stream is not None:
+                    if hasattr(swap_stream, "wait_stream") and hasattr(torch.cuda, "current_stream"):
+                        swap_stream.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(swap_stream):
+                        _warmup_swapper()
+                    swap_stream.synchronize()
+                else:
+                    _warmup_swapper()
+                if torch is not None and torch.cuda.is_available() and hasattr(torch.cuda, "synchronize"):
+                    torch.cuda.synchronize()
+                print(
+                    f"[API Server] HSVC Swapper warm-loaded on GPU "
+                    f"(oneshot_ready={bool(getattr(swapper, 'oneshot_ready', False))}) "
+                    f"[dtype={getattr(base_model, '_hsvc_compute_dtype', 'unknown')}]",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[API Server] Warning: HSVC Swapper warm-load skipped: {exc}", flush=True)
+
+    if env_bool("ACESTEP_INIT_ISOLATOR", True):
+        try:
+            from acestep.api.http import clean as clean_mod
+
+            if clean_mod.default_inworld_model_path().is_file():
+                clean_mod.warmup_inworld_isolator()
+                print(
+                    f"[API Server] Inworld VoiceIsolator & SwiftF0 pool ({clean_mod.SWIFTF0_POOL_SIZE} sessions) warm-loaded on GPU",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"[API Server] Warning: Inworld VoiceIsolator warm-load skipped: {exc}", flush=True)
 
     try:
         from acestep.api.gpu import ensure_all_handlers_threadsafe
 
         ensure_all_handlers_threadsafe(app.state)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[API Server] Warning: Handler thread-safety wrapper skipped: {exc}")
+
+    # Final post-init tiled_decode warmup AFTER AudioSeal, Demucs, BS-RoFormer, and
+    # ensure_all_handlers_threadsafe(), executed on app.state.executor so the compiled
+    # VAE graph is verified on the exact same worker thread & torch state as live jobs.
+    if (
+        torch is not None
+        and torch.cuda.is_available()
+        and getattr(handler, "vae", None) is not None
+        and hasattr(handler, "tiled_decode")
+    ):
+        def _final_vae_executor_warmup() -> None:
+            vae_param = next(handler.vae.parameters())
+            vae_dtype = getattr(handler.vae, "dtype", vae_param.dtype)
+            load_ctx_fn = getattr(handler, "_load_model_context", None)
+            load_ctx = load_ctx_fn("vae") if callable(load_ctx_fn) else contextlib.nullcontext()
+            with torch.inference_mode():
+                with load_ctx:
+                    for bsz in (1, 2):
+                        z_1500 = torch.zeros((bsz, 64, 1500), device=vae_param.device, dtype=vae_dtype)
+                        if callable(getattr(handler.vae, "decode", None)):
+                            _ = handler.vae.decode(z_1500)
+                        _ = handler.tiled_decode(z_1500, offload_wav_to_cpu=False)
+                        del z_1500
+                    pred_latents = torch.zeros((1, 5250, 64), device=vae_param.device, dtype=torch.float32)
+                    pred_latents_for_decode = pred_latents.transpose(1, 2).contiguous().to(vae_dtype)
+                    del pred_latents
+                    _ = handler.tiled_decode(pred_latents_for_decode, offload_wav_to_cpu=False)
+                    del pred_latents_for_decode
+            torch.cuda.synchronize()
+
+        try:
+            executor = getattr(app.state, "executor", None)
+            on_executor_thread = threading.current_thread() in (getattr(executor, "_threads", None) or ())
+            if executor is not None and not on_executor_thread:
+                executor.submit(_final_vae_executor_warmup).result()
+            else:
+                _final_vae_executor_warmup()
+            print("[API Server] Final post-init executor VAE warmup verified ([1,64,1500], [2,64,1500], [1,64,5250])")
+        except Exception as exc:
+            print(f"[API Server] Warning: Final post-init executor VAE warmup skipped: {exc}")
 
     print("[API Server] All models initialized successfully!")
     if compile_root and os.getenv("ACESTEP_COMPILE_CACHE_GCS"):

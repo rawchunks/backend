@@ -30,7 +30,6 @@ _QUEUED_TRAINING_CONTROL_PATHS = frozenset(
     {
         "/v1/training/options",
         "/v1/training/start",
-        "/v1/training/start_lokr",
         "/v1/training/query_result",
         "/v1/training/status",
         "/v1/training/stop",
@@ -97,11 +96,10 @@ def _handle_queued_training_control(request: Request, path: str, body: bytes):
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
-    if path in ("/v1/training/start", "/v1/training/start_lokr") and request.method == "POST":
-        adapter_type = "lokr" if path.endswith("_lokr") else "lora"
+    if path == "/v1/training/start" and request.method == "POST":
         try:
             parsed = json.loads(body.decode("utf-8")) if body else {}
-            payload = prepare_training_request(proxy_state, parsed, adapter_type=adapter_type)
+            payload = prepare_training_request(proxy_state, parsed, adapter_type="lora")
             identifier = request.headers.get("Idempotency-Key") or str(uuid4())
             record, position = training_queue.admit(payload, kind="training", job_id=identifier)
             training_store.client.set(training_store.key("latest:" + payload.get("operation", "train")), record.job_id)
@@ -130,12 +128,29 @@ def _handle_queued_training_control(request: Request, path: str, body: bytes):
     return None
 
 
+_AUDIO_MEDIA_TYPES = {
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".opus": "audio/opus",
+    ".ogg": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+}
+
+
+def _infer_audio_media_type(filename: str) -> str:
+    return _AUDIO_MEDIA_TYPES.get(Path(filename).suffix.lower(), "audio/wav")
+
+
 def register_role_middleware(app):
     """Forward the original bytes once. Missing training service fails closed."""
 
     @app.middleware("http")
     async def dispatch(request: Request, call_next):
         path = request.url.path
+        if path == "/v1/training/start_lokr":
+            return JSONResponse({"detail": "LoKr training endpoint has been removed"}, status_code=404)
         is_training = path.startswith(("/v1/dataset/", "/v1/training/"))
         current = role()
         if current == "generation" and is_training:
@@ -193,7 +208,11 @@ def register_role_middleware(app):
                                 for off in range(0, len(buf), chunk):
                                     yield buf[off : off + chunk]
 
-                            return StreamingResponse(_iter_raw(raw), status_code=200, media_type="audio/wav")
+                            return StreamingResponse(
+                                _iter_raw(raw),
+                                status_code=200,
+                                media_type=_infer_audio_media_type(name),
+                            )
                     except Exception:
                         pass
             elif response.status_code == 200 and os.getenv("K_SERVICE"):

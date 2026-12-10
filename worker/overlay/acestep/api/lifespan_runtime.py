@@ -136,13 +136,26 @@ def initialize_lifespan_runtime(
     if max_workers != 1:
         raise RuntimeError("One GPU executor is required")
     queue_workers = max(1, int(os.getenv("ACESTEP_QUEUE_WORKERS", "1")))
+    gen_lanes = max(1, int(os.getenv("ACESTEP_GEN_LANE_LIMIT", "4")))
+    utility_lanes = max(1, int(os.getenv("ACESTEP_UTILITY_LANE_LIMIT", "4")))
     if is_http_execution():
-        http_workers = max(1, int(os.getenv("ACESTEP_HTTP_WORKERS", "4")))
+        default_http_workers = gen_lanes + utility_lanes
+        raw_http_workers = os.getenv("ACESTEP_HTTP_WORKERS", "").strip()
+        http_workers = max(1, int(raw_http_workers)) if raw_http_workers else default_http_workers
         executor_workers = max(queue_workers, http_workers)
     else:
         executor_workers = queue_workers
     executor = ThreadPoolExecutor(max_workers=executor_workers)
     app.state.executor_workers = executor_workers
+    app.state.gen_lane_limit = gen_lanes
+    app.state.utility_lane_limit = utility_lanes
+    app.state.gen_lane_semaphore = asyncio.Semaphore(gen_lanes)
+    app.state.utility_lane_semaphore = asyncio.Semaphore(utility_lanes)
+    app.state._lane_semaphores_loop = None
+    try:
+        app.state._lane_semaphores_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        app.state._lane_semaphores_loop = None
 
     app.state.job_queue = DurableQueue(store, maxsize=queue_maxsize)
     app.state.job_queue.app_state = app.state
