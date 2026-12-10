@@ -61,6 +61,44 @@ interface RawResultsEnvelope {
   music?: unknown;
   cover_songs?: unknown;
   cover_files?: unknown;
+  custom_files?: unknown;
+}
+
+interface RawCustomFile {
+  bucket_id?: unknown;
+  acrid?: unknown;
+  audio_id?: unknown;
+  title?: unknown;
+  score?: unknown;
+  result?: RawCustomFile | null;
+}
+
+export interface CustomHit {
+  bucketId: number | null;
+  acrid: string | null;
+  audioId: string | null;
+  title: string;
+  score: number | null;
+}
+
+export interface SampleParsed {
+  matches: Match[];
+  score: number | null;
+  risk: Risk;
+  customHits: CustomHit[];
+  allowlisted: boolean;
+  sharedLoop: boolean;
+}
+
+export interface SampleInterpreted {
+  state: number;
+  durationMs?: number;
+  matches: Match[];
+  score: number | null;
+  risk: Risk | null;
+  customHits: CustomHit[];
+  allowlisted: boolean;
+  sharedLoop: boolean;
 }
 
 function roundSeconds(value: number): number {
@@ -370,4 +408,313 @@ export function interpretScan(payload: { state?: unknown; duration?: unknown; re
     return { state, matches: [], score: null, risk: null, ...(durationMs !== undefined ? { durationMs } : {}) };
   }
   return { state: 0, matches: [], score: null, risk: null, ...(durationMs !== undefined ? { durationMs } : {}) };
+}
+
+function parseCustomFiles(rawCustomFiles: unknown): CustomHit[] {
+  if (!Array.isArray(rawCustomFiles)) return [];
+  const hits: CustomHit[] = [];
+  const seen = new Set<string>();
+  for (const rawItem of rawCustomFiles) {
+    if (!rawItem || typeof rawItem !== 'object') continue;
+    const item = rawItem as RawCustomFile;
+    const res = item.result && typeof item.result === 'object' ? item.result : item;
+    const rawBucketId = finiteNumber(res.bucket_id) ?? finiteNumber(item.bucket_id);
+    const bucketId = rawBucketId !== null && Number.isInteger(rawBucketId) && rawBucketId > 0 ? rawBucketId : null;
+    const acrid = cleanText(res.acrid) ?? cleanText(item.acrid);
+    const audioId = cleanText(res.audio_id) ?? cleanText(item.audio_id);
+    const title = cleanText(res.title) ?? cleanText(item.title) ?? '';
+    const rawScore = finiteNumber(res.score) ?? finiteNumber(item.score);
+    const score = rawScore !== null ? Math.max(0, Math.min(100, Math.round(rawScore))) : null;
+    if (bucketId === null && !acrid && !audioId && !title) continue;
+    const key = `${bucketId ?? ''}|${acrid ?? ''}|${audioId ?? ''}|${title.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    hits.push({ bucketId, acrid, audioId, title, score });
+  }
+  return hits;
+}
+
+function segmentsOverlap(a: Segment, b: Segment): boolean {
+  const aSpan = a.end > a.start;
+  const bSpan = b.end > b.start;
+  if (aSpan && bSpan) return a.start < b.end && b.start < a.end;
+  if (aSpan) return b.start >= a.start && b.start <= a.end;
+  if (bSpan) return a.start >= b.start && a.start <= b.end;
+  return a.start === b.start;
+}
+
+function matchesOverlap(a: Match, b: Match): boolean {
+  const segsA = a.segments.length > 0 ? a.segments : [{ start: a.start, end: a.end }];
+  const segsB = b.segments.length > 0 ? b.segments : [{ start: b.start, end: b.end }];
+  for (const sa of segsA) {
+    for (const sb of segsB) {
+      if (segmentsOverlap(sa, sb)) return true;
+    }
+  }
+  return false;
+}
+
+function isAsciiAlphaNum(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return (
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\n' ||
+    ch === '\r' ||
+    ch === '\f' ||
+    ch === '\v' ||
+    ch === '\u00a0'
+  );
+}
+
+function isTrimChar(ch: string): boolean {
+  if (isWhitespaceChar(ch)) return true;
+  const code = ch.charCodeAt(0);
+  if (isAsciiAlphaNum(code)) return false;
+  if (code >= 128) {
+    return (
+      ch === '–' ||
+      ch === '—' ||
+      ch === '…' ||
+      ch === '“' ||
+      ch === '”' ||
+      ch === '‘' ||
+      ch === '’' ||
+      ch === '·' ||
+      ch === '•'
+    );
+  }
+  return true;
+}
+
+function collapseSpaces(input: string): string {
+  let out = '';
+  let inSpace = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (isWhitespaceChar(ch)) {
+      if (!inSpace && out.length > 0) {
+        out += ' ';
+        inSpace = true;
+      }
+    } else {
+      out += ch;
+      inSpace = false;
+    }
+  }
+  return out.endsWith(' ') ? out.slice(0, -1) : out;
+}
+
+function stripBracketed(input: string): string {
+  let out = '';
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '(') {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth -= 1;
+      continue;
+    }
+    if (ch === '[') {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth -= 1;
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function trimPunctuationAndSpace(input: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && isTrimChar(input[start])) start++;
+  while (end > start && isTrimChar(input[end - 1])) end--;
+  return input.slice(start, end);
+}
+
+export function normalizeCoreTitle(title: string): string {
+  const stripped = stripBracketed(title.toLowerCase());
+  const collapsed = collapseSpaces(stripped);
+  const head = collapsed.split(' - ')[0].split(' – ')[0].split(' — ')[0];
+  return trimPunctuationAndSpace(collapseSpaces(head));
+}
+
+/**
+ * Structured Multi-ISRC Shared-Loop Collision detection:
+ * filters to qualifying exact-audio matches (score >= 50), rejects single
+ * commercial masters spanning compilations/remixes, and returns true only when
+ * >= 2 overlapping matches have distinct ISRCs, primary artists, core titles,
+ * and labels/owners.
+ */
+export function detectSharedLoop(matches: Match[]): boolean {
+  const qualifying = matches
+    .filter(
+      (match) =>
+        match.kind === 'audio' &&
+        match.score !== null &&
+        match.score >= THRESHOLDS.caution,
+    )
+    .map((match) => {
+      const isrc = match.isrc ? match.isrc.trim().toUpperCase() : '';
+      const primaryArtist = match.artists[0]
+        ? collapseSpaces(match.artists[0].toLowerCase())
+        : '';
+      const coreTitle = normalizeCoreTitle(match.title);
+      const labelOrOwner = collapseSpaces(
+        (cleanText(match.label) ?? cleanText(match.owner) ?? '').toLowerCase(),
+      );
+      return { match, isrc, primaryArtist, coreTitle, labelOrOwner };
+    });
+
+  if (qualifying.length < 2) return false;
+
+  const sortedByScore = [...qualifying].sort(
+    (a, b) => (b.match.score ?? -1) - (a.match.score ?? -1),
+  );
+  const top = sortedByScore[0];
+  if (top.match.score !== null && top.match.score >= THRESHOLDS.match) {
+    let sameMasterCount = 0;
+    for (const entry of sortedByScore) {
+      const sameArtist =
+        top.primaryArtist.length > 0 && entry.primaryArtist === top.primaryArtist;
+      const sameTitle = top.coreTitle.length > 0 && entry.coreTitle === top.coreTitle;
+      if (sameArtist || sameTitle) {
+        sameMasterCount += 1;
+        if (sameMasterCount >= 2) return false;
+      }
+    }
+  }
+
+  const candidates = qualifying.filter(
+    (entry) =>
+      entry.isrc.length > 0 &&
+      entry.primaryArtist.length > 0 &&
+      entry.coreTitle.length > 0 &&
+      entry.labelOrOwner.length > 0,
+  );
+
+  for (let i = 0; i < candidates.length; i++) {
+    for (let j = i + 1; j < candidates.length; j++) {
+      const a = candidates[i];
+      const b = candidates[j];
+      if (a.isrc === b.isrc) continue;
+      if (a.primaryArtist === b.primaryArtist) continue;
+      if (a.coreTitle === b.coreTitle) continue;
+      if (a.labelOrOwner === b.labelOrOwner) continue;
+      if (matchesOverlap(a.match, b.match)) return true;
+    }
+  }
+  return false;
+}
+
+export function parseSampleResults(
+  rawResults: unknown,
+  options?: { allowlistBucketId?: number | null },
+): SampleParsed {
+  const base = parseResults(rawResults);
+  const envelope =
+    rawResults && typeof rawResults === 'object' && !Array.isArray(rawResults)
+      ? (rawResults as RawResultsEnvelope)
+      : {};
+  const customHits = parseCustomFiles(envelope.custom_files);
+  const targetBucketId =
+    typeof options?.allowlistBucketId === 'number' &&
+    Number.isInteger(options.allowlistBucketId) &&
+    options.allowlistBucketId > 0
+      ? options.allowlistBucketId
+      : null;
+
+  const allowlisted =
+    targetBucketId !== null
+      ? customHits.some((hit) => hit.bucketId === targetBucketId)
+      : customHits.length > 0;
+
+  const sharedLoop = detectSharedLoop(base.matches);
+
+  let risk: Risk = base.risk;
+  if (allowlisted) {
+    risk = 'clear';
+  } else if (base.score !== null && base.score < THRESHOLDS.caution) {
+    risk = 'clear';
+  } else if (sharedLoop && base.matches.length > 0) {
+    risk = 'caution';
+  }
+
+  return {
+    matches: base.matches,
+    score: base.score,
+    risk,
+    customHits,
+    allowlisted,
+    sharedLoop,
+  };
+}
+
+export function interpretSampleScan(
+  payload: { state?: unknown; duration?: unknown; results?: unknown },
+  options?: { allowlistBucketId?: number | null },
+): SampleInterpreted {
+  const state = finiteNumber(payload.state);
+  const durationSec = finiteNumber(payload.duration);
+  const durationMs = durationSec !== null && durationSec > 0 ? Math.round(durationSec * 1000) : undefined;
+
+  if (state === -1) {
+    return {
+      state: -1,
+      matches: [],
+      score: null,
+      risk: 'clear',
+      customHits: [],
+      allowlisted: false,
+      sharedLoop: false,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+  if (state === 1) {
+    const parsed = parseSampleResults(payload.results, options);
+    return {
+      state: 1,
+      ...parsed,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+  if (state === -2 || state === -3) {
+    return {
+      state,
+      matches: [],
+      score: null,
+      risk: null,
+      customHits: [],
+      allowlisted: false,
+      sharedLoop: false,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+  return {
+    state: 0,
+    matches: [],
+    score: null,
+    risk: null,
+    customHits: [],
+    allowlisted: false,
+    sharedLoop: false,
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
 }
