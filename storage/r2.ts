@@ -984,7 +984,7 @@ export async function readAudio(
   sourceUrl: string,
   fallbackContentType = 'audio/wav',
 ): Promise<{ buffer: Buffer; contentType: string }> {
-  const local = readLocalMedia(sourceUrl);
+  const local = await readLocalMedia(sourceUrl);
   if (local) return local;
   const readKey = `${sourceUrl}|${fallbackContentType}`;
   const activeRead = inFlightAudioReads.get(readKey);
@@ -997,14 +997,20 @@ export async function readAudio(
         cacheMediaEntry(sourceUrl, blob.buffer, blob.contentType, 120_000);
         return blob;
       }
+      const localAfterWait = await readLocalMedia(sourceUrl);
+      if (localAfterWait) return localAfterWait;
       try {
         const { valkeyWips } = await loadValkey();
         const workerSource = await valkeyWips.get(`r2:inflight:${sourceUrl}`);
         if (workerSource && workerSource !== sourceUrl) {
-          return await readAudio(workerSource, fallbackContentType);
+          const fetched = await readAudio(workerSource, fallbackContentType);
+          if (!process.env.VITEST) {
+            cacheMediaEntry(sourceUrl, fetched.buffer, fetched.contentType, 180_000);
+          }
+          return fetched;
         }
-      } catch {
-        // Fall back to normal R2 read
+      } catch (err) {
+        console.warn('[r2] In-flight worker source lookup failed:', sourceUrl, formatError(err));
       }
     }
     let { url, workerOrigin } = sourceLocation(sourceUrl);
@@ -1029,7 +1035,9 @@ export async function readAudio(
           if (!location || ++redirectCount > 10) throw new Error('Invalid or excessive audio redirect');
           const next = sourceLocation(new URL(location, url).toString());
           url = next.url;
-          void res.body?.cancel().catch(() => {});
+          void res.body?.cancel().catch((err) => {
+            console.warn('[r2] Failed to cancel redirected audio body:', formatError(err));
+          });
           return download();
         }
         if (!res.ok) throw new Error(`Failed to fetch source audio: ${res.statusText}`);
@@ -1047,8 +1055,11 @@ export async function readAudio(
           emptyError: 'Empty or oversized source audio',
         });
         const fetched = { buffer, contentType };
-        if (!process.env.VITEST && owned) {
-          cacheMediaEntry(sourceUrl, fetched.buffer, fetched.contentType, 180_000);
+        if (owned) {
+          warmWavHeaderCache(sourceUrl, fetched.buffer);
+          if (!process.env.VITEST) {
+            cacheMediaEntry(sourceUrl, fetched.buffer, fetched.contentType, 180_000);
+          }
         }
         return fetched;
       });
@@ -1059,6 +1070,297 @@ export async function readAudio(
   });
   inFlightAudioReads.set(readKey, promise);
   return promise;
+}
+
+const WAV_HEADER_PROBE_BYTES = 16_384;
+const MAX_WAV_HEADER_CACHE = 512;
+const WAV_HEADER_VALKEY_TTL_SEC = 3_600;
+
+interface WavRangeHeader {
+  formatChunk: Buffer;
+  rate: number;
+  frameBytes: number;
+  frames: number;
+  duration: number;
+  dataOffset: number;
+  dataLength: number;
+}
+
+const wavRangeHeaderCache = new Map<string, WavRangeHeader>();
+
+function wavHeaderCacheKey(url: string): string {
+  return `r2:wavhdr:${url}`;
+}
+
+function serializeWavRangeHeader(header: WavRangeHeader): string {
+  return JSON.stringify({
+    f: header.formatChunk.toString('base64'),
+    r: header.rate,
+    b: header.frameBytes,
+    n: header.frames,
+    d: header.duration,
+    o: header.dataOffset,
+    l: header.dataLength,
+  });
+}
+
+function deserializeWavRangeHeader(raw: string): WavRangeHeader | null {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (
+      typeof parsed.f !== 'string' ||
+      typeof parsed.r !== 'number' ||
+      typeof parsed.b !== 'number' ||
+      typeof parsed.n !== 'number' ||
+      typeof parsed.d !== 'number' ||
+      typeof parsed.o !== 'number' ||
+      typeof parsed.l !== 'number' ||
+      !Number.isFinite(parsed.r) ||
+      !Number.isFinite(parsed.b) ||
+      !Number.isFinite(parsed.n) ||
+      !Number.isFinite(parsed.d) ||
+      !Number.isFinite(parsed.o) ||
+      !Number.isFinite(parsed.l) ||
+      parsed.r <= 0 ||
+      parsed.b <= 0 ||
+      parsed.n <= 0 ||
+      parsed.o < 44 ||
+      parsed.l <= 0
+    ) {
+      return null;
+    }
+    const formatChunk = Buffer.from(parsed.f, 'base64');
+    if (formatChunk.length < 16) return null;
+    return {
+      formatChunk,
+      rate: parsed.r,
+      frameBytes: parsed.b,
+      frames: parsed.n,
+      duration: parsed.d,
+      dataOffset: parsed.o,
+      dataLength: parsed.l,
+    };
+  } catch (err) {
+    console.warn('[r2] Corrupt Valkey WAV header cache entry:', formatError(err));
+    return null;
+  }
+}
+
+async function readValkeyWavHeader(url: string): Promise<WavRangeHeader | null> {
+  if ((process.env.VITEST && process.env.TEST_CACHE_ENABLED !== 'true') || !hasValkeyConfig()) return null;
+  try {
+    const { valkeyCache } = await loadValkey();
+    const raw = await valkeyCache.get(wavHeaderCacheKey(url));
+    if (!raw) return null;
+    const parsed = deserializeWavRangeHeader(raw);
+    if (parsed) setCachedWavHeader(url, parsed);
+    return parsed;
+  } catch (err) {
+    console.warn('[r2] Valkey WAV header read failed:', url, formatError(err));
+    return null;
+  }
+}
+
+function isWavHeaderCacheEnabled(): boolean {
+  return !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+}
+
+function getCachedWavHeader(url: string): WavRangeHeader | undefined {
+  if (!isWavHeaderCacheEnabled()) return undefined;
+  const hit = wavRangeHeaderCache.get(url);
+  if (!hit) return undefined;
+  wavRangeHeaderCache.delete(url);
+  wavRangeHeaderCache.set(url, hit);
+  return hit;
+}
+
+function setCachedWavHeader(url: string, header: WavRangeHeader): void {
+  if (!isWavHeaderCacheEnabled()) return;
+  if (wavRangeHeaderCache.has(url)) {
+    wavRangeHeaderCache.delete(url);
+  } else if (wavRangeHeaderCache.size >= MAX_WAV_HEADER_CACHE) {
+    const oldest = wavRangeHeaderCache.keys().next().value;
+    if (oldest !== undefined) wavRangeHeaderCache.delete(oldest);
+  }
+  wavRangeHeaderCache.set(url, header);
+}
+
+export function resetWavHeaderCache(): void {
+  wavRangeHeaderCache.clear();
+}
+
+export function warmWavHeaderCache(url: string, buffer: Buffer): boolean {
+  if (!url || !isWavHeaderCacheEnabled()) return false;
+  const header = parseWavRangeHeader(buffer);
+  if (!header) return false;
+  setCachedWavHeader(url, header);
+  if (hasValkeyConfig()) {
+    const serialized = serializeWavRangeHeader(header);
+    void loadValkey()
+      .then(({ valkeyCache }) =>
+        valkeyCache.set(wavHeaderCacheKey(url), serialized, 'EX', WAV_HEADER_VALKEY_TTL_SEC),
+      )
+      .catch((hdrErr) => {
+        console.warn('[r2] Failed to warm WAV header in Valkey:', url, formatError(hdrErr));
+      });
+  }
+  return true;
+}
+
+function sliceParsedWavBuffer(
+  fullBuffer: Buffer,
+  header: WavRangeHeader,
+  region: { start: number; end: number },
+): { buffer: Buffer; sourceDuration: number } | null {
+  const tolerance = header.rate >= 1000 ? 0.05 : 0;
+  if (region.end > header.duration + tolerance) return null;
+  const startFrame = Math.min(header.frames, Math.round(region.start * header.rate));
+  const endFrame = Math.min(header.frames, Math.round(region.end * header.rate));
+  if (endFrame <= startFrame) return null;
+  const sliceStart = header.dataOffset + startFrame * header.frameBytes;
+  const sliceEnd = sliceStart + (endFrame - startFrame) * header.frameBytes;
+  if (sliceEnd > fullBuffer.length) return null;
+  const pcm = Buffer.from(fullBuffer.subarray(sliceStart, sliceEnd));
+  return {
+    buffer: encodeWave({ formatChunk: header.formatChunk }, pcm),
+    sourceDuration: header.duration,
+  };
+}
+
+function parseWavRangeHeader(prefix: Buffer): WavRangeHeader | null {
+  if (prefix.length < 44) return null;
+  if (prefix.toString('ascii', 0, 4) !== 'RIFF' || prefix.toString('ascii', 8, 12) !== 'WAVE') return null;
+  let formatChunk: Buffer | undefined;
+  let dataOffset = -1;
+  let dataLength = 0;
+  for (let offset = 12; offset + 8 <= prefix.length;) {
+    const name = prefix.toString('ascii', offset, offset + 4);
+    const length = prefix.readUInt32LE(offset + 4);
+    const bodyStart = offset + 8;
+    if (name === 'fmt ') {
+      if (bodyStart + length > prefix.length || length < 16) return null;
+      formatChunk = Buffer.from(prefix.subarray(bodyStart, bodyStart + length));
+    } else if (name === 'data') {
+      dataOffset = bodyStart;
+      dataLength = length;
+      break;
+    }
+    const next = bodyStart + length + (length % 2);
+    if (next <= offset || next > prefix.length) break;
+    offset = next;
+  }
+  if (!formatChunk || dataOffset < 0 || dataLength <= 0) return null;
+  let format = formatChunk.readUInt16LE(0);
+  if (format === 0xfffe && formatChunk.length >= 40) format = formatChunk.readUInt16LE(24);
+  const channels = formatChunk.readUInt16LE(2);
+  const rate = formatChunk.readUInt32LE(4);
+  const frameBytes = formatChunk.readUInt16LE(12);
+  const bits = formatChunk.readUInt16LE(14);
+  if (
+    ![1, 3].includes(format) ||
+    !channels ||
+    !rate ||
+    !(format === 3 ? [32, 64] : [8, 16, 24, 32]).includes(bits) ||
+    frameBytes !== (channels * bits) / 8 ||
+    dataLength % frameBytes !== 0
+  ) {
+    return null;
+  }
+  const frames = dataLength / frameBytes;
+  return { formatChunk, rate, frameBytes, frames, duration: frames / rate, dataOffset, dataLength };
+}
+
+export async function readAudioWaveSlice(
+  sourceUrl: string,
+  region: { start: number; end: number },
+): Promise<{ buffer: Buffer; sourceDuration: number } | null> {
+  if (!Number.isFinite(region.start) || !Number.isFinite(region.end) || region.start < 0 || region.end <= region.start) {
+    return null;
+  }
+  const local = await readLocalMedia(sourceUrl);
+  if (local) {
+    const localHeader = parseWavRangeHeader(local.buffer);
+    if (!localHeader) return null;
+    setCachedWavHeader(sourceUrl, localHeader);
+    return sliceParsedWavBuffer(local.buffer, localHeader, region);
+  }
+  const owned = parseR2Url(sourceUrl);
+  if (!owned || !owned.key.toLowerCase().endsWith('.wav')) return null;
+
+  // Always issue HTTP Range reads against the public R2 edge URL: Cloudflare's REST API
+  // endpoint ignores Range headers and returns HTTP 200 with the full object body.
+  const targetUrl = sourceUrl;
+
+  try {
+    let headBuf: Buffer | null = null;
+    let header = getCachedWavHeader(sourceUrl) ?? (await readValkeyWavHeader(sourceUrl));
+    if (!header) {
+      headBuf = await request(
+        targetUrl,
+        { headers: { Range: `bytes=0-${WAV_HEADER_PROBE_BYTES - 1}` }, redirect: 'manual' },
+        async (res) => {
+          if (res.status !== 206 && res.status !== 200) {
+            void res.body?.cancel().catch((err) => {
+              console.warn('[r2] Failed to cancel range probe body:', formatError(err));
+            });
+            return null;
+          }
+          return readBoundedBody(res, WAV_HEADER_PROBE_BYTES * 2);
+        },
+      );
+      if (!headBuf) return null;
+      header = parseWavRangeHeader(headBuf);
+      if (!header) return null;
+      setCachedWavHeader(sourceUrl, header);
+      if (isWavHeaderCacheEnabled() && hasValkeyConfig()) {
+        const serialized = serializeWavRangeHeader(header);
+        void loadValkey()
+          .then(({ valkeyCache }) => valkeyCache.set(wavHeaderCacheKey(sourceUrl), serialized, 'EX', WAV_HEADER_VALKEY_TTL_SEC))
+          .catch((hdrErr) => {
+            console.warn('[r2] Failed to cache probed WAV header in Valkey:', sourceUrl, formatError(hdrErr));
+          });
+      }
+    }
+
+    const tolerance = header.rate >= 1000 ? 0.05 : 0;
+    if (region.end > header.duration + tolerance) return null;
+    const startFrame = Math.min(header.frames, Math.round(region.start * header.rate));
+    const endFrame = Math.min(header.frames, Math.round(region.end * header.rate));
+    if (endFrame <= startFrame) return null;
+
+    const sliceStart = header.dataOffset + startFrame * header.frameBytes;
+    const sliceLen = (endFrame - startFrame) * header.frameBytes;
+    const sliceEnd = sliceStart + sliceLen;
+
+    let pcm: Buffer;
+    if (headBuf && sliceEnd <= headBuf.length) {
+      pcm = Buffer.from(headBuf.subarray(sliceStart, sliceEnd));
+    } else {
+      const fetched = await request(
+        targetUrl,
+        { headers: { Range: `bytes=${sliceStart}-${sliceEnd - 1}` }, redirect: 'manual' },
+        async (res) => {
+          if (res.status !== 206) {
+            void res.body?.cancel().catch((err) => {
+              console.warn('[r2] Failed to cancel non-206 slice range body:', formatError(err));
+            });
+            return null;
+          }
+          return readBoundedBody(res, MAX_OBJECT_BYTES);
+        },
+      );
+      if (!fetched || fetched.length !== sliceLen) return null;
+      pcm = fetched;
+    }
+
+    return {
+      buffer: encodeWave({ formatChunk: header.formatChunk }, pcm),
+      sourceDuration: header.duration,
+    };
+  } catch (err) {
+    console.warn('[r2] Fast HTTP Range WAV slice fell back to full read:', sourceUrl, formatError(err));
+    return null;
+  }
 }
 
 export async function stageToR2(
