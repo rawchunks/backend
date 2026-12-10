@@ -547,3 +547,163 @@ def export_clean_speaker(
         "sha256": nap_sha,
     }
     return encoder_info, nap_info
+
+
+def export_spectra_aasist3(models_dir: Path) -> dict[str, Any]:
+    import numpy as np
+
+    dest = models_dir / "spectra-aasist3.onnx"
+    download_file(
+        SPECTRA_ONNX_URL,
+        dest,
+        expected_sha256=SPECTRA_ONNX_SHA256,
+        use_hf_token=True,
+    )
+
+    session = _ort_session(dest, threads=2)
+    input_name = session.get_inputs()[0].name
+    dummy = np.zeros((1, SPECTRA_WINDOW_SAMPLES), dtype=np.float32)
+    logits = np.asarray(session.run(None, {input_name: dummy})[0], dtype=np.float32)
+    if logits.ndim != 2 or logits.shape[0] != 1 or logits.shape[1] != 2 or not np.all(np.isfinite(logits)):
+        raise RuntimeError(f"Unexpected Spectra-AASIST3 ONNX output shape: {logits.shape}")
+
+    return {
+        "file": dest.name,
+        "source": SPECTRA_ONNX_URL,
+        "license": SPECTRA_LICENSE,
+        "bytes": dest.stat().st_size,
+        "sha256": sha256_file(dest),
+    }
+
+
+def load_audioseal_detector_offline(detector_path: Path):
+    """Load AudioSeal 0.2.1 16-bit detector strictly from a baked local file (zero network)."""
+    from audioseal.builder import AudioSealDetectorConfig, create_detector
+    from audioseal.loader import (
+        AudioSeal,
+        _safe_load_checkpoint,
+        convert_state_dict_for_scriptable_model,
+        load_local_model_config,
+        load_state_dict,
+    )
+    from omegaconf import OmegaConf
+
+    card = load_local_model_config("audioseal_detector_16bits")
+    if card is None:
+        raise RuntimeError("audioseal_detector_16bits model card not found in installed audioseal package")
+    config_dict = OmegaConf.to_container(card)
+    if not isinstance(config_dict, dict):
+        raise RuntimeError("Invalid audioseal_detector_16bits configuration")
+    config_dict.pop("checkpoint", None)
+
+    ckpt = _safe_load_checkpoint(detector_path, device="cpu")
+    if isinstance(ckpt, dict) and "xp.cfg" in ckpt:
+        config_dict = {**ckpt["xp.cfg"], **config_dict}
+
+    model_config = AudioSeal.parse_config(
+        config_dict,
+        config_type=AudioSealDetectorConfig,
+        nbits=AUDIOSEAL_BITS,
+    )
+    model = create_detector(model_config, device="cpu")
+    if isinstance(ckpt, dict) and "best_state" in ckpt:
+        state = ckpt["best_state"]["model"]
+    elif isinstance(ckpt, dict) and "model" in ckpt:
+        state = ckpt["model"]
+    else:
+        state = ckpt
+
+    state = convert_state_dict_for_scriptable_model(state)
+    load_state_dict(model, state_dict=state)
+    model.eval()
+    return model
+
+
+def export_audioseal_detector(models_dir: Path) -> dict[str, Any]:
+    import torch
+
+    dest = models_dir / "audioseal_detector.pth"
+    download_file(
+        AUDIOSEAL_DETECTOR_URL,
+        dest,
+        expected_sha256=AUDIOSEAL_DETECTOR_SHA256,
+        use_hf_token=True,
+    )
+
+    detector = load_audioseal_detector_offline(dest)
+    with torch.inference_mode():
+        dummy = torch.zeros((1, 1, 16000), dtype=torch.float32)
+        prob, msg = detector.detect_watermark(dummy, sample_rate=16000)
+        if not torch.isfinite(prob).all() or msg.reshape(-1).numel() != AUDIOSEAL_BITS:
+            raise RuntimeError(f"AudioSeal detector validation failed: prob={prob}, msg={msg.shape}")
+
+    return {
+        "file": dest.name,
+        "source": AUDIOSEAL_DETECTOR_URL,
+        "license": AUDIOSEAL_LICENSE,
+        "bytes": dest.stat().st_size,
+        "sha256": sha256_file(dest),
+    }
+
+
+def verify_models_manifest(models_dir: Path) -> dict[str, Any]:
+    """Fail-closed SHA-256 verification of every artifact declared in manifest.json."""
+    manifest_path = models_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing verification models manifest: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed manifest.json: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must be a JSON object")
+
+    models_map = manifest.get("models")
+    if not isinstance(models_map, dict) or not models_map:
+        raise ValueError("manifest.json missing non-empty models map")
+
+    variant = manifest.get("variant")
+    if variant == CLEAN_VARIANT:
+        expected_keys = {"vad", "encoder", "spoof", "watermark", "nap"}
+    else:
+        expected_keys = {"vad", "encoder", "spoof", "watermark"}
+
+    if set(models_map.keys()) != expected_keys:
+        raise ValueError(
+            f"Unexpected manifest.json model keys for variant={variant!r}: "
+            f"expected {sorted(expected_keys)}, got {sorted(models_map.keys())}"
+        )
+
+    for key, entry in models_map.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"manifest.json entry '{key}' must be an object")
+        fname = entry.get("file")
+        if not isinstance(fname, str) or not fname or Path(fname).name != fname or fname in (".", ".."):
+            raise ValueError(f"manifest.json entry '{key}' has invalid filename: {fname!r}")
+        expected_sha = _validate_sha256_hex(str(entry.get("sha256") or ""))
+        artifact_path = models_dir / fname
+        if not artifact_path.is_file():
+            raise FileNotFoundError(f"Missing manifest artifact '{key}': {artifact_path}")
+        actual_sha = sha256_file(artifact_path)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise ValueError(
+                f"SHA-256 mismatch for manifest entry '{key}' ({fname}): "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+        pinned = PINNED_MODEL_SHA256.get(key)
+        if pinned is not None and not hmac.compare_digest(expected_sha, pinned):
+            raise ValueError(
+                f"Pinned SHA-256 mismatch for '{key}': expected {pinned}, got {expected_sha}"
+            )
+
+    if variant == CLEAN_VARIANT:
+        if manifest.get("commercial_clean") is not True:
+            raise ValueError("Clean manifest.json must declare commercial_clean: true")
+        if models_map["encoder"].get("commercial_clean") is not True:
+            raise ValueError("Clean manifest encoder entry must declare commercial_clean: true")
+        if models_map["encoder"]["file"] != CLEAN_ENCODER_FILE:
+            raise ValueError(f"Clean manifest encoder file must be {CLEAN_ENCODER_FILE}")
+        if models_map["nap"]["file"] != CLEAN_NAP_FILE:
+            raise ValueError(f"Clean manifest nap file must be {CLEAN_NAP_FILE}")
+
+    return manifest
