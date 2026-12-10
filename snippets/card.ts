@@ -1,12 +1,7 @@
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import satori from 'satori';
-import { Resvg } from '@resvg/resvg-js';
-import { runFfmpeg } from '../editing/process.js';
+import { Worker } from 'node:worker_threads';
 import { fetchPublicMedia } from '../storage/http.js';
+import type { RenderRequest, RenderResponse } from './render.js';
 
 export interface Artwork {
   title: string;
@@ -18,103 +13,177 @@ export interface Artwork {
   tags?: string[];
 }
 
-interface Assets {
-  regular: Buffer;
-  bold: Buffer;
-  logo: string;
+export interface RenderedCard {
+  png: Buffer;
+  jpg: Buffer;
 }
 
-let cachedAssets: Assets | null = null;
+const MAX_COVER_BYTES = 10 * 1024 * 1024;
+const MAX_WORKERS = 2;
+const MAX_QUEUED = 32;
+const RENDER_TIMEOUT_MS = 15_000;
+const WORKER_IDLE_MS = 30_000;
 
-function resolveExisting(candidates: string[]): string {
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
+interface PendingJob {
+  req: Omit<RenderRequest, 'id'>;
+  resolve: (value: RenderResponse) => void;
+  reject: (err: Error) => void;
+}
+
+interface WorkerSlot {
+  worker: Worker;
+  busy: boolean;
+  idleTimer: ReturnType<typeof setTimeout> | null;
+  activeJob: {
+    id: number;
+    timer: ReturnType<typeof setTimeout>;
+    resolve: (value: RenderResponse) => void;
+    reject: (err: Error) => void;
+  } | null;
+}
+
+let nextJobId = 1;
+const slots: WorkerSlot[] = [];
+const queue: PendingJob[] = [];
+
+function resolveWorkerUrl(): URL {
+  const jsUrl = new URL('./render.js', import.meta.url);
+  if (existsSync(jsUrl)) return jsUrl;
+  return new URL('./render.ts', import.meta.url);
+}
+
+function removeSlot(slot: WorkerSlot): void {
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = null;
   }
-  return candidates[0];
+  const idx = slots.indexOf(slot);
+  if (idx !== -1) slots.splice(idx, 1);
 }
 
-async function loadAssets(): Promise<Assets> {
-  if (cachedAssets) return cachedAssets;
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const cwd = process.cwd();
-  const roots = [
-    path.resolve(here, '..'),
-    path.resolve(here, '../..'),
-    cwd,
-  ];
+function scheduleIdleShutdown(slot: WorkerSlot): void {
+  if (slot.idleTimer) clearTimeout(slot.idleTimer);
+  slot.worker.unref();
+  slot.idleTimer = setTimeout(() => {
+    if (slot.busy) return;
+    removeSlot(slot);
+    void slot.worker.terminate();
+  }, WORKER_IDLE_MS);
+  slot.idleTimer.unref();
+}
 
-  const regularPath = resolveExisting(
-    roots.map((r) => path.join(r, 'node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff')),
-  );
-  const boldPath = resolveExisting(
-    roots.map((r) => path.join(r, 'node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff')),
-  );
-  const logoPath = resolveExisting([
-    path.join(here, 'logo.png'),
-    ...roots.map((r) => path.join(r, 'snippets/logo.png')),
-    ...roots.map((r) => path.join(r, 'dist/snippets/logo.png')),
-  ]);
-
-  const [regular, bold, logoBytes] = await Promise.all([
-    readFile(regularPath),
-    readFile(boldPath),
-    readFile(logoPath),
-  ]);
-
-  cachedAssets = {
-    regular,
-    bold,
-    logo: `data:image/png;base64,${logoBytes.toString('base64')}`,
+function createSlot(): WorkerSlot {
+  const workerUrl = resolveWorkerUrl();
+  const worker = new Worker(workerUrl, { execArgv: [] });
+  const slot: WorkerSlot = {
+    worker,
+    busy: false,
+    idleTimer: null,
+    activeJob: null,
   };
-  return cachedAssets;
+
+  const failActive = (err: Error) => {
+    const job = slot.activeJob;
+    slot.activeJob = null;
+    slot.busy = false;
+    removeSlot(slot);
+    if (job) {
+      clearTimeout(job.timer);
+      job.reject(err);
+    }
+    pumpQueue();
+  };
+
+  worker.on('message', (msg: RenderResponse) => {
+    const job = slot.activeJob;
+    if (!job || msg.id !== job.id) return;
+    clearTimeout(job.timer);
+    slot.activeJob = null;
+    slot.busy = false;
+    if (msg.ok) {
+      job.resolve(msg);
+    } else {
+      job.reject(new Error(msg.error || 'Card render failed'));
+    }
+    if (queue.length > 0) {
+      pumpQueue();
+    } else {
+      scheduleIdleShutdown(slot);
+    }
+  });
+
+  worker.on('error', (err) => {
+    failActive(err instanceof Error ? err : new Error(String(err)));
+  });
+
+  worker.on('exit', (code) => {
+    if (slot.activeJob) {
+      failActive(new Error(`Card render worker exited unexpectedly (code ${code})`));
+    } else {
+      removeSlot(slot);
+    }
+  });
+
+  slots.push(slot);
+  return slot;
 }
 
-function detectMime(bytes: Buffer): 'image/png' | 'image/jpeg' | 'image/gif' | 'other' {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
-    return 'image/png';
+function dispatchToSlot(slot: WorkerSlot, pending: PendingJob): void {
+  if (slot.idleTimer) {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = null;
   }
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (bytes.length >= 6 && bytes.toString('ascii', 0, 6).startsWith('GIF8')) {
-    return 'image/gif';
-  }
-  return 'other';
+  const id = nextJobId++;
+  slot.busy = true;
+  slot.worker.ref();
+
+  const timer = setTimeout(() => {
+    const job = slot.activeJob;
+    slot.activeJob = null;
+    slot.busy = false;
+    removeSlot(slot);
+    void slot.worker.terminate();
+    if (job) {
+      job.reject(new Error(`Card render timed out after ${Math.round(RENDER_TIMEOUT_MS / 1000)}s`));
+    }
+    pumpQueue();
+  }, RENDER_TIMEOUT_MS);
+  timer.unref();
+
+  slot.activeJob = {
+    id,
+    timer,
+    resolve: pending.resolve,
+    reject: pending.reject,
+  };
+
+  const message: RenderRequest = { id, ...pending.req };
+  slot.worker.postMessage(message);
 }
 
-async function normalizeCoverToPng(raw: Buffer): Promise<string | null> {
-  const mime = detectMime(raw);
-  if (mime === 'image/png' || mime === 'image/jpeg') {
-    return `data:${mime};base64,${raw.toString('base64')}`;
-  }
-  // Convert WebP / AVIF / BMP / TIFF covers to 420x420 PNG via ffmpeg so Satori renders reliably
-  const dir = await mkdtemp(path.join(tmpdir(), 'rawchunks-cover-'));
-  try {
-    const input = path.join(dir, 'cover');
-    const output = path.join(dir, 'cover.png');
-    await writeFile(input, raw);
-    await runFfmpeg(
-      [
-        '-i',
-        input,
-        '-frames:v',
-        '1',
-        '-vf',
-        'scale=420:420:force_original_aspect_ratio=increase,crop=420:420',
-        output,
-      ],
-      { timeoutMs: 15_000 },
-    );
-    const png = await readFile(output);
-    return `data:image/png;base64,${png.toString('base64')}`;
-  } catch {
-    return null;
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
+function pumpQueue(): void {
+  while (queue.length > 0) {
+    let slot = slots.find((s) => !s.busy);
+    if (!slot && slots.length < MAX_WORKERS) {
+      slot = createSlot();
+    }
+    if (!slot) return;
+    const next = queue.shift()!;
+    dispatchToSlot(slot, next);
   }
 }
 
-async function resolveCoverDataUri(cover?: string | null): Promise<string | null> {
+function runInWorker(req: Omit<RenderRequest, 'id'>): Promise<RenderResponse> {
+  if (queue.length >= MAX_QUEUED) {
+    return Promise.reject(new Error('Card render queue saturated'));
+  }
+  return new Promise<RenderResponse>((resolve, reject) => {
+    queue.push({ req, resolve, reject });
+    pumpQueue();
+  });
+}
+
+async function resolveCoverBytes(cover?: string | null): Promise<Uint8Array | null> {
   if (!cover || typeof cover !== 'string') return null;
   const trimmed = cover.trim();
   if (!trimmed) return null;
@@ -126,362 +195,59 @@ async function resolveCoverDataUri(cover?: string | null): Promise<string | null
     const payload = trimmed.slice(comma + 1);
     if (!meta.includes(';base64')) return null;
     const raw = Buffer.from(payload, 'base64');
-    if (!raw.length || raw.length > 10 * 1024 * 1024) return null;
-    return normalizeCoverToPng(raw);
+    if (!raw.length || raw.length > MAX_COVER_BYTES) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   }
 
   try {
     const { buffer: raw } = await fetchPublicMedia(trimmed, {
-      maxBytes: 10 * 1024 * 1024,
+      maxBytes: MAX_COVER_BYTES,
       timeoutMs: 8_000,
     });
-    if (!raw.length || raw.length > 10 * 1024 * 1024) return null;
-    return normalizeCoverToPng(raw);
+    if (!raw.length || raw.length > MAX_COVER_BYTES) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
   } catch {
     return null;
   }
 }
 
-function clampText(raw: string, max: number): string {
-  const clean = raw.trim().replace(/\s+/g, ' ');
-  if (clean.length <= max) return clean;
-  return `${clean.slice(0, Math.max(1, max - 1)).trimEnd()}…`;
-}
-
-function formatSec(sec: number): string {
-  const safe = Math.max(0, Math.round(sec || 0));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${m}:${s < 10 ? '0' : ''}${s}`;
+async function prepareRequest(
+  input: Artwork,
+  format: RenderRequest['format'],
+): Promise<Omit<RenderRequest, 'id'>> {
+  const coverBytes = await resolveCoverBytes(input.cover);
+  return {
+    title: input.title || 'Untitled',
+    creator: input.creator || 'rawchunks',
+    coverBytes,
+    peaks: Array.isArray(input.peaks) ? input.peaks : [],
+    durationSec: input.durationSec,
+    url: input.url,
+    tags: Array.isArray(input.tags) ? input.tags : [],
+    format,
+  };
 }
 
 /**
- * Renders a studio-grade 1200x630 OpenGraph / link-preview PNG card matching Rawchunks brand identity.
+ * Renders a studio-grade 1200x630 OpenGraph / link-preview PNG card matching Rawchunks brand identity
+ * inside a bounded worker thread so canvas rasterization never blocks the Node.js event loop.
  */
 export async function renderSnippetCardPng(input: Artwork): Promise<Buffer> {
-  const [{ regular, bold, logo }, coverDataUri] = await Promise.all([
-    loadAssets(),
-    resolveCoverDataUri(input.cover),
-  ]);
+  const req = await prepareRequest(input, 'png');
+  const res = await runInWorker(req);
+  if (!res.png) throw new Error('Card render worker returned empty PNG');
+  return Buffer.from(res.png);
+}
 
-  const title = clampText(input.title || 'Untitled', 52);
-  const creator = clampText(input.creator || 'rawchunks', 32);
-  const displayUrl = clampText(input.url.replace(/^https?:\/\//i, ''), 52);
-  const durationLabel = `${formatSec(input.durationSec)} PREVIEW`;
-  const tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 3);
-
-  const sourcePeaks = input.peaks.length >= 16 ? input.peaks : Array.from({ length: 48 }, () => 0.25);
-  const barCount = 48;
-  const bars = Array.from({ length: barCount }, (_, idx) => {
-    const pos = Math.min(sourcePeaks.length - 1, Math.floor((idx / barCount) * sourcePeaks.length));
-    const val = Math.max(0.1, Math.min(1, Number(sourcePeaks[pos]) || 0.15));
-    const h = Math.round(val * 82);
-    const active = idx < Math.round(barCount * 0.38);
-    return {
-      type: 'div',
-      props: {
-        style: {
-          width: '8px',
-          height: `${h}px`,
-          borderRadius: '2px',
-          backgroundColor: active ? '#00ff41' : '#2a2a2a',
-        },
-      },
-    };
-  });
-
-  const tree = {
-    type: 'div',
-    props: {
-      style: {
-        width: '100%',
-        height: '100%',
-        boxSizing: 'border-box',
-        backgroundColor: '#000000',
-        color: '#ffffff',
-        display: 'flex',
-        flexDirection: 'column',
-        justifyContent: 'space-between',
-        padding: '44px 52px',
-        fontFamily: 'Courier Prime',
-        border: '3px solid #00ff41',
-      },
-      children: [
-        // Top Brand Strip
-        {
-          type: 'div',
-          props: {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingBottom: '22px',
-              borderBottom: '1px solid #242424',
-            },
-            children: [
-              {
-                type: 'img',
-                props: {
-                  src: logo,
-                  width: 240,
-                  height: 36,
-                  style: { objectFit: 'contain' },
-                },
-              },
-              {
-                type: 'div',
-                props: {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    padding: '6px 14px',
-                    border: '1px solid #00ff41',
-                    backgroundColor: 'rgba(0, 255, 65, 0.10)',
-                    color: '#00ff41',
-                    fontSize: '16px',
-                    fontWeight: 700,
-                    letterSpacing: '0.1em',
-                  },
-                  children: durationLabel,
-                },
-              },
-            ],
-          },
-        },
-        // Main Track Body (Cover Art Left + Metadata & Waveform Right)
-        {
-          type: 'div',
-          props: {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: '40px',
-              flex: 1,
-              paddingTop: '28px',
-              paddingBottom: '28px',
-            },
-            children: [
-              coverDataUri
-                ? {
-                    type: 'div',
-                    props: {
-                      style: {
-                        width: '360px',
-                        height: '360px',
-                        flexShrink: 0,
-                        border: '2px solid #00ff41',
-                        borderRadius: '6px',
-                        overflow: 'hidden',
-                        display: 'flex',
-                        backgroundColor: '#0a0a0a',
-                      },
-                      children: [
-                        {
-                          type: 'img',
-                          props: {
-                            src: coverDataUri,
-                            width: 360,
-                            height: 360,
-                            style: { objectFit: 'cover', width: '360px', height: '360px' },
-                          },
-                        },
-                      ],
-                    },
-                  }
-                : {
-                    type: 'div',
-                    props: {
-                      style: {
-                        width: '360px',
-                        height: '360px',
-                        flexShrink: 0,
-                        border: '2px solid #00ff41',
-                        borderRadius: '6px',
-                        backgroundColor: '#0a0a0a',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '14px',
-                      },
-                      children: [
-                        {
-                          type: 'div',
-                          props: {
-                            style: {
-                              width: '124px',
-                              height: '124px',
-                              borderRadius: '62px',
-                              border: '3px solid #00ff41',
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              color: '#00ff41',
-                              fontSize: '58px',
-                              fontWeight: 700,
-                            },
-                            children: 'R',
-                          },
-                        },
-                        {
-                          type: 'div',
-                          props: {
-                            style: {
-                              color: '#808080',
-                              fontSize: '15px',
-                              letterSpacing: '0.16em',
-                            },
-                            children: 'RAWCHUNKS',
-                          },
-                        },
-                      ],
-                    },
-                  },
-              {
-                type: 'div',
-                props: {
-                  style: {
-                    display: 'flex',
-                    flexDirection: 'column',
-                    justifyContent: 'space-between',
-                    flex: 1,
-                    height: '360px',
-                  },
-                  children: [
-                    {
-                      type: 'div',
-                      props: {
-                        style: {
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '12px',
-                        },
-                        children: [
-                          {
-                            type: 'div',
-                            props: {
-                              style: {
-                                fontSize: '21px',
-                                fontWeight: 700,
-                                color: '#00ff41',
-                                letterSpacing: '0.04em',
-                              },
-                              children: creator,
-                            },
-                          },
-                          {
-                            type: 'div',
-                            props: {
-                              style: {
-                                fontSize: title.length > 28 ? '38px' : '46px',
-                                fontWeight: 700,
-                                lineHeight: 1.15,
-                                color: '#ffffff',
-                              },
-                              children: title,
-                            },
-                          },
-                          tags.length > 0
-                            ? {
-                                type: 'div',
-                                props: {
-                                  style: {
-                                    display: 'flex',
-                                    gap: '10px',
-                                    marginTop: '4px',
-                                  },
-                                  children: tags.map((tag) => ({
-                                    type: 'div',
-                                    props: {
-                                      style: {
-                                        padding: '4px 10px',
-                                        border: '1px solid #303030',
-                                        backgroundColor: '#111111',
-                                        color: '#b4b4b4',
-                                        fontSize: '15px',
-                                        letterSpacing: '0.04em',
-                                      },
-                                      children: `#${clampText(tag, 18)}`,
-                                    },
-                                  })),
-                                },
-                              }
-                            : null,
-                        ].filter(Boolean),
-                      },
-                    },
-                    // Real Snippet Waveform Envelope
-                    {
-                      type: 'div',
-                      props: {
-                        style: {
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          height: '92px',
-                          padding: '6px 14px',
-                          backgroundColor: '#0a0a0a',
-                          border: '1px solid #262626',
-                          borderRadius: '4px',
-                        },
-                        children: bars,
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          },
-        },
-        // Bottom Footer Strip
-        {
-          type: 'div',
-          props: {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              paddingTop: '20px',
-              borderTop: '1px solid #242424',
-              fontSize: '17px',
-            },
-            children: [
-              {
-                type: 'div',
-                props: {
-                  style: {
-                    color: '#00ff41',
-                    fontWeight: 700,
-                    letterSpacing: '0.06em',
-                  },
-                  children: 'LISTEN TO THE FULL SONG ON RAWCHUNKS',
-                },
-              },
-              {
-                type: 'div',
-                props: {
-                  style: {
-                    color: '#a8a8a8',
-                  },
-                  children: displayUrl,
-                },
-              },
-            ],
-          },
-        },
-      ],
-    },
+/**
+ * Renders both 1200x630 PNG and optimized JPEG OG cards in a single worker-thread canvas pass.
+ */
+export async function renderSnippetCard(input: Artwork): Promise<RenderedCard> {
+  const req = await prepareRequest(input, 'both');
+  const res = await runInWorker(req);
+  if (!res.png || !res.jpg) throw new Error('Card render worker returned incomplete output');
+  return {
+    png: Buffer.from(res.png),
+    jpg: Buffer.from(res.jpg),
   };
-
-  const svg = await satori(tree as Parameters<typeof satori>[0], {
-    width: 1200,
-    height: 630,
-    fonts: [
-      { name: 'Courier Prime', data: regular, weight: 400, style: 'normal' },
-      { name: 'Courier Prime', data: bold, weight: 700, style: 'normal' },
-    ],
-  });
-
-  const png = new Resvg(svg, { fitTo: { mode: 'width', value: 1200 } }).render().asPng();
-  return Buffer.from(png);
 }
