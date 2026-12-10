@@ -14,16 +14,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from ltx_pipelines.utils.helpers import snap_frames_to_grid
-from ltx_pipelines.utils.media_io import get_videostream_metadata
 
 import config
 import engine as eng
 import fleet
 import media
+import mp4
 import stream
 from schemas import EditRequest, GenerateRequest, Shot, StanzaRequest, UpscaleRequest
 
@@ -107,7 +107,7 @@ def _load_source_video(tmp: Path, video_url: str) -> tuple[Path, Any, float]:
     src_raw = stream.materialize_input(tmp, "source.mp4", video_url, None)
     if not src_raw:
         raise HTTPException(status_code=400, detail="Missing source video")
-    meta = get_videostream_metadata(str(src_raw))
+    meta = mp4.get_videostream_metadata(str(src_raw))
     fps = float(meta.fps or 24.0)
     if round(fps) not in config.ALLOWED_FPS:
         fps = 24.0
@@ -168,7 +168,7 @@ def _execute_generate_local(
         return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=num_frames, width=width, height=height)
 
 
-@router.post("/generate")
+@router.post("/generate", dependencies=[Depends(stream.require_auth)])
 async def generate(
     request: Request,
     req: GenerateRequest,
@@ -285,7 +285,7 @@ def _execute_stanza_local_stream(
             yield (json.dumps({"type": "error", "message": str(exc)[:300]}) + "\n").encode("utf-8")
 
 
-@router.post("/generate-stanza")
+@router.post("/generate-stanza", dependencies=[Depends(stream.require_auth)])
 async def generate_stanza(
     request: Request,
     req: StanzaRequest,
@@ -453,7 +453,7 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
         return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=num_frames, width=width, height=height)
 
 
-@router.post("/edit")
+@router.post("/edit", dependencies=[Depends(stream.require_auth)])
 async def edit_clip(
     request: Request,
     req: EditRequest,
@@ -510,7 +510,7 @@ def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: t
         return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=total_frames, width=width, height=height)
 
 
-@router.post("/upscale")
+@router.post("/upscale", dependencies=[Depends(stream.require_auth)])
 async def upscale_clip(
     request: Request,
     req: UpscaleRequest,

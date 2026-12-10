@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -9,10 +8,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ltx_core.color.yuv import yuv420p_bt709_converter_
-from ltx_pipelines.utils.media_io import decode_video_from_file
 
 import config
 import media
+import mp4
 
 
 class _SRVGGNetCompact(nn.Module):
@@ -49,7 +48,7 @@ class _SRVGGNetCompact(nn.Module):
 class Upscaler:
     """Real zero-hallucination Blackwell GPU video super-resolution upscaler (1080p / 4K).
     Preserves 100% of original faces, expressions, timing, and film grain via 80/20 sharp+wdn
-    SRVGGNetCompact weights blended 65/35 with antialiased Lanczos, piped straight to h264_nvenc."""
+    SRVGGNetCompact weights blended 65/35 with antialiased Lanczos, streamed into Cisco OpenH264 MP4."""
 
     def __init__(self, device: torch.device) -> None:
         self.device = device
@@ -81,62 +80,54 @@ class Upscaler:
     ) -> int:
         model = self._ensure_model()
         has_audio = media.has_audio_stream(src_path)
-        cmd = media.nvenc_pipe_cmd(
-            width=target_width,
-            height=target_height,
-            fps=fps,
-            out_path=out_path,
-            audio_path=src_path if has_audio else None,
-            copy_audio=True,
-        )
-
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         total_frames = 0
         batch_size = 4 if target_width >= 3840 else 8
         pending_buf: list[torch.Tensor] = []
 
-        def _flush_batch(batch_frames: torch.Tensor) -> None:
-            nonlocal total_frames
-            check_cancelled()
-            inp = batch_frames.permute(0, 3, 1, 2).to(device=self.device, dtype=torch.float16) / 255.0
-            sr_4x = model(inp).clamp(0.0, 1.0)
-            sr_out = F.interpolate(sr_4x, size=(target_height, target_width), mode="bicubic", align_corners=False, antialias=True)
-            base_out = F.interpolate(inp, size=(target_height, target_width), mode="bicubic", align_corners=False, antialias=True)
-            # 65% neural super-res + 35% antialiased original preserves natural film grain without waxy smoothing
-            blended = (0.65 * sr_out + 0.35 * base_out).clamp_(0.0, 1.0).float()
-            i420 = yuv420p_bt709_converter_(blended).cpu().contiguous()
-            assert proc.stdin is not None
-            proc.stdin.write(i420.numpy().tobytes())
-            total_frames += int(batch_frames.shape[0])
-
         try:
-            for chunk in decode_video_from_file(str(src_path), device=torch.device("cpu")):
-                if chunk.ndim != 4 or chunk.shape[0] == 0:
-                    continue
-                pending_buf.append(chunk)
-                merged = torch.cat(pending_buf, dim=0) if len(pending_buf) > 1 else pending_buf[0]
-                offset = 0
-                while merged.shape[0] - offset >= batch_size:
-                    _flush_batch(merged[offset : offset + batch_size])
-                    offset += batch_size
-                pending_buf = [merged[offset:]] if offset < merged.shape[0] else []
+            with mp4.Mp4Writer(
+                out_path,
+                width=target_width,
+                height=target_height,
+                fps=fps,
+                qp=18,
+                copy_audio_from=src_path if has_audio else None,
+            ) as writer:
+                def _flush_batch(batch_frames: torch.Tensor) -> None:
+                    nonlocal total_frames
+                    check_cancelled()
+                    inp = batch_frames.permute(0, 3, 1, 2).to(device=self.device, dtype=torch.float16) / 255.0
+                    sr_4x = model(inp).clamp(0.0, 1.0)
+                    sr_out = F.interpolate(
+                        sr_4x, size=(target_height, target_width), mode="bicubic", align_corners=False, antialias=True
+                    )
+                    base_out = F.interpolate(
+                        inp, size=(target_height, target_width), mode="bicubic", align_corners=False, antialias=True
+                    )
+                    # 65% neural super-res + 35% antialiased original preserves natural film grain without waxy smoothing
+                    blended = (0.65 * sr_out + 0.35 * base_out).clamp_(0.0, 1.0).float()
+                    i420 = yuv420p_bt709_converter_(blended).cpu().contiguous()
+                    writer.write_i420_batch(i420.numpy().tobytes(), int(batch_frames.shape[0]))
+                    total_frames += int(batch_frames.shape[0])
 
-            if pending_buf:
-                rem = torch.cat(pending_buf, dim=0) if len(pending_buf) > 1 else pending_buf[0]
-                if rem.shape[0] > 0:
-                    _flush_batch(rem)
+                for chunk in mp4.decode_video_frames(src_path, device=torch.device("cpu")):
+                    if chunk.ndim != 4 or chunk.shape[0] == 0:
+                        continue
+                    pending_buf.append(chunk)
+                    merged = torch.cat(pending_buf, dim=0) if len(pending_buf) > 1 else pending_buf[0]
+                    offset = 0
+                    while merged.shape[0] - offset >= batch_size:
+                        _flush_batch(merged[offset : offset + batch_size])
+                        offset += batch_size
+                    pending_buf = [merged[offset:]] if offset < merged.shape[0] else []
 
-            assert proc.stdin is not None
-            proc.stdin.close()
-            stderr = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
-            rc = proc.wait(timeout=120)
-            if rc != 0:
-                raise RuntimeError(f"Super-resolution encode failed (rc={rc}): {stderr[-300:]}")
-            if total_frames == 0:
-                raise RuntimeError("Super-resolution decoded zero frames")
+                if pending_buf:
+                    rem = torch.cat(pending_buf, dim=0) if len(pending_buf) > 1 else pending_buf[0]
+                    if rem.shape[0] > 0:
+                        _flush_batch(rem)
+
+                if total_frames == 0:
+                    raise RuntimeError("Super-resolution decoded zero frames")
             return total_frames
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
             media.release_cuda_cache()
