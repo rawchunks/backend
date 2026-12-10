@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 import hashlib
 from uuid import uuid4
 
@@ -234,12 +235,19 @@ class DurableQueue:
     def __init__(self, store, maxsize, *, max_executors=None):
         self.store, self.maxsize = store, maxsize
         self.owner, self.claims = uuid4().hex, {}
-        resolved_max = int(max_executors if max_executors is not None else os.getenv('ACESTEP_MAX_EXECUTORS', '1'))
+        raw_max = os.getenv('ACESTEP_MAX_EXECUTORS')
+        if max_executors is not None:
+            resolved_max = int(max_executors)
+        elif raw_max is not None and raw_max.strip():
+            resolved_max = int(raw_max)
+        else:
+            from acestep.api.role import is_http_execution
+            resolved_max = 32 if is_http_execution() else 1
         self.max_executors = max(1, resolved_max)
         self.store._multi_executor = self.max_executors > 1
-        # Lease controls ownership, not an inference time budget. Renewal
-        # failure exits the process before another executor can reclaim work.
-        self.lease_ms = 30000
+        # Lease controls ownership, not an inference time budget. Default to 180s
+        # so multi-minute inference or transient Valkey blips never trigger lease loss.
+        self.lease_ms = max(30000, int(os.getenv('ACESTEP_LEASE_MS', '180000')))
     @property
     def keys(self):
         return [self.store.key(n) for n in ('jobs','requests','pending','active','executor')]
@@ -280,20 +288,22 @@ class DurableQueue:
         state = getattr(self,'app_state',None)
         files = list(state.job_temp_files.get(identifier,[])) if state is not None else []
         try:
-            self.admit(req,job_id=identifier,temp_files=files)
+            await asyncio.to_thread(self.admit,req,job_id=identifier,temp_files=files)
             if state is not None:
                 state.job_temp_files.pop(identifier,None)
                 try:state.pending_ids.remove(identifier)
                 except ValueError:pass
         except QueueFull:
-            self.store.client.hdel(self.store.key('jobs'),identifier)
+            await asyncio.to_thread(self.store.client.hdel,self.store.key('jobs'),identifier)
             if state is not None:
                 state.job_temp_files.pop(identifier,None)
                 try:state.pending_ids.remove(identifier)
                 except ValueError:pass
             for path in files:
                 try:os.remove(path)
-                except OSError:pass
+                except FileNotFoundError:pass
+                except OSError as rm_exc:
+                    print(f'[DurableQueue] Failed to remove rejected temp file {path}: {rm_exc}', file=sys.stderr)
             from fastapi import HTTPException
             raise HTTPException(429,'Server busy: queue is full')
     def acquire(self):
@@ -343,6 +353,11 @@ class DurableQueue:
             if record.status in ('succeeded','failed'): return record
             await asyncio.sleep(.02)
     def fatal_lease_loss(self):
+        from acestep.api.role import is_http_execution
+        if is_http_execution():
+            import sys
+            print('[DurableQueue] Ignoring fatal_lease_loss in HTTP execution mode; will re-acquire.', file=sys.stderr, flush=True)
+            return
         # A CUDA call cannot be cancelled in a Python thread; the process must
         # end if it cannot renew exclusive execution ownership.
         os._exit(1)

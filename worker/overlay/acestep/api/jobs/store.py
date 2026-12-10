@@ -54,8 +54,9 @@ def _atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
     except Exception:
         try:
             os.remove(tmp_path)
-        except Exception:
-            pass
+        except OSError as rm_exc:
+            if not sys.is_finalizing():
+                print(f"[JobStore] Failed to remove temp file {tmp_path}: {rm_exc}", file=sys.stderr)
         raise
 
 
@@ -167,23 +168,57 @@ class _JobStore:
         self._terminal_statuses = {}
         self._pending_progress = {}
         self._progress_event = Event()
+        self._closed = Event()
+        self._lease_lost_error = None
+        self._on_lease_lost = None
         self._async_progress = getattr(self.client, 'connection_pool', None) is not None
+        self._flusher = None
         if self._async_progress:
-            Thread(target=self._flush_progress_loop, daemon=True, name='jobstore-progress-flusher').start()
+            self._flusher = Thread(target=self._flush_progress_loop, daemon=True, name='jobstore-progress-flusher')
+            self._flusher.start()
+    def close(self, timeout=1.0):
+        self._closed.set()
+        self._progress_event.set()
+        flusher = getattr(self, '_flusher', None)
+        if flusher is not None and flusher.is_alive():
+            import threading
+            if threading.current_thread() is not flusher:
+                flusher.join(timeout=timeout)
     def _flush_progress_loop(self):
-        while True:
-            self._progress_event.wait()
+        try:
+            from acestep.api.jobs.durable import LeaseLost
+        except Exception:
+            return
+        while not self._closed.is_set() and not sys.is_finalizing():
+            self._progress_event.wait(timeout=0.5)
+            if self._closed.is_set() or sys.is_finalizing():
+                break
             self._progress_event.clear()
-            while True:
+            while not self._closed.is_set() and not sys.is_finalizing():
                 with self._lock:
                     if not self._pending_progress:
                         break
-                    identifier, changes = next(iter(self._pending_progress.items()))
-                    del self._pending_progress[identifier]
+                    identifier = next(iter(self._pending_progress), None)
+                    if identifier is None:
+                        break
+                    changes = self._pending_progress.pop(identifier, None)
+                if changes is None:
+                    continue
                 try:
                     self._update(identifier, changes, True)
-                except Exception:
-                    pass
+                except LeaseLost as exc:
+                    self._lease_lost_error = exc
+                    cb = getattr(self, '_on_lease_lost', None)
+                    if callable(cb):
+                        try:
+                            cb(exc)
+                        except Exception as cb_exc:
+                            if not sys.is_finalizing():
+                                print(f"[JobStore] Lease-lost callback failed: {cb_exc}", file=sys.stderr)
+                except Exception as upd_exc:
+                    if self._closed.is_set() or sys.is_finalizing():
+                        break
+                    print(f"[JobStore] Async progress flush failed for {identifier}: {upd_exc}", file=sys.stderr)
     def key(self,name): return f'{self.namespace}:{name}'
     def new_record(self,identifier,env='development'):
         now = time.time(); return _JobRecord(identifier,'queued',now,env=env,updated_at=now)
@@ -193,9 +228,9 @@ class _JobStore:
         data = json.loads(raw); identifier = data['job_id']
         if data.get('result_json'): data['result'] = json.loads(data['result_json'])
         status = data.get('status')
-        if status in ('succeeded', 'failed'):
-            self._terminal_statuses[identifier] = (len(raw), status)
         with self._lock:
+            if status in ('succeeded', 'failed'):
+                self._terminal_statuses[identifier] = (len(raw), status)
             rec = self._records.get(identifier)
             if rec is None: rec = self.new_record(identifier); self._records[identifier] = rec
             if rec.status in ('succeeded', 'failed') and status not in ('succeeded', 'failed'):
@@ -225,6 +260,8 @@ class _JobStore:
                     if raw: break
         return self.decode(raw) if raw else None
     def _update(self,identifier,changes,missing_ok=False):
+        if self._lease_lost_error is not None:
+            raise self._lease_lost_error
         changes['updated_at'] = time.time(); owner,token = self.claims.get(identifier,('',''))
         executor_key = self.key(f'executor:{owner}') if (getattr(self, '_multi_executor', False) and owner) else self.key('executor')
         shared_event_key = f'worker:events:{identifier}' if (self.namespace == 'worker' or self.namespace.startswith('worker:')) else ''
@@ -250,6 +287,8 @@ class _JobStore:
             self._pending_progress.pop(identifier, None)
         self._update(identifier,dict(status='failed',finished_at=time.time(),result=None,error=error,stage='failed'))
     def update_progress(self,identifier,progress,stage=None):
+        if self._lease_lost_error is not None:
+            raise self._lease_lost_error
         value = float(progress)
         if not math.isfinite(value): raise ValueError('progress must be finite')
         clamped = max(0.0,min(1.0,value))
@@ -281,21 +320,35 @@ class _JobStore:
         age = self._max_age if max_age_seconds is None else max_age_seconds
         removed = self.client.eval(_CLEANUP,5,self.key('jobs'),self.key('active'),self.key('requests'),self.key('files'),self.key('digests'),time.time()-age)
         with self._lock:
-            for identifier in list(self._records):
-                if not self.client.hexists(self.key('jobs'),identifier):
+            known_before = set(self._records.keys()) | set(self._terminal_statuses.keys())
+        if not known_before:
+            return removed
+        raw_live = self.client.hkeys(self.key('jobs'))
+        live_ids = {k.decode('utf-8') if isinstance(k, bytes) else k for k in raw_live}
+        stale_ids = known_before - live_ids
+        if stale_ids:
+            with self._lock:
+                for identifier in stale_ids:
                     self._records.pop(identifier,None)
                     self._terminal_statuses.pop(identifier,None)
         return removed
     def get_stats(self):
         stats = dict(total=0,queued=0,running=0,succeeded=0,failed=0)
-        for job_id, raw in self.client.hgetall(self.key('jobs')).items():
-            cached = self._terminal_statuses.get(job_id)
+        raw_map = self.client.hgetall(self.key('jobs'))
+        with self._lock:
+            terminal_snapshot = dict(self._terminal_statuses)
+        new_terminals = {}
+        for job_id, raw in raw_map.items():
+            cached = terminal_snapshot.get(job_id)
             if cached is not None and cached[0] == len(raw):
                 status = cached[1]
             else:
                 status = json.loads(raw)['status']
                 if status in ('succeeded', 'failed'):
-                    self._terminal_statuses[job_id] = (len(raw), status)
+                    new_terminals[job_id] = (len(raw), status)
             stats['total'] += 1
             if status in stats: stats[status] += 1
+        if new_terminals:
+            with self._lock:
+                self._terminal_statuses.update(new_terminals)
         return stats
