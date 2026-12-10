@@ -564,3 +564,385 @@ async function mintAttestation(
     expiresAt,
   };
 }
+
+export interface VerifyDeps {
+  startSampleScan: typeof startSampleScan;
+  getSampleScanStatus: typeof getSampleScanStatus;
+  reconcileSampleScan: typeof reconcileSampleScan;
+  embedAudio: typeof embedAudio;
+  checkLiveness: typeof checkLiveness;
+  transcribeChallenge: typeof transcribeChallenge;
+  matcher: Matcher;
+  listCohortEmbeddings: typeof listCohortEmbeddings;
+  worker: Pick<typeof workerClient, 'separate' | 'queryResult'>;
+  uploadToR2: typeof uploadToR2;
+  readAudio: typeof readAudio;
+  deleteFromR2: typeof deleteFromR2;
+  verifyWalletSignature: typeof verifyWalletSignature;
+  insertAttestation: typeof insertAttestation;
+  revokeVoice: typeof revokeVoice;
+  promoteVoice: typeof voiceService.promoteVerifiedVoice;
+}
+
+const defaultVerifyDeps: VerifyDeps = {
+  startSampleScan,
+  getSampleScanStatus,
+  reconcileSampleScan,
+  embedAudio,
+  checkLiveness,
+  transcribeChallenge,
+  matcher: artistMatcher,
+  listCohortEmbeddings,
+  worker: workerClient,
+  uploadToR2,
+  readAudio,
+  deleteFromR2,
+  verifyWalletSignature,
+  insertAttestation,
+  revokeVoice,
+  promoteVoice: (input) => voiceService.promoteVerifiedVoice(input),
+};
+
+interface AdvanceOutcome {
+  verification: Verification;
+  challenge?: ChallengePayload | null;
+  attestation?: AttestationPayload | null;
+  error?: string;
+}
+
+async function advanceAfterClearScan(
+  verification: Verification,
+  buffer: Buffer,
+  filename: string,
+  extension: string,
+  mimeType: string,
+  userAddress: string,
+  deps: VerifyDeps,
+  precomputedEmbed?: EmbedResult,
+): Promise<AdvanceOutcome> {
+  const initialEmbed =
+    precomputedEmbed ??
+    (await deps.embedAudio(buffer, filename, {
+      minActiveSec: VOICE_POLICY.minActiveSec,
+    }));
+  const embed = await isolateIfNeeded(verification, buffer, filename, initialEmbed, deps);
+
+  if (embed.active_sec < VOICE_POLICY.minActiveSec || embed.embeddings.length === 0) {
+    const error = `Audio must contain at least ${VOICE_POLICY.minActiveSec} seconds of clear vocals.`;
+    await purgeStagingAsset(verification.staging_url);
+    await clearEphemeralState(verification.id);
+    const blocked =
+      (await updateVerification(verification.id, {
+        stage: 'blocked',
+        duration_sec: embed.total_sec,
+        error,
+      })) ?? { ...verification, stage: 'blocked' as const, duration_sec: embed.total_sec, error };
+    await publishVerification(verification.id);
+    return { verification: blocked, error };
+  }
+
+  if (verification.mode === 'self') {
+    const { challenge, challengeHash } = await mintChallenge(verification.id, {
+      encoder: embed.encoder,
+      referenceEmbeddings: embed.embeddings,
+      extension,
+      mimeType,
+      attempts: verification.attempts,
+    });
+    const updated =
+      (await updateVerification(verification.id, {
+        stage: 'challenge',
+        duration_sec: embed.total_sec,
+        challenge_hash: challengeHash,
+        error: null,
+      })) ?? {
+        ...verification,
+        stage: 'challenge' as const,
+        duration_sec: embed.total_sec,
+        challenge_hash: challengeHash,
+        error: null,
+      };
+    await publishVerification(verification.id);
+    return { verification: updated, challenge };
+  }
+
+  const artistMatch = await deps.matcher.match(embed.embeddings, { encoder: embed.encoder });
+  if (artistMatch.band === 'blocked') {
+    const error = 'Matches a protected recording or public artist and cannot be cloned.';
+    await purgeStagingAsset(verification.staging_url);
+    await clearEphemeralState(verification.id);
+    const blocked =
+      (await updateVerification(verification.id, {
+        stage: 'blocked',
+        duration_sec: embed.total_sec,
+        artist_score: artistMatch.score,
+        artist_band: 'blocked',
+        error,
+      })) ?? {
+        ...verification,
+        stage: 'blocked' as const,
+        duration_sec: embed.total_sec,
+        artist_score: artistMatch.score,
+        artist_band: 'blocked' as const,
+        error,
+      };
+    await publishVerification(verification.id);
+    return { verification: blocked, error };
+  }
+
+  const attestation = await mintAttestation(verification, userAddress, extension, mimeType);
+  const updated =
+    (await updateVerification(verification.id, {
+      stage: 'attesting',
+      duration_sec: embed.total_sec,
+      artist_score: artistMatch.score,
+      artist_band: artistMatch.band,
+      error: null,
+    })) ?? {
+      ...verification,
+      stage: 'attesting' as const,
+      duration_sec: embed.total_sec,
+      artist_score: artistMatch.score,
+      artist_band: artistMatch.band,
+      error: null,
+    };
+  await publishVerification(verification.id);
+  return { verification: updated, attestation };
+}
+
+async function applyScanResultToVerification(
+  verification: Verification,
+  scan: Scan,
+  userAddress: string,
+  deps: VerifyDeps,
+  inlineAudio?: {
+    buffer: Buffer;
+    filename: string;
+    extension: string;
+    mimeType: string;
+    precomputedEmbed?: EmbedResult;
+  },
+): Promise<AdvanceOutcome> {
+  if (scan.status === 'error') {
+    const error = 'Voice screening failed. Please try again.';
+    await purgeStagingAsset(verification.staging_url);
+    await clearEphemeralState(verification.id);
+    const blocked =
+      (await updateVerification(verification.id, {
+        stage: 'blocked',
+        scan_id: scan.id,
+        error,
+      })) ?? { ...verification, stage: 'blocked' as const, scan_id: scan.id, error };
+    await publishVerification(verification.id);
+    return { verification: blocked, error };
+  }
+
+  if (scan.status !== 'ready') {
+    return { verification };
+  }
+
+  if (scan.risk === 'match' || scan.risk === 'caution') {
+    const error = 'Matches a protected recording or public artist and cannot be cloned.';
+    await purgeStagingAsset(verification.staging_url);
+    await clearEphemeralState(verification.id);
+    const blocked =
+      (await updateVerification(verification.id, {
+        stage: 'blocked',
+        scan_id: scan.id,
+        duration_sec: scan.duration_sec ?? verification.duration_sec,
+        error,
+      })) ?? { ...verification, stage: 'blocked' as const, scan_id: scan.id, error };
+    await publishVerification(verification.id);
+    return { verification: blocked, error };
+  }
+
+  let audioBuffer: Buffer;
+  let filename: string;
+  let extension: string;
+  let mimeType: string;
+  let ownsBuffer = false;
+
+  if (inlineAudio) {
+    audioBuffer = inlineAudio.buffer;
+    filename = inlineAudio.filename;
+    extension = inlineAudio.extension;
+    mimeType = inlineAudio.mimeType;
+  } else {
+    const fetched = await deps.readAudio(verification.staging_url);
+    audioBuffer = fetched.buffer;
+    extension = inferExtensionFromUrl(verification.staging_url, 'wav');
+    filename = `staged.${extension}`;
+    mimeType = fetched.contentType || mimeForExtension(extension);
+    ownsBuffer = true;
+  }
+
+  try {
+    return await advanceAfterClearScan(
+      verification,
+      audioBuffer,
+      filename,
+      extension,
+      mimeType,
+      userAddress,
+      deps,
+      inlineAudio?.precomputedEmbed,
+    );
+  } finally {
+    if (ownsBuffer) audioBuffer.fill(0);
+  }
+}
+
+async function readStoredChallenge(id: string): Promise<ChallengePayload | null> {
+  const raw = await valkey.get(challengeKey(id)).catch((err) => {
+    warnVerify(`readStoredChallenge.get(${id})`, err);
+    return null;
+  });
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as StoredChallenge;
+    const verification = await getVerification(id);
+    return {
+      phrase: parsed.phrase,
+      expiresAt: parsed.expiresAt,
+      instruction: parsed.instruction,
+      remainingAttempts: Math.max(0, VOICE_POLICY.maxAttempts - (verification?.attempts ?? 0)),
+      maxAttempts: VOICE_POLICY.maxAttempts,
+    };
+  } catch (err) {
+    warnVerify(`readStoredChallenge.parse(${id})`, err);
+    return null;
+  }
+}
+
+async function readStoredAttestation(id: string): Promise<AttestationPayload | null> {
+  const raw = await valkey.get(attestKey(id)).catch((err) => {
+    warnVerify(`readStoredAttestation.get(${id})`, err);
+    return null;
+  });
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as StoredAttestation;
+    return {
+      verificationId: parsed.verificationId,
+      policyVersion: parsed.policyVersion,
+      policyHash: parsed.policyHash,
+      nonce: parsed.nonce,
+      message: parsed.expectedMessage,
+      clauses: [...ATTESTATION_CLAUSES],
+      expiresAt: parsed.expiresAt,
+    };
+  } catch (err) {
+    warnVerify(`readStoredAttestation.parse(${id})`, err);
+    return null;
+  }
+}
+
+function errorReply(reply: any, error: any, fallback: string) {
+  if (error instanceof RequestError) {
+    return reply.status(error.statusCode).send({ error: sanitizeClientError(error, fallback) });
+  }
+  if (error instanceof VoiceInputError) {
+    return reply.status(400).send({ error: sanitizeClientError(error, 'Invalid audio input') });
+  }
+  if (error?.code === 'FST_REQ_FILE_TOO_LARGE') {
+    return reply.status(413).send({ error: 'Audio file exceeds upload limit' });
+  }
+  if (error?.code === 'FST_FILES_LIMIT') {
+    return reply.status(400).send({ error: `Upload at most ${MAX_TRAINING_CLIPS} audio files` });
+  }
+  if (error?.statusCode === 400) {
+    return reply.status(400).send({ error: 'Invalid upload request' });
+  }
+  return reply.status(500).send({ error: sanitizeClientError(error, fallback) });
+}
+
+export async function stageVerificationFromBuffer(
+  input: {
+    userAddress: string;
+    buffer: Buffer;
+    filename: string;
+    mimeType: string;
+    mode: 'self' | 'other';
+    name?: string;
+    biometricConsent?: boolean;
+  },
+  overrides: Partial<VerifyDeps> = {},
+): Promise<{
+  statusCode: number;
+  payload: Record<string, unknown>;
+}> {
+  const deps: VerifyDeps = { ...defaultVerifyDeps, ...overrides };
+  if (input.mode === 'self' && !input.biometricConsent) {
+    throw new RequestError('Biometric comparison consent is required to verify your voice', 400);
+  }
+  const extension = validateVoiceFormat(input.buffer, input.filename, input.mimeType);
+  const sampleHash = sha256(input.buffer);
+  const fallbackName = input.filename.includes('.')
+    ? input.filename.slice(0, input.filename.lastIndexOf('.'))
+    : input.filename;
+  const voiceName = (input.name?.trim() || fallbackName || 'Custom Voice').slice(0, 80);
+
+  const id = `ver-${randomUUID()}`;
+  const stagingKey = `staging/voices/${id}.${extension}`;
+  const stagingUrl = await deps.uploadToR2('versions', stagingKey, input.buffer, input.mimeType);
+
+  let verification = await createVerification({
+    id,
+    creator: input.userAddress,
+    name: voiceName,
+    mode: input.mode,
+    stage: 'scanning',
+    staging_url: stagingUrl,
+    sample_hash: sampleHash,
+    biometric_consent_at: input.mode === 'self' ? new Date() : null,
+    expires_at: new Date(Date.now() + VOICE_POLICY.stagingTtlSec * 1000),
+  });
+
+  const { scan } = await deps.startSampleScan({
+    kind: 'voice',
+    creator: input.userAddress,
+    buffer: input.buffer,
+    filename: input.filename,
+    contentType: input.mimeType,
+  });
+
+  verification =
+    (await updateVerification(verification.id, {
+      scan_id: scan.id,
+      duration_sec: scan.duration_sec ?? null,
+    })) ?? { ...verification, scan_id: scan.id };
+
+  if (scan.status === 'pending' || scan.status === 'processing') {
+    return {
+      statusCode: 202,
+      payload: {
+        verification: serializeVerification(verification),
+        scan,
+      },
+    };
+  }
+
+  const outcome = await applyScanResultToVerification(
+    verification,
+    scan,
+    input.userAddress,
+    deps,
+    { buffer: input.buffer, filename: input.filename, extension, mimeType: input.mimeType },
+  );
+
+  const payload = {
+    verification: serializeVerification(outcome.verification, {
+      challenge: outcome.challenge,
+      attestation: outcome.attestation,
+    }),
+    ...(outcome.challenge ? { challenge: outcome.challenge } : {}),
+    ...(outcome.attestation ? { attestation: outcome.attestation } : {}),
+    scan,
+    ...(outcome.error ? { error: outcome.error } : {}),
+  };
+
+  return {
+    statusCode: outcome.verification.stage === 'blocked' ? 422 : 200,
+    payload,
+  };
+}
