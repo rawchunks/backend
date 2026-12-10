@@ -1,72 +1,42 @@
 """Training audio decoding, loudnorm vocal chunk slicing, and workspace scratch hygiene."""
 from __future__ import annotations
 
-import json
 import math
 import re
 import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Any, Optional
+
+from acestep.audio_utils import (
+    normalize_loudness_array,
+    read_audio_array,
+    read_wav_info,
+    resample_audio,
+    write_audio_array,
+)
 
 DRY_VOCAL_CAPTION = "isolated solo vocals, a cappella, dry studio vocal"
 TRAINING_ROOT_TTL_SECONDS = 86400
 
 
 def decode_audio(source: Path, destination: Path) -> float:
-    """Decode installed formats without clipping, gain normalization, or trim."""
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "stream=channels,sample_rate,duration:format=duration",
-            "-of",
-            "json",
-            str(source),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    data = json.loads(result.stdout)
-    streams = data.get("streams", [])
-    if len(streams) != 1 or int(streams[0].get("channels", 0)) not in (1, 2):
+    """Decode audio to 48 kHz stereo float32 WAV without gain normalization or trim."""
+    audio, sr = read_audio_array(source, always_2d=True)
+    if audio.ndim != 2 or int(audio.shape[1]) not in (1, 2):
         raise ValueError("A mono or stereo audio stream is required")
-    duration = float(streams[0].get("duration") or data.get("format", {}).get("duration") or 0)
+    duration = int(audio.shape[0]) / float(sr) if sr > 0 else 0.0
     if not math.isfinite(duration) or not 0 < duration <= 360:
         raise ValueError("Audio duration must be positive and at most 360 seconds")
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            str(source),
-            "-map",
-            "0:a:0",
-            "-vn",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_f32le",
-            str(destination),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    import soundfile as sf
+    if sr != 48000:
+        audio = resample_audio(audio, sr, 48000, axis=0)
+    if int(audio.shape[1]) == 1:
+        import numpy as np
 
-    info = sf.info(str(destination))
-    actual = info.frames / info.samplerate
+        audio = np.repeat(audio, 2, axis=1)
+    write_audio_array(destination, audio, sample_rate=48000, audio_format="wav32")
+    info = read_wav_info(destination)
+    actual = info.frames / float(info.samplerate)
     if not math.isfinite(actual) or actual <= 0 or abs(actual - duration) > max(0.25, duration * 0.01):
         raise ValueError("Decoded audio duration differs from the source")
     return actual
@@ -137,36 +107,22 @@ def _write_loudnorm_chunk(
     trigger_tag: str,
     chunk_lyrics: str,
 ) -> dict[str, Any]:
-    import soundfile as sf
-
     total_frames = audio.shape[0]
     s_i = max(0, min(total_frames - 1, int(round(start_sec * sr))))
     e_i = max(s_i + 1, min(total_frames, int(round(end_sec * sr))))
-    sf.write(str(raw_path), audio[s_i:e_i], sr, subtype="FLOAT")
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-nostdin",
-            "-v",
-            "error",
-            "-y",
-            "-i",
-            str(raw_path),
-            "-af",
-            "loudnorm=I=-14:TP=-1.0:LRA=11",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_f32le",
-            str(norm_path),
-        ],
-        check=True,
-        capture_output=True,
+    chunk = audio[s_i:e_i]
+    if sr != 48000:
+        chunk = resample_audio(chunk, sr, 48000, axis=0)
+    normed, _metrics = normalize_loudness_array(
+        chunk,
+        sample_rate=48000,
+        target_lufs=-14.0,
+        ceiling_dbtp=-1.0,
+        channels_first=False,
     )
+    write_audio_array(norm_path, normed, sample_rate=48000, audio_format="wav32")
     raw_path.unlink(missing_ok=True)
-    info = sf.info(str(norm_path))
+    info = read_wav_info(norm_path)
     entry: dict[str, Any] = {
         **clean_base,
         "caption": caption,
@@ -192,10 +148,9 @@ def _slice_vocal_chunks(
 ) -> list[dict[str, Any]]:
     """Slice isolated vocal audio (and optional matching full-mix segments) into clean -14 LUFS chunks."""
     import numpy as np
-    import soundfile as sf
 
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    audio, sr = sf.read(str(source_wav), dtype="float32", always_2d=True)
+    audio, sr = read_audio_array(source_wav, always_2d=True)
     total_frames = audio.shape[0]
     total_dur = total_frames / float(sr)
 
@@ -287,7 +242,7 @@ def _slice_vocal_chunks(
     mix_audio = None
     mix_sr = sr
     if has_mix:
-        mix_audio, mix_sr = sf.read(str(mix_wav), dtype="float32", always_2d=True)
+        mix_audio, mix_sr = read_audio_array(mix_wav, always_2d=True)
     full_mix_caption = str(clean_base.get("caption") or "").strip()
     dry_caption = (
         DRY_VOCAL_CAPTION

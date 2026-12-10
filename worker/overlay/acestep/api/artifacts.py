@@ -1,4 +1,4 @@
-"""Trained LoRA/LoKR adapter validation, manifest packaging, and R2 staging upload."""
+"""Trained PEFT LoRA adapter validation, manifest packaging, and R2 staging upload."""
 from __future__ import annotations
 
 import hashlib
@@ -15,7 +15,6 @@ ADAPTER_FILES = {
     "manifest.json": "application/json",
     "adapter_config.json": "application/json",
     "adapter_model.safetensors": "application/octet-stream",
-    "lokr_weights.safetensors": "application/octet-stream",
 }
 
 
@@ -67,29 +66,6 @@ def validate_lora(output: Path, rank: int, alpha: int) -> float:
     return norm
 
 
-def validate_lokr(trainer: Any, output: Path) -> float:
-    """Require saved finite weights and a nonzero effective LyCORIS diff."""
-    import torch
-    from safetensors.torch import load_file
-
-    weights = load_file(str(output / "lokr_weights.safetensors"), device="cpu")
-    if not weights or any(not bool(torch.isfinite(t).all()) for t in weights.values()):
-        raise ValueError("Invalid saved LoKR weights")
-    network = getattr(trainer.module, "lycoris_net", None)
-    modules = getattr(network, "loras", [])
-    norm_squared = 0.0
-    for module in modules:
-        diff = module.get_diff_weight()
-        diff = diff[0] if isinstance(diff, tuple) else diff
-        if not torch.is_tensor(diff) or not bool(torch.isfinite(diff).all()):
-            raise ValueError("Invalid effective LoKR update")
-        norm_squared += float(diff.double().square().sum())
-    norm = math.sqrt(norm_squared)
-    if not math.isfinite(norm) or norm <= 0:
-        raise ValueError("Saved LoKR has zero effective update")
-    return norm
-
-
 def make_artifact(
     state: Any,
     task_id: str,
@@ -99,7 +75,9 @@ def make_artifact(
     *,
     adapter_type: str = "lora",
 ) -> dict[str, Any]:
-    filename = "adapter_model.safetensors" if adapter_type == "lora" else "lokr_weights.safetensors"
+    if adapter_type != "lora":
+        raise ValueError("Only PEFT LoRA adapters are supported")
+    filename = "adapter_model.safetensors"
     names = ("adapter_config.json", filename)
     files = []
     for name in names:
