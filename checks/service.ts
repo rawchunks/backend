@@ -2,8 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { bindTaskPayment, finalizePayment, settleTaskPayment } from '../broker/payment.js';
 import { publishCheck, withJobLock } from '../broker/valkey.js';
+import { getBlob } from '../databases/dag.js';
 import type { Check, Scope } from '../databases/schema/checks.js';
 import type { Song } from '../databases/schema/songs.js';
+import { listStemsBySong } from '../databases/stems.js';
+import { listTakesBySong } from '../databases/takes.js';
+import { assertSongAudioAllowed } from '../editing/dispatch.js';
+import { canonicalUrl } from '../editing/lineage.js';
+import { parseOwnedAudioUrl } from '../editing/schema.js';
 import * as storage from '../storage/r2.js';
 import { enrichMatches } from './enrich.js';
 import { interpretScan, type Scan } from './parse.js';
@@ -92,16 +98,72 @@ export class ChecksService {
     }).catch(() => {});
   }
 
+  async resolveAudioUrl(song: Song, sourceUrl?: string): Promise<string> {
+    const requested = sourceUrl?.trim();
+    if (!requested) {
+      if (!song.url) {
+        throw Object.assign(new Error('Song audio is not available for scanning'), { statusCode: 400 });
+      }
+      return song.url;
+    }
+
+    const [stems, takes] = await Promise.all([
+      listStemsBySong(song.id).catch(() => []),
+      listTakesBySong(song.id).catch(() => []),
+    ]);
+    const knownUrls = new Set<string>(
+      [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
+        .filter((u): u is string => typeof u === 'string' && u.length > 0)
+        .map(canonicalUrl),
+    );
+
+    let verifiedUrl: string;
+    try {
+      verifiedUrl = await assertSongAudioAllowed({
+        rawUrl: requested,
+        songId: song.id,
+        knownUrls,
+        purpose: 'mix',
+      });
+    } catch (err: any) {
+      throw Object.assign(
+        new Error(err instanceof Error && err.message ? err.message : 'Source audio is not permitted for this song'),
+        { statusCode: 403 },
+      );
+    }
+
+    if (knownUrls.has(verifiedUrl)) {
+      return verifiedUrl;
+    }
+
+    let owned: ReturnType<typeof parseOwnedAudioUrl> | null = null;
+    try {
+      owned = parseOwnedAudioUrl(verifiedUrl, song.id);
+    } catch {
+      owned = null;
+    }
+    if (owned && owned.bucket === 'versions') {
+      if (owned.key.startsWith(`sources/${song.id}/`) || owned.key.startsWith(`samples/${song.id}/`)) {
+        return verifiedUrl;
+      }
+      if (owned.chunkHash) {
+        const blob = await getBlob(owned.chunkHash);
+        if (blob && blob.song_id === song.id) {
+          return verifiedUrl;
+        }
+      }
+    }
+
+    throw Object.assign(new Error('Source audio does not belong to this song'), { statusCode: 403 });
+  }
+
   async prepareCheck(
     song: Song,
     userAddress: string,
     options?: { scope?: Scope; sourceUrl?: string },
   ): Promise<Prepared> {
     const scope: Scope = options?.scope ?? 'audio';
-    const audioUrl = options?.sourceUrl?.trim() || song.url;
-    if (!audioUrl) {
-      throw Object.assign(new Error('Song audio is not available for scanning'), { statusCode: 400 });
-    }
+    const audioUrl = await this.resolveAudioUrl(song, options?.sourceUrl);
     const { buffer, contentType } = await this.d.readAudio(audioUrl);
     const audioHash = createHash('sha256').update(buffer).digest('hex');
     const existing = await this.d.store.findExistingCheck(song.id, audioHash, scope);
