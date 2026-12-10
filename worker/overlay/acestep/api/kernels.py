@@ -24,8 +24,8 @@ def _get_fx_trace_lock() -> RLock:
             if lock is not None:
                 _FX_TRACE_LOCK = lock
                 return _FX_TRACE_LOCK
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Kernels] Using fallback FX trace lock: {exc}", file=sys.stderr)
         _FX_TRACE_LOCK = RLock()
     return _FX_TRACE_LOCK
 
@@ -38,8 +38,8 @@ def _wrap_fx_callable_for_thread(new_fn: Any, orig_fn: Any, owner_tid: int) -> A
 
     try:
         update_wrapper(_thread_scoped, new_fn)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[Kernels] Skipping wrapper metadata copy: {exc}", file=sys.stderr)
     return _thread_scoped
 
 
@@ -175,6 +175,14 @@ def _fused_rms_norm(
     return weight * x.to(input_dtype)
 
 
+def normalize_cfg_interval_end(shift: Any, cfg_interval_end: Any) -> float:
+    """Enforce cfg_interval_end == 1.0 whenever shift >= 2.5 to prevent high-noise CFG truncation."""
+    cfg_end = float(1.0 if cfg_interval_end is None else cfg_interval_end)
+    if float(shift or 1.0) >= 2.5 and cfg_end < 1.0:
+        return 1.0
+    return cfg_end
+
+
 def _prepopulate_cross_attn_cache(
     decoder: Any,
     past_key_values: Any,
@@ -217,6 +225,13 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
     orig_generate_audio = model.generate_audio
     orig_decoder_forward = decoder.forward
 
+    def _check_cancel() -> None:
+        try:
+            from acestep.api.http.cancel import check_active_job_cancelled
+        except ImportError:
+            return
+        check_active_job_cancelled()
+
     def _fast_decoder_forward(
         self_decoder: Any,
         hidden_states: torch.Tensor,
@@ -232,6 +247,7 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
     ) -> Any:
         from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 
+        _check_cancel()
         effective_use_cache = use_cache if use_cache is not None else getattr(self_decoder.config, "use_cache", True)
         cfg_window = getattr(self_decoder, "_cfg_window", None)
         if cfg_window is not None and hidden_states.shape[0] >= 2 and hidden_states.shape[0] % 2 == 0:
@@ -286,7 +302,10 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
 
     def _fast_generate_audio(self_model: Any, *args: Any, **kwargs: Any) -> Any:
         cfg_start = float(kwargs.get("cfg_interval_start", 0.0))
-        cfg_end = float(kwargs.get("cfg_interval_end", 1.0))
+        shift = float(kwargs.get("shift", 1.0) or 1.0)
+        cfg_end = normalize_cfg_interval_end(shift, kwargs.get("cfg_interval_end", 1.0))
+        if cfg_end == 1.0 and float(kwargs.get("cfg_interval_end", 1.0)) < 1.0:
+            kwargs["cfg_interval_end"] = 1.0
         guidance = float(kwargs.get("diffusion_guidance_scale", kwargs.get("diffusion_guidance_sale", 7.0)))
         if guidance > 1.0 and (cfg_start > 0.0 or cfg_end < 1.0):
             self_model.decoder._cfg_window = (cfg_start, cfg_end)
@@ -302,6 +321,14 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
             self_model.decoder._last_main_kv_id = None
 
     decoder.forward = types.MethodType(_fast_decoder_forward, decoder)
+    register_pre = getattr(decoder, "register_forward_pre_hook", None)
+    if callable(register_pre) and not getattr(decoder, "_cancel_pre_hook_installed", False):
+        def _cancel_pre_hook(_mod: Any, _inputs: Any) -> None:
+            _check_cancel()
+
+        register_pre(_cancel_pre_hook)
+        decoder._cancel_pre_hook_installed = True
+    decoder._cancel_guarded = True
     model.generate_audio = types.MethodType(_fast_generate_audio, model)
     if hasattr(model, "prepare_condition") and not getattr(model, "_fast_prepare_condition_installed", False):
         orig_prepare_condition = model.prepare_condition
@@ -472,6 +499,8 @@ def warmup_handler_pipeline(slot_handler: Any) -> None:
             (
                 (1, 4500, 128, 512, True),
                 (2, 4500, 128, 512, True),
+                (1, 1500, 128, 512, True),
+                (2, 1500, 128, 512, True),
                 (1, 1500, 64, 32, False),
                 (2, 1500, 64, 32, False),
                 (1, 250, 64, 32, False),
@@ -481,6 +510,8 @@ def warmup_handler_pipeline(slot_handler: Any) -> None:
             else (
                 (1, 4500, 128, 512, True),
                 (2, 4500, 128, 512, True),
+                (1, 1500, 128, 512, True),
+                (2, 1500, 128, 512, True),
                 (1, 1500, 64, 32, False),
                 (1, 250, 64, 32, False),
             )
@@ -553,24 +584,28 @@ def compile_and_warmup_vae_decoder(slot_handler: Any) -> None:
             install_fx_trace_thread_safety()
             vae.decoder = torch.compile(vae.decoder, dynamic=True)
         vae_param = next(vae.parameters())
-        chunk_size = int(os.getenv("ACESTEP_VAE_DECODE_CHUNK_SIZE", "768"))
+        if hasattr(slot_handler, "_get_auto_decode_chunk_size"):
+            chunk_size = int(slot_handler._get_auto_decode_chunk_size())
+        else:
+            chunk_size = int(os.getenv("ACESTEP_VAE_DECODE_CHUNK_SIZE", "768"))
         with torch.inference_mode():
-            for bsz in (1, 2):
-                for frames in sorted({256, chunk_size}):
-                    dummy = torch.zeros((bsz, 64, frames), device=vae_param.device, dtype=vae_param.dtype)
+            for latent_len in (chunk_size, 1500):
+                for bsz in (1, 2):
+                    dummy = torch.zeros((bsz, 64, latent_len), device=vae_param.device, dtype=vae_param.dtype)
                     _ = vae.decode(dummy)
                     del dummy
             if hasattr(slot_handler, "tiled_decode"):
-                for bsz in (1, 2):
-                    dummy_full = torch.zeros((bsz, 64, 4500), device=vae_param.device, dtype=vae_param.dtype)
-                    _ = slot_handler.tiled_decode(dummy_full, chunk_size=chunk_size, offload_wav_to_cpu=False)
-                    del dummy_full
+                for latent_len in (1500, 4500):
+                    for bsz in (1, 2):
+                        dummy_full = torch.zeros((bsz, 64, latent_len), device=vae_param.device, dtype=vae_param.dtype)
+                        _ = slot_handler.tiled_decode(dummy_full, chunk_size=chunk_size, offload_wav_to_cpu=False)
+                        del dummy_full
             if hasattr(slot_handler, "tiled_encode"):
                 dummy_wav = torch.zeros((1, 2, 48000 * 10), device=vae_param.device, dtype=vae_param.dtype)
                 _ = slot_handler.tiled_encode(dummy_wav, offload_latent_to_cpu=False)
                 del dummy_wav
         torch.cuda.synchronize()
-        print(f"[API Server] VAE decoder/encoder compiled (dynamic=True, chunk_size={chunk_size}) and tiled_decode/encode warmed up on GPU")
+        print(f"[API Server] VAE decoder/encoder compiled (dynamic=True, fixed_chunk_size={chunk_size}) and tiled_decode/encode warmed up on GPU")
     except Exception as exc:
         print(f"[API Server] Warning: VAE decoder compile/warmup skipped: {exc}")
 
@@ -586,6 +621,7 @@ def install_cpu_parked_decoder(slot_handler: Any) -> None:
     try:
         import contextlib
         import gc
+        import threading
 
         gpu_device = next(decoder.parameters()).device
         if gpu_device.type != "cuda":
@@ -594,26 +630,30 @@ def install_cpu_parked_decoder(slot_handler: Any) -> None:
         gc.collect()
         torch.cuda.empty_cache()
 
+        depth_lock = threading.Lock()
         depth = 0
+        moved_on_gpu = False
 
         @contextlib.contextmanager
         def _decoder_on_gpu():
-            nonlocal depth
-            depth += 1
-            moved = False
-            if depth == 1:
-                torch.cuda.empty_cache()
-                if next(decoder.parameters()).device != gpu_device:
-                    decoder.to(gpu_device, non_blocking=True)
-                    torch.cuda.synchronize()
-                    moved = True
+            nonlocal depth, moved_on_gpu
+            with depth_lock:
+                depth += 1
+                if depth == 1:
+                    torch.cuda.empty_cache()
+                    if next(decoder.parameters()).device != gpu_device:
+                        decoder.to(gpu_device, non_blocking=True)
+                        torch.cuda.synchronize()
+                        moved_on_gpu = True
             try:
                 yield
             finally:
-                depth -= 1
-                if depth == 0 and moved:
-                    decoder.to("cpu")
-                    torch.cuda.empty_cache()
+                with depth_lock:
+                    depth -= 1
+                    if depth == 0 and moved_on_gpu:
+                        decoder.to("cpu")
+                        torch.cuda.empty_cache()
+                        moved_on_gpu = False
 
         if hasattr(slot_handler, "_verify_decoder_device_dtype"):
             slot_handler._verify_decoder_device_dtype = lambda: None

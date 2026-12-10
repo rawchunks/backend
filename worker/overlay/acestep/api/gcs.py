@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import threading
@@ -49,6 +50,7 @@ def _cached_gcs_token() -> str:
 class _PwriteBuffer:
     def __init__(self, fd: int, start_offset: int) -> None:
         self._fd = fd
+        self._start = start_offset
         self._pos = start_offset
         self.written = 0
 
@@ -60,6 +62,12 @@ class _PwriteBuffer:
         self.written += n
         return n
 
+    def tell(self) -> int:
+        return self.written
+
+    def flush(self) -> None:
+        return None
+
 
 def _stage_objects_grpc(
     bucket: str,
@@ -68,6 +76,8 @@ def _stage_objects_grpc(
 ) -> None:
     from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
     from google.cloud.storage.asyncio.async_multi_range_downloader import AsyncMultiRangeDownloader
+
+    max_streams = max(1, min(32, int(os.getenv("ACESTEP_GCS_GRPC_STREAMS", "16"))))
 
     async def _run() -> None:
         client = AsyncGrpcClient(attempt_direct_path=True)
@@ -81,38 +91,77 @@ def _stage_objects_grpc(
                 length = min(slice_bytes, total_size - offset)
                 chunks.append((offset, length))
                 offset += length
-            stream_count = min(16, max(1, len(chunks)))
+            stream_count = min(max_streams, max(1, len(chunks)))
             buckets: list[list[tuple[int, int]]] = [[] for _ in range(stream_count)]
             for idx, item in enumerate(chunks):
                 buckets[idx % stream_count].append(item)
 
             async def _worker(worker_chunks: list[tuple[int, int]]) -> None:
-                mrd = await AsyncMultiRangeDownloader.create_mrd(
-                    client, bucket_name=bucket, object_name=obj_name
-                )
-                try:
-                    for i in range(0, len(worker_chunks), 8):
-                        batch = worker_chunks[i : i + 8]
-                        reqs = [(start, length, _PwriteBuffer(fd, start)) for start, length in batch]
-                        await mrd.download_ranges(reqs)
-                        for _, expected, buf in reqs:
-                            if buf.written != expected:
-                                raise IOError(f"Short gRPC read {buf.written} != {expected} for {obj_name}")
-                finally:
-                    await mrd.close()
+                for i in range(0, len(worker_chunks), 8):
+                    batch = worker_chunks[i : i + 8]
+                    for attempt in range(3):
+                        mrd = await AsyncMultiRangeDownloader.create_mrd(
+                            client, bucket_name=bucket, object_name=obj_name
+                        )
+                        try:
+                            reqs = [(start, length, _PwriteBuffer(fd, start)) for start, length in batch]
+                            await mrd.download_ranges(reqs)
+                            for _, expected, buf in reqs:
+                                if buf.written != expected:
+                                    raise IOError(f"Short gRPC read {buf.written} != {expected} for {obj_name}")
+                            break
+                        except Exception as exc:
+                            err_text = str(exc)
+                            if "GRPC_BIDI_READ_OBJECT_NOT_ALLOWLISTED" in err_text or attempt == 2:
+                                raise
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                        finally:
+                            await mrd.close()
 
             await asyncio.gather(*[_worker(b) for b in buckets if b])
 
-        await asyncio.gather(*[_download_one(name, size) for name, size in large_objects])
+        try:
+            await asyncio.gather(*[_download_one(name, size) for name, size in large_objects])
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                closed = close_fn()
+                if asyncio.iscoroutine(closed):
+                    await closed
 
     with ThreadPoolExecutor(max_workers=1) as runner:
         runner.submit(asyncio.run, _run()).result()
 
 
-def _should_skip_gcs_object(name: str, requested_prefixes: set[str]) -> bool:
-    """Exclude directory markers, unused GGUF weights, cache metadata, and unrequested legacy 2B turbo."""
+DEFAULT_EXCLUDED_GCS_PREFIXES: tuple[str, ...] = ("voice/duality-kara2/",)
+
+
+def _normalize_exclude_prefixes(exclude_prefixes: Sequence[str] | None) -> tuple[str, ...]:
+    if not exclude_prefixes:
+        return ()
+    out: list[str] = []
+    for raw in exclude_prefixes:
+        clean = str(raw or "").strip().lstrip("/")
+        if not clean:
+            continue
+        if not clean.endswith("/"):
+            clean = f"{clean}/"
+        out.append(clean)
+    return tuple(out)
+
+
+def _should_skip_gcs_object(
+    name: str,
+    requested_prefixes: set[str],
+    exclude_prefixes: Sequence[str] = DEFAULT_EXCLUDED_GCS_PREFIXES,
+) -> bool:
+    """Exclude directory markers, unused GGUF weights, cache metadata, tainted prefixes, and unrequested legacy 2B turbo."""
     if not name or name.endswith("/") or "/__pycache__/" in name or "/.cache/" in name:
         return True
+    normalized = name.lstrip("/")
+    for excluded in _normalize_exclude_prefixes(exclude_prefixes):
+        if normalized == excluded.rstrip("/") or normalized.startswith(excluded):
+            return True
     if name.lower().endswith(".gguf"):
         return True
     if (name == "acestep-v15-turbo" or name.startswith("acestep-v15-turbo/")) and "acestep-v15-turbo" not in requested_prefixes:
@@ -128,7 +177,13 @@ def _should_skip_gcs_object(name: str, requested_prefixes: set[str]) -> bool:
     return False
 
 
-def stage_gcs_prefixes(bucket: str, prefixes: list[str], dest_root: str) -> None:
+def stage_gcs_prefixes(
+    bucket: str,
+    prefixes: list[str],
+    dest_root: str,
+    *,
+    exclude_prefixes: Sequence[str] = DEFAULT_EXCLUDED_GCS_PREFIXES,
+) -> None:
     """Download GCS prefixes into local tmpfs using DirectPath gRPC + multi-range HTTP."""
     import httpx
 
@@ -165,7 +220,7 @@ def stage_gcs_prefixes(bucket: str, prefixes: list[str], dest_root: str) -> None
                 for item in payload.get("items") or []:
                     name = str(item.get("name") or "")
                     size = int(item.get("size") or 0)
-                    if _should_skip_gcs_object(name, requested_prefixes):
+                    if _should_skip_gcs_object(name, requested_prefixes, exclude_prefixes=exclude_prefixes):
                         continue
                     dest = os.path.join(dest_root, name)
                     if os.path.isfile(dest) and os.path.getsize(dest) == size:
@@ -249,13 +304,24 @@ def stage_gcs_prefixes(bucket: str, prefixes: list[str], dest_root: str) -> None
 
     transport_used = "grpc" if large_grpc_objects else "https"
     try:
-        if large_grpc_objects:
-            _stage_objects_grpc(bucket, large_grpc_objects, open_fds)
-        if work_items:
-            with ThreadPoolExecutor(max_workers=min(workers, max(1, len(work_items)))) as pool:
-                futs = [pool.submit(_fetch_range, n, s, e) for n, _, s, e, _ in work_items]
-                for fut in as_completed(futs):
-                    fut.result()
+        grpc_fut = None
+        grpc_pool = ThreadPoolExecutor(max_workers=1) if (large_grpc_objects and work_items) else None
+        try:
+            if large_grpc_objects:
+                if grpc_pool is not None:
+                    grpc_fut = grpc_pool.submit(_stage_objects_grpc, bucket, large_grpc_objects, open_fds)
+                else:
+                    _stage_objects_grpc(bucket, large_grpc_objects, open_fds)
+            if work_items:
+                with ThreadPoolExecutor(max_workers=min(workers, max(1, len(work_items)))) as pool:
+                    futs = [pool.submit(_fetch_range, n, s, e) for n, _, s, e, _ in work_items]
+                    for fut in as_completed(futs):
+                        fut.result()
+            if grpc_fut is not None:
+                grpc_fut.result()
+        finally:
+            if grpc_pool is not None:
+                grpc_pool.shutdown(wait=True, cancel_futures=True)
         for name, fd in list(open_fds.items()):
             os.close(fd)
             open_fds.pop(name, None)
