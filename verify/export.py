@@ -707,3 +707,75 @@ def verify_models_manifest(models_dir: Path) -> dict[str, Any]:
             raise ValueError(f"Clean manifest nap file must be {CLEAN_NAP_FILE}")
 
     return manifest
+
+
+def export_all(
+    models_dir: Path,
+    *,
+    variant: str = "b6-vox2-lm",
+    clean_speaker_dir: Path | None = None,
+) -> dict[str, Any]:
+    if variant not in ALLOWED_EXPORT_VARIANTS:
+        allowed = ", ".join(ALLOWED_EXPORT_VARIANTS)
+        raise ValueError(f"Unsupported export variant '{variant}'. Allowed: {allowed}")
+
+    models_dir.mkdir(parents=True, exist_ok=True)
+    vad_info = export_silero_vad(models_dir)
+    nap_info: dict[str, Any] | None = None
+    if variant == CLEAN_VARIANT:
+        if clean_speaker_dir is None:
+            raise ValueError("--clean-speaker-dir is required when --variant clean is selected")
+        encoder_info, nap_info = export_clean_speaker(models_dir, clean_speaker_dir)
+        commercial_clean = True
+    else:
+        encoder_info = export_redimnet2(models_dir, variant=variant)
+        commercial_clean = False
+    spoof_info = export_spectra_aasist3(models_dir)
+    watermark_info = export_audioseal_detector(models_dir)
+
+    models_map: dict[str, Any] = {
+        "vad": vad_info,
+        "encoder": encoder_info,
+        "spoof": spoof_info,
+        "watermark": watermark_info,
+    }
+    if nap_info is not None:
+        models_map["nap"] = nap_info
+
+    manifest = {
+        "encoder": encoder_info["encoder"],
+        "variant": variant,
+        "commercial_clean": commercial_clean,
+        "dim": ENCODER_DIM,
+        "models": models_map,
+    }
+    manifest_path = models_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return verify_models_manifest(models_dir)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Download and export commercial-safe verification models.")
+    parser.add_argument("models_dir", type=Path, nargs="?", default=Path("/app/models"))
+    parser.add_argument(
+        "--variant",
+        default=os.getenv("REDIMNET2_VARIANT", "b6-vox2-lm"),
+        choices=list(ALLOWED_EXPORT_VARIANTS),
+    )
+    parser.add_argument(
+        "--clean-speaker-dir",
+        type=Path,
+        default=None,
+        help="Directory containing staged redimnet2_clean.onnx, tidyvoice_nap_192.npy, and sha256.json (for --variant clean).",
+    )
+    args = parser.parse_args()
+    manifest = export_all(
+        args.models_dir,
+        variant=args.variant,
+        clean_speaker_dir=args.clean_speaker_dir,
+    )
+    print(json.dumps(manifest, indent=2))
+
+
+if __name__ == "__main__":
+    main()
