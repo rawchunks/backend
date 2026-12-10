@@ -141,6 +141,8 @@ export const snippetQueue = runQueueWorker({
   backfillPaceMs: 1000,
   seedIntervalMs: 5 * 60_000,
   seedLimit: 40,
+  seedLockKey: 'lock:snippet:seeder',
+  seedLockTtlSec: 240,
   skipInTest: true,
   listCandidates: listSongsNeedingSnippet,
   process: async (item) => {

@@ -93,9 +93,18 @@ function buildOembedPayload(card: Card, maxWidthRaw?: string, maxHeightRaw?: str
   };
 }
 
+const SNIPPET_RATE_LIMIT = {
+  config: {
+    rateLimit: {
+      max: 30,
+      timeWindow: '1 minute',
+    },
+  },
+};
+
 export const snippetRouter: FastifyPluginAsync = async (app) => {
   // Sanitized public snippet metadata (strictly NEVER includes master song.url or stem URLs)
-  app.get('/api/snippets/:id', async (request, reply) => {
+  app.get('/api/snippets/:id', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id } = request.params as { id: string };
     const creator = typeof (request.query as { creator?: string })?.creator === 'string'
       ? (request.query as { creator?: string }).creator!.trim()
@@ -174,42 +183,57 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
     return reply.send(Readable.fromWeb(upstream.body as unknown as WebReadableStream));
   };
 
-  app.get('/api/snippets/:id/audio', async (request, reply) => {
+  app.get('/api/snippets/:id/audio', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id } = request.params as { id: string };
     const card = await resolvePublicCard({ id });
-    return streamR2Asset(request, reply, card?.snippet.url, 'audio/mpeg', 'public, max-age=86400');
+    return streamR2Asset(request, reply, card?.snippet.url, 'audio/mp4', 'public, max-age=86400');
   });
 
-  app.get('/api/snippets/:id/video', async (request, reply) => {
+  app.get('/api/snippets/:id/video', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id } = request.params as { id: string };
     const card = await resolvePublicCard({ id });
     return streamR2Asset(request, reply, card?.snippet.video, 'video/mp4', 'public, max-age=86400');
   });
 
-  app.get('/api/snippets/:id/card.jpg', async (request, reply) => {
+  app.get('/api/snippets/:id/card.jpg', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id } = request.params as { id: string };
     const card = await resolvePublicCard({ id });
     return streamR2Asset(request, reply, card?.snippet.image, 'image/jpeg', 'public, max-age=86400');
   });
 
-  // First-party content-addressed immutable snippet assets (`/:id/<source>.{mp3,mp4,jpg}`)
+  // First-party content-addressed immutable snippet assets (`/:id/<source>.{mp3,m4a,ogg,opus,mp4,jpg}`)
   // Streams directly from api.rawchunks.space so social crawlers never touch raw *.r2.dev subdomains.
-  app.get('/api/snippets/:id/:asset', async (request, reply) => {
+  app.get('/api/snippets/:id/:asset', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id, asset } = request.params as { id: string; asset: string };
-    const lower = asset.toLowerCase();
+    const dot = asset.lastIndexOf('.');
+    if (dot <= 0 || dot === asset.length - 1) {
+      return reply.status(404).send({ error: 'Unknown snippet asset' });
+    }
+    const requestedSource = asset.slice(0, dot);
+    const ext = asset.slice(dot + 1).toLowerCase();
     const card = await resolvePublicCard({ id });
     if (!card) {
       return reply.status(404).send({ error: 'Track preview not found' });
     }
+    const expectedSource = (card.snippet.source || '').trim();
+    if (!expectedSource || requestedSource !== expectedSource) {
+      return reply.status(404).send({ error: 'Snippet asset version mismatch' });
+    }
     const immutable = 'public, max-age=31536000, immutable';
-    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    if (ext === 'jpg' || ext === 'jpeg') {
       return streamR2Asset(request, reply, card.snippet.image, 'image/jpeg', immutable);
     }
-    if (lower.endsWith('.mp4')) {
+    if (ext === 'mp4') {
       return streamR2Asset(request, reply, card.snippet.video, 'video/mp4', immutable);
     }
-    if (lower.endsWith('.mp3')) {
+    if (ext === 'm4a') {
+      return streamR2Asset(request, reply, card.snippet.url, 'audio/mp4', immutable);
+    }
+    if (ext === 'mp3') {
       return streamR2Asset(request, reply, card.snippet.url, 'audio/mpeg', immutable);
+    }
+    if (ext === 'ogg' || ext === 'opus') {
+      return streamR2Asset(request, reply, card.snippet.url, 'audio/ogg', immutable);
     }
     return reply.status(404).send({ error: 'Unknown snippet asset' });
   });
@@ -239,12 +263,12 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
     return reply.send(renderEmbedHtml(card));
   };
 
-  app.get('/embed/:id', async (request, reply) => {
+  app.get('/embed/:id', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { id } = request.params as { id: string };
     return serveEmbed({ id }, reply);
   });
 
-  app.get('/embed/:creator/:song', async (request, reply) => {
+  app.get('/embed/:creator/:song', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { creator, song } = request.params as { creator: string; song: string };
     return serveEmbed({ creator, slug: song }, reply);
   });
@@ -283,8 +307,8 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
     return reply.send(payload);
   };
 
-  app.get('/oembed', handleOembed);
-  app.get('/api/oembed', handleOembed);
+  app.get('/oembed', SNIPPET_RATE_LIMIT, handleOembed);
+  app.get('/api/oembed', SNIPPET_RATE_LIMIT, handleOembed);
 
   app.get('/robots.txt', async (_request, reply) => {
     reply
@@ -295,7 +319,7 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
   });
 
   // Bot-aware SSR OpenGraph / Discord / Telegram / WhatsApp / X / oEmbed Discovery unfurl endpoint
-  app.get('/unfurl/:creator/:song', async (request, reply) => {
+  app.get('/unfurl/:creator/:song', SNIPPET_RATE_LIMIT, async (request, reply) => {
     const { creator, song } = request.params as { creator: string; song: string };
     const ua = String(request.headers['user-agent'] || '');
     const query = (request.query as { origin?: string; mode?: string } | undefined) || {};

@@ -1,7 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { withJobLock } from '../broker/valkey.js';
 import { shortAddress } from '../databases/address.js';
 import type { Snippet, Song } from '../databases/schema/songs.js';
@@ -9,18 +7,17 @@ import { getSongById, updateSongSnippet } from '../databases/songs.js';
 import { listTakesBySong } from '../databases/takes.js';
 import { getWalletPair } from '../databases/users.js';
 import { analyzeHighlight, type Cue } from '../editing/analysis.js';
-import { runFfmpeg } from '../editing/process.js';
+import { decodePcm, encodeMp3FromPcm, sliceAndFadePcm } from '../editing/codec.js';
 import { readStoredAlignment } from '../scribe/store.js';
 import { deleteFromR2, parseR2Url } from '../storage/bucket.js';
 import { readAudio, uploadToR2 } from '../storage/r2.js';
-import { renderSnippetCardPng } from './card.js';
+import { renderSnippetCard } from './card.js';
 
 const APP_ORIGIN = (process.env.APP_BASE_URL || 'https://app.rawchunks.space').replace(/\/+$/, '');
 const TARGET_SECONDS = 18.0;
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 const CHORUS_MARKERS = ['chorus', 'hook', 'drop', 'refrain'];
-const MP4_SCALE_FILTER =
-  'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p';
+const MAX_COVER_BYTES = 15 * 1024 * 1024;
 
 export function snippetSourceHash(song: Pick<Song, 'url' | 'image' | 'video' | 'title'>): string {
   const seed = `${song.url || ''}|${song.video || ''}|${song.image || ''}|${song.title || ''}`;
@@ -106,71 +103,35 @@ function resolveOwnedUrl(url?: string | null): string | null {
   return trimmed && parseR2Url(trimmed) ? trimmed : null;
 }
 
-async function renderCoverThumb(inputArgs: string[], outputPath: string): Promise<boolean> {
+async function fetchOwnedCoverBytes(url: string): Promise<Buffer | null> {
   try {
-    await runFfmpeg(
-      [
-        ...inputArgs,
-        '-frames:v',
-        '1',
-        '-vf',
-        'scale=300:300:force_original_aspect_ratio=increase,crop=300:300',
-        '-q:v',
-        '4',
-        '-y',
-        outputPath,
-      ],
-      { timeoutMs: 45_000 },
-    );
-    return true;
+    const res = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) return null;
+    const len = Number(res.headers.get('content-length') || '0');
+    if (Number.isFinite(len) && len > MAX_COVER_BYTES) return null;
+    const buf = Buffer.from(await res.arrayBuffer());
+    return buf.byteLength > 0 && buf.byteLength <= MAX_COVER_BYTES ? buf : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-function buildMp4Args(
-  videoInputArgs: string[],
-  videoCodecExtra: string[],
-  outputMp3: string,
-  exactDur: string,
-  outputMp4: string,
-): string[] {
-  return [
-    ...videoInputArgs,
-    '-i',
-    outputMp3,
-    '-map',
-    '0:v:0',
-    '-map',
-    '1:a:0',
-    '-vf',
-    MP4_SCALE_FILTER,
-    '-r',
-    '24',
-    '-c:v',
-    'libx264',
-    '-profile:v',
-    'main',
-    '-level',
-    '3.1',
-    ...videoCodecExtra,
-    '-pix_fmt',
-    'yuv420p',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '160k',
-    '-ar',
-    '44100',
-    '-ac',
-    '2',
-    '-t',
-    exactDur,
-    '-movflags',
-    '+faststart',
-    '-y',
-    outputMp4,
-  ];
+async function renderCoverThumbJpeg(sourceBytes: Buffer): Promise<Buffer | null> {
+  try {
+    const img = await loadImage(sourceBytes);
+    const size = 300;
+    const canvas = createCanvas(size, size);
+    const ctx = canvas.getContext('2d');
+    const srcW = Math.max(1, img.width);
+    const srcH = Math.max(1, img.height);
+    const scale = Math.max(size / srcW, size / srcH);
+    const drawW = srcW * scale;
+    const drawH = srcH * scale;
+    ctx.drawImage(img, (size - drawW) / 2, (size - drawH) / 2, drawW, drawH);
+    return await canvas.encode('jpeg', 85);
+  } catch {
+    return null;
+  }
 }
 
 export async function extractSnippet(
@@ -214,7 +175,6 @@ export async function extractSnippet(
         ? Math.max(song.duration, highlight.endSec)
         : Math.max(highlight.endSec, highlight.durationSec);
     const bounds = clampSnippetBounds(highlight.startSec, highlight.endSec, totalSec);
-    const exactDur = bounds.duration.toFixed(3);
 
     const creatorHandle = profile?.nickname?.trim() || null;
     const creatorLabel = creatorHandle ? `@${creatorHandle}` : shortAddress(song.creator);
@@ -225,183 +185,83 @@ export async function extractSnippet(
         ? song.tags
         : [];
 
-    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-snippet-'));
+    // 1. Render 1200x630 OG card PNG + optimized JPEG via pure-MIT @napi-rs/canvas worker thread
+    let cardPng: Buffer | null = null;
+    let jpgBytes: Buffer | null = null;
     try {
-      const inputAudio = join(dir, 'master.audio');
-      const outputMp3 = join(dir, 'snippet.mp3');
-      const cardPngPath = join(dir, 'card.png');
-      const cardJpgPath = join(dir, 'card.jpg');
-      const coverJpgPath = join(dir, 'cover.jpg');
-      const outputMp4 = join(dir, 'snippet.mp4');
-
-      await writeFile(inputAudio, audioBuffer);
-
-      // 1. Render studio-grade 1200x630 OG card PNG -> optimized JPEG (< 200 KB) + 300x300 ID3 cover art
-      let jpgBytes: Buffer | null = null;
-      let cardPngReady = false;
-      try {
-        const cardPng = await renderSnippetCardPng({
-          title: song.title,
-          creator: creatorLabel,
-          cover: song.image,
-          peaks: highlight.peaks,
-          durationSec: bounds.duration,
-          url: songUrl,
-          tags,
-        });
-        await writeFile(cardPngPath, cardPng);
-        cardPngReady = true;
-        await runFfmpeg(
-          ['-i', cardPngPath, '-frames:v', '1', '-q:v', '3', '-y', cardJpgPath],
-          { timeoutMs: 45_000 },
-        );
-        jpgBytes = await readFile(cardJpgPath);
-      } catch (err) {
-        console.warn(`[snippet] OG card render skipped for ${song.id}:`, err);
-      }
-
-      const ownedCoverUrl = resolveOwnedUrl(song.image);
-      let coverReady = ownedCoverUrl
-        ? await renderCoverThumb(['-rw_timeout', '15000000', '-i', ownedCoverUrl], coverJpgPath)
-        : false;
-      if (!coverReady && cardPngReady) {
-        coverReady = await renderCoverThumb(['-i', cardPngPath], coverJpgPath);
-      }
-
-      // 2. Slice exact smart window with clean fade-in / fade-out + ID3v2.3 metadata & embedded cover art
-      const filters: string[] = [];
-      if (bounds.start > 0.2 && bounds.duration > 1.0) {
-        filters.push('afade=t=in:st=0:d=0.15');
-      }
-      if (bounds.end < totalSec - 0.2 && bounds.duration > 1.5) {
-        const fadeOutDur = Math.min(0.6, bounds.duration * 0.2);
-        const fadeOutStart = Math.max(0, bounds.duration - fadeOutDur).toFixed(3);
-        filters.push(`afade=t=out:st=${fadeOutStart}:d=${fadeOutDur.toFixed(3)}:curve=exp`);
-      }
-
-      const mp3Args = [
-        '-ss',
-        String(bounds.start),
-        '-t',
-        exactDur,
-        '-i',
-        inputAudio,
-        ...(coverReady ? ['-i', coverJpgPath] : []),
-        '-map',
-        '0:a:0',
-        ...(coverReady ? ['-map', '1:v:0'] : []),
-        ...(filters.length ? ['-af', filters.join(',')] : []),
-        '-c:a',
-        'libmp3lame',
-        '-b:a',
-        '192k',
-        '-ar',
-        '44100',
-        '-ac',
-        '2',
-        ...(coverReady
-          ? [
-              '-c:v',
-              'copy',
-              '-disposition:v:0',
-              'attached_pic',
-              '-metadata:s:v',
-              'title=Album cover',
-              '-metadata:s:v',
-              'comment=Cover (front)',
-            ]
-          : ['-vn']),
-        '-id3v2_version',
-        '3',
-        '-metadata',
-        `title=${song.title || 'Untitled'}`,
-        '-metadata',
-        `artist=${creatorLabel}`,
-        '-metadata',
-        'album=RAWCHUNKS',
-        '-t',
-        exactDur,
-        '-y',
-        outputMp3,
-      ];
-      await runFfmpeg(mp3Args, { timeoutMs: 45_000 });
-      const mp3Bytes = await readFile(outputMp3);
-
-      // 3. Encode universal 1280x720 H.264 Main@L3.1 yuv420p 24fps + AAC MP4 for Discord inline playback.
-      //    Streams any attached song.video directly from R2 over HTTPS (no file-size cap, no RAM buffering);
-      //    when no song.video exists yet, encodes from RGB card.png (and re-extracts automatically if a video is attached later).
-      let mp4Bytes: Buffer | null = null;
-      const ownedVideoUrl = resolveOwnedUrl(song.video);
-      try {
-        if (ownedVideoUrl) {
-          await runFfmpeg(
-            buildMp4Args(
-              ['-rw_timeout', '30000000', '-ss', String(bounds.start), '-t', exactDur, '-i', ownedVideoUrl],
-              ['-preset', 'fast', '-crf', '24', '-maxrate', '900k', '-bufsize', '1800k'],
-              outputMp3,
-              exactDur,
-              outputMp4,
-            ),
-            { timeoutMs: 90_000 },
-          );
-          mp4Bytes = await readFile(outputMp4);
-        } else if (cardPngReady) {
-          await runFfmpeg(
-            buildMp4Args(
-              ['-loop', '1', '-framerate', '24', '-i', cardPngPath],
-              ['-tune', 'stillimage', '-preset', 'fast', '-crf', '26'],
-              outputMp3,
-              exactDur,
-              outputMp4,
-            ),
-            { timeoutMs: 45_000 },
-          );
-          mp4Bytes = await readFile(outputMp4);
-        }
-      } catch (err) {
-        console.warn(`[snippet] MP4 encode skipped for ${song.id}:`, err);
-      }
-
-      // 4. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
-      const prefix = `snippets/${song.id}/${source}`;
-      const [mp3Url, mp4Url, jpgUrl] = await Promise.all([
-        uploadToR2('versions', `${prefix}.mp3`, mp3Bytes, 'audio/mpeg', IMMUTABLE_CACHE),
-        mp4Bytes
-          ? uploadToR2('versions', `${prefix}.mp4`, mp4Bytes, 'video/mp4', IMMUTABLE_CACHE).catch(() => undefined)
-          : Promise.resolve(undefined),
-        jpgBytes
-          ? uploadToR2('versions', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
-          : Promise.resolve(undefined),
-      ]);
-
-      const snippet: Snippet = {
-        url: mp3Url,
-        ...(mp4Url ? { video: mp4Url } : {}),
-        ...(jpgUrl ? { image: jpgUrl } : {}),
-        start: bounds.start,
-        end: bounds.end,
-        duration: bounds.duration,
+      const rendered = await renderSnippetCard({
+        title: song.title,
+        creator: creatorLabel,
+        cover: song.image,
         peaks: highlight.peaks,
-        source,
-      };
-
-      await updateSongSnippet(song.id, snippet);
-
-      if (song.snippet && song.snippet.source !== source) {
-        const oldAssets = [song.snippet.url, song.snippet.video, song.snippet.image].filter(
-          (u): u is string => typeof u === 'string' && u.length > 0,
-        );
-        void Promise.allSettled(
-          oldAssets.map((assetUrl) => {
-            const parsed = parseR2Url(assetUrl);
-            return parsed ? deleteFromR2(parsed.bucket, parsed.key) : Promise.resolve(false);
-          }),
-        );
-      }
-
-      return snippet;
-    } finally {
-      await rm(dir, { recursive: true, force: true }).catch(() => {});
+        durationSec: bounds.duration,
+        url: songUrl,
+        tags,
+      });
+      cardPng = rendered.png;
+      jpgBytes = rendered.jpg;
+    } catch (err) {
+      console.warn(`[snippet] OG card render skipped for ${song.id}:`, err);
     }
+
+    // 2. Render 300x300 embedded cover art JPEG via @napi-rs/canvas (zero FFmpeg)
+    const ownedCoverUrl = resolveOwnedUrl(song.image);
+    let coverThumb: Buffer | null = null;
+    if (ownedCoverUrl) {
+      const coverSrc = await fetchOwnedCoverBytes(ownedCoverUrl);
+      if (coverSrc) coverThumb = await renderCoverThumbJpeg(coverSrc);
+    }
+    if (!coverThumb && cardPng) {
+      coverThumb = await renderCoverThumbJpeg(cardPng);
+    }
+
+    // 3. Slice highlight window with clean fade-in/fade-out and encode universal 192 kbps MP3 + ID3v2.3 metadata
+    const pcm = await decodePcm(audioBuffer);
+    const sliced = sliceAndFadePcm(pcm, bounds.start, bounds.duration, totalSec);
+    const audioBytes = await encodeMp3FromPcm(sliced, {
+      sampleRate: 44100,
+      kbps: 192,
+      id3: {
+        title: song.title || 'Untitled',
+        artist: creatorLabel,
+        album: 'RAWCHUNKS',
+        ...(coverThumb ? { coverJpeg: coverThumb } : {}),
+      },
+    });
+
+    // 4. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
+    const prefix = `snippets/${song.id}/${source}`;
+    const [audioUrl, jpgUrl] = await Promise.all([
+      uploadToR2('versions', `${prefix}.mp3`, audioBytes, 'audio/mpeg', IMMUTABLE_CACHE),
+      jpgBytes
+        ? uploadToR2('versions', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
+
+    const snippet: Snippet = {
+      url: audioUrl,
+      ...(jpgUrl ? { image: jpgUrl } : {}),
+      start: bounds.start,
+      end: bounds.end,
+      duration: bounds.duration,
+      peaks: highlight.peaks,
+      source,
+    };
+
+    await updateSongSnippet(song.id, snippet);
+
+    if (song.snippet && song.snippet.source !== source) {
+      const oldAssets = [song.snippet.url, song.snippet.video, song.snippet.image].filter(
+        (u): u is string => typeof u === 'string' && u.length > 0,
+      );
+      void Promise.allSettled(
+        oldAssets.map((assetUrl) => {
+          const parsed = parseR2Url(assetUrl);
+          return parsed ? deleteFromR2(parsed.bucket, parsed.key) : Promise.resolve(false);
+        }),
+      );
+    }
+
+    return snippet;
   });
 }
