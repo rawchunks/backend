@@ -3,21 +3,31 @@ import { client } from '../generation/client.js';
 import { PRICING } from '../broker/pricing.js';
 import { THRESHOLDS } from '../checks/parse.js';
 import { isChecksConfigured } from '../checks/provider.js';
+import { VOICE_POLICY } from '../voice/stt.js';
 import {
   COMPLETE_PRESETS,
+  DEFAULT_DURATION_SEC,
   DEMUCS_STEMS,
   DURATION_PRESETS,
   EDIT_PRESETS,
+  EXTEND_DELTAS,
   GENRE_CATEGORIES,
+  MAX_GENRE_TAGS,
+  MAX_MOOD_TAGS,
+  MAX_PRODUCTION_TAGS,
+  MAX_VOCAL_TAGS,
+  MAX_VOICE_NAME,
   MOOD_CATEGORIES,
   MOOD_TAGS,
   PRODUCTION_CATEGORIES,
   PROMPT_TAGS,
+  QUALITY_TIERS,
   REMIX_MODES,
   REMIX_PRESETS,
   ROOT_NOTES,
   SCALE_MODES,
   SCULPT_MODES,
+  SEPARATOR_MODES,
   STYLE_CATEGORIES,
   STYLE_TAGS,
   TEMPO_PRESETS,
@@ -25,6 +35,10 @@ import {
   TRACK_OPTIONS,
   VOCAL_CATEGORIES,
   VOCAL_TAGS,
+  VOICE_FRY_REPAIR,
+  VOICE_SPACE_PRESETS,
+  VOICE_VIBRATO_DEPTH,
+  VOICE_VIBRATO_RATE,
 } from './catalog.js';
 
 const modes = {
@@ -93,6 +107,9 @@ export function musicOptions(source: Record<string, any>) {
     .map((id) => modes[id]);
   const fastCredits = creditsOf(PRICING.generationFast.amountWei);
   const masterCredits = creditsOf(PRICING.generationMaster.amountWei);
+  const editCredits = creditsOf(PRICING.edit.amountWei);
+  const extractCredits = creditsOf(PRICING.isolate6Stem.amountWei);
+  const voiceTrainCredits = creditsOf(PRICING.voiceTrain.amountWei);
 
   return {
     generation: {
@@ -101,13 +118,20 @@ export function musicOptions(source: Record<string, any>) {
         .filter((mode) => generation.some((id) => id === mode.id))
         .map((mode) =>
           mode.id === 'turbo'
-            ? { id: mode.id, label: `FAST (${fastCredits} CR)`, description: 'Rapid synthesis for fast sketching and iteration.' }
-            : { id: mode.id, label: `MASTER (${masterCredits} CR)`, description: 'Full-fidelity studio synthesis.' },
+            ? { id: mode.id, label: 'FAST', credits: fastCredits, description: 'Rapid synthesis for sketching and iteration.' }
+            : { id: mode.id, label: 'MASTER', credits: masterCredits, description: 'Full-fidelity studio synthesis.' },
         ),
       languages: source.languages
         .filter((id: string) => id !== 'unknown')
         .map((id: string) => ({ id, label: languages.of(id) })),
-      duration: { min: 5, max: 300 },
+      duration: { min: 5, max: 300, default: DEFAULT_DURATION_SEC },
+      limits: {
+        genres: MAX_GENRE_TAGS,
+        production: MAX_PRODUCTION_TAGS,
+        mood: MAX_MOOD_TAGS,
+        vocal: MAX_VOCAL_TAGS,
+        voiceNameMax: MAX_VOICE_NAME,
+      },
       genres: GENRE_CATEGORIES,
       production: PRODUCTION_CATEGORIES,
       moods: MOOD_CATEGORIES,
@@ -125,14 +149,29 @@ export function musicOptions(source: Record<string, any>) {
         bpm: number('Tempo', 30, 300, { step: 1 }),
         timeSignature: { label: 'Meter', type: 'select', options: TIME_SIGNATURES },
         keyScale: { label: 'Key', type: 'select', options: source.keys.map((id: string) => ({ id, label: id })) },
-        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05 }),
+        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05, default: 0.7 }),
+        voicePitch: number('Pitch', -12, 12, { step: 1, default: 0, auto: true }),
+        voiceHarmony: { label: 'Harmony', type: 'boolean', default: true },
       },
     },
     editing: {
       modes: orderedEditModes,
       tasks: Object.values(tasks)
         .filter((task) => task.id === 'extract' || taskModes[task.id].length)
-        .map((task) => ({ ...task, modes: taskModes[task.id] })),
+        .map((task) => ({
+          ...task,
+          credits: task.id === 'extract' ? extractCredits : editCredits,
+          modes: taskModes[task.id],
+        })),
+      tiers: {
+        fast: { model: 'turbo', steps: 8, credits: 2 },
+        balanced: { model: 'base', steps: 40, credits: 3 },
+        master: { model: 'sft', steps: 50, credits: 4 },
+      },
+      qualityTiers: QUALITY_TIERS,
+      separatorModes: SEPARATOR_MODES,
+      takes: { min: 1, max: 2, default: 1 },
+      extendDeltas: [...EXTEND_DELTAS],
       editModes: [
         { id: 'conservative', label: 'Conservative' },
         { id: 'balanced', label: 'Balanced' },
@@ -169,12 +208,15 @@ export function musicOptions(source: Record<string, any>) {
           type: 'select',
           tasks: ['edit', 'extend', 'remix', 'lego'],
           options: [
+            { id: 'instant', label: 'Instant' },
             { id: 'trained', label: 'Trained' },
-            { id: 'reference', label: 'Reference' },
           ],
         },
-        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05, tasks: ['edit', 'extend', 'remix', 'lego'] }),
-        refAudioUrl: { label: 'Reference audio', type: 'text', tasks: ['edit', 'extend', 'remix'] },
+        voiceCoverStrength: number('Voice resemblance', 0, 1, { step: 0.05, default: 0.7, tasks: ['edit', 'extend', 'remix', 'lego'] }),
+        voiceBlend: number('Blend', 0, 1, { step: 0.05, default: 1, tasks: ['remix'] }),
+        voicePitch: number('Pitch', -12, 12, { step: 1, default: 0, auto: true, tasks: ['edit', 'extend', 'remix', 'lego'] }),
+        voiceHarmony: { label: 'Harmony', type: 'boolean', default: true, tasks: ['edit', 'extend', 'remix', 'lego'] },
+        voiceSpace: { label: 'Space', type: 'select', default: 'off', tasks: ['remix'], options: VOICE_SPACE_PRESETS },
         trackName: {
           label: 'Instrument',
           type: 'select',
@@ -202,13 +244,52 @@ export function musicOptions(source: Record<string, any>) {
       ],
       thresholds: { ...THRESHOLDS },
     },
+    voices: {
+      minActiveSec: VOICE_POLICY.minActiveSec,
+      maxAttempts: VOICE_POLICY.maxAttempts,
+      challengeTtlSec: VOICE_POLICY.challengeTtlSec,
+      policyVersion: VOICE_POLICY.policyVersion,
+      modes: [
+        { id: 'instant', label: 'INSTANT', credits: 0, description: 'Ready immediately from a 10–30s vocal clip.' },
+        { id: 'trained', label: 'TRAINED', credits: voiceTrainCredits, description: 'Full voice profile trained for phrasing, range, and dynamics.' },
+      ],
+      instant: {
+        credits: 0,
+        minSec: 10,
+        maxSec: 30,
+        maxBytesMb: 25,
+      },
+      train: {
+        credits: voiceTrainCredits,
+        minSec: 60,
+        recommendedSec: 300,
+        maxSec: 900,
+        maxClips: 10,
+        maxBytesMb: 50,
+      },
+      parameters: {
+        resemblance: number('Resemblance', 0, 1, { step: 0.05, default: 0.7 }),
+        pitch: number('Pitch', -12, 12, { step: 1, default: 0, auto: true }),
+        harmony: { label: 'Harmony', type: 'boolean', default: true },
+        blend: number('Blend', 0, 1, { step: 0.05, default: 1 }),
+        spacePresets: VOICE_SPACE_PRESETS,
+        vibratoRate: { ...VOICE_VIBRATO_RATE },
+        vibratoDepth: { ...VOICE_VIBRATO_DEPTH },
+        fryRepair: { ...VOICE_FRY_REPAIR },
+      },
+    },
+    samples: {
+      minScanSec: 1.5,
+      tileTargetSec: 12,
+      thresholds: { ...THRESHOLDS },
+    },
   };
 }
 
 export const optionsRouter: FastifyPluginAsync = async (app) => {
   app.get('/options', async (request, reply) => {
     try {
-      reply.header('Cache-Control', 'no-store');
+      reply.header('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
       return musicOptions(await client.options());
     } catch (error) {
       request.log.error(error);

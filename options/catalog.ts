@@ -1,15 +1,15 @@
 export interface Tag {
-  id: string;
-  label: string;
-  desc: string;
+  readonly id: string;
+  readonly label: string;
+  readonly desc: string;
 }
 
 export interface Category {
-  id: string;
-  label: string;
-  desc: string;
-  max?: number;
-  tags: Tag[];
+  readonly id: string;
+  readonly label: string;
+  readonly desc: string;
+  readonly max?: number;
+  readonly tags: readonly Tag[];
 }
 
 export const TRACK_OPTIONS = [
@@ -29,7 +29,34 @@ export const TRACK_OPTIONS = [
 
 export const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
 
+export const ISOLATE_STEMS = new Set([
+  'all',
+  'vocals',
+  'lead',
+  'backing',
+  'drums',
+  'bass',
+  'guitar',
+  'piano',
+  'other',
+  'instrumental',
+  'kick',
+  'snare',
+  'toms',
+  'hihat',
+  'cymbals',
+  'room_residual',
+  'dry',
+  'reverb',
+  'clean',
+  'bleed',
+]);
+
 export const SEPARATED_STEMS = ['vocals', 'drums', 'bass', 'other'] as const;
+export const SEPARATED_6_STEMS = ['vocals', 'drums', 'bass', 'guitar', 'piano', 'other'] as const;
+export const DRUM_KIT_STEMS = ['kick', 'snare', 'toms', 'hihat', 'cymbals', 'room_residual'] as const;
+export const DEREVERB_STEMS = ['dry', 'reverb'] as const;
+export const DEBLEED_STEMS = ['clean', 'bleed'] as const;
 
 export const STATIC_GENRE_COVERS: Record<string, string> = {
   'acid-techno': '/genres/acid-techno.jpeg',
@@ -55,9 +82,65 @@ export const EDIT_PRESETS = [
 ];
 
 export const REMIX_MODES = [
-  { id: 'style', label: 'Style Transfer', desc: 'Rebuilds arrangement in a new genre from the song skeleton' },
-  { id: 'preserve', label: 'Preserve Voice', desc: 'Keeps original vocal timbre & texture while remixing instruments' },
+  { id: 'style', label: 'Style', desc: 'Rebuilds arrangement in a new genre from the song skeleton' },
+  { id: 'preserve', label: 'Preserve', desc: 'Keeps original vocal timbre & texture while remixing instruments' },
+  { id: 'voice', label: 'Voice', desc: 'Swaps lead vocals with a chosen voice while remixing' },
 ] as const;
+
+export const QUALITY_TIERS = [
+  { id: 'fast', label: 'Fast', desc: 'Rapid iteration pass' },
+  { id: 'balanced', label: 'Balanced', desc: 'Balanced expressive fidelity' },
+  { id: 'master', label: 'Master', desc: 'Maximum detail lossless output' },
+] as const;
+
+export const SEPARATOR_MODES = [
+  { id: 'pro-vocals', label: 'Pro Vocals', desc: 'Clean lead, backing harmony, and instrumental split' },
+  { id: 'hybrid', label: 'Full Band', desc: 'Studio vocals plus isolated drums, bass, and instruments' },
+  { id: 'standard', label: 'Standard', desc: 'Fast 4-track split into vocals, drums, bass, and instruments' },
+  { id: '6stem', label: '6-Stem', desc: 'Mixture-consistent vocals, drums, bass, guitar, piano, and other split' },
+  { id: 'drum_kit', label: 'Drum Kit', desc: '5-piece kit split (kick, snare, toms, hi-hat, cymbals) with onset map' },
+  { id: 'dereverb', label: 'De-Reverb', desc: 'Dry foreground and spatial reverb residual unmixing' },
+  { id: 'debleed', label: 'De-Bleed', desc: 'Clean foreground and background bleed separation' },
+] as const;
+
+export const EXTEND_DELTAS = [15, 30, 45, 60, 120] as const;
+
+export const VOICE_SPACE_PRESETS = [
+  { id: 'off', label: 'OFF' },
+  { id: 'front', label: 'FRONT' },
+  { id: 'wide', label: 'WIDE' },
+  { id: 'close', label: 'CLOSE' },
+] as const;
+
+export const VOICE_VIBRATO_RATE = {
+  label: 'Vibrato Rate',
+  type: 'number',
+  min: 0,
+  max: 12,
+  step: 0.5,
+  default: 0,
+} as const;
+
+export const VOICE_VIBRATO_DEPTH = {
+  label: 'Vibrato Depth',
+  type: 'number',
+  min: 0,
+  max: 150,
+  step: 5,
+  default: 0,
+} as const;
+
+export const VOICE_FRY_REPAIR = {
+  label: 'Fry Repair',
+  type: 'number',
+  min: 0,
+  max: 1,
+  step: 0.05,
+  default: 0,
+} as const;
+
+export const DEFAULT_DURATION_SEC = 120;
+export const MAX_VOICE_NAME = 80;
 
 export const REMIX_PRESETS = [
   { id: '0.85', value: 0.85, strength: 0.85, label: 'Subtle (85%)', shortLabel: 'Subtle', desc: 'Preserves melody, rhythm & structure closely' },
@@ -79,7 +162,7 @@ export const MAX_PRODUCTION_TAGS = 4;
 export const MAX_MOOD_TAGS = 3;
 export const MAX_VOCAL_TAGS = 4;
 
-export const GENRE_CATEGORIES: Category[] = [
+export const GENRE_CATEGORIES = [
   {
     id: 'pop',
     label: 'Pop',
@@ -213,9 +296,9 @@ export const GENRE_CATEGORIES: Category[] = [
       { id: 'Reggae', label: 'Reggae', desc: 'Laid-back offbeat guitar skank, deep melodic bassline, and one-drop drums' },
     ],
   },
-];
+] as const satisfies readonly Category[];
 
-export const PRODUCTION_CATEGORIES: Category[] = [
+export const PRODUCTION_CATEGORIES = [
   {
     id: 'timbre',
     label: 'Timbre',
@@ -284,9 +367,9 @@ export const PRODUCTION_CATEGORIES: Category[] = [
       { id: 'Retro 80s Synths', label: 'Retro 80s Synths', desc: 'Nostalgic analog oscillators, chorus bass, and neon synth tone' },
     ],
   },
-];
+] as const satisfies readonly Category[];
 
-export const MOOD_CATEGORIES: Category[] = [
+export const MOOD_CATEGORIES = [
   {
     id: 'upbeat',
     label: 'Uplifting',
@@ -401,9 +484,9 @@ export const MOOD_CATEGORIES: Category[] = [
       { id: 'Romantic', label: 'Romantic', desc: 'Lush, passionate harmonies and sweeping melodic warmth' },
     ],
   },
-];
+] as const satisfies readonly Category[];
 
-export const VOCAL_CATEGORIES: Category[] = [
+export const VOCAL_CATEGORIES = [
   {
     id: 'voice',
     label: 'Type',
@@ -484,15 +567,76 @@ export const VOCAL_CATEGORIES: Category[] = [
       { id: 'Ad-Lib', label: 'Ad-Lib', desc: 'Improvised vocal runs, shouts, and background embellishments' },
     ],
   },
-];
+] as const satisfies readonly Category[];
 
-export const STYLE_CATEGORIES: Category[] = [...GENRE_CATEGORIES, ...PRODUCTION_CATEGORIES];
+export const ADVANCED_INSTRUMENTAL_TAGS = {
+  rhythm: [
+    '808 Bass',
+    '808 Drums',
+    '808 Sub-Bass',
+    'Punchy 808 Kick',
+    'Crisp Hi-Hats',
+    'Hi-Hat Rolls',
+    'Acoustic Drum Kit',
+    'Brushed Drums',
+    'Drum Machine',
+    'Four-on-the-Floor',
+    'Amen Breaks',
+    'Slap Bass',
+  ],
+  keys: [
+    'Piano',
+    'Concert Grand Piano',
+    'Honky-Tonk Piano',
+    'Rhodes Piano',
+    'Wurlitzer Electric Piano',
+    'Hammond B3 Organ',
+    'Synth Pad',
+    'Synth Lead',
+    'Supersaw Synth Lead',
+    'Arpeggiated Synth',
+    'Pluck Synth',
+    'Analog Polysynth Pad',
+  ],
+  strings: [
+    'Acoustic Guitar',
+    'Nylon Guitar',
+    'Clean Jazz Guitar',
+    'Electric Guitar',
+    'Jangly Guitars',
+    'Distorted Electric Guitars',
+    'Fingerpicking',
+    'Palm Muting',
+    'Cinematic String Section',
+    'Violin',
+    'Cello',
+    'French Horn Fanfare',
+  ],
+} as const;
 
-export const GENRE_TAGS = GENRE_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
-export const PRODUCTION_TAGS = PRODUCTION_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
-export const STYLE_TAGS = [...GENRE_TAGS, ...PRODUCTION_TAGS];
-export const MOOD_TAGS = MOOD_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
-export const VOCAL_TAGS = VOCAL_CATEGORIES.flatMap(category => category.tags.map(tag => tag.id));
+export type Pillar = (typeof GENRE_CATEGORIES)[number]['id'];
+export type GenreTag = (typeof GENRE_CATEGORIES)[number]['tags'][number]['id'];
+export type ProductionTag = (typeof PRODUCTION_CATEGORIES)[number]['tags'][number]['id'];
+export type MoodTag = (typeof MOOD_CATEGORIES)[number]['tags'][number]['id'];
+export type VocalTag = (typeof VOCAL_CATEGORIES)[number]['tags'][number]['id'];
+export type InstrumentCue =
+  (typeof ADVANCED_INSTRUMENTAL_TAGS)[keyof typeof ADVANCED_INSTRUMENTAL_TAGS][number];
+
+export const STYLE_CATEGORIES: readonly Category[] = [...GENRE_CATEGORIES, ...PRODUCTION_CATEGORIES];
+
+export const GENRE_TAGS: readonly GenreTag[] = GENRE_CATEGORIES.flatMap(category =>
+  category.tags.map(tag => tag.id),
+);
+export const PRODUCTION_TAGS: readonly ProductionTag[] = PRODUCTION_CATEGORIES.flatMap(category =>
+  category.tags.map(tag => tag.id),
+);
+export const STYLE_TAGS: readonly (GenreTag | ProductionTag)[] = [...GENRE_TAGS, ...PRODUCTION_TAGS];
+export const MOOD_TAGS: readonly MoodTag[] = MOOD_CATEGORIES.flatMap(category =>
+  category.tags.map(tag => tag.id),
+);
+export const VOCAL_TAGS: readonly VocalTag[] = VOCAL_CATEGORIES.flatMap(category =>
+  category.tags.map(tag => tag.id),
+);
 export const PROMPT_TAGS = STYLE_TAGS;
 
 export const ROOT_NOTES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
@@ -508,6 +652,8 @@ export const TIME_SIGNATURES = [
   { id: '6', label: '6/8', desc: 'Compound duple — swaying 6 eighth-note pulse' },
   { id: '2', label: '2/4', desc: 'Cut march meter — 2 driving beats per bar' },
 ] as const;
+
+export type Meter = (typeof TIME_SIGNATURES)[number]['id'];
 
 export const TEMPO_PRESETS = [
   { val: 80, label: '80 BPM', desc: 'Downtempo, ballad & lo-fi groove' },
