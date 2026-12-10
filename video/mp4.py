@@ -1993,3 +1993,716 @@ def decode_audio_file(
         return Audio(waveform=wf, sampling_rate=int(sample_rate))
     except Exception:
         return type("Audio", (), {"waveform": wf, "sampling_rate": int(sample_rate)})()
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python ISO-BMFF `+faststart` MP4 Writer (`ftyp` + `moov` + `mdat`)
+# ---------------------------------------------------------------------------
+
+
+def _box(btype: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), btype) + payload
+
+
+def _full_box(btype: bytes, version: int, flags: int, payload: bytes) -> bytes:
+    header = struct.pack(">B3s", version & 0xFF, struct.pack(">I", flags & 0xFFFFFF)[1:])
+    return _box(btype, header + payload)
+
+
+def _esds_descriptor(tag: int, body: bytes) -> bytes:
+    n = len(body)
+    return bytes(
+        [
+            tag,
+            0x80 | ((n >> 21) & 0x7F),
+            0x80 | ((n >> 14) & 0x7F),
+            0x80 | ((n >> 7) & 0x7F),
+            n & 0x7F,
+        ]
+    ) + body
+
+
+def _build_avcc_box(sps: bytes, pps: bytes) -> bytes:
+    if len(sps) < 4:
+        raise ValueError("Invalid H.264 SPS (too short)")
+    body = bytearray(
+        [
+            1,          # configurationVersion
+            sps[1],     # AVCProfileIndication
+            sps[2],     # profile_compatibility
+            sps[3],     # AVCLevelIndication
+            0xFF,       # reserved(6)=111111 + lengthSizeMinusOne=3 (4-byte NAL lengths)
+            0xE1,       # reserved(3)=111 + numOfSequenceParameterSets=1
+        ]
+    )
+    body.extend(struct.pack(">H", len(sps)))
+    body.extend(sps)
+    body.append(1)  # numOfPictureParameterSets=1
+    body.extend(struct.pack(">H", len(pps)))
+    body.extend(pps)
+    if sps[1] in (100, 110, 122, 144):
+        body.extend(bytes([0xFD, 0xF8, 0xF8, 0x00]))
+    return _box(b"avcC", bytes(body))
+
+
+def _build_colr_box(*, full_range: bool = False) -> bytes:
+    return _box(b"colr", b"nclx" + struct.pack(">HHHB", 1, 1, 1, 0x80 if full_range else 0x00))
+
+
+def _build_mp4a_mp3_stsd_entry(
+    *,
+    channels: int,
+    sample_rate: int,
+    avg_bitrate: int,
+    mpeg_version: int = 3,
+) -> bytes:
+    """Build `mp4a` AudioSampleEntry with ISO-14496-14 `esds` `objectTypeIndication = 0x6B` (MPEG-1 MP3) or `0x69` (MPEG-2 MP3)."""
+    oti = 0x6B if mpeg_version == 3 else 0x69
+    dcd_body = (
+        bytes([oti, 0x15, 0x00, 0x18, 0x00])
+        + struct.pack(">II", max(avg_bitrate, 32000), max(avg_bitrate, 32000))
+    )
+    dcd = _esds_descriptor(0x04, dcd_body)
+    slc = _esds_descriptor(0x06, b"\x02")
+    esd = _esds_descriptor(0x03, struct.pack(">HB", 0, 0) + dcd + slc)
+    esds = _full_box(b"esds", 0, 0, esd)
+
+    entry = (
+        b"\x00" * 6
+        + struct.pack(">H", 1)  # data_reference_index
+        + b"\x00" * 8
+        + struct.pack(">HHHH", channels, 16, 0, 0)
+        + struct.pack(">I", (sample_rate & 0xFFFF) << 16)
+        + esds
+    )
+    return _box(b"mp4a", entry)
+
+
+def _build_pcm_stsd_entry(*, channels: int, sample_rate: int) -> bytes:
+    entry = (
+        b"\x00" * 6
+        + struct.pack(">H", 1)
+        + b"\x00" * 8
+        + struct.pack(">HHHH", channels, 16, 0, 0)
+        + struct.pack(">I", (sample_rate & 0xFFFF) << 16)
+    )
+    return _box(b"sowt", entry)
+
+
+def _encode_stts(durations: list[int]) -> bytes:
+    runs: list[tuple[int, int]] = []
+    for d in durations:
+        if runs and runs[-1][1] == d:
+            runs[-1] = (runs[-1][0] + 1, d)
+        else:
+            runs.append((1, d))
+    body = bytearray(struct.pack(">I", len(runs)))
+    for cnt, delta in runs:
+        body.extend(struct.pack(">II", cnt, delta))
+    return _full_box(b"stts", 0, 0, bytes(body))
+
+
+def _encode_stsc(chunk_sample_counts: list[int]) -> bytes:
+    entries: list[tuple[int, int]] = []
+    prev_spc = -1
+    for idx, spc in enumerate(chunk_sample_counts, start=1):
+        if spc != prev_spc:
+            entries.append((idx, spc))
+            prev_spc = spc
+    body = bytearray(struct.pack(">I", len(entries)))
+    for first_chunk, spc in entries:
+        body.extend(struct.pack(">III", first_chunk, spc, 1))
+    return _full_box(b"stsc", 0, 0, bytes(body))
+
+
+def _encode_stsz(sizes: list[int]) -> bytes:
+    body = bytearray(struct.pack(">II", 0, len(sizes)))
+    for sz in sizes:
+        body.extend(struct.pack(">I", sz))
+    return _full_box(b"stsz", 0, 0, bytes(body))
+
+
+def _encode_stco_or_co64(offsets: list[int], *, use_64: bool) -> bytes:
+    if use_64:
+        body = bytearray(struct.pack(">I", len(offsets)))
+        for off in offsets:
+            body.extend(struct.pack(">Q", off))
+        return _full_box(b"co64", 0, 0, bytes(body))
+    body = bytearray(struct.pack(">I", len(offsets)))
+    for off in offsets:
+        body.extend(struct.pack(">I", off))
+    return _full_box(b"stco", 0, 0, bytes(body))
+
+
+def _encode_stss(sync_indices_1based: list[int]) -> bytes:
+    body = bytearray(struct.pack(">I", len(sync_indices_1based)))
+    for idx in sync_indices_1based:
+        body.extend(struct.pack(">I", idx))
+    return _full_box(b"stss", 0, 0, bytes(body))
+
+
+def _build_mvhd(movie_timescale: int, movie_duration: int, next_track_id: int) -> bytes:
+    matrix = struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+    if movie_duration > 0xFFFFFFFF:
+        body = (
+            struct.pack(">QQIQ", 0, 0, movie_timescale, movie_duration)
+            + struct.pack(">IH", 0x00010000, 0x0100)
+            + b"\x00" * 10
+            + matrix
+            + b"\x00" * 24
+            + struct.pack(">I", next_track_id)
+        )
+        return _full_box(b"mvhd", 1, 0, body)
+    body = (
+        struct.pack(">IIII", 0, 0, movie_timescale, movie_duration)
+        + struct.pack(">IH", 0x00010000, 0x0100)
+        + b"\x00" * 10
+        + matrix
+        + b"\x00" * 24
+        + struct.pack(">I", next_track_id)
+    )
+    return _full_box(b"mvhd", 0, 0, body)
+
+
+def _build_tkhd(track_id: int, duration_movie: int, width: int, height: int, *, is_audio: bool) -> bytes:
+    matrix = struct.pack(">9I", 0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+    volume = 0x0100 if is_audio else 0
+    alt_group = 1 if is_audio else 0
+    if duration_movie > 0xFFFFFFFF:
+        body = (
+            struct.pack(">QQIIQ", 0, 0, track_id, 0, duration_movie)
+            + b"\x00" * 8
+            + struct.pack(">HHHH", 0, alt_group, volume, 0)
+            + matrix
+            + struct.pack(">II", (width & 0xFFFF) << 16, (height & 0xFFFF) << 16)
+        )
+        return _full_box(b"tkhd", 1, 3, body)
+    body = (
+        struct.pack(">IIIII", 0, 0, track_id, 0, duration_movie)
+        + b"\x00" * 8
+        + struct.pack(">HHHH", 0, alt_group, volume, 0)
+        + matrix
+        + struct.pack(">II", (width & 0xFFFF) << 16, (height & 0xFFFF) << 16)
+    )
+    return _full_box(b"tkhd", 0, 3, body)
+
+
+def _build_mdhd(timescale: int, duration: int) -> bytes:
+    lang = 0x55C4  # 'und'
+    if duration > 0xFFFFFFFF:
+        return _full_box(b"mdhd", 1, 0, struct.pack(">QQIQHH", 0, 0, timescale, duration, lang, 0))
+    return _full_box(b"mdhd", 0, 0, struct.pack(">IIIIHH", 0, 0, timescale, duration, lang, 0))
+
+
+def _build_dinf() -> bytes:
+    url = _full_box(b"url ", 0, 1, b"")
+    dref = _full_box(b"dref", 0, 0, struct.pack(">I", 1) + url)
+    return _box(b"dinf", dref)
+
+
+def _build_video_trak(
+    *,
+    track_id: int,
+    width: int,
+    height: int,
+    timescale: int,
+    duration_media: int,
+    duration_movie: int,
+    sps: bytes,
+    pps: bytes,
+    full_range: bool,
+    sample_sizes: list[int],
+    sample_durations: list[int],
+    sync_samples_1based: list[int],
+    chunk_sample_counts: list[int],
+    chunk_offsets: list[int],
+    use_64: bool,
+) -> bytes:
+    avcc = _build_avcc_box(sps, pps)
+    colr = _build_colr_box(full_range=full_range)
+    pasp = _box(b"pasp", struct.pack(">II", 1, 1))
+    avc1_body = (
+        b"\x00" * 6
+        + struct.pack(">H", 1)
+        + b"\x00" * 16
+        + struct.pack(">HH", width, height)
+        + struct.pack(">II", 0x00480000, 0x00480000)
+        + struct.pack(">I", 0)
+        + struct.pack(">H", 1)
+        + b"\x00" * 32
+        + struct.pack(">Hh", 0x0018, -1)
+        + avcc
+        + colr
+        + pasp
+    )
+    stsd = _full_box(b"stsd", 0, 0, struct.pack(">I", 1) + _box(b"avc1", avc1_body))
+    stbl_parts = [
+        stsd,
+        _encode_stts(sample_durations),
+        _encode_stss(sync_samples_1based),
+        _encode_stsc(chunk_sample_counts),
+        _encode_stsz(sample_sizes),
+        _encode_stco_or_co64(chunk_offsets, use_64=use_64),
+    ]
+    minf = _box(
+        b"minf",
+        _full_box(b"vmhd", 0, 1, b"\x00" * 8) + _build_dinf() + _box(b"stbl", b"".join(stbl_parts)),
+    )
+    hdlr = _full_box(b"hdlr", 0, 0, struct.pack(">I4sIII", 0, b"vide", 0, 0, 0) + b"VideoHandler\x00")
+    mdia = _box(b"mdia", _build_mdhd(timescale, duration_media) + hdlr + minf)
+    return _box(b"trak", _build_tkhd(track_id, duration_movie, width, height, is_audio=False) + mdia)
+
+
+def _build_audio_trak(
+    *,
+    track_id: int,
+    timescale: int,
+    duration_media: int,
+    duration_movie: int,
+    raw_stsd_entry: bytes,
+    sample_sizes: list[int],
+    sample_durations: list[int],
+    chunk_sample_counts: list[int],
+    chunk_offsets: list[int],
+    use_64: bool,
+) -> bytes:
+    stsd = _full_box(b"stsd", 0, 0, struct.pack(">I", 1) + raw_stsd_entry)
+    stbl_parts = [
+        stsd,
+        _encode_stts(sample_durations),
+        _encode_stsc(chunk_sample_counts),
+        _encode_stsz(sample_sizes),
+        _encode_stco_or_co64(chunk_offsets, use_64=use_64),
+    ]
+    minf = _box(
+        b"minf",
+        _full_box(b"smhd", 0, 0, b"\x00" * 4) + _build_dinf() + _box(b"stbl", b"".join(stbl_parts)),
+    )
+    hdlr = _full_box(b"hdlr", 0, 0, struct.pack(">I4sIII", 0, b"soun", 0, 0, 0) + b"SoundHandler\x00")
+    mdia = _box(b"mdia", _build_mdhd(timescale, duration_media) + hdlr + minf)
+    return _box(b"trak", _build_tkhd(track_id, duration_movie, 0, 0, is_audio=True) + mdia)
+
+
+@dataclass
+class _PreparedAudioTrack:
+    timescale: int
+    raw_stsd_entry: bytes
+    samples: list[bytes]
+    durations: list[int]
+
+
+class Mp4Writer:
+    """Streaming Cisco OpenH264 H.264 + MIT `dsp` MP3-in-MP4 (`0x6B`) `+faststart` MP4 writer."""
+
+    def __init__(
+        self,
+        out_path: str | Path,
+        width: int,
+        height: int,
+        fps: float,
+        *,
+        qp: int = 19,
+        bitrate: int | None = None,
+        audio_wav_path: str | Path | None = None,
+        audio_mp3_bytes: bytes | None = None,
+        audio_waveform: Any | None = None,
+        audio_sample_rate: int | None = None,
+        copy_audio_from: str | Path | None = None,
+        audio_kbps: int = 192,
+        full_range: bool = False,
+        lib_path: str | Path | None = None,
+    ) -> None:
+        self.out_path = Path(out_path)
+        self.width = int(width)
+        self.height = int(height)
+        self.fps = float(fps)
+        self._qp = int(qp)
+        self._bitrate = bitrate
+        self._full_range = bool(full_range)
+        self._lib_path = lib_path
+        self._audio_kbps = int(audio_kbps)
+
+        frac = Fraction(self.fps).limit_denominator(1001)
+        self._v_timescale = max(1000, frac.numerator * 1000)
+        self._v_delta = max(1, frac.denominator * 1000)
+
+        self._audio_wav_path = Path(audio_wav_path) if audio_wav_path is not None else None
+        self._audio_mp3_bytes = audio_mp3_bytes
+        self._audio_waveform = audio_waveform
+        self._audio_sample_rate = audio_sample_rate
+        self._copy_audio_from = Path(copy_audio_from) if copy_audio_from is not None else None
+
+        self._encoder: OpenH264Encoder | None = None
+        self._sps: bytes | None = None
+        self._pps: bytes | None = None
+        self._v_sizes: list[int] = []
+        self._v_sync: list[int] = []
+        self._frame_count = 0
+        self._closed = False
+
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".vdat-", suffix=".tmp", dir=str(self.out_path.parent))
+        self._vdat_path = Path(tmp_name)
+        self._vdat_fh = os.fdopen(fd, "wb")
+
+    def _ensure_encoder(self) -> OpenH264Encoder:
+        if self._encoder is None:
+            self._encoder = OpenH264Encoder(
+                self.width,
+                self.height,
+                self.fps,
+                qp=self._qp,
+                bitrate=self._bitrate,
+                full_range=self._full_range,
+                lib_path=self._lib_path,
+            )
+        return self._encoder
+
+    def set_audio(
+        self,
+        *,
+        audio_wav_path: str | Path | None = None,
+        audio_mp3_bytes: bytes | None = None,
+        audio_waveform: Any | None = None,
+        audio_sample_rate: int | None = None,
+        copy_audio_from: str | Path | None = None,
+    ) -> None:
+        if audio_wav_path is not None:
+            self._audio_wav_path = Path(audio_wav_path)
+        if audio_mp3_bytes is not None:
+            self._audio_mp3_bytes = audio_mp3_bytes
+        if audio_waveform is not None:
+            self._audio_waveform = audio_waveform
+            self._audio_sample_rate = audio_sample_rate
+        if copy_audio_from is not None:
+            self._copy_audio_from = Path(copy_audio_from)
+
+    def write_h264_sample(
+        self,
+        nals: Sequence[bytes],
+        *,
+        is_idr: bool,
+        sps: bytes | None = None,
+        pps: bytes | None = None,
+    ) -> None:
+        if self._closed:
+            raise RuntimeError("Mp4Writer is already closed")
+        if sps:
+            self._sps = sps
+        if pps:
+            self._pps = pps
+        sample_buf = bytearray()
+        for nal in nals:
+            body = _strip_annexb_start_code(nal)
+            if not body:
+                continue
+            nt = body[0] & 0x1F
+            if nt == 7:
+                self._sps = body
+                continue
+            if nt == 8:
+                self._pps = body
+                continue
+            sample_buf.extend(struct.pack(">I", len(body)))
+            sample_buf.extend(body)
+        if not sample_buf:
+            return
+        self._vdat_fh.write(sample_buf)
+        self._v_sizes.append(len(sample_buf))
+        self._frame_count += 1
+        if is_idr or self._frame_count == 1:
+            self._v_sync.append(self._frame_count)
+
+    def write_i420(self, yuv_frame: bytes | bytearray | memoryview) -> None:
+        enc = self._ensure_encoder()
+        ts_ms = int(round(self._frame_count * 1000.0 / self.fps))
+        nals, is_idr = enc.encode_i420(yuv_frame, timestamp_ms=ts_ms)
+        self.write_h264_sample(nals, is_idr=is_idr, sps=enc.sps, pps=enc.pps)
+
+    def write_i420_batch(self, yuv_batch: bytes | bytearray | memoryview, num_frames: int) -> None:
+        frame_bytes = self.width * self.height * 3 // 2
+        mv = memoryview(yuv_batch)
+        if len(mv) < frame_bytes * num_frames:
+            raise ValueError(f"Expected at least {frame_bytes * num_frames} I420 bytes, got {len(mv)}")
+        for i in range(num_frames):
+            self.write_i420(mv[i * frame_bytes : (i + 1) * frame_bytes])
+
+    def write_rgb(self, rgb_frame: Any) -> None:
+        i420 = rgb24_to_i420(rgb_frame, self.width, self.height, full_range=self._full_range)
+        self.write_i420(i420)
+
+    def _prepare_audio(self, video_duration_sec: float) -> _PreparedAudioTrack | None:
+        if self._copy_audio_from is not None:
+            info = parse_mp4(self._copy_audio_from)
+            aud = info.audio
+            if aud is None or not aud.samples or not aud.raw_stsd_entry:
+                return None
+            max_ticks = int(math.ceil(video_duration_sec * aud.timescale)) if video_duration_sec > 0 else None
+            kept_samples: list[bytes] = []
+            kept_durs: list[int] = []
+            acc = 0
+            with self._copy_audio_from.open("rb") as fh:
+                for smp in aud.samples:
+                    if max_ticks is not None and acc >= max_ticks:
+                        break
+                    fh.seek(smp.offset)
+                    kept_samples.append(fh.read(smp.size))
+                    kept_durs.append(smp.duration)
+                    acc += smp.duration
+            if not kept_samples:
+                return None
+            return _PreparedAudioTrack(
+                timescale=aud.timescale,
+                raw_stsd_entry=aud.raw_stsd_entry,
+                samples=kept_samples,
+                durations=kept_durs,
+            )
+
+        mp3_raw = self._audio_mp3_bytes
+        pcm_cf: Any = None
+        pcm_sr = 0
+
+        if mp3_raw is None:
+            if self._audio_waveform is not None and self._audio_sample_rate:
+                pcm_cf = _waveform_to_channels_first(self._audio_waveform)
+                pcm_sr = int(self._audio_sample_rate)
+            elif self._audio_wav_path is not None:
+                decoded = decode_audio_raw(self._audio_wav_path)
+                if decoded is not None:
+                    pcm_cf, pcm_sr = decoded
+
+            if pcm_cf is not None and pcm_sr > 0:
+                mp3_raw = encode_pcm_to_mp3(pcm_cf, pcm_sr, kbps=self._audio_kbps)
+
+        if mp3_raw is not None:
+            frames, sr, spf, ch, avg_br, mpeg_ver = parse_mp3_frames(mp3_raw)
+            if video_duration_sec > 0.0:
+                max_frames = max(1, int(math.ceil(video_duration_sec * sr / float(spf))))
+                frames = frames[:max_frames]
+            stsd_entry = _build_mp4a_mp3_stsd_entry(
+                channels=ch,
+                sample_rate=sr,
+                avg_bitrate=avg_br,
+                mpeg_version=mpeg_ver,
+            )
+            return _PreparedAudioTrack(
+                timescale=sr,
+                raw_stsd_entry=stsd_entry,
+                samples=frames,
+                durations=[spf] * len(frames),
+            )
+
+        # Pure-WAV/PCM fallback when audio-only WAV/waveform is passed without `dsp`
+        if pcm_cf is not None and pcm_sr > 0:
+            if _has_real_numpy() and not isinstance(pcm_cf, list):
+                arr = np.asarray(pcm_cf, dtype=np.float32)
+                if arr.ndim == 1:
+                    arr = arr[None, :]
+                ch = min(2, int(arr.shape[0]))
+                arr = arr[:ch]
+                if video_duration_sec > 0.0:
+                    arr = arr[:, : max(1, int(round(video_duration_sec * pcm_sr)))]
+                i16 = np.clip(np.rint(arr.T * 32767.0), -32768.0, 32767.0).astype("<i2")
+                n_s = int(i16.shape[0])
+                raw_pcm = np.ascontiguousarray(i16).tobytes()
+            else:
+                ch_lists = pcm_cf[:2]
+                ch = len(ch_lists)
+                n_s = len(ch_lists[0]) if ch else 0
+                if video_duration_sec > 0.0:
+                    n_s = min(n_s, max(1, int(round(video_duration_sec * pcm_sr))))
+                vals: list[int] = []
+                for i in range(n_s):
+                    for c in range(ch):
+                        vals.append(max(-32768, min(32767, int(round(max(-1.0, min(1.0, float(ch_lists[c][i]))) * 32767.0)))))
+                raw_pcm = struct.pack(f"<{len(vals)}h", *vals)
+            frame_sz = 1024
+            bpf = ch * 2
+            chunks: list[bytes] = []
+            durs: list[int] = []
+            for off in range(0, n_s, frame_sz):
+                cnt = min(frame_sz, n_s - off)
+                chunks.append(raw_pcm[off * bpf : (off + cnt) * bpf])
+                durs.append(cnt)
+            return _PreparedAudioTrack(
+                timescale=pcm_sr,
+                raw_stsd_entry=_build_pcm_stsd_entry(channels=ch, sample_rate=pcm_sr),
+                samples=chunks,
+                durations=durs,
+            )
+
+        return None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._encoder is not None:
+                self._encoder.close()
+                self._encoder = None
+            self._vdat_fh.close()
+
+            if self._frame_count == 0 or not self._sps or not self._pps:
+                raise RuntimeError("Mp4Writer finalized with zero video frames or missing H.264 SPS/PPS")
+
+            v_durations = [self._v_delta] * self._frame_count
+            v_media_dur = self._v_delta * self._frame_count
+            video_dur_sec = v_media_dur / float(self._v_timescale)
+            movie_timescale = 1000
+            v_movie_dur = max(1, int(round(video_dur_sec * movie_timescale)))
+
+            audio_track = self._prepare_audio(video_dur_sec)
+            a_media_dur = sum(audio_track.durations) if audio_track is not None else 0
+            a_movie_dur = (
+                max(1, int(round((a_media_dur / float(audio_track.timescale)) * movie_timescale)))
+                if audio_track is not None and audio_track.timescale > 0
+                else 0
+            )
+            movie_dur = max(v_movie_dur, a_movie_dur)
+
+            # Plan ~1-second interleaved video + audio chunks inside mdat
+            v_per_chunk = max(1, int(round(self.fps)))
+            v_chunk_counts: list[int] = []
+            v_chunk_byte_spans: list[tuple[int, int]] = []  # (offset in vdat, length)
+            v_byte_pos = 0
+            idx = 0
+            while idx < self._frame_count:
+                cnt = min(v_per_chunk, self._frame_count - idx)
+                c_len = sum(self._v_sizes[idx : idx + cnt])
+                v_chunk_counts.append(cnt)
+                v_chunk_byte_spans.append((v_byte_pos, c_len))
+                v_byte_pos += c_len
+                idx += cnt
+
+            a_chunk_counts: list[int] = []
+            a_chunk_payloads: list[bytes] = []
+            if audio_track is not None:
+                n_a = len(audio_track.samples)
+                a_per_chunk = max(1, math.ceil(n_a / max(1, len(v_chunk_counts))))
+                a_idx = 0
+                while a_idx < n_a:
+                    cnt = min(a_per_chunk, n_a - a_idx)
+                    a_chunk_counts.append(cnt)
+                    a_chunk_payloads.append(b"".join(audio_track.samples[a_idx : a_idx + cnt]))
+                    a_idx += cnt
+
+            # Compute interleaved mdat relative offsets
+            interleave_plan: list[tuple[str, int]] = []  # ("v"|"a", chunk_index)
+            v_rel_offsets: list[int] = []
+            a_rel_offsets: list[int] = []
+            mdat_payload_size = 0
+            max_chunks = max(len(v_chunk_counts), len(a_chunk_counts))
+            for ci in range(max_chunks):
+                if ci < len(v_chunk_counts):
+                    v_rel_offsets.append(mdat_payload_size)
+                    interleave_plan.append(("v", ci))
+                    mdat_payload_size += v_chunk_byte_spans[ci][1]
+                if ci < len(a_chunk_counts):
+                    a_rel_offsets.append(mdat_payload_size)
+                    interleave_plan.append(("a", ci))
+                    mdat_payload_size += len(a_chunk_payloads[ci])
+
+            ftyp = _box(b"ftyp", b"isom" + struct.pack(">I", 0x00000200) + b"isomiso2avc1mp41")
+            mdat_header_len = 16 if (8 + mdat_payload_size) > 0xFFFFFFFF else 8
+
+            def _build_moov(base_offset: int, *, use_64: bool) -> bytes:
+                next_tid = 3 if audio_track is not None else 2
+                parts = [
+                    _build_mvhd(movie_timescale, movie_dur, next_tid),
+                    _build_video_trak(
+                        track_id=1,
+                        width=self.width,
+                        height=self.height,
+                        timescale=self._v_timescale,
+                        duration_media=v_media_dur,
+                        duration_movie=v_movie_dur,
+                        sps=self._sps or b"",
+                        pps=self._pps or b"",
+                        full_range=self._full_range,
+                        sample_sizes=self._v_sizes,
+                        sample_durations=v_durations,
+                        sync_samples_1based=self._v_sync or [1],
+                        chunk_sample_counts=v_chunk_counts,
+                        chunk_offsets=[base_offset + o for o in v_rel_offsets],
+                        use_64=use_64,
+                    ),
+                ]
+                if audio_track is not None:
+                    parts.append(
+                        _build_audio_trak(
+                            track_id=2,
+                            timescale=audio_track.timescale,
+                            duration_media=a_media_dur,
+                            duration_movie=a_movie_dur,
+                            raw_stsd_entry=audio_track.raw_stsd_entry,
+                            sample_sizes=[len(s) for s in audio_track.samples],
+                            sample_durations=audio_track.durations,
+                            chunk_sample_counts=a_chunk_counts,
+                            chunk_offsets=[base_offset + o for o in a_rel_offsets],
+                            use_64=use_64,
+                        )
+                    )
+                return _box(b"moov", b"".join(parts))
+
+            # Two-pass `+faststart` offset resolution (`ftyp` + `moov` + `mdat`)
+            use_64 = False
+            probe_moov = _build_moov(0, use_64=False)
+            mdat_data_offset = len(ftyp) + len(probe_moov) + mdat_header_len
+            if mdat_data_offset + mdat_payload_size > 0xFFFFFFFF:
+                use_64 = True
+                probe_moov = _build_moov(0, use_64=True)
+                mdat_data_offset = len(ftyp) + len(probe_moov) + mdat_header_len
+            moov = _build_moov(mdat_data_offset, use_64=use_64)
+            assert len(moov) == len(probe_moov), "moov size drift during +faststart pass"
+
+            mdat_hdr = (
+                struct.pack(">I4sQ", 1, b"mdat", 16 + mdat_payload_size)
+                if mdat_header_len == 16
+                else struct.pack(">I4s", 8 + mdat_payload_size, b"mdat")
+            )
+
+            tmp_out = self.out_path.with_name(self.out_path.name + ".part")
+            with tmp_out.open("wb") as out_fh, self._vdat_path.open("rb") as v_fh:
+                out_fh.write(ftyp)
+                out_fh.write(moov)
+                out_fh.write(mdat_hdr)
+                for kind, ci in interleave_plan:
+                    if kind == "v":
+                        v_off, v_len = v_chunk_byte_spans[ci]
+                        v_fh.seek(v_off)
+                        rem = v_len
+                        while rem > 0:
+                            blk = v_fh.read(min(1024 * 1024, rem))
+                            if not blk:
+                                break
+                            out_fh.write(blk)
+                            rem -= len(blk)
+                    else:
+                        out_fh.write(a_chunk_payloads[ci])
+            os.replace(tmp_out, self.out_path)
+        finally:
+            try:
+                if not self._vdat_fh.closed:
+                    self._vdat_fh.close()
+            except Exception:
+                pass
+            self._vdat_path.unlink(missing_ok=True)
+
+    def __enter__(self) -> Mp4Writer:
+        return self
+
+    def __exit__(self, exc_type: Any, *_exc: Any) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            self._closed = True
+            if self._encoder is not None:
+                self._encoder.close()
+                self._encoder = None
+            try:
+                if not self._vdat_fh.closed:
+                    self._vdat_fh.close()
+            except Exception:
+                pass
+            self._vdat_path.unlink(missing_ok=True)
