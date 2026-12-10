@@ -719,3 +719,396 @@ def score_speaker(
         return uas_score, raw_cosine
     finally:
         _zero_arrays([live_norm, ref_norm, sim_matrix, cohort_norm, ref_cohort_sim, live_cohort_sim])
+
+
+def parse_embeddings_json(raw: str, *, field_name: str, allow_empty: bool = False) -> np.ndarray:
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON in {field_name}") from exc
+
+    if not isinstance(parsed, list):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a list of vectors")
+    if len(parsed) == 0:
+        if allow_empty:
+            return np.zeros((0, EMBED_DIM), dtype=np.float32)
+        raise HTTPException(status_code=400, detail=f"{field_name} must not be empty")
+
+    for row in parsed:
+        if not isinstance(row, list) or len(row) != EMBED_DIM:
+            raise HTTPException(status_code=400, detail=f"Each vector in {field_name} must have length {EMBED_DIM}")
+
+    matrix = np.asarray(parsed, dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[1] != EMBED_DIM or not np.all(np.isfinite(matrix)):
+        zero_array(matrix)
+        raise HTTPException(status_code=400, detail=f"{field_name} contains non-finite values")
+    return matrix
+
+
+class SileroVadOnnx:
+    def __init__(self, model_path: Path) -> None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        self._session = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+
+    def frame_probabilities(self, audio: np.ndarray, sr: int = SR_TARGET) -> list[float]:
+        if sr != SR_TARGET:
+            raise ValueError(f"Silero VAD expects {SR_TARGET} Hz audio, got {sr}")
+        x = np.asarray(audio, dtype=np.float32).reshape(-1)
+        if x.size == 0:
+            return []
+
+        remainder = x.size % VAD_WINDOW_SAMPLES
+        if remainder:
+            padded = np.pad(x, (0, VAD_WINDOW_SAMPLES - remainder), mode="constant")
+        else:
+            padded = x.copy()
+
+        state = np.zeros((2, 1, 128), dtype=np.float32)
+        context = np.zeros((1, VAD_CONTEXT_SAMPLES), dtype=np.float32)
+        sr_arr = np.array(SR_TARGET, dtype=np.int64)
+        probs: list[float] = []
+        try:
+            for offset in range(0, padded.size, VAD_WINDOW_SAMPLES):
+                chunk = padded[offset : offset + VAD_WINDOW_SAMPLES].reshape(1, VAD_WINDOW_SAMPLES)
+                inp = np.concatenate([context, chunk], axis=1)
+                out, state = self._session.run(None, {"input": inp, "state": state, "sr": sr_arr})
+                context = inp[:, -VAD_CONTEXT_SAMPLES:]
+                probs.append(float(np.asarray(out).reshape(-1)[0]))
+            return probs
+        finally:
+            _zero_arrays([padded, state, context])
+
+
+class ReDimNet2Onnx:
+    def __init__(self, model_path: Path, threads: int = 2) -> None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        self._session = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        input_meta = self._session.get_inputs()[0]
+        self._input_name = input_meta.name
+        input_shape = getattr(input_meta, "shape", None)
+        if input_shape is not None and len(input_shape) != 2:
+            raise ValueError(
+                f"Speaker ONNX '{model_path.name}' input '{self._input_name}' must accept 2D raw 16 kHz PCM [batch, samples], "
+                f"got rank {len(input_shape)} ({input_shape})"
+            )
+
+    def embed(self, windows: list[np.ndarray]) -> np.ndarray:
+        if not windows:
+            return np.zeros((0, EMBED_DIM), dtype=np.float32)
+
+        lengths = {int(w.shape[0]) for w in windows}
+        if len(lengths) == 1:
+            chunks: list[np.ndarray] = []
+            for start in range(0, len(windows), MAX_EMBED_BATCH):
+                sub = windows[start : start + MAX_EMBED_BATCH]
+                batch = np.stack([np.asarray(w, dtype=np.float32).reshape(-1) for w in sub], axis=0)
+                try:
+                    raw = np.asarray(self._session.run(None, {self._input_name: batch})[0], dtype=np.float32)
+                    if raw.ndim != 2 or raw.shape != (len(sub), EMBED_DIM) or not np.all(np.isfinite(raw)):
+                        raise RuntimeError(
+                            f"Invalid speaker ONNX output shape: expected {(len(sub), EMBED_DIM)}, got {raw.shape}"
+                        )
+                    chunks.append(raw)
+                finally:
+                    zero_array(batch)
+            return l2_normalize(np.concatenate(chunks, axis=0))
+
+        rows: list[np.ndarray] = []
+        for win in windows:
+            item = np.asarray(win, dtype=np.float32).reshape(1, -1)
+            try:
+                out = np.asarray(self._session.run(None, {self._input_name: item})[0], dtype=np.float32)
+                if out.ndim != 2 or out.shape != (1, EMBED_DIM) or not np.all(np.isfinite(out)):
+                    raise RuntimeError(
+                        f"Invalid speaker ONNX output shape: expected {(1, EMBED_DIM)}, got {out.shape}"
+                    )
+                rows.append(out.reshape(EMBED_DIM))
+            finally:
+                zero_array(item)
+        return l2_normalize(np.stack(rows, axis=0))
+
+
+class SpectraAasist3Onnx:
+    def __init__(self, model_path: Path, threads: int = 2) -> None:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = threads
+        opts.inter_op_num_threads = 1
+        self._session = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        input_meta = self._session.get_inputs()[0]
+        self._input_name = input_meta.name
+        input_shape = getattr(input_meta, "shape", None)
+        if input_shape is not None and len(input_shape) != 2:
+            raise ValueError(
+                f"Spectra-AASIST3 ONNX '{model_path.name}' input '{self._input_name}' must accept 2D raw 16 kHz PCM [batch, samples], "
+                f"got rank {len(input_shape)} ({input_shape})"
+            )
+
+    def score_bonafide(self, audio: np.ndarray) -> float:
+        emph = preemphasis(audio, SPECTRA_PREEMPH_COEFF)
+        window = pad_fixed(emph, SPECTRA_WINDOW_SAMPLES).reshape(1, SPECTRA_WINDOW_SAMPLES)
+        try:
+            logits = np.asarray(self._session.run(None, {self._input_name: window})[0], dtype=np.float32)
+            if logits.ndim == 2 and logits.shape[1] >= 2:
+                return sigmoid(float(logits[0, 1] - logits[0, 0]))
+            return sigmoid(float(logits.reshape(-1)[0]))
+        finally:
+            _zero_arrays([emph, window])
+
+
+class AudioSealDetectorRunner:
+    def __init__(self, model_path: Path, threads: int = 2) -> None:
+        import torch
+        from export import load_audioseal_detector_offline
+
+        torch.set_num_threads(threads)
+        self._torch = torch
+        self._model = load_audioseal_detector_offline(model_path)
+
+    def detect(self, audio: np.ndarray, threshold: float = 0.5) -> tuple[float, list[int]]:
+        x = np.ascontiguousarray(audio, dtype=np.float32).reshape(1, 1, -1)
+        tensor = self._torch.from_numpy(x)
+        try:
+            with self._torch.inference_mode():
+                prob_t, msg_t = self._model.detect_watermark(
+                    tensor,
+                    sample_rate=SR_TARGET,
+                    detection_threshold=threshold,
+                )
+            prob = float(prob_t.reshape(-1)[0].item())
+            raw_bits = [int(b) & 1 for b in msg_t.reshape(-1).tolist()[:WATERMARK_BITS]]
+            if len(raw_bits) != WATERMARK_BITS:
+                raise RuntimeError(f"Expected {WATERMARK_BITS} bits from AudioSeal, got {len(raw_bits)}")
+            return prob, raw_bits
+        finally:
+            tensor.zero_()
+            zero_array(x)
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _validate_sha256_hex(expected_sha256: str) -> str:
+    want = str(expected_sha256).strip().lower()
+    if len(want) != 64 or any(ch not in "0123456789abcdef" for ch in want):
+        raise ValueError(f"Expected 64-character hex SHA-256 digest, got {expected_sha256!r}")
+    return want
+
+
+def _safe_model_filename(raw_name: Any, *, label: str) -> str:
+    if not isinstance(raw_name, str) or not raw_name or Path(raw_name).name != raw_name or raw_name in (".", ".."):
+        raise ValueError(f"Invalid filename for {label}: {raw_name!r}")
+    return raw_name
+
+
+def _extract_sidecar_sha256(sha_doc: dict[str, Any], filename: str) -> str | None:
+    files_map = sha_doc.get("files")
+    if isinstance(files_map, dict) and filename in files_map:
+        entry = files_map[filename]
+    else:
+        entry = sha_doc.get(filename)
+    if isinstance(entry, dict):
+        raw = entry.get("sha256")
+        return _validate_sha256_hex(raw) if isinstance(raw, str) else None
+    if isinstance(entry, str):
+        return _validate_sha256_hex(entry)
+    return None
+
+
+def _verify_clean_sha256_sidecar(models_dir: Path, sha_path: Path) -> dict[str, Any]:
+    try:
+        sha_doc = json.loads(sha_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed sha256.json: {exc}") from exc
+    if not isinstance(sha_doc, dict):
+        raise ValueError("sha256.json must be a JSON object")
+    if sha_doc.get("commercial_clean") is not True:
+        raise ValueError("sha256.json must declare commercial_clean: true")
+
+    for filename in (CLEAN_ENCODER_FILENAME, CLEAN_NAP_FILENAME):
+        artifact = models_dir / filename
+        if not artifact.is_file():
+            continue
+        expected_sha = _extract_sidecar_sha256(sha_doc, filename)
+        if expected_sha is None:
+            raise ValueError(f"sha256.json missing digest entry for {filename}")
+        actual_sha = _sha256_file(artifact)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise ValueError(f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}")
+    return sha_doc
+
+
+def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
+    """Fail-closed SHA-256 verification of all artifacts declared in manifest.json."""
+    manifest_path = models_dir / "manifest.json"
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Malformed manifest.json: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest.json must be a JSON object")
+
+    models_map = manifest.get("models")
+    if not isinstance(models_map, dict) or not models_map:
+        raise ValueError("manifest.json missing non-empty models map")
+
+    for model_key, entry in models_map.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"manifest.json entry '{model_key}' must be a JSON object")
+        fname = _safe_model_filename(entry.get("file"), label=f"manifest model '{model_key}'")
+        raw_sha = entry.get("sha256")
+        if not isinstance(raw_sha, str):
+            raise ValueError(f"manifest.json entry '{model_key}' missing sha256 string")
+        expected_sha = _validate_sha256_hex(raw_sha)
+        artifact = models_dir / fname
+        if not artifact.is_file():
+            raise FileNotFoundError(f"Missing manifest model '{model_key}' ({fname})")
+        actual_sha = _sha256_file(artifact)
+        if not hmac.compare_digest(actual_sha, expected_sha):
+            raise ValueError(
+                f"SHA-256 mismatch for manifest model '{model_key}' ({fname}): "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+
+    enc_entry = models_map.get("encoder") if isinstance(models_map.get("encoder"), dict) else None
+    is_clean = (
+        manifest.get("variant") == ENCODER_VARIANT_CLEAN
+        or manifest.get("commercial_clean") is True
+        or (enc_entry is not None and enc_entry.get("commercial_clean") is True)
+    )
+    if is_clean:
+        nap_entry = models_map.get("nap")
+        if manifest.get("commercial_clean") is not True:
+            raise ValueError("Clean manifest.json must declare commercial_clean: true")
+        if enc_entry is None or enc_entry.get("file") != CLEAN_ENCODER_FILENAME:
+            raise ValueError(f"Clean manifest.json must declare encoder file {CLEAN_ENCODER_FILENAME}")
+        if enc_entry.get("commercial_clean") is not True:
+            raise ValueError("Clean manifest.json encoder entry must declare commercial_clean: true")
+        if not isinstance(nap_entry, dict) or nap_entry.get("file") != CLEAN_NAP_FILENAME:
+            raise ValueError(f"Clean manifest.json must declare nap file {CLEAN_NAP_FILENAME}")
+    return manifest
+
+
+def _infer_encoder_variant(encoder_name: str, encoder_path: Path, explicit_variant: Any = None) -> str:
+    if isinstance(explicit_variant, str) and explicit_variant.strip():
+        return explicit_variant.strip()
+    if encoder_name == ENCODER_CLEAN or encoder_path.name == CLEAN_ENCODER_FILENAME:
+        return ENCODER_VARIANT_CLEAN
+    if encoder_name.startswith("redimnet2-"):
+        return encoder_name[len("redimnet2-") :]
+    return encoder_name
+
+
+def load_registry(models_dir: Path) -> ModelRegistry:
+    threads = max(1, int(os.getenv("ORT_NUM_THREADS") or os.getenv("OMP_NUM_THREADS") or "2"))
+    manifest_path = models_dir / "manifest.json"
+    sha_sidecar_path = models_dir / "sha256.json"
+
+    if manifest_path.is_file():
+        manifest = verify_manifest_digests(models_dir)
+        models_map = manifest["models"]
+        vad_path = (
+            models_dir / models_map["vad"]["file"]
+            if "vad" in models_map
+            else (models_dir / "silero_vad.onnx")
+        )
+        if "encoder" in models_map:
+            encoder_path = models_dir / models_map["encoder"]["file"]
+        else:
+            clean_encoder_path = models_dir / CLEAN_ENCODER_FILENAME
+            encoder_path = clean_encoder_path if clean_encoder_path.is_file() else (models_dir / "redimnet2.onnx")
+        spoof_path = (
+            models_dir / models_map["spoof"]["file"]
+            if "spoof" in models_map
+            else (models_dir / "spectra-aasist3.onnx")
+        )
+        watermark_path = (
+            models_dir / models_map["watermark"]["file"]
+            if "watermark" in models_map
+            else (models_dir / "audioseal_detector.pth")
+        )
+
+        enc_entry = models_map.get("encoder") if isinstance(models_map.get("encoder"), dict) else {}
+        raw_encoder_name = manifest.get("encoder") or enc_entry.get("encoder")
+        encoder_name = (
+            raw_encoder_name
+            if isinstance(raw_encoder_name, str) and raw_encoder_name
+            else (ENCODER_CLEAN if encoder_path.name == CLEAN_ENCODER_FILENAME else ENCODER_DEFAULT)
+        )
+        encoder_variant = _infer_encoder_variant(
+            encoder_name,
+            encoder_path,
+            manifest.get("variant") or enc_entry.get("variant"),
+        )
+        commercial_clean = bool(
+            manifest.get("commercial_clean") is True
+            and enc_entry.get("commercial_clean") is True
+            and encoder_path.name == CLEAN_ENCODER_FILENAME
+            and "nap" in models_map
+        )
+        if "nap" in models_map:
+            nap_path = models_dir / models_map["nap"]["file"]
+            nap_matrix = load_nap_matrix(nap_path)
+            if nap_matrix is None:
+                raise RuntimeError(f"Failed to load verified NAP matrix: {nap_path.name}")
+        else:
+            nap_matrix = None
+    else:
+        vad_path = models_dir / "silero_vad.onnx"
+        clean_encoder_path = models_dir / CLEAN_ENCODER_FILENAME
+        encoder_path = clean_encoder_path if clean_encoder_path.is_file() else (models_dir / "redimnet2.onnx")
+        spoof_path = models_dir / "spectra-aasist3.onnx"
+        watermark_path = models_dir / "audioseal_detector.pth"
+        if sha_sidecar_path.is_file():
+            sha_doc = _verify_clean_sha256_sidecar(models_dir, sha_sidecar_path)
+            commercial_clean = bool(
+                sha_doc.get("commercial_clean") is True
+                and clean_encoder_path.is_file()
+                and (models_dir / CLEAN_NAP_FILENAME).is_file()
+            )
+        else:
+            commercial_clean = False
+        encoder_name = ENCODER_CLEAN if encoder_path.name == CLEAN_ENCODER_FILENAME else ENCODER_DEFAULT
+        encoder_variant = _infer_encoder_variant(encoder_name, encoder_path)
+        nap_matrix = load_nap_matrix(models_dir=models_dir)
+
+    return ModelRegistry(
+        vad=SileroVadOnnx(vad_path) if vad_path.is_file() else None,
+        encoder=ReDimNet2Onnx(encoder_path, threads=threads) if encoder_path.is_file() else None,
+        spoof=SpectraAasist3Onnx(spoof_path, threads=threads) if spoof_path.is_file() else None,
+        watermark=AudioSealDetectorRunner(watermark_path, threads=threads) if watermark_path.is_file() else None,
+        encoder_name=encoder_name,
+        encoder_variant=encoder_variant,
+        commercial_clean=commercial_clean,
+        dim=EMBED_DIM,
+        nap_matrix=nap_matrix,
+    )
