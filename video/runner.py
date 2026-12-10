@@ -102,11 +102,6 @@ from ltx_pipelines.utils.helpers import (
     get_device,
     snap_frames_to_grid,
 )
-from ltx_pipelines.utils.media_io import (
-    AudioInput,
-    decode_audio_from_file,
-    get_videostream_metadata,
-)
 from ltx_pipelines.utils.samplers import (
     gradient_estimating_euler_denoising_loop,
     res2s_audio_video_denoising_loop,
@@ -122,6 +117,7 @@ from ltx_pipelines.utils.types import (
 
 import config
 import media
+import mp4
 import msr
 from upscale import Upscaler
 
@@ -955,8 +951,8 @@ class _LtxWorkerCore:
             )
         return self.image_cond_conv, self.video_decoder_conv
 
-    def _encode_source_audio(self, audio_input: AudioInput, duration: float) -> EncodedAudio:
-        decoded = decode_audio_from_file(audio_input.path, self.device, audio_input.start_time, duration)
+    def _encode_source_audio(self, audio_input: mp4.AudioInput, duration: float) -> EncodedAudio:
+        decoded = mp4.decode_audio_file(audio_input.path, self.device, audio_input.start_time, duration)
         if decoded is None:
             raise ValueError("Input audio file contains no decodable audio stream")
         latent = self.audio_conditioner(lambda enc: vae_encode_audio(decoded, enc, None))
@@ -1190,7 +1186,7 @@ class _LtxWorkerCore:
             trimmed_source = media.trim_audio_prefix(run.encoded_audio.source, run.carry_frames, run.fps)
             decoded_iter = replace_chunks_audio(decoded_iter, trimmed_source, run.fps)
 
-        return media.encode_segments_nvenc(
+        return media.encode_segments(
             decoded_iter, fps=run.fps, out_path=run.out_path, source_audio=trimmed_source,
             collect_carry_frames=run.collect_carry_frames,
         )
@@ -1217,7 +1213,7 @@ class _LtxWorkerCore:
         ref_guides: Sequence[tuple[Path, float, str | None]] = (),
         neg_video_context: torch.Tensor | None = None,
         neg_audio_context: torch.Tensor | None = None,
-        audio_input: AudioInput | None = None,
+        audio_input: mp4.AudioInput | None = None,
         conv_vae: bool = False,
         single_stage: bool = False,
         use_generated_keyframes: bool = False,
@@ -1474,7 +1470,7 @@ class _LtxWorkerCore:
 
                 total_frames = snap_frames_to_grid(carry_frames + num_frames)
                 audio_input = (
-                    AudioInput(Path(sh["audio_path"]), start_time=float(sh.get("audio_start_sec", 0.0)))
+                    mp4.AudioInput(Path(sh["audio_path"]), start_time=float(sh.get("audio_start_sec", 0.0)))
                     if sh.get("audio_path")
                     else None
                 )
@@ -1563,7 +1559,7 @@ class _LtxWorkerCore:
 
         if edit_kind == "retake":
             video_ctx, audio_ctx = media.decode_embeds_b64(job["prompt_embeds_b64"], self.device, self.dtype)
-            output_shape = get_videostream_metadata(job["src_raw"], fps=fps)
+            output_shape = mp4.get_videostream_metadata(job["src_raw"], fps=fps)
             generator = torch.Generator(device=self.device).manual_seed(seed)
             noiser = GaussianNoiser(generator=generator)
             st = float(job["start_time"])
@@ -1649,14 +1645,14 @@ class _LtxWorkerCore:
             else:
                 decoded_audio = self.audio_decoder(audio_state.latent)
                 segs = (PlaybackSegment(video=chunk, audio=None) for chunk in decoded_video)
-                media.encode_segments_nvenc(segs, fps=float(output_shape.fps), out_path=out_path, source_audio=decoded_audio)
+                media.encode_segments(segs, fps=float(output_shape.fps), out_path=out_path, source_audio=decoded_audio)
         else:
             if edit_kind not in self.lora_paths:
                 raise ValueError(
                     f"Unsupported LTX-2.5 edit_kind={edit_kind!r}; supported kinds are 'retake' and {sorted(k for k in self.lora_paths if k not in {'distilled', 'msr'})}"
                 )
             video_ctx, audio_ctx = media.decode_embeds_b64(job["prompt_embeds_b64"], self.device, self.dtype)
-            audio_input = AudioInput(Path(job["audio_path"]), start_time=0.0) if job.get("audio_path") else None
+            audio_input = mp4.AudioInput(Path(job["audio_path"]), start_time=0.0) if job.get("audio_path") else None
             mask_tensor = (
                 _load_mask_video(job["mask_mp4"], height // 2, width // 2, num_frames)
                 if job.get("mask_mp4")
