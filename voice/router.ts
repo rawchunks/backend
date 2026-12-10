@@ -1,109 +1,281 @@
 import type { FastifyPluginAsync } from 'fastify';
-import type { MultipartFile } from '@fastify/multipart';
-import { bindTaskPayment, deferPayment, finalizePayment, requireSessionPayment } from '../broker/payment.js';
+import { z } from 'zod';
+import { applyExposedHeaders, PaymentError } from '../broker/compose.js';
+import { sanitizeClientError, sanitizeTaskError } from '../broker/errors.js';
+import {
+  abortPreparedPayment,
+  bindTaskPayment,
+  deferPayment,
+  ensurePaymentPrepared,
+  requireSessionPayment,
+} from '../broker/payment.js';
 import { PRICING } from '../broker/pricing.js';
 import { stateStreams } from '../broker/stream.js';
 import { subscribeVoice } from '../broker/valkey.js';
 import { RequestError } from '../databases/error.js';
 import { checkUserOrPair, readSong, readUser } from '../databases/guard.js';
-import { validateVoiceCreator, validateVoiceFormat, VoiceInputError } from './format.js';
+import { validateVoiceCreator, VoiceInputError } from './format.js';
 import { voiceService } from './service.js';
+import { MAX_TRAINING_CLIPS, verifyCallbackToken } from './train.js';
 
 const validText = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0;
 
-function multipartText(field: unknown): string | undefined {
-  if (field === undefined) return undefined;
-  if (!field || typeof field !== 'object' || Array.isArray(field) || !('value' in field) || typeof field.value !== 'string') {
-    throw new VoiceInputError('Multipart text fields must be supplied once');
+function isLowerHex64(value: string): boolean {
+  if (typeof value !== 'string' || value.length !== 64) return false;
+  for (let i = 0; i < 64; i++) {
+    const c = value.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
   }
-  return field.value;
+  return true;
 }
 
+const hex64Schema = z.string().refine(isLowerHex64, 'Expected 64-character lowercase SHA-256 hex');
+
+const uploadUrlsBodySchema = z.object({
+  files: z
+    .array(
+      z.object({
+        file: z.enum(['model.pth', 'model.index', 'manifest.json']),
+        sha256: hex64Schema,
+        bytes: z.number().int().positive(),
+        content_type: z.enum(['application/octet-stream', 'application/json']),
+      }),
+    )
+    .min(1)
+    .max(3),
+});
+
+const trainRequestSchema = z
+  .object({
+    songIds: z.array(z.string().min(1)).max(MAX_TRAINING_CLIPS).optional(),
+    clipUrls: z.array(z.string().url()).max(MAX_TRAINING_CLIPS).optional(),
+    denoise: z.boolean().optional(),
+    targetEpochs: z.number().int().min(20).max(120).optional(),
+  })
+  .optional();
+
+const progressBodySchema = z.object({
+  stage: z.string().max(64).optional(),
+  epoch: z.number().int().min(0).optional(),
+  total_epochs: z.number().int().min(0).optional(),
+  step: z.number().int().min(0).optional(),
+  total_steps: z.number().int().min(0).optional(),
+  progress: z.number().min(0).max(100).optional(),
+});
+
+const completeBodySchema = z.object({
+  status: z.enum(['ready', 'failed']),
+  checkpoint_fingerprint: hex64Schema.optional(),
+  settings_digest: hex64Schema.optional(),
+  artifact_digest: hex64Schema.optional(),
+  files: z
+    .record(
+      z.string().min(1),
+      z.object({
+        sha256: hex64Schema,
+        bytes: z.number().int().nonnegative().optional(),
+      }),
+    )
+    .optional(),
+  metrics: z.record(z.string(), z.unknown()).optional(),
+  error: z.string().max(1000).optional(),
+});
+
 function errorReply(reply: any, error: any, fallback: string) {
-  if (error instanceof RequestError) return reply.status(error.statusCode).send({ error: error.message });
+  if (error instanceof RequestError) {
+    return reply.status(error.statusCode).send({ error: sanitizeClientError(error, fallback) });
+  }
+  if (error instanceof z.ZodError) {
+    return reply.status(400).send({ error: sanitizeClientError(error, 'Invalid request payload') });
+  }
   const oversized = error?.code === 'FST_REQ_FILE_TOO_LARGE';
-  if (error?.code === 'FST_FILES_LIMIT') return reply.status(400).send({ error: 'Upload one audio file' });
-  const malformed = error instanceof VoiceInputError || error?.statusCode === 400 || /multipart|boundary|unexpected end|premature close/i.test(error?.message || '');
+  if (error?.code === 'FST_FILES_LIMIT') return reply.status(400).send({ error: 'Too many uploaded audio files' });
+  const malformed =
+    error instanceof VoiceInputError ||
+    error?.statusCode === 400 ||
+    /multipart|boundary|unexpected end|premature close/i.test(error?.message || '');
   return reply.status(oversized ? 413 : malformed ? 400 : 500).send({
-    error: oversized ? 'Audio file exceeds upload limit' : malformed ? (error instanceof VoiceInputError ? error.message : 'Invalid multipart request') : fallback,
+    error: oversized
+      ? 'Audio file exceeds upload limit'
+      : malformed
+        ? error instanceof VoiceInputError
+          ? sanitizeClientError(error, 'Invalid audio input')
+          : 'Invalid multipart request'
+        : sanitizeClientError(error, fallback),
   });
 }
 
 export const voiceRouter: FastifyPluginAsync = async (app) => {
   const streamState = stateStreams(app);
 
-  // Flow (i): Save Voice from an existing generated song
+  // Flow 4: Save Voice from an existing owned platform-generated song (FREE / 0 CR)
   app.post<{
     Body: {
       songId: string;
       name?: string;
       creator: string;
     };
-  }>('/', {
-    preHandler: [
-      async (req, reply) => {
-        const { songId, name, creator } = (req.body as any) || {};
-        if (!validText(songId) || !validText(creator) || (name !== undefined && typeof name !== 'string')) {
-          return reply.status(400).send({ error: 'songId and creator are required' });
-        }
-      },
-      requireSessionPayment(PRICING.voiceTrain),
-    ],
-  }, async (req, reply) => {
-    const { songId, name, creator } = req.body || {};
-    try {
-      const userAddress = readUser(req);
-      const requestedCreator = validateVoiceCreator(creator);
-      await checkUserOrPair(userAddress, requestedCreator);
-      await readSong(req, songId);
-      deferPayment(req);
-      const result = await voiceService.cloneVoiceFromSong({ songId, name, creator });
-      if (result.voice?.status === 'extracting') {
-        await bindTaskPayment(req, { kind: 'voice', taskId: result.voice.id });
-      } else {
-        await finalizePayment(req, true);
+  }>(
+    '/',
+    {
+      preHandler: [
+        async (req, reply) => {
+          const { songId, name, creator } = (req.body as any) || {};
+          if (!validText(songId) || !validText(creator) || (name !== undefined && typeof name !== 'string')) {
+            return reply.status(400).send({ error: 'songId and creator are required' });
+          }
+        },
+      ],
+    },
+    async (req, reply) => {
+      const { songId, name, creator } = req.body || {};
+      try {
+        const userAddress = readUser(req);
+        const requestedCreator = validateVoiceCreator(creator);
+        await checkUserOrPair(userAddress, requestedCreator);
+        await readSong(req, songId);
+        const result = await voiceService.cloneVoiceFromSong({ songId, name, creator });
+        return reply.status(202).send(result);
+      } catch (err: any) {
+        req.log.error(err);
+        return errorReply(reply, err, 'Failed to clone voice from song');
       }
-      return reply.status(202).send(result);
+    },
+  );
+
+  // Unverified direct upload is closed: all uploaded voices MUST go through /api/voices/verify (Flows 0–3).
+  app.post('/upload', async (req, reply) => {
+    try {
+      readUser(req);
+      return reply.status(403).send({
+        error: 'Direct voice upload requires ownership verification via /api/voices/verify',
+      });
     } catch (err: any) {
-      req.log.error(err);
-      return errorReply(reply, err, 'Failed to clone voice from song');
+      return errorReply(reply, err, 'Direct voice upload is not allowed');
     }
   });
 
-  // Flow (ii): Pre-generation Voice Upload in Studio
-  app.post('/upload', { preHandler: [requireSessionPayment(PRICING.voiceTrain)] }, async (req, reply) => {
-    try {
-      const userAddress = readUser(req);
-      let data: MultipartFile | undefined;
-      let buffer: Buffer | undefined;
-      for await (const file of req.files({ limits: { files: 1 } })) {
-        data = file;
-        buffer = await file.toBuffer();
+  // Train or upgrade an existing verified voice into a persistent HSVC profile (5 CR)
+  app.post<{
+    Params: { id: string };
+    Body: z.infer<typeof trainRequestSchema>;
+  }>(
+    '/:id/train',
+    {
+      preHandler: [
+        async (req, reply) => {
+          try {
+            const userAddress = readUser(req);
+            const parsed = trainRequestSchema.safeParse(req.body ?? {});
+            if (!parsed.success) {
+              return reply.status(400).send({
+                error: parsed.error.issues[0]?.message || 'Invalid voice refinement options',
+              });
+            }
+            await voiceService.validateTrainableVoice(req.params.id, userAddress);
+            (req as any).validatedTrainOptions = parsed.data ?? {};
+          } catch (err: any) {
+            return errorReply(reply, err, 'Voice cannot be refined');
+          }
+        },
+        requireSessionPayment(PRICING.voiceTrain, { overlap: true }),
+      ],
+    },
+    async (req, reply) => {
+      try {
+        const userAddress = readUser(req);
+        const options = (req as any).validatedTrainOptions ?? {};
+        deferPayment(req);
+        await ensurePaymentPrepared(req, reply);
+        const started = await voiceService.startTraining(req.params.id, userAddress, options);
+        await bindTaskPayment(req, { kind: 'voice', taskId: started.jobId }, reply);
+        return reply.status(202).send(started);
+      } catch (err: any) {
+        if (err instanceof PaymentError) {
+          applyExposedHeaders(reply, err.headers);
+          return reply.status(err.statusCode).send(err.body);
+        }
+        await abortPreparedPayment(req, err?.message || 'Failed to start voice refinement');
+        req.log.error(err);
+        return errorReply(reply, err, 'Failed to start voice refinement');
       }
-      if (!data) {
-        return reply.status(400).send({ error: 'No audio file uploaded' });
+    },
+  );
+
+  // Internal HMAC-authenticated callbacks invoked exclusively by the Cloud Run GPU `voice-train` job.
+  await app.register(async (internal) => {
+    internal.addHook('preHandler', async (req, reply) => {
+      const { jobId } = (req.params as { jobId?: string }) || {};
+      const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+      if (!jobId || !verifyCallbackToken(jobId, authHeader)) {
+        return reply.status(401).send({ error: 'Unauthorized training callback' });
       }
+    });
 
-      const creator = multipartText(data.fields.creator);
-      const name = multipartText(data.fields.name);
-      if (!validText(creator)) throw new VoiceInputError('creator is required');
-      validateVoiceCreator(creator);
-      await checkUserOrPair(userAddress, creator);
-      validateVoiceFormat(buffer!, data.filename, data.mimetype);
+    internal.get<{ Params: { jobId: string; idx: string } }>(
+      '/internal/train/:jobId/clip/:idx',
+      { config: { rateLimit: false } },
+      async (req, reply) => {
+        try {
+          const idx = Number(req.params.idx);
+          if (!Number.isInteger(idx) || idx < 0 || String(idx) !== req.params.idx) {
+            return reply.status(400).send({ error: 'Invalid clip index' });
+          }
+          const audio = await voiceService.readTrainingClip(req.params.jobId, idx);
+          reply.header('Content-Type', audio.contentType || 'audio/wav');
+          reply.header('Cache-Control', 'no-store');
+          return reply.send(audio.buffer);
+        } catch (err: any) {
+          req.log.error(err);
+          return errorReply(reply, err, 'Failed to stream training clip');
+        }
+      },
+    );
 
-      const result = await voiceService.cloneVoiceFromAudio({
-        audioBuffer: buffer!,
-        fileName: data.filename,
-        mimeType: data.mimetype || 'audio/wav',
-        name,
-        creator,
-      });
+    internal.post<{ Params: { jobId: string } }>(
+      '/internal/train/:jobId/progress',
+      { config: { rateLimit: false } },
+      async (req, reply) => {
+        try {
+          const body = progressBodySchema.parse(req.body ?? {});
+          const result = await voiceService.recordTrainingProgress(req.params.jobId, body);
+          return reply.status(200).send(result);
+        } catch (err: any) {
+          req.log.error(err);
+          return errorReply(reply, err, 'Failed to record training progress');
+        }
+      },
+    );
 
-      return reply.status(202).send(result);
-    } catch (err: any) {
-      req.log.error(err);
-      return errorReply(reply, err, 'Failed to process voice upload');
-    }
+    internal.post<{ Params: { jobId: string } }>(
+      '/internal/train/:jobId/upload-urls',
+      { config: { rateLimit: false } },
+      async (req, reply) => {
+        try {
+          const body = uploadUrlsBodySchema.parse(req.body ?? {});
+          const result = await voiceService.createTrainingUploadUrls(req.params.jobId, body.files);
+          return reply.status(200).send(result);
+        } catch (err: any) {
+          req.log.error(err);
+          return errorReply(reply, err, 'Failed to issue training upload URLs');
+        }
+      },
+    );
+
+    internal.post<{ Params: { jobId: string } }>(
+      '/internal/train/:jobId/complete',
+      { config: { rateLimit: false } },
+      async (req, reply) => {
+        try {
+          const body = completeBodySchema.parse(req.body ?? {});
+          const result = await voiceService.completeTrainingJob(req.params.jobId, body);
+          return reply.status(200).send(result);
+        } catch (err: any) {
+          req.log.error(err);
+          return errorReply(reply, err, 'Failed to complete training job');
+        }
+      },
+    );
   });
 
   // Query saved voices for a creator
@@ -140,11 +312,22 @@ export const voiceRouter: FastifyPluginAsync = async (app) => {
           if (!current) throw new Error('Voice not found');
           await checkUserOrPair(user, current.creator);
           const projected = current.creator === user ? current : { ...current, creator: user };
-          return { voice: projected, status: current.status, ...(current.error ? { error: current.error } : {}) };
+          return {
+            voice: projected,
+            status: current.status,
+            ...(current.error ? { error: sanitizeTaskError(current.error, 'Voice processing failed. Please try again.') } : {}),
+          };
         },
-        terminal: (state) => ['ready', 'error'].includes(state.status),
+        terminal: (state) => {
+          if (state.status === 'error') return true;
+          if (state.status === 'saved' || state.status === 'ready') {
+            const hsvcStatus = (state.voice as any)?.availability?.hsvc?.status;
+            return hsvcStatus !== 'queued' && hsvcStatus !== 'training';
+          }
+          return false;
+        },
         subscribe: (message, error) => subscribeVoice(req.params.id, message, error),
-        intervalMs: 5000,
+        intervalMs: 3000,
       });
     } catch (error: any) {
       return errorReply(reply, error, 'Failed to retrieve voice events');
