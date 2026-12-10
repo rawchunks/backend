@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import Depends, FastAPI
@@ -28,7 +29,7 @@ class InitModelRequest(BaseModel):
         "to have been set at startup so that the handler was constructed.",
     )
     init_llm: bool = Field(default=False, description="Whether to initialize LLM as part of this request")
-    lm_model_path: Optional[str] = Field(default=None, description="LLM model path/name (e.g., 'acestep-5Hz-lm-1.7B')")
+    lm_model_path: Optional[str] = Field(default=None, description="LLM model path/name (e.g., 'acestep-5Hz-lm-4B')")
 
 
 def _read_model_supported_tasks(checkpoint_dir: str, model_name: str) -> List[str]:
@@ -138,13 +139,73 @@ def register_model_service_routes(
     Returns: None after route registration side effects on ``app``.
     """
 
-    def _slot_ready(suffix: str) -> bool:
-        if suffix and not getattr(app.state, f"_config_path{suffix}", ""):
-            return True
+    def _slot_loaded(suffix: str) -> bool:
         if not bool(getattr(app.state, f"_initialized{suffix}", False)):
             return False
         slot_handler = getattr(app.state, f"handler{suffix}", None)
         return slot_handler is not None and getattr(slot_handler, "model", None) is not None
+
+    def _slot_ready(suffix: str) -> bool:
+        if suffix and not getattr(app.state, f"_config_path{suffix}", ""):
+            return True
+        return _slot_loaded(suffix)
+
+    def _collect_health_models(current_role: str) -> tuple[Dict[str, bool], bool]:
+        dit_ready = {"turbo": False, "base": False, "sft": False}
+        sep_ready = {
+            "roformer": False,
+            "demucs": False,
+            "msst_debleed": False,
+            "msst_dereverb": False,
+            "msst_6stem": False,
+            "msst_drumkit_5piece": False,
+        }
+        hsvc_ready = False
+        voice_oneshot_ready = False
+        if current_role != "training":
+            for suffix in ("", "2", "3"):
+                raw_cfg = getattr(app.state, f"_config_path{suffix}", "")
+                if not raw_cfg:
+                    continue
+                model_name = (get_model_name(raw_cfg) or str(raw_cfg)).strip().lower()
+                loaded = _slot_loaded(suffix)
+                if model_name.endswith("-turbo"):
+                    dit_ready["turbo"] = loaded
+                elif model_name.endswith("-sft"):
+                    dit_ready["sft"] = loaded
+                elif model_name.endswith("-base"):
+                    dit_ready["base"] = loaded
+            try:
+                from acestep.api.http import separate as separate_http
+
+                sep_ready["roformer"] = bool(separate_http.is_roformer_ready())
+                sep_ready["demucs"] = bool(separate_http.is_demucs_ready())
+                sep_ready["msst_debleed"] = bool(separate_http.is_msst_ready("debleed"))
+                sep_ready["msst_dereverb"] = bool(separate_http.is_msst_ready("dereverb"))
+                sep_ready["msst_6stem"] = bool(separate_http.is_msst_ready("6stem"))
+                sep_ready["msst_drumkit_5piece"] = bool(separate_http.is_msst_ready("drum_kit"))
+            except (ImportError, OSError) as exc:
+                sys.stderr.write(f"[Health] Separator readiness probe unavailable: {exc}\n")
+            try:
+                from acestep.api.http import swap as swap_http
+
+                voice_oneshot_ready = bool(swap_http.is_oneshot_staged())
+                hsvc_ready = bool(swap_http.is_hsvc_staged())
+            except (ImportError, OSError) as exc:
+                sys.stderr.write(f"[Health] HSVC readiness probe unavailable: {exc}\n")
+        models_map = {
+            "turbo": dit_ready["turbo"],
+            "base": dit_ready["base"],
+            "sft": dit_ready["sft"],
+            "roformer": sep_ready["roformer"],
+            "demucs": sep_ready["demucs"],
+            "hsvc": hsvc_ready,
+            "msst_debleed": sep_ready["msst_debleed"],
+            "msst_dereverb": sep_ready["msst_dereverb"],
+            "msst_6stem": sep_ready["msst_6stem"],
+            "msst_drumkit_5piece": sep_ready["msst_drumkit_5piece"],
+        }
+        return models_map, voice_oneshot_ready
 
     @app.get("/health")
     async def health_check():
@@ -157,6 +218,7 @@ def register_model_service_routes(
             else all(_slot_ready(suffix) for suffix in ("", "2", "3"))
         )
         inventory = _collect_model_inventory(app, get_project_root, get_model_name)
+        models_ready, voice_oneshot_ready = _collect_health_models(current_role)
         from fastapi.responses import JSONResponse
         return JSONResponse(status_code=200 if ready else 503, content=wrap_response(
             {
@@ -169,6 +231,8 @@ def register_model_service_routes(
                 "llm_initialized": inventory["llm_initialized"],
                 "loaded_model": inventory["default_model"],
                 "loaded_lm_model": inventory["loaded_lm_model"],
+                "voice_oneshot_ready": voice_oneshot_ready,
+                "models": models_ready,
             }
         ))
 
@@ -176,13 +240,14 @@ def register_model_service_routes(
     async def get_stats(_: None = Depends(verify_api_key)):
         """Get server statistics including job store stats."""
 
-        job_stats = store.get_stats()
+        job_stats = await asyncio.to_thread(store.get_stats)
+        queue_size = await asyncio.to_thread(app.state.job_queue.qsize)
         async with app.state.stats_lock:
             avg_job_seconds = getattr(app.state, "avg_job_seconds", initial_avg_job_seconds)
         return wrap_response(
             {
                 "jobs": job_stats,
-                "queue_size": app.state.job_queue.qsize(),
+                "queue_size": queue_size,
                 "queue_maxsize": queue_maxsize,
                 "avg_job_seconds": avg_job_seconds,
             }

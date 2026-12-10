@@ -7,7 +7,7 @@ from typing import Any, Callable, Dict
 
 import torch
 from fastapi import Depends, FastAPI, HTTPException
-from acestep.api.gpu import run_gpu
+from acestep.api.gpu import ensure_all_handlers_threadsafe, run_gpu
 
 
 def register_reinitialize_route(
@@ -65,7 +65,7 @@ def register_reinitialize_route(
                 if llm_params is None:
                     project_root = get_project_root()
                     checkpoint_dir = os.getenv("ACESTEP_CHECKPOINTS_DIR") or os.path.join(project_root, "checkpoints")
-                    lm_model_path = os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-0.6B").strip()
+                    lm_model_path = (os.getenv("ACESTEP_LM_MODEL_PATH") or "acestep-5Hz-lm-4B").strip() or "acestep-5Hz-lm-4B"
                     backend = os.getenv("ACESTEP_LM_BACKEND", "vllm").strip().lower()
                     lm_device = os.getenv("ACESTEP_LM_DEVICE", os.getenv("ACESTEP_DEVICE", "auto"))
                     lm_offload = env_bool("ACESTEP_LM_OFFLOAD_TO_CPU", False)
@@ -96,18 +96,12 @@ def register_reinitialize_route(
             if handler.model is not None:
                 if hasattr(handler.model, "decoder") and handler.model.decoder is not None:
                     decoder = handler.model.decoder
-                    lycoris_net = getattr(decoder, "_lycoris_net", None)
-                    if lycoris_net is not None and not getattr(handler, "lora_loaded", False):
-                        try:
-                            lycoris_net.restore()
-                        except Exception:
-                            pass
-                        decoder._lycoris_net = None
-                        reloaded.append("Decoder (restored orphaned LoKr)")
                     first_param = next(decoder.parameters(), None)
                     if first_param is not None and first_param.device.type == "cpu":
                         handler.model.decoder = decoder.to(handler.device).to(handler.dtype)
                         reloaded.append("Decoder (moved to GPU)")
+
+            ensure_all_handlers_threadsafe(app.state)
 
             gc.collect()
             if torch.cuda.is_available():

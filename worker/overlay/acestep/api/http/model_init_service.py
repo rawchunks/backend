@@ -108,7 +108,9 @@ def initialize_models_for_request(
     device = os.getenv("ACESTEP_DEVICE", "auto")
 
     ensure_model_downloaded(target_model, checkpoint_dir)
-    ensure_model_downloaded("vae", checkpoint_dir)
+    vae_checkpoint = (os.getenv("ACESTEP_VAE_CHECKPOINT") or "").strip()
+    if not (vae_checkpoint and vae_checkpoint.lower() not in ("official", "vae")):
+        ensure_model_downloaded("vae", checkpoint_dir)
 
     status_msg, ok = handler.initialize_service(
         project_root=project_root,
@@ -129,9 +131,14 @@ def initialize_models_for_request(
 
     loaded_lm_model: Optional[str] = None
     if init_llm:
-        lm_model_path = (requested_lm_model_path or os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-0.6B")).strip()
-        if not lm_model_path:
-            lm_model_path = "acestep-5Hz-lm-0.6B"
+        if requested_lm_model_path is not None:
+            lm_model_path = requested_lm_model_path.strip()
+            if not lm_model_path:
+                raise RuntimeError("Explicit requested_lm_model_path must be non-empty")
+        else:
+            lm_model_path = (os.getenv("ACESTEP_LM_MODEL_PATH") or "acestep-5Hz-lm-4B").strip()
+            if not lm_model_path:
+                lm_model_path = "acestep-5Hz-lm-4B"
 
         os.environ["ACESTEP_INIT_LLM"] = "true"
         os.environ["ACESTEP_LM_MODEL_PATH"] = lm_model_path
