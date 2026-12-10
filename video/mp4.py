@@ -2706,3 +2706,132 @@ class Mp4Writer:
             except Exception:
                 pass
             self._vdat_path.unlink(missing_ok=True)
+
+
+def recompress_frame_h264(image_rgb: Any, crf: int = 29, *, lib_path: str | Path | None = None) -> Any:
+    """Single-frame Cisco OpenH264 H.264 round-trip for LTX-2 conditioning image preprocessing."""
+    if not _has_real_numpy():
+        return image_rgb
+    arr = np.asarray(image_rgb, dtype=np.uint8)
+    h = (int(arr.shape[0]) // 2) * 2
+    w = (int(arr.shape[1]) // 2) * 2
+    if h < 2 or w < 2:
+        return arr
+    cropped = np.ascontiguousarray(arr[:h, :w, :3])
+    i420 = rgb24_to_i420(cropped, w, h, full_range=False)
+    qp = max(1, min(51, int(round(crf))))
+    with OpenH264Encoder(w, h, 1.0, qp=qp, gop=1, lib_path=lib_path) as enc:
+        nals, _is_idr = enc.encode_i420(i420, timestamp_ms=0)
+        sps = enc.sps or b""
+        pps = enc.pps or b""
+    annexb = b"".join(b"\x00\x00\x00\x01" + n for n in ([sps, pps] + nals) if n)
+    with OpenH264Decoder(lib_path=lib_path) as dec:
+        frames = dec.feed_annexb(annexb) + dec.flush()
+    if not frames:
+        return cropped
+    dec_i420, dw, dh, _ts = frames[0]
+    return i420_to_rgb24(dec_i420, dw, dh, matrix=1, full_range=False)
+
+
+# ---------------------------------------------------------------------------
+# Build-time Zero-PyAV Sanitizer for installed `ltx_pipelines` site-packages
+# ---------------------------------------------------------------------------
+
+_LTX_DECODE_OVERRIDE = '''
+import sys as _sys
+if "/app" not in _sys.path:
+    _sys.path.insert(0, "/app")
+import mp4 as _mp4
+
+def get_videostream_fps(path: str) -> float:
+    if is_exr_dir(path):
+        raise ValueError(f"Path '{path}' is an EXR-frame folder and has no embedded FPS; pass fps explicitly.")
+    return _mp4.get_videostream_fps(path)
+
+def get_videostream_metadata(path: str, fps: float | None = None) -> VideoPixelShape:
+    if is_exr_dir(path):
+        if fps is None:
+            raise ValueError(f"Path '{path}' is an EXR-frame folder; fps must be provided.")
+        exr_files = sorted(Path(path).glob("*.exr"))
+        spec = OpenImageIO.ImageBuf(str(exr_files[0])).spec()
+        return VideoPixelShape(batch=1, frames=len(exr_files), height=int(spec.height), width=int(spec.width), fps=float(fps))
+    return _mp4.get_videostream_metadata(path, fps=fps)
+
+def decode_audio_from_file(path: str, device: torch.device, start_time: float = 0.0, max_duration: float | None = None) -> Audio | None:
+    return _mp4.decode_audio_file(path, device=device, start_time=start_time, max_duration=max_duration)
+
+def decode_video_by_frame(path: str, device: DeviceLikeType, starting_frame: int = 0, frame_cap: int | None = None) -> Generator[torch.Tensor]:
+    yield from _mp4.decode_video_by_frame(path, device=device, starting_frame=starting_frame, frame_cap=frame_cap)
+
+def decode_video_from_file(path: str, device: DeviceLikeType, start_time: float = 0.0, max_duration: float | None = None) -> Generator[torch.Tensor]:
+    for chunk in _mp4.decode_video_frames(path, device=device, start_time=start_time, max_duration=max_duration, chunk_size=1):
+        yield chunk
+
+def encode_single_frame(output_file, image_array: np.ndarray, crf: float) -> None:
+    arr = _mp4.recompress_frame_h264(image_array, crf=int(round(crf)))
+    if hasattr(output_file, "write"):
+        np.save(output_file, arr)
+
+def decode_single_frame(video_file) -> np.ndarray:
+    if hasattr(video_file, "read"):
+        return np.load(video_file)
+    for chunk in _mp4.decode_video_frames(str(video_file), device=None, chunk_size=1):
+        return chunk[0]
+    raise ValueError(f"No video frame decoded from {video_file}")
+'''
+
+
+def _imports_pyav(source: str) -> bool:
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "av" or alias.name.startswith("av."):
+                    return True
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module == "av" or node.module.startswith("av."):
+                return True
+    return False
+
+
+def _strip_pyav_imports(source: str) -> str:
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=False)
+    drop_lines: set[int] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Import) and any(a.name == "av" or a.name.startswith("av.") for a in node.names):
+            for ln in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                drop_lines.add(ln)
+        elif isinstance(node, ast.ImportFrom) and node.module and (node.module == "av" or node.module.startswith("av.")):
+            for ln in range(node.lineno, (node.end_lineno or node.lineno) + 1):
+                drop_lines.add(ln)
+    kept = [line for idx, line in enumerate(lines, start=1) if idx not in drop_lines]
+    return "\n".join(kept) + ("\n" if source.endswith("\n") else "")
+
+
+def sanitize_ltx_package(pkg_roots: Sequence[Path] | None = None) -> dict[str, int]:
+    """Rewrite any PyAV imports inside installed `ltx_pipelines` site-packages to use `mp4.py`."""
+    if pkg_roots is None:
+        roots = sorted(
+            {
+                (Path(p).resolve() / "ltx_pipelines")
+                for key in ("purelib", "platlib")
+                if (p := sysconfig.get_paths().get(key)) and (Path(p).resolve() / "ltx_pipelines").is_dir()
+            }
+        )
+    else:
+        roots = [Path(r).resolve() for r in pkg_roots if Path(r).is_dir()]
+
+    patched: dict[str, int] = {}
+    for root in roots:
+        for py_file in sorted(root.rglob("*.py")):
+            src = py_file.read_text(encoding="utf-8")
+            if not _imports_pyav(src):
+                continue
+            cleaned = _strip_pyav_imports(src)
+            if py_file.name == "decode.py":
+                cleaned = cleaned.rstrip() + "\n" + _LTX_DECODE_OVERRIDE
+            py_file.write_text(cleaned, encoding="utf-8")
+            py_compile.compile(str(py_file), doraise=True)
+            patched[py_file.name] = patched.get(py_file.name, 0) + 1
+    return patched
