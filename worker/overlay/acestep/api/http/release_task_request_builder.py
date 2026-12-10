@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 
@@ -31,10 +32,42 @@ def build_generate_music_request(
 
     reference_audio = overrides.pop("reference_audio_path", None) or parser.str("reference_audio_path") or None
     src_audio = overrides.pop("src_audio_path", None) or parser.str("src_audio_path") or None
+    src_audio_local = overrides.pop("src_audio_local_path", None) or parser.str("src_audio_local_path") or None
 
     track_classes = parser.get("track_classes")
     if track_classes is not None and isinstance(track_classes, str):
         track_classes = [track_classes]
+
+    sections = parser.get("sections")
+    if isinstance(sections, str) and sections.strip():
+        try:
+            sections = json.loads(sections)
+        except Exception:
+            sections = None
+    midi_events = parser.get("midi_events")
+    if isinstance(midi_events, str) and midi_events.strip():
+        try:
+            midi_events = json.loads(midi_events)
+        except Exception:
+            midi_events = None
+    lego_context_track_ids = parser.get("lego_context_track_ids")
+    if isinstance(lego_context_track_ids, str) and lego_context_track_ids.strip():
+        try:
+            parsed_ids = json.loads(lego_context_track_ids)
+            lego_context_track_ids = parsed_ids if isinstance(parsed_ids, list) else [lego_context_track_ids]
+        except Exception:
+            lego_context_track_ids = [s.strip() for s in lego_context_track_ids.split(",") if s.strip()]
+
+    raw_seed = parser.get("seed", -1)
+    raw_use_random_seed = parser.get("use_random_seed")
+    if raw_use_random_seed is None:
+        has_explicit_seed = (
+            (isinstance(raw_seed, int) and not isinstance(raw_seed, bool) and raw_seed >= 0)
+            or (isinstance(raw_seed, str) and raw_seed.strip() not in ("", "-1"))
+        )
+        use_random_seed = not has_explicit_seed
+    else:
+        use_random_seed = parser.bool("use_random_seed", True)
 
     thinking_flag = parser.bool("thinking")
     default_dcw_scaler = 0.02 if thinking_flag else 0.05
@@ -64,9 +97,12 @@ def build_generate_music_request(
         vocal_language=parser.str("vocal_language", "en"),
         inference_steps=parser.int("inference_steps", 8),
         guidance_scale=parser.float("guidance_scale", 7.0),
-        use_random_seed=parser.bool("use_random_seed", True),
-        seed=parser.get("seed", -1),
+        use_random_seed=use_random_seed,
+        seed=raw_seed,
         batch_size=parser.int("batch_size"),
+        sections=sections,
+        midi_events=midi_events,
+        lego_context_track_ids=lego_context_track_ids,
         repainting_start=parser.float("repainting_start", 0.0),
         repainting_end=parser.float("repainting_end"),
         instruction=parser.str("instruction", default_dit_instruction),
@@ -75,6 +111,7 @@ def build_generate_music_request(
         audio_code_string=parser.str("audio_code_string"),
         reference_audio_path=reference_audio,
         src_audio_path=src_audio,
+        src_audio_local_path=src_audio_local,
         task_type=parser.str("task_type", "text2music"),
         chunk_mask_mode=(parser.str("chunk_mask_mode") or None),
         repaint_latent_crossfade_frames=parser.int(
@@ -108,6 +145,8 @@ def build_generate_music_request(
         dcw_high_scaler=parser.float("dcw_high_scaler", default_dcw_high_scaler),
         dcw_wavelet=parser.str("dcw_wavelet", "haar"),
         audio_format=parser.str("audio_format", "mp3"),
+        watermark_code=parser.int("watermark_code"),
+        skip_watermark=parser.bool("skip_watermark", False),
         use_tiled_decode=parser.bool("use_tiled_decode", True),
         lm_model_path=parser.str("lm_model_path") or None,
         lm_backend=parser.str("lm_backend", "vllm"),

@@ -2,11 +2,44 @@
 
 from __future__ import annotations
 
-from typing import List, Literal, Optional, Union
+from typing import Any, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from acestep.constants import DEFAULT_DIT_INSTRUCTION
+
+
+class MusicSection(BaseModel):
+    """Structured MusicLayout section describing bar bounds, harmony, and active stems."""
+
+    label: str = Field(default="section", min_length=1, max_length=64)
+    start_bar: int = Field(default=0, ge=0, alias="startBar")
+    end_bar: int = Field(default=1, gt=0, alias="endBar")
+    chords: List[str] = Field(default_factory=list)
+    active_tracks: List[str] = Field(default_factory=list, alias="activeTracks")
+    start_sec: Optional[float] = Field(default=None, ge=0.0, alias="startSec")
+    end_sec: Optional[float] = Field(default=None, gt=0.0, alias="endSec")
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class MidiEvent(BaseModel):
+    """Structured MIDI note event for MIDI-REPA (arXiv:2610.20967) & MusicLayout conditioning."""
+
+    pitch: int = Field(..., ge=0, le=127)
+    start_sec: float = Field(..., ge=0.0, alias="startSec")
+    end_sec: float = Field(..., gt=0.0, alias="endSec")
+    velocity: int = Field(default=100, ge=0, le=127)
+    channel: int = Field(default=0, ge=0, le=15)
+    track_role: str = Field(default="melody", min_length=1, max_length=64, alias="trackRole")
+
+    @model_validator(mode="after")
+    def _validate_span(self) -> "MidiEvent":
+        if float(self.end_sec) <= float(self.start_sec):
+            raise ValueError("MidiEvent end_sec must be strictly greater than start_sec")
+        return self
+
+    model_config = ConfigDict(populate_by_name=True)
 
 
 class GenerateMusicRequest(BaseModel):
@@ -38,7 +71,7 @@ class GenerateMusicRequest(BaseModel):
     lora_manifest_url: Optional[str] = Field(default=None, min_length=1)
     lora_manifest_digest: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     lora_alpha: float = Field(default=1.0, ge=0.0, le=1.0)
-    adapter_type: Optional[Literal["lora", "lokr"]] = None
+    adapter_type: Optional[Literal["lora"]] = None
 
     bpm: Optional[int] = None
     key_scale: str = ""
@@ -51,8 +84,21 @@ class GenerateMusicRequest(BaseModel):
 
     reference_audio_path: Optional[str] = None
     src_audio_path: Optional[str] = None
+    src_audio_local_path: Optional[str] = None
     audio_duration: Optional[float] = None
-    batch_size: Optional[int] = None
+    batch_size: Optional[int] = Field(default=None, ge=1, le=4)
+    sections: Optional[List[MusicSection]] = Field(
+        default=None,
+        description="Optional MusicLayout section array (bar boundaries, chord hints, active tracks) for 5Hz-LM/DiT structural conditioning.",
+    )
+    midi_events: Optional[List[MidiEvent]] = Field(
+        default=None,
+        description="Optional structured MIDI note events for bar-aligned MIDI-REPA harmonic/melodic conditioning.",
+    )
+    lego_context_track_ids: Optional[List[str]] = Field(
+        default=None,
+        description="Optional track/stem identifiers providing harmonic/rhythmic context for lego layering.",
+    )
 
     repainting_start: float = 0.0
     repainting_end: Optional[float] = None
@@ -154,10 +200,20 @@ class GenerateMusicRequest(BaseModel):
         default="mp3",
         description="Output audio format. Supported formats: 'flac', 'mp3', 'opus', 'aac', 'wav', 'wav32'. Default: 'mp3'",
     )
+    watermark_code: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=0xFFFF,
+        description="Optional 12-bit or 16-bit AudioSeal watermark code embedded in generated audio.",
+    )
+    skip_watermark: bool = Field(
+        default=False,
+        description="Skip intermediate watermark when a downstream voice swap will watermark the final master.",
+    )
     use_tiled_decode: bool = True
 
     # 5Hz LM (server-side): used for metadata completion and (when thinking=True) codes generation.
-    lm_model_path: Optional[str] = None  # e.g. "acestep-5Hz-lm-0.6B"
+    lm_model_path: Optional[str] = None  # e.g. "acestep-5Hz-lm-4B"
     lm_backend: Literal["vllm", "pt", "mlx"] = "vllm"
 
     constrained_decoding: bool = True
@@ -183,6 +239,8 @@ class GenerateMusicRequest(BaseModel):
             raise ValueError("Adapter manifest URL and digest are required together")
         if self.lora_path and self.lora_manifest_url:
             raise ValueError("Choose a local LoRA path or an immutable manifest")
+        if self.reference_audio_path and self.model and self.model.endswith("-turbo"):
+            raise ValueError("reference_audio_path is not supported on turbo models; use xl-sft")
         if self.chunk_mask_mode is None:
             has_explicit_bounds = (
                 self.repainting_end is not None
@@ -198,8 +256,4 @@ class GenerateMusicRequest(BaseModel):
             self.dcw_enabled = False
         return self
 
-    class Config:
-        """Legacy pydantic config preserving prior population semantics."""
-
-        allow_population_by_field_name = True
-        allow_population_by_alias = True
+    model_config = ConfigDict(populate_by_name=True)
