@@ -1372,14 +1372,15 @@ export async function stageToR2(
 ): Promise<string> {
   const cleanKey = objectKey(key);
   assertUploadInput(data, contentType);
+  const effectiveCacheControl = resolveR2CacheControl(bucket, cleanKey, options.cacheControl);
   if (process.env.VITEST) {
-    return uploadToR2(bucket, cleanKey, data, contentType, options.cacheControl);
+    return uploadToR2(bucket, cleanKey, data, contentType, effectiveCacheControl);
   }
   const destination = getR2Url(bucket, cleanKey);
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
 
   if (/^audio\//i.test(contentType)) {
-    cacheWavPeaks(destination, buf);
+    setImmediate(() => cacheWavPeaks(destination, buf));
   }
 
   const entry: InFlightUpload = {
@@ -1389,6 +1390,7 @@ export async function stageToR2(
     uploading: true,
   };
   inFlightUploads.set(destination, entry);
+  cacheMediaEntry(destination, buf, contentType, 180_000);
 
   const blobKey = `r2:blob:${destination}`;
   const ctKey = `r2:blob:ct:${destination}`;
@@ -1396,71 +1398,271 @@ export async function stageToR2(
   const inflightKey = `r2:inflight:${destination}`;
   const uploadingKey = `r2:uploading:${destination}`;
 
+  const workerLocalPath = options.workerSource ? extractWorkerLocalPath(options.workerSource) : null;
+  if (workerLocalPath) {
+    rememberWorkerLocalPath(destination, workerLocalPath);
+  }
+
+  const inflightSource = getLocalPodMediaUrl(destination) ?? options.workerSource;
   if (hasValkeyConfig()) {
-    const markUploading = loadValkey()
-      .then(({ valkeyWips }) => valkeyWips.set(uploadingKey, '1', 'EX', 120))
-      .catch(() => {});
-    if (options.workerSource) {
-      await Promise.all([
-        markUploading,
-        loadValkey()
-          .then(({ valkeyWips }) => valkeyWips.set(inflightKey, options.workerSource!, 'EX', 180))
-          .catch(() => {}),
-      ]);
-    } else if (buf.byteLength <= MAX_VALKEY_BLOB_BYTES) {
+    const preflight: Promise<unknown>[] = [
+      loadValkey()
+        .then(({ valkeyWips }) => {
+          const pipe = valkeyWips.pipeline().set(uploadingKey, '1', 'EX', 120);
+          if (inflightSource) pipe.set(inflightKey, inflightSource, 'EX', 180);
+          if (workerLocalPath) pipe.set(`r2:worker-path:${destination}`, workerLocalPath, 'EX', WORKER_PATH_TTL_SEC);
+          return pipe.exec();
+        })
+        .catch((err) => {
+          console.warn('[r2] Failed to write stageToR2 Valkey markers:', destination, formatError(err));
+        }),
+    ];
+    const stagedWavHeader = parseWavRangeHeader(buf);
+    if (stagedWavHeader) setCachedWavHeader(destination, stagedWavHeader);
+    const serializedWavHeader = stagedWavHeader ? serializeWavRangeHeader(stagedWavHeader) : null;
+    if (buf.byteLength <= MAX_VALKEY_BLOB_BYTES) {
       const writeBlob = async () => {
         const { valkeyCache } = await loadValkey();
-        await valkeyCache
+        const pipe = valkeyCache
           .pipeline()
           .set(blobKey, buf, 'EX', 90)
           .set(ctKey, contentType, 'EX', 90)
-          .del(pendingKey)
-          .exec();
+          .del(pendingKey);
+        if (serializedWavHeader) {
+          pipe.set(wavHeaderCacheKey(destination), serializedWavHeader, 'EX', WAV_HEADER_VALKEY_TTL_SEC);
+        }
+        await pipe.exec();
       };
-      if (buf.byteLength <= SYNC_VALKEY_BLOB_BYTES) {
-        await Promise.all([markUploading, writeBlob().catch(() => {})]);
+      if (!inflightSource && buf.byteLength <= SYNC_VALKEY_BLOB_BYTES) {
+        preflight.push(
+          writeBlob().catch((err) => {
+            console.warn('[r2] Failed to stage sync Valkey blob:', destination, formatError(err));
+          }),
+        );
+        await Promise.all(preflight);
       } else {
-        await Promise.all([
-          markUploading,
+        preflight.push(
           loadValkey()
             .then(({ valkeyCache }) => valkeyCache.set(pendingKey, '1', 'EX', 30))
-            .catch(() => {}),
-        ]);
-        void writeBlob().catch(async () => {
+            .catch((err) => {
+              console.warn('[r2] Failed to mark pending Valkey blob:', destination, formatError(err));
+            }),
+        );
+        await Promise.all(preflight);
+        void writeBlob().catch(async (err) => {
+          console.warn('[r2] Failed to stage async Valkey blob:', destination, formatError(err));
           await loadValkey()
             .then(({ valkeyCache }) => valkeyCache.del(pendingKey))
-            .catch(() => {});
+            .catch((delErr) => {
+              console.warn('[r2] Failed to clear pending Valkey blob marker:', destination, formatError(delErr));
+            });
         });
       }
     } else {
-      await markUploading;
+      if (serializedWavHeader) {
+        preflight.push(
+          loadValkey()
+            .then(({ valkeyCache }) =>
+              valkeyCache.set(wavHeaderCacheKey(destination), serializedWavHeader, 'EX', WAV_HEADER_VALKEY_TTL_SEC),
+            )
+            .catch((hdrErr) => {
+              console.warn('[r2] Failed to cache staged WAV header in Valkey:', destination, formatError(hdrErr));
+            }),
+        );
+      }
+      await Promise.all(preflight);
     }
   }
 
-  const uploadPromise = uploadToR2(bucket, cleanKey, buf, contentType, options.cacheControl).finally(() => {
-    entry.uploading = false;
-    cacheMediaEntry(destination, buf, contentType, 180_000);
-    setTimeout(() => {
-      if (inFlightUploads.get(destination) === entry) {
-        inFlightUploads.delete(destination);
+  const hadValkeyBlob = buf.byteLength <= MAX_VALKEY_BLOB_BYTES;
+  let persisted = false;
+  const uploadPromise = retryPersist(
+    () => uploadToR2(bucket, cleanKey, buf, contentType, effectiveCacheControl),
+    `upload ${destination}`,
+  )
+    .then((uploaded) => {
+      persisted = true;
+      return uploaded;
+    })
+    .finally(() => {
+      entry.uploading = false;
+      cacheMediaEntry(destination, buf, contentType, persisted ? 180_000 : 600_000, entry.etag);
+      setTimeout(() => {
+        if (inFlightUploads.get(destination) === entry) {
+          inFlightUploads.delete(destination);
+        }
+      }, persisted ? 120_000 : 600_000).unref?.();
+      if (hasValkeyConfig()) {
+        void loadValkey()
+          .then(({ valkeyWips, valkeyCache }) =>
+            Promise.all([
+              persisted && inflightSource
+                ? valkeyWips.del(inflightKey, uploadingKey)
+                : valkeyWips.del(uploadingKey),
+              persisted && hadValkeyBlob ? valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
+            ]),
+          )
+          .catch((err) => {
+            console.warn('[r2] Failed to clean stageToR2 Valkey markers:', destination, formatError(err));
+          });
       }
-    }, 120_000).unref?.();
-    if (hasValkeyConfig()) {
-      void loadValkey()
-        .then(({ valkeyWips, valkeyCache }) =>
-          Promise.all([
-            options.workerSource
-              ? valkeyWips.del(inflightKey, uploadingKey)
-              : valkeyWips.del(uploadingKey),
-            valkeyCache.del(blobKey, ctKey, pendingKey),
-          ]),
-        )
-        .catch(() => {});
-    }
-  });
+    });
   entry.uploadPromise = uploadPromise;
   void uploadPromise.catch((err) => {
     console.error(`[r2] Background media upload failed for ${destination}:`, err);
+  });
+  return destination;
+}
+
+async function stageWorkerAudioToR2(
+  bucket: R2Bucket,
+  cleanKey: string,
+  sourceUrl: string,
+  fallbackContentType: string,
+): Promise<string> {
+  // Validate source URL synchronously so malformed/disallowed URLs fail before returning.
+  sourceLocation(sourceUrl);
+  const destination = getR2Url(bucket, cleanKey);
+  const existing = inFlightUploads.get(destination);
+  if (existing?.uploading) {
+    return destination;
+  }
+
+  const blobKey = `r2:blob:${destination}`;
+  const ctKey = `r2:blob:ct:${destination}`;
+  const pendingKey = `r2:blob:pending:${destination}`;
+  const inflightKey = `r2:inflight:${destination}`;
+  const uploadingKey = `r2:uploading:${destination}`;
+
+  const bufferPromise = retryPersist(
+    () => readAudio(sourceUrl, fallbackContentType),
+    `fetch ${destination}`,
+  );
+  const entry: InFlightUpload = {
+    buffer: null,
+    bufferPromise,
+    contentType: fallbackContentType,
+    uploadPromise: Promise.resolve(destination),
+    uploading: true,
+  };
+  inFlightUploads.set(destination, entry);
+
+  const localPath = extractWorkerLocalPath(sourceUrl);
+  if (localPath) {
+    rememberWorkerLocalPath(destination, localPath);
+  }
+
+  if (hasValkeyConfig()) {
+    await loadValkey()
+      .then(({ valkeyWips }) => {
+        const pipe = valkeyWips
+          .pipeline()
+          .set(uploadingKey, '1', 'EX', 180)
+          .set(inflightKey, sourceUrl, 'EX', 180);
+        if (localPath) {
+          pipe.set(`r2:worker-path:${destination}`, localPath, 'EX', WORKER_PATH_TTL_SEC);
+        }
+        return pipe.exec();
+      })
+      .catch((err) => {
+        console.warn('[r2] Failed to write worker stage Valkey markers:', destination, formatError(err));
+      });
+  }
+
+  const uploadPromise = (async (): Promise<string> => {
+    let valkeyWritePromise: Promise<unknown> | null = null;
+    let persisted = false;
+    try {
+      const { buffer, contentType } = await bufferPromise;
+      entry.buffer = buffer;
+      entry.contentType = contentType;
+      cacheMediaEntry(destination, buffer, contentType, 180_000);
+      if (/^audio\//i.test(contentType)) {
+        setImmediate(() => cacheWavPeaks(destination, buffer));
+      }
+      if (hasValkeyConfig()) {
+        const workerWavHeader = parseWavRangeHeader(buffer);
+        if (workerWavHeader) setCachedWavHeader(destination, workerWavHeader);
+        const serializedWorkerHeader = workerWavHeader ? serializeWavRangeHeader(workerWavHeader) : null;
+        if (buffer.byteLength <= MAX_VALKEY_BLOB_BYTES) {
+          valkeyWritePromise = loadValkey()
+            .then(({ valkeyCache }) => {
+              const pipe = valkeyCache
+                .pipeline()
+                .set(blobKey, buffer, 'EX', 90)
+                .set(ctKey, contentType, 'EX', 90)
+                .del(pendingKey);
+              if (serializedWorkerHeader) {
+                pipe.set(wavHeaderCacheKey(destination), serializedWorkerHeader, 'EX', WAV_HEADER_VALKEY_TTL_SEC);
+              }
+              return pipe.exec();
+            })
+            .catch((err) => {
+              console.warn('[r2] Failed to stage worker Valkey blob:', destination, formatError(err));
+            });
+        } else if (serializedWorkerHeader) {
+          valkeyWritePromise = loadValkey()
+            .then(({ valkeyCache }) =>
+              valkeyCache.set(wavHeaderCacheKey(destination), serializedWorkerHeader, 'EX', WAV_HEADER_VALKEY_TTL_SEC),
+            )
+            .catch((err) => {
+              console.warn('[r2] Failed to cache worker WAV header in Valkey:', destination, formatError(err));
+            });
+        }
+      }
+      const effectiveCacheControl = resolveR2CacheControl(bucket, cleanKey);
+      const uploaded = await retryPersist(
+        () => uploadToR2(bucket, cleanKey, buffer, contentType, effectiveCacheControl),
+        `upload ${destination}`,
+      );
+      persisted = true;
+      return uploaded;
+    } finally {
+      if (valkeyWritePromise) {
+        await valkeyWritePromise.catch((err) => {
+          console.warn('[r2] Worker Valkey blob staging promise rejected:', destination, formatError(err));
+        });
+      }
+      entry.uploading = false;
+      if (entry.buffer) {
+        cacheMediaEntry(destination, entry.buffer, entry.contentType, persisted ? 180_000 : 600_000, entry.etag);
+        setTimeout(() => {
+          if (inFlightUploads.get(destination) === entry) {
+            inFlightUploads.delete(destination);
+          }
+        }, persisted ? 120_000 : 600_000).unref?.();
+      } else if (inFlightUploads.get(destination) === entry) {
+        inFlightUploads.delete(destination);
+      }
+      if (hasValkeyConfig()) {
+        const hadValkeyBlob = Boolean(valkeyWritePromise);
+        const workerBinKey = persisted && localPath ? `worker:audio:bin:${localPath.slice(localPath.lastIndexOf('/') + 1)}` : null;
+        void loadValkey()
+          .then((mod) =>
+            Promise.all([
+              persisted
+                ? mod.valkeyWips.del(inflightKey, uploadingKey)
+                : mod.valkeyWips.del(uploadingKey),
+              persisted && hadValkeyBlob ? mod.valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
+              workerBinKey
+                ? Promise.resolve()
+                    .then(() => mod.valkey.expire(workerBinKey, 60))
+                    .catch((err) => {
+                      console.warn('[r2] Failed to expire worker audio cache key:', workerBinKey, formatError(err));
+                    })
+                : Promise.resolve(),
+            ]),
+          )
+          .catch((err) => {
+            console.warn('[r2] Failed to clean worker stage Valkey markers:', destination, formatError(err));
+          });
+      }
+    }
+  })();
+
+  entry.uploadPromise = uploadPromise;
+  void uploadPromise.catch((err) => {
+    console.error(`[r2] Background worker media persist failed for ${destination}:`, err);
   });
   return destination;
 }
@@ -1475,13 +1677,16 @@ export async function persistAudioToR2(
   const owned = parseR2Url(sourceUrl);
   const cleanKey = objectKey(key);
   if (owned?.bucket === bucket && owned.key === cleanKey) return destination;
-  const { buffer, contentType } = await readAudio(sourceUrl, fallbackContentType);
-  const backgroundUpload =
+  const isBackgroundKey =
     !process.env.VITEST &&
-    /^audio\//i.test(contentType) &&
     ((bucket === 'versions' &&
       (cleanKey.startsWith('stems/') || cleanKey.startsWith('edits/') || cleanKey.startsWith('sections/'))) ||
       (bucket === 'songs' && cleanKey.startsWith('generated/')));
+  if (isBackgroundKey && !owned && isWorkerAudioSource(sourceUrl)) {
+    return stageWorkerAudioToR2(bucket, cleanKey, sourceUrl, fallbackContentType);
+  }
+  const { buffer, contentType } = await readAudio(sourceUrl, fallbackContentType);
+  const backgroundUpload = isBackgroundKey && /^audio\//i.test(contentType);
   if (backgroundUpload) {
     return stageToR2(bucket, cleanKey, buffer, contentType, { workerSource: sourceUrl });
   }
