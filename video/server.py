@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import torch
-from fastapi import FastAPI, Header, Response
+from fastapi import Depends, FastAPI, Header, Response
 
 import config
 import engine as eng
@@ -136,27 +136,24 @@ def ready() -> Response:
     return Response(content='{"ready":true}', media_type="application/json", status_code=200)
 
 
-@app.post("/warm")
-def warm(hold_ms: int = 0, authorization: str | None = Header(default=None)) -> dict[str, object]:
-    stream.check_auth(authorization)
+@app.post("/warm", dependencies=[Depends(stream.require_auth)])
+def warm(hold_ms: int = 0) -> dict[str, object]:
     return eng.engine.warm(hold_ms=hold_ms)
 
 
-@app.post("/demand")
-def set_demand(req: DemandRequest, authorization: str | None = Header(default=None)) -> dict[str, object]:
-    stream.check_auth(authorization)
+@app.post("/demand", dependencies=[Depends(stream.require_auth)])
+def set_demand(req: DemandRequest) -> dict[str, object]:
     total = fleet.demand_tracker.set_job(req.job_id, req.desired, req.ttl_sec)
     fleet.burst_scaler.trigger(total, fleet.fleet_dispatcher.active_burst_in_flight())
     return {"ok": True, "desired": total, "burst_ready": len(fleet.fleet_dispatcher.discover_burst_ips())}
 
 
-@app.post("/cancel")
+@app.post("/cancel", dependencies=[Depends(stream.require_auth)])
 def cancel_jobs(
     req: CancelRequest,
     authorization: str | None = Header(default=None),
     x_internal_direct: str | None = Header(default=None),
 ) -> dict[str, object]:
-    stream.check_auth(authorization)
     matched = eng.cancellation_registry.cancel(
         request_id=req.request_id,
         job_id=req.job_id,
@@ -183,16 +180,14 @@ def metrics_demand() -> dict[str, object]:
     return {"desired": desired, "active_jobs": jobs, "burst_ready": len(fleet.fleet_dispatcher.discover_burst_ips())}
 
 
-@app.get("/negative-embed")
-def negative_embed(authorization: str | None = Header(default=None)) -> dict[str, object]:
-    stream.check_auth(authorization)
+@app.get("/negative-embed", dependencies=[Depends(stream.require_auth)])
+def negative_embed() -> dict[str, object]:
     eng.engine._ensure_base_loaded()
     return {"neg_prompt_embeds_b64": eng.engine.neg_embeds_b64}
 
 
-@app.post("/encode")
-def encode_batch(req: EncodeRequest, authorization: str | None = Header(default=None)) -> dict[str, object]:
-    stream.check_auth(authorization)
+@app.post("/encode", dependencies=[Depends(stream.require_auth)])
+def encode_batch(req: EncodeRequest) -> dict[str, object]:
     t0 = time.monotonic()
     embed_ids, cached_hits = eng.ensure_prompt_embeds_batch(req.prompts)
     out: dict[str, object] = {

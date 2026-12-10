@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import HTTPException, Request, Response
+from fastapi import Header, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 import config
@@ -35,6 +35,11 @@ def check_auth(authorization: str | None) -> None:
     expected = f"Bearer {config.API_KEY}"
     if not authorization or not hmac.compare_digest(authorization.strip(), expected):
         raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+def require_auth(authorization: str | None = Header(default=None)) -> str | None:
+    check_auth(authorization)
+    return authorization
 
 
 def validate_fps(fps: float) -> float:

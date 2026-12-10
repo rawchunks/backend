@@ -10,7 +10,7 @@ GCS_TRANSPORT = os.environ.get("GCS_TRANSPORT", "grpc").strip().lower()
 GCS_WORKERS = max(4, min(64, int(os.environ.get("GCS_WORKERS", "32"))))
 GCS_CHUNK_BYTES = max(8, int(os.environ.get("GCS_CHUNK_MB", "32"))) * 1024 * 1024
 
-API_KEY = os.environ.get("VIDEO_API_KEY", "").strip()
+API_KEY = os.environ.get("ACESTEP_API_KEY", "").strip()
 WORKER_ROLE = os.environ.get("WORKER_ROLE", "all").strip().lower()  # "all" | "render"
 LTX_PRECISION = os.environ.get("LTX_PRECISION", "nvfp4").strip().lower()  # "nvfp4" | "fp8" | "bf16"
 COMPILE_BACKEND = os.environ.get("LTX_COMPILE_BACKEND", "ltx_kernels_inductor").strip()
