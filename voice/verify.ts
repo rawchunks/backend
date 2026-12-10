@@ -385,3 +385,182 @@ async function promoteExtraClips(
   });
   return promoted;
 }
+
+async function clearEphemeralState(id: string): Promise<void> {
+  await purgeExtraClips(id);
+  await valkey.del(challengeKey(id), referenceKey(id), attestKey(id), extraClipsKey(id)).catch((err) => {
+    warnVerify(`clearEphemeralState(${id})`, err);
+    return 0;
+  });
+}
+
+async function isolateIfNeeded(
+  verification: Verification,
+  buffer: Buffer,
+  filename: string,
+  embed: EmbedResult,
+  deps: VerifyDeps,
+): Promise<EmbedResult> {
+  if (!embed.needs_isolation) return embed;
+
+  const taskId = `verify-iso-${verification.id}`;
+  const separated = await deps.worker.separate(
+    {
+      src_audio_path: verification.staging_url,
+      stem_type: 'lead',
+      model: 'bs_roformer',
+      wait: true,
+    },
+    { idempotencyKey: taskId },
+  );
+
+  let vocalUrl = separated.stems?.lead ?? separated.stems?.vocals;
+  if (!vocalUrl && (separated.status === 'pending' || separated.status === 'processing')) {
+    const { subscribeTask } = await import('../broker/valkey.js');
+    const deadline = Date.now() + 18_000;
+    let wake: (() => void) | null = null;
+    const triggerWake = () => {
+      const fn = wake;
+      wake = null;
+      fn?.();
+    };
+    const stopSub = await subscribeTask(
+      separated.task_id,
+      () => triggerWake(),
+      () => triggerWake(),
+    ).catch((err) => {
+      warnVerify(`isolateIfNeeded.subscribe(${separated.task_id})`, err);
+      return null;
+    });
+    try {
+      while (Date.now() < deadline) {
+        const queried = await deps.worker.queryResult([separated.task_id], 'acestep-v15-xl-base');
+        const item = queried.results[separated.task_id];
+        const stemUrl = item?.stems?.lead ?? item?.stems?.vocals;
+        if (item?.status === 'ready' && stemUrl) {
+          vocalUrl = stemUrl;
+          break;
+        }
+        if (item?.status === 'error') break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await new Promise<void>((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (wake === finish) wake = null;
+            resolve();
+          };
+          wake = finish;
+          const timer = setTimeout(finish, Math.min(1500, remaining));
+          timer.unref?.();
+        });
+      }
+    } finally {
+      await stopSub?.().catch((err) => warnVerify(`isolateIfNeeded.stopSub(${separated.task_id})`, err));
+    }
+  }
+
+  if (!vocalUrl || vocalUrl === verification.staging_url) {
+    return embed;
+  }
+
+  const isolated = await deps.readAudio(vocalUrl);
+  try {
+    return await deps.embedAudio(isolated.buffer, filename, {
+      minActiveSec: VOICE_POLICY.minActiveSec,
+    });
+  } finally {
+    isolated.buffer.fill(0);
+  }
+}
+
+async function mintChallenge(
+  id: string,
+  input: {
+    encoder: string;
+    referenceEmbeddings: number[][];
+    extension: string;
+    mimeType: string;
+    attempts: number;
+    instruction?: string;
+    band?: 'pass' | 'borderline' | 'fail';
+  },
+): Promise<{ challenge: ChallengePayload; challengeHash: string }> {
+  const phrase = generateChallengePhrase(6);
+  const expiresAt = new Date(Date.now() + VOICE_POLICY.challengeTtlSec * 1000).toISOString();
+  const instruction = input.instruction ?? DEFAULT_INSTRUCTION;
+  const stored: StoredChallenge = {
+    phrase,
+    expiresAt,
+    instruction,
+    encoder: input.encoder,
+    referenceEmbeddings: input.referenceEmbeddings,
+  };
+  const ref: StoredReference = {
+    encoder: input.encoder,
+    referenceEmbeddings: input.referenceEmbeddings,
+    extension: input.extension,
+    mimeType: input.mimeType,
+  };
+  await Promise.all([
+    valkey.set(challengeKey(id), JSON.stringify(stored), 'EX', VOICE_POLICY.challengeTtlSec),
+    valkey.set(referenceKey(id), JSON.stringify(ref), 'EX', 600),
+  ]);
+  return {
+    challenge: {
+      phrase,
+      expiresAt,
+      instruction,
+      remainingAttempts: Math.max(0, VOICE_POLICY.maxAttempts - input.attempts),
+      maxAttempts: VOICE_POLICY.maxAttempts,
+      ...(input.band ? { band: input.band } : {}),
+    },
+    challengeHash: sha256(phrase),
+  };
+}
+
+async function mintAttestation(
+  verification: Verification,
+  userAddress: string,
+  extension: string,
+  mimeType: string,
+): Promise<AttestationPayload> {
+  const nonce = randomBytes(16).toString('hex');
+  const issuedAt = new Date().toISOString();
+  const expiresAt = new Date(Date.now() + VOICE_POLICY.attestTtlSec * 1000).toISOString();
+  const message = buildAttestationMessage({
+    verificationId: verification.id,
+    sampleHash: verification.sample_hash,
+    policyVersion: VOICE_POLICY.policyVersion,
+    policyHash: ATTESTATION_POLICY_HASH,
+    address: userAddress,
+    nonce,
+    issuedAt,
+  });
+  const stored: StoredAttestation = {
+    verificationId: verification.id,
+    sampleHash: verification.sample_hash,
+    policyVersion: VOICE_POLICY.policyVersion,
+    policyHash: ATTESTATION_POLICY_HASH,
+    nonce,
+    issuedAt,
+    expiresAt,
+    userAddress,
+    expectedMessage: message,
+    extension,
+    mimeType,
+  };
+  await valkey.set(attestKey(verification.id), JSON.stringify(stored), 'EX', VOICE_POLICY.attestTtlSec);
+  return {
+    verificationId: verification.id,
+    policyVersion: VOICE_POLICY.policyVersion,
+    policyHash: ATTESTATION_POLICY_HASH,
+    nonce,
+    message,
+    clauses: [...ATTESTATION_CLAUSES],
+    expiresAt,
+  };
+}
