@@ -737,3 +737,859 @@ class OpenH264Decoder:
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# Color conversion: BT.709 / BT.601 YUV420p <-> RGB24 (NumPy vectorized + pure fallback)
+# ---------------------------------------------------------------------------
+
+
+def i420_to_rgb24(
+    i420: bytes | bytearray,
+    width: int,
+    height: int,
+    *,
+    matrix: int = 1,
+    full_range: bool = False,
+) -> Any:
+    """Convert tightly-packed I420 bytes into `(H, W, 3)` `uint8` RGB ndarray (or flat `bytes` without NumPy)."""
+    y_size = width * height
+    uv_w = width // 2
+    uv_h = height // 2
+    uv_size = uv_w * uv_h
+
+    # Matrix coefficients (Kr, Kb): BT.709 (1) vs BT.601 (5/6)
+    if matrix in (5, 6):
+        kr, kb = 0.299, 0.114
+    else:
+        kr, kb = 0.2126, 0.0722
+    kg = 1.0 - kr - kb
+    c_rv = 2.0 * (1.0 - kr)
+    c_bu = 2.0 * (1.0 - kb)
+    c_gu = -2.0 * kb * (1.0 - kb) / kg
+    c_gv = -2.0 * kr * (1.0 - kr) / kg
+
+    if _has_real_numpy():
+        buf = np.frombuffer(i420, dtype=np.uint8)
+        y = buf[:y_size].reshape(height, width).astype(np.float32)
+        u = buf[y_size : y_size + uv_size].reshape(uv_h, uv_w).repeat(2, axis=0).repeat(2, axis=1).astype(np.float32)
+        v = buf[y_size + uv_size : y_size + 2 * uv_size].reshape(uv_h, uv_w).repeat(2, axis=0).repeat(2, axis=1).astype(np.float32)
+        if full_range:
+            yf = y
+            uf = u - 128.0
+            vf = v - 128.0
+        else:
+            yf = (y - 16.0) * (255.0 / 219.0)
+            uf = (u - 128.0) * (255.0 / 224.0)
+            vf = (v - 128.0) * (255.0 / 224.0)
+        r = np.clip(np.rint(yf + c_rv * vf), 0.0, 255.0).astype(np.uint8)
+        g = np.clip(np.rint(yf + c_gu * uf + c_gv * vf), 0.0, 255.0).astype(np.uint8)
+        b = np.clip(np.rint(yf + c_bu * uf), 0.0, 255.0).astype(np.uint8)
+        return np.stack((r, g, b), axis=-1)
+
+    # Pure-Python fallback when NumPy is absent/stubbed
+    out = bytearray(width * height * 3)
+    y_scale = 1.0 if full_range else (255.0 / 219.0)
+    y_off = 0.0 if full_range else 16.0
+    c_scale = 1.0 if full_range else (255.0 / 224.0)
+    u_base = y_size
+    v_base = y_size + uv_size
+    dst = 0
+    for row in range(height):
+        uv_row = (row >> 1) * uv_w
+        y_row = row * width
+        for col in range(width):
+            yv = (i420[y_row + col] - y_off) * y_scale
+            uv_idx = uv_row + (col >> 1)
+            uv = (i420[u_base + uv_idx] - 128.0) * c_scale
+            vv = (i420[v_base + uv_idx] - 128.0) * c_scale
+            r = int(round(yv + c_rv * vv))
+            g = int(round(yv + c_gu * uv + c_gv * vv))
+            b = int(round(yv + c_bu * uv))
+            out[dst] = 0 if r < 0 else (255 if r > 255 else r)
+            out[dst + 1] = 0 if g < 0 else (255 if g > 255 else g)
+            out[dst + 2] = 0 if b < 0 else (255 if b > 255 else b)
+            dst += 3
+    return bytes(out)
+
+
+def rgb24_to_i420(rgb: Any, width: int, height: int, *, full_range: bool = False) -> bytes:
+    """Convert `(H, W, 3)` `uint8` RGB (ndarray or flat RGB bytes) into tightly-packed BT.709 I420 bytes."""
+    if width <= 0 or height <= 0 or (width & 1) or (height & 1):
+        raise ValueError(f"I420 requires positive even dimensions, got {width}x{height}")
+    kr, kb = 0.2126, 0.0722
+    kg = 1.0 - kr - kb
+
+    if _has_real_numpy():
+        if isinstance(rgb, (bytes, bytearray, memoryview)):
+            arr = np.frombuffer(rgb, dtype=np.uint8).reshape(height, width, 3).astype(np.float32)
+        else:
+            arr = np.asarray(rgb, dtype=np.float32).reshape(height, width, 3)
+        r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
+        y_norm = (kr * r + kg * g + kb * b) / 255.0
+        u_norm = ((b / 255.0) - y_norm) / (2.0 * (1.0 - kb))
+        v_norm = ((r / 255.0) - y_norm) / (2.0 * (1.0 - kr))
+        if full_range:
+            y_u8 = np.clip(np.rint(y_norm * 255.0), 0.0, 255.0).astype(np.uint8)
+            u_full = u_norm * 255.0 + 128.0
+            v_full = v_norm * 255.0 + 128.0
+        else:
+            y_u8 = np.clip(np.rint(y_norm * 219.0 + 16.0), 16.0, 235.0).astype(np.uint8)
+            u_full = u_norm * 224.0 + 128.0
+            v_full = v_norm * 224.0 + 128.0
+        u_sub = u_full.reshape(height // 2, 2, width // 2, 2).mean(axis=(1, 3))
+        v_sub = v_full.reshape(height // 2, 2, width // 2, 2).mean(axis=(1, 3))
+        lo, hi = (0.0, 255.0) if full_range else (16.0, 240.0)
+        u_u8 = np.clip(np.rint(u_sub), lo, hi).astype(np.uint8)
+        v_u8 = np.clip(np.rint(v_sub), lo, hi).astype(np.uint8)
+        return y_u8.tobytes() + u_u8.tobytes() + v_u8.tobytes()
+
+    raw = bytes(rgb)
+    y_size = width * height
+    uv_w = width // 2
+    uv_h = height // 2
+    y_out = bytearray(y_size)
+    u_acc = [0.0] * (uv_w * uv_h)
+    v_acc = [0.0] * (uv_w * uv_h)
+    y_mul = 255.0 if full_range else 219.0
+    y_add = 0.0 if full_range else 16.0
+    c_mul = 255.0 if full_range else 224.0
+    inv_u = 1.0 / (2.0 * (1.0 - kb))
+    inv_v = 1.0 / (2.0 * (1.0 - kr))
+    for row in range(height):
+        uv_row = (row >> 1) * uv_w
+        for col in range(width):
+            p = (row * width + col) * 3
+            r = raw[p] / 255.0
+            g = raw[p + 1] / 255.0
+            b = raw[p + 2] / 255.0
+            yn = kr * r + kg * g + kb * b
+            yv = int(round(yn * y_mul + y_add))
+            y_out[row * width + col] = 0 if yv < 0 else (255 if yv > 255 else yv)
+            ui = uv_row + (col >> 1)
+            u_acc[ui] += ((b - yn) * inv_u) * c_mul + 128.0
+            v_acc[ui] += ((r - yn) * inv_v) * c_mul + 128.0
+    u_out = bytearray(uv_w * uv_h)
+    v_out = bytearray(uv_w * uv_h)
+    lo_i, hi_i = (0, 255) if full_range else (16, 240)
+    for i in range(uv_w * uv_h):
+        uv = int(round(u_acc[i] * 0.25))
+        vv = int(round(v_acc[i] * 0.25))
+        u_out[i] = lo_i if uv < lo_i else (hi_i if uv > hi_i else uv)
+        v_out[i] = lo_i if vv < lo_i else (hi_i if vv > hi_i else vv)
+    return bytes(y_out) + bytes(u_out) + bytes(v_out)
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python WAV + MP3 Frame Parsing & Zero-GPL Audio Codec Helpers
+# ---------------------------------------------------------------------------
+
+_MP3_BITRATES_V1_L3 = (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)
+_MP3_BITRATES_V2_L3 = (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0)
+_MP3_SAMPLE_RATES = {
+    3: (44100, 48000, 32000, 0),  # MPEG-1
+    2: (22050, 24000, 16000, 0),  # MPEG-2
+    0: (11025, 12000, 8000, 0),   # MPEG-2.5
+}
+
+
+def parse_mp3_frames(raw: bytes) -> tuple[list[bytes], int, int, int, int, int]:
+    """Parse raw MPEG Layer III frames, stripping ID3v2/ID3v1 and Xing/Info/VBRI header frames.
+
+    Returns `(frames, sample_rate, samples_per_frame, channels, avg_bitrate_bps, mpeg_version_id)`.
+    """
+    data = memoryview(raw)
+    n = len(data)
+    pos = 0
+    if n >= 10 and bytes(data[:3]) == b"ID3":
+        tag_size = (
+            ((data[6] & 0x7F) << 21)
+            | ((data[7] & 0x7F) << 14)
+            | ((data[8] & 0x7F) << 7)
+            | (data[9] & 0x7F)
+        )
+        has_footer = bool(data[5] & 0x10)
+        pos = min(n, 10 + tag_size + (10 if has_footer else 0))
+
+    end = n - 128 if (n - pos >= 128 and bytes(data[n - 128 : n - 125]) == b"TAG") else n
+
+    frames: list[bytes] = []
+    sample_rate = 0
+    samples_per_frame = 1152
+    channels = 2
+    mpeg_ver = 3
+    total_bitrate = 0
+
+    while pos + 4 <= end:
+        if data[pos] != 0xFF or (data[pos + 1] & 0xE0) != 0xE0:
+            pos += 1
+            continue
+        ver = (data[pos + 1] >> 3) & 0x03
+        layer = (data[pos + 1] >> 1) & 0x03
+        br_idx = (data[pos + 2] >> 4) & 0x0F
+        sr_idx = (data[pos + 2] >> 2) & 0x03
+        pad = (data[pos + 2] >> 1) & 0x01
+        ch_mode = (data[pos + 3] >> 6) & 0x03
+        if ver == 1 or layer != 1 or br_idx in (0, 15) or sr_idx == 3:
+            pos += 1
+            continue
+        sr = _MP3_SAMPLE_RATES[ver][sr_idx]
+        br_kbps = _MP3_BITRATES_V1_L3[br_idx] if ver == 3 else _MP3_BITRATES_V2_L3[br_idx]
+        if sr <= 0 or br_kbps <= 0:
+            pos += 1
+            continue
+        br_bps = br_kbps * 1000
+        spf = 1152 if ver == 3 else 576
+        flen = (144 * br_bps // sr + pad) if ver == 3 else (72 * br_bps // sr + pad)
+        if flen < 4 or pos + flen > end:
+            break
+        frame_bytes = bytes(data[pos : pos + flen])
+        pos += flen
+
+        # Skip Xing / Info / VBRI metadata header frame (never audio payload in MP4 mdat)
+        if not frames and (b"Xing" in frame_bytes[:64] or b"Info" in frame_bytes[:64] or b"VBRI" in frame_bytes[:64]):
+            continue
+
+        if sample_rate == 0:
+            sample_rate = sr
+            samples_per_frame = spf
+            channels = 1 if ch_mode == 3 else 2
+            mpeg_ver = ver
+        total_bitrate += br_bps
+        frames.append(frame_bytes)
+
+    if not frames or sample_rate <= 0:
+        raise ValueError("No valid MPEG Layer III audio frames found")
+    avg_br = total_bitrate // len(frames)
+    return frames, sample_rate, samples_per_frame, channels, avg_br, mpeg_ver
+
+
+def _parse_wav_bytes(buf: bytes) -> tuple[int, int, int, int, bytes]:
+    if len(buf) < 44 or buf[:4] != b"RIFF" or buf[8:12] != b"WAVE":
+        raise ValueError("Not a RIFF/WAVE audio file")
+    pos = 12
+    fmt_tag = 0
+    channels = 0
+    sample_rate = 0
+    bits = 0
+    data_bytes: bytes | None = None
+    n = len(buf)
+    while pos + 8 <= n:
+        cid = buf[pos : pos + 4]
+        csz = struct.unpack_from("<I", buf, pos + 4)[0]
+        cstart = pos + 8
+        cend = min(n, cstart + csz)
+        if cid == b"fmt " and csz >= 16:
+            fmt_tag, channels, sample_rate, _br, _ba, bits = struct.unpack_from("<HHIIHH", buf, cstart)
+            if fmt_tag == 0xFFFE and csz >= 40:
+                fmt_tag = struct.unpack_from("<H", buf, cstart + 24)[0]
+        elif cid == b"data":
+            data_bytes = buf[cstart:cend]
+        pos = cstart + csz + (csz & 1)
+    if data_bytes is None or channels <= 0 or sample_rate <= 0 or bits <= 0:
+        raise ValueError("Incomplete RIFF/WAVE header")
+    return fmt_tag, channels, sample_rate, bits, data_bytes
+
+
+def read_wav_pcm(path: str | Path) -> tuple[Any, int, int]:
+    """Decode RIFF/WAVE file into channels-first float32 `(C, N)` (or list-of-lists if NumPy stubbed), `sample_rate`, `channels`."""
+    raw = Path(path).read_bytes()
+    fmt_tag, channels, sample_rate, bits, data = _parse_wav_bytes(raw)
+    bpf = channels * (bits // 8)
+    usable = (len(data) // bpf) * bpf
+    payload = data[:usable]
+    n_samples = usable // bpf
+
+    if _has_real_numpy():
+        if fmt_tag == 3 and bits == 32:
+            arr = np.frombuffer(payload, dtype="<f4").astype(np.float32, copy=True)
+        elif fmt_tag == 3 and bits == 64:
+            arr = np.frombuffer(payload, dtype="<f8").astype(np.float32)
+        elif fmt_tag == 1 and bits == 16:
+            arr = np.frombuffer(payload, dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+        elif fmt_tag == 1 and bits == 24:
+            u8 = np.frombuffer(payload, dtype=np.uint8).reshape(-1, 3)
+            padded = np.zeros((u8.shape[0], 4), dtype=np.uint8)
+            padded[:, 1:4] = u8
+            arr = padded.view("<i4").reshape(-1).astype(np.float32) * (1.0 / 2147483648.0)
+        elif fmt_tag == 1 and bits == 32:
+            arr = np.frombuffer(payload, dtype="<i4").astype(np.float32) * (1.0 / 2147483648.0)
+        elif fmt_tag == 1 and bits == 8:
+            arr = (np.frombuffer(payload, dtype=np.uint8).astype(np.float32) - 128.0) * (1.0 / 128.0)
+        else:
+            raise ValueError(f"Unsupported WAV encoding: tag={fmt_tag}, bits={bits}")
+        return np.ascontiguousarray(arr.reshape(n_samples, channels).T, dtype=np.float32), sample_rate, channels
+
+    # Pure-Python fallback (16-bit PCM / 32-bit float)
+    ch_lists: list[list[float]] = [[] for _ in range(channels)]
+    if fmt_tag == 1 and bits == 16:
+        vals = struct.unpack(f"<{n_samples * channels}h", payload)
+        inv = 1.0 / 32768.0
+        for i in range(n_samples):
+            base = i * channels
+            for c in range(channels):
+                ch_lists[c].append(vals[base + c] * inv)
+    elif fmt_tag == 3 and bits == 32:
+        vals = struct.unpack(f"<{n_samples * channels}f", payload)
+        for i in range(n_samples):
+            base = i * channels
+            for c in range(channels):
+                ch_lists[c].append(float(vals[base + c]))
+    else:
+        raise ValueError(f"Unsupported WAV encoding without NumPy: tag={fmt_tag}, bits={bits}")
+    return ch_lists, sample_rate, channels
+
+
+def write_wav_pcm(path: str | Path, audio_cf: Any, sample_rate: int) -> Path:
+    """Write channels-first float32 `(C, N)` audio as 16-bit signed PCM RIFF/WAVE."""
+    dest = Path(path)
+    sr = int(sample_rate)
+    if _has_real_numpy() and not isinstance(audio_cf, list):
+        arr = np.asarray(audio_cf, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        channels = int(arr.shape[0])
+        pcm = np.clip(np.rint(arr.T * 32767.0), -32768.0, 32767.0).astype("<i2")
+        pcm_bytes = np.ascontiguousarray(pcm).tobytes()
+    else:
+        if audio_cf and not isinstance(audio_cf[0], (list, tuple)):
+            ch_lists = [list(audio_cf)]
+        else:
+            ch_lists = [list(c) for c in audio_cf]
+        channels = len(ch_lists)
+        n = len(ch_lists[0]) if channels else 0
+        interleaved: list[int] = []
+        for i in range(n):
+            for c in range(channels):
+                v = int(round(max(-1.0, min(1.0, float(ch_lists[c][i]))) * 32767.0))
+                interleaved.append(max(-32768, min(32767, v)))
+        pcm_bytes = struct.pack(f"<{len(interleaved)}h", *interleaved)
+
+    with wave.open(str(dest), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_bytes)
+    return dest
+
+
+def resample_audio_array(audio_cf: Any, src_sr: int, dst_sr: int) -> Any:
+    """Zero-LGPL polyphase FIR audio resampling via BSD-3 `scipy.signal.resample_poly`."""
+    src_i = int(src_sr)
+    dst_i = int(dst_sr)
+    if src_i == dst_i:
+        return audio_cf
+    if _has_real_numpy() and not isinstance(audio_cf, list):
+        arr = np.ascontiguousarray(audio_cf, dtype=np.float32)
+        if arr.size == 0:
+            return arr
+        try:
+            from scipy.signal import firwin, resample_poly
+
+            g = math.gcd(src_i, dst_i)
+            up = dst_i // g
+            down = src_i // g
+            max_rate = max(up, down)
+            if max_rate <= 256:
+                half_len = 64 * max_rate
+                fir = firwin(2 * half_len + 1, 0.95 / float(max_rate), window=("kaiser", 12.0))
+                out = resample_poly(arr, up, down, axis=-1, window=fir)
+            else:
+                out = resample_poly(arr, up, down, axis=-1, window=("kaiser", 12.0))
+            return np.ascontiguousarray(out, dtype=np.float32)
+        except ImportError:
+            n_in = arr.shape[-1]
+            n_out = max(1, int(round(n_in * dst_i / float(src_i))))
+            x_old = np.linspace(0.0, 1.0, n_in, endpoint=False)
+            x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+            if arr.ndim == 1:
+                return np.interp(x_new, x_old, arr).astype(np.float32)
+            return np.stack([np.interp(x_new, x_old, arr[c]).astype(np.float32) for c in range(arr.shape[0])], axis=0)
+
+    # Pure-Python linear resampling fallback for stubbed test environments
+    ch_lists = [list(c) for c in audio_cf]
+    n_in = len(ch_lists[0]) if ch_lists else 0
+    if n_in == 0:
+        return ch_lists
+    n_out = max(1, int(round(n_in * dst_i / float(src_i))))
+    ratio = src_i / float(dst_i)
+    res: list[list[float]] = []
+    for ch in ch_lists:
+        out_c: list[float] = []
+        for i in range(n_out):
+            pos = i * ratio
+            idx = int(pos)
+            frac = pos - idx
+            if idx + 1 < n_in:
+                out_c.append(ch[idx] * (1.0 - frac) + ch[idx + 1] * frac)
+            else:
+                out_c.append(ch[min(idx, n_in - 1)])
+        res.append(out_c)
+    return res
+
+
+def _waveform_to_channels_first(waveform: Any) -> Any:
+    if _has_real_torch() and isinstance(waveform, torch.Tensor):
+        wf = waveform.detach().to(device="cpu", dtype=torch.float32)
+        if wf.ndim == 3:
+            wf = wf.squeeze(0)
+        elif wf.ndim == 1:
+            wf = wf.unsqueeze(0)
+        return np.ascontiguousarray(wf.contiguous().numpy(), dtype=np.float32)
+    if _has_real_numpy() and not isinstance(waveform, list):
+        arr = np.asarray(waveform, dtype=np.float32)
+        if arr.ndim == 3:
+            arr = arr[0]
+        elif arr.ndim == 1:
+            arr = arr[None, :]
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    return waveform
+
+
+def encode_pcm_to_mp3(waveform: Any, sample_rate: int, kbps: int = 192) -> bytes | None:
+    """Encode float32 PCM audio to patent-free MPEG-1 Layer III MP3 via MIT `dsp==0.3.5`."""
+    dsp = _try_import_dsp()
+    if dsp is None or not callable(getattr(dsp, "encode_mp3", None)):
+        return None
+    cf = _waveform_to_channels_first(waveform)
+    if _has_real_numpy():
+        arr = np.ascontiguousarray(np.clip(cf, -1.0, 1.0), dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] > 2:
+            arr = np.ascontiguousarray(arr[:2])
+        if arr.shape[-1] == 0:
+            return None
+        return bytes(dsp.encode_mp3(arr, sample_rate=int(sample_rate), kbps=int(kbps)))
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python ISO-BMFF MP4 Parser / Demuxer (streaming seeks, zero full-file load)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Mp4Sample:
+    offset: int
+    size: int
+    dts: int
+    pts: int
+    duration: int
+    is_sync: bool
+
+
+@dataclass
+class Mp4Track:
+    track_id: int
+    handler: str  # "vide" | "soun" | other
+    timescale: int
+    duration: int
+    width: int = 0
+    height: int = 0
+    codec: str = ""
+    raw_stsd_entry: bytes = b""
+    # H.264 video specifics
+    sps_list: list[bytes] | None = None
+    pps_list: list[bytes] | None = None
+    nal_length_size: int = 4
+    color_primaries: int = 1
+    color_trc: int = 1
+    color_matrix: int = 1
+    color_full_range: bool = False
+    # Audio specifics
+    channels: int = 0
+    sample_rate: int = 0
+    sample_size_bits: int = 16
+    object_type_indication: int | None = None
+    # Sample table
+    samples: list[Mp4Sample] | None = None
+
+
+@dataclass
+class Mp4Info:
+    movie_timescale: int
+    movie_duration: int
+    tracks: list[Mp4Track]
+    moov_offset: int
+    mdat_offset: int
+
+    @property
+    def is_faststart(self) -> bool:
+        return self.moov_offset >= 0 and self.mdat_offset >= 0 and self.moov_offset < self.mdat_offset
+
+    @property
+    def video(self) -> Mp4Track | None:
+        return next((t for t in self.tracks if t.handler == "vide"), None)
+
+    @property
+    def audio(self) -> Mp4Track | None:
+        return next((t for t in self.tracks if t.handler == "soun"), None)
+
+
+def _iter_mem_boxes(buf: bytes | memoryview, start: int = 0, end: int | None = None) -> Iterator[tuple[bytes, int, int]]:
+    view = memoryview(buf)
+    limit = len(view) if end is None else min(len(view), end)
+    pos = start
+    while pos + 8 <= limit:
+        size, btype = struct.unpack_from(">I4s", view, pos)
+        hdr = 8
+        if size == 1:
+            if pos + 16 > limit:
+                break
+            size = struct.unpack_from(">Q", view, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = limit - pos
+        if size < hdr or pos + size > limit:
+            break
+        yield btype, pos + hdr, pos + size
+        pos += size
+
+
+def _parse_avcc(payload: bytes) -> tuple[list[bytes], list[bytes], int]:
+    if len(payload) < 7 or payload[0] != 1:
+        raise ValueError("Invalid avcC box")
+    nal_len_size = (payload[4] & 0x03) + 1
+    num_sps = payload[5] & 0x1F
+    pos = 6
+    sps_list: list[bytes] = []
+    for _ in range(num_sps):
+        if pos + 2 > len(payload):
+            break
+        slen = struct.unpack_from(">H", payload, pos)[0]
+        pos += 2
+        sps_list.append(bytes(payload[pos : pos + slen]))
+        pos += slen
+    pps_list: list[bytes] = []
+    if pos < len(payload):
+        num_pps = payload[pos]
+        pos += 1
+        for _ in range(num_pps):
+            if pos + 2 > len(payload):
+                break
+            plen = struct.unpack_from(">H", payload, pos)[0]
+            pos += 2
+            pps_list.append(bytes(payload[pos : pos + plen]))
+            pos += plen
+    return sps_list, pps_list, nal_len_size
+
+
+def _parse_esds_oti(payload: bytes) -> int | None:
+    """Extract DecoderConfigDescriptor `objectTypeIndication` from an ISO-14496 `esds` FullBox."""
+    if len(payload) < 8:
+        return None
+    pos = 4  # skip version(1) + flags(3)
+    n = len(payload)
+
+    def _read_len(idx: int) -> tuple[int, int]:
+        val = 0
+        for _ in range(4):
+            if idx >= n:
+                return val, idx
+            b = payload[idx]
+            idx += 1
+            val = (val << 7) | (b & 0x7F)
+            if not (b & 0x80):
+                break
+        return val, idx
+
+    while pos < n:
+        tag = payload[pos]
+        pos += 1
+        dlen, pos = _read_len(pos)
+        if tag == 0x03:  # ES_Descriptor
+            if pos + 3 > n:
+                break
+            flags = payload[pos + 2]
+            pos += 3
+            if flags & 0x80:
+                pos += 2
+            if flags & 0x40 and pos < n:
+                pos += 1 + payload[pos]
+            if flags & 0x20:
+                pos += 2
+        elif tag == 0x04:  # DecoderConfigDescriptor
+            if pos < n:
+                return int(payload[pos])
+            break
+        else:
+            pos += dlen
+    return None
+
+
+def _parse_trak(moov: bytes, start: int, end: int) -> Mp4Track | None:
+    track_id = 0
+    tk_width = 0
+    tk_height = 0
+    handler = ""
+    timescale = 0
+    duration = 0
+    codec = ""
+    raw_stsd_entry = b""
+    sps_list: list[bytes] = []
+    pps_list: list[bytes] = []
+    nal_length_size = 4
+    color_primaries = 1
+    color_trc = 1
+    color_matrix = 1
+    color_full_range = False
+    channels = 0
+    sample_rate = 0
+    sample_size_bits = 16
+    oti: int | None = None
+
+    stts_entries: list[tuple[int, int]] = []
+    ctts_entries: list[tuple[int, int]] = []
+    stsc_entries: list[tuple[int, int, int]] = []
+    stsz_uniform = 0
+    stsz_count = 0
+    stsz_sizes: list[int] = []
+    chunk_offsets: list[int] = []
+    sync_samples: set[int] | None = None
+
+    for btype, s, e in _iter_mem_boxes(moov, start, end):
+        if btype == b"tkhd" and e - s >= 80:
+            ver = moov[s]
+            if ver == 1 and e - s >= 96:
+                track_id = struct.unpack_from(">I", moov, s + 20)[0]
+                tk_width = struct.unpack_from(">I", moov, s + 88)[0] >> 16
+                tk_height = struct.unpack_from(">I", moov, s + 92)[0] >> 16
+            else:
+                track_id = struct.unpack_from(">I", moov, s + 12)[0]
+                tk_width = struct.unpack_from(">I", moov, s + 76)[0] >> 16
+                tk_height = struct.unpack_from(">I", moov, s + 80)[0] >> 16
+        elif btype == b"mdia":
+            for mtype, ms, me in _iter_mem_boxes(moov, s, e):
+                if mtype == b"mdhd" and me - ms >= 24:
+                    ver = moov[ms]
+                    if ver == 1 and me - ms >= 36:
+                        timescale = struct.unpack_from(">I", moov, ms + 20)[0]
+                        duration = struct.unpack_from(">Q", moov, ms + 24)[0]
+                    else:
+                        timescale = struct.unpack_from(">I", moov, ms + 12)[0]
+                        duration = struct.unpack_from(">I", moov, ms + 16)[0]
+                elif mtype == b"hdlr" and me - ms >= 12:
+                    handler = moov[ms + 8 : ms + 12].decode("ascii", errors="ignore")
+                elif mtype == b"minf":
+                    for itype, is_, ie in _iter_mem_boxes(moov, ms, me):
+                        if itype != b"stbl":
+                            continue
+                        for stype, ss, se in _iter_mem_boxes(moov, is_, ie):
+                            if stype == b"stsd" and se - ss >= 16:
+                                entry_start = ss + 8
+                                esize, ecodec = struct.unpack_from(">I4s", moov, entry_start)
+                                if esize >= 8 and entry_start + esize <= se:
+                                    raw_stsd_entry = moov[entry_start : entry_start + esize]
+                                    codec = ecodec.decode("ascii", errors="ignore")
+                                    if codec in ("avc1", "avc3", "hvc1", "hev1") and esize >= 86:
+                                        w_sd, h_sd = struct.unpack_from(">HH", moov, entry_start + 32)
+                                        if w_sd > 0 and h_sd > 0:
+                                            tk_width, tk_height = w_sd, h_sd
+                                        for ctype, cs, ce in _iter_mem_boxes(moov, entry_start + 86, entry_start + esize):
+                                            if ctype == b"avcC":
+                                                sps_list, pps_list, nal_length_size = _parse_avcc(moov[cs:ce])
+                                            elif ctype == b"colr" and ce - cs >= 11 and moov[cs : cs + 4] == b"nclx":
+                                                color_primaries, color_trc, color_matrix, rbyte = struct.unpack_from(
+                                                    ">HHHB", moov, cs + 4
+                                                )
+                                                color_full_range = bool(rbyte & 0x80)
+                                    elif esize >= 36:
+                                        channels, sample_size_bits = struct.unpack_from(">HH", moov, entry_start + 24)
+                                        sample_rate = struct.unpack_from(">I", moov, entry_start + 32)[0] >> 16
+                                        for ctype, cs, ce in _iter_mem_boxes(moov, entry_start + 36, entry_start + esize):
+                                            if ctype == b"esds":
+                                                oti = _parse_esds_oti(moov[cs:ce])
+                            elif stype == b"stts" and se - ss >= 8:
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                pos = ss + 8
+                                for _ in range(cnt):
+                                    if pos + 8 > se:
+                                        break
+                                    sc, sd = struct.unpack_from(">II", moov, pos)
+                                    stts_entries.append((sc, sd))
+                                    pos += 8
+                            elif stype == b"ctts" and se - ss >= 8:
+                                ver = moov[ss]
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                pos = ss + 8
+                                fmt = ">Ii" if ver == 1 else ">II"
+                                for _ in range(cnt):
+                                    if pos + 8 > se:
+                                        break
+                                    sc, co = struct.unpack_from(fmt, moov, pos)
+                                    ctts_entries.append((sc, co))
+                                    pos += 8
+                            elif stype == b"stsc" and se - ss >= 8:
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                pos = ss + 8
+                                for _ in range(cnt):
+                                    if pos + 12 > se:
+                                        break
+                                    fc, spc, sdi = struct.unpack_from(">III", moov, pos)
+                                    stsc_entries.append((fc, spc, sdi))
+                                    pos += 12
+                            elif stype == b"stsz" and se - ss >= 12:
+                                stsz_uniform, stsz_count = struct.unpack_from(">II", moov, ss + 4)
+                                if stsz_uniform == 0:
+                                    pos = ss + 12
+                                    for _ in range(stsz_count):
+                                        if pos + 4 > se:
+                                            break
+                                        stsz_sizes.append(struct.unpack_from(">I", moov, pos)[0])
+                                        pos += 4
+                            elif stype == b"stco" and se - ss >= 8:
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                pos = ss + 8
+                                for _ in range(cnt):
+                                    if pos + 4 > se:
+                                        break
+                                    chunk_offsets.append(struct.unpack_from(">I", moov, pos)[0])
+                                    pos += 4
+                            elif stype == b"co64" and se - ss >= 8:
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                pos = ss + 8
+                                for _ in range(cnt):
+                                    if pos + 8 > se:
+                                        break
+                                    chunk_offsets.append(struct.unpack_from(">Q", moov, pos)[0])
+                                    pos += 8
+                            elif stype == b"stss" and se - ss >= 8:
+                                cnt = struct.unpack_from(">I", moov, ss + 4)[0]
+                                sync_samples = set()
+                                pos = ss + 8
+                                for _ in range(cnt):
+                                    if pos + 4 > se:
+                                        break
+                                    sync_samples.add(struct.unpack_from(">I", moov, pos)[0])
+                                    pos += 4
+
+    if not handler:
+        return None
+
+    # Expand per-sample sizes, durations, composition offsets, and byte offsets
+    total_samples = stsz_count if stsz_uniform > 0 else len(stsz_sizes)
+    sizes = [stsz_uniform] * total_samples if stsz_uniform > 0 else stsz_sizes
+
+    durations: list[int] = []
+    for sc, sd in stts_entries:
+        durations.extend([sd] * sc)
+    if len(durations) < total_samples:
+        last_d = durations[-1] if durations else 1
+        durations.extend([last_d] * (total_samples - len(durations)))
+
+    ct_offsets: list[int] = []
+    if ctts_entries:
+        for sc, co in ctts_entries:
+            ct_offsets.extend([co] * sc)
+    if len(ct_offsets) < total_samples:
+        ct_offsets.extend([0] * (total_samples - len(ct_offsets)))
+
+    samples: list[Mp4Sample] = []
+    if chunk_offsets and stsc_entries and total_samples > 0:
+        n_chunks = len(chunk_offsets)
+        sample_idx = 0
+        dts = 0
+        for stsc_i, (first_chunk, spc, _sdi) in enumerate(stsc_entries):
+            next_first = stsc_entries[stsc_i + 1][0] if stsc_i + 1 < len(stsc_entries) else (n_chunks + 1)
+            for chunk_1based in range(first_chunk, min(next_first, n_chunks + 1)):
+                cur_off = chunk_offsets[chunk_1based - 1]
+                for _ in range(spc):
+                    if sample_idx >= total_samples:
+                        break
+                    sz = sizes[sample_idx]
+                    dur = durations[sample_idx]
+                    pts = dts + ct_offsets[sample_idx]
+                    is_sync = True if sync_samples is None else ((sample_idx + 1) in sync_samples)
+                    samples.append(Mp4Sample(offset=cur_off, size=sz, dts=dts, pts=pts, duration=dur, is_sync=is_sync))
+                    cur_off += sz
+                    dts += dur
+                    sample_idx += 1
+                if sample_idx >= total_samples:
+                    break
+            if sample_idx >= total_samples:
+                break
+
+    return Mp4Track(
+        track_id=track_id,
+        handler=handler,
+        timescale=timescale,
+        duration=duration,
+        width=tk_width,
+        height=tk_height,
+        codec=codec,
+        raw_stsd_entry=raw_stsd_entry,
+        sps_list=sps_list,
+        pps_list=pps_list,
+        nal_length_size=nal_length_size,
+        color_primaries=color_primaries,
+        color_trc=color_trc,
+        color_matrix=color_matrix,
+        color_full_range=color_full_range,
+        channels=channels,
+        sample_rate=sample_rate,
+        sample_size_bits=sample_size_bits,
+        object_type_indication=oti,
+        samples=samples,
+    )
+
+
+def parse_mp4(path: str | Path) -> Mp4Info:
+    """Parse ISO-BMFF MP4 metadata (`moov` before or after `mdat`) using streaming file seeks."""
+    p = Path(path)
+    file_size = p.stat().st_size
+    moov_bytes: bytes | None = None
+    moov_offset = -1
+    mdat_offset = -1
+
+    with p.open("rb") as fh:
+        pos = 0
+        while pos + 8 <= file_size:
+            fh.seek(pos)
+            hdr = fh.read(8)
+            if len(hdr) < 8:
+                break
+            size, btype = struct.unpack(">I4s", hdr)
+            hdr_len = 8
+            if size == 1:
+                ext = fh.read(8)
+                if len(ext) < 8:
+                    break
+                size = struct.unpack(">Q", ext)[0]
+                hdr_len = 16
+            elif size == 0:
+                size = file_size - pos
+            if size < hdr_len:
+                break
+            if btype == b"moov":
+                moov_offset = pos
+                moov_bytes = fh.read(size - hdr_len)
+            elif btype == b"mdat" and mdat_offset < 0:
+                mdat_offset = pos
+            pos += size
+
+    if moov_bytes is None:
+        raise ValueError(f"Not a valid MP4 container (missing moov box): {p}")
+
+    movie_timescale = 1000
+    movie_duration = 0
+    tracks: list[Mp4Track] = []
+    for btype, s, e in _iter_mem_boxes(moov_bytes):
+        if btype == b"mvhd" and e - s >= 24:
+            ver = moov_bytes[s]
+            if ver == 1 and e - s >= 36:
+                movie_timescale = struct.unpack_from(">I", moov_bytes, s + 20)[0]
+                movie_duration = struct.unpack_from(">Q", moov_bytes, s + 24)[0]
+            else:
+                movie_timescale = struct.unpack_from(">I", moov_bytes, s + 12)[0]
+                movie_duration = struct.unpack_from(">I", moov_bytes, s + 16)[0]
+        elif btype == b"trak":
+            tr = _parse_trak(moov_bytes, s, e)
+            if tr is not None:
+                tracks.append(tr)
+
+    return Mp4Info(
+        movie_timescale=movie_timescale,
+        movie_duration=movie_duration,
+        tracks=tracks,
+        moov_offset=moov_offset,
+        mdat_offset=mdat_offset,
+    )
