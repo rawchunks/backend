@@ -1112,3 +1112,364 @@ def load_registry(models_dir: Path) -> ModelRegistry:
         dim=EMBED_DIM,
         nap_matrix=nap_matrix,
     )
+
+
+def _require_auth(authorization: str | None = Header(default=None)) -> None:
+    expected = (os.getenv("ACESTEP_API_KEY") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="Verify authentication key is not configured")
+    auth = (authorization or "").strip()
+    if not auth.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    token = auth[7:].strip()
+    if not hmac.compare_digest(token, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+
+async def _stream_upload_to_temp(
+    upload: UploadFile,
+    *,
+    max_bytes: int | None = None,
+) -> Path:
+    limit = MAX_AUDIO_BYTES if max_bytes is None else max_bytes
+    tmp_dir = os.getenv("TMPDIR") or "/tmp"
+    os.makedirs(tmp_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="verify-", suffix=".audio", dir=tmp_dir)
+    total = 0
+    keep = False
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            while True:
+                chunk = await upload.read(UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise HTTPException(status_code=413, detail="Audio payload exceeds limit")
+                await asyncio.to_thread(handle.write, chunk)
+            await asyncio.to_thread(handle.flush)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="Empty audio file")
+        keep = True
+        return Path(tmp_path)
+    finally:
+        if not keep:
+            await asyncio.to_thread(_secure_unlink, tmp_path)
+
+
+def _run_embed(
+    registry: ModelRegistry,
+    source: bytes | bytearray | memoryview | os.PathLike[str] | str,
+    *,
+    window_sec: float,
+    hop_sec: float,
+    min_active_sec: float,
+    vad_threshold: float,
+    min_silence_ms: int,
+    isolation_threshold: float,
+) -> dict[str, Any]:
+    if registry.vad is None or registry.encoder is None:
+        raise RuntimeError("Required models are not loaded")
+
+    audio: np.ndarray | None = None
+    active: np.ndarray | None = None
+    normalized: np.ndarray | None = None
+    windows: list[np.ndarray] = []
+    emb_matrix: np.ndarray | None = None
+    try:
+        audio = decode_audio_16k_mono(source)
+        total_sec = float(audio.shape[0]) / float(SR_TARGET)
+        probs = registry.vad.frame_probabilities(audio, sr=SR_TARGET)
+        segments = extract_speech_segments(
+            probs,
+            int(audio.shape[0]),
+            sampling_rate=SR_TARGET,
+            threshold=vad_threshold,
+            min_silence_duration_ms=min_silence_ms,
+        )
+        active = collect_active_audio(audio, segments)
+        active_sec = float(active.shape[0]) / float(SR_TARGET)
+        accompaniment_ratio = compute_accompaniment_ratio(audio, sr=SR_TARGET)
+        needs_isolation = accompaniment_ratio >= isolation_threshold
+
+        embeddings_out: list[list[float]] = []
+        if active_sec >= min_active_sec and active.size > 0:
+            normalized = peak_normalize(active)
+            windows = slice_windows(normalized, sr=SR_TARGET, window_sec=window_sec, hop_sec=hop_sec)
+            raw_matrix = registry.encoder.embed(windows)
+            try:
+                if raw_matrix.shape[1] != registry.dim:
+                    raise RuntimeError(f"Expected {registry.dim}-d embeddings, got {raw_matrix.shape}")
+                emb_matrix = apply_nap_projection(raw_matrix, registry.nap_matrix)
+                embeddings_out = emb_matrix.astype(np.float32).tolist()
+            finally:
+                if raw_matrix is not emb_matrix:
+                    zero_array(raw_matrix)
+
+        return {
+            "active_sec": _round3(active_sec),
+            "total_sec": _round3(total_sec),
+            "needs_isolation": bool(needs_isolation),
+            "accompaniment_ratio": _round4(accompaniment_ratio),
+            "encoder": registry.encoder_name,
+            "embeddings": embeddings_out,
+        }
+    finally:
+        _zero_arrays([audio, active, normalized, emb_matrix, *windows])
+
+
+def evaluate_watermark_gate(
+    watermark: WatermarkRunner,
+    audio: np.ndarray,
+    *,
+    threshold: float = 0.5,
+) -> dict[str, Any]:
+    """Gate 1 (Orthogonal): AudioSeal watermark detection only; never coupled to spoof or speaker."""
+    probability, bits = watermark.detect(audio, threshold=threshold)
+    code = bits_to_code(bits)
+    return {
+        "detected": bool(probability >= threshold),
+        "probability": _round4(probability),
+        "bits": bits,
+        "code": code,
+    }
+
+
+def evaluate_antispoof_gate(
+    spoof: SpoofRunner,
+    active_normalized: np.ndarray,
+    *,
+    spoof_threshold: float = DEFAULT_SPOOF_THRESHOLD,
+) -> dict[str, Any]:
+    """Gate 2 (Orthogonal): Spectra-AASIST3 anti-spoof only; never conditioned on watermark output."""
+    spoof_score = float(spoof.score_bonafide(active_normalized))
+    return {
+        "spoof_score": _round4(spoof_score),
+        "bona_fide": bool(spoof_score >= spoof_threshold),
+    }
+
+
+def evaluate_speaker_gate(
+    encoder: EncoderRunner,
+    active_normalized: np.ndarray,
+    ref_embeddings: np.ndarray,
+    cohort_embeddings: np.ndarray | None,
+    *,
+    window_sec: float,
+    hop_sec: float,
+    pass_threshold: float,
+    borderline_threshold: float,
+    nap_matrix: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Gate 3 (Orthogonal): ReDimNet2 + optional TidyVoice NAP + UAS-Norm speaker match only."""
+    windows: list[np.ndarray] = []
+    live_embeddings: np.ndarray | None = None
+    try:
+        windows = slice_windows(active_normalized, sr=SR_TARGET, window_sec=window_sec, hop_sec=hop_sec)
+        live_embeddings = encoder.embed(windows)
+        speaker_score, raw_cosine = score_speaker(
+            live_embeddings,
+            ref_embeddings,
+            cohort_embeddings,
+            nap_matrix=nap_matrix,
+        )
+        if speaker_score >= pass_threshold:
+            speaker_band = "pass"
+        elif speaker_score >= borderline_threshold:
+            speaker_band = "borderline"
+        else:
+            speaker_band = "fail"
+        return {
+            "speaker_score": _round4(speaker_score),
+            "raw_cosine": _round4(raw_cosine),
+            "band": speaker_band,
+            "nap_applied": bool(nap_matrix is not None),
+        }
+    finally:
+        _zero_arrays([live_embeddings, *windows])
+
+
+def _run_liveness(
+    registry: ModelRegistry,
+    source: bytes | bytearray | memoryview | os.PathLike[str] | str,
+    ref_embeddings: np.ndarray,
+    cohort_embeddings: np.ndarray | None,
+    *,
+    pass_threshold: float,
+    borderline_threshold: float,
+    spoof_threshold: float,
+    min_active_sec: float,
+    window_sec: float,
+    hop_sec: float,
+    vad_threshold: float,
+    min_silence_ms: int,
+) -> dict[str, Any]:
+    if registry.vad is None or registry.encoder is None or registry.spoof is None:
+        raise RuntimeError("Required liveness models are not loaded")
+
+    audio: np.ndarray | None = None
+    active: np.ndarray | None = None
+    normalized: np.ndarray | None = None
+    try:
+        audio = decode_audio_16k_mono(source)
+        probs = registry.vad.frame_probabilities(audio, sr=SR_TARGET)
+        segments = extract_speech_segments(
+            probs,
+            int(audio.shape[0]),
+            sampling_rate=SR_TARGET,
+            threshold=vad_threshold,
+            min_silence_duration_ms=min_silence_ms,
+        )
+        active = collect_active_audio(audio, segments)
+        active_sec = float(active.shape[0]) / float(SR_TARGET)
+
+        if active_sec < min_active_sec or active.size == 0:
+            return {
+                "active_sec": _round3(active_sec),
+                "spoof_score": 0.0,
+                "bona_fide": False,
+                "speaker_score": 0.0,
+                "raw_cosine": 0.0,
+                "band": "fail",
+            }
+
+        normalized = peak_normalize(active)
+        antispoof = evaluate_antispoof_gate(registry.spoof, normalized, spoof_threshold=spoof_threshold)
+        speaker = evaluate_speaker_gate(
+            registry.encoder,
+            normalized,
+            ref_embeddings,
+            cohort_embeddings,
+            window_sec=window_sec,
+            hop_sec=hop_sec,
+            pass_threshold=pass_threshold,
+            borderline_threshold=borderline_threshold,
+            nap_matrix=registry.nap_matrix,
+        )
+
+        band = "fail" if not antispoof["bona_fide"] else speaker["band"]
+
+        return {
+            "active_sec": _round3(active_sec),
+            "spoof_score": antispoof["spoof_score"],
+            "bona_fide": antispoof["bona_fide"],
+            "speaker_score": speaker["speaker_score"],
+            "raw_cosine": speaker["raw_cosine"],
+            "band": band,
+        }
+    finally:
+        _zero_arrays([audio, active, normalized, ref_embeddings, cohort_embeddings])
+
+
+def _run_watermark_detect(
+    registry: ModelRegistry,
+    source: bytes | bytearray | memoryview | os.PathLike[str] | str,
+    *,
+    sample_sec: float,
+    threshold: float,
+) -> dict[str, Any]:
+    if registry.watermark is None:
+        raise RuntimeError("Watermark detector model is not loaded")
+
+    audio: np.ndarray | None = None
+    try:
+        audio = decode_audio_16k_mono(source, max_sec=sample_sec)
+        return evaluate_watermark_gate(registry.watermark, audio, threshold=threshold)
+    finally:
+        zero_array(audio)
+
+
+def _run_orthogonal_gates(
+    registry: ModelRegistry,
+    source: bytes | bytearray | memoryview | os.PathLike[str] | str,
+    ref_embeddings: np.ndarray,
+    cohort_embeddings: np.ndarray | None,
+    *,
+    pass_threshold: float,
+    borderline_threshold: float,
+    spoof_threshold: float,
+    watermark_threshold: float,
+    watermark_sample_sec: float,
+    min_active_sec: float,
+    window_sec: float,
+    hop_sec: float,
+    vad_threshold: float,
+    min_silence_ms: int,
+) -> dict[str, Any]:
+    """Evaluate Watermark, Anti-Spoof, and Speaker gates strictly independently (no Watermark Shortcut)."""
+    if (
+        registry.vad is None
+        or registry.encoder is None
+        or registry.spoof is None
+        or registry.watermark is None
+    ):
+        raise RuntimeError("All 3 orthogonal verification models are required")
+
+    audio: np.ndarray | None = None
+    wm_audio: np.ndarray | None = None
+    active: np.ndarray | None = None
+    normalized: np.ndarray | None = None
+    try:
+        audio = decode_audio_16k_mono(source)
+        max_wm_samples = max(1, int(math.ceil(watermark_sample_sec * SR_TARGET)))
+        wm_audio = audio[:max_wm_samples].copy()
+        watermark_res = evaluate_watermark_gate(
+            registry.watermark,
+            wm_audio,
+            threshold=watermark_threshold,
+        )
+
+        probs = registry.vad.frame_probabilities(audio, sr=SR_TARGET)
+        segments = extract_speech_segments(
+            probs,
+            int(audio.shape[0]),
+            sampling_rate=SR_TARGET,
+            threshold=vad_threshold,
+            min_silence_duration_ms=min_silence_ms,
+        )
+        active = collect_active_audio(audio, segments)
+        active_sec = float(active.shape[0]) / float(SR_TARGET)
+
+        if active_sec < min_active_sec or active.size == 0:
+            antispoof_res = {"spoof_score": 0.0, "bona_fide": False}
+            speaker_res = {
+                "speaker_score": 0.0,
+                "raw_cosine": 0.0,
+                "band": "fail",
+                "nap_applied": bool(registry.nap_matrix is not None),
+            }
+        else:
+            normalized = peak_normalize(active)
+            # Gates 2 and 3 ALWAYS execute regardless of Gate 1 (watermark) result.
+            antispoof_res = evaluate_antispoof_gate(
+                registry.spoof,
+                normalized,
+                spoof_threshold=spoof_threshold,
+            )
+            speaker_res = evaluate_speaker_gate(
+                registry.encoder,
+                normalized,
+                ref_embeddings,
+                cohort_embeddings,
+                window_sec=window_sec,
+                hop_sec=hop_sec,
+                pass_threshold=pass_threshold,
+                borderline_threshold=borderline_threshold,
+                nap_matrix=registry.nap_matrix,
+            )
+
+        passed = (
+            (not watermark_res["detected"])
+            and bool(antispoof_res["bona_fide"])
+            and speaker_res["band"] == "pass"
+        )
+        return {
+            "active_sec": _round3(active_sec),
+            "orthogonal_gates": list(ORTHOGONAL_GATES),
+            "watermark": watermark_res,
+            "antispoof": antispoof_res,
+            "speaker": speaker_res,
+            "passed": bool(passed),
+        }
+    finally:
+        _zero_arrays([audio, wm_audio, active, normalized, ref_embeddings, cohort_embeddings])
