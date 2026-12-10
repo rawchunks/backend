@@ -1593,3 +1593,403 @@ def parse_mp4(path: str | Path) -> Mp4Info:
         moov_offset=moov_offset,
         mdat_offset=mdat_offset,
     )
+
+
+def _is_mp4_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(12)
+        return len(head) >= 8 and head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free")
+    except OSError:
+        return False
+
+
+def has_audio_stream(path: str | Path) -> bool:
+    """Return True iff `path` is an audio file or an MP4 container carrying an audio (`soun`) track."""
+    p = Path(path)
+    if not p.is_file():
+        return False
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(12)
+    except OSError:
+        return False
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return True
+    if len(head) >= 4 and (head[:4] in (b"fLaC", b"OggS") or head[:3] == b"ID3" or (head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)):
+        return True
+    if _is_mp4_file(p):
+        try:
+            return parse_mp4(p).audio is not None
+        except Exception:
+            return False
+    return False
+
+
+def probe_video(path: str | Path) -> dict[str, Any]:
+    """Probe MP4 metadata without external subprocesses: `{width, height, fps, num_frames, duration, has_audio}`."""
+    info = parse_mp4(path)
+    vid = info.video
+    if vid is None:
+        raise ValueError(f"MP4 contains no video track: {path}")
+    samples = vid.samples or []
+    num_frames = len(samples)
+    total_ticks = sum(s.duration for s in samples) or vid.duration
+    duration = (total_ticks / float(vid.timescale)) if (vid.timescale > 0 and total_ticks > 0) else 0.0
+    if duration > 0.0 and num_frames > 0:
+        fps = num_frames / duration
+    elif samples and samples[0].duration > 0 and vid.timescale > 0:
+        fps = vid.timescale / float(samples[0].duration)
+    else:
+        fps = 24.0
+    # Snap near-integer rates (e.g. 24.0000001 -> 24.0) while preserving 23.976 / 29.97
+    if abs(fps - round(fps)) < 1e-3:
+        fps = float(round(fps))
+    return {
+        "width": int(vid.width),
+        "height": int(vid.height),
+        "fps": float(fps),
+        "num_frames": int(num_frames),
+        "duration": float(duration),
+        "has_audio": info.audio is not None,
+    }
+
+
+def get_videostream_fps(path: str | Path) -> float:
+    return float(probe_video(path)["fps"])
+
+
+@dataclass(frozen=True)
+class _FallbackPixelShape:
+    batch: int
+    frames: int
+    height: int
+    width: int
+    fps: float
+
+
+def get_videostream_metadata(path: str | Path, fps: float | None = None) -> Any:
+    """Drop-in replacement for LTX-2 `get_videostream_metadata` returning `VideoPixelShape(batch=1, ...)`."""
+    p = Path(path)
+    meta = probe_video(p)
+    stream_fps = float(meta["fps"]) if meta["fps"] > 0 else float(fps or 24.0)
+    try:
+        from ltx_core.types import VideoPixelShape
+
+        return VideoPixelShape(
+            batch=1,
+            frames=int(meta["num_frames"]),
+            height=int(meta["height"]),
+            width=int(meta["width"]),
+            fps=stream_fps,
+        )
+    except Exception:
+        return _FallbackPixelShape(
+            batch=1,
+            frames=int(meta["num_frames"]),
+            height=int(meta["height"]),
+            width=int(meta["width"]),
+            fps=stream_fps,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Streaming Video & Audio Decoders (Cisco OpenH264 + MIT miniaudio / pure WAV)
+# ---------------------------------------------------------------------------
+
+
+def _avcc_sample_to_annexb(sample_bytes: bytes, nal_length_size: int) -> bytes:
+    n = len(sample_bytes)
+    pos = 0
+    out = bytearray()
+    while pos + nal_length_size <= n:
+        if nal_length_size == 4:
+            nlen = struct.unpack_from(">I", sample_bytes, pos)[0]
+        elif nal_length_size == 2:
+            nlen = struct.unpack_from(">H", sample_bytes, pos)[0]
+        elif nal_length_size == 1:
+            nlen = sample_bytes[pos]
+        else:
+            nlen = int.from_bytes(sample_bytes[pos : pos + nal_length_size], "big")
+        pos += nal_length_size
+        if nlen <= 0 or pos + nlen > n:
+            break
+        out.extend(b"\x00\x00\x00\x01")
+        out.extend(sample_bytes[pos : pos + nlen])
+        pos += nlen
+    return bytes(out)
+
+
+def _iter_decoded_rgb_frames(
+    path: str | Path,
+    *,
+    start_time: float = 0.0,
+    max_duration: float | None = None,
+    starting_frame: int = 0,
+    frame_cap: int | None = None,
+    lib_path: str | Path | None = None,
+) -> Iterator[Any]:
+    info = parse_mp4(path)
+    vid = info.video
+    if vid is None or not vid.samples:
+        return
+    if vid.codec not in ("avc1", "avc3"):
+        raise ValueError(f"Unsupported video codec {vid.codec!r}; expected H.264 (avc1/avc3)")
+
+    sps_pps_annexb = b"".join(b"\x00\x00\x00\x01" + n for n in (vid.sps_list or []) + (vid.pps_list or []))
+    timescale = float(vid.timescale or 24000)
+    samples = vid.samples
+    use_time_window = start_time > 0.0 or max_duration is not None
+    end_time = (start_time + max_duration) if max_duration is not None else None
+
+    # Find nearest preceding sync sample for efficient seek when start_time > 0
+    decode_start_idx = 0
+    if use_time_window and start_time > 0.0:
+        target_pts = start_time * timescale
+        for idx, smp in enumerate(samples):
+            if smp.pts <= target_pts and smp.is_sync:
+                decode_start_idx = idx
+            elif smp.pts > target_pts:
+                break
+    elif starting_frame > 0:
+        for idx in range(min(starting_frame, len(samples) - 1), -1, -1):
+            if samples[idx].is_sync:
+                decode_start_idx = idx
+                break
+
+    yielded = 0
+    decoded_index = decode_start_idx
+    sent_sps_pps = False
+
+    with OpenH264Decoder(lib_path=lib_path) as dec, Path(path).open("rb") as fh:
+        def _convert_and_filter(decoded_batch: list[tuple[bytes, int, int, int]]) -> Iterator[Any]:
+            nonlocal yielded, decoded_index
+            for i420, fw, fh_px, ts in decoded_batch:
+                cur_idx = decoded_index
+                decoded_index += 1
+                if use_time_window:
+                    t_sec = ts / timescale
+                    if t_sec + 1e-6 < start_time:
+                        continue
+                    if end_time is not None and t_sec >= end_time - 1e-6:
+                        return
+                else:
+                    if cur_idx < starting_frame:
+                        continue
+                rgb = i420_to_rgb24(i420, fw, fh_px, matrix=vid.color_matrix, full_range=vid.color_full_range)
+                yield rgb
+                yielded += 1
+                if frame_cap is not None and yielded >= frame_cap:
+                    return
+
+        for idx in range(decode_start_idx, len(samples)):
+            if frame_cap is not None and yielded >= frame_cap:
+                break
+            smp = samples[idx]
+            fh.seek(smp.offset)
+            raw_sample = fh.read(smp.size)
+            annexb = _avcc_sample_to_annexb(raw_sample, vid.nal_length_size)
+            if not sent_sps_pps and sps_pps_annexb:
+                annexb = sps_pps_annexb + annexb
+                sent_sps_pps = True
+            out_frames = dec.feed_annexb(annexb, timestamp=smp.pts)
+            for rgb in _convert_and_filter(out_frames):
+                yield rgb
+                if frame_cap is not None and yielded >= frame_cap:
+                    break
+            if use_time_window and end_time is not None and (smp.dts / timescale) > end_time + 1.0:
+                break
+
+        if frame_cap is None or yielded < frame_cap:
+            for rgb in _convert_and_filter(dec.flush()):
+                yield rgb
+                if frame_cap is not None and yielded >= frame_cap:
+                    break
+
+
+def decode_video_frames(
+    path: str | Path,
+    device: Any = None,
+    *,
+    start_time: float = 0.0,
+    max_duration: float | None = None,
+    chunk_size: int = 16,
+    lib_path: str | Path | None = None,
+) -> Iterator[Any]:
+    """Yield `(chunk_frames, H, W, 3)` `uint8` RGB `torch.Tensor` (or NumPy ndarray when `device is None`)."""
+    buf: list[Any] = []
+    limit = max(1, int(chunk_size))
+
+    def _pack(frames_list: list[Any]) -> Any:
+        if _has_real_numpy():
+            arr = np.stack(frames_list, axis=0)
+            if device is not None and _has_real_torch():
+                return torch.from_numpy(arr).to(device=device, dtype=torch.uint8)
+            return arr
+        return frames_list
+
+    for rgb in _iter_decoded_rgb_frames(
+        path,
+        start_time=start_time,
+        max_duration=max_duration,
+        lib_path=lib_path,
+    ):
+        buf.append(rgb)
+        if len(buf) >= limit:
+            yield _pack(buf)
+            buf = []
+    if buf:
+        yield _pack(buf)
+
+
+def decode_video_by_frame(
+    path: str | Path,
+    device: Any = None,
+    *,
+    starting_frame: int = 0,
+    frame_cap: int | None = None,
+    lib_path: str | Path | None = None,
+) -> Iterator[Any]:
+    """Yield `(1, H, W, 3)` `uint8` RGB frames matching LTX-2's `decode_video_by_frame` contract."""
+    for rgb in _iter_decoded_rgb_frames(
+        path,
+        starting_frame=starting_frame,
+        frame_cap=frame_cap,
+        lib_path=lib_path,
+    ):
+        if _has_real_numpy() and device is not None and _has_real_torch():
+            yield torch.from_numpy(rgb).to(device=device, dtype=torch.uint8).unsqueeze(0)
+        elif _has_real_numpy():
+            yield rgb[None, ...]
+        else:
+            yield rgb
+
+
+def decode_audio_raw(
+    path: str | Path,
+    *,
+    start_time: float = 0.0,
+    max_duration: float | None = None,
+) -> tuple[Any, int] | None:
+    """Decode audio from WAV, MP3/FLAC, or MP4 (`mp4a` MP3 `0x6B`/`0x69` or PCM `sowt`/`twos`/`fl32`) -> `(C, N)` float32 + `sample_rate`."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Audio file not found: {p}")
+    with p.open("rb") as fh:
+        head = fh.read(12)
+
+    audio_cf: Any = None
+    sample_rate = 0
+
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        audio_cf, sample_rate, _ch = read_wav_pcm(p)
+    elif _is_mp4_file(p):
+        info = parse_mp4(p)
+        aud = info.audio
+        if aud is None or not aud.samples:
+            return None
+        payload = bytearray()
+        with p.open("rb") as fh:
+            for smp in aud.samples:
+                fh.seek(smp.offset)
+                payload.extend(fh.read(smp.size))
+        raw_bytes = bytes(payload)
+        if aud.codec in ("sowt", "twos", "lpcm", "fl32", "raw "):
+            ch = max(1, aud.channels)
+            sample_rate = aud.sample_rate or aud.timescale
+            if aud.codec == "fl32":
+                if _has_real_numpy():
+                    arr = np.frombuffer(raw_bytes, dtype=">f4").astype(np.float32)
+                    audio_cf = np.ascontiguousarray(arr.reshape(-1, ch).T, dtype=np.float32)
+                else:
+                    n = len(raw_bytes) // (4 * ch)
+                    vals = struct.unpack(f">{n * ch}f", raw_bytes[: n * ch * 4])
+                    audio_cf = [[float(vals[i * ch + c]) for i in range(n)] for c in range(ch)]
+            else:
+                endian = "<" if aud.codec in ("sowt", "lpcm") else ">"
+                if _has_real_numpy():
+                    arr = np.frombuffer(raw_bytes, dtype=f"{endian}i2").astype(np.float32) * (1.0 / 32768.0)
+                    audio_cf = np.ascontiguousarray(arr.reshape(-1, ch).T, dtype=np.float32)
+                else:
+                    n = len(raw_bytes) // (2 * ch)
+                    vals = struct.unpack(f"{endian}{n * ch}h", raw_bytes[: n * ch * 2])
+                    audio_cf = [[vals[i * ch + c] / 32768.0 for i in range(n)] for c in range(ch)]
+        elif (aud.codec == "mp4a" and aud.object_type_indication in (0x6B, 0x69, None)) or aud.codec == ".mp3":
+            ma = _try_import_miniaudio()
+            if ma is None:
+                raise RuntimeError("MIT `miniaudio` package is required to decode MP3-in-MP4 audio tracks")
+            dec = ma.decode(raw_bytes, output_format=ma.SampleFormat.FLOAT32)
+            sample_rate = int(dec.sample_rate)
+            ch = int(dec.nchannels)
+            if _has_real_numpy():
+                arr = np.frombuffer(dec.samples, dtype=np.float32).reshape(-1, ch).T.copy()
+                audio_cf = np.ascontiguousarray(arr, dtype=np.float32)
+            else:
+                vals = list(dec.samples)
+                n = len(vals) // ch
+                audio_cf = [[float(vals[i * ch + c]) for i in range(n)] for c in range(ch)]
+        else:
+            ma = _try_import_miniaudio()
+            if ma is not None:
+                dec = ma.decode(raw_bytes, output_format=ma.SampleFormat.FLOAT32)
+                sample_rate = int(dec.sample_rate)
+                ch = int(dec.nchannels)
+                arr = np.frombuffer(dec.samples, dtype=np.float32).reshape(-1, ch).T.copy()
+                audio_cf = np.ascontiguousarray(arr, dtype=np.float32)
+            else:
+                raise RuntimeError(f"Unsupported MP4 audio track codec={aud.codec!r} oti={aud.object_type_indication}")
+    else:
+        ma = _try_import_miniaudio()
+        if ma is None:
+            raise RuntimeError(f"MIT `miniaudio` package is required to decode non-WAV audio: {p}")
+        dec = ma.decode_file(str(p), output_format=ma.SampleFormat.FLOAT32)
+        sample_rate = int(dec.sample_rate)
+        ch = int(dec.nchannels)
+        if _has_real_numpy():
+            arr = np.frombuffer(dec.samples, dtype=np.float32).reshape(-1, ch).T.copy()
+            audio_cf = np.ascontiguousarray(arr, dtype=np.float32)
+        else:
+            vals = list(dec.samples)
+            n = len(vals) // ch
+            audio_cf = [[float(vals[i * ch + c]) for i in range(n)] for c in range(ch)]
+
+    if audio_cf is None or sample_rate <= 0:
+        return None
+
+    # Exact [start_time, start_time + max_duration] slicing
+    start_idx = max(0, int(round(start_time * sample_rate)))
+    end_idx = (start_idx + int(round(max_duration * sample_rate))) if max_duration is not None else None
+    if _has_real_numpy() and not isinstance(audio_cf, list):
+        sliced = np.ascontiguousarray(audio_cf[:, start_idx:end_idx], dtype=np.float32)
+        if sliced.shape[-1] == 0:
+            return None
+        return sliced, sample_rate
+    sliced_list = [ch[start_idx:end_idx] for ch in audio_cf]
+    if not sliced_list or not sliced_list[0]:
+        return None
+    return sliced_list, sample_rate
+
+
+def decode_audio_file(
+    path: str | Path,
+    device: Any = None,
+    start_time: float = 0.0,
+    max_duration: float | None = None,
+) -> Any | None:
+    """Drop-in replacement for LTX-2 `decode_audio_from_file` returning `Audio(waveform=(1, C, N), sampling_rate=sr)`."""
+    res = decode_audio_raw(path, start_time=start_time, max_duration=max_duration)
+    if res is None:
+        return None
+    audio_cf, sample_rate = res
+    if _has_real_torch() and _has_real_numpy():
+        wf = torch.from_numpy(audio_cf).unsqueeze(0)
+        if device is not None:
+            wf = wf.to(device=device)
+    else:
+        wf = audio_cf
+    try:
+        from ltx_core.types import Audio
+
+        return Audio(waveform=wf, sampling_rate=int(sample_rate))
+    except Exception:
+        return type("Audio", (), {"waveform": wf, "sampling_rate": int(sample_rate)})()
