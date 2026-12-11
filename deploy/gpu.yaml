@@ -1,0 +1,210 @@
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: acestep
+  labels:
+    app: acestep
+    cloud.googleapis.com/location: us-central1
+  annotations:
+    run.googleapis.com/launch-stage: GA
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "6"
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/gpu-zonal-redundancy-disabled: "true"
+        run.googleapis.com/network-interfaces: '[{"network":"default","subnetwork":"default"}]'
+        run.googleapis.com/startup-cpu-boost: "true"
+        run.googleapis.com/vpc-access-egress: all-traffic
+    spec:
+      containerConcurrency: 12
+      timeoutSeconds: 600
+      nodeSelector:
+        run.googleapis.com/accelerator: nvidia-rtx-pro-6000
+      containers:
+        - name: acestep
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/acestep@sha256:f2c2c3f4000e930581c5fb12f73f795ebca34fc8726be7b7d58cdf2bed96641a
+          ports:
+            - name: http1
+              containerPort: 8001
+          env:
+            - name: ACESTEP_ROLE
+              value: generation
+            - name: ACESTEP_HTTP_EXECUTION
+              value: "true"
+            - name: ACESTEP_NO_INIT
+              value: "false"
+            - name: ACESTEP_ON_DEMAND_MODEL_LOAD
+              value: "false"
+            - name: ACESTEP_API_WORKERS
+              value: "1"
+            - name: ACESTEP_QUEUE_WORKERS
+              value: "1"
+            - name: ACESTEP_HTTP_WORKERS
+              value: "8"
+            - name: ACESTEP_GEN_LANE_LIMIT
+              value: "4"
+            - name: ACESTEP_UTILITY_LANE_LIMIT
+              value: "4"
+            - name: ACESTEP_QUEUE_NAMESPACE
+              value: worker
+            - name: CHECKPOINTS_DIR
+              value: /tmp/checkpoints
+            - name: ACESTEP_CHECKPOINTS_DIR
+              value: /tmp/checkpoints
+            - name: HF_HOME
+              value: /tmp/checkpoints
+            - name: ACESTEP_TMPDIR
+              value: /tmp/acestep
+            - name: ACESTEP_ROFORMER_DIR
+              value: /tmp/checkpoints/roformer
+            - name: DEFAULT_DIT_MODEL
+              value: acestep-v15-xl-turbo
+            - name: ACESTEP_CONFIG_TURBO
+              value: acestep-v15-xl-turbo
+            - name: ACESTEP_CONFIG_PATH
+              value: acestep-v15-xl-turbo
+            - name: ACESTEP_CONFIG_PATH2
+              value: acestep-v15-xl-sft
+            - name: ACESTEP_CONFIG_PATH3
+              value: acestep-v15-xl-base
+            - name: ACESTEP_LM_MODEL_PATH
+              value: acestep-5Hz-lm-4B
+            - name: DEFAULT_LM_MODEL
+              value: acestep-5Hz-lm-4B
+            - name: ACESTEP_LM_KV_DTYPE
+              value: bf16
+            - name: ACESTEP_LM_GPU_MEMORY_UTILIZATION
+              value: "0.50"
+            - name: ACESTEP_VAE_CHECKPOINT
+              value: scragvae
+            - name: ACESTEP_GCS_BUCKET
+              value: rawchunks-acestep-us-central1
+            - name: ACESTEP_GCS_TRANSPORT
+              value: https
+            - name: ACESTEP_GCS_WORKERS
+              value: "48"
+            - name: ACESTEP_GCS_CHUNK_MB
+              value: "32"
+            - name: ACESTEP_COMPILE_CACHE_GCS
+              value: gs://rawchunks-acestep-us-central1/cache/sm_120_compile.tar
+            - name: ACESTEP_COMPILE_MODEL
+              value: "true"
+            - name: TORCHINDUCTOR_FX_GRAPH_CACHE
+              value: "1"
+            - name: TORCHINDUCTOR_AUTOGRAD_CACHE
+              value: "1"
+            - name: TORCHINDUCTOR_CACHE_DIR
+              value: /tmp/.cache/compile/sm_120/inductor
+            - name: TRITON_CACHE_DIR
+              value: /tmp/.cache/compile/sm_120/triton
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: HF_ENABLE_PARALLEL_LOADING
+              value: "true"
+            - name: ACESTEP_OFFLOAD_TO_CPU
+              value: "false"
+            - name: ACESTEP_OFFLOAD_DIT_TO_CPU
+              value: "false"
+            - name: ACESTEP_LM_OFFLOAD_TO_CPU
+              value: "false"
+            - name: ACESTEP_SAVE_MEMORY
+              value: "false"
+            - name: ACESTEP_MPS_DECODE_OFFLOAD
+              value: "false"
+            - name: ACESTEP_LORA_HOT_CACHE
+              value: "true"
+            - name: ACESTEP_CACHE_STEMS_IN_REDIS
+              value: "true"
+            - name: ACESTEP_VALKEY_UPLOAD_TIMEOUT_SEC
+              value: "15.0"
+            - name: ACESTEP_LM_BACKEND
+              value: vllm
+            - name: ACESTEP_VAE_DECODE_CHUNK_SIZE
+              value: "1536"
+            # Blackwell RTX PRO 6000 (sm_120) kernel lock: strictly FlashAttention-2 (NEVER CuTile).
+            - name: TORCH_CUDA_ARCH_LIST
+              value: "12.0"
+            - name: ACESTEP_ATTENTION_BACKEND
+              value: flash_attn_2
+            - name: ACESTEP_ROFORMER_BATCH_SIZE
+              value: "16"
+            - name: ACESTEP_MSST_BATCH_SIZE
+              value: "8"
+            - name: ACESTEP_ROFORMER_FP16
+              value: "false"
+            - name: PYTORCH_CUDA_ALLOC_CONF
+              value: "expandable_segments:True"
+            - name: ACESTEP_CLEAN_ROOM_ONLY
+              value: "false"
+            - name: ACESTEP_LEASE_MS
+              value: "180000"
+            - name: ACESTEP_INIT_SWAPPER
+              value: "true"
+            - name: ACESTEP_INIT_ISOLATOR
+              value: "true"
+            - name: HSVC_BASE_GCS
+              value: gs://rawchunks-acestep-us-central1/hsvc-clean/checkpoints/latest/
+            - name: HSVC_REF_ENC_GCS
+              value: gs://rawchunks-acestep-us-central1/hsvc-clean/ref_enc/latest/
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: ACESTEP_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: ACESTEP_API_KEY
+                  key: latest
+            - name: VALKEY_REQUESTS_SERVICE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: VALKEY_REQUESTS_SERVICE_URI
+                  key: latest
+            - name: VALKEY_REQUESTS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: VALKEY_REQUESTS_PASSWORD
+                  key: latest
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token
+                  key: latest
+            - name: CF_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: CF_ACCOUNT_ID
+                  key: latest
+            - name: CF_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: CF_API_TOKEN
+                  key: latest
+            - name: CF_GLOBAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: CF_GLOBAL_TOKEN
+                  key: latest
+          resources:
+            limits:
+              cpu: "20"
+              memory: 80Gi
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            periodSeconds: 10
+            failureThreshold: 120
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8001
+            periodSeconds: 30
+            failureThreshold: 5
+            timeoutSeconds: 5

@@ -1,52 +1,372 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
+import { parse as parseYaml } from 'yaml';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
-const targets = {
+const project = process.env.GOOGLE_CLOUD_PROJECT_ID ?? 'gen-lang-client-0035632562';
+const region = 'us-central1';
+
+const k8sTargets = {
   api: { manifest: 'k8s/backend.yaml', source: '.' },
-  worker: { manifest: 'k8s/acestep-xl-15.yaml', source: 'worker' },
   analyze: { manifest: 'k8s/analyze.yaml', source: 'editing' },
+  verify: { manifest: 'k8s/verify.yaml', source: 'verify' },
+  export: { manifest: 'k8s/export.yaml', source: 'export' },
+  moq: { manifest: 'k8s/moq.yaml', source: 'moq' },
+  video: {
+    manifest: 'k8s/video.yaml',
+    source: 'video',
+    config: 'video/cloudbuild.yaml',
+    context: `gke_${project}_${region}_render`,
+  },
 };
-const target = targets[process.argv[2] ?? 'api'];
-if (!target) throw new Error('Expected deployment target: api, worker, or analyze');
+
+const ACESTEP_LM_MODEL = 'acestep-5Hz-lm-4B';
+const ACESTEP_GCS_BUCKET = 'rawchunks-acestep-us-central1';
+
+const cloudRunGpuRequiredEnv = [
+  'ACESTEP_GCS_TRANSPORT=https',
+  'ACESTEP_GCS_WORKERS=48',
+  `ACESTEP_COMPILE_CACHE_GCS=gs://${ACESTEP_GCS_BUCKET}/cache/sm_120_compile.tar`,
+  'ACESTEP_COMPILE_MODEL=true',
+  'TORCHINDUCTOR_FX_GRAPH_CACHE=1',
+  'TORCHINDUCTOR_AUTOGRAD_CACHE=1',
+  'TORCHINDUCTOR_CACHE_DIR=/tmp/.cache/compile/sm_120/inductor',
+  'TRITON_CACHE_DIR=/tmp/.cache/compile/sm_120/triton',
+  'HF_HUB_OFFLINE=1',
+  'ACESTEP_CACHE_STEMS_IN_REDIS=true',
+  'ACESTEP_VALKEY_UPLOAD_TIMEOUT_SEC=15.0',
+  'ACESTEP_LM_BACKEND=vllm',
+  'ACESTEP_LM_GPU_MEMORY_UTILIZATION=0.50',
+  'ACESTEP_VAE_CHECKPOINT=scragvae',
+  'ACESTEP_VAE_DECODE_CHUNK_SIZE=1536',
+  'TORCH_CUDA_ARCH_LIST=12.0',
+  'ACESTEP_ATTENTION_BACKEND=flash_attn_2',
+  'ACESTEP_ROFORMER_BATCH_SIZE=16',
+  'ACESTEP_MSST_BATCH_SIZE=8',
+  'ACESTEP_ROFORMER_FP16=false',
+  'ACESTEP_LM_KV_DTYPE=bf16',
+  'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True',
+  'ACESTEP_CLEAN_ROOM_ONLY=false',
+  'ACESTEP_LEASE_MS=180000',
+  'ACESTEP_INIT_SWAPPER=true',
+  'ACESTEP_INIT_ISOLATOR=true',
+  'ACESTEP_HTTP_WORKERS=8',
+  'ACESTEP_GEN_LANE_LIMIT=4',
+  'ACESTEP_UTILITY_LANE_LIMIT=4',
+  `HSVC_BASE_GCS=gs://${ACESTEP_GCS_BUCKET}/hsvc-clean/checkpoints/latest/`,
+  `HSVC_REF_ENC_GCS=gs://${ACESTEP_GCS_BUCKET}/hsvc-clean/ref_enc/latest/`,
+  `ACESTEP_LM_MODEL_PATH=${ACESTEP_LM_MODEL}`,
+  `DEFAULT_LM_MODEL=${ACESTEP_LM_MODEL}`,
+];
+
+const cloudRunGpuRequiredSecrets = [
+  'VALKEY_REQUESTS_PASSWORD=VALKEY_REQUESTS_PASSWORD:latest',
+  'HF_TOKEN=hf-token:latest',
+];
+
+export function readCloudRunServiceConfig(manifestRelPath = 'deploy/gpu.yaml') {
+  const manifestUrl = new URL(manifestRelPath, import.meta.url);
+  const doc = parseYaml(readFileSync(manifestUrl, 'utf8'));
+  const podSpec = doc?.spec?.template?.spec;
+  const container = podSpec?.containers?.[0];
+  if (!podSpec || !container || !Array.isArray(container.env)) {
+    throw new Error(`Invalid Cloud Run service manifest: ${manifestRelPath}`);
+  }
+  const envMap = {};
+  const secretMap = {};
+  for (const entry of container.env) {
+    if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) continue;
+    if (entry.value !== undefined) {
+      envMap[entry.name] = String(entry.value);
+    } else if (entry.valueFrom?.secretKeyRef?.name && entry.valueFrom?.secretKeyRef?.key) {
+      secretMap[entry.name] = `${entry.valueFrom.secretKeyRef.name}:${entry.valueFrom.secretKeyRef.key}`;
+    }
+  }
+  const envEntries = Object.entries(envMap).map(([k, v]) => `${k}=${v}`);
+  const secretEntries = Object.entries(secretMap).map(([k, v]) => `${k}=${v}`);
+  const concurrency = podSpec.containerConcurrency !== undefined ? Number(podSpec.containerConcurrency) : undefined;
+  const timeoutSeconds = podSpec.timeoutSeconds !== undefined ? Number(podSpec.timeoutSeconds) : undefined;
+  return { envMap, secretMap, envEntries, secretEntries, concurrency, timeoutSeconds };
+}
+
+export function buildCloudRunServiceUpdateArgs({ name, image, manifest, projectId = project, regionName = region }) {
+  const cfg = readCloudRunServiceConfig(manifest);
+  for (const spec of cloudRunGpuRequiredEnv) {
+    const eq = spec.indexOf('=');
+    const key = spec.slice(0, eq);
+    const expected = spec.slice(eq + 1);
+    if (cfg.envMap[key] !== expected) {
+      throw new Error(`Manifest ${manifest} drift for ${key}: expected ${expected}, found ${cfg.envMap[key] ?? '<unset>'}`);
+    }
+  }
+  for (const spec of cloudRunGpuRequiredSecrets) {
+    const eq = spec.indexOf('=');
+    const key = spec.slice(0, eq);
+    const expected = spec.slice(eq + 1);
+    if (cfg.secretMap[key] !== expected) {
+      throw new Error(`Manifest ${manifest} secret drift for ${key}: expected ${expected}, found ${cfg.secretMap[key] ?? '<unset>'}`);
+    }
+  }
+  const hasComma = cfg.envEntries.some((item) => item.includes(','));
+  const envArg = hasComma ? `^@^${cfg.envEntries.join('@')}` : cfg.envEntries.join(',');
+  const args = [
+    'run',
+    'services',
+    'update',
+    name,
+    '--project',
+    projectId,
+    '--region',
+    regionName,
+    '--image',
+    image,
+    '--set-env-vars',
+    envArg,
+    '--set-secrets',
+    cfg.secretEntries.join(','),
+  ];
+  if (Number.isInteger(cfg.concurrency) && cfg.concurrency > 0) {
+    args.push('--concurrency', String(cfg.concurrency));
+  }
+  if (Number.isInteger(cfg.timeoutSeconds) && cfg.timeoutSeconds > 0) {
+    args.push('--timeout', `${cfg.timeoutSeconds}s`);
+  }
+  return args;
+}
+
+const cloudRunTargets = {
+  acestep: {
+    kind: 'service',
+    name: 'acestep',
+    source: 'worker',
+    config: 'worker/cloudbuild.yaml',
+    manifest: 'deploy/gpu.yaml',
+    gcsRequiredPrefix: `gs://${ACESTEP_GCS_BUCKET}/${ACESTEP_LM_MODEL}/`,
+    repository: `${region}-docker.pkg.dev/${project}/rawchunks/acestep`,
+  },
+  train: {
+    kind: 'job',
+    name: 'voice-train',
+    source: 'worker/train',
+    config: 'worker/train/cloudbuild.yaml',
+    taskTimeout: '900s',
+    repository: `${region}-docker.pkg.dev/${project}/rawchunks/voice-train`,
+    beta: true,
+  },
+  retrain: {
+    kind: 'job',
+    name: 'clean-retrain',
+    source: 'worker/retrain',
+    config: 'worker/retrain/cloudbuild.yaml',
+    manifest: 'deploy/retrain.yaml',
+    repository: `${region}-docker.pkg.dev/${project}/rawchunks/clean-retrain`,
+    beta: true,
+  },
+};
+
+export const STRIPE_SECRET_KEYS = [
+  'STRIPE_APP_ID',
+  'STRIPE_CLIENT_ID',
+  'STRIPE_CLIENT_SECRET',
+  'STRIPE_PUBLISHABLE_KEY',
+  'STRIPE_SECRET_KEY',
+  'STRIPE_WEBHOOK_SECRET',
+  'STRIPE_TESTNET_APP_ID',
+  'STRIPE_TESTNET_CLIENT_ID',
+  'STRIPE_TESTNET_CLIENT_SECRET',
+  'STRIPE_TESTNET_PUBLISHABLE_KEY',
+  'STRIPE_TESTNET_SECRET_KEY',
+  'STRIPE_TESTNET_WEBHOOK_SECRET',
+];
+
+export function readStripeSecretEntries(envPath = resolve(root, '.env'), env = process.env) {
+  const fileVars = existsSync(envPath) ? parseEnv(readFileSync(envPath, 'utf8')) : {};
+  const entries = {};
+  const missing = [];
+  for (const key of STRIPE_SECRET_KEYS) {
+    const raw = fileVars[key] ?? env[key] ?? '';
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) {
+      missing.push(key);
+    } else {
+      entries[key] = value;
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(`Missing required Stripe credentials for backend-secrets sync: ${missing.join(', ')}`);
+  }
+  return entries;
+}
+
+export function buildStripeSecretPatch(entries) {
+  const data = {};
+  for (const key of STRIPE_SECRET_KEYS) {
+    const value = typeof entries?.[key] === 'string' ? entries[key].trim() : '';
+    if (!value) {
+      throw new Error(`Missing required Stripe credential in secret patch: ${key}`);
+    }
+    data[key] = Buffer.from(value, 'utf8').toString('base64');
+  }
+  return { data };
+}
+
+export function syncBackendStripeSecrets({
+  context,
+  namespace = 'rawchunks',
+  secretName = 'backend-secrets',
+  envPath = resolve(root, '.env'),
+  env = process.env,
+  exec = execFileSync,
+}) {
+  const entries = readStripeSecretEntries(envPath, env);
+  const patch = buildStripeSecretPatch(entries);
+  const tempDir = mkdtempSync(join(tmpdir(), 'rawchunks-secrets-'));
+  const patchPath = join(tempDir, 'patch.json');
+  try {
+    writeFileSync(patchPath, JSON.stringify(patch), { mode: 0o600 });
+    exec(
+      'kubectl',
+      [
+        '--context',
+        context,
+        'patch',
+        'secret',
+        secretName,
+        '-n',
+        namespace,
+        '--type=merge',
+        '--patch-file',
+        patchPath,
+        '-o',
+        'name',
+      ],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+  console.log(`Synced ${STRIPE_SECRET_KEYS.length} STRIPE_* keys into ${namespace}/${secretName}`);
+  return { syncedKeys: [...STRIPE_SECRET_KEYS], namespace, secretName };
+}
+
 const run = (command, args, capture = false) => execFileSync(command, args, {
   cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
 });
-const context = process.env.RAWCHUNKS_CONTEXT ?? run('kubectl', ['config', 'current-context'], true).trim();
-const kubectl = (args, capture = false) => run('kubectl', ['--context', context, ...args], capture);
-const resources = kubectl(['create', '--dry-run=client', '-f', target.manifest, '-o',
-  'jsonpath={.kind}|{.metadata.name}|{.metadata.namespace}|{.spec.template.spec.containers[*].image}|{.spec.template.spec.containers[*].name}{"\\n"}',
-], true).trim().split('\n').map(line => line.split('|'));
-const deployments = resources.filter(resource => resource[0] === 'Deployment');
-if (!deployments.length) throw new Error('No deployment in target manifest');
-for (const [, name, namespace, image, containerName] of deployments) {
-  if (!name || !namespace || !image || image.includes(' ') || !containerName || containerName.includes(' ')) throw new Error('Expected one intended container per deployment');
+
+const buildAndDigest = (repository, source, config = null) => {
+  const tag = `${repository}:build-${Date.now()}-${randomUUID().slice(0, 8)}`;
+  if (config) {
+    run('gcloud', ['builds', 'submit', '--project', project, '--config', config, '--substitutions', `_IMAGE_TAG=${tag}`, source]);
+  } else {
+    run('gcloud', ['builds', 'submit', '--project', project, '--tag', tag, source]);
+  }
+  const digest = run('gcloud', ['artifacts', 'docker', 'images', 'describe', tag, '--project', project, '--format=value(image_summary.digest)'], true).trim();
+  if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('Registry returned no immutable image digest');
+  return `${repository}@${digest}`;
+};
+
+const updateManifestImage = (manifest, repository, image) => {
+  const specPath = new URL(manifest, import.meta.url);
+  const specLines = readFileSync(specPath, 'utf8').split('\n');
+  const prefixes = [`${repository}@sha256:`, `${repository}:`];
+  let changed = false;
+  const updatedLines = specLines.map(line => {
+    for (const prefix of prefixes) {
+      const idx = line.indexOf(prefix);
+      if (idx !== -1) {
+        changed = true;
+        return `${line.slice(0, idx)}${image}`;
+      }
+    }
+    return line;
+  });
+  if (changed) writeFileSync(specPath, updatedLines.join('\n'));
+};
+
+function main() {
+  const rawTargetArg = process.argv.slice(2).find(arg => !arg.startsWith('--'))
+    ?? process.argv.slice(2).find(arg => arg.startsWith('--target='))?.slice('--target='.length)
+    ?? 'api';
+  const targetName = rawTargetArg === 'cloudrun' ? 'acestep' : rawTargetArg;
+
+  if (cloudRunTargets[targetName]) {
+    const target = cloudRunTargets[targetName];
+    if (target.gcsRequiredPrefix) {
+      const listed = run('gcloud', ['storage', 'ls', target.gcsRequiredPrefix, '--project', project], true).trim();
+      if (!listed) {
+        throw new Error(`Required GCS model weights prefix is empty or missing: ${target.gcsRequiredPrefix}`);
+      }
+    }
+    const image = buildAndDigest(target.repository, target.source, target.config ?? null);
+    if (target.kind === 'service') {
+      const updateArgs = buildCloudRunServiceUpdateArgs({
+        name: target.name,
+        image,
+        manifest: target.manifest,
+        projectId: project,
+        regionName: region,
+      });
+      run('gcloud', updateArgs);
+      run('gcloud', ['run', 'services', 'update-traffic', target.name, '--project', project, '--region', region, '--to-latest']);
+    } else {
+      const prefix = target.beta ? ['beta', 'run'] : ['run'];
+      const jobArgs = [...prefix, 'jobs', 'update', target.name, '--project', project, '--region', region, '--image', image];
+      if (target.taskTimeout) jobArgs.push('--task-timeout', target.taskTimeout);
+      run('gcloud', jobArgs);
+    }
+    if (target.manifest) updateManifestImage(target.manifest, target.repository, image);
+    console.log(`${target.name}: ${image}`);
+    process.exit(0);
+  }
+
+  const target = k8sTargets[targetName];
+  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, or retrain');
+  const context = process.env.RAWCHUNKS_CONTEXT ?? target.context ?? run('kubectl', ['config', 'current-context'], true).trim();
+  const kubectl = (args, capture = false) => run('kubectl', ['--context', context, ...args], capture);
+  const resources = kubectl(['create', '--dry-run=client', '-f', target.manifest, '-o',
+    'jsonpath={.kind}|{.metadata.name}|{.metadata.namespace}|{.spec.template.spec.containers[*].image}|{.spec.template.spec.containers[*].name}{"\\n"}',
+  ], true).trim().split('\n').map(line => line.split('|'));
+  const deployments = resources.filter(resource => resource[0] === 'Deployment');
+  if (!deployments.length) throw new Error('No deployment in target manifest');
+  for (const [, name, namespace, image, containerName] of deployments) {
+    if (!name || !namespace || !image || image.includes(' ') || !containerName || containerName.includes(' ')) throw new Error('Expected one intended container per deployment');
+  }
+  const repositoryOf = (image) => {
+    const withoutDigest = image.split('@')[0];
+    const lastSlash = withoutDigest.lastIndexOf('/');
+    const tagSep = withoutDigest.indexOf(':', lastSlash + 1);
+    return tagSep === -1 ? withoutDigest : withoutDigest.slice(0, tagSep);
+  };
+  const repository = repositoryOf(deployments[0][3]);
+  if (deployments.some(resource => repositoryOf(resource[3]) !== repository)) throw new Error('Intended deployments must share the built image repository');
+  for (const [, name, namespace] of deployments) kubectl(['get', 'deployment', name, '-n', namespace, '--ignore-not-found']);
+  if (targetName === 'api') {
+    syncBackendStripeSecrets({ context, namespace: deployments[0][2] });
+  }
+  const image = buildAndDigest(repository, target.source, target.config ?? null);
+  const path = new URL(target.manifest, import.meta.url);
+  const manifest = readFileSync(path, 'utf8');
+  let updated = manifest;
+  for (const current of new Set(deployments.map(resource => resource[3]))) {
+    const expected = deployments.filter(resource => resource[3] === current).length;
+    if (updated.split(current).length - 1 !== expected) throw new Error('Image occurrences must match the intended deployment containers');
+    updated = updated.replaceAll(current, image);
+  }
+  writeFileSync(path, updated);
+  kubectl(['apply', '-f', target.manifest]);
+  for (const [, name, namespace, , containerName] of deployments) {
+    kubectl(['rollout', 'status', `deployment/${name}`, '-n', namespace, '--timeout=20m']);
+    const running = JSON.parse(kubectl(['get', 'deployment', name, '-n', namespace, '-o', 'json'], true));
+    if (running.spec.template.spec.containers.find(item => item.name === containerName)?.image !== image) throw new Error('Deployment image changed during rollout');
+    console.log(`${name}: ${image}`);
+  }
 }
-const repositoryOf = image => image.split('@')[0].replace(/:[^/]+$/, '');
-const repository = repositoryOf(deployments[0][3]);
-if (deployments.some(resource => repositoryOf(resource[3]) !== repository)) throw new Error('Intended deployments must share the built image repository');
-const tag = `${repository}:build-${Date.now()}-${randomUUID().slice(0, 8)}`;
-// A manifest may include a newly provisioned trainer; apply creates it after the build.
-for (const [, name, namespace] of deployments) kubectl(['get', 'deployment', name, '-n', namespace, '--ignore-not-found']);
-run('gcloud', ['builds', 'submit', '--tag', tag, target.source]);
-const digest = run('gcloud', ['artifacts', 'docker', 'images', 'describe', tag, '--format=value(image_summary.digest)'], true).trim();
-if (!/^sha256:[a-f0-9]{64}$/.test(digest)) throw new Error('Registry returned no immutable image digest');
-const image = `${repository}@${digest}`;
-const path = new URL(target.manifest, import.meta.url);
-const manifest = readFileSync(path, 'utf8');
-let updated = manifest;
-for (const current of new Set(deployments.map(resource => resource[3]))) {
-  const expected = deployments.filter(resource => resource[3] === current).length;
-  if (updated.split(current).length - 1 !== expected) throw new Error('Image occurrences must match the intended deployment containers');
-  updated = updated.replaceAll(current, image);
-}
-writeFileSync(path, updated);
-kubectl(['apply', '-f', target.manifest]);
-for (const [, name, namespace, , containerName] of deployments) {
-  kubectl(['rollout', 'status', `deployment/${name}`, '-n', namespace, '--timeout=20m']);
-  const running = JSON.parse(kubectl(['get', 'deployment', name, '-n', namespace, '-o', 'json'], true));
-  if (running.spec.template.spec.containers.find(item => item.name === containerName)?.image !== image) throw new Error('Deployment image changed during rollout');
-  console.log(`${name}: ${image}`);
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
 }
