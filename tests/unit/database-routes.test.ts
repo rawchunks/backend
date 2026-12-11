@@ -10,6 +10,27 @@ const mocks = vi.hoisted(() => ({
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
   getMemberRole: vi.fn(),
+  optionsFetch: vi.fn(),
+  wipsStore: new Map<string, string>(),
+  valkeyWips: {
+    get: vi.fn(),
+    mget: vi.fn(),
+    set: vi.fn(),
+    del: vi.fn(),
+    expire: vi.fn(),
+  },
+  valkeyWipsReader: {
+    get: vi.fn(),
+    mget: vi.fn(),
+  },
+  valkeyCache: {
+    get: vi.fn(),
+    mget: vi.fn(),
+    set: vi.fn(),
+    del: vi.fn(),
+  },
+  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
+  publishCacheInvalidation: vi.fn(async () => {}),
 }));
 vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks }));
 vi.mock('../../databases/dag.js', async original => ({ ...await original<any>(), getMemberRole: mocks.getMemberRole }));
@@ -20,7 +41,28 @@ vi.mock('../../databases/social.js', async original => ({ ...await original<any>
 vi.mock('../../databases/albums.js', async original => ({ ...await original<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
+vi.mock('../../generation/client.js', () => ({ client: { options: mocks.optionsFetch } }));
+vi.mock('../../broker/valkey.js', async (original) => ({
+  ...(await original<any>()),
+  valkeyWips: mocks.valkeyWips,
+  valkeyWipsReader: mocks.valkeyWipsReader,
+  valkeyCache: mocks.valkeyCache,
+  subscribeCacheInvalidation: mocks.subscribeCacheInvalidation,
+  publishCacheInvalidation: mocks.publishCacheInvalidation,
+}));
 import { databaseRouter } from '../../databases/router.js';
+import { optionsRouter } from '../../options/router.js';
+import {
+  deleteWipState,
+  getCachedPeaks,
+  getCachedPeaksBatch,
+  getWipState,
+  peaksCacheKey,
+  setCachedPeaks,
+  setWipState,
+} from '../../broker/wip.js';
+import { cacheMGet, l1Del, l1Set } from '../../databases/cache.js';
+import { peekCachedRhythm, rhythmUrlCacheKey } from '../../editing/analysis.js';
 const testEvmAccount = privateKeyToAccount('0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef');
 const evm = testEvmAccount.address.toLowerCase();
 const B58 = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -35,12 +77,52 @@ function toBase58(bytes: Uint8Array): string {
 const svmKeys = generateKeyPairSync('ed25519');
 const svm = toBase58(svmKeys.publicKey.export({ format: 'der', type: 'spki' }).subarray(-32));
 const signSvm = (msg: string) => toBase58(cryptoSign(null, Buffer.from(msg, 'utf8'), svmKeys.privateKey));
+const buildConsentMessage = (signer: string, timestamp = new Date().toISOString()) =>
+  [
+    '=== RawChunks GENERATION DISCLAIMER & TERMS ===',
+    'Policy Version: 1.0.0 (2026-09-22)',
+    `Signer Address: ${signer}`,
+    `Timestamp: ${timestamp}`,
+    'I accept the RawChunks generation terms.',
+  ].join('\n');
+let evmTermsMsg = '';
 let evmTermsSig = '';
 let app: FastifyInstance;
 beforeEach(async () => {
   process.env.NETWORK_MODE = 'testnet';
-  if (!evmTermsSig) evmTermsSig = await testEvmAccount.signMessage({ message: 'terms' });
-  for (const fn of Object.values(mocks)) fn.mockReset();
+  evmTermsMsg = buildConsentMessage(evm);
+  evmTermsSig = await testEvmAccount.signMessage({ message: evmTermsMsg });
+  for (const fn of Object.values(mocks)) {
+    if (typeof (fn as any)?.mockReset === 'function') (fn as any).mockReset();
+  }
+  mocks.wipsStore.clear();
+  for (const obj of [mocks.valkeyWips, mocks.valkeyWipsReader, mocks.valkeyCache]) {
+    for (const fn of Object.values(obj)) fn.mockReset();
+  }
+  mocks.valkeyWips.get.mockImplementation(async (key: string) => mocks.wipsStore.get(key) ?? null);
+  mocks.valkeyWips.mget.mockImplementation(async (...keys: string[]) => keys.map((k) => mocks.wipsStore.get(k) ?? null));
+  mocks.valkeyWips.set.mockImplementation(async (key: string, val: string) => {
+    mocks.wipsStore.set(key, val);
+    return 'OK';
+  });
+  mocks.valkeyWips.del.mockImplementation(async (key: string) => (mocks.wipsStore.delete(key) ? 1 : 0));
+  mocks.valkeyWips.expire.mockResolvedValue(1);
+  mocks.valkeyWipsReader.get.mockImplementation(async (key: string) => mocks.wipsStore.get(key) ?? null);
+  mocks.valkeyWipsReader.mget.mockImplementation(async (...keys: string[]) => keys.map((k) => mocks.wipsStore.get(k) ?? null));
+  mocks.valkeyCache.get.mockResolvedValue(null);
+  mocks.valkeyCache.mget.mockImplementation(async (...keys: string[]) => keys.map(() => null));
+  mocks.valkeyCache.set.mockResolvedValue('OK');
+  mocks.valkeyCache.del.mockResolvedValue(1);
+  mocks.subscribeCacheInvalidation.mockResolvedValue(async () => {});
+  mocks.publishCacheInvalidation.mockResolvedValue(undefined);
+  mocks.optionsFetch.mockResolvedValue({
+    models: [
+      { name: 'acestep-v15-xl-turbo', supported_task_types: ['text2music', 'repaint', 'cover'] },
+      { name: 'acestep-v15-xl-base', supported_task_types: ['text2music', 'repaint', 'lego', 'complete', 'cover'] },
+    ],
+    languages: ['en'],
+    keys: ['C major'],
+  });
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
   mocks.getWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm });
   mocks.searchUsers.mockResolvedValue([]);
@@ -120,23 +202,25 @@ describe('wallet and consent HTTP routes', () => {
     expect((await app.inject(`/api/user/consent/${evm}`)).json()).toEqual({ error: 'Failed to check consent' });
   });
   it.each(['POST', 'PUT'] as const)('records consent through %s with defaults and recognized optional fields', async (method) => {
-    const response = await app.inject({ method, url: '/api/user/consent', payload: { evmAddress: evm, svmAddress: svm, signature: evmTermsSig, message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', ignored: true } });
+    const response = await app.inject({ method, url: '/api/user/consent', payload: { evmAddress: evm, svmAddress: svm, signature: evmTermsSig, message: evmTermsMsg, metadata: { nonce: 'fixture' }, disclaimerType: 'generation', ignored: true } });
     expect(response.statusCode).toBe(200);
-    expect(mocks.putUserConsent).toHaveBeenCalledWith({ address: evm, svmAddress: svm, signature: evmTermsSig, message: 'terms', metadata: { nonce: 'fixture' }, disclaimerType: 'generation', policyVersion: '1.0.0', chainId: undefined });
+    expect(mocks.putUserConsent).toHaveBeenCalledWith({ address: evm, evmAddress: evm, svmAddress: svm, counterpartVerified: true, signature: evmTermsSig, message: evmTermsMsg, metadata: { nonce: 'fixture' }, disclaimerType: 'generation', policyVersion: '1.0.0', chainId: undefined });
   });
   it.each([{ address: evm }, { evmAddress: evm }, { svmAddress: svm }])('chooses the supported consent address alias %j', async (address) => {
     const targetAddr = address.address ?? address.evmAddress ?? address.svmAddress!;
-    const sig = targetAddr === svm ? signSvm('terms') : evmTermsSig;
-    const response = await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': targetAddr }, payload: { ...address, signature: sig, message: 'terms' } });
+    const msg = targetAddr === svm ? buildConsentMessage(svm) : evmTermsMsg;
+    const sig = targetAddr === svm ? signSvm(msg) : evmTermsSig;
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': targetAddr }, payload: { ...address, signature: sig, message: msg } });
     expect(response.statusCode).toBe(200);
     expect(mocks.putUserConsent.mock.calls[0][0].address).toBe(targetAddr);
   });
   it('prefers explicit address when multiple aliases are supplied', async () => {
-    await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': svm }, payload: { address: svm, evmAddress: evm, signature: signSvm('terms'), message: 'terms' } });
+    const svmMsg = buildConsentMessage(svm);
+    await app.inject({ method: 'POST', url: '/api/user/consent', headers: { 'x-session-user-address': svm }, payload: { address: svm, evmAddress: evm, signature: signSvm(svmMsg), message: svmMsg } });
     expect(mocks.putUserConsent.mock.calls[0][0].address).toBe(svm);
   });
   it('rejects forged consent signatures for external wallets', async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: `0x${'11'.repeat(65)}`, message: 'terms' } });
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: `0x${'11'.repeat(65)}`, message: evmTermsMsg } });
     expect(response.statusCode).toBe(401);
     expect(mocks.putUserConsent).not.toHaveBeenCalled();
   });
@@ -160,11 +244,11 @@ describe('wallet and consent HTTP routes', () => {
   });
   it('returns 500 for consent transport errors', async () => {
     mocks.putUserConsent.mockRejectedValueOnce(new Error('fixture wallet not paired'));
-    expect((await app.inject({ method: 'PUT', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: 'terms' } })).statusCode).toBe(500);
+    expect((await app.inject({ method: 'PUT', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: evmTermsMsg } })).statusCode).toBe(500);
   });
   it('uses consent-write fallback message for errors without message', async () => {
     mocks.putUserConsent.mockRejectedValueOnce({});
-    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: 'terms' } });
+    const response = await app.inject({ method: 'POST', url: '/api/user/consent', payload: { address: evm, signature: evmTermsSig, message: evmTermsMsg } });
     expect(response.json()).toEqual({ error: 'Failed to record consent' });
   });
   it('rejects malformed JSON in Fastify before route execution', async () => {
@@ -302,5 +386,192 @@ describe('song/project/take HTTP route coverage', () => {
     expect(response.json()).toEqual([
       { evmAddress: evm, svmAddress: svm, nickname: 'malysh', avatar: 'https://cdn.rawchunks.space/malysh.png' },
     ]);
+  });
+
+  it('sets public Cache-Control on non-owner GET /api/songs/:id and passes prefetchedSong to guard on private reads', async () => {
+    const other = `0x${'4'.repeat(40)}`;
+    const nonOwnerHeaders = {
+      'x-session-user-address': other,
+      authorization: `Bearer ${tokenForAddress(other)}`,
+    };
+    mocks.getSongById.mockResolvedValue({ id: 'pub-1', creator: evm, public: true });
+    mocks.getFullSongProject.mockResolvedValue({
+      song: { id: 'pub-1', creator: evm, public: true },
+      stems: [],
+      takes: [],
+    });
+
+    const publicRes = await app.inject({ method: 'GET', url: '/api/songs/pub-1', headers: nonOwnerHeaders });
+    expect(publicRes.statusCode).toBe(200);
+    expect(publicRes.headers['cache-control']).toBe('public, max-age=30, stale-while-revalidate=120');
+
+    // Owner read stays private, no-store
+    const ownerRes = await app.inject({ method: 'GET', url: '/api/songs/pub-1' });
+    expect(ownerRes.statusCode).toBe(200);
+    expect(ownerRes.headers['cache-control']).toBe('private, no-store');
+
+    // Private read reuses prefetchedSong inside readSong (only 1 getSongById call!)
+    mocks.getSongById.mockClear();
+    mocks.getSongById.mockResolvedValue({ id: 'priv-prefetched', creator: evm, public: false });
+    mocks.getFullSongProject.mockResolvedValue({
+      song: { id: 'priv-prefetched', creator: evm, public: false },
+      stems: [],
+      takes: [],
+    });
+    const privRes = await app.inject({ method: 'GET', url: '/api/songs/priv-prefetched' });
+    expect(privRes.statusCode).toBe(200);
+    expect(privRes.headers['cache-control']).toBe('private, no-store');
+    expect(mocks.getSongById).toHaveBeenCalledTimes(1);
+  });
+
+  it('serves GET /api/options with public cache headers', async () => {
+    const optApp = Fastify({ logger: false });
+    await optApp.register(optionsRouter, { prefix: '/api' });
+    await optApp.ready();
+    try {
+      const res = await optApp.inject('/api/options');
+      expect(res.statusCode).toBe(200);
+      expect(res.headers['cache-control']).toBe('public, max-age=60, stale-while-revalidate=300');
+    } finally {
+      await optApp.close();
+    }
+  });
+
+  it('persists full SongWipState under branch-scoped keys and reads normalized peaks via valkeyWipsReader', async () => {
+    const saved = await setWipState(
+      'song-wip-1',
+      {
+        bpm: 128,
+        sectionEdits: [{ id: 'sec-1', start: 0, end: 8, gain: 1.2 }],
+        originals: [{ start: 0, end: 8 }],
+        masterEq: { enabled: true, linearPhase: false, bands: [] },
+        matchTargetLufs: -12,
+        automationLanes: [{ trackId: 'master', param: 'volume', points: [] }],
+        modRoutes: [{ source: 'lfo1', target: 'cutoff', amount: 0.4 }],
+        synthTracks: [{ id: 'synth-1', type: 'pianoroll' }],
+        trackEdits: { master: { trackId: 'master', volume: 0.9, pan: 0 } },
+      },
+      'br-remix',
+    );
+    expect(saved.branchId).toBe('br-remix');
+    expect(mocks.wipsStore.has('wip:song-wip-1:br-remix')).toBe(true);
+    expect(await getWipState('song-wip-1')).toBeNull(); // default 'main' branch isolated
+
+    const loaded = await getWipState('song-wip-1', 'br-remix');
+    expect(mocks.valkeyWips.get).toHaveBeenCalledWith('wip:song-wip-1:br-remix');
+    expect(loaded).toMatchObject({
+      songId: 'song-wip-1',
+      branchId: 'br-remix',
+      bpm: 128,
+      matchTargetLufs: -12,
+      sectionEdits: [{ id: 'sec-1', start: 0, end: 8, gain: 1.2 }],
+      masterEq: { enabled: true, linearPhase: false, bands: [] },
+      automationLanes: [{ trackId: 'master', param: 'volume', points: [] }],
+      modRoutes: [{ source: 'lfo1', target: 'cutoff', amount: 0.4 }],
+    });
+
+    expect(await deleteWipState('song-wip-1', 'br-remix')).toBe(true);
+    expect(await getWipState('song-wip-1', 'br-remix')).toBeNull();
+
+    // Peaks normalize to single key peaks:${url}|${bins ?? 512} via valkeyWipsReader
+    const peaksA = { mins: [-0.5, -0.2], maxs: [0.5, 0.2], duration: 12.5 };
+    const peaksB = { mins: [-0.8], maxs: [0.8], duration: 8.0 };
+    await setCachedPeaks('https://cdn.rawchunks.space/a.wav', peaksA);
+    await setCachedPeaks('https://cdn.rawchunks.space/b.wav', peaksB, 256);
+    expect(mocks.wipsStore.has('peaks:https://cdn.rawchunks.space/a.wav|512')).toBe(true);
+    expect(mocks.wipsStore.has('peaks:https://cdn.rawchunks.space/b.wav|256')).toBe(true);
+
+    expect(await getCachedPeaks('https://cdn.rawchunks.space/a.wav')).toEqual(peaksA);
+    expect(mocks.valkeyWipsReader.get).toHaveBeenCalledWith('peaks:https://cdn.rawchunks.space/a.wav|512');
+
+    const batch = await getCachedPeaksBatch([
+      { url: 'https://cdn.rawchunks.space/a.wav' },
+      { url: 'https://cdn.rawchunks.space/b.wav', bins: 256 },
+    ]);
+    expect(mocks.valkeyWipsReader.mget).toHaveBeenCalledWith(
+      'peaks:https://cdn.rawchunks.space/a.wav|512',
+      'peaks:https://cdn.rawchunks.space/b.wav|256',
+    );
+    expect(batch.get(peaksCacheKey('https://cdn.rawchunks.space/a.wav', 512))).toEqual(peaksA);
+    expect(batch.get(peaksCacheKey('https://cdn.rawchunks.space/b.wav', 256))).toEqual(peaksB);
+  });
+
+  it('subscribes to cross-pod eviction in cacheMGet and scopes peekCachedRhythm by url, bpm, and meter', async () => {
+    const prevFlag = process.env.TEST_CACHE_ENABLED;
+    process.env.TEST_CACHE_ENABLED = 'true';
+    const key1 = rhythmUrlCacheKey('https://cdn.rawchunks.space/s.wav', { bpm: 120, meter: '3/4' });
+    const key2 = rhythmUrlCacheKey('https://cdn.rawchunks.space/s.wav', { bpm: 120, meter: 3 });
+    const key3 = rhythmUrlCacheKey('https://cdn.rawchunks.space/s.wav', { bpm: 140, meter: '4/4' });
+    expect(key1).toBe(key2);
+    expect(key1).not.toBe(key3);
+
+    try {
+      mocks.valkeyCache.mget.mockResolvedValueOnce([JSON.stringify({ ok: true })]);
+      const res = await cacheMGet<{ ok: boolean }>(['mget-test-key'], 10_000);
+      expect(res.get('mget-test-key')).toEqual({ ok: true });
+      expect(mocks.subscribeCacheInvalidation).toHaveBeenCalled();
+
+      const rhythmSample = { bpm: 120, pulseBpm: 120, meter: 3, durationSec: 30, beats: [], bars: [], hits: [], segments: [] };
+      l1Set(key1, rhythmSample, 10_000);
+      expect(await peekCachedRhythm('https://cdn.rawchunks.space/s.wav', { bpm: 120, meter: '3/4' })).toEqual(rhythmSample);
+      expect(await peekCachedRhythm('https://cdn.rawchunks.space/s.wav', { bpm: 140, meter: '4/4' })).toBeNull();
+    } finally {
+      l1Del('mget-test-key', key1);
+      if (prevFlag === undefined) delete process.env.TEST_CACHE_ENABLED;
+      else process.env.TEST_CACHE_ENABLED = prevFlag;
+    }
+  });
+
+  it('rewrites in-flight stem, take, and song R2 URLs in GET /api/songs/:id and /stems so loadSongData never clobbers proxy URLs with 404s', async () => {
+    const { getR2Url } = await import('../../storage/bucket.js');
+    const prevApiBase = process.env.API_BASE_URL;
+    const prevValkeyUri = process.env.VALKEY_WIPS_SERVICE_URI;
+    process.env.API_BASE_URL = 'https://api.test';
+    process.env.VALKEY_WIPS_SERVICE_URI = 'redis://valkey.test:6379';
+
+    const identity = 'a'.repeat(64);
+    const songUrl = getR2Url('songs', `generated/${identity}/0.wav`);
+    const stemUrl = getR2Url('versions', 'stems/other-3.wav');
+    const readyStemUrl = getR2Url('versions', 'stems/vocals-0.wav');
+    const takeUrl = getR2Url('versions', 'edits/take-1.wav');
+
+    mocks.wipsStore.set(`r2:uploading:${songUrl}`, '1');
+    mocks.wipsStore.set(`r2:uploading:${stemUrl}`, '1');
+    mocks.wipsStore.set(`r2:uploading:${takeUrl}`, '1');
+
+    mocks.getSongById.mockResolvedValueOnce({ id: 'song-inflight', creator: evm, public: true, url: songUrl });
+    mocks.getFullSongProject.mockResolvedValueOnce({
+      song: { id: 'song-inflight', creator: evm, public: true, url: songUrl },
+      stems: [
+        { id: 'stem-vocals', name: 'vocals', url: readyStemUrl },
+        { id: 'stem-other', name: 'other', url: stemUrl },
+      ],
+      takes: [{ id: 'take-1', url: takeUrl }],
+    });
+    mocks.listStemsBySong.mockResolvedValueOnce([
+      { id: 'stem-vocals', name: 'vocals', url: readyStemUrl },
+      { id: 'stem-other', name: 'other', url: stemUrl },
+    ]);
+
+    try {
+      const res = await app.inject({ method: 'GET', url: '/api/songs/song-inflight' });
+      expect(res.statusCode).toBe(200);
+      const body = res.json();
+      expect(body.song.url).toBe(`https://api.test/api/generation/audio/${identity}/0.wav`);
+      expect(body.stems[0].url).toBe(readyStemUrl);
+      expect(body.stems[1].url).toBe('https://api.test/api/editing/audio/stems/other-3.wav');
+      expect(body.takes[0].url).toBe('https://api.test/api/editing/audio/edits/take-1.wav');
+
+      const stemsRes = await app.inject({ method: 'GET', url: '/api/songs/song-inflight/stems' });
+      expect(stemsRes.statusCode).toBe(200);
+      const stemsBody = stemsRes.json();
+      expect(stemsBody[0].url).toBe(readyStemUrl);
+      expect(stemsBody[1].url).toBe('https://api.test/api/editing/audio/stems/other-3.wav');
+    } finally {
+      if (prevApiBase === undefined) delete process.env.API_BASE_URL;
+      else process.env.API_BASE_URL = prevApiBase;
+      if (prevValkeyUri === undefined) delete process.env.VALKEY_WIPS_SERVICE_URI;
+      else process.env.VALKEY_WIPS_SERVICE_URI = prevValkeyUri;
+    }
   });
 });
