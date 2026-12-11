@@ -12,6 +12,15 @@ const mockReadSong = vi.fn();
 const mockAnalyzeSongFast = vi.fn();
 const mockAwaitDirectorSongContext = vi.fn();
 const mockDeleteFromR2 = vi.fn(async () => {});
+const mockCreditRelease = vi.fn(async (..._args: any[]) => ({ released: true }));
+const mockCreditCommit = vi.fn(async (..._args: any[]) => ({ committed: true }));
+
+vi.mock('../../credits/store.js', () => ({
+  creditStore: () => ({
+    release: (...args: any[]) => mockCreditRelease(...args),
+    commit: (...args: any[]) => mockCreditCommit(...args),
+  }),
+}));
 
 vi.mock('../../broker/valkey.js', () => ({
   valkey: {
@@ -276,26 +285,48 @@ describe('Agent Billing & Director Pricing', () => {
   });
 
   it('gates Composer at 5 CR, validates before charging, and removes /api/editing/strudel', async () => {
-    const { strudelRouter } = await import('../../agents/composer/router.js');
+    const prevSecret = process.env.THIRDWEB_WEBHOOK_SECRET;
+    process.env.THIRDWEB_WEBHOOK_SECRET = prevSecret || 'test-session-secret';
+    const { strudelRouter } = await import('../../agents/editor/composer/router.js');
     const { editingRouter } = await import('../../editing/router.js');
+    const { SESSION_COOKIE, createSessionToken } = await import('../../auth/token.js');
     const app = fastify();
     await app.register(strudelRouter, { prefix: '/api/strudel' });
     await app.register(editingRouter, { prefix: '/api/editing' });
+    const sessionCookie = `${SESSION_COOKIE}=${createSessionToken({ evmAddress: '0x1111111111111111111111111111111111111111' })}`;
+    try {
 
-    // Empty prompt -> 400 BEFORE payment challenge
-    const bad = await app.inject({
+    // Unauthenticated request -> 401 strictly BEFORE validation or payment challenge
+    const unauthNoUser = await app.inject({
       method: 'POST',
       url: '/api/strudel',
       headers: { 'x-network-id': 'eip155:84532', 'x-test-require-session': 'true' },
+      payload: { prompt: 'Deep analog bassline' },
+    });
+    expect(unauthNoUser.statusCode).toBe(401);
+
+    // Authenticated empty prompt -> 400 BEFORE payment challenge
+    const bad = await app.inject({
+      method: 'POST',
+      url: '/api/strudel',
+      headers: {
+        cookie: sessionCookie,
+        'x-network-id': 'eip155:84532',
+        'x-test-require-session': 'true',
+      },
       payload: { prompt: '   ' },
     });
     expect(bad.statusCode).toBe(400);
 
-    // Valid prompt without token -> 402 with 50000 atomics ($0.05 / 5 CR)
+    // Authenticated valid prompt without Compose token -> 402 with 50000 atomics ($0.05 / 5 CR)
     const unauth = await app.inject({
       method: 'POST',
       url: '/api/strudel',
-      headers: { 'x-network-id': 'eip155:84532', 'x-test-require-session': 'true' },
+      headers: {
+        cookie: sessionCookie,
+        'x-network-id': 'eip155:84532',
+        'x-test-require-session': 'true',
+      },
       payload: { prompt: 'Deep analog bassline' },
     });
     expect(unauth.statusCode).toBe(402);
@@ -308,8 +339,11 @@ describe('Agent Billing & Director Pricing', () => {
       payload: { prompt: 'hi' },
     });
     expect(removed.statusCode).toBe(404);
-
-    await app.close();
+    } finally {
+      await app.close();
+      if (prevSecret === undefined) delete process.env.THIRDWEB_WEBHOOK_SECRET;
+      else process.env.THIRDWEB_WEBHOOK_SECRET = prevSecret;
+    }
   });
 
   it('enforces exact Director per-action pricing across concepts, storyboard, sketch, render, edit, assemble, and upscale', async () => {
@@ -639,5 +673,58 @@ describe('Agent Billing & Director Pricing', () => {
     expect(rUnlockedSingle.json().pricing).toMatchObject({ amountWei: '100000', action: 'video-render-shot' });
 
     await app.close();
+  });
+
+  it('serializes promo credit abort release strictly AFTER reservePromise resolves (never leaves orphaned holds)', async () => {
+    const { finalizeCreditSettlement } = await import('../../credits/billing.js');
+    const order: string[] = [];
+    let finishReserve!: () => void;
+    const reservePromise = new Promise<void>((resolve) => {
+      finishReserve = () => {
+        order.push('reserve-committed');
+        resolve();
+      };
+    });
+
+    mockCreditRelease.mockReset().mockImplementation(async () => {
+      order.push('release-called');
+      return { released: true };
+    });
+
+    const fakeReq: any = {
+      creditBilling: {
+        hold: 'hold-promo-1',
+        owner: '0x1111111111111111111111111111111111111111',
+        amount: 50000n,
+        action: 'edit',
+        reservePromise,
+      },
+      log: { error: vi.fn(), warn: vi.fn() },
+    };
+
+    const abortPromise = finalizeCreditSettlement(fakeReq, false);
+    // While reservePromise is still pending, release MUST NOT have fired yet
+    await Promise.resolve();
+    expect(mockCreditRelease).not.toHaveBeenCalled();
+
+    finishReserve();
+    await abortPromise;
+    expect(order).toEqual(['reserve-committed', 'release-called']);
+    expect(mockCreditRelease).toHaveBeenCalledWith('0x1111111111111111111111111111111111111111', 'hold-promo-1');
+
+    // If reserve itself failed, abort skips release cleanly without throwing
+    mockCreditRelease.mockClear();
+    const failedReq: any = {
+      creditBilling: {
+        hold: 'hold-failed-1',
+        owner: '0x1111111111111111111111111111111111111111',
+        amount: 50000n,
+        action: 'edit',
+        reservePromise: Promise.reject(new Error('pg timeout')),
+      },
+      log: { error: vi.fn(), warn: vi.fn() },
+    };
+    await finalizeCreditSettlement(failedReq, false);
+    expect(mockCreditRelease).not.toHaveBeenCalled();
   });
 });
