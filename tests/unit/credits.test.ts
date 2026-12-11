@@ -114,11 +114,11 @@ async function initStore(mode: 'testnet' | 'mainnet') {
 beforeEach(async () => {
   Object.assign(process.env, {
     NETWORK_MODE: 'testnet',
+    CARD_PROVIDER: 'paypal',
     COMPOSE_API_URL: 'https://api.compose.market',
     PAYPAL_CLIENT_ID: 'pp-client-id',
     PAYPAL_CLIENT_SECRET: 'pp-client-secret',
     PAYPAL_MERCHANT_ID: 'pp-merchant-id',
-    PAYPAL_WEBHOOK_ID: 'pp-webhook-id',
     COINFLOW_SANDBOX_API_KEY: 'cf-sandbox-key',
     BASISTHEORY_TEST_API_KEY: 'bt-test-key',
     THIRDWEB_CLIENT_ID: 'tw-client-id',
@@ -140,7 +140,7 @@ beforeEach(async () => {
 
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+    vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const parsed = new URL(String(url));
       const path = parsed.pathname;
 
@@ -235,6 +235,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  delete process.env.CARD_PROVIDER;
   await app.close();
   await db.close();
   vi.unstubAllGlobals();
@@ -412,23 +413,15 @@ describe('creditsRouter (all 13 routes, rail-mode gates, rate limits, raw-body w
     expect(licCap.statusCode).toBe(200);
     expect(licCap.json().status).toBe('completed');
 
-    // 4. Both PayPal webhook routes succeed on testnet and reject unverified events with 401
+    // 4. Dead PayPal webhook routes are removed (404)
     for (const url of ['/api/credits/paypal/webhook', '/api/payments/paypal/webhook']) {
       const wh = await app.inject({
         method: 'POST',
         url,
         payload: { id: `EVT-${url.split('/')[2]}` },
       });
-      expect(wh.statusCode).toBe(200);
-      expect(wh.json()).toEqual({ received: true });
+      expect(wh.statusCode).toBe(404);
     }
-    paypalWebhookVerifyStatus = 'FAILURE';
-    const badPpWh = await app.inject({
-      method: 'POST',
-      url: '/api/credits/paypal/webhook',
-      payload: { id: 'EVT-forged' },
-    });
-    expect(badPpWh.statusCode).toBe(401);
 
     // 5. Thirdweb routes reject with 409 in testnet mode
     expect(
@@ -466,13 +459,11 @@ describe('creditsRouter (all 13 routes, rail-mode gates, rate limits, raw-body w
   it('enforces Thirdweb mainnet rail-mode gates, raw-body HMAC webhook scope, license dispatch, and operation reconciliation', async () => {
     await initStore('mainnet');
 
-    // 1. PayPal routes reject with 409 in mainnet mode
+    // 1. Active PayPal routes reject with 409 in mainnet mode; removed PayPal webhook routes return 404
     for (const [url, payload] of [
       ['/api/credits/paypal/create-order', { packId: 'usd-10' }],
       ['/api/credits/paypal/capture-order', { orderId: 'ord-1' }],
       ['/api/credits/license/capture-order', { orderId: 'ord-1' }],
-      ['/api/credits/paypal/webhook', { id: 'evt-1' }],
-      ['/api/payments/paypal/webhook', { id: 'evt-2' }],
     ] as const) {
       const res = await app.inject({
         method: 'POST',
@@ -481,6 +472,10 @@ describe('creditsRouter (all 13 routes, rail-mode gates, rate limits, raw-body w
         payload,
       });
       expect(res.statusCode).toBe(409);
+    }
+    for (const url of ['/api/credits/paypal/webhook', '/api/payments/paypal/webhook'] as const) {
+      const res = await app.inject({ method: 'POST', url, payload: { id: 'evt-removed' } });
+      expect(res.statusCode).toBe(404);
     }
 
     // 2. Thirdweb create-order on mainnet (also verifies normal JSON parsing outside rawScope)
@@ -614,5 +609,36 @@ describe('creditsRouter (all 13 routes, rail-mode gates, rate limits, raw-body w
       network: baseMainnet,
       tokenAddress: usdcMainnet,
     });
+  });
+
+  it('isolates PayPal/Coinflow/Thirdweb strictly behind CARD_PROVIDER=paypal while keeping Welcome Promo active by default', async () => {
+    delete process.env.CARD_PROVIDER;
+    const defaultApp = Fastify();
+    await defaultApp.register(creditsRouter, { prefix: '/api' });
+    await defaultApp.ready();
+
+    try {
+      const promo = await defaultApp.inject({ method: 'GET', url: '/api/credits/promo' });
+      expect(promo.statusCode).toBe(200);
+      expect(promo.json().promo.eligible).toBe(true);
+      expect(promo.json().paypalClientId).toBeUndefined();
+
+      const balance = await defaultApp.inject({ method: 'GET', url: '/api/credits/balance' });
+      expect(balance.statusCode).toBe(200);
+      expect(balance.json().paypalClientId).toBeUndefined();
+
+      for (const url of [
+        '/api/credits/paypal/create-order',
+        '/api/credits/paypal/capture-order',
+        '/api/credits/thirdweb/create-order',
+        '/api/credits/thirdweb/confirm-order',
+        '/api/credits/thirdweb/webhook',
+      ]) {
+        const res = await defaultApp.inject({ method: 'POST', url, payload: {} });
+        expect(res.statusCode).toBe(404);
+      }
+    } finally {
+      await defaultApp.close();
+    }
   });
 });
