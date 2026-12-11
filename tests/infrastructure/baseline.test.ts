@@ -1,4 +1,7 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 import { resources, deployments } from './manifests';
 
 describe('Kubernetes manifest reference and resource baseline', () => {
@@ -23,19 +26,13 @@ describe('Kubernetes manifest reference and resource baseline', () => {
       for (const container of deployment.spec.template.spec.containers) for (const mount of container.volumeMounts || []) expect(volumes.map((v: any) => v.name)).toContain(mount.name);
     }
   });
-  it('GPU deployments reserve one GPU, tolerate GPU taint and avoid RWO rolling update', () => {
-    for (const deployment of deployments.filter(d => d.metadata.name.startsWith('acestep'))) {
-      const spec = deployment.spec.template.spec;
-      expect(spec.nodeSelector['cloud.google.com/gke-accelerator']).toBe('nvidia-rtx-pro-6000');
-      expect(spec.tolerations).toContainEqual(expect.objectContaining({ key: 'nvidia.com/gpu', effect: 'NoSchedule' }));
-      expect(spec.containers[0].resources.requests['nvidia.com/gpu']).toBe(1);
-      expect(spec.containers[0].resources.limits['nvidia.com/gpu']).toBe(1);
-      expect(deployment.spec.strategy.type).toBe('Recreate');
-      expect(deployment.spec.progressDeadlineSeconds).toBe(1200);
-    }
-    const scaler = resources.find(x => x.kind === 'ScaledObject' && x.metadata.name === 'acestep-training-scaler')!;
-    expect(scaler.spec.triggers[0].metadata.enableTLS).toBe('true');
-    expect(scaler.spec.triggers[0].metadata.unsafeSsl).toBe('false');
+  it('removes stale GKE acestep-xl-15.yaml and pins GPU inference baseline on Cloud Run RTX PRO 6000', () => {
+    expect(existsSync(fileURLToPath(new URL('../../k8s/acestep-xl-15.yaml', import.meta.url)))).toBe(false);
+    expect(deployments.filter(d => d.metadata.name.startsWith('acestep'))).toHaveLength(0);
+    const crGpu = parse(readFileSync(new URL('../../deploy/gpu.yaml', import.meta.url), 'utf8'));
+    const podSpec = crGpu.spec.template.spec;
+    expect(podSpec.nodeSelector['run.googleapis.com/accelerator']).toBe('nvidia-rtx-pro-6000');
+    expect(podSpec.containers[0].resources.limits['nvidia.com/gpu']).toBe('1');
   });
   it('ingress targets a declared service port and certificate with matching domain', () => {
     const ingress = resources.find(x => x.kind === 'Ingress')!;
@@ -44,10 +41,10 @@ describe('Kubernetes manifest reference and resource baseline', () => {
     const cert = resources.find(x => x.kind === 'ManagedCertificate' && x.metadata.name === ingress.metadata.annotations['networking.gke.io/managed-certificates']);
     expect(cert?.spec.domains).toContain(ingress.spec.rules[0].host);
   });
-  it('configured primary and language models match ACE-Step XL 1.5 training baseline', () => {
-    const worker = deployments.find(d => d.sourceFile === 'acestep-xl-15.yaml')!;
-    const envMap = new Map(worker.spec.template.spec.containers[0].env.map((x: any) => [x.name, x.value]));
-    expect(envMap.get('ACESTEP_CONFIG_PATH')).toBe(envMap.get('DEFAULT_DIT_MODEL'));
+  it('configured Cloud Run primary and language models match ACE-Step XL 1.5 baseline', () => {
+    const crGpu = parse(readFileSync(new URL('../../deploy/gpu.yaml', import.meta.url), 'utf8'));
+    const envMap = new Map(crGpu.spec.template.spec.containers[0].env.map((x: any) => [x.name, x.value]));
+    expect(envMap.get('ACESTEP_CONFIG_PATH')).toBe('acestep-v15-xl-turbo');
     expect(envMap.get('ACESTEP_LM_MODEL_PATH')).toBe(envMap.get('DEFAULT_LM_MODEL'));
     expect(String(envMap.get('DEFAULT_LM_MODEL')).startsWith('acestep-5Hz-lm-')).toBe(true);
   });

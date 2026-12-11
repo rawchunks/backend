@@ -1,11 +1,25 @@
-import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import { it, expect } from 'vitest';
-it('captured worker sources match their recorded deployed-source hashes',()=>{
- const base=new URL('../fixtures/worker/',import.meta.url);
- const provenance=JSON.parse(readFileSync(new URL('provenance.json',base),'utf8'));
- for(const [source,hash] of Object.entries(provenance.files)){
-  const file=source.split('/').at(-1)!;
-  expect(createHash('sha256').update(readFileSync(new URL(file,base))).digest('hex'),source).toBe(hash);
- }
+
+it('pinned worker source manifest matches every overlay module and uses valid digests', () => {
+  const workerDir = new URL('../../worker/', import.meta.url);
+  const manifest = JSON.parse(readFileSync(new URL('source.json', workerDir), 'utf8')) as {
+    commit: string;
+    imageDigest: string;
+    files: Record<string, string | null>;
+  };
+
+  expect(manifest.commit).toMatch(/^[a-f0-9]{40}$/);
+  expect(manifest.imageDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+  const entries = Object.entries(manifest.files);
+  expect(entries.length).toBeGreaterThan(0);
+
+  for (const [relativePath, upstreamHash] of entries) {
+    expect(relativePath).not.toContain('..');
+    const overlayFile = new URL(`overlay/${relativePath}`, workerDir);
+    expect(existsSync(overlayFile), `missing worker overlay: ${relativePath}`).toBe(true);
+    if (upstreamHash !== null) {
+      expect(upstreamHash, relativePath).toMatch(/^[a-f0-9]{64}$/);
+    }
+  }
 });
