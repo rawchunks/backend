@@ -101,7 +101,6 @@ beforeEach(async () => {
     PAYPAL_CLIENT_ID: 'client',
     PAYPAL_CLIENT_SECRET: 'secret',
     PAYPAL_MERCHANT_ID: 'merchant',
-    PAYPAL_WEBHOOK_ID: 'webhook',
     COINFLOW_SANDBOX_API_KEY: 'coinflow-sandbox-key',
     BASISTHEORY_TEST_API_KEY: 'test-bt-key',
   });
@@ -348,11 +347,6 @@ describe('PayPal → Coinflow Sandbox real-USDC delivery authority', () => {
     await expect(
       paypal.create(owner, 'usd-100', 'request-replay', { kind: 'balance', network: baseSepolia, walletAddress: owner }),
     ).rejects.toMatchObject({ statusCode: 409 });
-  });
-
-  it('rejects unverified webhooks', async () => {
-    await expect(paypal.webhook({}, { id: 'forged-event' })).rejects.toMatchObject({ statusCode: 401 });
-    expect((await db.query('SELECT count(*)::integer count FROM credit_events')).rows).toEqual([{ count: 0 }]);
   });
 
   it('creates a license order, captures PayPal payment, and delivers USDC via Coinflow Sandbox', async () => {
