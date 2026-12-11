@@ -17,11 +17,23 @@ describe('actual API entrypoint with isolated provider plugins', () => {
     expect(res.json()).toMatchObject({ status: 'healthy', timestamp: expect.any(String) });
     expect(Number.isNaN(Date.parse(res.json().timestamp))).toBe(false);
   });
-  it.each(['generate', 'sample', 'format', 'edit', 'layer', 'extend', 'accompany', 'remix', 'isolate'])('forwards /%s JSON bodies unchanged', async route => {
+  it.each(['generate', 'sample', 'format', 'edit', 'layer', 'extend', 'accompany', 'remix', 'isolate', 'reset', 'voice'])('routes /%s directly via rewriteUrl without inner app.inject buffering', async route => {
+    const injectSpy = vi.spyOn(app, 'inject');
     const body = { songId: 'song', nested: { value: 'café' } };
     const res = await app.inject({ method: 'POST', url: `/${route}`, payload: body });
     expect(res.statusCode).toBe(200);
     expect(res.json().body).toEqual(body);
+    expect(injectSpy).toHaveBeenCalledTimes(1);
+  });
+  it('routes parameterized and user/stream/status/earnings aliases without inner buffering', async () => {
+    expect((await app.inject('/status/task-9?songId=s1')).json()).toEqual({ params: { taskId: 'task-9' }, query: { songId: 's1' } });
+    expect((await app.inject('/songs/sng-1')).json()).toEqual({ params: { id: 'sng-1' } });
+    expect((await app.inject('/songs/sng-1/stream')).json()).toEqual({ params: { id: 'sng-1' }, streamed: true });
+    expect((await app.inject('/stream/sng-1')).json()).toEqual({ params: { id: 'sng-1' }, streamed: true });
+    expect((await app.inject('/earnings?creator=AbC')).json()).toEqual({ query: { creator: 'AbC' } });
+    expect((await app.inject('/user/guides/AbC')).json()).toEqual({ params: { address: 'AbC' } });
+    expect((await app.inject({ method: 'PATCH', url: '/user/profile', payload: { nickname: 'dj' } })).json()).toEqual({ body: { nickname: 'dj' } });
+    expect((await app.inject({ method: 'POST', url: '/user/guides', payload: { guides: ['daw'] } })).json()).toEqual({ body: { guides: ['daw'] } });
   });
   it('preserves GET query and URL escaped address parameters', async () => {
     expect((await app.inject('/songs?creator=AbC&limit=4')).json().query).toEqual({ creator: 'AbC', limit: '4' });
