@@ -5,7 +5,7 @@ It coordinates request normalization, batch preparation, diffusion execution,
 and output attachment without owning model internals.
 """
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Sequence, Union
 
 import torch
 
@@ -65,6 +65,11 @@ class ServiceGenerateMixin:
         flow_edit_n_min: float = 0.0,
         flow_edit_n_max: float = 1.0,
         flow_edit_n_avg: int = 1,
+        sections: Optional[List[Dict[str, Any]]] = None,
+        midi_events: Optional[List[Dict[str, Any]]] = None,
+        lego_context_track_ids: Optional[List[str]] = None,
+        music_layout: Optional[Dict[str, Any]] = None,
+        bpm: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Generate music latents and metadata from text/audio conditioning inputs.
 
@@ -119,6 +124,21 @@ class ServiceGenerateMixin:
             source_repaint_latents=source_repaint_latents,
         )
         payload = self._unpack_service_processed_data(self.preprocess_batch(batch))
+        resolved_layout = music_layout
+        if resolved_layout is None and (sections or midi_events or lego_context_track_ids):
+            try:
+                from acestep.api.job_generation_setup import build_music_layout_plan
+
+                resolved_layout = build_music_layout_plan(
+                    list(sections) if sections else None,
+                    midi_events=list(midi_events) if midi_events else None,
+                    lego_context_track_ids=list(lego_context_track_ids) if lego_context_track_ids else None,
+                    bpm=bpm,
+                )
+            except ImportError:
+                resolved_layout = None
+        if resolved_layout is not None:
+            payload["music_layout"] = resolved_layout
         if task_type == "text2music":
             # Reference strength already controls the timbre latent. Preserve
             # text2music's ordinary diffusion condition and cover-noise defaults.
@@ -151,21 +171,23 @@ class ServiceGenerateMixin:
             retake_seed=retake_seed,
             retake_variance=retake_variance,
         )
-        # flow_edit_ctx activates the V_delta overlay.  Supported on
-        # text2music (silence-derived context, clean text-driven V_delta)
-        # and cover / cover-nofsq (cover's LM-codes context shared by both
-        # branches, V_delta still text-driven because the codes are the
-        # same on both sides). Repaint / extract / lego have task-shape-
-        # specific conditioning that needs paired-CFG derivation — left
-        # for follow-up.
+        # DirectAudioEdit (arXiv:2606.07356, Jun 5, 2026) + FlowEdit prediction contrast Δv = v_target - v_source.
+        # Supported across text2music, cover, cover-nofsq, and bar-localized repaint.
         flow_edit_ctx = {
-            "morph": flow_edit_morph and task_type in ("text2music", "cover", "cover-nofsq"),
+            "morph": flow_edit_morph and task_type in ("text2music", "cover", "cover-nofsq", "repaint"),
+            "direct_audio_edit": bool(flow_edit_morph and task_type in ("text2music", "cover", "cover-nofsq", "repaint")),
             "task_type": task_type,
             "source_caption": flow_edit_source_caption,
             "source_lyrics": flow_edit_source_lyrics,
             "n_min": flow_edit_n_min,
             "n_max": flow_edit_n_max,
             "n_avg": flow_edit_n_avg,
+            "contrast_scale": 1.0,
+            "repaint_crossfade_frames": int(repaint_crossfade_frames or 0),
+            "edit_bounds": (normalized.get("repainting_start"), normalized.get("repainting_end")),
+            "sections": list(sections) if sections else (resolved_layout.get("sections") if resolved_layout else None),
+            "bpm": bpm if bpm is not None else (resolved_layout.get("bpm") if resolved_layout else None),
+            "music_layout": resolved_layout,
             "vocal_languages": normalized.get("vocal_languages"),
             "metas": normalized.get("metas"),
             "instructions": normalized.get("instructions"),
