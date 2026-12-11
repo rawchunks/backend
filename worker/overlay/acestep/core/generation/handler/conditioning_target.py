@@ -184,12 +184,21 @@ class ConditioningTargetMixin:
 
     def _normalize_source_repaint_latents(
         self,
-        source_repaint_latents: Optional[torch.Tensor],
+        source_repaint_latents: Optional[object],
         batch_size: int,
     ) -> Optional[torch.Tensor]:
-        """Normalize cached repaint source latents to ``[B, T, C]``."""
+        """Normalize cached repaint source latents (tensor or path/URL) to ``[B, T, C]``."""
         if source_repaint_latents is None:
             return None
+        if isinstance(source_repaint_latents, str):
+            if not source_repaint_latents.strip():
+                return None
+            from acestep.core.generation.handler.io_audio import resolve_latent_source
+
+            resolved = resolve_latent_source(source_repaint_latents)
+            if resolved is None:
+                raise ValueError(f"Failed to resolve source_repaint_latents: {source_repaint_latents}")
+            source_repaint_latents = resolved
         latents = torch.as_tensor(
             source_repaint_latents,
             device=self.device,

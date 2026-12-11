@@ -4,11 +4,14 @@ This module provides the public ``generate_music`` entry point extracted from
 ``AceStepHandler`` so orchestration stays separate from lower-level helpers.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import gc
+import math
 import os
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import torch
 from loguru import logger
@@ -23,6 +26,269 @@ from acestep.gpu_config import (
     get_dit_type_from_path,
     get_effective_free_vram_gb,
 )
+
+_ACTIVE_GENERATION_EXTRAS: ContextVar[Any] = ContextVar("acestep_generation_extras", default=None)
+
+
+@contextmanager
+def generation_extras_context(extras: Any) -> Iterator[None]:
+    """Propagate overlay GenerationExtras across unpatched upstream generate_music."""
+    token = _ACTIVE_GENERATION_EXTRAS.set(extras)
+    try:
+        yield
+    finally:
+        _ACTIVE_GENERATION_EXTRAS.reset(token)
+
+
+def build_bar_localized_edit_mask(
+    num_frames: int,
+    *,
+    frame_rate_hz: float = 25.0,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    sections: Optional[Sequence[Dict[str, Any]]] = None,
+    bpm: Optional[float] = None,
+    beats_per_bar: int = 4,
+    crossfade_frames: int = 0,
+    device: Any = None,
+    dtype: Any = None,
+) -> torch.Tensor:
+    """Build a [1, num_frames, 1] temporal mask for bar-localized DirectAudioEdit (arXiv:2606.07356, Jun 5, 2026) contrast.
+
+    Returns 1.0 inside edited spans and 0.0 outside so untouched bars incur exact 0.0 velocity drift.
+    """
+    n = max(1, int(num_frames))
+    mask = torch.zeros((1, n, 1), device=device, dtype=dtype or torch.float32)
+    spans: List[Tuple[int, int]] = []
+    if start_sec is not None and end_sec is not None and float(end_sec) > float(start_sec):
+        s_idx = max(0, min(n, int(round(float(start_sec) * frame_rate_hz))))
+        e_idx = max(s_idx, min(n, int(round(float(end_sec) * frame_rate_hz))))
+        if e_idx > s_idx:
+            spans.append((s_idx, e_idx))
+    elif sections:
+        sec_per_bar = (60.0 / float(bpm)) * float(max(1, beats_per_bar)) if (bpm and float(bpm) > 0) else 2.0
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            s_sec = sec.get("start_sec")
+            e_sec = sec.get("end_sec")
+            if s_sec is None:
+                s_sec = float(sec.get("start_bar", 0)) * sec_per_bar
+            if e_sec is None:
+                e_sec = float(sec.get("end_bar", int(sec.get("start_bar", 0)) + 1)) * sec_per_bar
+            s_idx = max(0, min(n, int(round(float(s_sec) * frame_rate_hz))))
+            e_idx = max(s_idx, min(n, int(round(float(e_sec) * frame_rate_hz))))
+            if e_idx > s_idx:
+                spans.append((s_idx, e_idx))
+    if not spans:
+        mask.fill_(1.0)
+        return mask
+    cf = max(0, int(crossfade_frames))
+    for s_idx, e_idx in spans:
+        mask[:, s_idx:e_idx, :] = 1.0
+        if cf > 0:
+            ramp_in_start = max(0, s_idx - cf)
+            ramp_in_len = s_idx - ramp_in_start
+            if ramp_in_len > 0:
+                t = torch.linspace(0.0, 1.0, ramp_in_len + 2, device=mask.device, dtype=mask.dtype)[1:-1]
+                ramp = 0.5 * (1.0 - torch.cos(t * math.pi))
+                mask[:, ramp_in_start:s_idx, 0] = torch.maximum(mask[:, ramp_in_start:s_idx, 0], ramp.unsqueeze(0))
+            ramp_out_end = min(n, e_idx + cf)
+            ramp_out_len = ramp_out_end - e_idx
+            if ramp_out_len > 0:
+                t = torch.linspace(0.0, 1.0, ramp_out_len + 2, device=mask.device, dtype=mask.dtype)[1:-1]
+                ramp = 0.5 * (1.0 + torch.cos(t * math.pi))
+                mask[:, e_idx:ramp_out_end, 0] = torch.maximum(mask[:, e_idx:ramp_out_end, 0], ramp.unsqueeze(0))
+    return mask
+
+
+def direct_audio_edit_velocity(
+    v_target: torch.Tensor,
+    v_source: torch.Tensor,
+    *,
+    edit_mask: Optional[torch.Tensor] = None,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """Clean-room DirectAudioEdit (arXiv:2606.07356, Jun 5, 2026) contrast velocity v = v_src + gamma*(v_tgt - v_src)*mask."""
+    delta_v = direct_audio_edit_contrast(v_target, v_source, edit_mask=edit_mask, scale=scale)
+    return v_source + delta_v
+
+
+def direct_audio_edit_contrast(
+    v_target: torch.Tensor,
+    v_source: torch.Tensor,
+    *,
+    edit_mask: Optional[torch.Tensor] = None,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """Clean-room DirectAudioEdit (arXiv:2606.07356, Jun 5, 2026) prediction contrast Δv = scale * (v_target - v_source) * edit_mask.
+
+    Under shared noise ε at flow timestep t, untouched bars (edit_mask == 0) receive strictly zero
+    contrast velocity so unedited source regions stay drift-free.
+    """
+    delta_v = (v_target - v_source) * float(scale)
+    if edit_mask is not None:
+        m = edit_mask.to(device=delta_v.device, dtype=delta_v.dtype)
+        while m.ndim < delta_v.ndim:
+            m = m.unsqueeze(-1)
+        delta_v = delta_v * m
+    return delta_v
+
+
+def apply_direct_audio_edit_step(
+    z_edit: torch.Tensor,
+    v_target: torch.Tensor,
+    v_source: torch.Tensor,
+    dt: float,
+    *,
+    edit_mask: Optional[torch.Tensor] = None,
+    scale: float = 1.0,
+) -> torch.Tensor:
+    """Advance edited latent by DirectAudioEdit (arXiv:2606.07356) Euler step z_{t-dt} = z_t + dt * Δv with zero drift outside edit_mask."""
+    delta_v = direct_audio_edit_contrast(v_target, v_source, edit_mask=edit_mask, scale=scale)
+    return z_edit + float(dt) * delta_v
+
+
+def _check_cancel() -> None:
+    try:
+        from acestep.api.http.cancel import check_active_job_cancelled
+    except ImportError:
+        return
+    check_active_job_cancelled()
+
+
+def _is_job_cancelled_error(exc: BaseException) -> bool:
+    try:
+        from acestep.api.http.cancel import JobCancelledError
+    except ImportError:
+        return False
+    return isinstance(exc, JobCancelledError)
+
+
+def _measure_tensor_rms_gpu(
+    wav: torch.Tensor,
+    sample_rate: int,
+    region: Optional[Tuple[float, float]] = None,
+) -> float:
+    """Noise-gated RMS (-50 dBFS) matching backend/editing/audio.ts:measureWaveRmsAndPeak."""
+    total_frames = int(wav.shape[-1])
+    if total_frames <= 0 or wav.numel() == 0:
+        return 0.0
+    if region is not None:
+        start_frame = max(0, min(total_frames, int(math.floor(max(0.0, region[0]) * sample_rate))))
+        end_frame = max(start_frame, min(total_frames, int(math.ceil(max(0.0, region[1]) * sample_rate))))
+    else:
+        start_frame, end_frame = 0, total_frames
+    span = end_frame - start_frame
+    if span <= 0:
+        return 0.0
+    stride = max(1, span // 48000)
+    sliced = wav[..., start_frame:end_frame:stride].float().abs()
+    mask = sliced >= 0.00316  # -50 dBFS noise floor gate
+    active_count = int(mask.sum().item())
+    if active_count <= 0:
+        return 0.0
+    sum_sq = float((sliced[mask] ** 2).sum().item())
+    return math.sqrt(sum_sq / active_count)
+
+
+def _match_loudness_gpu(
+    pred_wavs: torch.Tensor,
+    src_wavs: Optional[torch.Tensor],
+    sample_rate: int,
+    *,
+    repainting_starts: Optional[Sequence[Optional[float]]] = None,
+    repainting_ends: Optional[Sequence[Optional[float]]] = None,
+    ramp_sec: float = 0.025,
+    target_ratio: float = 1.0,
+    min_gain: float = 0.5,
+    max_gain: float = 4.0,
+) -> Tuple[torch.Tensor, bool]:
+    """GPU PyTorch loudness match mirroring backend/editing/audio.ts:matchLoudness (<2ms)."""
+    if src_wavs is None or pred_wavs is None or pred_wavs.numel() == 0 or src_wavs.numel() == 0:
+        return pred_wavs, False
+    device = pred_wavs.device
+    orig_dtype = pred_wavs.dtype
+    ref_tensor = src_wavs
+    if ref_tensor.dim() == 2:
+        ref_tensor = ref_tensor.unsqueeze(0)
+    ref_tensor = ref_tensor.to(device=device, dtype=torch.float32)
+
+    knee = 0.891      # -1.0 dBFS
+    ceiling = 0.97    # -0.26 dBFS
+    headroom = ceiling - knee
+    batch_size = int(pred_wavs.shape[0])
+    out_wavs = pred_wavs.clone()
+    matched_any = False
+
+    for b_idx in range(batch_size):
+        gen_b = pred_wavs[b_idx].float()
+        ref_b = ref_tensor[min(b_idx, int(ref_tensor.shape[0]) - 1)]
+        total_frames = int(gen_b.shape[-1])
+        if total_frames <= 0:
+            continue
+
+        region: Optional[Tuple[float, float]] = None
+        if repainting_starts is not None and repainting_ends is not None:
+            s_val = repainting_starts[b_idx] if b_idx < len(repainting_starts) else repainting_starts[0]
+            e_val = repainting_ends[b_idx] if b_idx < len(repainting_ends) else repainting_ends[0]
+            s_sec = max(0.0, float(s_val or 0.0))
+            e_sec = float(total_frames / sample_rate) if (e_val is None or float(e_val) < 0) else float(e_val)
+            if e_sec > s_sec:
+                region = (s_sec, e_sec)
+
+        gen_rms = _measure_tensor_rms_gpu(gen_b, sample_rate, region)
+        if gen_rms <= 0.003:
+            continue
+        ref_rms = _measure_tensor_rms_gpu(ref_b, sample_rate, region)
+        if ref_rms <= 0.003 and region is not None:
+            ref_rms = _measure_tensor_rms_gpu(ref_b, sample_rate, None)
+        if ref_rms <= 0.003:
+            continue
+
+        matched_any = True
+        raw_gain = (ref_rms * target_ratio) / gen_rms
+        gain = max(min_gain, min(max_gain, raw_gain))
+        if abs(gain - 1.0) < 0.03:
+            continue
+
+        if region is not None:
+            start_frame = max(0, min(total_frames, int(math.floor(max(0.0, region[0]) * sample_rate))))
+            end_frame = max(start_frame, min(total_frames, int(math.ceil(max(0.0, region[1]) * sample_rate))))
+            span = end_frame - start_frame
+            if span <= 0:
+                continue
+            ramp_frames = (
+                min(int(round(ramp_sec * sample_rate)), span // 4)
+                if (sample_rate >= 1000 and ramp_sec > 0)
+                else 0
+            )
+            left_ramp = ramp_frames if start_frame > 0 else 0
+            right_ramp = ramp_frames if end_frame < total_frames else 0
+
+            eff_gain = torch.full((1, span), gain, device=device, dtype=torch.float32)
+            if left_ramp > 0:
+                idx = torch.arange(1, left_ramp + 1, device=device, dtype=torch.float32)
+                alpha = 0.5 * (1.0 - torch.cos(math.pi * idx / (left_ramp + 1)))
+                eff_gain[:, :left_ramp] = 1.0 + (gain - 1.0) * alpha
+            if right_ramp > 0:
+                idx = torch.arange(1, right_ramp + 1, device=device, dtype=torch.float32)
+                alpha = 0.5 * (1.0 - torch.cos(math.pi * idx / (right_ramp + 1))).flip(0)
+                eff_gain[:, -right_ramp:] = 1.0 + (gain - 1.0) * alpha
+
+            scaled = gen_b[:, start_frame:end_frame] * eff_gain
+            abs_val = scaled.abs()
+            shaped = torch.sign(scaled) * (knee + headroom * torch.tanh((abs_val - knee) / headroom))
+            limited = torch.where(abs_val > knee, shaped, scaled).clamp(-1.0, 1.0)
+            out_wavs[b_idx, :, start_frame:end_frame] = limited.to(orig_dtype)
+        else:
+            scaled = gen_b * gain
+            abs_val = scaled.abs()
+            shaped = torch.sign(scaled) * (knee + headroom * torch.tanh((abs_val - knee) / headroom))
+            limited = torch.where(abs_val > knee, shaped, scaled).clamp(-1.0, 1.0)
+            out_wavs[b_idx] = limited.to(orig_dtype)
+
+    return out_wavs, matched_any
 
 
 def _resolve_repaint_config(
@@ -56,6 +322,104 @@ def _resolve_repaint_config(
     cf_frames = int(explicit_latent_crossfade_frames) if explicit_latent_crossfade_frames is not None else default_cf
     wav_cf = clamped_explicit_wav if has_explicit_wav else max(0.015, 0.05 * inv)
     return inv, max(0, cf_frames), wav_cf
+
+
+def _apply_bit_exact_repaint_splice(
+    pred_wavs: torch.Tensor,
+    src_wavs: torch.Tensor,
+    repainting_starts: list[Any],
+    repainting_ends: list[Any],
+    *,
+    sample_rate: int = 48000,
+    crossfade_duration: float = 0.025,
+) -> torch.Tensor:
+    """Bit-exact untouched-region PCM splice with interior raised-cosine crossfades.
+
+    Guarantees that samples strictly outside ``[start_idx, end_idx)`` are copied
+    bit-for-bit from ``src_wavs`` (exact 0.0 diff / -inf dBFS) with raised-cosine
+    crossfades confined strictly inside ``[start_idx, start_idx + cf)`` and
+    ``[end_idx - cf, end_idx)`` so neither watermarking nor repainting contaminates
+    untouched audio.
+    """
+    if pred_wavs.dim() != 3:
+        return pred_wavs
+    batch_size, channels, pred_len = pred_wavs.shape
+    src_tensor = src_wavs.to(device=pred_wavs.device, dtype=pred_wavs.dtype)
+    if src_tensor.dim() == 2:
+        src_tensor = src_tensor.unsqueeze(0)
+    src_len = int(src_tensor.shape[-1])
+    cf_target = max(0, int(round(max(0.0, float(crossfade_duration)) * sample_rate)))
+
+    out_items: list[torch.Tensor] = []
+    max_out_len = 0
+    for b_idx in range(batch_size):
+        src_b = src_tensor[b_idx if b_idx < src_tensor.shape[0] else 0]
+        if src_b.shape[0] != channels:
+            src_b = src_b[:channels] if src_b.shape[0] > channels else src_b.repeat((channels + src_b.shape[0] - 1) // src_b.shape[0], 1)[:channels]
+        pred_b = pred_wavs[b_idx]
+
+        s_raw = repainting_starts[b_idx] if b_idx < len(repainting_starts) else 0.0
+        e_raw = repainting_ends[b_idx] if b_idx < len(repainting_ends) else -1.0
+        s_sec = max(0.0, float(s_raw if s_raw is not None else 0.0))
+        e_sec = float(e_raw if e_raw is not None else -1.0)
+
+        start_idx = max(0, min(src_len, int(round(s_sec * sample_rate))))
+        if e_sec < 0.0:
+            end_idx = max(start_idx, pred_len)
+        else:
+            end_idx = max(start_idx, int(round(e_sec * sample_rate)))
+
+        is_extend = end_idx > src_len
+        out_len = max(src_len, min(pred_len, end_idx)) if is_extend else src_len
+        out_b = torch.zeros((channels, out_len), device=pred_wavs.device, dtype=pred_wavs.dtype)
+
+        # 1. Bit-exact copy of untouched prefix [0..start_idx)
+        if start_idx > 0:
+            out_b[:, :start_idx] = src_b[:, :start_idx]
+
+        # 2. Bit-exact copy of untouched suffix [end_idx..src_len)
+        if not is_extend and end_idx < src_len:
+            out_b[:, end_idx:src_len] = src_b[:, end_idx:src_len]
+
+        # 3. Copy edited/extended interior [start_idx..splice_end)
+        splice_end = min(out_len, pred_len, end_idx)
+        region_len = max(0, splice_end - start_idx)
+        if region_len > 0:
+            out_b[:, start_idx:splice_end] = pred_b[:, start_idx:splice_end]
+
+            # Interior raised-cosine leading crossfade strictly inside [start_idx, start_idx + left_cf)
+            if start_idx > 0 and cf_target > 0 and start_idx < src_len:
+                left_cf = min(cf_target, region_len // 2, src_len - start_idx)
+                if left_cf > 0:
+                    t = (torch.arange(left_cf, device=pred_wavs.device, dtype=pred_wavs.dtype) + 0.5) / float(left_cf)
+                    fade_in = 0.5 * (1.0 - torch.cos(t * 3.141592653589793))
+                    out_b[:, start_idx : start_idx + left_cf] = (
+                        src_b[:, start_idx : start_idx + left_cf] * (1.0 - fade_in)
+                        + pred_b[:, start_idx : start_idx + left_cf] * fade_in
+                    )
+
+            # Interior raised-cosine trailing crossfade strictly inside [splice_end - right_cf, splice_end)
+            if not is_extend and splice_end < src_len and cf_target > 0:
+                right_cf = min(cf_target, region_len // 2, splice_end - start_idx)
+                if right_cf > 0:
+                    t = (torch.arange(right_cf, device=pred_wavs.device, dtype=pred_wavs.dtype) + 0.5) / float(right_cf)
+                    fade_out = 0.5 * (1.0 + torch.cos(t * 3.141592653589793))
+                    tail_start = splice_end - right_cf
+                    out_b[:, tail_start:splice_end] = (
+                        pred_b[:, tail_start:splice_end] * fade_out
+                        + src_b[:, tail_start:splice_end] * (1.0 - fade_out)
+                    )
+
+        out_items.append(out_b)
+        max_out_len = max(max_out_len, out_len)
+
+    if all(item.shape[-1] == max_out_len for item in out_items):
+        return torch.stack(out_items, dim=0)
+    padded = [
+        torch.nn.functional.pad(item, (0, max_out_len - item.shape[-1])) if item.shape[-1] < max_out_len else item
+        for item in out_items
+    ]
+    return torch.stack(padded, dim=0)
 
 
 class GenerateMusicMixin:
@@ -323,6 +687,10 @@ class GenerateMusicMixin:
         flow_edit_n_min: float = 0.0,
         flow_edit_n_max: float = 1.0,
         flow_edit_n_avg: int = 1,
+        sections: Optional[List[Dict[str, Any]]] = None,
+        midi_events: Optional[List[Dict[str, Any]]] = None,
+        lego_context_track_ids: Optional[List[str]] = None,
+        music_layout: Optional[Dict[str, Any]] = None,
         progress=None,
     ) -> Dict[str, Any]:
         """Generate audio from text/reference inputs and return response payload.
@@ -363,6 +731,60 @@ class GenerateMusicMixin:
             returned error payload.
         """
         progress = self._resolve_generate_music_progress(progress)
+        _extras_var = globals().get("_ACTIVE_GENERATION_EXTRAS")
+        extras = _extras_var.get() if _extras_var is not None else None
+        if extras is not None:
+            if source_repaint_latents is None:
+                source_repaint_latents = getattr(extras, "source_repaint_latents", None)
+            if retake_seed is None:
+                retake_seed = getattr(extras, "retake_seed", None)
+            if not retake_variance:
+                retake_variance = float(getattr(extras, "retake_variance", 0.0) or 0.0)
+            if not flow_edit_morph:
+                flow_edit_morph = bool(getattr(extras, "flow_edit_morph", False))
+            if not flow_edit_source_caption:
+                flow_edit_source_caption = getattr(extras, "flow_edit_source_caption", "") or ""
+            if not flow_edit_source_lyrics:
+                flow_edit_source_lyrics = getattr(extras, "flow_edit_source_lyrics", "") or ""
+            if flow_edit_n_min == 0.0:
+                flow_edit_n_min = float(getattr(extras, "flow_edit_n_min", 0.0) or 0.0)
+            if flow_edit_n_max == 1.0:
+                ext_n_max = getattr(extras, "flow_edit_n_max", 1.0)
+                if ext_n_max is not None:
+                    flow_edit_n_max = float(ext_n_max)
+            if flow_edit_n_avg == 1:
+                flow_edit_n_avg = int(getattr(extras, "flow_edit_n_avg", 1) or 1)
+            if not audio_code_string:
+                ext_codes = getattr(extras, "audio_code_string", "") or ""
+                if ext_codes:
+                    audio_code_string = ext_codes
+            if sections is None:
+                sections = getattr(extras, "sections", None)
+            if midi_events is None:
+                midi_events = getattr(extras, "midi_events", None)
+            if lego_context_track_ids is None:
+                lego_context_track_ids = getattr(extras, "lego_context_track_ids", None)
+            if music_layout is None:
+                music_layout = getattr(extras, "music_layout", None)
+        if music_layout is None and (sections or midi_events or lego_context_track_ids):
+            from acestep.api.job_generation_setup import (
+                apply_layout_tokens_to_lyrics,
+                build_music_layout_plan,
+            )
+
+            music_layout = build_music_layout_plan(
+                list(sections) if sections else None,
+                midi_events=list(midi_events) if midi_events else None,
+                lego_context_track_ids=list(lego_context_track_ids) if lego_context_track_ids else None,
+                audio_code_string=audio_code_string if isinstance(audio_code_string, str) else "",
+                bpm=bpm,
+                key_scale=str(key_scale or ""),
+            )
+            lyrics = apply_layout_tokens_to_lyrics(lyrics, music_layout)
+        elif music_layout is not None:
+            from acestep.api.job_generation_setup import apply_layout_tokens_to_lyrics
+
+            lyrics = apply_layout_tokens_to_lyrics(lyrics, music_layout)
         if self.model is None or self.vae is None or self.text_tokenizer is None or self.text_encoder is None:
             readiness_error = self._validate_generate_music_readiness()
             return readiness_error
@@ -407,6 +829,8 @@ class GenerateMusicMixin:
             _os = __import__("os")
             cfg_interval_start = float(_os.environ.get("ACESTEP_CFG_INTERVAL_START", "0.0"))
             cfg_interval_end = float(_os.environ.get("ACESTEP_CFG_INTERVAL_END", "1.0"))
+        if float(shift or 1.0) >= 2.5 and cfg_interval_end < 1.0:
+            cfg_interval_end = 1.0
         dcw_enabled = self._resolve_dcw_enabled(dcw_enabled)
 
         # When LoRA is active, verify all decoder parameters are on the
@@ -439,7 +863,23 @@ class GenerateMusicMixin:
         audio_duration = runtime["audio_duration"]
         repainting_end = runtime["repainting_end"]
 
+        def _check_cancel_local() -> None:
+            try:
+                from acestep.api.http.cancel import check_active_job_cancelled
+            except ImportError:
+                return
+            check_active_job_cancelled()
+
+        def _clear_exact_pcm16_local() -> None:
+            try:
+                from acestep.audio_utils import clear_exact_pcm16_save
+            except ImportError:
+                return
+            clear_exact_pcm16_save()
+
         try:
+            _clear_exact_pcm16_local()
+            _check_cancel_local()
             refer_audios, processed_src_audio, audio_error = self._prepare_reference_and_source_audio(
                 reference_audio=reference_audio,
                 src_audio=src_audio,
@@ -451,17 +891,20 @@ class GenerateMusicMixin:
             if audio_error is not None:
                 return audio_error
 
-            # Cover/repaint/lego/extract + text2music+morph: lock duration to source audio.
+            # Cover/repaint/lego/extract/complete + text2music+morph: lock duration to source audio.
             _windowed_full_src: Optional[torch.Tensor] = None
             _win_start_idx: int = 0
             _win_end_idx: int = 0
             if processed_src_audio is not None and (
-                task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract")
+                task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract", "complete")
                 or (task_type == "text2music" and flow_edit_morph)
             ):
                 full_src_samples = int(processed_src_audio.shape[-1])
                 full_src_duration = full_src_samples / self.sample_rate
-                audio_duration = full_src_duration
+                if task_type == "complete":
+                    audio_duration = max(float(audio_duration or 0.0), full_src_duration)
+                else:
+                    audio_duration = full_src_duration
                 # Feed the full song as locked read-only context up to 240s so
                 # the 4B XL DiT preserves full musical/vocal continuity and 1:1
                 # alignment with the user's edited lyrics. Only window songs
@@ -508,14 +951,12 @@ class GenerateMusicMixin:
                                 repainting_end,
                             )
 
-            # Flow-edit overlay v1: text2music (silence-context) and
-            # cover / cover-nofsq (shared LM-codes context). Repaint /
-            # extract / lego need paired-CFG derivation per task shape
-            # and are left for follow-up.
-            if flow_edit_morph and task_type not in ("text2music", "cover", "cover-nofsq"):
+            # DirectAudioEdit + FlowEdit prediction contrast Δv = v_target - v_source:
+            # supported across text2music, cover, cover-nofsq, and bar-localized repaint.
+            if flow_edit_morph and task_type not in ("text2music", "cover", "cover-nofsq", "repaint"):
                 logger.warning(
                     "[generate_music] flow_edit_morph=True but task_type={!r}; "
-                    "v1 overlay only applies to text2music / cover / cover-nofsq, ignoring.",
+                    "DirectAudioEdit contrast applies to text2music / cover / cover-nofsq / repaint, ignoring.",
                     task_type,
                 )
 
@@ -585,6 +1026,7 @@ class GenerateMusicMixin:
                     0.0, 0, 0.0
                 )
 
+            _check_cancel_local()
             service_run = self._run_generate_music_service_with_progress(
                 progress=progress,
                 actual_batch_size=actual_batch_size,
@@ -622,6 +1064,11 @@ class GenerateMusicMixin:
                 flow_edit_n_min=flow_edit_n_min,
                 flow_edit_n_max=flow_edit_n_max,
                 flow_edit_n_avg=flow_edit_n_avg,
+                sections=sections,
+                midi_events=midi_events,
+                lego_context_track_ids=lego_context_track_ids,
+                music_layout=music_layout,
+                bpm=bpm,
             )
             outputs = service_run["outputs"]
             infer_steps_for_progress = service_run["infer_steps_for_progress"]
@@ -634,12 +1081,14 @@ class GenerateMusicMixin:
                 latent_shift=latent_shift,
                 latent_rescale=latent_rescale,
             )
+            _check_cancel_local()
             pred_wavs, pred_latents_cpu, time_costs = self._decode_generate_music_pred_latents(
                 pred_latents=pred_latents,
                 progress=progress,
                 use_tiled_decode=use_tiled_decode,
                 time_costs=time_costs,
             )
+            _check_cancel_local()
             repainting_start_batch = service_inputs.get("repainting_start_batch")
             repainting_end_batch = service_inputs.get("repainting_end_batch")
             do_wav_splice = (
@@ -647,14 +1096,41 @@ class GenerateMusicMixin:
                 and repainting_start_batch is not None
                 and repainting_end_batch is not None
             )
-            if do_wav_splice:
-                pred_wavs = apply_repaint_waveform_splice(
+            worker_loudness_matched = False
+            worker_spliced = False
+            watermarked_in_splice = False
+            if do_wav_splice and service_inputs.get("target_wavs_tensor") is not None:
+                pred_wavs, worker_loudness_matched = _match_loudness_gpu(
+                    pred_wavs=pred_wavs,
+                    src_wavs=service_inputs.get("target_wavs_tensor"),
+                    sample_rate=self.sample_rate,
+                    repainting_starts=repainting_start_batch,
+                    repainting_ends=repainting_end_batch,
+                )
+                # Apply active watermark strictly BEFORE bit-exact splice so untouched
+                # [0..start) and [end..duration) regions remain exact 0.0 diff (-inf dBFS).
+                _check_cancel_local()
+                from acestep.api.http.watermark import apply_active_watermark
+
+                wm_start = time.time()
+                pred_wavs = apply_active_watermark(pred_wavs, sample_rate=self.sample_rate)
+                time_costs["watermark_time_cost"] = time.time() - wm_start
+                time_costs["total_time_cost"] = time_costs.get("total_time_cost", 0.0) + time_costs["watermark_time_cost"]
+                watermarked_in_splice = True
+                pred_wavs = _apply_bit_exact_repaint_splice(
                     pred_wavs=pred_wavs,
                     src_wavs=service_inputs["target_wavs_tensor"],
                     repainting_starts=repainting_start_batch,
                     repainting_ends=repainting_end_batch,
                     sample_rate=self.sample_rate,
                     crossfade_duration=resolved_wav_cf,
+                )
+                worker_spliced = True
+            elif task_type in ("cover", "cover-nofsq", "complete") and service_inputs.get("target_wavs_tensor") is not None:
+                pred_wavs, worker_loudness_matched = _match_loudness_gpu(
+                    pred_wavs=pred_wavs,
+                    src_wavs=service_inputs.get("target_wavs_tensor"),
+                    sample_rate=self.sample_rate,
                 )
             elif (
                 task_type in ("lego", "extract")
@@ -699,6 +1175,15 @@ class GenerateMusicMixin:
                     full_pred[:, :, _win_start_idx : _win_start_idx + win_len] = pred_wavs[:, :, :win_len]
                 pred_wavs = full_pred
                 del _windowed_full_src
+            if not watermarked_in_splice:
+                if task_type != "extract":
+                    _check_cancel_local()
+                    from acestep.api.http.watermark import apply_active_watermark
+
+                    wm_start = time.time()
+                    pred_wavs = apply_active_watermark(pred_wavs, sample_rate=self.sample_rate)
+                    time_costs["watermark_time_cost"] = time.time() - wm_start
+                    time_costs["total_time_cost"] = time_costs.get("total_time_cost", 0.0) + time_costs["watermark_time_cost"]
             # Clear GPU tensor references from the mutable outputs dict before
             # building payload so intermediate GPU tensors are not copied to CPU.
             _gpu_keys = (
@@ -721,12 +1206,55 @@ class GenerateMusicMixin:
                 retake_seed_value_for_ui=retake_seed_value_for_ui,
                 retake_variance=retake_variance,
             )
+            if worker_loudness_matched:
+                result.setdefault("extra_outputs", {})["worker_loudness_matched"] = True
+            if worker_spliced:
+                result.setdefault("extra_outputs", {})["worker_spliced"] = True
+                try:
+                    from acestep.audio_utils import arm_exact_pcm16_save, read_audio_info
+                except ImportError as exc:
+                    logger.debug(f"[generate_music] Exact PCM16 helper unavailable: {exc}")
+                else:
+                    candidate = src_audio[0] if isinstance(src_audio, (list, tuple)) and src_audio else src_audio
+                    is_pcm16 = False
+                    if isinstance(candidate, (str, os.PathLike)) and os.path.isfile(candidate):
+                        try:
+                            src_info = read_audio_info(candidate)
+                            is_pcm16 = (
+                                src_info.bits_per_sample == 16
+                                and src_info.subtype == "PCM_16"
+                                and src_info.samplerate == int(self.sample_rate)
+                            )
+                        except Exception as exc:
+                            logger.debug(f"[generate_music] Could not inspect source WAV metadata: {exc}")
+                    else:
+                        target_wav = service_inputs.get("target_wavs_tensor")
+                        if (
+                            target_wav is not None
+                            and isinstance(target_wav, torch.Tensor)
+                            and getattr(target_wav, "dtype", None) == getattr(torch, "int16", None)
+                        ):
+                            is_pcm16 = True
+                    if is_pcm16:
+                        audios_out = result.get("audios") or []
+                        for item in audios_out:
+                            tensor_out = item.get("tensor") if isinstance(item, dict) else None
+                            if tensor_out is not None:
+                                try:
+                                    setattr(tensor_out, "_rawchunks_exact_pcm16", True)
+                                except AttributeError as exc:
+                                    logger.debug(f"[generate_music] Could not tag spliced tensor for exact PCM16: {exc}")
+                        arm_exact_pcm16_save(len(audios_out), self.sample_rate)
+                        result.setdefault("extra_outputs", {})["worker_exact_pcm16"] = True
             del outputs, pred_wavs
             if getattr(self, "offload_to_cpu", False):
                 gc.collect()
                 self._empty_cache()
             return result
         except Exception as exc:
+            if _is_job_cancelled_error(exc):
+                logger.info("[generate_music] Generation cancelled mid-run; releasing intermediates")
+                raise
             error_msg = f"Error: {exc!s}\n{traceback.format_exc()}"
             logger.exception("[generate_music] Generation failed")
             return {
