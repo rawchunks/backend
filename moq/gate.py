@@ -506,3 +506,309 @@ class RevocationStore:
                 if room_exp > now and (token_iat is None or int(token_iat) <= closed_at):
                     return True
             return False
+
+
+class SessionTracker:
+    """Tracks live moq-relay session IDs per (song_id, user_address) in Valkey across replicas (memory only when unset)."""
+
+    def __init__(
+        self,
+        max_sessions: int = 8192,
+        *,
+        ttl_sec: int = DEFAULT_REVOCATION_TTL_SEC,
+        valkey_uri: str | None = None,
+        valkey_client: Any = None,
+    ) -> None:
+        self._max_sessions = max(16, int(max_sessions))
+        self._ttl_sec = max(1, int(ttl_sec))
+        self._lock = threading.Lock()
+        self._by_peer: dict[tuple[str, str], set[str]] = {}
+        self._by_id: dict[str, tuple[str, str]] = {}
+        self._valkey = _resolve_valkey_client(valkey_uri, valkey_client)
+
+    @property
+    def backend(self) -> str:
+        return "valkey" if self._valkey is not None else "memory"
+
+    @staticmethod
+    def sessions_key(song_id: str, user_address: str) -> str:
+        return f"moq:sessions:{song_id.strip()}:{normalize_address(user_address)}"
+
+    @staticmethod
+    def session_meta_key(session_id: str) -> str:
+        return f"moq:session:{session_id.strip()}"
+
+    def track(self, song_id: str, user_address: str, session_id: str) -> None:
+        sid = session_id.strip()
+        clean_song = song_id.strip()
+        target = normalize_address(user_address)
+        if not sid or not clean_song or not target:
+            return
+        if self._valkey is not None:
+            meta_key = self.session_meta_key(sid)
+            prev_raw = self._valkey.execute("GET", meta_key)
+            if isinstance(prev_raw, str) and prev_raw:
+                try:
+                    prev_obj = json.loads(prev_raw)
+                    prev_song = str(prev_obj.get("songId") or "")
+                    prev_user = str(prev_obj.get("userAddress") or "")
+                    if (prev_song, prev_user) != (clean_song, target) and prev_song and prev_user:
+                        self._valkey.execute("SREM", self.sessions_key(prev_song, prev_user), sid)
+                except ValueError as err:
+                    sys.stderr.write(f"[moq-gate] malformed Valkey session meta for {sid}: {err}\n")
+            skey = self.sessions_key(clean_song, target)
+            self._valkey.execute("SADD", skey, sid)
+            self._valkey.execute("EXPIRE", skey, self._ttl_sec)
+            self._valkey.execute(
+                "SET",
+                meta_key,
+                json.dumps({"songId": clean_song, "userAddress": target}),
+                "EX",
+                self._ttl_sec,
+            )
+            return
+        peer_key = (clean_song, target)
+        with self._lock:
+            prev = self._by_id.get(sid)
+            if prev and prev != peer_key:
+                prev_set = self._by_peer.get(prev)
+                if prev_set:
+                    prev_set.discard(sid)
+                    if not prev_set:
+                        del self._by_peer[prev]
+            if len(self._by_id) >= self._max_sessions and sid not in self._by_id:
+                oldest_sid = next(iter(self._by_id))
+                oldest_peer = self._by_id.pop(oldest_sid)
+                oldest_set = self._by_peer.get(oldest_peer)
+                if oldest_set:
+                    oldest_set.discard(oldest_sid)
+                    if not oldest_set:
+                        del self._by_peer[oldest_peer]
+            self._by_id[sid] = peer_key
+            self._by_peer.setdefault(peer_key, set()).add(sid)
+
+    def untrack_session(self, session_id: str) -> bool:
+        sid = session_id.strip()
+        if not sid:
+            return False
+        if self._valkey is not None:
+            meta_key = self.session_meta_key(sid)
+            raw = self._valkey.execute("GET", meta_key)
+            if not isinstance(raw, str) or not raw:
+                return False
+            self._valkey.execute("DEL", meta_key)
+            try:
+                obj = json.loads(raw)
+                song_id = str(obj.get("songId") or "")
+                user_address = str(obj.get("userAddress") or "")
+                if song_id and user_address:
+                    self._valkey.execute("SREM", self.sessions_key(song_id, user_address), sid)
+            except ValueError as err:
+                sys.stderr.write(f"[moq-gate] malformed Valkey session meta during untrack {sid}: {err}\n")
+            return True
+        with self._lock:
+            peer_key = self._by_id.pop(sid, None)
+            if peer_key is None:
+                return False
+            peer_set = self._by_peer.get(peer_key)
+            if peer_set:
+                peer_set.discard(sid)
+                if not peer_set:
+                    del self._by_peer[peer_key]
+            return True
+
+    def sessions_for(self, song_id: str, user_address: str) -> list[str]:
+        clean_song = song_id.strip()
+        target = normalize_address(user_address)
+        if self._valkey is not None:
+            members = self._valkey.execute("SMEMBERS", self.sessions_key(clean_song, target))
+            if not isinstance(members, list):
+                return []
+            return sorted(str(m) for m in members if isinstance(m, str) and m)
+        peer_key = (clean_song, target)
+        with self._lock:
+            return sorted(self._by_peer.get(peer_key, ()))
+
+
+def trigger_live_revalidation(
+    internal_upstream: str,
+    song_id: str,
+    session_ids: list[str],
+    timeout_sec: float = 2.0,
+) -> tuple[bool, int]:
+    """Force moq-relay to immediately revalidate live QUIC sessions via --internal-listen POST /sessions/revalidate."""
+    clean = internal_upstream.strip().rstrip("/")
+    if not clean:
+        return False, 0
+    parsed = urllib.parse.urlsplit(clean)
+    host_header = parsed.netloc
+    targets = (
+        [f"{clean}/sessions/revalidate?id={urllib.parse.quote(sid, safe='')}" for sid in session_ids]
+        if session_ids
+        else [f"{clean}/sessions/revalidate?prefix={urllib.parse.quote(f'session/{song_id}', safe='/')}"]
+    )
+    ok_count = 0
+    for url in targets:
+        req = urllib.request.Request(
+            url,
+            data=b"",
+            headers={"Host": host_header} if host_header else {},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                resp.read()
+                if 200 <= resp.status < 300:
+                    ok_count += 1
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            sys.stderr.write(f"[moq-gate] live revalidation call failed for {url}: {err}\n")
+    return ok_count > 0, len(targets)
+
+
+def compute_cert_sha256_hex(cert_path: str) -> str | None:
+    if not cert_path or not os.path.isfile(cert_path):
+        return None
+    try:
+        der = subprocess.check_output(
+            ["openssl", "x509", "-in", cert_path, "-outform", "DER"],
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        return hashlib.sha256(der).hexdigest().lower()
+    except (OSError, subprocess.SubprocessError) as err:
+        sys.stderr.write(f"[moq-gate] failed to compute certificate SHA-256 from {cert_path}: {err}\n")
+        return None
+
+
+def publish_revalidation_event(
+    valkey_client: Any,
+    song_id: str,
+    user_address: str,
+    *,
+    channel: str = REVALIDATE_CHANNEL,
+) -> bool:
+    """Publish a cross-replica live revalidation trigger (<room>:<user> or <room>:*) via Valkey Pub/Sub."""
+    if valkey_client is None:
+        return False
+    clean_song = song_id.strip()
+    if not clean_song:
+        return False
+    target = "*" if user_address.strip() == "*" else normalize_address(user_address)
+    if not target:
+        return False
+    payload = f"{clean_song}:{target}"
+    try:
+        valkey_client.execute("PUBLISH", channel, payload)
+        return True
+    except (OSError, EOFError, ConnectionError, RuntimeError) as err:
+        sys.stderr.write(f"[moq-gate] Valkey PUBLISH {channel} failed for {payload}: {err}\n")
+        return False
+
+
+class RevalidationSubscriber:
+    """Background Valkey Pub/Sub listener that triggers local moq-relay live revalidation on sibling-pod kicks/closes."""
+
+    def __init__(
+        self,
+        valkey_uri: str,
+        internal_upstream: str,
+        sessions: SessionTracker,
+        *,
+        channel: str = REVALIDATE_CHANNEL,
+        reconnect_delay_sec: float = 0.5,
+        poll_sec: float = 0.25,
+        read_timeout_sec: float = 10.0,
+        idle_ping_sec: float = 30.0,
+    ) -> None:
+        self._valkey_uri = valkey_uri.strip()
+        self._internal_upstream = internal_upstream.strip().rstrip("/")
+        self._sessions = sessions
+        self._channel = channel
+        self._reconnect_delay_sec = max(0.05, float(reconnect_delay_sec))
+        self._poll_sec = max(0.02, float(poll_sec))
+        self._read_timeout_sec = max(0.1, float(read_timeout_sec))
+        self._idle_ping_sec = max(0.0, float(idle_ping_sec))
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+        self._client = ValkeyClient(self._valkey_uri, timeout_sec=3.0)
+        self._thread: threading.Thread | None = None
+
+    def start(self, *, wait_ready_sec: float = 1.0) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._ready.clear()
+        self._thread = threading.Thread(target=self._run, name="moq-revalidate-sub", daemon=True)
+        self._thread.start()
+        if wait_ready_sec > 0:
+            self._ready.wait(timeout=wait_ready_sec)
+
+    def stop(self, timeout_sec: float = 2.0) -> None:
+        self._stop.set()
+        grace = min(timeout_sec, self._poll_sec + 0.15)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=grace)
+        if self._thread is not None and self._thread.is_alive():
+            self._client.close()
+            self._thread.join(timeout=max(0.1, timeout_sec - grace))
+        else:
+            self._client.close()
+
+    def _dispatch_payload(self, payload: str) -> None:
+        song_id, sep, target = payload.partition(":")
+        clean_song = song_id.strip()
+        clean_target = target.strip()
+        if not sep or not clean_song:
+            return
+        if not clean_target or clean_target == "*":
+            session_ids: list[str] = []
+        else:
+            try:
+                session_ids = self._sessions.sessions_for(clean_song, clean_target)
+            except (OSError, EOFError, ConnectionError, RuntimeError) as err:
+                sys.stderr.write(f"[moq-gate] subscriber session lookup failed for {payload}: {err}\n")
+                session_ids = []
+        trigger_live_revalidation(self._internal_upstream, clean_song, session_ids)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                sock, stream = self._client.open_subscription(
+                    self._channel,
+                    read_timeout_sec=self._read_timeout_sec,
+                )
+                self._ready.set()
+                last_activity = time.monotonic()
+                ping_sent_at: float | None = None
+                while not self._stop.is_set():
+                    if not stream.poll(self._poll_sec):
+                        if self._stop.is_set():
+                            break
+                        now = time.monotonic()
+                        if ping_sent_at is not None:
+                            if now - ping_sent_at >= self._read_timeout_sec:
+                                raise TimeoutError("Valkey Pub/Sub PING timed out")
+                        elif self._idle_ping_sec > 0 and now - last_activity >= self._idle_ping_sec:
+                            sock.sendall(_encode_resp(("PING",)))
+                            ping_sent_at = now
+                        continue
+                    if self._stop.is_set():
+                        break
+                    frame = _read_resp(stream)
+                    last_activity = time.monotonic()
+                    ping_sent_at = None
+                    if (
+                        isinstance(frame, list)
+                        and len(frame) >= 3
+                        and str(frame[0]).lower() == "message"
+                        and str(frame[1]) == self._channel
+                        and isinstance(frame[2], str)
+                    ):
+                        self._dispatch_payload(frame[2])
+            except (EOFError, OSError, ConnectionError, RuntimeError, ValueError) as err:
+                if not self._stop.is_set():
+                    sys.stderr.write(f"[moq-gate] Valkey Pub/Sub listener error on {self._channel}: {err}\n")
+                self._client.close()
+                if not self._stop.is_set():
+                    self._stop.wait(timeout=self._reconnect_delay_sec)
+        self._client.close()
