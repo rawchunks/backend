@@ -16,15 +16,64 @@ vi.mock('fastify', async (original) => {
   };
 });
 vi.mock('../../databases/migrate.js', () => ({ runMigrations: apiState.migrations }));
-vi.mock('../../broker/valkey.js', () => ({ valkey: { quit: apiState.valkeyQuit }, closeSubscriptions: async () => { } }));
+vi.mock('../../broker/valkey.js', () => ({
+  valkey: { quit: apiState.valkeyQuit, get: vi.fn(), set: vi.fn(), del: vi.fn(), publish: vi.fn() },
+  valkeyWips: { quit: vi.fn() },
+  valkeyWipsReader: { quit: vi.fn() },
+  valkeyCache: { quit: vi.fn(), get: vi.fn(), set: vi.fn(), del: vi.fn() },
+  closeWips: vi.fn(async () => {}),
+  assertId: (id: string) => {
+    if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid job identifier');
+  },
+  registerTaskContextHook: vi.fn(() => () => {}),
+  setTaskContext: vi.fn(async () => {}),
+  getTaskContext: vi.fn(async () => null),
+  withJobLock: vi.fn(async (_resource: string, fn: any) =>
+    fn(Object.assign(async () => {}, { save: async () => {} })),
+  ),
+  createLeaderLease: vi.fn((opts: { onPromote?: () => void; onDemote?: () => void | Promise<void> }) => {
+    let active = false;
+    return {
+      start: () => {
+        active = true;
+        opts.onPromote?.();
+      },
+      stop: async () => {
+        if (active) {
+          active = false;
+          await opts.onDemote?.();
+        }
+      },
+      isLeader: () => active,
+    };
+  }),
+  subscribeChannel: vi.fn(async () => async () => {}),
+  subscribeTask: vi.fn(async () => async () => {}),
+  subscribeVoice: vi.fn(async () => async () => {}),
+  publishVoice: vi.fn(async () => {}),
+  subscribeCheck: vi.fn(async () => async () => {}),
+  publishCheck: vi.fn(async () => {}),
+  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
+  publishCacheInvalidation: vi.fn(async () => {}),
+  closeSubscriptions: async () => {},
+}));
 vi.mock('../../databases/router.js', () => ({
   databaseRouter: async (app: FastifyInstance) => {
     app.get('/songs', async req => ({ query: req.query }));
+    app.get('/songs/:id', async req => ({ params: req.params }));
+    app.get('/songs/:id/stream', async req => ({ params: req.params, streamed: true }));
+    app.get('/earnings', async req => ({ query: req.query }));
     app.put('/user', async req => ({ body: req.body }));
+    app.patch('/user/profile', async req => ({ body: req.body }));
+    app.put('/user/profile', async req => ({ body: req.body }));
+    app.post('/user/profile', async req => ({ body: req.body }));
     app.post('/user/consent', async req => ({ body: req.body }));
     app.put('/user/consent', async req => ({ body: req.body }));
     app.get('/user/:address', async req => ({ params: req.params }));
     app.get('/user/consent/:address', async req => ({ params: req.params }));
+    app.post('/user/guides', async req => ({ body: req.body }));
+    app.put('/user/guides', async req => ({ body: req.body }));
+    app.get('/user/guides/:address', async req => ({ params: req.params }));
   }
 }));
 vi.mock('../../generation/router.js', () => ({
@@ -35,7 +84,7 @@ vi.mock('../../generation/router.js', () => ({
 }));
 vi.mock('../../editing/router.js', () => ({
   editingRouter: async (app: FastifyInstance) => {
-    for (const route of ['edit', 'layer', 'extend', 'accompany', 'remix', 'isolate']) app.post(`/${route}`, async req => ({ body: req.body }));
+    for (const route of ['edit', 'layer', 'extend', 'accompany', 'remix', 'isolate', 'reset']) app.post(`/${route}`, async req => ({ body: req.body }));
   },
   frontierEditingRouter: async () => {},
 }));
@@ -46,13 +95,31 @@ vi.mock('../../storage/router.js', () => ({
 vi.mock('../../broker/rooms.js', () => ({
   roomsRouter: async () => {},
 }));
-vi.mock('../../agents/studio/router.js', () => ({
-  studioRouter: async () => {},
+vi.mock('../../agents/editor/router.js', () => ({
+  editorRouter: async () => {},
+}));
+vi.mock('../../onramp/stripe.js', () => ({
+  assertStripeConfig: vi.fn(),
+}));
+vi.mock('../../onramp/store.js', () => ({
+  onrampStore: () => ({
+    migrate: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  }),
+}));
+vi.mock('../../onramp/router.js', () => ({
+  onrampRouter: async () => {},
+}));
+vi.mock('../../onramp/bridge.js', () => ({
+  startOnrampRecovery: vi.fn(() => () => {}),
 }));
 vi.mock('../../agents/mix/router.js', () => ({
   mixRouter: async () => {},
 }));
-vi.mock('../../voice/service.js', () => ({ voiceService: { start: vi.fn(), stop: vi.fn(async () => { }) } }));
+vi.mock('../../voice/service.js', () => ({
+  voiceService: { start: vi.fn(), stop: vi.fn(async () => {}) },
+  deriveWatermarkCode: vi.fn(() => 0xa001),
+}));
 vi.mock('../../voice/router.js', () => ({
   voiceRouter: async (app: FastifyInstance) => {
     app.post('/', async req => ({ body: req.body }));

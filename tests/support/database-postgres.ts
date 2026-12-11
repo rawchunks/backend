@@ -1,4 +1,5 @@
 import { PGlite } from '@electric-sql/pglite';
+import { vector } from '@electric-sql/pglite/vector';
 
 export function databaseCause(error: unknown): any {
   let cause: any = error;
@@ -12,7 +13,8 @@ export const postgres = {
   song: undefined as unknown as PGlite,
 };
 export async function initializePostgres() {
-  postgres.user = new PGlite(); postgres.song = new PGlite();
+  postgres.user = new PGlite();
+  postgres.song = new PGlite({ extensions: { vector } });
   await Promise.all([postgres.user.waitReady, postgres.song.waitReady]);
 }
 export async function closePostgres() {
@@ -20,7 +22,9 @@ export async function closePostgres() {
 }
 export async function clearPostgres() {
   await postgres.user.exec('TRUNCATE public.wallet_pairs, public.follows, public.blog_posts CASCADE');
-  await postgres.song.exec('TRUNCATE albums, album_songs, songs, stems, takes, commits, voices, song_earnings, comments, likes, playlists, checks CASCADE');
+  await postgres.song.exec(
+    'TRUNCATE albums, album_songs, songs, stems, takes, commits, voices, voice_adapters, song_earnings, comments, likes, playlists, checks, scans, verifications, attestations, revocations, artists, voiceprints, cohort, blobs, snapshots, branches, lanes, members CASCADE',
+  );
 }
 export function sqlTag(database: 'user' | 'song') {
   return async (chunks: TemplateStringsArray, ...values: unknown[]) => {
