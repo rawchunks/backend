@@ -6,7 +6,12 @@ metadata:
   labels:
     app: analyze
 spec:
-  replicas: 1
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: analyze
@@ -19,7 +24,7 @@ spec:
         role: system
       containers:
         - name: analyze
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:157b60d3b729df1f6e63f6d1508bd8ef7259f860f77f4398cd06dd5c8b7fbf97
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:a749b4371ec94d8fad363cc28488fdf04424e141560fbc7ebe6f0912bbb89581
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8002
@@ -30,6 +35,10 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: ACESTEP_API_KEY
+            - name: ORT_NUM_THREADS
+              value: "1"
+            - name: ANALYZE_MODELS_DIR
+              value: "/app/models"
           resources:
             requests:
               cpu: "500m"
@@ -37,6 +46,13 @@ spec:
             limits:
               cpu: "3"
               memory: "4Gi"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 24
+            timeoutSeconds: 3
           readinessProbe:
             httpGet:
               path: /health
@@ -73,6 +89,13 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: analyze
 ---
 apiVersion: v1
 kind: Service
@@ -89,3 +112,36 @@ spec:
       name: http
   selector:
     app: analyze
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: analyze
+  namespace: rawchunks
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: analyze
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: analyze
+  namespace: rawchunks
+  labels:
+    app: analyze
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: analyze
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

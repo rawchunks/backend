@@ -106,10 +106,23 @@ spec:
           operator: Exists
           effect: NoSchedule
       terminationGracePeriodSeconds: 180
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:81c4da0d5e566d61610acd2281414ea7f000fe45a4fab43cd82a92919ae652ef
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:03e1d583050f69819a434e9a354726056cc816997cf34dad629e503ce045785c
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: http
               containerPort: 8080
@@ -158,11 +171,11 @@ spec:
               value: "1"
             - name: MAX_BURST_REPLICAS
               value: "6"
-            - name: VIDEO_API_KEY
+            - name: ACESTEP_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: video-secrets
-                  key: VIDEO_API_KEY
+                  key: ACESTEP_API_KEY
           resources:
             requests:
               cpu: "24"
@@ -303,10 +316,23 @@ spec:
           operator: Exists
           effect: NoSchedule
       terminationGracePeriodSeconds: 180
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:81c4da0d5e566d61610acd2281414ea7f000fe45a4fab43cd82a92919ae652ef
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:03e1d583050f69819a434e9a354726056cc816997cf34dad629e503ce045785c
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: http
               containerPort: 8080
@@ -345,11 +371,11 @@ spec:
               value: "true"
             - name: KLEIN_GCS_PREFIX
               value: "flux-3-image-klein"
-            - name: VIDEO_API_KEY
+            - name: ACESTEP_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: video-secrets
-                  key: VIDEO_API_KEY
+                  key: ACESTEP_API_KEY
           resources:
             requests:
               cpu: "20"
@@ -419,3 +445,47 @@ spec:
       port: 8080
       targetPort: 8080
       protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: video-anchor-ingress
+  namespace: video
+spec:
+  podSelector:
+    matchLabels:
+      app: video-anchor
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector: {}
+        - ipBlock:
+            cidr: 10.0.0.0/8
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 130.211.0.0/22
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: video-burst-ingress
+  namespace: video
+spec:
+  podSelector:
+    matchLabels:
+      app: video-burst
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: video-anchor
+      ports:
+        - protocol: TCP
+          port: 8080

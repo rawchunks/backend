@@ -1,0 +1,173 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: moq
+  namespace: rawchunks
+  labels:
+    app: moq
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: moq
+  template:
+    metadata:
+      labels:
+        app: moq
+    spec:
+      nodeSelector:
+        role: system
+      containers:
+        - name: moq
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/moq@sha256:cd8003a53e1a33b4930d8e4257ab03137def095068f3c45224240bb9ae6b3db8
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 4443
+              name: quic
+              protocol: UDP
+            - containerPort: 4443
+              name: http
+              protocol: TCP
+          env:
+            - name: THIRDWEB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: THIRDWEB_WEBHOOK_SECRET
+            - name: PROJECT_DOMAIN
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: PROJECT_DOMAIN
+            - name: VALKEY_REQUESTS_SERVICE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_REQUESTS_SERVICE_URI
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 3
+            failureThreshold: 20
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /certificate.sha256
+              port: http
+            periodSeconds: 5
+            failureThreshold: 3
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 15
+            failureThreshold: 3
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 250m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: temporary
+              mountPath: /tmp
+            - name: tls
+              mountPath: /etc/moq/tls
+              readOnly: true
+      volumes:
+        - name: temporary
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tls
+          secret:
+            secretName: moq-tls
+            defaultMode: 0400
+            optional: true
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: moq
+  namespace: rawchunks
+  labels:
+    app: moq
+spec:
+  type: ClusterIP
+  selector:
+    app: moq
+  ports:
+    - name: http
+      port: 4443
+      targetPort: 4443
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: moq-quic
+  namespace: rawchunks
+  labels:
+    app: moq
+spec:
+  type: LoadBalancer
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 3600
+  selector:
+    app: moq
+  ports:
+    - name: quic
+      port: 4443
+      targetPort: 4443
+      protocol: UDP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: moq-ingress
+  namespace: rawchunks
+spec:
+  podSelector:
+    matchLabels:
+      app: moq
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api
+      ports:
+        - protocol: TCP
+          port: 4443
+    - ports:
+        - protocol: UDP
+          port: 4443

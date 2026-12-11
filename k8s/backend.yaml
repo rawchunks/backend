@@ -1,3 +1,13 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api
+  namespace: rawchunks
+  labels:
+    app: api
+  annotations:
+    iam.gke.io/gcp-service-account: voice-launcher@gen-lang-client-0035632562.iam.gserviceaccount.com
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -19,7 +29,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:80c73604f75119b30ee5a0423b28d0d49c9890641fe49ccd2bedffb6c10aac59
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:b2def74b63a58a27253864908d252f9d8ab2492534a37edc46bb966f49077a1f
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -31,21 +41,17 @@ spec:
               value: 0.0.0.0
             - name: ACESTEP_API_URL
               value: "https://acestep-619505462454.us-central1.run.app"
-            - name: ACESTEP_TURBO_API_URL
-              value: "https://acestep-619505462454.us-central1.run.app"
-            - name: ACESTEP_SFT_API_URL
-              value: "https://acestep-619505462454.us-central1.run.app"
-            - name: ACESTEP_BASE_API_URL
-              value: "https://acestep-619505462454.us-central1.run.app"
             - name: ANALYZE_API_URL
               value: "http://analyze:8002"
+            - name: VERIFY_API_URL
+              value: "http://verify:8003"
+            - name: EXPORT_API_URL
+              value: "http://export:8004"
             - name: VIDEO_API_URL
-              value: "http://10.128.0.97"
-            - name: ACESTEP_TRAINING_URL
               valueFrom:
                 secretKeyRef:
                   name: backend-secrets
-                  key: ACESTEP_TRAINING_URL
+                  key: VIDEO_API_URL
             - name: VOICE_PREPARATION_ENABLED
               value: "true"
             - name: SONG_DATABASE_URL
@@ -202,6 +208,176 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: PROJECT_DOMAIN
+            - name: ACRCLOUD_PAT
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: ACRCLOUD_PAT
+            - name: BASISTHEORY_TEST_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: BASISTHEORY_TEST_API_KEY
+            - name: CF_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CF_ACCOUNT_ID
+            - name: CF_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CF_API_TOKEN
+            - name: CF_GLOBAL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CF_GLOBAL_TOKEN
+            - name: COINFLOW_SANDBOX_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: COINFLOW_SANDBOX_API_KEY
+            - name: CREDITS_ENABLED
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CREDITS_ENABLED
+            - name: CREDITS_IDENTITY_FACTORY_ADDRESS
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CREDITS_IDENTITY_FACTORY_ADDRESS
+            - name: CREDITS_IDENTITY_RPC_URL
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: CREDITS_IDENTITY_RPC_URL
+            - name: GOOGLE_CLOUD_PROJECT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: GOOGLE_CLOUD_PROJECT_ID
+            - name: PINATA_GATEWAY_URL
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: PINATA_GATEWAY_URL
+            - name: STRIPE_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_APP_ID
+            - name: STRIPE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_CLIENT_ID
+            - name: STRIPE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_CLIENT_SECRET
+            - name: STRIPE_PUBLISHABLE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_PUBLISHABLE_KEY
+            - name: STRIPE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_SECRET_KEY
+            - name: STRIPE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_WEBHOOK_SECRET
+            - name: STRIPE_TESTNET_APP_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_APP_ID
+            - name: STRIPE_TESTNET_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_CLIENT_ID
+            - name: STRIPE_TESTNET_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_CLIENT_SECRET
+            - name: STRIPE_TESTNET_PUBLISHABLE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_PUBLISHABLE_KEY
+            - name: STRIPE_TESTNET_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_SECRET_KEY
+            - name: STRIPE_TESTNET_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: STRIPE_TESTNET_WEBHOOK_SECRET
+            - name: VALKEY_CACHE_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_CACHE_HOST
+            - name: VALKEY_CACHE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_CACHE_PASSWORD
+            - name: VALKEY_CACHE_SERVICE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_CACHE_SERVICE_URI
+            - name: VALKEY_REQUESTS_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_REQUESTS_HOST
+            - name: VALKEY_REQUESTS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_REQUESTS_PASSWORD
+            - name: VALKEY_REQUESTS_REPLICA_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_REQUESTS_REPLICA_URI
+            - name: VALKEY_REQUESTS_SERVICE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_REQUESTS_SERVICE_URI
+            - name: VALKEY_WIPS_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_WIPS_HOST
+            - name: VALKEY_WIPS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_WIPS_PASSWORD
+            - name: VALKEY_WIPS_REPLICA_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_WIPS_REPLICA_URI
+            - name: VALKEY_WIPS_SERVICE_URI
+              valueFrom:
+                secretKeyRef:
+                  name: backend-secrets
+                  key: VALKEY_WIPS_SERVICE_URI
           readinessProbe:
             httpGet:
               path: /health
@@ -218,7 +394,7 @@ spec:
             timeoutSeconds: 2
           resources:
             requests:
-              cpu: 250m
+              cpu: 1500m
               memory: 512Mi
             limits:
               cpu: "8"
@@ -230,12 +406,12 @@ spec:
             capabilities:
               drop:
                 - ALL
-          envFrom:
-            - secretRef:
-                name: backend-secrets
           volumeMounts:
             - name: temporary
               mountPath: /tmp
+            - name: c2pa-signing
+              mountPath: /var/run/secrets/c2pa
+              readOnly: true
           startupProbe:
             httpGet:
               path: /
@@ -247,7 +423,11 @@ spec:
         - name: temporary
           emptyDir:
             sizeLimit: 2Gi
+        - name: c2pa-signing
+          secret:
+            secretName: c2pa-signing
       terminationGracePeriodSeconds: 60
+      serviceAccountName: api
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
@@ -279,7 +459,7 @@ metadata:
     cloud.google.com/neg: '{"ingress":true}'
     cloud.google.com/backend-config: '{"default":"api-backendconfig"}'
 spec:
-  type: LoadBalancer
+  type: ClusterIP
   selector:
     app: api
   ports:
@@ -298,3 +478,25 @@ spec:
   selector:
     matchLabels:
       app: api
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+  namespace: rawchunks
+  labels:
+    app: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 75

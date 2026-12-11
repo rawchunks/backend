@@ -17,6 +17,16 @@ spec:
   domains:
     - api.rawchunks.space
 ---
+apiVersion: networking.gke.io/v1beta1
+kind: FrontendConfig
+metadata:
+  name: api-frontendconfig
+  namespace: rawchunks
+spec:
+  redirectToHttps:
+    enabled: true
+    responseCodeName: MOVED_PERMANENTLY_DEFAULT
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -25,6 +35,7 @@ metadata:
   annotations:
     kubernetes.io/ingress.class: "gce"
     networking.gke.io/managed-certificates: "api"
+    networking.gke.io/v1beta1.FrontendConfig: "api-frontendconfig"
 spec:
   rules:
     - host: api.rawchunks.space

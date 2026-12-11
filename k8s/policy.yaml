@@ -22,30 +22,6 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: training-ingress
-  namespace: rawchunks
-spec:
-  podSelector:
-    matchLabels:
-      app: acestep-training
-  policyTypes:
-    - Ingress
-  ingress:
-    - from:
-        - podSelector:
-            matchLabels:
-              app: api
-        - podSelector:
-            matchLabels:
-              tier: generation
-      ports:
-        - protocol: TCP
-          port: 8001
-
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
   name: analyze-ingress
   namespace: rawchunks
 spec:
@@ -62,3 +38,24 @@ spec:
       ports:
         - protocol: TCP
           port: 8002
+
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: verify-ingress
+  namespace: rawchunks
+spec:
+  podSelector:
+    matchLabels:
+      app: verify
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api
+      ports:
+        - protocol: TCP
+          port: 8003
