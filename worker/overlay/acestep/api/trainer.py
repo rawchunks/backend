@@ -9,7 +9,7 @@ import shutil
 import tempfile
 from typing import Any, Optional
 
-from acestep.api.artifacts import make_artifact, validate_lokr, validate_lora, write_json
+from acestep.api.artifacts import make_artifact, validate_lora, write_json
 from acestep.api.audio import (
     _deterministic_trigger_tag,
     _purge_training_scratch,
@@ -242,8 +242,11 @@ def _train_blocking(
     tensor_dir: str,
     trigger_tag: Optional[str] = None,
 ) -> dict[str, Any]:
-    from acestep.training.engine import AdapterLoKRConfig, AdapterLoRAConfig, AdapterTrainer, AdapterTrainingConfig
+    from acestep.training.engine import AdapterLoRAConfig, AdapterTrainer, AdapterTrainingConfig
     from acestep.training.loader import load_decoder_for_training
+
+    if request.get("adapter_type", "lora") != "lora":
+        raise ValueError("Only PEFT LoRA training is supported")
 
     cfg = request["training_config"]
     output_root = job_root(state, task_id)
@@ -295,22 +298,14 @@ def _train_blocking(
             timestep_mu=cfg["timestep_mu"],
             timestep_sigma=cfg["timestep_sigma"],
             data_proportion=cfg["data_proportion"],
-            adapter_type=request.get("adapter_type", "lora"),
+            adapter_type="lora",
         )
-        adapter = (
-            AdapterLoKRConfig(**request["lokr_config"])
-            if config.adapter_type == "lokr"
-            else AdapterLoRAConfig(r=effective_rank, alpha=effective_alpha, dropout=cfg["lora_dropout"])
-        )
+        adapter = AdapterLoRAConfig(r=effective_rank, alpha=effective_alpha, dropout=cfg["lora_dropout"])
         trainer = AdapterTrainer(model, adapter, config)
         steps, loss = consume_updates(trainer, {"should_stop": False}, store, task_id)
         _check_cancel(store, task_id)
         final = attempt / "final"
-        if config.adapter_type == "lora":
-            norm = validate_lora(final, effective_rank, effective_alpha)
-        else:
-            norm = validate_lokr(trainer, final)
-            write_json(final / "adapter_config.json", {"adapter_type": "lokr", "lokr_config": request["lokr_config"]})
+        norm = validate_lora(final, effective_rank, effective_alpha)
         metrics = {
             "optimizer_steps": steps,
             "final_loss": loss,

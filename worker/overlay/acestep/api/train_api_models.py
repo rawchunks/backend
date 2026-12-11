@@ -29,28 +29,6 @@ class StartTrainingRequest(BaseModel):
     gradient_checkpointing: bool = Field(default=False, description="Trade compute speed for lower VRAM usage")
 
 
-class StartLoKRTrainingRequest(BaseModel):
-    """Request payload for starting LoKr training."""
-
-    tensor_dir: str = Field(..., description="Directory with preprocessed tensors")
-    lokr_linear_dim: int = Field(default=64, ge=1, le=256, description="LoKR linear dimension")
-    lokr_linear_alpha: int = Field(default=128, ge=1, le=512, description="LoKR linear alpha")
-    lokr_factor: int = Field(default=-1, description="Kronecker factor (-1 = auto)")
-    lokr_decompose_both: bool = Field(default=False, description="Decompose both matrices")
-    lokr_use_tucker: bool = Field(default=False, description="Use Tucker decomposition")
-    lokr_use_scalar: bool = Field(default=False, description="Use scalar calibration")
-    lokr_weight_decompose: bool = Field(default=True, description="Enable DoRA mode")
-    learning_rate: float = Field(default=0.03, gt=0.0, description="Learning rate")
-    train_epochs: int = Field(default=500, ge=1, description="Training epochs")
-    train_batch_size: int = Field(default=1, ge=1, description="Batch size")
-    gradient_accumulation: int = Field(default=4, ge=1, description="Gradient accumulation steps")
-    save_every_n_epochs: int = Field(default=5, ge=1, description="Save checkpoint every N epochs")
-    training_shift: float = Field(default=3.0, ge=0.0, description="Training timestep shift")
-    training_seed: int = Field(default=42, description="Random seed")
-    output_dir: str = Field(default="./lokr_output", description="Output directory")
-    gradient_checkpointing: bool = Field(default=False, description="Trade compute speed for lower VRAM usage")
-
-
 class ExportLoRARequest(BaseModel):
     """Request payload for exporting trained adapters."""
 

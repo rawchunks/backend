@@ -127,7 +127,8 @@ def initialize_training_runtime(state: Any) -> None:
         ensure_model_downloaded(model, str(root))
     state.training_checkpoints = load_training_checkpoints(root)
     state.checkpoint_fingerprints = {m: info["fingerprint"] for m, info in state.training_checkpoints.items()}
-    for component in ("vae", "Qwen3-Embedding-0.6B", os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-4B")):
+    vae_component = os.getenv("ACESTEP_VAE_CHECKPOINT", "vae").strip() or "vae"
+    for component in (vae_component, "Qwen3-Embedding-0.6B", os.getenv("ACESTEP_LM_MODEL_PATH", "acestep-5Hz-lm-4B")):
         ensure_model_downloaded(component, str(root))
     from acestep.training.path_safety import set_safe_root
 
@@ -143,6 +144,8 @@ def job_root(state: Any, task_id: str) -> Path:
 
 
 def prepare_training_request(state: Any, body: dict, *, adapter_type: str = "lora") -> dict[str, Any]:
+    if adapter_type != "lora":
+        raise ValueError("Only PEFT LoRA training is supported by StaticLoRASlot")
     body = dict(body)
     body.setdefault("model", TRAINING_MODELS[0])
     flat_fields = {key: body.pop(key) for key in list(body) if key in TrainingConfig.model_fields}
@@ -152,7 +155,6 @@ def prepare_training_request(state: Any, body: dict, *, adapter_type: str = "lor
     body.pop("output_dir", None)
     body.pop("use_fp8", None)
     body.pop("training_shift", None)
-    lokr = {key: body.pop(key) for key in list(body) if key.startswith("lokr_")}
     req = StartTrainingRequest(**body)
     info = state.training_checkpoints[req.model]
     if req.checkpoint_fingerprint and req.checkpoint_fingerprint != info["fingerprint"]:
@@ -163,20 +165,7 @@ def prepare_training_request(state: Any, body: dict, *, adapter_type: str = "lor
             raise ValueError("Training timetable must match the exact checkpoint")
         config[key] = value
     payload = req.model_dump()
-    payload.update(training_config=config, checkpoint_fingerprint=info["fingerprint"], adapter_type=adapter_type)
-    if adapter_type == "lokr":
-        from acestep.training.engine import AdapterLoKRConfig
-
-        names = {
-            "lokr_linear_dim": "linear_dim",
-            "lokr_linear_alpha": "linear_alpha",
-            "lokr_factor": "factor",
-            "lokr_decompose_both": "decompose_both",
-            "lokr_use_tucker": "use_tucker",
-            "lokr_use_scalar": "use_scalar",
-            "lokr_weight_decompose": "weight_decompose",
-        }
-        payload["lokr_config"] = AdapterLoKRConfig(**{names[k]: v for k, v in lokr.items()}).to_dict()
+    payload.update(training_config=config, checkpoint_fingerprint=info["fingerprint"], adapter_type="lora")
     return payload
 
 
@@ -217,7 +206,11 @@ async def admit_training(state: Any, request: Request, payload: dict, *, kind: s
         raise HTTPException(429, str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
-    state.job_store.client.set(state.job_store.key("latest:" + payload.get("operation", "train")), record.job_id)
+    await asyncio.to_thread(
+        state.job_store.client.set,
+        state.job_store.key("latest:" + payload.get("operation", "train")),
+        record.job_id,
+    )
     return {"task_id": record.job_id, "queue_position": max(0, position)}
 
 
@@ -287,28 +280,29 @@ def register_training_routes(app: Any, verify_api_key: Any, wrap_response: Any) 
     async def start_lora(request: Request, _: None = Depends(verify_api_key)):
         return await start(request)
 
-    @app.post("/v1/training/start_lokr")
-    async def start_lokr(request: Request, _: None = Depends(verify_api_key)):
-        return await start(request, "lokr")
-
     @app.post("/v1/training/stop")
     async def stop(request: Request, _: None = Depends(verify_api_key)):
         body = await request.json() if await request.body() else {}
-        return wrap_response(cancel_training_task(app.state, body.get("task_id")))
+        return wrap_response(await asyncio.to_thread(cancel_training_task, app.state, body.get("task_id")))
 
     @app.get("/v1/training/status")
     async def status(task_id: Optional[str] = None, _: None = Depends(verify_api_key)):
-        task_id = task_id or app.state.job_store.client.get(app.state.job_store.key("latest:train"))
-        return wrap_response(durable_status(app.state, task_id))
+        task_id = task_id or await asyncio.to_thread(
+            app.state.job_store.client.get,
+            app.state.job_store.key("latest:train"),
+        )
+        return wrap_response(await asyncio.to_thread(durable_status, app.state, task_id))
 
     @app.post("/v1/training/query_result")
     async def query(request: Request, _: None = Depends(verify_api_key)):
         body = await request.json()
-        return wrap_response(query_training_results(app.state.job_store, body.get("task_id_list", [])))
+        return wrap_response(
+            await asyncio.to_thread(query_training_results, app.state.job_store, body.get("task_id_list", []))
+        )
 
     @app.get("/v1/training/artifact/{task_id}/{filename}")
     async def artifact(task_id: str, filename: str, _: None = Depends(verify_api_key)):
-        entry = resolve_artifact_entry(app.state, task_id, filename)
+        entry = await asyncio.to_thread(resolve_artifact_entry, app.state, task_id, filename)
         path = job_root(app.state, task_id) / "artifact" / filename
         if not path.is_file() or path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != entry["digest"]:
             raise HTTPException(409, "Validated artifact was modified")
@@ -320,7 +314,7 @@ def register_training_routes(app: Any, verify_api_key: Any, wrap_response: Any) 
         task_id = body.get("task_id")
         if not task_id:
             raise HTTPException(400, "Export requires an exact successful task_id")
-        current = durable_status(app.state, task_id)
+        current = await asyncio.to_thread(durable_status, app.state, task_id)
         artifact_data = (current.get("result") or {}).get("artifact")
         if current["status"] != "succeeded" or not artifact_data:
             raise HTTPException(409, "Training task has no validated artifact")
@@ -378,14 +372,28 @@ def register_dataset_jobs(app: Any, verify_api_key: Any, wrap_response: Any) -> 
     @app.get("/v1/dataset/auto_label_status/{task_id}")
     @app.get("/v1/dataset/preprocess_status/{task_id}")
     async def status(task_id: str, _: None = Depends(verify_api_key)):
-        return wrap_response(durable_status(app.state, task_id))
+        return wrap_response(await asyncio.to_thread(durable_status, app.state, task_id))
 
     @app.get("/v1/dataset/auto_label_status")
     async def latest_label(_: None = Depends(verify_api_key)):
-        task_id = app.state.job_store.client.get(app.state.job_store.key("latest:label"))
-        return wrap_response(durable_status(app.state, task_id)) if task_id else wrap_response({"status": "idle", "task_id": None})
+        task_id = await asyncio.to_thread(
+            app.state.job_store.client.get,
+            app.state.job_store.key("latest:label"),
+        )
+        return (
+            wrap_response(await asyncio.to_thread(durable_status, app.state, task_id))
+            if task_id
+            else wrap_response({"status": "idle", "task_id": None})
+        )
 
     @app.get("/v1/dataset/preprocess_status")
     async def latest_preprocess(_: None = Depends(verify_api_key)):
-        task_id = app.state.job_store.client.get(app.state.job_store.key("latest:preprocess"))
-        return wrap_response(durable_status(app.state, task_id)) if task_id else wrap_response({"status": "idle", "task_id": None})
+        task_id = await asyncio.to_thread(
+            app.state.job_store.client.get,
+            app.state.job_store.key("latest:preprocess"),
+        )
+        return (
+            wrap_response(await asyncio.to_thread(durable_status, app.state, task_id))
+            if task_id
+            else wrap_response({"status": "idle", "task_id": None})
+        )
