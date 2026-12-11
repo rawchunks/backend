@@ -23,7 +23,226 @@ const mem = vi.hoisted((): MemState => ({
 const mocks = vi.hoisted(() => ({
   getSongById: vi.fn(),
   readSong: vi.fn(),
+  deleteWipState: vi.fn(async () => true),
+  getWipState: vi.fn(async () => null as any),
+  batchCount: 0,
   userSql: vi.fn(async () => []),
+  songDb: {
+    insert: vi.fn((table: any) => {
+      const tableName = table ? getTableName(table) : 'lanes';
+      let pendingValues: any[] = [];
+      const exec = async () => {
+        const out: any[] = [];
+        for (const v of pendingValues) {
+          if (tableName === 'snapshots') {
+            const row = {
+              id: v.id,
+              song_id: v.song_id,
+              branch_id: v.branch_id ?? null,
+              parent_id: v.parent_id ?? null,
+              merge_parent_id: v.merge_parent_id ?? null,
+              author: v.author,
+              provenance: v.provenance ?? 'human',
+              message: v.message ?? '',
+              merkle_root: v.merkle_root,
+              loro_frontier: v.loro_frontier ?? [],
+              loro_snapshot_b64: v.loro_snapshot_b64 ?? null,
+              state: v.state ?? {},
+              created_at: new Date(Date.now() + mem.snapshots.size),
+            };
+            mem.snapshots.set(row.id, row);
+            out.push(row);
+          } else if (tableName === 'branches') {
+            const row = {
+              id: v.id,
+              song_id: v.song_id,
+              name: v.name,
+              head_snapshot_id: v.head_snapshot_id ?? null,
+              base_snapshot_id: v.base_snapshot_id ?? null,
+              is_default: Boolean(v.is_default),
+              is_active: Boolean(v.is_active),
+              is_preview: Boolean(v.is_preview),
+              created_by: v.created_by,
+              created_at: new Date(Date.now() + mem.branches.size),
+              updated_at: new Date(),
+            };
+            mem.branches.set(row.id, row);
+            out.push(row);
+          } else {
+            const existing = [...mem.lanes.values()].find(
+              (l) => l.song_id === v.song_id && l.branch_id === v.branch_id && l.track_id === v.track_id,
+            );
+            const row = {
+              id: existing?.id ?? v.id,
+              song_id: v.song_id,
+              branch_id: v.branch_id,
+              track_id: v.track_id,
+              name: v.name,
+              kind: v.kind,
+              position: v.position,
+              blob_hash: v.blob_hash,
+              audio_url: v.audio_url,
+              is_active: v.is_active,
+              is_muted: v.is_muted,
+              is_solo: v.is_solo,
+              volume: v.volume,
+              pan: v.pan,
+              config: v.config,
+              created_at: existing?.created_at ?? new Date(),
+              updated_at: new Date(),
+            };
+            mem.lanes.set(row.id, row);
+            out.push(row);
+          }
+        }
+        return out;
+      };
+      const chain: any = {
+        values(vals: any) {
+          pendingValues = Array.isArray(vals) ? vals : [vals];
+          return chain;
+        },
+        onConflictDoUpdate() {
+          return chain;
+        },
+        returning() {
+          return {
+            __op: tableName === 'lanes' ? 'insert_lanes' : `insert_${tableName}`,
+            __values: () => pendingValues,
+            then: (resolve: any, reject: any) => exec().then(resolve, reject),
+            exec,
+          };
+        },
+      };
+      return chain;
+    }),
+    update: vi.fn((table: any) => {
+      const tableName = table ? getTableName(table) : 'branches';
+      let patch: Record<string, any> = {};
+      const chain: any = {
+        set(vals: Record<string, any>) {
+          patch = vals;
+          return chain;
+        },
+        where(cond: any) {
+          const strings: string[] = [];
+          const walk = (node: any) => {
+            if (!node) return;
+            if (Array.isArray(node)) {
+              for (const item of node) walk(item);
+              return;
+            }
+            if (typeof node === 'object') {
+              if ('value' in node && typeof node.value === 'string') strings.push(node.value);
+              if (Array.isArray(node.queryChunks)) walk(node.queryChunks);
+            }
+          };
+          walk(cond);
+          const exec = async () => {
+            if (tableName !== 'branches') return [];
+            const updated: any[] = [];
+            for (const b of mem.branches.values()) {
+              const matches =
+                strings.length === 1
+                  ? b.song_id === strings[0] || b.id === strings[0]
+                  : (b.id === strings[0] && b.song_id === strings[1]) ||
+                    (b.song_id === strings[0] && b.id === strings[1]);
+              if (!matches) continue;
+              if (typeof patch.is_active === 'boolean') b.is_active = patch.is_active;
+              if ('head_snapshot_id' in patch) b.head_snapshot_id = patch.head_snapshot_id;
+              if ('base_snapshot_id' in patch && !b.base_snapshot_id) {
+                b.base_snapshot_id = patch.head_snapshot_id ?? b.base_snapshot_id;
+              }
+              b.updated_at = new Date();
+              updated.push(b);
+            }
+            return updated;
+          };
+          const query: any = {
+            __op: `update_${tableName}`,
+            then: (resolve: any, reject: any) => exec().then(resolve, reject),
+            exec,
+            returning: () => query,
+          };
+          return query;
+        },
+      };
+      return chain;
+    }),
+    delete: vi.fn(() => ({
+      where(cond: any) {
+        const exec = async (keep?: { songId: string; branchId: string; keepTrackIds: Set<string> }) => {
+          if (keep) {
+            for (const [id, row] of mem.lanes.entries()) {
+              if (
+                row.song_id === keep.songId &&
+                row.branch_id === keep.branchId &&
+                !keep.keepTrackIds.has(row.track_id)
+              ) {
+                mem.lanes.delete(id);
+              }
+            }
+            return [];
+          }
+          // Extract literal strings from Drizzle condition chunks when invoked standalone
+          const strings: string[] = [];
+          const walk = (node: any) => {
+            if (!node) return;
+            if (Array.isArray(node)) {
+              for (const item of node) walk(item);
+              return;
+            }
+            if (typeof node === 'object') {
+              if ('value' in node && typeof node.value === 'string') strings.push(node.value);
+              if (Array.isArray(node.queryChunks)) walk(node.queryChunks);
+            }
+          };
+          walk(cond);
+          const [songId, branchId, ...rest] = strings;
+          const keepSet = new Set(rest);
+          for (const [id, row] of mem.lanes.entries()) {
+            if (
+              row.song_id === songId &&
+              row.branch_id === branchId &&
+              (keepSet.size === 0 || !keepSet.has(row.track_id))
+            ) {
+              mem.lanes.delete(id);
+            }
+          }
+          return [];
+        };
+        return {
+          __op: 'delete_lanes',
+          then: (resolve: any, reject: any) => exec().then(resolve, reject),
+          exec,
+        };
+      },
+    })),
+    batch: vi.fn(async (stmts: any[]) => {
+      mocks.batchCount += 1;
+      const results: any[] = [];
+      let lastInsert: { songId: string; branchId: string; keepTrackIds: Set<string> } | undefined;
+      for (const stmt of stmts) {
+        if (stmt?.__op === 'insert_lanes') {
+          const vals = stmt.__values();
+          const upserted = await stmt.exec();
+          if (vals.length > 0) {
+            lastInsert = {
+              songId: vals[0].song_id,
+              branchId: vals[0].branch_id,
+              keepTrackIds: new Set(vals.map((v: any) => v.track_id)),
+            };
+          }
+          results.push(upserted);
+        } else if (stmt?.__op === 'delete_lanes') {
+          results.push(await stmt.exec(lastInsert));
+        } else {
+          results.push(await stmt);
+        }
+      }
+      return results;
+    }),
+  },
   songSql: vi.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
     const sql = strings.join('?').replace(/\s+/g, ' ').trim();
     if (/^(?:CREATE|ALTER|DO)/i.test(sql)) {
@@ -144,34 +363,35 @@ const mocks = vi.hoisted(() => ({
         .filter((l) => l.song_id === songId && (!branchId || l.branch_id === branchId))
         .sort((a, b) => a.position - b.position);
     }
-    if (sql.startsWith('INSERT INTO lanes')) {
-      const [
-        id, song_id, branch_id, track_id, name, kind, position,
-        blob_hash, audio_url, is_active, is_muted, is_solo, volume, pan, configJson,
-      ] = values;
-      const existing = [...mem.lanes.values()].find(
-        (l) => l.song_id === song_id && l.branch_id === branch_id && l.track_id === track_id,
-      );
-      const row = {
-        id: existing?.id ?? id,
-        song_id, branch_id, track_id, name, kind, position,
-        blob_hash, audio_url, is_active, is_muted, is_solo, volume, pan,
-        config: JSON.parse(configJson),
-        created_at: existing?.created_at ?? new Date(),
-        updated_at: new Date(),
-      };
-      mem.lanes.set(row.id, row);
+    if (sql.startsWith('SELECT * FROM members WHERE song_id = ?')) {
+      const [songId] = values;
+      return [...mem.members.values()].filter((m) => m.song_id === songId);
+    }
+    if (sql.startsWith('INSERT INTO members')) {
+      const [song_id, user_address, role, invited_by] = values;
+      const row = { song_id, user_address, role, invited_by, created_at: new Date() };
+      mem.members.set(`${song_id}:${user_address}`, row);
       return [row];
     }
-    if (sql.startsWith('DELETE FROM lanes WHERE id = ?')) {
-      mem.lanes.delete(values[0]);
-      return [];
+    if (sql.startsWith('DELETE FROM members')) {
+      const [songId, addrs] = values;
+      const removed: any[] = [];
+      for (const addr of addrs as string[]) {
+        const key = `${songId}:${addr}`;
+        if (mem.members.delete(key)) removed.push({ user_address: addr });
+      }
+      return removed;
     }
     return [];
   }),
 }));
 
-vi.mock('../../databases/client.js', () => ({ userSql: mocks.userSql, songSql: mocks.songSql }));
+vi.mock('../../databases/client.js', () => ({ userSql: mocks.userSql, songSql: mocks.songSql, songDb: mocks.songDb }));
+vi.mock('../../broker/wip.js', () => ({
+  DEFAULT_WIP_BRANCH: 'main',
+  deleteWipState: mocks.deleteWipState,
+  getWipState: mocks.getWipState,
+}));
 vi.mock('../../databases/songs.js', () => ({ getSongById: mocks.getSongById }));
 vi.mock('../../databases/guard.js', () => ({ readSong: mocks.readSong }));
 vi.mock('../../databases/users.js', () => ({
@@ -193,9 +413,12 @@ import {
   getMemberRole,
   listLanes,
   mergeBranch,
+  removeMember,
   revertAll,
   revertLast,
+  saveLanes,
   switchBranch,
+  upsertMember,
 } from '../../databases/dag.js';
 import { dagEditingRoutes } from '../../editing/dag.js';
 
@@ -208,6 +431,11 @@ beforeEach(() => {
   mem.members.clear();
   mem.blobs.clear();
   mem.ddlStatements = [];
+  mocks.batchCount = 0;
+  mocks.songDb.batch.mockClear();
+  mocks.deleteWipState.mockClear();
+  mocks.getWipState.mockReset();
+  mocks.getWipState.mockResolvedValue(null);
   mocks.getSongById.mockResolvedValue({ id: 'song-1', creator: owner, metadata_cid: null });
   mocks.readSong.mockResolvedValue({ userAddress: owner, song: { id: 'song-1', creator: owner, metadata_cid: null } });
 });
@@ -220,7 +448,7 @@ describe('DAG schemas, pure idempotent DDL, versioning, branching & revert', () 
     await ensureDagSchema();
     expect(mem.ddlStatements.length).toBeGreaterThanOrEqual(10);
     for (const stmt of mem.ddlStatements) {
-      expect(stmt).toMatch(/^CREATE (?:TABLE|INDEX) IF NOT EXISTS/i);
+      expect(stmt).toMatch(/^(?:CREATE (?:TABLE|INDEX) IF NOT EXISTS|ALTER TABLE \w+ ADD COLUMN IF NOT EXISTS)/i);
       expect(stmt).not.toMatch(/^(?:UPDATE|DELETE|INSERT|SELECT)\b/i);
       expect(stmt).not.toMatch(/\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|SELECT\s+)\b/i);
     }
@@ -352,10 +580,104 @@ describe('DAG schemas, pure idempotent DDL, versioning, branching & revert', () 
     }
   });
 
-  it('recognizes paired EVM/SVM wallet as room owner in getMemberRole', async () => {
+  it('recognizes paired EVM/SVM wallet as room owner in getMemberRole and manages collaborator roles', async () => {
     const svm = '8bmvfdgPYHEAyZrHQ7Zc3a6zxX2BWAvufUDcRL9jD7t3';
+    const editor = `0x${'9'.repeat(40)}`;
     expect(await getMemberRole('song-1', owner)).toBe('owner');
     expect(await getMemberRole('song-1', svm)).toBe('owner');
-    expect(await getMemberRole('song-1', `0x${'9'.repeat(40)}`)).toBeNull();
+    expect(await getMemberRole('song-1', editor)).toBeNull();
+
+    await upsertMember({ songId: 'song-1', userAddress: editor, role: 'editor', invitedBy: owner });
+    expect(await getMemberRole('song-1', editor)).toBe('editor');
+
+    await removeMember('song-1', editor);
+    expect(await getMemberRole('song-1', editor)).toBeNull();
+  });
+
+  it('batches saveLanes into one songDb.batch call instead of N+1 round-trips', async () => {
+    const { branch: main } = await ensureMainBranch('song-1', owner, { bpm: 120 });
+    mocks.songDb.batch.mockClear();
+
+    const saved = await saveLanes(
+      'song-1',
+      [
+        { trackId: 'tr-1', name: 'Vocals', kind: 'stem', volume: 0.9, pan: 0 },
+        { trackId: 'tr-2', name: 'Drums', kind: 'drums', volume: 1.0, pan: -0.1 },
+        { trackId: 'tr-3', name: 'Bass', kind: 'stem', volume: 0.8, pan: 0.1 },
+      ],
+      main.id,
+    );
+    expect(saved).toHaveLength(3);
+    expect(mocks.songDb.batch).toHaveBeenCalledTimes(1);
+
+    // Pruning removed lanes also happens inside the single batch call
+    await saveLanes(
+      'song-1',
+      [{ trackId: 'tr-1', name: 'Vocals Updated', kind: 'stem', volume: 0.75, pan: 0 }],
+      main.id,
+    );
+    expect(mocks.songDb.batch).toHaveBeenCalledTimes(2);
+    expect((await listLanes('song-1', main.id)).map((l) => l.track_id)).toEqual(['tr-1']);
+  });
+
+  it('clears branch WIP on snapshot, merge, and revert, and syncs branch WIP on switch', async () => {
+    const app = Fastify();
+    await app.register(dagEditingRoutes, { prefix: '/api/editing' });
+    await app.ready();
+
+    try {
+      const branchesRes = await app.inject({ method: 'GET', url: '/api/editing/dag/song-1/branches' });
+      const mainBranch = branchesRes.json().activeBranch;
+
+      const snapRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/dag/song-1/snapshots',
+        payload: { message: 'Commit WIP', state: { bpm: 124 } },
+      });
+      expect(snapRes.statusCode).toBe(201);
+      expect(mocks.deleteWipState).toHaveBeenCalledWith('song-1', mainBranch.id);
+      expect(mocks.deleteWipState).toHaveBeenCalledWith('song-1', 'main');
+
+      const featRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/dag/song-1/branches',
+        payload: { name: 'feature-mix' },
+      });
+      expect(featRes.statusCode).toBe(201);
+      const featBranch = featRes.json().branch;
+
+      const branchWip = { songId: 'song-1', branchId: featBranch.id, updatedAt: Date.now(), bpm: 132 };
+      mocks.getWipState.mockImplementation(async (_sid: string, bid?: string) =>
+        bid === featBranch.id ? branchWip : null,
+      );
+      const swRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/dag/song-1/branches/switch',
+        payload: { branchId: featBranch.id },
+      });
+      expect(swRes.statusCode).toBe(200);
+      expect(swRes.json().wip).toEqual(branchWip);
+
+      mocks.deleteWipState.mockClear();
+      const mergeRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/dag/song-1/branches/merge',
+        payload: { sourceBranchId: featBranch.id, targetBranchId: mainBranch.id },
+      });
+      expect(mergeRes.statusCode).toBe(201);
+      expect(mocks.deleteWipState).toHaveBeenCalledWith('song-1', mainBranch.id);
+
+      mocks.deleteWipState.mockClear();
+      const revRes = await app.inject({
+        method: 'POST',
+        url: '/api/editing/dag/song-1/revert/last',
+        payload: { branchId: mainBranch.id },
+      });
+      expect(revRes.statusCode).toBe(200);
+      expect(revRes.json().reverted).toBe(true);
+      expect(mocks.deleteWipState).toHaveBeenCalledWith('song-1', mainBranch.id);
+    } finally {
+      await app.close();
+    }
   });
 });
