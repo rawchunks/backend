@@ -11,15 +11,20 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 import torch
-import soundfile as sf
 from loguru import logger
+from acestep.audio_utils import read_audio_array, write_audio_array
 
 _SRC_TENSOR_LOCK = Lock()
 _SRC_TENSOR_CACHE: "OrderedDict[tuple[str, int, int], torch.Tensor]" = OrderedDict()
 _MAX_SRC_TENSOR_CACHE = 8
 
 
-def resolve_audio_source(audio_file: Optional[str], store: Any = None) -> Optional[str]:
+def resolve_audio_source(
+    audio_file: Optional[str],
+    store: Any = None,
+    *,
+    require_audio_mime: bool = True,
+) -> Optional[str]:
     """Resolve remote HTTP(S) URLs or peer/Valkey-cached /v1/audio paths into local /dev/shm files."""
     if not audio_file or not isinstance(audio_file, str):
         return audio_file
@@ -30,7 +35,7 @@ def resolve_audio_source(audio_file: Optional[str], store: Any = None) -> Option
 
     src, parsed = parse_audio_query_path(src)
     if parsed.scheme in ("http", "https"):
-        return str(fetch_cached_url(src))
+        return str(fetch_cached_url(src, require_audio_mime=require_audio_mime))
 
     candidate = Path(src)
     if not candidate.is_file() and store is not None:
@@ -38,27 +43,95 @@ def resolve_audio_source(audio_file: Optional[str], store: Any = None) -> Option
     return str(candidate) if candidate.is_file() else src
 
 
+def _allowed_local_audio_roots() -> tuple[Path, ...]:
+    """Return resolved worker temp directories eligible for zero-download local audio hints."""
+    roots: list[Path] = []
+    for raw in (os.getenv("ACESTEP_TMPDIR", "/tmp/acestep"), "/tmp/acestep", "/dev/shm/acestep"):
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            continue
+        resolved = Path(cleaned).resolve(strict=False)
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _resolve_validated_local_hint(local_hint: Any) -> Optional[Path]:
+    """Validate an optional same-container local file path strictly inside allowed worker temp roots."""
+    if not local_hint or not isinstance(local_hint, str):
+        return None
+    raw = local_hint.strip()
+    if not raw or "\x00" in raw or "://" in raw:
+        return None
+    path_obj = Path(raw)
+    if not path_obj.is_absolute():
+        return None
+    try:
+        candidate = path_obj.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    inside_allowed = False
+    for root in _allowed_local_audio_roots():
+        try:
+            candidate.relative_to(root)
+            inside_allowed = True
+            break
+        except ValueError:
+            continue
+    if not inside_allowed:
+        return None
+    try:
+        if candidate.is_file() and candidate.stat().st_size > 0:
+            return candidate
+    except OSError:
+        return None
+    return None
+
+
 def resolve_job_audio_inputs(req: Any, store: Any = None) -> None:
     """Pre-stage remote or peer-cached audio inputs to /dev/shm before acquiring GPU execution locks."""
-    for attr in ("src_audio_path", "reference_audio_path"):
+    local_src = _resolve_validated_local_hint(getattr(req, "src_audio_local_path", None))
+    if local_src is not None:
+        logger.info("[io_audio] Using validated same-container local src_audio_local_path hit: {}", local_src)
+        setattr(req, "src_audio_path", str(local_src))
+        attrs = ("reference_audio_path",)
+    else:
+        attrs = ("src_audio_path", "reference_audio_path")
+    for attr in attrs:
         val = getattr(req, attr, None)
         if val and isinstance(val, str):
             resolved = resolve_audio_source(val, store=store)
             if resolved:
                 setattr(req, attr, resolved)
+    latent_val = getattr(req, "source_repaint_latents", None)
+    if latent_val and isinstance(latent_val, str) and latent_val.strip():
+        resolved_latent = resolve_audio_source(latent_val, store=store, require_audio_mime=False)
+        if resolved_latent:
+            setattr(req, "source_repaint_latents", resolved_latent)
 
 
 def resolve_latent_source(latent_ref: Optional[str], store: Any = None) -> Optional[torch.Tensor]:
     """Load an optional cached latent tensor (.pt / .safetensors) for source_repaint_latents."""
     if not latent_ref or not isinstance(latent_ref, str):
         return None
-    resolved = resolve_audio_source(latent_ref, store=store)
+    cleaned = latent_ref.strip()
+    if not cleaned:
+        return None
+    local_hint = _resolve_validated_local_hint(cleaned)
+    if local_hint is not None:
+        resolved = str(local_hint)
+    else:
+        resolved = resolve_audio_source(cleaned, store=store, require_audio_mime=False)
     if not resolved or not os.path.isfile(resolved):
         return None
-    if resolved.endswith(".safetensors"):
+    lower = resolved.lower()
+    if lower.endswith(".safetensors"):
         from safetensors.torch import load_file
         tensors = load_file(resolved)
-        return tensors.get("latents") or next(iter(tensors.values()), None)
+        for key in ("latents", "src_latents", "pred_latents"):
+            if key in tensors:
+                return tensors[key]
+        return next(iter(tensors.values()), None)
     loaded = torch.load(resolved, map_location="cpu", weights_only=True)
     if isinstance(loaded, torch.Tensor):
         return loaded
@@ -75,50 +148,13 @@ def write_audio_output(
     sample_rate: int = 48000,
     audio_format: str = "wav",
 ) -> str:
-    """Write normalized stereo audio in wav (PCM_16), wav32 (IEEE float), flac (24-bit), mp3, or opus."""
-    fmt = (audio_format or "wav").strip().lower()
-    target = Path(out_path)
+    """Write normalized stereo audio in wav (PCM_16), wav24, wav32 (IEEE float), or flac (24-bit)."""
     clipped = np.clip(audio_np.astype(np.float32, copy=False), -1.0, 1.0)
-    if fmt == "wav32":
-        dest = target.with_suffix(".wav")
-        sf.write(str(dest), clipped, sample_rate, subtype="FLOAT")
-        return str(dest)
-    if fmt == "flac":
-        dest = target.with_suffix(".flac")
-        sf.write(str(dest), clipped, sample_rate, format="FLAC", subtype="PCM_24")
-        return str(dest)
-    if fmt in ("mp3", "opus"):
-        dest = target.with_suffix(f".{fmt}")
-        try:
-            sf.write(str(dest), clipped, sample_rate, format=fmt.upper())
-            return str(dest)
-        except Exception:
-            import subprocess
-            tmp_wav = target.with_suffix(".enc.wav")
-            sf.write(str(tmp_wav), clipped, sample_rate, subtype="PCM_16")
-            codec = "libmp3lame" if fmt == "mp3" else "libopus"
-            bitrate = "320k" if fmt == "mp3" else "192k"
-            try:
-                subprocess.run(
-                    ["ffmpeg", "-y", "-i", str(tmp_wav), "-codec:a", codec, "-b:a", bitrate, str(dest)],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            finally:
-                tmp_wav.unlink(missing_ok=True)
-            return str(dest)
-    dest = target.with_suffix(".wav")
-    sf.write(str(dest), clipped, sample_rate, subtype="PCM_16")
-    return str(dest)
+    return str(write_audio_array(out_path, clipped, sample_rate=sample_rate, audio_format=audio_format))
 
 
 def _read_audio_file(audio_file: str) -> Tuple[np.ndarray, int]:
-    """Read an audio file, with torchaudio fallback for formats unsupported by soundfile.
-
-    soundfile (libsndfile) supports WAV/FLAC/OGG/MP3 etc. but NOT AAC/M4A/MP4.
-    When soundfile fails, we fall back to torchaudio.load() which uses torchcodec
-    and can handle virtually any format via FFmpeg.
+    """Read an audio file via native RIFF/WAVE decoder or torchaudio for non-WAV containers.
 
     Args:
         audio_file: Path to the audio file.
@@ -128,7 +164,7 @@ def _read_audio_file(audio_file: str) -> Tuple[np.ndarray, int]:
         sample_rate).
 
     Raises:
-        RuntimeError: If both soundfile and torchaudio fail to read the file.
+        RuntimeError: If audio decoding fails.
     """
     if isinstance(audio_file, str) and (
         audio_file.startswith(("http://", "https://", "/v1/audio", "/audio"))
@@ -139,33 +175,10 @@ def _read_audio_file(audio_file: str) -> Tuple[np.ndarray, int]:
         except Exception as resolve_exc:
             logger.warning("[_read_audio_file] Could not pre-resolve '{}': {}", audio_file, resolve_exc)
 
-    # Fast path: try soundfile directly (no torchcodec/FFmpeg overhead)
-    sf_err = None
     try:
-        audio_np, sr = sf.read(audio_file, dtype="float32")
-        return audio_np, sr
-    except Exception as exc:
-        sf_err = exc
-        logger.debug(
-            "[_read_audio_file] soundfile cannot read '{}': {}. Trying torchaudio fallback.",
-            audio_file, sf_err,
-        )
-
-    # Slow path: torchaudio (uses torchcodec -> FFmpeg under the hood)
-    try:
-        import torchaudio
-
-        waveform, sr = torchaudio.load(audio_file)
-        # torchaudio returns [channels, samples], convert to numpy [samples, channels]
-        audio_np = waveform.numpy().T  # -> [samples, channels]
-        if audio_np.shape[1] == 1:
-            audio_np = audio_np.squeeze(1)  # -> [samples] for mono
-        return audio_np.astype(np.float32), sr
-    except Exception as ta_err:
-        raise RuntimeError(
-            f"Cannot read '{audio_file}': soundfile ({sf_err}) "
-            f"and torchaudio ({ta_err}) both failed."
-        ) from ta_err
+        return read_audio_array(audio_file, always_2d=False)
+    except Exception as read_err:
+        raise RuntimeError(f"Cannot read '{audio_file}': {read_err}") from read_err
 
 
 class IoAudioMixin:
