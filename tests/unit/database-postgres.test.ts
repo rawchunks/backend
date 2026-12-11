@@ -1,4 +1,31 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+const valkeyStore = vi.hoisted(() => new Map<string, string>());
+vi.mock('../../broker/valkey.js', () => ({
+  valkey: {
+    get: async (k: string) => valkeyStore.get(k) ?? null,
+    set: async (k: string, v: string) => { valkeyStore.set(k, v); return 'OK'; },
+    del: async (...keys: string[]) => keys.reduce((n, k) => n + (valkeyStore.delete(k) ? 1 : 0), 0),
+  },
+  valkeyCache: {
+    get: async (k: string) => valkeyStore.get(k) ?? null,
+    mget: async (...keys: string[]) => keys.map((k) => valkeyStore.get(k) ?? null),
+    set: async (k: string, v: string) => { valkeyStore.set(k, v); return 'OK'; },
+    del: async (...keys: string[]) => keys.reduce((n, k) => n + (valkeyStore.delete(k) ? 1 : 0), 0),
+  },
+  valkeyWips: {
+    get: async (k: string) => valkeyStore.get(k) ?? null,
+    mget: async (...keys: string[]) => keys.map((k) => valkeyStore.get(k) ?? null),
+    set: async (k: string, v: string) => { valkeyStore.set(k, v); return 'OK'; },
+    del: async (...keys: string[]) => keys.reduce((n, k) => n + (valkeyStore.delete(k) ? 1 : 0), 0),
+    expire: async () => 1,
+  },
+  valkeyWipsReader: {
+    get: async (k: string) => valkeyStore.get(k) ?? null,
+    mget: async (...keys: string[]) => keys.map((k) => valkeyStore.get(k) ?? null),
+  },
+  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
+  publishCacheInvalidation: vi.fn(async () => {}),
+}));
 vi.mock('../../databases/client.js', async () => {
   const { drizzle } = await import('drizzle-orm/neon-http');
   const pg = await import('../support/database-postgres.js');
@@ -8,14 +35,17 @@ import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializeP
 import { runMigrations } from '../../databases/migrate.js';
 import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, searchUsers, updateProfile } from '../../databases/users.js';
 import { STARTER_SONG_ID } from '../../databases/starter.js';
-import { createSong, deleteSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { createSong, deleteSong, finalizeSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
 import { listAllSongs } from '../../databases/market.js';
-import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
-import { activateTake, createTake, deleteTake, listTakesBySong, listTakesByStem } from '../../databases/takes.js';
-import { createCommit, listCommitsBySong } from '../../databases/commits.js';
+import { createStem, createStemsBatch, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
+import { activateTake, createTake, deleteTake, getNextTakeNumber, listTakesByIds, listTakesBySong, listTakesByStem, listTakesForDispatch } from '../../databases/takes.js';
+import { createCommit, getCommitById, getLatestCommitId, listCommitsBySong } from '../../databases/commits.js';
+import { addSongToAlbum, createAlbum, getAlbumIdsBySongIds, removeSongFromAlbum } from '../../databases/albums.js';
+import { ensureMainBranch, listBranches, listLanes, saveLanes } from '../../databases/dag.js';
+import { l1Del, l1Get, l1Set } from '../../databases/cache.js';
 import { createVoice, getVoiceById, listVoicesByCreator, updateVoice } from '../../databases/voices.js';
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
-beforeEach(clearPostgres);
+beforeEach(async () => { valkeyStore.clear(); await clearPostgres(); });
 afterAll(closePostgres);
 
 describe('production DDL and queries on disposable PostgreSQL engines', () => {
@@ -24,7 +54,35 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     const userTables = (await postgres.user.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     const songTables = (await postgres.song.query<{ table_name: string }>("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")).rows.map((row) => row.table_name);
     expect(userTables.sort()).toEqual(['blog_posts', 'follows', 'wallet_pairs']);
-    expect(songTables.sort()).toEqual(['album_songs', 'albums', 'blobs', 'branches', 'checks', 'comments', 'commits', 'genre_covers', 'lanes', 'likes', 'members', 'playlists', 'schema_migrations', 'snapshots', 'song_earnings', 'songs', 'stems', 'takes', 'voice_adapters', 'voices']);
+    expect(songTables.sort()).toEqual([
+      'album_songs',
+      'albums',
+      'artists',
+      'attestations',
+      'blobs',
+      'branches',
+      'checks',
+      'cohort',
+      'comments',
+      'commits',
+      'genre_covers',
+      'lanes',
+      'likes',
+      'members',
+      'playlists',
+      'revocations',
+      'scans',
+      'schema_migrations',
+      'snapshots',
+      'song_earnings',
+      'songs',
+      'stems',
+      'takes',
+      'verifications',
+      'voice_adapters',
+      'voiceprints',
+      'voices',
+    ]);
   });
   it('repairs stale active flags by matching the persisted lane URL without changing any audio', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake({ ...f.take, url: f.stem.url });
@@ -172,9 +230,11 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     expect(await getUserConsent(replacement)).toBeNull();
     expect(await getUserConsent(f.svm)).toBeNull();
   });
-  it('links a supplied counterpart when a profile exists without Solana', async () => {
+  it('links a verified counterpart when a profile exists without Solana and refuses unverified linking', async () => {
     await updateProfile({ address: f.evm, nickname: 'Existing profile' });
-    await putUserConsent({ address: f.evm, svmAddress: f.svm, signature: 'isolated-fixture', message: 'Isolated signed policy' });
+    await putUserConsent({ address: f.evm, svmAddress: f.svm, signature: 'isolated-fixture', message: 'Unverified consent' });
+    expect((await getWalletPair(f.evm))?.svmAddress).toBe('');
+    await putUserConsent({ address: f.evm, svmAddress: f.svm, counterpartVerified: true, signature: 'isolated-fixture', message: 'Isolated signed policy' });
     expect(await getUserConsent(f.svm)).toMatchObject({ evmAddress: f.evm, svmAddress: f.svm });
     expect((await getWalletPair(f.evm))?.nickname).toBe('Existing profile');
   });
@@ -224,6 +284,7 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     expect(seededSong.id).not.toBe(STARTER_SONG_ID);
     expect(seededSong.title).toBe('Playground');
     expect(seededSong.creator).toBe(f.evm);
+    expect(seededSong.origin).toBe('starter');
     expect(seededSong.public).toBe(false);
 
     const project = await getFullSongProject(seededSong.id);
@@ -272,5 +333,269 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     const limited = await searchUsers('mal', 2);
     expect(limited).toHaveLength(2);
     expect(await searchUsers('   ', 5)).toEqual([]);
+  });
+
+  it('batches saveLanes upserts and prunes removed track lanes atomically on real PostgreSQL', async () => {
+    await createSong(f.song);
+    const { branch: main } = await ensureMainBranch(f.song.id, f.evm, { bpm: 120 });
+
+    const first = await saveLanes(
+      f.song.id,
+      [
+        { trackId: 'tr-master', name: 'Master', kind: 'audio', position: 0, volume: 1, pan: 0 },
+        { trackId: 'tr-vocals', name: 'Vocals', kind: 'stem', position: 1, volume: 0.9, pan: -0.2 },
+        { trackId: 'tr-drums', name: 'Drums', kind: 'drums', position: 2, volume: 0.85, pan: 0.1 },
+      ],
+      main.id,
+    );
+    expect(first).toHaveLength(3);
+    expect((await listLanes(f.song.id, main.id)).map((l) => l.track_id)).toEqual([
+      'tr-master',
+      'tr-vocals',
+      'tr-drums',
+    ]);
+
+    const second = await saveLanes(
+      f.song.id,
+      [
+        { trackId: 'tr-master', name: 'Master Remix', kind: 'audio', position: 0, volume: 0.95, pan: 0 },
+        { trackId: 'tr-synth', name: 'Synth', kind: 'synth', position: 1, volume: 0.7, pan: 0.3 },
+      ],
+      main.id,
+    );
+    expect(second).toHaveLength(2);
+    const remaining = await listLanes(f.song.id, main.id);
+    expect(remaining.map((l) => ({ trackId: l.track_id, name: l.name }))).toEqual([
+      { trackId: 'tr-master', name: 'Master Remix' },
+      { trackId: 'tr-synth', name: 'Synth' },
+    ]);
+
+    const cleared = await saveLanes(f.song.id, [], main.id);
+    expect(cleared).toEqual([]);
+    expect(await listLanes(f.song.id, main.id)).toEqual([]);
+  });
+
+  it('caches songs:id, commits, album memberships, and DAG reads in L1 and invalidates on writes; skips l1Set when ttlMs <= 0', async () => {
+    const prevFlag = process.env.TEST_CACHE_ENABLED;
+    process.env.TEST_CACHE_ENABLED = 'true';
+    try {
+      l1Set('zero-ttl-key', { bad: true }, 0);
+      l1Set('neg-ttl-key', { bad: true }, -100);
+      expect(l1Get('zero-ttl-key')).toBeUndefined();
+      expect(l1Get('neg-ttl-key')).toBeUndefined();
+
+      await createSong(f.song);
+      await createStem(f.stem);
+      await createTake(f.take);
+
+      // Warm getSongById L1 cache and verify direct DB mutation is hidden until invalidation
+      const initialSong = await getSongById(f.song.id);
+      expect(initialSong?.title).toBe(f.song.title);
+      l1Set(`lyrics:public:${f.song.id}`, { alignment: null, status: 'cached' }, 60_000);
+      l1Set(`lyrics:editor:${f.song.id}`, { lyrics: 'old', vocalLanguage: 'en', alignment: null, status: 'cached' }, 60_000);
+      l1Set(`snippet:card:${f.song.id}`, { url: 'old' }, 60_000);
+
+      await postgres.song.query('UPDATE songs SET title = $1 WHERE id = $2', ['Bypassed', f.song.id]);
+      expect((await getSongById(f.song.id))?.title).toBe(f.song.title);
+
+      // updateSong invalidates songs:id, snippet:card, lyrics:public, lyrics:editor
+      await updateSong(f.song.id, { title: 'Fresh Title' });
+      expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
+      expect((await getSongById(f.song.id))?.title).toBe('Fresh Title');
+
+      // listCommitsBySong caches and invalidates on createCommit & createStemsBatch
+      expect(await listCommitsBySong(f.song.id)).toEqual([]);
+      expect(l1Get(`commits:song:${f.song.id}`)).toEqual([]);
+      await createCommit({
+        id: 'commit-cache-1',
+        song_id: f.song.id,
+        user_address: f.evm,
+        message: 'Initial commit',
+        timeline_snapshot: { ok: true },
+      });
+      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
+      expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
+
+      // createStemsBatch invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, commits:song
+      await getSongById(f.song.id);
+      l1Set(`lyrics:public:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`lyrics:editor:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`snippet:card:${f.song.id}`, { url: 'old' }, 60_000);
+      await createStemsBatch(
+        f.song.id,
+        [{ ...f.stem, id: 'stem-vox', name: 'vocals', url: 'https://fixture.invalid/vox.wav' }],
+        [],
+        {
+          id: 'commit-stems-1',
+          song_id: f.song.id,
+          user_address: f.evm,
+          message: 'Split stems',
+          timeline_snapshot: {},
+        },
+      );
+      expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
+
+      // activateTake (merge) invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, commits:song
+      await getSongById(f.song.id);
+      l1Set(`lyrics:public:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`lyrics:editor:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`snippet:card:${f.song.id}`, { url: 'old' }, 60_000);
+      await activateTake(f.song.id, f.stem.id, f.take.id, {
+        master: true,
+        url: 'https://fixture.invalid/merged.wav',
+        duration: 42,
+        commit: {
+          id: 'commit-merge-1',
+          song_id: f.song.id,
+          user_address: f.evm,
+          message: 'Merge take',
+          timeline_snapshot: {},
+        },
+      });
+      expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
+
+      // finalizeSong invalidates songs:id, snippet:card, lyrics:public, lyrics:editor
+      await getSongById(f.song.id);
+      l1Set(`lyrics:public:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`lyrics:editor:${f.song.id}`, { status: 'cached' }, 60_000);
+      l1Set(`snippet:card:${f.song.id}`, { url: 'old' }, 60_000);
+      await finalizeSong(
+        f.song.id,
+        [{ ...f.song, url: 'https://fixture.invalid/final.wav', duration: 60 }],
+        { ...f.stem, id: 'stem-final', name: 'Master', url: 'https://fixture.invalid/final.wav' },
+        [{ ...f.take, id: 'take-final', stem_id: 'stem-final', url: 'https://fixture.invalid/final.wav', is_active: true }],
+      );
+      expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
+
+      // getAlbumIdsBySongIds caches per song and invalidates on membership changes
+      const album = await createAlbum({ id: 'alb-cache-1', title: 'Cache Album', creator: f.evm, public: true });
+      const beforeAdd = await getAlbumIdsBySongIds([f.song.id]);
+      expect(beforeAdd.get(f.song.id)).toBeUndefined();
+      expect(l1Get(`albums:song:${f.song.id}:pub`)).toEqual([]);
+      await addSongToAlbum(album.id, f.song.id);
+      expect(l1Get(`albums:song:${f.song.id}:pub`)).toBeUndefined();
+      expect((await getAlbumIdsBySongIds([f.song.id])).get(f.song.id)).toEqual([album.id]);
+      await removeSongFromAlbum(album.id, f.song.id);
+      expect((await getAlbumIdsBySongIds([f.song.id])).get(f.song.id)).toBeUndefined();
+
+      // listBranches caches under dag:branches:${songId}
+      await ensureMainBranch(f.song.id, f.evm, {});
+      expect(await listBranches(f.song.id)).toHaveLength(1);
+      expect(l1Get(`dag:branches:${f.song.id}`)).toHaveLength(1);
+    } finally {
+      l1Del(
+        `songs:id:${f.song.id}`,
+        `stems:song:${f.song.id}`,
+        `takes:song:${f.song.id}`,
+        `commits:song:${f.song.id}`,
+        `albums:song:${f.song.id}:pub`,
+        `albums:song:${f.song.id}:all`,
+        `dag:branches:${f.song.id}`,
+        `lyrics:public:${f.song.id}`,
+        `lyrics:editor:${f.song.id}`,
+        `snippet:card:${f.song.id}`,
+      );
+      if (prevFlag === undefined) delete process.env.TEST_CACHE_ENABLED;
+      else process.env.TEST_CACHE_ENABLED = prevFlag;
+    }
+  });
+
+  it('computes getNextTakeNumber, listTakesByIds, getLatestCommitId, and getCommitById accurately on real PostgreSQL', async () => {
+    await createSong(f.song);
+    await createStem(f.stem);
+    expect(await getNextTakeNumber(f.song.id)).toBe(1);
+    expect(await getLatestCommitId(f.song.id)).toBeNull();
+    expect(await listTakesByIds(f.song.id, ['missing-take'])).toEqual([]);
+
+    await createTake({ ...f.take, id: 'take-n1', take_number: 1, is_active: true });
+    await createTake({ ...f.take, id: 'take-n7', take_number: 7, is_active: false });
+    expect(await getNextTakeNumber(f.song.id)).toBe(8);
+    expect((await listTakesByIds(f.song.id, ['take-n7', 'missing'])).map((t) => t.id)).toEqual(['take-n7']);
+
+    await createCommit({
+      id: 'commit-early',
+      song_id: f.song.id,
+      user_address: f.evm,
+      message: 'First',
+      timeline_snapshot: { n: 1 },
+      created_at: new Date('2026-12-08T10:00:00.000Z'),
+    });
+    await createCommit({
+      id: 'commit-latest',
+      song_id: f.song.id,
+      user_address: f.evm,
+      message: 'Latest',
+      timeline_snapshot: { n: 2 },
+      created_at: new Date('2026-12-08T11:00:00.000Z'),
+    });
+    expect(await getLatestCommitId(f.song.id)).toBe('commit-latest');
+    expect((await getCommitById('commit-early'))?.message).toBe('First');
+    expect(await getCommitById('commit-missing')).toBeNull();
+  });
+
+  it('listTakesForDispatch keeps bulky prompt/lyrics/provenance only for active, text2music, lyric, extraIds, and sourceUrl takes while preserving all URLs', async () => {
+    await createSong(f.song);
+    await createStem(f.stem);
+    const prov = (label: string) => ({
+      taskId: `task-${label}`,
+      sourceUrl: 'https://fixture.invalid/src.wav',
+      sourceTakeId: null,
+      sourceDuration: 60,
+      target: 'master' as const,
+      targetStemId: f.stem.id,
+      region: null,
+      outputDuration: 60,
+      parameters: { label },
+    });
+
+    await createTake({ ...f.take, id: 'take-root', take_number: 1, task: 'text2music', is_active: false, prompt: 'root style', lyrics: '[Instrumental]', url: 'https://fixture.invalid/root.wav', provenance: prov('root') });
+    await createTake({ ...f.take, id: 'take-active', take_number: 2, task: 'edit', is_active: true, prompt: 'active style', lyrics: '[Instrumental]', url: 'https://fixture.invalid/active.wav', provenance: prov('active') });
+    await createTake({ ...f.take, id: 'take-lyrics', take_number: 3, task: 'edit', is_active: false, prompt: 'lyrics style', lyrics: '[Verse]\nHello world', url: 'https://fixture.invalid/lyrics.wav', provenance: prov('lyrics') });
+    await createTake({ ...f.take, id: 'take-extra', take_number: 4, task: 'edit', is_active: false, prompt: 'extra style', lyrics: '', url: 'https://fixture.invalid/extra.wav', provenance: prov('extra') });
+    await createTake({ ...f.take, id: 'take-url', take_number: 5, task: 'edit', is_active: false, prompt: 'url style', lyrics: '[Instrumental]', url: 'https://fixture.invalid/url-match.wav', provenance: prov('url') });
+    await createTake({ ...f.take, id: 'take-bulky-inactive', take_number: 6, task: 'edit', is_active: false, prompt: 'bulky dropped prompt', lyrics: '[Instrumental]', url: 'https://fixture.invalid/bulky.wav', provenance: prov('bulky') });
+
+    const rows = await listTakesForDispatch(f.song.id, ['take-extra'], 'https://fixture.invalid/url-match.wav');
+    expect(rows).toHaveLength(6);
+    const byId = new Map(rows.map((r) => [r.id, r]));
+
+    // Every take retains its URL & metadata
+    expect(byId.get('take-bulky-inactive')?.url).toBe('https://fixture.invalid/bulky.wav');
+    expect(byId.get('take-bulky-inactive')?.prompt).toBeNull();
+    expect(byId.get('take-bulky-inactive')?.lyrics).toBeNull();
+    expect(byId.get('take-bulky-inactive')?.provenance).toBeNull();
+
+    // Preserved takes keep full prompt, lyrics, and parsed JSONB provenance object
+    for (const [id, label] of [
+      ['take-root', 'root'],
+      ['take-active', 'active'],
+      ['take-lyrics', 'lyrics'],
+      ['take-extra', 'extra'],
+      ['take-url', 'url'],
+    ] as const) {
+      const row = byId.get(id);
+      expect(row?.prompt).toBe(`${label} style`);
+      expect(row?.provenance).toMatchObject({ taskId: `task-${label}`, parameters: { label } });
+    }
+    expect(byId.get('take-lyrics')?.lyrics).toBe('[Verse]\nHello world');
+
+    // listTakesBySong remains completely untouched and returns full columns for every row
+    const fullRows = await listTakesBySong(f.song.id);
+    expect(fullRows.find((r) => r.id === 'take-bulky-inactive')?.prompt).toBe('bulky dropped prompt');
+    expect(fullRows.find((r) => r.id === 'take-bulky-inactive')?.provenance).toMatchObject({ taskId: 'task-bulky' });
   });
 });
