@@ -85,7 +85,7 @@ describe('analysis anti-aliased compaction and cache-only rhythm lookup', () => 
 
     const hit = await peekCachedRhythm('https://pub.r2.dev/songs/track.wav');
     expect(hit).toEqual(fixture);
-    expect(cacheMock.cacheGet).toHaveBeenCalledWith('analysis:rhythm:url:https://pub.r2.dev/songs/track.wav', expect.any(Number));
+    expect(cacheMock.cacheGet).toHaveBeenCalledWith('analysis:rhythm:url:https://pub.r2.dev/songs/track.wav|bpm=auto|m=4', expect.any(Number));
     expect(cacheMock.cached).not.toHaveBeenCalled();
 
     cacheMock.cacheGet.mockResolvedValueOnce(undefined);
