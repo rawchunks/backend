@@ -378,7 +378,7 @@ def preprocess_audio_files(
             if progress_callback:
                 progress_callback(i + 1, len(intermediates), f"[Pass 2] {stem}")
             try:
-                payload = torch.load(str(tmp_pt), map_location="cpu", weights_only=False)
+                payload = torch.load(str(tmp_pt), map_location="cpu", weights_only=True)
                 enc_h, enc_m = run_condition_encoder(
                     enc_model,
                     payload["text_hidden_states"],
@@ -419,6 +419,11 @@ def preprocess_audio_files(
                 except OSError:
                     pass
     finally:
+        for rem_pt in intermediates:
+            try:
+                rem_pt.unlink(missing_ok=True)
+            except OSError:
+                pass
         unload_models(enc_model)
         del enc_model, silence_latent_pass2, silence_latent_cpu
 

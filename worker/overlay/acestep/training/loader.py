@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -131,10 +132,33 @@ def load_encoder_for_preprocessing(
     return model
 
 
-def load_vae(checkpoint_dir: str | Path, device: str = "cpu", precision: str = "bf16") -> Any:
+def resolve_vae_checkpoint_path(
+    checkpoint_dir: str | Path,
+    vae_checkpoint: Optional[str] = None,
+) -> Path:
+    """Resolve VAE checkpoint directory honoring explicit override or ACESTEP_VAE_CHECKPOINT (e.g. scragvae)."""
+    raw = (
+        vae_checkpoint
+        if vae_checkpoint is not None
+        else (os.getenv("ACESTEP_VAE_CHECKPOINT") or "")
+    ).strip()
+    if not raw or raw.lower() == "official":
+        return Path(checkpoint_dir) / "vae"
+    candidate = Path(raw)
+    if candidate.is_absolute():
+        return candidate
+    return Path(checkpoint_dir) / raw
+
+
+def load_vae(
+    checkpoint_dir: str | Path,
+    device: str = "cpu",
+    precision: str = "bf16",
+    vae_checkpoint: Optional[str] = None,
+) -> Any:
     from diffusers.models import AutoencoderOobleck
 
-    vae_path = Path(checkpoint_dir) / "vae"
+    vae_path = resolve_vae_checkpoint_path(checkpoint_dir, vae_checkpoint=vae_checkpoint)
     if not vae_path.is_dir():
         raise FileNotFoundError(f"VAE directory not found: {vae_path}")
     vae = AutoencoderOobleck.from_pretrained(str(vae_path))

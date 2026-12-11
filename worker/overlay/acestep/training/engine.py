@@ -1,4 +1,4 @@
-"""Self-contained flow-matching PEFT LoRA / LoKR adapter trainer with exact remainder gradient scaling."""
+"""Self-contained flow-matching PEFT LoRA adapter trainer with exact remainder gradient scaling."""
 
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import Any, Dict, Generator, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from acestep.training.data_module import PreprocessedDataModule
-from acestep.training.lokr_utils import check_lycoris_available, inject_lokr_into_dit
 from acestep.training.lora_injection import inject_lora_into_dit
 from acestep.training.lora_utils import check_peft_available
 
@@ -31,21 +30,6 @@ class AdapterLoRAConfig:
     dropout: float = 0.08
     target_modules: List[str] = field(default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"])
     bias: str = "none"
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass
-class AdapterLoKRConfig:
-    linear_dim: int = 32
-    linear_alpha: int = 32
-    factor: int = -1
-    decompose_both: bool = False
-    use_tucker: bool = False
-    use_scalar: bool = False
-    weight_decompose: bool = True
-    target_modules: List[str] = field(default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj"])
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -98,7 +82,7 @@ class TrainingUpdate:
     checkpoint_path: str = ""
 
 
-AdapterConfig = Union[AdapterLoRAConfig, AdapterLoKRConfig]
+AdapterConfig = AdapterLoRAConfig
 
 
 def sample_timesteps(
@@ -178,7 +162,7 @@ def _offload_non_decoder(model: nn.Module) -> None:
 
 
 class FlowMatchingAdapterModule(nn.Module):
-    """Per-step flow-matching LoRA/LoKR training step with continuous timesteps & CFG dropout."""
+    """Per-step flow-matching LoRA training step with continuous timesteps & CFG dropout."""
 
     def __init__(
         self,
@@ -195,7 +179,6 @@ class FlowMatchingAdapterModule(nn.Module):
         self.training_config = training_config
         self.adapter_config = adapter_config
         self.adapter_type = training_config.adapter_type
-        self.lycoris_net: Any = None
         self.last_training_loss: float = 0.0
 
         self._cfg_ratio = float(training_config.cfg_ratio)
@@ -208,16 +191,12 @@ class FlowMatchingAdapterModule(nn.Module):
         null_emb = getattr(model, "null_condition_emb", None)
         self._null_cond_emb = null_emb.detach().to(device=device, dtype=dtype) if torch.is_tensor(null_emb) else None
 
-        if self.adapter_type == "lokr":
-            if not check_lycoris_available():
-                raise RuntimeError("LyCORIS is required for LoKR training")
-            self.model, self.lycoris_net, self.adapter_info = inject_lokr_into_dit(model, adapter_config)
-            self.model = self.model.to(device)
-        else:
-            if not check_peft_available():
-                raise RuntimeError("PEFT is required for LoRA training")
-            self.model, self.adapter_info = inject_lora_into_dit(model, adapter_config)
-            self.model = self.model.to(device)
+        if self.adapter_type != "lora":
+            raise ValueError("Only PEFT LoRA training is supported")
+        if not check_peft_available():
+            raise RuntimeError("PEFT is required for LoRA training")
+        self.model, self.adapter_info = inject_lora_into_dit(model, adapter_config)
+        self.model = self.model.to(device)
 
         _offload_non_decoder(self.model)
         self.force_input_grads = False
@@ -368,7 +347,7 @@ def _build_cosine_warmup_scheduler(
 
 
 class AdapterTrainer:
-    """Flow-matching PEFT LoRA / LoKR trainer with exact remainder gradient scaling."""
+    """Flow-matching PEFT LoRA trainer with exact remainder gradient scaling."""
 
     def __init__(
         self,
@@ -387,22 +366,17 @@ class AdapterTrainer:
         output_dir.mkdir(parents=True, exist_ok=True)
         assert self.module is not None
         from safetensors.torch import load_file, save_file
-        if self.adapter_type == "lokr":
-            weights = {
-                k: (v.detach().to(torch.bfloat16).cpu().contiguous() if v.is_floating_point() and v.dtype == torch.float32 else v.detach().cpu().contiguous())
-                for k, v in self.module.lycoris_net.state_dict().items()
+        if self.adapter_type != "lora":
+            raise ValueError("Only PEFT LoRA training is supported")
+        self.module.model.decoder.save_pretrained(str(output_dir), safe_serialization=True)
+        sf_path = output_dir / "adapter_model.safetensors"
+        if sf_path.is_file():
+            raw = load_file(str(sf_path), device="cpu")
+            casted = {
+                k: (v.to(torch.bfloat16).contiguous() if v.is_floating_point() and v.dtype == torch.float32 else v.contiguous())
+                for k, v in raw.items()
             }
-            save_file(weights, str(output_dir / "lokr_weights.safetensors"))
-        else:
-            self.module.model.decoder.save_pretrained(str(output_dir), safe_serialization=True)
-            sf_path = output_dir / "adapter_model.safetensors"
-            if sf_path.is_file():
-                raw = load_file(str(sf_path), device="cpu")
-                casted = {
-                    k: (v.to(torch.bfloat16).contiguous() if v.is_floating_point() and v.dtype == torch.float32 else v.contiguous())
-                    for k, v in raw.items()
-                }
-                save_file(casted, str(sf_path))
+            save_file(casted, str(sf_path))
 
     def train(
         self,
