@@ -32,8 +32,8 @@ def _require_initialized_handler(app,model=None):
     return handler
 
 def register_lora_routes(app,verify_api_key,wrap_response):
-    async def control(fn):
-        try:return await run_gpu(app.state,fn)
+    async def control(fn,*,shared=False):
+        try:return await run_gpu(app.state,fn,shared=shared)
         except HTTPException:raise
         except Exception as exc:raise HTTPException(500,str(exc)) from exc
     @app.post('/v1/lora/load')
@@ -98,4 +98,4 @@ def register_lora_routes(app,verify_api_key,wrap_response):
                 'adapter_type':getattr(handler,'_adapter_type',None),'scales':status.get('scales',{}),
                 'active_adapter':status.get('active_adapter'),'adapters':status.get('adapters',[]),
                 'synthetic_default_mode':bool(status.get('synthetic_default_mode',False))}
-        return wrap_response(await control(status_payload))
+        return wrap_response(await control(status_payload,shared=True))

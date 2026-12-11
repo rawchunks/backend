@@ -15,7 +15,7 @@ import json
 import math
 import os
 from pathlib import Path
-from threading import RLock
+from threading import RLock, get_ident
 import types
 from typing import Any, Optional
 
@@ -118,6 +118,9 @@ class StaticLoRASlot:
         self._strength: float = 1.0
         self._base_scale: float = 1.0
         self._cross_mult: float = 1.0
+        self._tainted: bool = False
+        self._tainted_reason: str = ""
+        self._diffusion_owner: Optional[int] = None
 
         layers = getattr(decoder, "layers", None)
         if not layers:
@@ -163,6 +166,16 @@ class StaticLoRASlot:
     @property
     def strength(self) -> float:
         return self._strength
+
+    @property
+    def tainted(self) -> bool:
+        return self._tainted
+
+    def mark_tainted(self, reason: str = "") -> None:
+        """Mark slot tainted without blocking on ``diffusion_lock`` (safe after child-thread timeout)."""
+        self._tainted = True
+        if reason:
+            self._tainted_reason = reason
 
     def _set_active(self, active: bool) -> None:
         flag = bool(active)
@@ -244,6 +257,10 @@ class StaticLoRASlot:
         adapter_model: Optional[str] = None,
     ) -> str:
         """Load or LRU-hit an adapter into the static GPU buffers and enable Graph 2."""
+        if self._tainted:
+            raise RuntimeError(
+                f"StaticLoRASlot is tainted ({self._tainted_reason or 'timed-out diffusion'}); container recycling"
+            )
         with self.lock:
             cache_key = os.path.realpath(adapter_dir)
             entry = self._lru.get(cache_key)
@@ -293,11 +310,36 @@ class StaticLoRASlot:
             with self.diffusion_lock:
                 self._apply_effective_scale(strength)
 
-    def deactivate(self) -> None:
-        """Instantly switch back to pure Graph 1 (``self.base(x)``) with zero buffer copy."""
+    def deactivate(self, *, timeout: float = 2.0) -> bool:
+        """Instantly switch back to pure Graph 1 (``self.base(x)``) without deadlocking on a wedged thread.
+
+        Returns ``True`` when deactivated cleanly, or ``False`` if the slot is tainted
+        because a timed-out child diffusion thread still owns ``diffusion_lock``.
+        """
+        if self._tainted:
+            return False
         with self.lock:
-            with self.diffusion_lock:
+            if self._tainted:
+                return False
+            me = get_ident()
+            owner = self._diffusion_owner
+            if owner is not None and owner != me:
+                if not self.diffusion_lock.acquire(timeout=max(0.0, float(timeout))):
+                    self.mark_tainted("diffusion_lock still held by another thread during deactivate")
+                    return False
+                try:
+                    self._set_active(False)
+                    return True
+                finally:
+                    self.diffusion_lock.release()
+            if not self.diffusion_lock.acquire(timeout=max(0.0, float(timeout))):
+                self.mark_tainted("diffusion_lock timeout during deactivate")
+                return False
+            try:
                 self._set_active(False)
+                return True
+            finally:
+                self.diffusion_lock.release()
 
     def unload(self) -> None:
         with self.lock:
