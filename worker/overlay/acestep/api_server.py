@@ -258,13 +258,25 @@ def create_app() -> FastAPI:
                     and not getattr(params, "use_cot_language", False)
                 ):
                     params.use_cot_metas = False
-                return generate_music(
-                    dit_handler=dit_handler,
-                    llm_handler=llm_handler,
-                    params=params,
-                    config=config,
-                    **kwargs,
+                from acestep.api.http.cancel import check_active_job_cancelled
+                from acestep.api.http.watermark import watermark_context
+                from acestep.core.generation.handler.generate_music import generation_extras_context
+                wm_ctx = (
+                    watermark_context(None, enabled=False)
+                    if getattr(req, "skip_watermark", False)
+                    else watermark_context(getattr(req, "watermark_code", None))
                 )
+                with wm_ctx, generation_extras_context(getattr(params, "extras", None)):
+                    res = generate_music(
+                        dit_handler=dit_handler,
+                        llm_handler=llm_handler,
+                        params=params,
+                        config=config,
+                        **kwargs,
+                    )
+                if not getattr(res, "success", True):
+                    check_active_job_cancelled()
+                return res
 
             def _build_blocking_result(
                 selected_handler: AceStepHandler,
@@ -340,18 +352,23 @@ def create_app() -> FastAPI:
             from pathlib import Path
             if not isinstance(getattr(app.state, "checkpoint_fingerprints", None), dict):
                 app.state.checkpoint_fingerprints = {}
-            for model in (app.state._config_path, app.state._config_path2, app.state._config_path3):
-                if model and model not in app.state.checkpoint_fingerprints:
-                    app.state.checkpoint_fingerprints[model] = await asyncio.to_thread(
-                        checkpoint_fingerprint, Path(app.state._checkpoint_dir) / model)
-            if os.getenv("ACESTEP_TRAINING_URL", "").strip() and all(
-                (Path(app.state._checkpoint_dir) / m / "config.json").is_file() for m in TRAINING_MODELS
-            ):
-                app.state.training_checkpoints = await asyncio.to_thread(
-                    load_training_checkpoints, Path(app.state._checkpoint_dir), app.state.checkpoint_fingerprints
-                )
-                app.state.training_store = _JobStore(client=store.client, namespace="training")
-                app.state.training_queue = DurableQueue(app.state.training_store, maxsize=QUEUE_MAXSIZE)
+            ckpt_dir = getattr(app.state, "_checkpoint_dir", None)
+            if ckpt_dir:
+                ckpt_root = Path(ckpt_dir)
+                for model in (app.state._config_path, app.state._config_path2, app.state._config_path3):
+                    if model and model not in app.state.checkpoint_fingerprints:
+                        model_dir = ckpt_root / model
+                        if model_dir.is_dir():
+                            app.state.checkpoint_fingerprints[model] = await asyncio.to_thread(
+                                checkpoint_fingerprint, model_dir)
+                if os.getenv("ACESTEP_TRAINING_URL", "").strip() and all(
+                    (ckpt_root / m / "config.json").is_file() for m in TRAINING_MODELS
+                ):
+                    app.state.training_checkpoints = await asyncio.to_thread(
+                        load_training_checkpoints, ckpt_root, app.state.checkpoint_fingerprints
+                    )
+                    app.state.training_store = _JobStore(client=store.client, namespace="training")
+                    app.state.training_queue = DurableQueue(app.state.training_store, maxsize=QUEUE_MAXSIZE)
         workers, cleanup_task = start_worker_tasks(
             app_state=app.state,
             store=store,
@@ -367,6 +384,7 @@ def create_app() -> FastAPI:
                 workers=workers,
                 cleanup_task=cleanup_task,
                 executor=executor,
+                app_state=app.state,
             )
             await stop_durable_runtime(app.state)
 
@@ -413,6 +431,21 @@ def create_app() -> FastAPI:
 
     from acestep.api.http.cancel import register_cancel_route
     register_cancel_route(
+        app=app,
+        verify_api_key=verify_api_key,
+        wrap_response=_wrap_response,
+        store=store,
+    )
+
+    from acestep.api.http.clean import register_clean_route
+    from acestep.api.http.swap import register_swap_route
+    register_clean_route(
+        app=app,
+        verify_api_key=verify_api_key,
+        wrap_response=_wrap_response,
+        store=store,
+    )
+    register_swap_route(
         app=app,
         verify_api_key=verify_api_key,
         wrap_response=_wrap_response,
