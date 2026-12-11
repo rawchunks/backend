@@ -62,7 +62,6 @@ describe('Valkey integrity', () => {
 
   it('host fallback must encode password characters in the URI', async () => {
     vi.stubEnv('VALKEY_REQUESTS_SERVICE_URI', '');
-    vi.stubEnv('VALKEY_URI', '');
     vi.stubEnv('VALKEY_REQUESTS_HOST', 'tls.invalid');
     vi.stubEnv('VALKEY_REQUESTS_PASSWORD', 'test@:/#pass');
     vi.resetModules();

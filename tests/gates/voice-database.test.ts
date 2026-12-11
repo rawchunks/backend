@@ -37,10 +37,10 @@ describe('voice identities on disposable PostgreSQL',()=>{
   try{await expect(runMigrations()).rejects.toThrow('explicit inventory');expect((await postgres.song.query('SELECT url FROM voices WHERE id=$1',['legacy'])).rows[0].url).toBe('https://fixture.invalid/weights');}
   finally{await postgres.song.exec('ALTER TABLE voices DROP COLUMN url');}
  });
- it('mixed inventory migration requeues only sample voices lacking required prepared adapters',async()=>{
+ it('mixed inventory migration requeues only sample voices lacking required hsvc-48k adapters',async()=>{
   await createVoice({...sample,id:'sample-only',status:'ready'});
   await createVoice({...sample,id:'prepared',hash:null,training_group:'prepared-group',status:'ready'});
-  for(const kind of ['turbo','sft']) await createVoiceAdapter({...adapter,id:`ready-${kind}`,task_id:`ready-task-${kind}`,training_group:'prepared-group',model:`acestep-v15-xl-${kind}`,status:'ready',artifact_url:'https://fixture.invalid/manifest.json',artifact_digest:'c'.repeat(64)});
+  await createVoiceAdapter({...adapter,id:'ready-hsvc',task_id:'ready-task-hsvc',training_group:'prepared-group',model:'hsvc-48k',status:'ready',artifact_url:'https://fixture.invalid/model.pth',artifact_digest:'c'.repeat(64),index_key:'voices/ready-hsvc/model.index'});
   await runMigrations();const result=(await postgres.song.query('SELECT id,status FROM voices')).rows;
   expect(result.find((r:any)=>r.id==='sample-only')?.status).toBe('saved');expect(result.find((r:any)=>r.id==='prepared')?.status).toBe('ready');
  });

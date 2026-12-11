@@ -70,34 +70,23 @@ describe('voice clone header scope and request validation', () => {
     expect([400, 401, 422]).toContain(response.statusCode); expect(service.listVoices).not.toHaveBeenCalled();
   });
 });
-describe('audio payload integrity and multipart errors', () => {
+describe('direct upload endpoint closed', () => {
   it.each([
     ['text upload', 'hello', 'voice.txt', 'text/plain'],
     ['empty audio', '', 'voice.wav', 'audio/wav'],
     ['MIME-spoofed nonaudio', 'not-a-wave-file', 'voice.wav', 'audio/wav'],
     ['HTML upload', '<script>fixture()</script>', 'voice.html', 'text/html'],
-  ])('rejects %s before storage/model service work', async (_name, bytes, filename, mime) => {
+    ['valid wav upload', 'RIFF0000WAVEdata', 'voice.wav', 'audio/wav'],
+  ])('rejects unverified %s on POST /api/voices/upload with 403 before storage/model service work', async (_name, bytes, filename, mime) => {
     const response = await upload([creator(evm), file(bytes, filename, mime)]);
-    expect([400, 401, 403, 415, 422]).toContain(response.statusCode); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
+    expect(response.statusCode).toBe(403);
+    expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
   });
-  it('rejects absent creator instead of registering an anonymous voice', async () => {
-    const response = await upload([file('RIFF0000WAVEdata', 'voice.wav', 'audio/wav')]);
-    expect([400, 401, 422]).toContain(response.statusCode); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('rejects repeated creator fields instead of defaulting the array to anonymous', async () => {
-    const response = await upload([creator(evm), creator('attacker'), file('RIFF0000WAVEdata', 'voice.wav', 'audio/wav')]);
-    expect([400, 401, 422]).toContain(response.statusCode); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('returns 413 for a file exceeding the configured byte limit', async () => {
-    expect((await upload([creator(evm), file(Buffer.alloc(65), 'voice.wav', 'audio/wav')])).statusCode).toBe(413);
-  });
-  it('returns 400 for a multipart request missing its boundary', async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': 'multipart/form-data', 'x-session-user-address': evm }, payload: 'invalid' });
-    expect(response.statusCode).toBe(400);
-  });
-  it('does not expose storage/provider internals to clients', async () => {
-    service.cloneVoiceFromAudio.mockRejectedValueOnce(new Error('fixture private bucket=voice-private.invalid provider-token-id=secret-fixture'));
-    const response = await upload([creator(evm), file('RIFF0000WAVEdata', 'voice.wav', 'audio/wav')]);
-    expect(response.statusCode).toBe(500); expect(response.body).not.toMatch(/voice-private|secret-fixture/);
+  it('does not expose storage/provider internals when song cloning fails', async () => {
+    scope.readSong.mockResolvedValueOnce({ song: { id: 'song', creator: evm } });
+    service.cloneVoiceFromSong.mockRejectedValueOnce(new Error('fixture private bucket=voice-private.invalid provider-token-id=secret-fixture'));
+    const response = await app.inject({ method: 'POST', url: '/api/voices', headers: { 'x-session-user-address': evm }, payload: { songId: 'song', creator: evm } });
+    expect(response.statusCode).toBe(500);
+    expect(response.body).not.toMatch(/voice-private|secret-fixture/);
   });
 });

@@ -3,6 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn() }));
 vi.mock('../../generation/service.js', () => ({ service: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
 vi.mock('../../generation/client.js', () => ({ client: { formatInput: m.formatInput, createSample: m.createSample } }));
+vi.mock('../../databases/guard.js', () => ({
+  readUser: () => '0x1234567890',
+  readSong: vi.fn(async () => ({ userAddress: '0x1234567890', song: { id: 's' }, role: 'owner' })),
+  checkUserOrPair: vi.fn(async () => {}),
+}));
 import { generationRouter } from '../../generation/router.js';
 let app: FastifyInstance;
 const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };

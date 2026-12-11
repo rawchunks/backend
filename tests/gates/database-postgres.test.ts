@@ -135,8 +135,8 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await expect(putUserConsent({ address: f.evm, signature: '0x', message: 'fixture' })).rejects.toThrow();
     expect(await getUserConsent(f.evm)).toBeNull();
   });
-  it('records first consent for either selected account and reads it from both addresses', async () => {
-    const input = { address: f.svm, svmAddress: f.svm, metadata: { evmAddress: f.evm }, signature: 'signed', message: 'terms', disclaimerType: 'generation', policyVersion: '1.0.0' };
+  it('records first consent for either selected account and reads it from both addresses when counterpart is verified', async () => {
+    const input = { address: f.svm, svmAddress: f.svm, metadata: { evmAddress: f.evm }, counterpartVerified: true, signature: 'signed', message: 'terms', disclaimerType: 'generation', policyVersion: '1.0.0' };
     await putUserConsent(input);
     for (const address of [f.evm, f.svm]) expect(await getUserConsent({ address, disclaimerType: 'generation', policyVersion: '1.0.0' })).toMatchObject({ signature: 'signed', message: 'terms' });
   });

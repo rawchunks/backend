@@ -12,6 +12,7 @@ vi.mock('../../voice/service.js', async () => {
     resolveVoice: m.resolveVoice,
     applyVoiceTrigger: actual.applyVoiceTrigger,
     attachVoice: (payload: any, opts: any) => actual.attachVoice(payload, opts, m.resolveVoice),
+    deriveWatermarkCode: actual.deriveWatermarkCode,
   };
 });
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, isInFlightAudio: () => false }));

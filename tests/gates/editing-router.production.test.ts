@@ -4,7 +4,14 @@ const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(),
 const scope = vi.hoisted(() => ({ song: { metadata_cid: undefined as string | undefined } }));
 vi.mock('../../editing/service.js', () => ({ service: m }));
 vi.mock('../../databases/guard.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readStem: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => { } }));
-vi.mock('../../broker/payment.js', () => ({ requireSessionPayment: () => async () => {}, deferPayment: vi.fn(), bindTaskPayment: vi.fn(async () => {}) }));
+vi.mock('../../broker/payment.js', () => ({
+  requireSessionPayment: () => async () => {},
+  ensurePaymentPrepared: vi.fn(async () => {}),
+  abortPreparedPayment: vi.fn(async () => {}),
+  deferPayment: vi.fn(),
+  bindTaskPayment: vi.fn(async () => {}),
+  schedulePostCloseSettlement: vi.fn(),
+}));
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };

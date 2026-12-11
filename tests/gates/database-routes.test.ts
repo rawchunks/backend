@@ -117,13 +117,14 @@ describe('userAddress header and resource scope', () => {
   it('nested take deletion passes the parent song as part of its ownership scope', async () => {
     scope.readTake.mockResolvedValueOnce({ song: { id: 'song-a' } });
     await app.inject({ method: 'DELETE', url: '/api/songs/song-a/takes/take-in-song-b' });
-    expect(scope.readTake).toHaveBeenCalledWith(expect.anything(), 'take-in-song-b', 'song-a');
+    expect(scope.readTake).toHaveBeenCalledWith(expect.anything(), 'take-in-song-b', 'song-a', { allowRole: 'editor' });
     expect(mocks.deleteTake).toHaveBeenCalledWith('take-in-song-b', 'song-a');
   });
 });
 describe('HTTP validation, query semantics and diagnostic hygiene', () => {
   it.each([
     { creator: 'attacker' }, { id: 'replacement-id' }, { created_at: '2000-01-01T00:00:00Z' },
+    { url: 'https://evil.invalid/celeb.wav' }, { source: 'stolen-song' }, { is_remix: false }, { origin: 'generated' },
     { album_id: 'alb-1' }, { album_id: null },
     { license_price: -1 }, { stream_price: -1 }, { duration: -1 }, { licenses: -1 }, { version: 0 },
     { tags: 'invalid-array' }, { title: '' }, { unknownColumn: 'fixture' }, {}, ['invalid-array'],
@@ -154,7 +155,11 @@ describe('HTTP validation, query semantics and diagnostic hygiene', () => {
   });
   it('maps duplicate wallet pair constraint failures to conflict status', async () => {
     mocks.putWalletPair.mockRejectedValueOnce(Object.assign(new Error('fixture unique constraint'), { code: '23505' }));
-    const response = await app.inject({ method: 'PUT', url: '/api/user', headers: authHeaders(evm), payload: { evmAddress: evm, svmAddress: svm } });
+    const bothHeaders = {
+      'x-session-user-address': evm,
+      'x-session-token': createSessionToken({ evmAddress: evm, svmAddress: svm }),
+    };
+    const response = await app.inject({ method: 'PUT', url: '/api/user', headers: bothHeaders, payload: { evmAddress: evm, svmAddress: svm } });
     expect(response.statusCode).toBe(409);
   });
 });

@@ -67,8 +67,9 @@ describe('edit validation and submitted model fidelity', () => {
   });
   it('conditions a layer on rendered audio and preserves reference lane IDs in provenance', async () => {
     contexts.delete('task-1');
-    await api.dispatchEditTask({ ...base, task: 'lego', trackName: 'bass', srcAudioUrl: 'rendered.wav', legoContextTrackIds: ['drums', 'bass'] });
-    expect(m.releaseTask).toHaveBeenCalledWith(expect.objectContaining({ src_audio_path: 'rendered.wav', track_name: 'bass' }), expect.anything());
+    const renderedUrl = 'https://r2.test/versions/sources/song-1/rendered.wav';
+    await api.dispatchEditTask({ ...base, task: 'lego', trackName: 'bass', srcAudioUrl: renderedUrl, legoContextTrackIds: ['drums', 'bass'] });
+    expect(m.releaseTask).toHaveBeenCalledWith(expect.objectContaining({ src_audio_path: renderedUrl, track_name: 'bass' }), expect.anything());
     expect(contexts.get('task-1').provenance.parameters.legoContextTrackIds).toEqual(['drums', 'bass']);
   });
   it('stores the exact worker task key before dispatch', async () => {

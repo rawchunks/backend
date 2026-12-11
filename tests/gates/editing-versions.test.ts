@@ -59,8 +59,9 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     const second = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
     const rendered = sourceWave();
     rendered.writeInt16LE(1234, 44 + 10 * 8 * 2);
-    audio.set('https://fixture.invalid/render.wav', rendered);
-    const composition = { takeIds: [first.take.id], region: { start: 10, end: 20 }, original: true, commitId: null, srcAudioUrl: 'https://fixture.invalid/render.wav' };
+    const renderUrl = `https://fixture.invalid/sources/${f.song.id}/render.wav`;
+    audio.set(renderUrl, rendered);
+    const composition = { takeIds: [first.take.id], region: { start: 10, end: 20 }, original: true, commitId: null, srcAudioUrl: renderUrl };
     const result = await service.switchActiveTake(f.song.id, null, first.take.id, f.evm, 'merge', composition);
     expect(readWave(audio.get(result.take!.url)!).samples.readFloatLE(10 * 8 * 4)).toBeCloseTo(1234 / 32768, 7);
     const takes = await listTakesBySong(f.song.id);
@@ -76,14 +77,16 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
   it('keeps the uncommitted parts of overlapping candidates pending', async () => {
     const service = new Service();
     const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 5, end: 25 });
-    audio.set('https://fixture.invalid/render.wav', sourceWave());
-    const merge = { takeIds: [candidate.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: 'https://fixture.invalid/render.wav' };
+    const renderUrl = `https://fixture.invalid/sources/${f.song.id}/render.wav`;
+    const retryUrl = `https://fixture.invalid/sources/${f.song.id}/retry.wav`;
+    audio.set(renderUrl, sourceWave());
+    const merge = { takeIds: [candidate.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: renderUrl };
     const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', merge);
     const saved = (await listTakesBySong(f.song.id)).find(t => t.id === candidate.take.id)!;
     expect(saved.provenance?.mergedInto).toBeUndefined();
     expect(saved.provenance).toMatchObject({ regions: [{ start: 5, end: 10 }, { start: 20, end: 25 }] });
-    audio.set('https://fixture.invalid/retry.wav', sourceWave());
-    const retry = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', { ...merge, srcAudioUrl: 'https://fixture.invalid/retry.wav' });
+    audio.set(retryUrl, sourceWave());
+    const retry = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', { ...merge, srcAudioUrl: retryUrl });
     expect(retry.take!.id).toBe(result.take!.id);
     expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
   });
@@ -115,10 +118,11 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
   it('commits a moved interval and retains unconsumed source regions', async () => {
     const service = new Service();
     const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 5, end: 25 });
-    audio.set('https://fixture.invalid/render.wav', sourceWave());
+    const renderUrl = `https://fixture.invalid/sources/${f.song.id}/render.wav`;
+    audio.set(renderUrl, sourceWave());
     const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
       takeIds: [candidate.take.id], region: { start: 30, end: 40 }, original: false, commitId: null,
-      srcAudioUrl: 'https://fixture.invalid/render.wav', placements: [{ takeId: candidate.take.id, shift: 20 }],
+      srcAudioUrl: renderUrl, placements: [{ takeId: candidate.take.id, shift: 20 }],
     });
     const saved = (await listTakesBySong(f.song.id)).find(take => take.id === candidate.take.id)!;
     expect(saved.provenance?.regions).toEqual([{ start: 5, end: 10 }, { start: 20, end: 25 }]);
@@ -284,14 +288,15 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     for (let frame = 0; frame < 10 * 8; frame++) {
       slice.writeInt16LE(1500, 44 + frame * 2);
     }
-    audio.set('https://fixture.invalid/trimmed-slice.wav', slice);
+    const trimmedSliceUrl = `https://fixture.invalid/sources/${f.song.id}/trimmed-slice.wav`;
+    audio.set(trimmedSliceUrl, slice);
     const result = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
       takeIds: [candidate.take.id],
       region: { start: 0.02, end: 10.02 },
       audioOffset: 0,
       original: false,
       commitId: null,
-      srcAudioUrl: 'https://fixture.invalid/trimmed-slice.wav',
+      srcAudioUrl: trimmedSliceUrl,
     });
     expect(result.success).toBe(true);
     expect(result.take?.provenance?.sourceTakeId).toBe(f.take.id);
