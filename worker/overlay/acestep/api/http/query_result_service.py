@@ -69,21 +69,27 @@ def _build_store_result_payload(
     """Return one store-derived response item for the given task."""
 
     env = getattr(record, "env", "development")
-    create_time = record.created_at
-    status_int = map_status(record.status)
+    create_time = getattr(record, "created_at", 0) or 0
+    rec_status = getattr(record, "status", "queued")
+    rec_result = getattr(record, "result", None)
+    rec_error = getattr(record, "error", None)
+    rec_progress = getattr(record, "progress", 0.0)
+    rec_stage = getattr(record, "stage", "queued")
+    rec_progress_text = getattr(record, "progress_text", "")
+    status_int = map_status(rec_status)
 
-    if record.result and record.status == "succeeded" and record.result.get("artifact"):
-        result_data = [{"artifact": record.result["artifact"], "metrics": record.result.get("metrics", {})}]
-    elif record.result and record.status == "succeeded":
-        if record.result.get("status_message") in (
+    if rec_result and rec_status == "succeeded" and isinstance(rec_result, dict) and rec_result.get("artifact"):
+        result_data = [{"artifact": rec_result["artifact"], "metrics": rec_result.get("metrics", {})}]
+    elif rec_result and rec_status == "succeeded" and isinstance(rec_result, dict):
+        if rec_result.get("status_message") in (
             "Full Hardware Analysis Success",
             "Audio Codes Extraction Success",
         ):
-            result_data = [record.result]
+            result_data = [rec_result]
         else:
-            audio_paths = record.result.get("audio_paths", [])
-            metas = record.result.get("metas", {}) or {}
-            raw_seed = str(record.result.get("seed_value", "") or "")
+            audio_paths = rec_result.get("audio_paths", [])
+            metas = rec_result.get("metas", {}) or {}
+            raw_seed = str(rec_result.get("seed_value", "") or "")
             seed_parts = [part.strip() for part in raw_seed.split(",") if part.strip()]
 
             def _seed_for(index: int) -> Any:
@@ -104,8 +110,8 @@ def _build_store_result_payload(
                     "lyrics": metas.get("lyrics", ""),
                     "metas": {
                         **metas,
-                        "prompt": record.result.get("prompt", ""),
-                        "lyrics": record.result.get("lyrics", ""),
+                        "prompt": rec_result.get("prompt", ""),
+                        "lyrics": rec_result.get("lyrics", ""),
                         "seed": _seed_for(idx),
                         "bpm": metas.get("bpm"),
                         "duration": metas.get("duration"),
@@ -125,8 +131,8 @@ def _build_store_result_payload(
                 "lyrics": metas.get("lyrics", ""),
                 "metas": {
                     **metas,
-                    "prompt": record.result.get("prompt", ""),
-                    "lyrics": record.result.get("lyrics", ""),
+                    "prompt": rec_result.get("prompt", ""),
+                    "lyrics": rec_result.get("lyrics", ""),
                     "bpm": metas.get("bpm"),
                     "duration": metas.get("duration"),
                     "genres": metas.get("genres", ""),
@@ -144,25 +150,27 @@ def _build_store_result_payload(
             "prompt": "",
             "lyrics": "",
             "metas": {},
-            "progress": float(record.progress) if record else 0.0,
-            "stage": record.stage if record else "queued",
-            "error": record.error if record.error else None,
+            "progress": float(rec_progress) if record else 0.0,
+            "stage": rec_stage if record else "queued",
+            "error": rec_error if rec_error else None,
         }]
 
-    current_log = get_log_last_message() if status_int == 0 else record.progress_text
+    current_log = get_log_last_message() if status_int == 0 else rec_progress_text
     return {
         "task_id": task_id,
         "result": json.dumps(result_data, ensure_ascii=False),
         "status": status_int,
         "progress_text": current_log,
-        "stage": record.stage,
+        "stage": rec_stage,
         "step": getattr(record, "step", 0),
         "total_steps": getattr(record, "total_steps", 0),
         "loss": getattr(record, "loss", None),
-        "error": record.error,
-        **({"artifact": record.result["artifact"]} if record.status == "succeeded" and isinstance(record.result, dict) and record.result.get("artifact") else {}),
-        **({"stems": record.result["stems"]} if record.status == "succeeded" and
-            isinstance(record.result, dict) and isinstance(record.result.get("stems"), dict) else {}),
+        "error": rec_error,
+        **({"artifact": rec_result["artifact"]} if rec_status == "succeeded" and isinstance(rec_result, dict) and rec_result.get("artifact") else {}),
+        **({"stems": rec_result["stems"]} if rec_status == "succeeded" and
+            isinstance(rec_result, dict) and isinstance(rec_result.get("stems"), dict) else {}),
+        **({"peaks": rec_result["peaks"]} if rec_status == "succeeded" and
+            isinstance(rec_result, dict) and isinstance(rec_result.get("peaks"), dict) else {}),
     }
 
 
