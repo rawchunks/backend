@@ -10,6 +10,8 @@ const mocks = vi.hoisted(() => ({
   peekCachedRhythm: vi.fn(),
   deferPayment: vi.fn(),
   finalizePayment: vi.fn(),
+  abortPreparedPayment: vi.fn(async () => {}),
+  ensurePaymentPrepared: vi.fn(async () => {}),
   requireSessionPayment: vi.fn((..._args: any[]) => async () => {}),
 }));
 
@@ -37,6 +39,8 @@ vi.mock('../../broker/payment.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   deferPayment: (...args: any[]) => mocks.deferPayment(...args),
   finalizePayment: (...args: any[]) => mocks.finalizePayment(...args),
+  abortPreparedPayment: (...args: any[]) => mocks.abortPreparedPayment(...args),
+  ensurePaymentPrepared: (...args: any[]) => mocks.ensurePaymentPrepared(...args),
   requireSessionPayment: (...args: any[]) => mocks.requireSessionPayment(...args),
 }));
 
@@ -44,19 +48,19 @@ import { createSessionToken } from '../../auth/token.js';
 import {
   STRUDEL_ARCHETYPES_LIBRARY,
   matchStrudelArchetype,
-} from '../../agents/composer/archetypes.js';
-import { resolveComposerGraph } from '../../agents/composer/graph.js';
-import { computeStrudelTheoryReference } from '../../agents/composer/harmony.js';
-import { strudelRouter } from '../../agents/composer/router.js';
+} from '../../agents/editor/composer/archetypes.js';
+import { resolveComposerGraph } from '../../agents/editor/composer/graph.js';
+import { computeStrudelTheoryReference } from '../../agents/editor/composer/harmony.js';
+import { strudelRouter } from '../../agents/editor/composer/router.js';
 import {
-  resolveSongStrudelMetadata,
+  resolveSongMetadata,
   runStrudelAgentStream,
   type Event,
-} from '../../agents/composer/service.js';
+} from '../../agents/editor/composer/service.js';
 import {
   cleanGeneratedStrudelCode,
   validateGeneratedStrudelPattern,
-} from '../../agents/composer/synths.js';
+} from '../../agents/editor/composer/synths.js';
 
 const ownerEvm = `0x${'a'.repeat(40)}`;
 const attackerEvm = `0x${'b'.repeat(40)}`;
@@ -276,7 +280,7 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
     vi.restoreAllMocks();
   });
 
-  it('enriches resolveSongStrudelMetadata with peekCachedRhythm fallback and merged song tag columns', async () => {
+  it('enriches resolveSongMetadata with peekCachedRhythm fallback and merged song tag columns', async () => {
     mocks.getSongById.mockResolvedValue({
       id: 'song-meta',
       creator: ownerEvm,
@@ -305,7 +309,7 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
       segments: [],
     });
 
-    const meta = await resolveSongStrudelMetadata('song-meta', 0, 8);
+    const meta = await resolveSongMetadata('song-meta', 0, 8);
     expect(mocks.peekCachedRhythm).toHaveBeenCalledTimes(1);
     expect(meta.bpm).toBe(118);
     expect(meta.keyScale).toBe('A minor');
@@ -373,6 +377,14 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
     expect(events.map((e) => e.type)).toContain('graph');
     expect(events.map((e) => e.type)).toContain('code');
     expect(events.at(-1)).toMatchObject({ type: 'done', code: result.code });
+    const statusSteps = events
+      .filter((e): e is Extract<Event, { type: 'status' }> => e.type === 'status')
+      .map((e) => e.step);
+    expect(statusSteps[0]).toMatch(/^Composing .+ \(.+\)\.\.\.$/);
+    for (const step of statusSteps) {
+      expect(step).not.toContain('Graph routed');
+      expect(step).not.toContain(' tok)');
+    }
 
     // Confirm Turn 2 received the explicit json_parse_error message (not empty "{}")
     const turn2Body = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
@@ -471,6 +483,8 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
       const fetchAborted = new Promise<void>((resolve) => {
         releaseFetch = resolve;
       });
+      const { SESSION_COOKIE, createSessionToken } = await import('../../auth/token.js');
+      const sessionCookie = `${SESSION_COOKIE}=${createSessionToken({ evmAddress: '0x1111111111111111111111111111111111111111' })}`;
       const body = JSON.stringify({ prompt: '4/4 techno kick', stream: true });
       const clientReq = http.request({
         hostname: '127.0.0.1',
@@ -481,6 +495,7 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
           'content-type': 'application/json',
           'content-length': Buffer.byteLength(body),
           accept: 'application/x-ndjson',
+          cookie: sessionCookie,
         },
       });
       clientReq.on('error', () => {});
