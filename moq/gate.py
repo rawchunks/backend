@@ -153,3 +153,356 @@ def verify_moq_jwt(
     if not song_id:
         return None
     return claims, song_id
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _encode_resp(args: tuple[Any, ...]) -> bytes:
+    parts = [f"*{len(args)}\r\n".encode("ascii")]
+    for arg in args:
+        raw = arg if isinstance(arg, bytes) else str(arg).encode("utf-8")
+        parts.append(f"${len(raw)}\r\n".encode("ascii"))
+        parts.append(raw)
+        parts.append(b"\r\n")
+    return b"".join(parts)
+
+
+def _read_resp_line(rfile: Any) -> bytes:
+    line = rfile.readline()
+    if not line or not line.endswith(b"\r\n"):
+        raise EOFError("Unexpected EOF reading Valkey RESP stream")
+    return line[:-2]
+
+
+def _read_resp(rfile: Any) -> Any:
+    prefix = rfile.read(1)
+    if not prefix:
+        raise EOFError("Unexpected EOF reading Valkey RESP prefix")
+    if prefix == b"+":
+        return _read_resp_line(rfile).decode("utf-8", errors="replace")
+    if prefix == b"-":
+        msg = _read_resp_line(rfile).decode("utf-8", errors="replace")
+        raise RuntimeError(f"Valkey error: {msg}")
+    if prefix == b":":
+        return int(_read_resp_line(rfile))
+    if prefix == b"$":
+        length = int(_read_resp_line(rfile))
+        if length < 0:
+            return None
+        payload = rfile.read(length)
+        crlf = rfile.read(2)
+        if len(payload) != length or crlf != b"\r\n":
+            raise EOFError("Truncated Valkey RESP bulk string")
+        return payload.decode("utf-8", errors="replace")
+    if prefix == b"*":
+        count = int(_read_resp_line(rfile))
+        if count < 0:
+            return None
+        return [_read_resp(rfile) for _ in range(count)]
+    raise RuntimeError(f"Unsupported Valkey RESP type byte: {prefix!r}")
+
+
+class _Stream:
+    """Buffered socket reader for Valkey RESP frames without SocketIO timeout poisoning."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self._sock = sock
+        self._buf = bytearray()
+        self._eof = False
+
+    def _has_tls_pending(self) -> bool:
+        pending = getattr(self._sock, "pending", None)
+        return callable(pending) and pending() > 0
+
+    def _fill(self) -> bool:
+        if self._eof:
+            return False
+        chunk = self._sock.recv(4096)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buf.extend(chunk)
+        return True
+
+    def poll(self, timeout_sec: float) -> bool:
+        """Return True when buffered bytes, readable app data, or EOF are ready; False on idle."""
+        if self._buf or self._eof:
+            return True
+        if not self._has_tls_pending():
+            readable, _, _ = select.select([self._sock], [], [], max(0.0, timeout_sec))
+            if not readable:
+                return False
+        prev_timeout = self._sock.gettimeout()
+        try:
+            self._sock.settimeout(0.0)
+            chunk = self._sock.recv(4096)
+        except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+            return False
+        finally:
+            if self._sock.fileno() >= 0:
+                self._sock.settimeout(prev_timeout)
+        if not chunk:
+            self._eof = True
+            return True
+        self._buf.extend(chunk)
+        return True
+
+    def read(self, size: int) -> bytes:
+        if size <= 0:
+            return b""
+        while len(self._buf) < size:
+            if not self._fill():
+                break
+        out = bytes(self._buf[:size])
+        del self._buf[: len(out)]
+        return out
+
+    def readline(self) -> bytes:
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx != -1:
+                end = idx + 1
+                out = bytes(self._buf[:end])
+                del self._buf[:end]
+                return out
+            if not self._fill():
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+
+    def close(self) -> None:
+        self._buf.clear()
+        self._eof = True
+
+
+class ValkeyClient:
+    """Minimal zero-dependency stdlib RESP2 client supporting redis:// and rediss:// TLS URIs."""
+
+    def __init__(self, uri: str, *, timeout_sec: float = 3.0) -> None:
+        parsed = urllib.parse.urlsplit(uri.strip())
+        if parsed.scheme not in ("redis", "rediss") or not parsed.hostname:
+            raise ValueError("VALKEY_REQUESTS_SERVICE_URI must use redis:// or rediss:// with a hostname")
+        self._use_tls = parsed.scheme == "rediss"
+        self._host = parsed.hostname
+        self._port = int(parsed.port or 6379)
+        self._username = urllib.parse.unquote(parsed.username) if parsed.username is not None else None
+        self._password = urllib.parse.unquote(parsed.password) if parsed.password is not None else None
+        db_raw = (parsed.path or "").lstrip("/").split("/", 1)[0]
+        self._db = int(db_raw) if db_raw.isdigit() else 0
+        self._timeout_sec = max(0.5, float(timeout_sec))
+        self._lock = threading.Lock()
+        self._sock: socket.socket | None = None
+        self._rfile: _Stream | None = None
+
+    def _close_locked(self) -> None:
+        if self._rfile is not None:
+            self._rfile.close()
+            self._rfile = None
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError as err:
+                sys.stderr.write(f"[moq-gate] Valkey socket close warning: {err}\n")
+            self._sock = None
+
+    def _connect_locked(self) -> None:
+        raw_sock = socket.create_connection((self._host, self._port), timeout=self._timeout_sec)
+        raw_sock.settimeout(self._timeout_sec)
+        raw_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if self._use_tls:
+            verify_paths = ssl.get_default_verify_paths()
+            if verify_paths.cafile or verify_paths.capath:
+                ctx = ssl.create_default_context()
+            else:
+                cafile = next(
+                    (c for c in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt") if os.path.isfile(c)),
+                    None,
+                )
+                ctx = ssl.create_default_context(cafile=cafile)
+            sni = None if _is_ip_literal(self._host) else self._host
+            try:
+                sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=sni)
+            except Exception:
+                raw_sock.close()
+                raise
+        else:
+            sock = raw_sock
+        rfile = _Stream(sock)
+        self._sock = sock
+        self._rfile = rfile
+        if self._password is not None:
+            if self._username:
+                self._send_and_read_locked(("AUTH", self._username, self._password))
+            else:
+                self._send_and_read_locked(("AUTH", self._password))
+        if self._db > 0:
+            self._send_and_read_locked(("SELECT", str(self._db)))
+
+    def _send_and_read_locked(self, args: tuple[Any, ...]) -> Any:
+        assert self._sock is not None and self._rfile is not None
+        self._sock.sendall(_encode_resp(args))
+        return _read_resp(self._rfile)
+
+    def execute(self, *args: Any) -> Any:
+        with self._lock:
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    if self._sock is None or self._rfile is None:
+                        self._connect_locked()
+                    return self._send_and_read_locked(args)
+                except (OSError, EOFError, ConnectionError) as err:
+                    last_err = err
+                    sys.stderr.write(f"[moq-gate] Valkey command {args[0]} attempt {attempt + 1} failed: {err}\n")
+                    self._close_locked()
+            assert last_err is not None
+            raise last_err
+
+    def open_subscription(self, channel: str, *, read_timeout_sec: float = 10.0) -> tuple[socket.socket, _Stream]:
+        """Connect, authenticate, and SUBSCRIBE on a dedicated socket for Pub/Sub consumption."""
+        with self._lock:
+            self._close_locked()
+            self._connect_locked()
+            assert self._sock is not None and self._rfile is not None
+            ack = self._send_and_read_locked(("SUBSCRIBE", channel))
+            if not isinstance(ack, list) or len(ack) < 3 or str(ack[0]).lower() != "subscribe":
+                self._close_locked()
+                raise RuntimeError(f"Unexpected Valkey SUBSCRIBE reply: {ack!r}")
+            self._sock.settimeout(max(0.1, float(read_timeout_sec)))
+            return self._sock, self._rfile
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+
+def _resolve_valkey_client(valkey_uri: str | None, valkey_client: Any) -> Any:
+    if valkey_client is not None:
+        return valkey_client
+    resolved = (
+        valkey_uri.strip()
+        if valkey_uri is not None
+        else os.environ.get("VALKEY_REQUESTS_SERVICE_URI", "").strip()
+    )
+    if not resolved:
+        return None
+    return ValkeyClient(resolved)
+
+
+class RevocationStore:
+    """Multi-replica room revocation store backed by VALKEY_REQUESTS_SERVICE_URI (memory fallback only when unset)."""
+
+    def __init__(
+        self,
+        ttl_sec: int = DEFAULT_REVOCATION_TTL_SEC,
+        *,
+        valkey_uri: str | None = None,
+        valkey_client: Any = None,
+    ) -> None:
+        self._ttl_sec = max(1, int(ttl_sec))
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str], float] = {}
+        self._room_closes: dict[str, tuple[int, float]] = {}
+        self._valkey = _resolve_valkey_client(valkey_uri, valkey_client)
+
+    @property
+    def backend(self) -> str:
+        return "valkey" if self._valkey is not None else "memory"
+
+    @staticmethod
+    def user_key(song_id: str, user_address: str) -> str:
+        return f"moq:revoked:{song_id.strip()}:{normalize_address(user_address)}"
+
+    @staticmethod
+    def room_key(song_id: str) -> str:
+        return f"moq:revoked:{song_id.strip()}:*"
+
+    def _prune_locked(self, now: float) -> None:
+        expired = [key for key, exp in self._entries.items() if exp <= now]
+        for key in expired:
+            del self._entries[key]
+        expired_rooms = [room for room, (_closed_at, exp) in self._room_closes.items() if exp <= now]
+        for room in expired_rooms:
+            del self._room_closes[room]
+
+    def revoke(self, song_id: str, user_address: str, now_sec: float | None = None) -> float:
+        now = time.time() if now_sec is None else now_sec
+        expires_at = now + self._ttl_sec
+        if self._valkey is not None:
+            self._valkey.execute("SET", self.user_key(song_id, user_address), str(int(expires_at)), "EX", self._ttl_sec)
+            return expires_at
+        key = (song_id.strip(), normalize_address(user_address))
+        with self._lock:
+            self._prune_locked(now)
+            self._entries[key] = expires_at
+        return expires_at
+
+    def revoke_room(self, song_id: str, now_sec: float | None = None) -> int:
+        now = time.time() if now_sec is None else now_sec
+        closed_at = int(now)
+        expires_at = now + self._ttl_sec
+        clean_song = song_id.strip()
+        if self._valkey is not None:
+            self._valkey.execute("SET", self.room_key(clean_song), str(closed_at), "EX", self._ttl_sec)
+            return closed_at
+        with self._lock:
+            self._prune_locked(now)
+            self._room_closes[clean_song] = (closed_at, expires_at)
+        return closed_at
+
+    def unrevoke(self, song_id: str, user_address: str, now_sec: float | None = None) -> bool:
+        now = time.time() if now_sec is None else now_sec
+        clean_song = song_id.strip()
+        clean_user = user_address.strip()
+        if self._valkey is not None:
+            key = self.room_key(clean_song) if clean_user == "*" else self.user_key(clean_song, clean_user)
+            removed = self._valkey.execute("DEL", key)
+            return bool(removed and int(removed) > 0)
+        with self._lock:
+            self._prune_locked(now)
+            if clean_user == "*":
+                return self._room_closes.pop(clean_song, None) is not None
+            key_tuple = (clean_song, normalize_address(clean_user))
+            return self._entries.pop(key_tuple, None) is not None
+
+    def is_revoked(
+        self,
+        song_id: str,
+        user_address: str,
+        now_sec: float | None = None,
+        token_iat: int | float | None = None,
+    ) -> bool:
+        now = time.time() if now_sec is None else now_sec
+        clean_song = song_id.strip()
+        if self._valkey is not None:
+            vals = self._valkey.execute("MGET", self.user_key(clean_song, user_address), self.room_key(clean_song))
+            user_val = vals[0] if isinstance(vals, list) and len(vals) >= 1 else None
+            room_val = vals[1] if isinstance(vals, list) and len(vals) >= 2 else None
+            if user_val is not None:
+                return True
+            if room_val is not None:
+                try:
+                    closed_at = int(room_val)
+                except ValueError as err:
+                    sys.stderr.write(f"[moq-gate] malformed room close timestamp in Valkey: {err}\n")
+                    return True
+                return token_iat is None or int(token_iat) <= closed_at
+            return False
+        key = (clean_song, normalize_address(user_address))
+        with self._lock:
+            self._prune_locked(now)
+            exp = self._entries.get(key)
+            if exp is not None and exp > now:
+                return True
+            room_entry = self._room_closes.get(clean_song)
+            if room_entry is not None:
+                closed_at, room_exp = room_entry
+                if room_exp > now and (token_iat is None or int(token_iat) <= closed_at):
+                    return True
+            return False
