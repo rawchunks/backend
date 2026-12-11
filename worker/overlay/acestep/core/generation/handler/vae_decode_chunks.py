@@ -7,6 +7,14 @@ from loguru import logger
 from tqdm import tqdm
 
 
+def _check_cancel() -> None:
+    try:
+        from acestep.api.http.cancel import check_active_job_cancelled
+    except ImportError:
+        return
+    check_active_job_cancelled()
+
+
 def _has_headroom_for_batched_decode(latents: torch.Tensor, min_free_gb: float = 16.0) -> bool:
     """Return True when CUDA has ample free VRAM to decode a multi-sample batch in one pass."""
     if latents.device.type != "cuda" or not torch.cuda.is_available():
@@ -20,6 +28,23 @@ def _has_headroom_for_batched_decode(latents: torch.Tensor, min_free_gb: float =
 
 class VaeDecodeChunksMixin:
     """Implement chunked decode strategies for GPU and CPU-offload modes."""
+
+    def _decode_chunk_fixed_length(self, latent_chunk: torch.Tensor, target_chunk_size: int) -> torch.Tensor:
+        """Decode one latent chunk padded to exact ``target_chunk_size`` to prevent Triton recompiles."""
+        orig_len = int(latent_chunk.shape[-1])
+        if target_chunk_size > 0 and 0 < orig_len < target_chunk_size:
+            pad_len = target_chunk_size - orig_len
+            padded = torch.nn.functional.pad(latent_chunk, (0, pad_len), mode="replicate")
+            decoder_output = self.vae.decode(padded)
+            audio_full = decoder_output.sample
+            del decoder_output, padded
+            upsample_factor = audio_full.shape[-1] / target_chunk_size
+            orig_audio_len = int(round(orig_len * upsample_factor))
+            return audio_full[:, :, :orig_audio_len]
+        decoder_output = self.vae.decode(latent_chunk)
+        audio_chunk = decoder_output.sample
+        del decoder_output
+        return audio_chunk
 
     def _tiled_decode_inner(self, latents, chunk_size, overlap, offload_wav_to_cpu):
         """Run tiled decode with adaptive overlap and OOM fallbacks."""
@@ -54,11 +79,9 @@ class VaeDecodeChunksMixin:
         overlap = effective_overlap
 
         if latent_frames <= chunk_size:
+            _check_cancel()
             try:
-                decoder_output = self.vae.decode(latents)
-                result = decoder_output.sample
-                del decoder_output
-                return result
+                return self._decode_chunk_fixed_length(latents, chunk_size)
             except torch.cuda.OutOfMemoryError:
                 logger.warning("[tiled_decode] OOM on direct decode, falling back to CPU VAE decode")
                 self._empty_cache()
@@ -72,7 +95,9 @@ class VaeDecodeChunksMixin:
 
         if offload_wav_to_cpu:
             try:
-                return self._tiled_decode_offload_cpu(latents, bsz, latent_frames, stride, overlap, num_steps)
+                return self._tiled_decode_offload_cpu(
+                    latents, bsz, latent_frames, stride, overlap, num_steps, chunk_size=chunk_size
+                )
             except torch.cuda.OutOfMemoryError:
                 logger.warning(
                     f"[tiled_decode] OOM during offload_cpu decode with chunk_size={chunk_size}, "
@@ -82,7 +107,7 @@ class VaeDecodeChunksMixin:
                 return self._decode_on_cpu(latents)
 
         try:
-            return self._tiled_decode_gpu(latents, stride, overlap, num_steps)
+            return self._tiled_decode_gpu(latents, stride, overlap, num_steps, chunk_size=chunk_size)
         except torch.cuda.OutOfMemoryError:
             logger.warning(
                 f"[tiled_decode] OOM during GPU decode with chunk_size={chunk_size}, "
@@ -90,27 +115,29 @@ class VaeDecodeChunksMixin:
             )
             self._empty_cache()
             try:
-                return self._tiled_decode_offload_cpu(latents, bsz, latent_frames, stride, overlap, num_steps)
+                return self._tiled_decode_offload_cpu(
+                    latents, bsz, latent_frames, stride, overlap, num_steps, chunk_size=chunk_size
+                )
             except torch.cuda.OutOfMemoryError:
                 logger.warning("[tiled_decode] OOM even with offload path, falling back to full CPU VAE decode")
                 self._empty_cache()
                 return self._decode_on_cpu(latents)
 
-    def _tiled_decode_gpu(self, latents, stride, overlap, num_steps):
+    def _tiled_decode_gpu(self, latents, stride, overlap, num_steps, chunk_size: int = 0):
         """Decode chunks and keep decoded audio tensors on GPU."""
         decoded_audio_list = []
         upsample_factor = None
+        target_chunk_size = chunk_size if chunk_size > 0 else (stride + 2 * overlap)
 
         for i in tqdm(range(num_steps), desc="Decoding audio chunks", disable=self.disable_tqdm):
+            _check_cancel()
             core_start = i * stride
             core_end = min(core_start + stride, latents.shape[-1])
             win_start = max(0, core_start - overlap)
             win_end = min(latents.shape[-1], core_end + overlap)
 
             latent_chunk = latents[:, :, win_start:win_end]
-            decoder_output = self.vae.decode(latent_chunk)
-            audio_chunk = decoder_output.sample
-            del decoder_output
+            audio_chunk = self._decode_chunk_fixed_length(latent_chunk, target_chunk_size)
 
             if upsample_factor is None:
                 upsample_factor = audio_chunk.shape[-1] / latent_chunk.shape[-1]
@@ -127,14 +154,14 @@ class VaeDecodeChunksMixin:
 
         return torch.cat(decoded_audio_list, dim=-1)
 
-    def _tiled_decode_offload_cpu(self, latents, bsz, latent_frames, stride, overlap, num_steps):
+    def _tiled_decode_offload_cpu(self, latents, bsz, latent_frames, stride, overlap, num_steps, chunk_size: int = 0):
         """Decode chunks on GPU and copy trimmed audio cores to a CPU buffer."""
+        _check_cancel()
+        target_chunk_size = chunk_size if chunk_size > 0 else (stride + 2 * overlap)
         first_core_end = min(stride, latent_frames)
         first_win_end = min(latent_frames, first_core_end + overlap)
         first_latent_chunk = latents[:, :, 0:first_win_end]
-        first_decoder_output = self.vae.decode(first_latent_chunk)
-        first_audio_chunk = first_decoder_output.sample
-        del first_decoder_output
+        first_audio_chunk = self._decode_chunk_fixed_length(first_latent_chunk, target_chunk_size)
 
         upsample_factor = first_audio_chunk.shape[-1] / first_latent_chunk.shape[-1]
         audio_channels = first_audio_chunk.shape[1]
@@ -154,15 +181,14 @@ class VaeDecodeChunksMixin:
         del first_audio_chunk, first_audio_core, first_latent_chunk
 
         for i in tqdm(range(1, num_steps), desc="Decoding audio chunks", disable=self.disable_tqdm):
+            _check_cancel()
             core_start = i * stride
             core_end = min(core_start + stride, latent_frames)
             win_start = max(0, core_start - overlap)
             win_end = min(latents.shape[-1], core_end + overlap)
 
             latent_chunk = latents[:, :, win_start:win_end]
-            decoder_output = self.vae.decode(latent_chunk)
-            audio_chunk = decoder_output.sample
-            del decoder_output
+            audio_chunk = self._decode_chunk_fixed_length(latent_chunk, target_chunk_size)
 
             added_start = core_start - win_start
             trim_start = int(round(added_start * upsample_factor))
