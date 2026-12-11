@@ -193,8 +193,6 @@ beforeEach(async () => {
   process.env.COMPOSE_API_URL = 'https://compose.invalid';
   process.env.RAWCHUNKS_TREASURY_ADDRESS = TREASURY_EVM;
   process.env.NETWORK_MODE = 'testnet';
-  delete process.env.COMPOSE_JWT_SECRET;
-  delete process.env.COMPOSE_SESSION_SECRET;
 
   storageMocks.readAudio.mockReset().mockResolvedValue({ buffer: AUDIO_BYTES, contentType: 'audio/wav' });
   creditMocks.authenticate.mockReset().mockImplementation(async (req: any) => {
@@ -475,7 +473,7 @@ describe('ACRCloud container auto-discovery and HMAC verification', () => {
     const secret = webhook.deriveWebhookSecret(TEST_PAT);
     const hexSig = signWebhook(body);
     const b64Sig = createHmac('sha256', secret).update(body).digest('base64');
-    const ts = '1796577600';
+    const ts = String(Math.floor(Date.now() / 1000));
     const kvSig = `kid=checks,t=${ts},v1=${createHmac('sha256', secret).update(`${ts}.${body}`).digest('hex')}`;
     const sha1B64 = createHmac('sha1', secret).update(body).digest('base64');
 
@@ -483,7 +481,7 @@ describe('ACRCloud container auto-discovery and HMAC verification', () => {
     expect(webhook.verifyWebhookSignature(body, { 'x-hub-signature-256': `sha256=${hexSig}` })).toBe(true);
     expect(webhook.verifyWebhookSignature(body, { 'x-signature': b64Sig })).toBe(true);
     expect(webhook.verifyWebhookSignature(body, { 'x-signature': kvSig })).toBe(true);
-    expect(webhook.verifyWebhookSignature(body, { 'x-signature': sha1B64 })).toBe(true);
+    expect(webhook.verifyWebhookSignature(body, { 'x-signature': sha1B64 })).toBe(false);
     expect(webhook.verifyWebhookSignature(body, {})).toBe(false);
     expect(webhook.verifyWebhookSignature(body, { 'x-acr-signature': 'deadbeef' })).toBe(false);
     expect(webhook.verifyWebhookSignature(`${body} `, { 'x-acr-signature': hexSig })).toBe(false);
@@ -992,7 +990,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
 
     // Timestamped HMAC verification
     const rawBody = '{"file_id":"acr-file-999","state":1}';
-    const ts = '1796577600';
+    const ts = String(Math.floor(Date.now() / 1000));
     const tsSig = createHmac('sha256', webhook.deriveWebhookSecret(TEST_PAT))
       .update(`${ts}.${rawBody}`)
       .digest('hex');
