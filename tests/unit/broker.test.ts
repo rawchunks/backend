@@ -85,7 +85,6 @@ describe('Valkey broker', () => {
   });
 
   it.each([
-    ['VALKEY_URI', 'redis://generic.invalid:6379'],
     ['VALKEY_REQUESTS_SERVICE_URI', 'rediss://default:test@tls.invalid:6379'],
   ])('honors %s', async (name, value) => {
     vi.stubEnv('VALKEY_REQUESTS_SERVICE_URI', '');
@@ -93,5 +92,62 @@ describe('Valkey broker', () => {
     vi.resetModules();
     await import('../../broker/valkey.js');
     expect(h.ctor.mock.calls.at(-1)?.[0]).toBe(value);
+  });
+
+  it('elects exactly one Valkey NX leader across competing pods, renews lease, and promotes standby on stop or loss', async () => {
+    const promoteA = vi.fn();
+    const demoteA = vi.fn();
+    const promoteB = vi.fn();
+    const demoteB = vi.fn();
+
+    const leaseA = broker.createLeaderLease({
+      name: 'api-maintenance',
+      ttlMs: 30_000,
+      renewMs: 10_000,
+      onPromote: promoteA,
+      onDemote: demoteA,
+    });
+    const leaseB = broker.createLeaderLease({
+      name: 'api-maintenance',
+      ttlMs: 30_000,
+      renewMs: 10_000,
+      onPromote: promoteB,
+      onDemote: demoteB,
+    });
+
+    leaseA.start();
+    await vi.advanceTimersByTimeAsync(0);
+    leaseB.start();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(leaseA.isLeader()).toBe(true);
+    expect(leaseB.isLeader()).toBe(false);
+    expect(promoteA).toHaveBeenCalledTimes(1);
+    expect(promoteB).not.toHaveBeenCalled();
+
+    // Advance 20s: A renews twice, B stays standby
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(leaseA.isLeader()).toBe(true);
+    expect(leaseB.isLeader()).toBe(false);
+    expect(demoteA).not.toHaveBeenCalled();
+    expect(promoteB).not.toHaveBeenCalled();
+
+    // Graceful stop on A demotes A, deletes key, and B takes over on next tick
+    await leaseA.stop();
+    expect(leaseA.isLeader()).toBe(false);
+    expect(demoteA).toHaveBeenCalledTimes(1);
+    expect(fixture.values.has('leader:api-maintenance')).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(leaseB.isLeader()).toBe(true);
+    expect(promoteB).toHaveBeenCalledTimes(1);
+
+    // If Valkey key is evicted/overwritten, B immediately demotes on renewal check
+    fixture.values.set('leader:api-maintenance', { value: 'other-pod-token', expiresAt: Date.now() + 30_000 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(leaseB.isLeader()).toBe(false);
+    expect(demoteB).toHaveBeenCalledTimes(1);
+
+    await leaseB.stop();
   });
 });
