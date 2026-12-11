@@ -7,9 +7,11 @@ import rateLimit from '@fastify/rate-limit';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
 import { getFacilitatorChains, getNetworkMode } from './broker/chains.js';
+import { applyExposedHeaders, PaymentError } from './broker/compose.js';
+import { resolveErrorStatus, sanitizeClientError } from './broker/errors.js';
 import { installPaymentLifecycle } from './broker/payment.js';
 import { recoverPayments } from './broker/recovery.js';
-import { closeSubscriptions, valkey } from './broker/valkey.js';
+import { closeSubscriptions, createLeaderLease, valkey, type LeaderLease } from './broker/valkey.js';
 import { authRouter } from './auth/router.js';
 import { hydrateVerifiedSession } from './auth/session.js';
 import { isTrustedOrigin } from './auth/token.js';
@@ -18,26 +20,37 @@ import { oauthRouter } from './oauth/router.js';
 import { databaseRouter } from './databases/router.js';
 import { showcaseRouter } from './databases/showcase.js';
 import { runMigrations } from './databases/migrate.js';
+import { flushBufferedSongPlays } from './databases/social.js';
 import { generationRouter } from './generation/router.js';
 import { editingRouter, frontierEditingRouter } from './editing/router.js';
 import { storageRouter, ipfsRouter } from './storage/router.js';
+import { drainInFlightUploads, serveInternalMedia } from './storage/r2.js';
 import { roomsRouter } from './broker/rooms.js';
 import { scribeRouter } from './scribe/router.js';
 import { scribeQueue } from './scribe/queue.js';
 import { vibeRouter } from './agents/vibe/router.js';
-import { strudelRouter } from './agents/composer/router.js';
-import { studioRouter } from './agents/studio/router.js';
+import { strudelRouter } from './agents/editor/composer/router.js';
+import { editorRouter } from './agents/editor/router.js';
 import { mixRouter } from './agents/mix/router.js';
 import { directorRouter } from './agents/director/router.js';
 import { abortAllDirectorJobs } from './agents/director/jobs.js';
 import { voiceRouter } from './voice/router.js';
 import { voiceService } from './voice/service.js';
+import { purgeExpiredVerifications, verifyVoiceRoutes } from './voice/verify.js';
+import { takedownRoutes } from './voice/takedown.js';
+import { getRootCertPem } from './generation/provenance.js';
 import { checksRouter } from './checks/router.js';
 import { checksService } from './checks/service.js';
+import { reconcileSampleScans } from './checks/samples.js';
 import { optionsRouter } from './options/router.js';
 import { creditsRouter } from './credits/router.js';
 import { creditStore } from './credits/store.js';
 import { installCreditBilling, startCreditRecovery } from './credits/billing.js';
+import { isSwapProvider } from './credits/swap.js';
+import { startOnrampRecovery } from './onramp/bridge.js';
+import { onrampRouter } from './onramp/router.js';
+import { onrampStore } from './onramp/store.js';
+import { assertStripeConfig } from './onramp/stripe.js';
 import { snippetRouter } from './snippets/router.js';
 import { snippetQueue } from './snippets/service.js';
 
@@ -46,10 +59,65 @@ dotenv.config({ path: resolve(process.cwd(), '.env') });
 const PORT = parseInt(process.env.PORT || '3005', 10);
 const HOST = process.env.HOST || '0.0.0.0';
 
+const ALIAS_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const ALIAS_POST_METHODS = new Set(['POST', 'OPTIONS']);
+const ALIAS_EXACT = new Map<string, { target: string; methods: ReadonlySet<string> }>([
+  ['/generate', { target: '/api/generation/generate', methods: ALIAS_POST_METHODS }],
+  ['/songs', { target: '/api/songs', methods: ALIAS_READ_METHODS }],
+  ['/earnings', { target: '/api/earnings', methods: ALIAS_READ_METHODS }],
+  ['/sample', { target: '/api/generation/sample', methods: ALIAS_POST_METHODS }],
+  ['/format', { target: '/api/generation/format', methods: ALIAS_POST_METHODS }],
+  ['/edit', { target: '/api/editing/edit', methods: ALIAS_POST_METHODS }],
+  ['/layer', { target: '/api/editing/layer', methods: ALIAS_POST_METHODS }],
+  ['/extend', { target: '/api/editing/extend', methods: ALIAS_POST_METHODS }],
+  ['/accompany', { target: '/api/editing/accompany', methods: ALIAS_POST_METHODS }],
+  ['/remix', { target: '/api/editing/remix', methods: ALIAS_POST_METHODS }],
+  ['/isolate', { target: '/api/editing/isolate', methods: ALIAS_POST_METHODS }],
+  ['/reset', { target: '/api/editing/reset', methods: ALIAS_POST_METHODS }],
+  ['/voice', { target: '/voices', methods: ALIAS_POST_METHODS }],
+  ['/user', { target: '/api/user', methods: new Set(['PUT', 'OPTIONS']) }],
+  ['/user/profile', { target: '/api/user/profile', methods: new Set(['PATCH', 'PUT', 'POST', 'OPTIONS']) }],
+  ['/user/consent', { target: '/api/user/consent', methods: new Set(['POST', 'PUT', 'OPTIONS']) }],
+  ['/user/guides', { target: '/api/user/guides', methods: new Set(['POST', 'PUT', 'OPTIONS']) }],
+]);
+
+function rewriteAliasUrl(req: { method?: string; url?: string }): string {
+  const rawUrl = req.url || '/';
+  const qIdx = rawUrl.indexOf('?');
+  const pathname = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+  const search = qIdx === -1 ? '' : rawUrl.slice(qIdx);
+  const method = (req.method || 'GET').toUpperCase();
+
+  const exact = ALIAS_EXACT.get(pathname);
+  if (exact && exact.methods.has(method)) {
+    return `${exact.target}${search}`;
+  }
+
+  if (ALIAS_READ_METHODS.has(method)) {
+    const segments = pathname.split('/');
+    if (segments.length === 3 && segments[2].length > 0) {
+      if (segments[1] === 'status') return `/api/generation/status/${segments[2]}${search}`;
+      if (segments[1] === 'songs') return `/api/songs/${segments[2]}${search}`;
+      if (segments[1] === 'stream') return `/api/songs/${segments[2]}/stream${search}`;
+      if (segments[1] === 'user') return `/api/user/${segments[2]}${search}`;
+    } else if (segments.length === 4 && segments[2].length > 0 && segments[3].length > 0) {
+      if (segments[1] === 'songs' && segments[3] === 'stream') {
+        return `/api/songs/${segments[2]}/stream${search}`;
+      }
+      if (segments[1] === 'user' && (segments[2] === 'consent' || segments[2] === 'guides')) {
+        return `/api/user/${segments[2]}/${segments[3]}${search}`;
+      }
+    }
+  }
+
+  return rawUrl;
+}
+
 const app = Fastify({
   trustProxy: true,
   bodyLimit: 20 * 1024 * 1024,
   requestTimeout: 0,
+  rewriteUrl: (req) => rewriteAliasUrl(req),
   logger: {
     level: process.env.LOG_LEVEL || 'info',
   },
@@ -91,10 +159,15 @@ async function main() {
           'x-session-budget-used',
           'x-session-budget-locked',
           'x-session-budget-remaining',
+          'x-key-budget-limit',
+          'x-key-budget-used',
+          'x-key-budget-reserved',
+          'x-key-budget-remaining',
           'x-credit-hold-id',
           'x-credit-charged-atomics',
           'x-creator-exempt',
           'x-session-invalid',
+          'Server-Timing',
           'Accept-Ranges',
           'Content-Range',
           'Content-Length',
@@ -115,13 +188,43 @@ async function main() {
   // Hydrate verified session identity once per request (~0.01ms local HMAC fast path; cached Thirdweb/Compose fallback)
   app.addHook('preHandler', hydrateVerifiedSession);
 
+  // Enforce HSTS across all API responses behind HTTPS ingress
+  app.addHook('onSend', async (_request, reply, payload) => {
+    if (!reply.getHeader('Strict-Transport-Security')) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    return payload;
+  });
+
+  // Global fail-closed error sanitizer: log full diagnostics server-side, never leak paths/URLs/vendors/infra
+  app.setErrorHandler((err, request, reply) => {
+    if (err instanceof PaymentError) {
+      applyExposedHeaders(reply, err.headers);
+      return reply.status(err.statusCode).send(err.body);
+    }
+    const status = resolveErrorStatus(err, 500);
+    if (status >= 500) {
+      request.log.error(err, 'Unhandled API request error');
+    } else {
+      request.log.warn({ err, status }, 'API client request error');
+    }
+    return reply.status(status).send({
+      error: sanitizeClientError(err, 'Request failed. Please try again.'),
+    });
+  });
+
   // Zero-I/O in-memory anti-bot rate limiter keyed by verified user (or real client IP behind GCE Ingress)
   await app.register(rateLimit, {
     global: true,
     hook: 'preHandler',
     max: process.env.VITEST ? 10_000 : 300,
     timeWindow: '1 minute',
-    allowList: (req) => req.method === 'OPTIONS' || req.url === '/' || req.url === '/health',
+    allowList: (req) => {
+      const rawUrl = req.url || '';
+      const qIdx = rawUrl.indexOf('?');
+      const path = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
+      return req.method === 'OPTIONS' || path === '/' || path === '/health' || path === '/api/webhooks/stripe';
+    },
     keyGenerator: (req) => (req as any).verifiedSession?.sub || req.ip,
   });
 
@@ -169,31 +272,52 @@ async function main() {
     };
   });
 
+  app.get('/internal/media', { config: { rateLimit: false } }, (request, reply) => serveInternalMedia(request, reply));
+
+  app.get('/.well-known/c2pa.pem', async (_request, reply) => {
+    const pem = getRootCertPem();
+    if (!pem) {
+      return reply.code(404).send({ error: 'Content provenance certificate is not configured' });
+    }
+    reply.header('Content-Type', 'application/x-pem-file; charset=utf-8');
+    reply.header('Cache-Control', 'public, max-age=3600');
+    return reply.send(pem);
+  });
+
   // Register Namespaced Service Routes
   await app.register(optionsRouter, { prefix: '/api' });
+  const swapProvider = isSwapProvider();
+  let creditsInstance: ReturnType<typeof creditStore> | undefined;
   if (process.env.CREDITS_ENABLED === 'true') {
     if (!process.env.THIRDWEB_CLIENT_ID || !process.env.CREDITS_IDENTITY_FACTORY_ADDRESS) {
       throw new Error('Credit ownership verification is not configured');
     }
-    if (mode === 'testnet' && (!process.env.PAYPAL_CLIENT_ID || !process.env.PAYPAL_CLIENT_SECRET || !process.env.COINFLOW_SANDBOX_API_KEY)) {
-      throw new Error('Testnet credit payment configuration is incomplete');
+    if (swapProvider) {
+      if (mode === 'testnet' && (!process.env.PAYPAL_CLIENT_ID || !process.env.PAYPAL_CLIENT_SECRET || !process.env.COINFLOW_SANDBOX_API_KEY)) {
+        throw new Error('Testnet credit payment configuration is incomplete');
+      }
+      if (mode === 'mainnet' && !process.env.THIRDWEB_WEBHOOK_SECRET) {
+        throw new Error('Mainnet Thirdweb webhook secret is not configured');
+      }
     }
-    if (mode === 'mainnet' && !process.env.THIRDWEB_WEBHOOK_SECRET) {
-      throw new Error('Mainnet Thirdweb webhook secret is not configured');
-    }
-    const credits = creditStore();
-    await credits.migrate();
+    creditsInstance = creditStore();
+    await creditsInstance.migrate();
     await app.register(creditsRouter, { prefix: '/api' });
-    startCreditRecovery(app, credits, mode);
+    app.addHook('onClose', async () => {
+      await creditsInstance?.pool.end?.();
+    });
   }
-  let paymentRecoveryRunning = false;
-  const paymentRecovery = setInterval(() => {
-    if (paymentRecoveryRunning) return;
-    paymentRecoveryRunning = true;
-    void recoverPayments().catch(() => app.log.warn('Payment recovery will retry')).finally(() => { paymentRecoveryRunning = false; });
-  }, 30000);
-  paymentRecovery.unref();
-  app.addHook('onClose', async () => { clearInterval(paymentRecovery); });
+
+  let onrampInstance: ReturnType<typeof onrampStore> | undefined;
+  if (!swapProvider) {
+    assertStripeConfig(mode);
+    onrampInstance = onrampStore();
+    await onrampInstance.migrate();
+    await app.register(onrampRouter, { prefix: '/api' });
+    app.addHook('onClose', async () => {
+      await onrampInstance?.close();
+    });
+  }
 
   await app.register(databaseRouter, { prefix: '/api' });
   await app.register(showcaseRouter, { prefix: '/api' });
@@ -203,7 +327,7 @@ async function main() {
   await app.register(storageRouter, { prefix: '/api/storage' });
   await app.register(ipfsRouter, { prefix: '/api/ipfs' });
   await app.register(roomsRouter, { prefix: '/api/rooms' });
-  await app.register(studioRouter, { prefix: '/api/studio' });
+  await app.register(editorRouter, { prefix: '/api/editor' });
   await app.register(mixRouter, { prefix: '/api/mix' });
   await app.register(vibeRouter, { prefix: '/api/vibe' });
   await app.register(vibeRouter, { prefix: '/vibe' });
@@ -215,6 +339,9 @@ async function main() {
   await app.register(scribeRouter, { prefix: '/lyrics' });
   await app.register(voiceRouter, { prefix: '/api/voices' });
   await app.register(voiceRouter, { prefix: '/voices' });
+  await app.register(verifyVoiceRoutes, { prefix: '/api/voices' });
+  await app.register(verifyVoiceRoutes, { prefix: '/voices' });
+  await app.register(takedownRoutes, { prefix: '/api' });
   await app.register(checksRouter, { prefix: '/api/checks' });
   await app.register(checksRouter, { prefix: '/checks' });
   await app.register(oauthRouter, { prefix: '/api/oauth' });
@@ -223,59 +350,114 @@ async function main() {
   await app.register(blogRouter, { prefix: '/api/blog' });
   await app.register(snippetRouter);
 
-  // Top-level clean one-word developer endpoints for external integrations & SDK
-  const forward = (url: string) => async (req: any, reply: any) => {
-    const res = await app.inject({
-      method: req.method,
-      url,
-      query: req.query,
-      payload: req.body,
-      headers: req.headers,
-    });
-    return reply.code(res.statusCode).headers(res.headers).send(res.body);
+  let sampleSweepTimer: ReturnType<typeof setInterval> | undefined;
+  let sampleSweepRunning = false;
+  let verifyExpiryTimer: ReturnType<typeof setInterval> | undefined;
+  let verifyExpiryRunning = false;
+  let paymentRecoveryTimer: ReturnType<typeof setInterval> | undefined;
+  let paymentRecoveryRunning = false;
+  let stopCreditRecovery: (() => void) | undefined;
+  let stopOnrampRecovery: (() => void) | undefined;
+  let playFlushTimer: ReturnType<typeof setInterval> | undefined;
+  let playFlushRunning = false;
+  let maintenanceLeader: LeaderLease | undefined;
+
+  const startMaintenanceWorkers = () => {
+    voiceService.start();
+    checksService.start();
+    scribeQueue.start();
+    snippetQueue.start();
+    if (creditsInstance && !stopCreditRecovery) {
+      stopCreditRecovery = startCreditRecovery(app, creditsInstance, mode);
+    }
+    if (onrampInstance && !stopOnrampRecovery) {
+      stopOnrampRecovery = startOnrampRecovery(app, onrampInstance);
+    }
+    if (!paymentRecoveryTimer) {
+      paymentRecoveryTimer = setInterval(() => {
+        if (paymentRecoveryRunning) return;
+        paymentRecoveryRunning = true;
+        void recoverPayments()
+          .catch(() => app.log.warn('Payment recovery will retry'))
+          .finally(() => {
+            paymentRecoveryRunning = false;
+          });
+      }, 30_000);
+      paymentRecoveryTimer.unref();
+    }
+    if (!playFlushTimer) {
+      playFlushTimer = setInterval(() => {
+        if (playFlushRunning) return;
+        playFlushRunning = true;
+        void flushBufferedSongPlays()
+          .catch(() => app.log.warn('Play count flush will retry'))
+          .finally(() => {
+            playFlushRunning = false;
+          });
+      }, 60_000);
+      playFlushTimer.unref();
+    }
+    if (!sampleSweepTimer) {
+      sampleSweepTimer = setInterval(() => {
+        if (sampleSweepRunning) return;
+        sampleSweepRunning = true;
+        void reconcileSampleScans()
+          .catch(() => app.log.warn('Sample scan reconciliation will retry'))
+          .finally(() => {
+            sampleSweepRunning = false;
+          });
+      }, 15_000);
+      sampleSweepTimer.unref();
+    }
+    if (!verifyExpiryTimer) {
+      verifyExpiryTimer = setInterval(() => {
+        if (verifyExpiryRunning) return;
+        verifyExpiryRunning = true;
+        void purgeExpiredVerifications()
+          .catch(() => app.log.warn('Verification staging cleanup will retry'))
+          .finally(() => {
+            verifyExpiryRunning = false;
+          });
+      }, 300_000);
+      verifyExpiryTimer.unref();
+    }
   };
 
-  app.post('/generate', forward('/api/generation/generate'));
-  app.get('/status/:taskId', async (req: any, reply) => forward(`/api/generation/status/${encodeURIComponent(req.params.taskId)}`)(req, reply));
-  app.get('/songs', forward('/api/songs'));
-  app.get('/earnings', forward('/api/earnings'));
-  app.get('/songs/:id', async (req: any, reply: any) => forward(`/api/songs/${encodeURIComponent(req.params.id)}`)(req, reply));
-  app.get('/songs/:id/stream', async (req: any, reply: any) => forward(`/api/songs/${encodeURIComponent(req.params.id)}/stream`)(req, reply));
-  app.get('/stream/:id', async (req: any, reply: any) => forward(`/api/songs/${encodeURIComponent(req.params.id)}/stream`)(req, reply));
-  app.post('/sample', forward('/api/generation/sample'));
-  app.post('/format', forward('/api/generation/format'));
-  app.post('/edit', forward('/api/editing/edit'));
-  app.post('/layer', forward('/api/editing/layer'));
-  app.post('/extend', forward('/api/editing/extend'));
-  app.post('/accompany', forward('/api/editing/accompany'));
-  app.post('/remix', forward('/api/editing/remix'));
-  app.post('/isolate', forward('/api/editing/isolate'));
-  app.post('/reset', forward('/api/editing/reset'));
-  app.post('/voice', forward('/voices'));
-  app.put('/user', forward('/api/user'));
-  app.patch('/user/profile', forward('/api/user/profile'));
-  app.put('/user/profile', forward('/api/user/profile'));
-  app.post('/user/profile', forward('/api/user/profile'));
-  app.get('/user/:address', async (req: any, reply: any) => {
-    return forward(`/api/user/${encodeURIComponent(req.params.address)}`)(req, reply);
-  });
-  app.post('/user/consent', forward('/api/user/consent'));
-  app.put('/user/consent', forward('/api/user/consent'));
-  app.get('/user/consent/:address', async (req: any, reply: any) => {
-    return forward(`/api/user/consent/${encodeURIComponent(req.params.address)}`)(req, reply);
-  });
-  app.post('/user/guides', forward('/api/user/guides'));
-  app.put('/user/guides', forward('/api/user/guides'));
-  app.get('/user/guides/:address', async (req: any, reply: any) => {
-    return forward(`/api/user/guides/${encodeURIComponent(req.params.address)}`)(req, reply);
-  });
-
-  app.addHook('onClose', async () => {
-    await abortAllDirectorJobs(5_000);
+  const stopMaintenanceWorkers = async () => {
+    if (stopCreditRecovery) {
+      stopCreditRecovery();
+      stopCreditRecovery = undefined;
+    }
+    if (stopOnrampRecovery) {
+      stopOnrampRecovery();
+      stopOnrampRecovery = undefined;
+    }
+    if (paymentRecoveryTimer) {
+      clearInterval(paymentRecoveryTimer);
+      paymentRecoveryTimer = undefined;
+    }
+    if (playFlushTimer) {
+      clearInterval(playFlushTimer);
+      playFlushTimer = undefined;
+    }
+    if (sampleSweepTimer) {
+      clearInterval(sampleSweepTimer);
+      sampleSweepTimer = undefined;
+    }
+    if (verifyExpiryTimer) {
+      clearInterval(verifyExpiryTimer);
+      verifyExpiryTimer = undefined;
+    }
     await checksService.stop();
     await snippetQueue.stop();
     await scribeQueue.stop();
     await voiceService.stop();
+  };
+
+  app.addHook('onClose', async () => {
+    await maintenanceLeader?.stop();
+    await abortAllDirectorJobs(5_000);
+    await stopMaintenanceWorkers();
     await closeSubscriptions();
     await valkey.quit();
   });
@@ -284,7 +466,14 @@ async function main() {
     if (shuttingDown) return;
     shuttingDown = true;
     void (async () => {
-      await abortAllDirectorJobs(15_000).catch(() => {});
+      await Promise.all([
+        abortAllDirectorJobs(15_000).catch((err) => {
+          app.log.warn(err, 'Failed to abort director jobs during shutdown');
+        }),
+        drainInFlightUploads(25_000).catch((err) => {
+          app.log.warn(err, 'Failed to drain in-flight uploads during shutdown');
+        }),
+      ]);
       await app.close();
     })().catch((error) => {
       app.log.error(error, 'Failed to drain API connections');
@@ -301,10 +490,23 @@ async function main() {
   try {
     await app.listen({ port: PORT, host: HOST });
     if (databaseReady) {
-      voiceService.start();
-      checksService.start();
-      scribeQueue.start();
-      snippetQueue.start();
+      maintenanceLeader = createLeaderLease({
+        name: 'api-maintenance',
+        ttlMs: 30_000,
+        renewMs: 10_000,
+        onPromote: () => {
+          app.log.info('Acquired API maintenance leader lease');
+          startMaintenanceWorkers();
+        },
+        onDemote: async () => {
+          app.log.info('Released API maintenance leader lease');
+          await stopMaintenanceWorkers();
+        },
+        onError: (err) => {
+          app.log.warn(err, 'API maintenance leader lease error');
+        },
+      });
+      maintenanceLeader.start();
     }
     app.log.info(`RawChunks Backend running at http://${HOST}:${PORT}`);
   } catch (err) {
