@@ -1,0 +1,1374 @@
+"""Gate 4 Clean-Room Frontier `MuScriptor` (105M Flagship + Distilled WebGPU) Multi-Instrument AMT Trainer.
+
+Trains a frontier commercial-clean polyphonic Automatic Music Transcription (AMT) Macaron Conformer-RoPE
+model (`muscriptor-clean`, MIT) strictly on commercial-clean multi-instrument corpora (`SPDMX`, `GuitarSet`,
+`NSynth`, consented studio stems — ZERO MAESTRO, ZERO Slakh2100, ZERO Lakh MIDI, ZERO NC/SA/ND data):
+  - Flagship capacity (`dim=512, depth=12, heads=8`, ~105M params at `288`-bin log-mel @ 24 kHz / 50 Hz)
+    with **Multi-Instrument FiLM Conditioning** across 9 structured GM families (`mix`, `piano`, `guitar`,
+    `bass`, `strings`, `brass`, `winds`, `synth`, `vocals`)
+  - Preserves exact `MuScriptor(dim=64, depth=2, heads=4)` / `n_mels=229` contract for lightweight tests
+  - Soft Gaussian onset/offset targets (`sigma_frames=1.0`) + asymmetric focal BCE + onset-masked velocity L1
+  - Dynamic SPDMX multitrack stem-subset mixing + PaRIRset RIR + exact pitch-shift augmentation
+  - Real `mir_eval.transcription` 50 ms Note Onset / Onset+Offset / Onset+Velocity F1 evaluator + hard gates
+  - Distilled Lane-2 WebGPU student exporter (`muscriptor-webgpu.onnx` + `muscriptor-webgpu-int8.onnx`)
+"""
+from __future__ import annotations
+
+import argparse
+import inspect
+import json
+import math
+import os
+from pathlib import Path
+import random
+import sys
+from typing import Any, Mapping, Optional, Sequence
+
+import numpy as np
+from scipy.signal import fftconvolve
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, Dataset
+from torch.utils.data.distributed import DistributedSampler
+
+from common import (
+    DEFAULT_MAX_WALL_SEC,
+    EXIT_CODE_RESUME,
+    MilestoneSyncer,
+    ModelEMA,
+    SliceBudget,
+    append_eval_history,
+    build_warmup_cosine_scheduler,
+    cleanup_ddp,
+    configure_blackwell_runtime,
+    ddp_barrier,
+    ddp_restore_resume_checkpoint,
+    ddp_save_checkpoint_atomic,
+    init_ddp,
+    load_checkpoint_safe,
+    maybe_compile_model,
+    publish_clean_artifact_bundle,
+    read_audio,
+    read_audio_crop,
+    read_audio_info,
+    resample_audio,
+    resolve_gcs_bucket,
+    resolve_num_workers,
+    resolve_prepared_root,
+    restore_resume_checkpoint,
+    save_checkpoint_atomic,
+    unwrap_model,
+    validate_corpus_provenance,
+)
+from corpora import validate_manifest_for_target
+
+AMT_SAMPLE_RATE = 24000
+AMT_N_FFT = 2048
+AMT_HOP = 480  # exact 50 Hz (20 ms/frame at 24 kHz)
+AMT_FPS = AMT_SAMPLE_RATE / float(AMT_HOP)
+AMT_N_MELS_DEFAULT = 229
+AMT_N_MELS_FLAGSHIP = 288
+AMT_MAX_WINDOW_FRAMES = 500  # 10.0s trained RoPE horizon @ 50 Hz
+MIDI_MIN = 21  # A0
+MIDI_MAX = 108  # C8
+NUM_KEYS = 88
+
+INSTRUMENT_FAMILIES: tuple[str, ...] = (
+    "mix",
+    "piano",
+    "guitar",
+    "bass",
+    "strings",
+    "brass",
+    "winds",
+    "synth",
+    "vocals",
+)
+INSTRUMENT_TO_ID: dict[str, int] = {name: idx for idx, name in enumerate(INSTRUMENT_FAMILIES)}
+
+MUSCRIPTOR_QUALITY_GATES: dict[str, tuple[str, float]] = {
+    "onset_f1": ("ge", 0.88),
+    "onset_offset_f1": ("ge", 0.76),
+    "onset_vel_f1": ("ge", 0.82),
+    "onnx_max_diff": ("le", 1e-4),
+}
+
+
+def _onnx_export_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"opset_version": 17, "do_constant_folding": True}
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs["dynamo"] = False
+    return kwargs
+
+
+class _RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.eps = float(eps)
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        inv_rms = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps).to(x.dtype)
+        return x * inv_rms * self.weight
+
+
+class _RotarySelfAttention(nn.Module):
+    """ONNX-opset-17-native bidirectional multi-head self-attention with dynamic RoPE."""
+
+    def __init__(self, dim: int, heads: int = 8) -> None:
+        super().__init__()
+        if dim % heads != 0 or (dim // heads) % 2 != 0:
+            raise ValueError(f"dim={dim} must be divisible by heads={heads} with even head_dim")
+        self.dim = int(dim)
+        self.heads = int(heads)
+        self.head_dim = self.dim // self.heads
+        self.scale = 1.0 / math.sqrt(float(self.head_dim))
+        self.qkv = nn.Linear(self.dim, self.dim * 3, bias=False)
+        self.out_proj = nn.Linear(self.dim, self.dim, bias=False)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.head_dim, 2, dtype=torch.float32) / float(self.head_dim)))
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def _apply_rope(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        half = self.head_dim // 2
+        x1 = x[..., :half]
+        x2 = x[..., half:]
+        return torch.cat([x1 * cos - x2 * sin, x1 * sin + x2 * cos], dim=-1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x.shape
+        qkv = self.qkv(x).reshape(b, t, 3, self.heads, self.head_dim)
+        q = qkv[:, :, 0].transpose(1, 2)
+        k = qkv[:, :, 1].transpose(1, 2)
+        v = qkv[:, :, 2].transpose(1, 2)
+        pos = torch.arange(t, device=x.device, dtype=torch.float32)
+        freqs = pos.unsqueeze(-1) * self.inv_freq.to(device=x.device, dtype=torch.float32).unsqueeze(0)
+        cos = torch.cos(freqs).to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+        sin = torch.sin(freqs).to(dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+        q = self._apply_rope(q, cos, sin)
+        k = self._apply_rope(k, cos, sin)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale
+        attn = torch.softmax(scores, dim=-1)
+        out = torch.matmul(attn, v).transpose(1, 2).reshape(b, t, self.dim)
+        return self.out_proj(out)
+
+
+class _ConformerConvModule(nn.Module):
+    """Conformer gated depthwise-separable temporal convolution module (k=31, opset-17 native)."""
+
+    def __init__(self, dim: int, kernel_size: int = 31) -> None:
+        super().__init__()
+        self.norm = _RMSNorm(dim)
+        self.pw1 = nn.Conv1d(dim, dim * 2, kernel_size=1)
+        self.dw = nn.Conv1d(dim, dim, kernel_size=kernel_size, padding=kernel_size // 2, groups=dim, bias=False)
+        self.bn = nn.BatchNorm1d(dim)
+        self.pw2 = nn.Conv1d(dim, dim, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x).transpose(1, 2)
+        u, g = self.pw1(h).chunk(2, dim=1)
+        h = u * torch.sigmoid(g)
+        h = self.pw2(F.silu(self.bn(self.dw(h))))
+        return h.transpose(1, 2)
+
+
+class _SwiGLUFeedForward(nn.Module):
+    def __init__(self, dim: int, mult: int = 4) -> None:
+        super().__init__()
+        hidden = int(dim * mult)
+        self.norm = _RMSNorm(dim)
+        self.ff_in = nn.Linear(dim, hidden * 2, bias=False)
+        self.ff_out = nn.Linear(hidden, dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a, b = self.ff_in(self.norm(x)).chunk(2, dim=-1)
+        return self.ff_out(F.silu(a) * b)
+
+
+class _MuScriptorConformerBlock(nn.Module):
+    """Macaron Conformer-RoPE block: 0.5*FFN1 -> RoPE Self-Attention -> Conv(k=31) -> 0.5*FFN2."""
+
+    def __init__(self, dim: int, heads: int = 8, ff_mult: int = 4) -> None:
+        super().__init__()
+        self.ff1 = _SwiGLUFeedForward(dim, mult=ff_mult)
+        self.norm_attn = _RMSNorm(dim)
+        self.attn = _RotarySelfAttention(dim, heads=heads)
+        self.conv = _ConformerConvModule(dim, kernel_size=31)
+        self.ff2 = _SwiGLUFeedForward(dim, mult=ff_mult)
+        self.final_norm = _RMSNorm(dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x + 0.5 * self.ff1(x)
+        x = x + self.attn(self.norm_attn(x))
+        x = x + self.conv(x)
+        x = x + 0.5 * self.ff2(x)
+        return self.final_norm(x)
+
+
+class MuScriptor(nn.Module):
+    """Commercial-clean MIT polyphonic AMT Macaron Conformer-RoPE (~105M flagship at `dim=512, depth=12, n_mels=288`).
+
+    Includes multi-instrument FiLM conditioning (`instrument_id: Optional[Tensor]`) and 4 joint
+    framewise 88-key heads (`onset_logits`, `frame_logits`, `offset_logits`, `velocity_pred`).
+    """
+
+    def __init__(
+        self,
+        n_mels: int = AMT_N_MELS_DEFAULT,
+        dim: int = 512,
+        depth: int = 12,
+        heads: int = 8,
+        ff_mult: int = 4,
+        num_instruments: int = len(INSTRUMENT_FAMILIES),
+        grad_checkpoint: bool = False,
+    ) -> None:
+        super().__init__()
+        self.n_mels = int(n_mels)
+        self.dim = int(dim)
+        self.depth = int(depth)
+        self.heads = int(heads)
+        self.ff_mult = int(ff_mult)
+        self.num_instruments = int(num_instruments)
+        self.grad_checkpoint = bool(grad_checkpoint)
+
+        # Acoustic 2D CNN stack reducing frequency axis 8x while preserving exact 50 Hz frame resolution
+        c1 = max(32, min(64, self.dim // 4))
+        c2 = c1 * 2
+        c3 = c2 * 2
+        self.acoustic_cnn = nn.Sequential(
+            nn.Conv2d(1, c1, kernel_size=3, stride=(2, 1), padding=1, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.GELU(),
+            nn.Conv2d(c1, c1, kernel_size=3, stride=1, padding=1, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.GELU(),
+            nn.Conv2d(c1, c2, kernel_size=3, stride=(2, 1), padding=1, bias=False),
+            nn.BatchNorm2d(c2),
+            nn.GELU(),
+            nn.Conv2d(c2, c3, kernel_size=3, stride=(2, 1), padding=1, bias=False),
+            nn.BatchNorm2d(c3),
+            nn.GELU(),
+        )
+        f_out = math.ceil(math.ceil(math.ceil(self.n_mels / 2) / 2) / 2)
+        self.proj_in = nn.Linear(c3 * f_out, self.dim, bias=False)
+        # Zero-initialized FiLM residuals ensure exact identity at init and clean single-input ONNX export
+        self.instrument_film = nn.Embedding(self.num_instruments, self.dim * 2)
+        nn.init.zeros_(self.instrument_film.weight)
+
+        self.blocks = nn.ModuleList(
+            [_MuScriptorConformerBlock(self.dim, heads=self.heads, ff_mult=self.ff_mult) for _ in range(self.depth)]
+        )
+        self.final_norm = _RMSNorm(self.dim)
+        self.onset_head = nn.Linear(self.dim, NUM_KEYS)
+        self.frame_head = nn.Linear(self.dim, NUM_KEYS)
+        self.offset_head = nn.Linear(self.dim, NUM_KEYS)
+        self.velocity_head = nn.Linear(self.dim, NUM_KEYS)
+
+    def forward(
+        self,
+        log_mel: torch.Tensor,
+        instrument_id: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        # log_mel: [B, T, n_mels] -> (onset_logits, frame_logits, offset_logits, velocity_pred) each [B, T, 88]
+        x = log_mel.transpose(1, 2).unsqueeze(1)  # [B, 1, F, T]
+        h = self.acoustic_cnn(x)
+        b, c, f, t = h.shape
+        seq = self.proj_in(h.permute(0, 3, 1, 2).reshape(b, t, c * f))
+        if instrument_id is not None:
+            film = self.instrument_film(instrument_id.to(device=seq.device, dtype=torch.long)).unsqueeze(1)
+            gamma, beta = film.chunk(2, dim=-1)
+            seq = seq * (1.0 + gamma) + beta
+        for blk in self.blocks:
+            if self.grad_checkpoint and self.training and seq.requires_grad:
+                seq = torch.utils.checkpoint.checkpoint(blk, seq, use_reentrant=False)
+            else:
+                seq = blk(seq)
+        seq = self.final_norm(seq)
+        return (
+            self.onset_head(seq),
+            self.frame_head(seq),
+            self.offset_head(seq),
+            torch.sigmoid(self.velocity_head(seq)),
+        )
+
+
+def build_soft_note_targets(
+    notes: Sequence[dict[str, Any]],
+    n_frames: int,
+    *,
+    fps: float = AMT_FPS,
+    sigma_frames: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build soft Gaussian onset/offset piano rolls (`sigma_frames=1.0`), active frames, and onset velocities."""
+    onset = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    frame = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    offset = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    vel = np.zeros((n_frames, NUM_KEYS), dtype=np.float32)
+    radius = max(1, int(math.ceil(3.0 * sigma_frames)))
+    inv_2s2 = 0.5 / max(float(sigma_frames) ** 2, 1e-4)
+
+    for note in notes:
+        pitch = int(note["pitch"])
+        if not (MIDI_MIN <= pitch <= MIDI_MAX):
+            continue
+        k = pitch - MIDI_MIN
+        t0 = float(note["start_sec"]) * fps
+        t1 = float(note.get("end_sec", float(note["start_sec"]) + 0.1)) * fps
+        i0 = int(round(t0))
+        i1 = max(i0 + 1, int(round(t1)))
+        v = max(0.05, min(1.0, float(note.get("velocity", 96)) / 127.0))
+
+        # Soft Gaussian onset & offset envelopes mitigate frame-quantization jitter
+        for fi in range(max(0, i0 - radius), min(n_frames, i0 + radius + 1)):
+            g = math.exp(-((float(fi) - t0) ** 2) * inv_2s2)
+            if g > onset[fi, k]:
+                onset[fi, k] = g
+            if abs(fi - i0) <= 1:
+                vel[fi, k] = max(vel[fi, k], v)
+        if 0 <= i0 < n_frames:
+            onset[i0, k] = 1.0
+            vel[i0, k] = max(vel[i0, k], v)
+
+        f_lo = max(0, i0)
+        f_hi = min(n_frames, i1)
+        if f_lo < f_hi:
+            frame[f_lo:f_hi, k] = 1.0
+
+        off_center = float(i1)
+        for fi in range(max(0, i1 - radius), min(n_frames, i1 + radius + 1)):
+            g = math.exp(-((float(fi) - off_center) ** 2) * inv_2s2)
+            if g > offset[fi, k]:
+                offset[fi, k] = g
+        if 0 <= i1 < n_frames:
+            offset[i1, k] = 1.0
+
+    return onset, frame, offset, vel
+
+
+def _asymmetric_focal_bce(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    pos_weight: float = 12.0,
+    gamma_neg: float = 2.0,
+    gamma_pos: float = 0.5,
+) -> torch.Tensor:
+    """Asymmetric focal BCE tailored for sparse 88-key soft-Gaussian polyphonic onsets and offsets."""
+    probs = torch.sigmoid(logits.float())
+    tgt = targets.float()
+    bce = F.binary_cross_entropy_with_logits(logits.float(), tgt, reduction="none")
+    pos_w = (1.0 + (pos_weight - 1.0) * tgt) * torch.pow((1.0 - probs).clamp_min(1e-4), gamma_pos * tgt)
+    neg_w = torch.pow(probs.clamp_min(1e-4), gamma_neg * (1.0 - tgt))
+    return (bce * pos_w * neg_w).mean()
+
+
+def compute_muscriptor_loss(
+    onset_logits: torch.Tensor,
+    frame_logits: torch.Tensor,
+    offset_logits: torch.Tensor,
+    vel_pred: torch.Tensor,
+    onset_tgt: torch.Tensor,
+    frame_tgt: torch.Tensor,
+    offset_tgt: torch.Tensor,
+    vel_tgt: torch.Tensor,
+) -> torch.Tensor:
+    """Multi-task polyphonic AMT loss: asymmetric focal onset/offset + balanced frame + onset-masked velocity."""
+    l_onset = _asymmetric_focal_bce(onset_logits, onset_tgt, pos_weight=14.0, gamma_neg=2.0, gamma_pos=0.5)
+    l_offset = _asymmetric_focal_bce(offset_logits, offset_tgt, pos_weight=10.0, gamma_neg=2.0, gamma_pos=0.5)
+    pw_frame = torch.tensor(6.0, device=frame_logits.device, dtype=torch.float32)
+    l_frame = F.binary_cross_entropy_with_logits(frame_logits.float(), frame_tgt.float(), pos_weight=pw_frame)
+    mask = (onset_tgt > 0.5).float()
+    l_vel = (F.smooth_l1_loss(vel_pred.float(), vel_tgt.float(), reduction="none") * mask).sum() / mask.sum().clamp_min(1.0)
+    return 2.0 * l_onset + 1.0 * l_frame + 0.8 * l_offset + 0.6 * l_vel
+
+
+def decode_piano_roll_to_midi(
+    onset_probs: np.ndarray,
+    frame_probs: np.ndarray,
+    offset_probs: np.ndarray,
+    vel_preds: np.ndarray,
+    *,
+    frame_sec: float = 1.0 / AMT_FPS,
+    onset_thresh: float = 0.5,
+    frame_thresh: float = 0.4,
+    offset_thresh: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Decode `[T, 88]` onset/frame/offset/velocity predictions into sorted MIDI note events."""
+    t_len, n_keys = onset_probs.shape
+    notes: list[dict[str, Any]] = []
+    for k in range(min(n_keys, NUM_KEYS)):
+        pitch = MIDI_MIN + k
+        t = 0
+        while t < t_len:
+            is_onset = (
+                onset_probs[t, k] >= onset_thresh
+                and (t == 0 or onset_probs[t, k] >= onset_probs[t - 1, k])
+                and (t == t_len - 1 or onset_probs[t, k] > onset_probs[t + 1, k])
+            )
+            if not is_onset:
+                t += 1
+                continue
+            start_f = t
+            vel = max(1, min(127, int(round(float(vel_preds[t, k]) * 127.0))))
+            t += 1
+            while t < t_len and frame_probs[t, k] >= frame_thresh:
+                if offset_probs[t, k] >= offset_thresh and (t == t_len - 1 or offset_probs[t, k] >= offset_probs[t + 1, k]):
+                    t += 1
+                    break
+                if (
+                    onset_probs[t, k] >= onset_thresh
+                    and onset_probs[t, k] > onset_probs[t - 1, k]
+                    and (t == t_len - 1 or onset_probs[t, k] > onset_probs[t + 1, k])
+                ):
+                    break
+                t += 1
+            end_f = max(start_f + 1, t)
+            notes.append(
+                {
+                    "pitch": pitch,
+                    "start_sec": round(start_f * frame_sec, 4),
+                    "end_sec": round(end_f * frame_sec, 4),
+                    "velocity": vel,
+                }
+            )
+    notes.sort(key=lambda n: (n["start_sec"], n["pitch"]))
+    return notes
+
+
+_AMT_MEL_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
+
+
+def _get_amt_mel_fb(sr: int = AMT_SAMPLE_RATE, n_fft: int = AMT_N_FFT, n_mels: int = AMT_N_MELS_FLAGSHIP) -> np.ndarray:
+    key = (int(sr), int(n_fft), int(n_mels))
+    if key in _AMT_MEL_CACHE:
+        return _AMT_MEL_CACHE[key]
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    hi_hz = min(float(sr) * 0.48, 11500.0)
+    lo_mel = 2595.0 * np.log10(1.0 + 27.5 / 700.0)
+    hi_mel = 2595.0 * np.log10(1.0 + hi_hz / 700.0)
+    pts = np.linspace(lo_mel, hi_mel, n_mels + 2)
+    hz = 700.0 * (10.0 ** (pts / 2595.0) - 1.0)
+    fb = np.zeros((n_mels, len(freqs)), dtype=np.float32)
+    for m in range(n_mels):
+        lo, c, hi = hz[m], hz[m + 1], hz[m + 2]
+        w = np.maximum(0.0, np.minimum((freqs - lo) / max(c - lo, 1e-6), (hi - freqs) / max(hi - c, 1e-6)))
+        if float(w.sum()) <= 0.0:
+            w[int(np.argmin(np.abs(freqs - c)))] = 1.0
+        fb[m] = (w * (2.0 / max(hi - lo, 1e-6))).astype(np.float32)
+    _AMT_MEL_CACHE[key] = fb
+    return fb
+
+
+def compute_amt_log_mel(mono: np.ndarray, sr: int, *, n_mels: int = AMT_N_MELS_FLAGSHIP) -> np.ndarray:
+    """Zero-LGPL centered high-resolution AMT log-mel spectrogram at exact 50 Hz (`288` bins @ 24 kHz, `hop=480`)."""
+    arr = np.asarray(mono, dtype=np.float32).reshape(-1)
+    if sr != AMT_SAMPLE_RATE:
+        arr = resample_audio(arr, sr, AMT_SAMPLE_RATE, axis=-1)
+    # Exact half-window center-padding (`AMT_N_FFT // 2 = 1024` samples = `42.67 ms`) so frame `fi`
+    # is centered at exact sample `fi * AMT_HOP` (`t = fi / AMT_FPS`), giving 0.0 ms onset bias.
+    half_win = AMT_N_FFT // 2
+    padded = np.pad(arr, (half_win, half_win), mode="constant")
+    win = np.hanning(AMT_N_FFT).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, AMT_N_FFT)[::AMT_HOP] * win
+    mag2 = (np.abs(np.fft.rfft(frames, axis=1)) ** 2).astype(np.float32)
+    fb = _get_amt_mel_fb(AMT_SAMPLE_RATE, AMT_N_FFT, n_mels)
+    return np.log1p(1000.0 * np.maximum(mag2 @ fb.T, 0.0)).astype(np.float32)
+
+
+def evaluate_note_f1(ref_notes: Sequence[dict[str, Any]], est_notes: Sequence[dict[str, Any]]) -> dict[str, float]:
+    """Compute real `mir_eval.transcription` Onset (50 ms), Onset+Offset, and Onset+Velocity F1."""
+    if not ref_notes or not est_notes:
+        return {"onset_f1": 0.0, "onset_offset_f1": 0.0, "onset_vel_f1": 0.0}
+    ref_int = np.array([[float(n["start_sec"]), max(float(n["start_sec"]) + 0.02, float(n["end_sec"]))] for n in ref_notes], dtype=np.float64)
+    est_int = np.array([[float(n["start_sec"]), max(float(n["start_sec"]) + 0.02, float(n["end_sec"]))] for n in est_notes], dtype=np.float64)
+    ref_hz = np.array([440.0 * (2.0 ** ((float(n["pitch"]) - 69.0) / 12.0)) for n in ref_notes], dtype=np.float64)
+    est_hz = np.array([440.0 * (2.0 ** ((float(n["pitch"]) - 69.0) / 12.0)) for n in est_notes], dtype=np.float64)
+    ref_vel = np.array([float(n.get("velocity", 80)) for n in ref_notes], dtype=np.float64)
+    est_vel = np.array([float(n.get("velocity", 80)) for n in est_notes], dtype=np.float64)
+
+    import mir_eval.transcription as mt
+    import mir_eval.transcription_velocity as mtv
+
+    _, _, f_on, _ = mt.precision_recall_f1_overlap(ref_int, ref_hz, est_int, est_hz, onset_tolerance=0.05, offset_ratio=None)
+    _, _, f_off, _ = mt.precision_recall_f1_overlap(ref_int, ref_hz, est_int, est_hz, onset_tolerance=0.05, offset_ratio=0.2, offset_min_tolerance=0.05)
+    _, _, f_vel, _ = mtv.precision_recall_f1_overlap(ref_int, ref_hz, ref_vel, est_int, est_hz, est_vel, onset_tolerance=0.05, offset_ratio=None, velocity_tolerance=0.1)
+    return {
+        "onset_f1": round(float(f_on), 5),
+        "onset_offset_f1": round(float(f_off), 5),
+        "onset_vel_f1": round(float(f_vel), 5),
+    }
+
+
+def _load_midi_cached(midi_p: Path) -> tuple[dict[str, Any], dict[int, dict[str, Any]]]:
+    retrain_dir = str(Path(__file__).resolve().parent)
+    if retrain_dir not in sys.path:
+        sys.path.insert(0, retrain_dir)
+    from stage import load_midi_annotations_cached
+
+    return load_midi_annotations_cached(midi_p)
+
+
+def _resolve_record_notes(rec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return inline `notes` when present, else lazily parse `midi_path` (slicing by `track` if set)."""
+    inline = rec.get("notes")
+    if inline is not None:
+        return [dict(n) for n in inline]
+    midi_p = rec.get("midi_path")
+    if isinstance(midi_p, (str, Path)) and str(midi_p) and Path(midi_p).is_file():
+        parsed, tracks_by_idx = _load_midi_cached(Path(midi_p))
+        if rec.get("track") is not None:
+            tr = tracks_by_idx.get(int(rec["track"]))
+            return [dict(n) for n in (tr["notes"] if tr is not None else ())]
+        return [dict(n) for n in (parsed.get("notes") or ())]
+    return []
+
+
+def _resolve_stem_notes(st: Mapping[str, Any], parent_rec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Return inline per-stem `notes` when present, else lazily slice `midi_path` by `st['track']`."""
+    inline = st.get("notes")
+    if inline is not None:
+        return [dict(n) for n in inline]
+    midi_p = st.get("midi_path") or parent_rec.get("midi_path")
+    if isinstance(midi_p, (str, Path)) and str(midi_p) and Path(midi_p).is_file():
+        parsed, tracks_by_idx = _load_midi_cached(Path(midi_p))
+        if st.get("track") is not None:
+            tr = tracks_by_idx.get(int(st["track"]))
+            return [dict(n) for n in (tr["notes"] if tr is not None else ())]
+        return [dict(n) for n in (parsed.get("notes") or ())]
+    return []
+
+
+def quantize_pitch_shift_sr(sr: int, semitones: int, *, step_hz: int = 50) -> tuple[int, float]:
+    """Quantize pitch-shift source sample rate to an exact multiple of `step_hz` (50 Hz) and return `(src_sr, actual_ratio)`."""
+    ratio = 2.0 ** (float(semitones) / 12.0)
+    step = max(1, int(step_hz))
+    src_sr = max(8000, int(round((float(sr) * ratio) / float(step))) * step)
+    actual_ratio = float(src_sr) / float(sr)
+    return src_sr, actual_ratio
+
+
+def slice_notes_for_window(
+    notes: Sequence[Mapping[str, Any]],
+    crop_start_sec: float,
+    crop_dur_sec: float,
+    *,
+    margin_sec: float = 0.15,
+) -> list[dict[str, Any]]:
+    """Filter and shift MIDI notes relative to `[crop_start_sec, crop_start_sec + crop_dur_sec]` without fake boundary onsets/offsets."""
+    start = float(crop_start_sec)
+    end = start + float(crop_dur_sec)
+    margin = max(0.0, float(margin_sec))
+    out: list[dict[str, Any]] = []
+    for n in notes:
+        s = float(n["start_sec"])
+        e = float(n.get("end_sec", s + 0.1))
+        if e < start - margin or s > end + margin:
+            continue
+        out.append({**n, "start_sec": s - start, "end_sec": e - start})
+    return out
+
+
+class AmtCorpusDataset(Dataset):
+    """Multi-instrument AMT dataset with dynamic SPDMX stem-subset mixing, pitch shift, and RIR aug."""
+
+    def __init__(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        n_mels: int = AMT_N_MELS_FLAGSHIP,
+        seq_frames: int = AMT_MAX_WINDOW_FRAMES,
+        augment: bool = True,
+        rir_paths: Sequence[str] = (),
+    ) -> None:
+        self.items = items
+        self.n_mels = int(n_mels)
+        self.seq_frames = int(seq_frames)
+        self.augment = bool(augment)
+        self.rir_paths = [p for p in rir_paths if Path(p).is_file()]
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def _load_mono_24k(self, path: str) -> np.ndarray:
+        wav, sr = read_audio(path, always_2d=False)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != AMT_SAMPLE_RATE:
+            wav = resample_audio(wav, sr, AMT_SAMPLE_RATE, axis=-1)
+        return np.ascontiguousarray(wav, dtype=np.float32)
+
+    def _load_mono_crop_raw(
+        self,
+        path: str,
+        *,
+        start_sec: float = 0.0,
+        duration_sec: Optional[float] = None,
+    ) -> tuple[np.ndarray, int]:
+        if duration_sec is not None:
+            wav, sr = read_audio_crop(path, start_sec=start_sec, duration_sec=duration_sec, always_2d=False)
+        else:
+            wav, sr = read_audio(path, always_2d=False)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        return np.ascontiguousarray(wav, dtype=np.float32), int(sr)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        rec = self.items[idx]
+        inst_name = str(rec.get("instrument") or "mix").lower()
+        target_sec = float(self.seq_frames) / float(AMT_FPS)
+        crop_dur_sec = (target_sec * 1.21 + 1.0) if self.augment else (target_sec + 0.25)
+
+        # Dynamic SPDMX multitrack stem-subset mixing when per-stem audio+notes (inline or lazy midi_path) are available
+        stem_entries = rec.get("stems")
+        if self.augment and isinstance(stem_entries, list) and len(stem_entries) >= 2 and random.random() < 0.70:
+            k_pick = random.randint(1, len(stem_entries))
+            chosen = random.sample(stem_entries, k_pick)
+            infos = [read_audio_info(str(st["audio_path"])) for st in chosen]
+            track_dur_sec = max((float(nf) / float(s) for nf, s, _ in infos if nf > 0 and s > 0), default=0.0)
+            sr_ref = next((int(s) for _nf, s, _ in infos if s > 0), AMT_SAMPLE_RATE)
+            cropped = track_dur_sec > crop_dur_sec
+            if cropped:
+                raw_start = random.uniform(0.0, track_dur_sec - crop_dur_sec)
+                crop_start_sec = float(int(round(raw_start * sr_ref))) / float(sr_ref)
+            else:
+                crop_start_sec = 0.0
+
+            raw_wavs: list[tuple[np.ndarray, int, float]] = []
+            notes: list[dict[str, Any]] = []
+            for st in chosen:
+                w, s_i = self._load_mono_crop_raw(
+                    str(st["audio_path"]),
+                    start_sec=crop_start_sec,
+                    duration_sec=(crop_dur_sec if cropped else None),
+                )
+                gain = 10.0 ** (random.uniform(-6.0, 3.0) / 20.0)
+                raw_wavs.append((w, s_i, gain))
+                notes.extend(_resolve_stem_notes(st, rec))
+
+            srs = {s_i for _w, s_i, _g in raw_wavs}
+            if len(srs) == 1:
+                cur_sr = next(iter(srs))
+                max_l = max((len(w) for w, _, _ in raw_wavs), default=0)
+                wav = np.zeros(max_l, dtype=np.float32)
+                for w, _, g in raw_wavs:
+                    wav[: len(w)] += w * g
+            else:
+                cur_sr = AMT_SAMPLE_RATE
+                res_wavs = [
+                    (resample_audio(w, s_i, AMT_SAMPLE_RATE, axis=-1) if s_i != AMT_SAMPLE_RATE else w) * g
+                    for w, s_i, g in raw_wavs
+                ]
+                max_l = max((len(w) for w in res_wavs), default=0)
+                wav = np.zeros(max_l, dtype=np.float32)
+                for w in res_wavs:
+                    wav[: len(w)] += w
+
+            crop_samples_cur = max(1, int(math.ceil(crop_dur_sec * float(cur_sr))))
+            if not cropped and wav.size > crop_samples_cur:
+                s_idx = random.randint(0, int(wav.size) - crop_samples_cur)
+                wav = wav[s_idx : s_idx + crop_samples_cur]
+                crop_start_sec = float(s_idx) / float(cur_sr)
+                cropped = True
+            if cropped:
+                notes = slice_notes_for_window(notes, crop_start_sec, float(wav.size) / float(cur_sr))
+            inst_name = str(chosen[0].get("instrument") or "mix").lower() if len(chosen) == 1 else "mix"
+        else:
+            notes = _resolve_record_notes(rec)
+            audio_path = str(rec["audio_path"])
+            nf, sr_ref, _ = read_audio_info(audio_path)
+            track_dur_sec = (float(nf) / float(sr_ref)) if (nf > 0 and sr_ref > 0) else 0.0
+            cropped = track_dur_sec > crop_dur_sec
+            if cropped and self.augment:
+                raw_start = random.uniform(0.0, track_dur_sec - crop_dur_sec)
+                crop_start_sec = float(int(round(raw_start * sr_ref))) / float(sr_ref)
+            else:
+                crop_start_sec = 0.0
+            wav, cur_sr = self._load_mono_crop_raw(
+                audio_path,
+                start_sec=crop_start_sec,
+                duration_sec=(crop_dur_sec if cropped else None),
+            )
+            crop_samples_cur = max(1, int(math.ceil(crop_dur_sec * float(cur_sr))))
+            if not cropped and wav.size > crop_samples_cur:
+                s_idx = random.randint(0, int(wav.size) - crop_samples_cur) if self.augment else 0
+                wav = wav[s_idx : s_idx + crop_samples_cur]
+                crop_start_sec = float(s_idx) / float(cur_sr)
+                cropped = True
+            if cropped:
+                notes = slice_notes_for_window(notes, crop_start_sec, float(wav.size) / float(cur_sr))
+
+        # Exact semitone pitch-shift augmentation (±3 semitones) quantized to 50 Hz (fused into AMT_SAMPLE_RATE!)
+        if self.augment and random.random() < 0.50:
+            semi = random.choice([-3, -2, -1, 1, 2, 3])
+            src_sr, actual_ratio = quantize_pitch_shift_sr(cur_sr, semi, step_hz=50)
+            wav = resample_audio(wav, src_sr, AMT_SAMPLE_RATE, axis=-1)
+            cur_sr = AMT_SAMPLE_RATE
+            # Speed changes by actual_ratio -> scale note times by 1/actual_ratio and shift pitch by +semi
+            shifted_notes: list[dict[str, Any]] = []
+            for n in notes:
+                p = int(n["pitch"]) + semi
+                if MIDI_MIN <= p <= MIDI_MAX:
+                    shifted_notes.append(
+                        {
+                            **n,
+                            "pitch": p,
+                            "start_sec": float(n["start_sec"]) / actual_ratio,
+                            "end_sec": float(n.get("end_sec", float(n["start_sec"]) + 0.1)) / actual_ratio,
+                        }
+                    )
+            notes = shifted_notes
+        elif cur_sr != AMT_SAMPLE_RATE:
+            wav = resample_audio(wav, cur_sr, AMT_SAMPLE_RATE, axis=-1)
+            cur_sr = AMT_SAMPLE_RATE
+
+        if self.augment and self.rir_paths and random.random() < 0.30:
+            rir = self._load_mono_24k(random.choice(self.rir_paths))[: AMT_SAMPLE_RATE]
+            if rir.size > 8:
+                rir = rir / max(float(np.sqrt(np.mean(rir ** 2))), 1e-6)
+                wav = fftconvolve(wav, rir, mode="full")[: wav.size].astype(np.float32)
+
+        mel = compute_amt_log_mel(wav, AMT_SAMPLE_RATE, n_mels=self.n_mels)
+        n_frames = mel.shape[0]
+        onset, frame, offset, vel = build_soft_note_targets(notes, n_frames, fps=AMT_FPS, sigma_frames=1.0)
+
+        if n_frames >= self.seq_frames:
+            s0 = random.randint(0, n_frames - self.seq_frames) if self.augment else 0
+            sl = slice(s0, s0 + self.seq_frames)
+            mel, onset, frame, offset, vel = mel[sl], onset[sl], frame[sl], offset[sl], vel[sl]
+        else:
+            pad = self.seq_frames - n_frames
+            mel = np.pad(mel, ((0, pad), (0, 0)), mode="constant")
+            onset = np.pad(onset, ((0, pad), (0, 0)), mode="constant")
+            frame = np.pad(frame, ((0, pad), (0, 0)), mode="constant")
+            offset = np.pad(offset, ((0, pad), (0, 0)), mode="constant")
+            vel = np.pad(vel, ((0, pad), (0, 0)), mode="constant")
+
+        inst_id = INSTRUMENT_TO_ID.get(inst_name, 0)
+        return (
+            torch.from_numpy(np.ascontiguousarray(mel, dtype=np.float32)),
+            torch.from_numpy(onset),
+            torch.from_numpy(frame),
+            torch.from_numpy(offset),
+            torch.from_numpy(vel),
+            inst_id,
+        )
+
+
+def infer_muscriptor_chunked(
+    model: MuScriptor,
+    mel: np.ndarray,
+    *,
+    instrument_id: int = 0,
+    device: str = "cpu",
+    window_frames: int = AMT_MAX_WINDOW_FRAMES,
+    hop_frames: Optional[int] = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Run bounded sliding-window overlap-add inference strictly within the trained RoPE horizon.
+
+    Guarantees every forward call receives `T_chunk <= window_frames`, eliminating RoPE extrapolation
+    collapse and O(T^2) full-song VRAM OOM on 3–5+ minute tracks.
+    """
+    mel_np = np.asarray(mel, dtype=np.float32)
+    total_frames = int(mel_np.shape[0])
+    win = max(16, int(window_frames))
+    hop = max(1, min(win - 1, (win // 2) if hop_frames is None else int(hop_frames)))
+    inst_t = torch.tensor([int(instrument_id)], device=device, dtype=torch.long)
+    use_amp = str(device).startswith("cuda")
+
+    def _run_chunk(chunk_mel: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = torch.from_numpy(np.ascontiguousarray(chunk_mel, dtype=np.float32)).unsqueeze(0).to(device)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+            on_l, fr_l, off_l, vel_p = model(x, instrument_id=inst_t)
+        return (
+            torch.sigmoid(on_l.float()).cpu().numpy()[0],
+            torch.sigmoid(fr_l.float()).cpu().numpy()[0],
+            torch.sigmoid(off_l.float()).cpu().numpy()[0],
+            vel_p.float().cpu().numpy()[0],
+        )
+
+    if total_frames <= win:
+        return _run_chunk(mel_np)
+
+    starts: list[int] = []
+    pos = 0
+    while pos + win < total_frames:
+        starts.append(pos)
+        pos += hop
+    tail_start = max(0, total_frames - win)
+    if not starts or starts[-1] != tail_start:
+        starts.append(tail_start)
+
+    out_on = np.zeros((total_frames, NUM_KEYS), dtype=np.float32)
+    out_fr = np.zeros((total_frames, NUM_KEYS), dtype=np.float32)
+    out_off = np.zeros((total_frames, NUM_KEYS), dtype=np.float32)
+    out_vel = np.zeros((total_frames, NUM_KEYS), dtype=np.float32)
+    prev_end = 0
+
+    for s0 in starts:
+        e0 = min(total_frames, s0 + win)
+        c_on, c_fr, c_off, c_vel = _run_chunk(mel_np[s0:e0])
+        if prev_end == 0:
+            out_on[s0:e0] = c_on
+            out_fr[s0:e0] = c_fr
+            out_off[s0:e0] = c_off
+            out_vel[s0:e0] = c_vel
+            prev_end = e0
+            continue
+        ov = prev_end - s0
+        if ov > 0:
+            alpha = (0.5 * (1.0 - np.cos(np.pi * (np.arange(ov, dtype=np.float32) + 0.5) / float(ov))))[:, None]
+            inv_a = 1.0 - alpha
+            out_on[s0:prev_end] = inv_a * out_on[s0:prev_end] + alpha * c_on[:ov]
+            out_fr[s0:prev_end] = inv_a * out_fr[s0:prev_end] + alpha * c_fr[:ov]
+            out_off[s0:prev_end] = inv_a * out_off[s0:prev_end] + alpha * c_off[:ov]
+            out_vel[s0:prev_end] = inv_a * out_vel[s0:prev_end] + alpha * c_vel[:ov]
+        if e0 > prev_end:
+            out_on[prev_end:e0] = c_on[ov:]
+            out_fr[prev_end:e0] = c_fr[ov:]
+            out_off[prev_end:e0] = c_off[ov:]
+            out_vel[prev_end:e0] = c_vel[ov:]
+        prev_end = e0
+
+    return out_on, out_fr, out_off, out_vel
+
+
+def evaluate_muscriptor(
+    model: MuScriptor,
+    val_items: list[dict[str, Any]],
+    *,
+    device: str,
+    max_items: int = 64,
+    window_frames: int = AMT_MAX_WINDOW_FRAMES,
+) -> dict[str, float]:
+    """Evaluate held-out polyphonic AMT via `mir_eval.transcription` Onset / Offset / Velocity F1."""
+    if not val_items:
+        return {}
+    model.eval()
+    f_on_l: list[float] = []
+    f_off_l: list[float] = []
+    f_vel_l: list[float] = []
+    with torch.no_grad():
+        for rec in val_items[:max_items]:
+            ref_notes = _resolve_record_notes(rec)
+            if not ref_notes:
+                continue
+            wav, sr = read_audio(rec["audio_path"], always_2d=False)
+            if wav.ndim > 1:
+                wav = wav.mean(axis=1)
+            mel = compute_amt_log_mel(wav, sr, n_mels=model.n_mels)
+            if mel.shape[0] < 8:
+                continue
+            inst_id = INSTRUMENT_TO_ID.get(str(rec.get("instrument") or "mix").lower(), 0)
+            on_p, fr_p, off_p, v_np = infer_muscriptor_chunked(
+                model,
+                mel,
+                instrument_id=inst_id,
+                device=device,
+                window_frames=window_frames,
+            )
+            est_notes = decode_piano_roll_to_midi(on_p, fr_p, off_p, v_np, frame_sec=1.0 / AMT_FPS)
+            scores = evaluate_note_f1(ref_notes, est_notes)
+            f_on_l.append(scores["onset_f1"])
+            f_off_l.append(scores["onset_offset_f1"])
+            f_vel_l.append(scores["onset_vel_f1"])
+    model.train()
+    if not f_on_l:
+        return {}
+    return {
+        "onset_f1": round(float(np.mean(f_on_l)), 5),
+        "onset_offset_f1": round(float(np.mean(f_off_l)), 5),
+        "onset_vel_f1": round(float(np.mean(f_vel_l)), 5),
+    }
+
+
+def export_muscriptor_onnx(model: MuScriptor, out_dir: Path, *, filename: str = "muscriptor-clean.onnx") -> Path:
+    """Export `MuScriptor` to opset-17 ONNX accepting `(log_mel [B, T, n_mels], instrument_id [B])` -> 4 `[B, T, 88]` outputs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = out_dir / filename
+    cpu_model = MuScriptor(
+        n_mels=model.n_mels,
+        dim=model.dim,
+        depth=model.depth,
+        heads=model.heads,
+        ff_mult=model.ff_mult,
+        num_instruments=model.num_instruments,
+        grad_checkpoint=False,
+    ).cpu().eval()
+    cpu_model.load_state_dict({k: v.detach().cpu().float() for k, v in model.state_dict().items()}, strict=True)
+    dummy_mel = torch.zeros((1, 100, cpu_model.n_mels), dtype=torch.float32)
+    dummy_inst = torch.zeros((1,), dtype=torch.long)
+    with torch.no_grad():
+        torch.onnx.export(
+            cpu_model,
+            (dummy_mel, dummy_inst),
+            str(onnx_path),
+            input_names=["log_mel", "instrument_id"],
+            output_names=["onset_logits", "frame_logits", "offset_logits", "velocity_pred"],
+            dynamic_axes={
+                "log_mel": {0: "batch", 1: "frames"},
+                "instrument_id": {0: "batch"},
+                "onset_logits": {0: "batch", 1: "frames"},
+                "frame_logits": {0: "batch", 1: "frames"},
+                "offset_logits": {0: "batch", 1: "frames"},
+                "velocity_pred": {0: "batch", 1: "frames"},
+            },
+            **_onnx_export_kwargs(),
+        )
+    return onnx_path
+
+
+def verify_muscriptor_onnx_parity(model: MuScriptor, onnx_path: Path) -> float:
+    import onnxruntime as ort
+
+    cpu_model = model.cpu().eval()
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    x = torch.randn((1, 55, cpu_model.n_mels), dtype=torch.float32)
+    max_diff = 0.0
+    for inst_name in ("mix", "piano", "guitar"):
+        inst_idx = INSTRUMENT_TO_ID.get(inst_name, 0)
+        if inst_idx >= cpu_model.num_instruments:
+            continue
+        inst_t = torch.tensor([inst_idx], dtype=torch.long)
+        with torch.no_grad():
+            pt_outs = [o.numpy() for o in cpu_model(x, inst_t)]
+        ort_outs = sess.run(None, {"log_mel": x.numpy(), "instrument_id": inst_t.numpy()})
+        diff = float(max(np.max(np.abs(p - o)) for p, o in zip(pt_outs, ort_outs)))
+        if diff > max_diff:
+            max_diff = diff
+    return max_diff
+
+
+class DistillResumeHandoff(Exception):
+    """Raised when SliceBudget/Spot watchdog requests clean preemption handoff mid-distillation."""
+
+    def __init__(self, step: int) -> None:
+        super().__init__(f"Student distillation handoff at step {step}")
+        self.step = int(step)
+
+
+def export_muscriptor_webgpu_onnx(
+    teacher: MuScriptor,
+    out_dir: Path,
+    *,
+    distill_loader: Optional[DataLoader] = None,
+    distill_steps: int = 0,
+    device: str = "cpu",
+    student_dim: int = 192,
+    student_depth: int = 4,
+    student_heads: int = 6,
+    bucket: Any = None,
+    gcs_prefix: str = "cleanroom/muscriptor",
+    budget: Optional[SliceBudget] = None,
+    save_every: int = 1000,
+) -> tuple[Path, Optional[Path]]:
+    """Distill compact Lane-2 WebGPU `MuScriptor` student (~8M) with checkpoint resume & Spot watchdog, then export FP32 + INT8 ONNX."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    student = MuScriptor(
+        n_mels=teacher.n_mels,
+        dim=student_dim,
+        depth=student_depth,
+        heads=student_heads,
+        ff_mult=3,
+        num_instruments=teacher.num_instruments,
+        grad_checkpoint=False,
+    ).to(device)
+    student_latest_ckpt = out_dir / "student_latest_ckpt.pt"
+    student_best_ckpt = out_dir / "student_best_ckpt.pt"
+
+    if distill_loader is not None and distill_steps > 0:
+        teacher_dev = teacher.to(device).eval()
+        optim = torch.optim.AdamW(student.parameters(), lr=4e-4, weight_decay=1e-4)
+        step = 0
+        best_loss = float("inf")
+        ema_loss: Optional[float] = None
+        save_interval = max(1, int(save_every))
+
+        s_ckpt = restore_resume_checkpoint(bucket, gcs_prefix, student_latest_ckpt)
+        if s_ckpt is not None:
+            if "student" in s_ckpt:
+                student.load_state_dict(s_ckpt["student"])
+            if "optim" in s_ckpt:
+                optim.load_state_dict(s_ckpt["optim"])
+            step = int(s_ckpt.get("step", 0))
+            best_loss = float(s_ckpt.get("best_loss", float("inf")))
+            print(
+                f"[retrain-muscriptor] Resumed WebGPU student distillation at step {step}/{distill_steps} (best_loss={best_loss:.5f})",
+                flush=True,
+            )
+
+        student.train()
+        while step < distill_steps:
+            for mel_b, on_b, fr_b, off_b, vel_b, inst_b in distill_loader:
+                if step >= distill_steps:
+                    break
+                if budget is not None and budget.should_stop(world_size=1, device=device):
+                    save_checkpoint_atomic(
+                        {
+                            "step": step,
+                            "best_loss": best_loss,
+                            "student": student.state_dict(),
+                            "optim": optim.state_dict(),
+                        },
+                        student_latest_ckpt,
+                    )
+                    raise DistillResumeHandoff(step)
+                mel_b = mel_b.to(device)
+                inst_b = inst_b.to(device)
+                with torch.no_grad():
+                    t_on, t_fr, t_off, t_vel = teacher_dev(mel_b, instrument_id=inst_b)
+                optim.zero_grad(set_to_none=True)
+                s_on, s_fr, s_off, s_vel = student(mel_b, instrument_id=inst_b)
+                loss_kd = (
+                    F.binary_cross_entropy_with_logits(s_on, torch.sigmoid(t_on))
+                    + F.binary_cross_entropy_with_logits(s_fr, torch.sigmoid(t_fr))
+                    + F.binary_cross_entropy_with_logits(s_off, torch.sigmoid(t_off))
+                    + F.mse_loss(s_vel, t_vel)
+                )
+                loss_gt = compute_muscriptor_loss(
+                    s_on, s_fr, s_off, s_vel, on_b.to(device), fr_b.to(device), off_b.to(device), vel_b.to(device)
+                )
+                loss = 0.5 * loss_kd + 0.5 * loss_gt
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+                optim.step()
+                step += 1
+                cur_loss = float(loss.detach().item())
+                ema_loss = cur_loss if ema_loss is None else (0.95 * ema_loss + 0.05 * cur_loss)
+
+                if step % save_interval == 0 or step == distill_steps:
+                    if ema_loss < best_loss:
+                        best_loss = ema_loss
+                        save_checkpoint_atomic(
+                            {"step": step, "best_loss": best_loss, "student": student.state_dict()},
+                            student_best_ckpt,
+                        )
+                    save_checkpoint_atomic(
+                        {
+                            "step": step,
+                            "best_loss": best_loss,
+                            "student": student.state_dict(),
+                            "optim": optim.state_dict(),
+                        },
+                        student_latest_ckpt,
+                    )
+
+        if student_best_ckpt.is_file():
+            best_state = load_checkpoint_safe(student_best_ckpt)
+            if best_state is not None and "student" in best_state:
+                student.load_state_dict(best_state["student"], strict=True)
+
+    fp32_path = export_muscriptor_onnx(student.cpu().eval(), out_dir, filename="muscriptor-webgpu.onnx")
+    int8_path: Optional[Path] = None
+    try:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+
+        cand = out_dir / "muscriptor-webgpu-int8.onnx"
+        quantize_dynamic(str(fp32_path), str(cand), weight_type=QuantType.QUInt8)
+        int8_path = cand
+    except Exception as exc:
+        print(f"[retrain-muscriptor] WebGPU INT8 quantization skipped ({exc})", flush=True)
+    return fp32_path, int8_path
+
+
+def train_muscriptor(
+    *,
+    manifest_path: Path,
+    out_dir: Path,
+    bucket: Any = None,
+    gcs_prefix: str = "cleanroom/muscriptor",
+    steps: int = 250000,
+    batch_size: int = 16,
+    lr: float = 2.5e-4,
+    warmup_steps: int = 3000,
+    ema_decay: float = 0.999,
+    n_mels: int = AMT_N_MELS_FLAGSHIP,
+    dim: int = 512,
+    depth: int = 12,
+    heads: int = 8,
+    ff_mult: int = 4,
+    distill_steps: int = 15000,
+    save_every: int = 2000,
+    eval_every: int = 4000,
+    max_wall_sec: int = DEFAULT_MAX_WALL_SEC,
+    grad_checkpoint: bool = True,
+    enforce_quality_gates: bool = True,
+    device: Optional[str] = None,
+) -> dict[str, Any]:
+    configure_blackwell_runtime()
+    rank, local_rank, world_size = init_ddp()
+    is_main = rank == 0
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    prov = validate_corpus_provenance(manifest)
+    validate_manifest_for_target(manifest, target="muscriptor")
+    train_items = list(manifest.get("train") or [])
+    val_items = list(manifest.get("val") or [])
+    rir_paths = list(manifest.get("rirs") or ())
+    if not train_items:
+        raise RuntimeError(f"No train items in AMT manifest: {manifest_path}")
+
+    dev = device or (f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_model = MuScriptor(
+        n_mels=n_mels,
+        dim=dim,
+        depth=depth,
+        heads=heads,
+        ff_mult=ff_mult,
+        grad_checkpoint=grad_checkpoint,
+    ).to(dev)
+    ema = ModelEMA(raw_model, decay=ema_decay)
+    model: nn.Module = raw_model
+    if world_size > 1:
+        model = DDP(model, device_ids=[local_rank] if dev.startswith("cuda") else None)
+    model = maybe_compile_model(model)
+
+    optim = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = build_warmup_cosine_scheduler(optim, warmup_steps=warmup_steps, total_steps=steps, min_lr_ratio=0.02)
+
+    local_ckpt = out_dir / "latest_ckpt.pt"
+    best_ckpt = out_dir / "best_ckpt.pt"
+    step = 0
+    best_f1 = -1.0
+    ckpt = ddp_restore_resume_checkpoint(bucket, gcs_prefix, local_ckpt, is_main=is_main, world_size=world_size)
+    if ckpt is not None:
+        unwrap_model(model).load_state_dict(ckpt["model"])
+        if "ema" in ckpt:
+            ema.load_state_dict(ckpt["ema"])
+        if "optim" in ckpt:
+            optim.load_state_dict(ckpt["optim"])
+        if "sched" in ckpt:
+            sched.load_state_dict(ckpt["sched"])
+        step = int(ckpt.get("step", 0))
+        best_f1 = float(ckpt.get("best_f1", -1.0))
+
+    dataset = AmtCorpusDataset(train_items, n_mels=n_mels, augment=True, rir_paths=rir_paths)
+    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+    num_workers = resolve_num_workers(dev, default_cap=6)
+    loader = DataLoader(
+        dataset,
+        batch_size=min(batch_size, max(1, len(dataset))),
+        shuffle=(sampler is None),
+        sampler=sampler,
+        drop_last=False,
+        num_workers=num_workers,
+        pin_memory=dev.startswith("cuda"),
+        persistent_workers=(num_workers > 0),
+    )
+
+    budget = SliceBudget(max_wall_sec=max_wall_sec, enable_spot_watchdog=is_main)
+    budget.install_signal_handlers()
+    syncer = MilestoneSyncer(bucket=bucket, out_dir=out_dir, gcs_prefix=gcs_prefix) if is_main else None
+    if syncer is not None:
+        syncer.start()
+
+    handed_off = False
+    ddp_cleaned = False
+    last_loss = 0.0
+    last_val_metrics: dict[str, float] = {}
+    onnx_path: Optional[Path] = None
+    wgpu_fp32: Optional[Path] = None
+    wgpu_int8: Optional[Path] = None
+    epoch = 0
+    try:
+        model.train()
+        while step < steps:
+            if sampler is not None:
+                sampler.set_epoch(epoch)
+            epoch += 1
+            for mel_b, on_b, fr_b, off_b, vel_b, inst_b in loader:
+                if step >= steps:
+                    break
+                if budget.should_stop(world_size=world_size, device=dev):
+                    ddp_save_checkpoint_atomic(
+                        lambda: {
+                            "step": step,
+                            "best_f1": best_f1,
+                            "model": unwrap_model(model).state_dict(),
+                            "ema": ema.state_dict(),
+                            "optim": optim.state_dict(),
+                            "sched": sched.state_dict(),
+                        },
+                        local_ckpt,
+                        is_main=is_main,
+                        world_size=world_size,
+                    )
+                    handed_off = True
+                    break
+                mel_b = mel_b.to(dev, non_blocking=True)
+                on_b = on_b.to(dev, non_blocking=True)
+                fr_b = fr_b.to(dev, non_blocking=True)
+                off_b = off_b.to(dev, non_blocking=True)
+                vel_b = vel_b.to(dev, non_blocking=True)
+                inst_b = inst_b.to(dev, non_blocking=True)
+                optim.zero_grad(set_to_none=True)
+                use_amp = dev.startswith("cuda")
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    on_l, fr_l, off_l, vel_p = model(mel_b, inst_b)
+                    loss = compute_muscriptor_loss(on_l, fr_l, off_l, vel_p, on_b, fr_b, off_b, vel_b)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                optim.step()
+                sched.step()
+                ema.update(model)
+                step += 1
+                last_loss = float(loss.detach().item())
+
+                if step % save_every == 0 or step == steps:
+                    ddp_save_checkpoint_atomic(
+                        lambda: {
+                            "step": step,
+                            "best_f1": best_f1,
+                            "model": unwrap_model(model).state_dict(),
+                            "ema": ema.state_dict(),
+                            "optim": optim.state_dict(),
+                            "sched": sched.state_dict(),
+                        },
+                        local_ckpt,
+                        is_main=is_main,
+                        world_size=world_size,
+                    )
+                if step % eval_every == 0 or step == steps:
+                    if is_main:
+                        val_m: dict[str, float] = {}
+                        if val_items:
+                            eval_net = ema.clone_eval_model(model).to(dev)
+                            val_m = evaluate_muscriptor(eval_net, val_items, device=dev)
+                            last_val_metrics = val_m
+                            score = float(val_m.get("onset_f1", 0.0)) + 0.5 * float(val_m.get("onset_offset_f1", 0.0))
+                            if score > best_f1:
+                                best_f1 = score
+                                save_checkpoint_atomic(
+                                    {"step": step, "best_f1": best_f1, "model": eval_net.state_dict(), "val_metrics": val_m},
+                                    best_ckpt,
+                                )
+                            del eval_net
+                        append_eval_history(out_dir, {"model": "muscriptor-clean", "step": step, "loss": round(last_loss, 5), **val_m})
+                    ddp_barrier(world_size)
+            if handed_off:
+                break
+
+        if not handed_off:
+            # Release DDP cleanly before rank-0 WebGPU student distillation so NCCL timeout never triggers,
+            # while keeping Spot watchdog (`budget`) AND GCS `syncer` active across all distillation steps!
+            ddp_barrier(world_size)
+            cleanup_ddp()
+            ddp_cleaned = True
+            if is_main:
+                export_net = ema.clone_eval_model(model).cpu().eval()
+                if best_ckpt.is_file():
+                    best_state = load_checkpoint_safe(best_ckpt)
+                    if best_state is not None and "model" in best_state:
+                        export_net.load_state_dict(best_state["model"], strict=True)
+                        if isinstance(best_state.get("val_metrics"), dict):
+                            last_val_metrics = dict(best_state["val_metrics"])
+
+                onnx_path = export_muscriptor_onnx(export_net, out_dir)
+                last_val_metrics["onnx_max_diff"] = round(verify_muscriptor_onnx_parity(export_net, onnx_path), 8)
+                distill_loader = (
+                    loader
+                    if world_size <= 1
+                    else DataLoader(
+                        dataset,
+                        batch_size=min(batch_size, max(1, len(dataset))),
+                        shuffle=True,
+                        drop_last=False,
+                        num_workers=num_workers,
+                        pin_memory=dev.startswith("cuda"),
+                        persistent_workers=(num_workers > 0),
+                    )
+                )
+                try:
+                    wgpu_fp32, wgpu_int8 = export_muscriptor_webgpu_onnx(
+                        export_net,
+                        out_dir,
+                        distill_loader=distill_loader,
+                        distill_steps=distill_steps,
+                        device=dev,
+                        bucket=bucket,
+                        gcs_prefix=gcs_prefix,
+                        budget=budget,
+                        save_every=max(1, min(save_every, 1000)),
+                    )
+                except DistillResumeHandoff:
+                    handed_off = True
+    finally:
+        budget.stop_watchdog()
+        if syncer is not None:
+            syncer.stop_and_flush()
+        if not ddp_cleaned:
+            cleanup_ddp()
+
+    if handed_off:
+        sys.exit(EXIT_CODE_RESUME)
+
+    if not is_main:
+        return {}
+
+    assert onnx_path is not None and wgpu_fp32 is not None
+    extras: list[Path] = [wgpu_fp32]
+    if wgpu_int8 is not None:
+        extras.append(wgpu_int8)
+
+    return publish_clean_artifact_bundle(
+        bucket=bucket,
+        out_dir=out_dir,
+        gcs_prefix=gcs_prefix,
+        model_id="muscriptor-clean",
+        primary_file=onnx_path,
+        extra_files=tuple(extras),
+        repo_url="https://github.com/RawChunks/muscriptor-clean",
+        training_data_audit=prov["audit_tag"],
+        metrics=last_val_metrics if last_val_metrics else None,
+        quality_gates=MUSCRIPTOR_QUALITY_GATES if enforce_quality_gates else None,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Gate 4 Clean-Room Frontier MuScriptor (105M) Multi-Instrument AMT Trainer.")
+    parser.add_argument("--bucket", type=str, default=resolve_gcs_bucket())
+    parser.add_argument("--gcs-prefix", type=str, default=os.environ.get("RETRAIN_GCS_PREFIX", "cleanroom/muscriptor"))
+    parser.add_argument("--gcs-mount", type=Path, default=Path(os.environ.get("GCS_MOUNT_DIR", "/mnt/gcs")))
+    parser.add_argument("--work-dir", type=Path, default=Path(os.environ.get("RETRAIN_WORK_DIR", "/mnt/nvme/cleanroom-muscriptor")))
+    parser.add_argument("--steps", type=int, default=int(os.environ.get("PRETRAIN_STEPS", "250000")))
+    parser.add_argument("--batch-size", type=int, default=int(os.environ.get("PRETRAIN_BATCH_SIZE", "16")))
+    parser.add_argument("--lr", type=float, default=float(os.environ.get("PRETRAIN_LR", "2.5e-4")))
+    parser.add_argument("--warmup-steps", type=int, default=int(os.environ.get("PRETRAIN_WARMUP_STEPS", "3000")))
+    parser.add_argument("--n-mels", type=int, default=int(os.environ.get("AMT_N_MELS", str(AMT_N_MELS_FLAGSHIP))))
+    parser.add_argument("--dim", type=int, default=int(os.environ.get("AMT_DIM", "512")))
+    parser.add_argument("--depth", type=int, default=int(os.environ.get("AMT_DEPTH", "12")))
+    parser.add_argument("--heads", type=int, default=int(os.environ.get("AMT_HEADS", "8")))
+    parser.add_argument("--distill-steps", type=int, default=int(os.environ.get("AMT_DISTILL_STEPS", "15000")))
+    parser.add_argument("--save-every", type=int, default=int(os.environ.get("PRETRAIN_SAVE_EVERY", "2000")))
+    parser.add_argument("--eval-every", type=int, default=int(os.environ.get("PRETRAIN_EVAL_EVERY", "4000")))
+    parser.add_argument("--max-wall-sec", type=int, default=int(os.environ.get("PRETRAIN_MAX_WALL_SEC", "0")))
+    args = parser.parse_args()
+
+    from google.cloud import storage
+
+    bucket = storage.Client().bucket(args.bucket) if args.bucket else None
+    prepared_root = resolve_prepared_root(args.gcs_mount, args.work_dir, f"{args.gcs_prefix}/prepared")
+    train_muscriptor(
+        manifest_path=prepared_root / "manifest.json",
+        out_dir=args.work_dir / "checkpoints",
+        bucket=bucket,
+        gcs_prefix=args.gcs_prefix,
+        steps=args.steps,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        warmup_steps=args.warmup_steps,
+        n_mels=args.n_mels,
+        dim=args.dim,
+        depth=args.depth,
+        heads=args.heads,
+        distill_steps=args.distill_steps,
+        save_every=args.save_every,
+        eval_every=args.eval_every,
+        max_wall_sec=args.max_wall_sec,
+    )
+
+
+if __name__ == "__main__":
+    main()
