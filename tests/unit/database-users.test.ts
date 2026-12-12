@@ -67,15 +67,20 @@ describe('consent persistence', () => {
     sql.mockResolvedValueOnce([]).mockResolvedValueOnce([row({ evm_address: null })]).mockResolvedValueOnce([row({ evm_address: null })]);
     expect(await putUserConsent(consent({ address: svm, svmAddress: undefined }))).toMatchObject({ evmAddress: '', svmAddress: svm });
   });
-  it('registers the supplied pair before recording first consent', async () => {
+  it('registers the supplied pair before recording first consent when counterpart is verified', async () => {
     sql.mockResolvedValueOnce([]).mockResolvedValueOnce([row()]).mockResolvedValueOnce([row()]);
-    expect(await putUserConsent(consent())).toMatchObject({ evmAddress: normalized, svmAddress: svm });
+    expect(await putUserConsent(consent({ counterpartVerified: true }))).toMatchObject({ evmAddress: normalized, svmAddress: svm });
     expect(query(1)).toContain('INSERT INTO public.wallet_pairs');
     expect(query(2)).toContain('UPDATE public.wallet_pairs');
   });
-  it('registers a Solana-selected account using its existing EVM counterpart', async () => {
+  it('ignores unverified counterpart addresses during consent persistence (S7 defense-in-depth)', async () => {
+    sql.mockResolvedValueOnce([]).mockResolvedValueOnce([row({ evm_address: null })]).mockResolvedValueOnce([row({ evm_address: null })]);
+    expect(await putUserConsent(consent({ address: svm, svmAddress: undefined, metadata: { evmAddress: evm } }))).toMatchObject({ evmAddress: '', svmAddress: svm });
+    expect(sql.mock.calls[1].slice(1)).toEqual([svm, null, null]);
+  });
+  it('registers a Solana-selected account using its verified EVM counterpart', async () => {
     sql.mockResolvedValueOnce([]).mockResolvedValueOnce([row()]).mockResolvedValueOnce([row()]);
-    expect(await putUserConsent(consent({ address: svm, metadata: { evmAddress: evm } }))).toMatchObject({ evmAddress: normalized, svmAddress: svm });
+    expect(await putUserConsent(consent({ address: svm, metadata: { evmAddress: evm }, counterpartVerified: true }))).toMatchObject({ evmAddress: normalized, svmAddress: svm });
   });
   it('rejects a different paired Solana address before mutation', async () => {
     sql.mockResolvedValueOnce([row()]);
