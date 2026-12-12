@@ -1,14 +1,28 @@
+import Fastify from 'fastify';
 import { broker, contexts, resetContexts, generationContext, editContext } from '../support/task-context.js';
-vi.mock('../../broker/valkey.js', () => broker);
+const routerBroker = vi.hoisted(() => ({
+  subscribeTask: vi.fn(async () => async () => {}),
+  valkey: { incr: vi.fn(), decr: vi.fn(), status: 'wait' },
+}));
+vi.mock('../../broker/valkey.js', () => ({ ...broker, ...routerBroker }));
 vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {}) }));
 vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
-  releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
+  releaseTask: vi.fn(), queryResult: vi.fn(), voiceSwap: vi.fn(), voiceInstant: vi.fn(), isVoiceOneshotReady: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
   addSongToAlbum: vi.fn(), getAlbumById: vi.fn(),
-  resolveVoice: vi.fn(), persistAudioToR2: vi.fn(),
+  resolveVoice: vi.fn(), ensureCleanInstantSample: vi.fn(), persistAudioToR2: vi.fn(),
 }));
-vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: mocks.releaseTask, queryResult: mocks.queryResult } }));
+vi.mock('../../generation/client.js', async () => ({
+  ...(await vi.importActual<any>('../../generation/client.js')),
+  client: {
+    releaseTask: mocks.releaseTask,
+    queryResult: mocks.queryResult,
+    voiceSwap: mocks.voiceSwap,
+    voiceInstant: mocks.voiceInstant,
+    isVoiceOneshotReady: mocks.isVoiceOneshotReady,
+  },
+}));
 vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
 vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: mocks.addSongToAlbum, getAlbumById: mocks.getAlbumById }));
 vi.mock('../../voice/service.js', async () => {
@@ -16,11 +30,12 @@ vi.mock('../../voice/service.js', async () => {
   return {
     ...actual,
     resolveVoice: mocks.resolveVoice,
-    attachVoice: (payload: any, opts: any) => actual.attachVoice(payload, opts, mocks.resolveVoice),
+    ensureCleanInstantSample: mocks.ensureCleanInstantSample,
   };
 });
-vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: mocks.persistAudioToR2 }));
+vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: mocks.persistAudioToR2, serveMedia: vi.fn() }));
 import { Service, service } from '../../generation/service.js';
+import { generationRouter } from '../../generation/router.js';
 
 const base = { creatorAddress: '0xABCDEF012345', prompt: 'a soulful song', lyrics: '  [Verse]\nHello  ' };
 const parent = { id: 'song-1', title: 'Song', creator: 'creator', duration: 45, tags: ['SOUL'] };
@@ -40,6 +55,10 @@ beforeEach(() => {
   mocks.addSongToAlbum.mockResolvedValue(true);
   mocks.getAlbumById.mockResolvedValue(null);
   mocks.resolveVoice.mockResolvedValue(null);
+  mocks.ensureCleanInstantSample.mockResolvedValue('https://voice.test/clean15.wav');
+  mocks.voiceSwap.mockResolvedValue({ task_id: 'swap-1', status: 'ready', audio_url: 'https://worker.test/swapped.wav', vocal_url: 'https://worker.test/vocal.wav' });
+  mocks.voiceInstant.mockResolvedValue({ task_id: 'inst-1', status: 'ready', audio_url: 'https://worker.test/instant.wav', vocal_url: 'https://worker.test/instant-vocal.wav' });
+  mocks.isVoiceOneshotReady.mockResolvedValue(false);
   mocks.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
 });
 afterEach(() => vi.restoreAllMocks());
@@ -47,7 +66,9 @@ afterEach(() => vi.restoreAllMocks());
 describe('generation Service: model, lyrics and initial song', () => {
   it('exports the singleton generation service instance', () => expect(service).toBeInstanceOf(Service));
   it.each([
-    [undefined, 'acestep-v15-xl-turbo', 8, 1], ['turbo', 'acestep-v15-xl-turbo', 8, 1], ['sft', 'acestep-v15-xl-sft', 50, 7],
+    [undefined, 'acestep-v15-xl-turbo', 8, 1],
+    ['turbo', 'acestep-v15-xl-turbo', 8, 1],
+    ['sft', 'acestep-v15-xl-sft', 50, 7],
   ])('routes %s generation with its model, step count and guidance', async (modelVariant, model, inference_steps, guidance_scale) => {
     contexts.delete('task-1');
     const result = await api.initiateGeneration({ ...base, modelVariant: modelVariant as any, bpm: 120, keyScale: 'D minor', audioDuration: 80, vocalLanguage: 'it', tags: ['DANCE'] });
@@ -58,8 +79,15 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.createSong).toHaveBeenCalledTimes(2);
     expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ creator: '0xabcdef012345', url: '', tags: ['DANCE'], duration: 80, version: 1, source: null }));
   });
-  it('rejects an unsupported model variant before any worker or database side effect', async () => {
+  it('locks /studio song generation strictly to turbo/sft (rejects base, qualityTier, and batchSize overrides)', async () => {
     await expect(api.initiateGeneration({ ...base, modelVariant: 'base' as any })).rejects.toThrow('Invalid modelVariant');
+    await expect(api.initiateGeneration({ ...base, batchSize: 4 } as any)).rejects.toThrow();
+    await expect(api.initiateGeneration({ ...base, qualityTier: 'studio' } as any)).rejects.toThrow();
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
+    expect(mocks.createSong).not.toHaveBeenCalled();
+  });
+  it('rejects an unsupported model variant before any worker or database side effect', async () => {
+    await expect(api.initiateGeneration({ ...base, modelVariant: 'bogus' as any })).rejects.toThrow('Invalid modelVariant');
     expect(mocks.releaseTask).not.toHaveBeenCalled();
     expect(mocks.createSong).not.toHaveBeenCalled();
   });
@@ -133,31 +161,86 @@ describe('generation Service: model, lyrics and initial song', () => {
   });
 });
 
-describe('generation Service: cloned voice and reference selection', () => {
-  it.each(['turbo', 'sft'] as const)('dispatches the compatible trained adapter for %s without reference fallback', async modelVariant => {
-    mocks.resolveVoice.mockResolvedValue({ artifactUrl: 'https://voice.test/manifest.json', artifactDigest: 'a'.repeat(64), provenance: { voiceId: 'voice-1', mode: 'trained' } });
+describe('generation Service: HSVC trained voice and clean instant routing', () => {
+  it.each(['turbo', 'sft'] as const)('dispatches clean frozen ACE-Step with skip_watermark and swaps via HSVC for %s trained voice', async modelVariant => {
+    mocks.resolveVoice.mockResolvedValue({
+      voiceId: 'voice-1',
+      canonicalId: 'voice-1',
+      mode: 'trained',
+      artifactUrl: 'https://voice.test/model.pth',
+      artifactDigest: 'a'.repeat(64),
+      indexUrl: 'https://voice.test/model.index',
+      medianF0Hz: 220,
+      watermarkCode: 41234,
+      provenance: { voice_id: 'voice-1', voice_mode: 'trained', watermark_code: 41234 },
+    });
     contexts.delete('task-1');
-    await api.initiateGeneration({ ...base, modelVariant, voiceId: 'voice-1', voiceMode: 'trained', voiceCoverStrength: .4 });
-    expect(mocks.resolveVoice).toHaveBeenCalledWith('voice-1', `acestep-v15-xl-${modelVariant}`, 'trained', .4, base.creatorAddress);
-    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({ lora_manifest_url: 'https://voice.test/manifest.json', lora_manifest_digest: 'a'.repeat(64), lora_alpha: .4 });
-    expect(mocks.releaseTask.mock.calls[0][0].reference_audio_path).toBeUndefined();
+    await api.initiateGeneration({ ...base, modelVariant, voiceId: 'voice-1', voiceMode: 'trained', voiceCoverStrength: 0.75, voicePitch: -2, voiceHarmony: false });
+    expect(mocks.resolveVoice).toHaveBeenCalledWith('voice-1', `acestep-v15-xl-${modelVariant}`, 'trained', 0.75, base.creatorAddress);
+    const dispatchPayload = mocks.releaseTask.mock.calls[0][0];
+    expect(dispatchPayload.model).toBe(`acestep-v15-xl-${modelVariant}`);
+    expect(dispatchPayload.skip_watermark).toBe(true);
+    expect(dispatchPayload.reference_audio_path).toBeUndefined();
+    expect(dispatchPayload.lora_manifest_url).toBeUndefined();
+
+    // Finalize triggers /v1/voice/swap with AudioSeal watermark LAST
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-1.wav', 'raw-2.wav'], [{ duration: 30 }, { duration: 30 }]));
+    const ctx = contexts.get('task-1');
+    mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id, title: `Song ${id}` }));
+    const finalized = await api.checkStatusAndFinalize('task-1', ctx.songId);
+    expect(finalized.status).toBe('ready');
+    expect(mocks.voiceSwap).toHaveBeenCalledTimes(2);
+    expect(mocks.voiceSwap).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src_audio_path: 'raw-1.wav',
+        model_url: 'https://voice.test/model.pth',
+        index_url: 'https://voice.test/model.index',
+        pitch: -2,
+        resemblance: 0.75,
+        keep_harmonies: false,
+        watermark_code: 41234,
+      }),
+      expect.anything(),
+    );
   });
-  it.each([0, 1, .4])('preserves reference voice strength %s including zero', async voiceCoverStrength => {
-    mocks.resolveVoice.mockResolvedValue({ sampleUrl: 'https://voice.test/sample.wav', provenance: { voiceId: 'voice-1', mode: 'reference' } });
+
+  it.each([0, 1, 0.3])('routes instant voice with clean 15s vocal strictly to xl-sft (never xl-turbo) preserving strength %s', async voiceCoverStrength => {
+    mocks.resolveVoice.mockResolvedValue({
+      voiceId: 'voice-1',
+      canonicalId: 'voice-1',
+      mode: 'instant',
+      sampleUrl: 'https://voice.test/sample.wav',
+      cleanSampleUrl: 'https://voice.test/clean15.wav',
+      provenance: { voice_id: 'voice-1', voice_mode: 'instant' },
+    });
     contexts.delete('task-1');
-    await api.initiateGeneration({ ...base, voiceId: 'voice-1', voiceMode: 'reference', voiceCoverStrength });
-    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({ reference_audio_path: 'https://voice.test/sample.wav', audio_cover_strength: voiceCoverStrength });
-    expect(mocks.releaseTask.mock.calls[0][0].lora_manifest_url).toBeUndefined();
+    await api.initiateGeneration({ ...base, modelVariant: 'turbo', voiceId: 'voice-1', voiceMode: 'instant', voiceCoverStrength });
+    const dispatchPayload = mocks.releaseTask.mock.calls[0][0];
+    expect(dispatchPayload.model).toBe('acestep-v15-xl-sft');
+    expect(dispatchPayload.reference_audio_path).toBe('https://voice.test/clean15.wav');
+    expect(dispatchPayload.audio_cover_strength).toBe(voiceCoverStrength);
   });
+
   it('requires explicit voice mode before dispatch', async () => {
-    await expect(api.initiateGeneration({ ...base, voiceId: 'voice-1' })).rejects.toThrow('Choose reference');
+    await expect(api.initiateGeneration({ ...base, voiceId: 'voice-1' })).rejects.toThrow('Choose instant or trained');
     expect(mocks.resolveVoice).not.toHaveBeenCalled();
   });
-  it.each([undefined, 0, 1])('uses direct reference with strength %s', async (voiceCoverStrength) => {
+  it('rejects raw voiceReferenceUrl bypass before any worker or database side effect', async () => {
     contexts.delete('task-1');
-    await api.initiateGeneration({ ...base, voiceReferenceUrl: 'https://voice.test/sample.wav', voiceCoverStrength });
+    await expect(
+      api.initiateGeneration({ ...base, voiceReferenceUrl: 'https://voice.test/sample.wav' } as any),
+    ).rejects.toThrow();
     expect(mocks.resolveVoice).not.toHaveBeenCalled();
-    expect(mocks.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({ reference_audio_path: 'https://voice.test/sample.wav', audio_cover_strength: voiceCoverStrength ?? .65 }));
+    expect(mocks.createSong).not.toHaveBeenCalled();
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
+  });
+  it('stamps origin=generated on created songs and passes deterministic watermark_code to worker', async () => {
+    contexts.delete('task-1');
+    await api.initiateGeneration(base);
+    expect(mocks.createSong).toHaveBeenCalledWith(expect.objectContaining({ origin: 'generated' }));
+    const payload = mocks.releaseTask.mock.calls[0][0];
+    expect(typeof payload.watermark_code).toBe('number');
+    expect(payload.watermark_code & 0xf000).toBe(0xa000);
   });
   it('propagates voice database failure before dispatch', async () => {
     mocks.resolveVoice.mockRejectedValue(new Error('voice database unavailable'));
@@ -277,23 +360,24 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     expect(mocks.finalizeSong).not.toHaveBeenCalled();
   });
 
-  it('prepends trained Voice LoRA triggerTag to generation prompt via applyVoiceTrigger', async () => {
+  it('marks generation error when post-gen HSVC voice swap fails', async () => {
     contexts.delete('task-1');
     mocks.resolveVoice.mockResolvedValueOnce({
       voiceId: 'voice-1',
+      canonicalId: 'voice-1',
       mode: 'trained',
-      artifactUrl: 'https://r2.test/loras/v1/manifest.json',
+      artifactUrl: 'https://r2.test/loras/v1/model.pth',
       artifactDigest: 'a'.repeat(64),
-      triggerTag: 'sks_singer vocal',
-      provenance: { voice_id: 'voice-1', voice_mode: 'trained', trigger_tag: 'sks_singer vocal' },
+      provenance: { voice_id: 'voice-1', voice_mode: 'trained' },
     });
     await api.initiateGeneration({ ...base, modelVariant: 'sft', voiceId: 'voice-1', voiceMode: 'trained', voiceCoverStrength: 0.85 });
-    const payload = mocks.releaseTask.mock.calls[0][0];
-    expect(payload.prompt).toContain('sks_singer vocal');
-    expect(payload.prompt).toContain('a soulful song');
-    expect(payload.lora_manifest_url).toBe('https://r2.test/loras/v1/manifest.json');
-    expect(payload.lora_alpha).toBe(0.85);
-    expect(payload.reference_audio_path).toBeUndefined();
+    const ctx = contexts.get('task-1');
+    mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id }));
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-a.wav']));
+    mocks.voiceSwap.mockRejectedValueOnce(new Error('swap GPU error'));
+    const res = await api.checkStatusAndFinalize('task-1', ctx.songId);
+    expect(res).toMatchObject({ status: 'error', error: 'Voice conversion failed. Please try again.' });
+    expect(mocks.finalizeSong).not.toHaveBeenCalled();
   });
 
   it('persists LM-refined worker meta.caption on generated take.prompt', async () => {
@@ -305,5 +389,267 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     await api.checkStatusAndFinalize('task-1', 'song-1');
     const [, , , takes] = mocks.finalizeSong.mock.calls[0];
     expect(takes[0].prompt).toBe('warm analog soul groove with brass stabs and intimate vocal phrasing');
+  });
+
+  it('routes FAST + Instant voice to xl-sft with 14 inference steps using cached clean_sample_url (and MASTER with 50)', async () => {
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-inst',
+      canonicalId: 'voice-inst',
+      mode: 'instant',
+      sampleUrl: 'https://r2.test/vocals/voice-inst.wav',
+      cleanSampleUrl: 'https://r2.test/vocals/voice-inst-clean15.wav',
+      provenance: { voice_id: 'voice-inst', voice_mode: 'instant' },
+    });
+    const fast = await api.initiateGeneration({
+      ...base,
+      modelVariant: 'turbo',
+      voiceId: 'voice-inst',
+      voiceMode: 'instant',
+    });
+    expect(fast).toMatchObject({ model: 'acestep-v15-xl-sft', steps: 14 });
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      model: 'acestep-v15-xl-sft',
+      inference_steps: 14,
+      guidance_scale: 7,
+      reference_audio_path: 'https://r2.test/vocals/voice-inst-clean15.wav',
+      audio_cover_strength: 0.3,
+    });
+    expect(mocks.ensureCleanInstantSample).not.toHaveBeenCalled();
+
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-inst',
+      canonicalId: 'voice-inst',
+      mode: 'instant',
+      sampleUrl: 'https://r2.test/vocals/voice-inst.wav',
+      cleanSampleUrl: 'https://r2.test/vocals/voice-inst-clean15.wav',
+      provenance: { voice_id: 'voice-inst', voice_mode: 'instant' },
+    });
+    const master = await api.initiateGeneration({
+      ...base,
+      modelVariant: 'sft',
+      voiceId: 'voice-inst',
+      voiceMode: 'instant',
+    });
+    expect(master).toMatchObject({ model: 'acestep-v15-xl-sft', steps: 50 });
+    expect(mocks.releaseTask.mock.calls[1][0]).toMatchObject({
+      model: 'acestep-v15-xl-sft',
+      inference_steps: 50,
+      reference_audio_path: 'https://r2.test/vocals/voice-inst-clean15.wav',
+    });
+  });
+
+  it('Phase 2B: keeps xl-turbo (8 steps) on FAST + xl-sft (50 steps) on MASTER when voice_oneshot_ready=true, omits refer_audio, and runs voiceInstant with target_f0_iqr_st', async () => {
+    mocks.isVoiceOneshotReady.mockResolvedValue(true);
+
+    // 1. FAST (xl-turbo 8 steps)
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-inst',
+      canonicalId: 'voice-inst',
+      mode: 'instant',
+      sampleUrl: 'https://r2.test/vocals/voice-inst.wav',
+      cleanSampleUrl: 'https://r2.test/vocals/voice-inst-clean15.wav',
+      medianF0Hz: 142.5,
+      targetF0IqrSt: 2.8,
+      watermarkCode: 5511,
+      provenance: { voice_id: 'voice-inst', voice_mode: 'instant', watermark_code: 5511 },
+    });
+    const fast = await api.initiateGeneration({
+      ...base,
+      modelVariant: 'turbo',
+      voiceId: 'voice-inst',
+      voiceMode: 'instant',
+      voicePitch: 'auto',
+      voiceHarmony: true,
+    });
+    expect(fast).toMatchObject({ model: 'acestep-v15-xl-turbo', steps: 8 });
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      model: 'acestep-v15-xl-turbo',
+      inference_steps: 8,
+      guidance_scale: 1,
+      skip_watermark: true,
+    });
+    expect(mocks.releaseTask.mock.calls[0][0].reference_audio_path).toBeUndefined();
+
+    const fastCtx = contexts.get('task-1');
+    mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id }));
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-fast-1.wav']));
+    const fastDone = await api.checkStatusAndFinalize('task-1', fastCtx.songId);
+    expect(fastDone.status).toBe('ready');
+    expect(mocks.voiceSwap).not.toHaveBeenCalled();
+    expect(mocks.voiceInstant).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src_audio_path: 'raw-fast-1.wav',
+        ref_audio_path: 'https://r2.test/vocals/voice-inst-clean15.wav',
+        target_f0_hz: 142.5,
+        target_f0_iqr_st: 2.8,
+        pitch: 'auto',
+        blend: 1,
+        keep_harmonies: true,
+        space: 'off',
+        watermark_code: 5511,
+        wait: true,
+      }),
+      expect.objectContaining({ idempotencyKey: 'task-1-instant-1' }),
+    );
+
+    // 2. MASTER (xl-sft 50 steps)
+    mocks.voiceInstant.mockClear();
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-inst',
+      canonicalId: 'voice-inst',
+      mode: 'instant',
+      sampleUrl: 'https://r2.test/vocals/voice-inst.wav',
+      cleanSampleUrl: 'https://r2.test/vocals/voice-inst-clean15.wav',
+      medianF0Hz: 248.1,
+      targetF0IqrSt: 6.4,
+      watermarkCode: 7788,
+      provenance: { voice_id: 'voice-inst', voice_mode: 'instant', watermark_code: 7788 },
+    });
+    const master = await api.initiateGeneration({
+      ...base,
+      modelVariant: 'sft',
+      voiceId: 'voice-inst',
+      voiceMode: 'instant',
+    });
+    expect(master).toMatchObject({ model: 'acestep-v15-xl-sft', steps: 50 });
+    expect(mocks.releaseTask.mock.calls[1][0].reference_audio_path).toBeUndefined();
+    expect(mocks.releaseTask.mock.calls[1][0].skip_watermark).toBe(true);
+
+    const masterCtx = contexts.get('task-1');
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-master-1.wav']));
+    const masterDone = await api.checkStatusAndFinalize('task-1', masterCtx.songId);
+    expect(masterDone.status).toBe('ready');
+    expect(mocks.voiceInstant).toHaveBeenCalledWith(
+      expect.objectContaining({
+        src_audio_path: 'raw-master-1.wav',
+        ref_audio_path: 'https://r2.test/vocals/voice-inst-clean15.wav',
+        target_f0_hz: 248.1,
+        target_f0_iqr_st: 6.4,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('forwards target_f0_iqr_st alongside target_f0_hz on Studio trained voiceSwap', async () => {
+    contexts.delete('task-1');
+    mocks.resolveVoice.mockResolvedValueOnce({
+      voiceId: 'voice-tr',
+      canonicalId: 'voice-tr',
+      mode: 'trained',
+      artifactUrl: 'https://r2.test/loras/v1/model.pth',
+      artifactDigest: 'a'.repeat(64),
+      medianF0Hz: 118.4,
+      targetF0IqrSt: 3.1,
+      watermarkCode: 9912,
+      provenance: { voice_id: 'voice-tr', voice_mode: 'trained', watermark_code: 9912 },
+    });
+    await api.initiateGeneration({
+      ...base,
+      modelVariant: 'turbo',
+      voiceId: 'voice-tr',
+      voiceMode: 'trained',
+    });
+    const ctx = contexts.get('task-1');
+    mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id }));
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-tr.wav']));
+    const res = await api.checkStatusAndFinalize('task-1', ctx.songId);
+    expect(res.status).toBe('ready');
+    expect(mocks.voiceSwap).toHaveBeenCalledWith(
+      expect.objectContaining({
+        target_f0_hz: 118.4,
+        target_f0_iqr_st: 3.1,
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('streams truthful stage milestones 88 -> 90 -> 93 -> 96 -> 100 through generationRouter /events without prematurely sprinting to 96%', async () => {
+    const owner = '0x1111111111111111111111111111111111111111';
+    contexts.delete('task-stage-1');
+    contexts.set('task-stage-1', {
+      kind: 'generate',
+      songId: 'song-1',
+      songs: [{ id: 'song-1', variation: 1, title: 'Voice Track (#1)' }],
+      prompt: 'soul ballad',
+      lyrics: 'singing out loud',
+      model: 'acestep-v15-xl-turbo',
+      creator: owner,
+      voiceSwap: {
+        kind: 'instant',
+        refAudioUrl: 'https://r2.test/clean15.wav',
+        pitch: 'auto',
+        resemblance: 0.3,
+        blend: 1.0,
+        keepHarmonies: true,
+        space: 'off',
+        watermarkCode: 41234,
+      },
+    });
+    mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id, creator: owner }));
+
+    let publish!: (msg: string) => void;
+    routerBroker.subscribeTask.mockImplementationOnce(async (_id: string, onMessage: (msg: string) => void) => {
+      publish = onMessage;
+      return async () => {};
+    });
+
+    mocks.queryResult
+      .mockResolvedValueOnce({ results: { 'task-stage-1': { task_id: 'task-stage-1', status: 'processing', progress: 88 } } })
+      .mockResolvedValueOnce({
+        results: {
+          'task-stage-1': {
+            task_id: 'task-stage-1',
+            status: 'ready',
+            audio_urls: ['raw-voice-1.wav'],
+            metas: [{ duration: 120 }],
+          },
+        },
+      });
+
+    let releaseSwap!: (val: any) => void;
+    mocks.voiceInstant.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseSwap = resolve;
+        }),
+    );
+
+    const app = Fastify({ logger: false });
+    app.addHook('onRequest', async (request) => {
+      (request as any).verifiedSession = { sub: owner };
+    });
+    await app.register(generationRouter, { prefix: '/api' });
+
+    const responsePromise = app.inject({
+      method: 'GET',
+      url: '/api/events/task-stage-1?songId=song-1',
+    });
+
+    await vi.waitFor(() => expect(publish).toBeTypeOf('function'));
+    publish(JSON.stringify({ status: 'succeeded' }));
+    await vi.waitFor(() => expect(releaseSwap).toBeTypeOf('function'));
+
+    // Wait > 550ms (past legacy 500ms blind ramp step) to prove streamTask does NOT jump to 92/96 before swap completes.
+    await new Promise((r) => setTimeout(r, 650));
+    releaseSwap({
+      task_id: 'inst-stage-1',
+      status: 'ready',
+      audio_url: 'https://worker.test/swapped-stage.wav',
+      vocal_url: 'https://worker.test/swapped-vocal.wav',
+    });
+
+    const res = await responsePromise;
+    expect(res.statusCode).toBe(200);
+    const frames = res.body
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(frames.map((f) => f.progress)).toEqual([88, 90, 93, 96, 100]);
+    expect(frames.at(-1)).toMatchObject({ status: 'ready', progress: 100 });
+    await app.close();
   });
 });
