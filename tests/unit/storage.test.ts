@@ -155,7 +155,6 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
     vi.stubEnv('VITEST', '');
     vi.stubEnv('VALKEY_WIPS_SERVICE_URI', '');
     vi.stubEnv('VALKEY_REQUESTS_SERVICE_URI', '');
-    vi.stubEnv('VALKEY_URI', '');
     vi.stubEnv('VALKEY_REQUESTS_HOST', '');
     vi.stubEnv('API_BASE_URL', 'https://api.test');
     vi.stubEnv('CF_R2_VERSIONS_URL', 'https://versions.r2.test');
@@ -181,5 +180,890 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
     expect(r2.isInFlightAudio(url)).toBe(false);
     expect(r2.playableUrl(url, '/api/editing/audio')).toBe(url);
     await server.close();
+  });
+
+  it('returns immediately on background worker persistAudioToR2 and coalesces concurrent reads onto one /v1/audio fetch', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', '');
+    vi.stubEnv('VALKEY_REQUESTS_SERVICE_URI', '');
+    vi.stubEnv('VALKEY_REQUESTS_HOST', '');
+    vi.stubEnv('CF_R2_VERSIONS_URL', 'https://versions.r2.test');
+    vi.resetModules();
+    const bucket = await import('../../storage/bucket.js');
+    const r2 = await import('../../storage/r2.js');
+
+    let finishWorkerGet!: (val: Response) => void;
+    let finishUpload!: (val: Response) => void;
+    fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        return new Promise<Response>((resolve) => { finishUpload = resolve; });
+      }
+      if (url.includes('/v1/audio')) {
+        return new Promise<Response>((resolve) => { finishWorkerGet = resolve; });
+      }
+      return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+    });
+
+    // persistAudioToR2 must return immediately BEFORE /v1/audio finishes!
+    const destination = await r2.persistAudioToR2('versions', 'edits/turbo-live.wav', '/v1/audio?path=edit.wav');
+    expect(destination).toBe(bucket.getR2Url('versions', 'edits/turbo-live.wav'));
+    expect(r2.isInFlightAudio(destination)).toBe(true);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/audio')).length).toBe(1);
+
+    // Concurrent browser serveMedia (resolveInFlightAudio) + scribeQueue (readAudio) await the SAME single fetch
+    const readerA = r2.readAudio(destination);
+    const readerB = r2.resolveInFlightAudio(destination);
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/audio')).length).toBe(1);
+
+    // Resolve the single /v1/audio response -> both readers receive bytes immediately while R2 PUT is still pending
+    finishWorkerGet(response(Buffer.from('RIFF-fake-vocal-bytes'), { headers: { 'content-type': 'audio/wav' } }));
+    const [resA, resB] = await Promise.all([readerA, readerB]);
+    expect(resA.buffer.toString()).toBe('RIFF-fake-vocal-bytes');
+    expect(resB?.buffer.toString()).toBe('RIFF-fake-vocal-bytes');
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/audio')).length).toBe(1);
+    expect(r2.isInFlightAudio(destination)).toBe(true);
+
+    // Wait for PUT to register, then complete R2 PUT -> waitForInFlightAudio settles and marks uploading=false
+    await vi.waitFor(() => {
+      expect(typeof finishUpload).toBe('function');
+    });
+    finishUpload(response({ success: true, result: { key: 'edits/turbo-live.wav' } }));
+    await r2.waitForInFlightAudio(destination);
+    expect(r2.isInFlightAudio(destination)).toBe(false);
+
+    // After upload settles, mediaCache still serves destination without re-fetching /v1/audio
+    const afterUpload = await r2.readAudio(destination);
+    expect(afterUpload.buffer.toString()).toBe('RIFF-fake-vocal-bytes');
+    expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/audio')).length).toBe(1);
+  });
+
+  it('pipelines uploading+inflight markers in one RTT and skips Valkey blob upload for >8 MiB audio while serving <=8 MiB blobs to peer pods', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    vi.stubEnv('CF_R2_VERSIONS_URL', 'https://versions.r2.test');
+    const kv = new Map<string, string | Buffer>();
+    let wipsPipelines = 0;
+    const makePipeline = (countWips = false) => {
+      const ops: Array<() => void> = [];
+      const pipe = {
+        set(k: string, v: string | Buffer) { ops.push(() => kv.set(k, v)); return pipe; },
+        del(...keys: string[]) { ops.push(() => keys.forEach((k) => kv.delete(k))); return pipe; },
+        async exec() { if (countWips) wipsPipelines++; ops.forEach((fn) => fn()); return []; },
+      };
+      return pipe;
+    };
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: () => makePipeline(true),
+        set: vi.fn(async (k: string, v: string) => { kv.set(k, v); return 'OK'; }),
+        get: vi.fn(async (k: string) => { const v = kv.get(k); return typeof v === 'string' ? v : null; }),
+        exists: vi.fn(async (k: string) => (kv.has(k) ? 1 : 0)),
+        del: vi.fn(async (...keys: string[]) => { keys.forEach((k) => kv.delete(k)); return keys.length; }),
+      },
+      valkeyCache: {
+        pipeline: () => makePipeline(false),
+        set: vi.fn(async (k: string, v: string | Buffer) => { kv.set(k, v); return 'OK'; }),
+        getBuffer: vi.fn(async (k: string) => { const v = kv.get(k); return Buffer.isBuffer(v) ? v : null; }),
+        get: vi.fn(async (k: string) => { const v = kv.get(k); return typeof v === 'string' ? v : null; }),
+        exists: vi.fn(async (k: string) => (kv.has(k) ? 1 : 0)),
+        del: vi.fn(async (...keys: string[]) => { keys.forEach((k) => kv.delete(k)); return keys.length; }),
+      },
+    }));
+
+    try {
+      // Pod B returns immediately from persistAudioToR2 with 1 pipelined valkeyWips RTT (no pendingKey RTT!)
+      vi.resetModules();
+      const podB = await import('../../storage/r2.js');
+      let finishWorkerGet!: (val: Response) => void;
+      let finishUpload!: (val: Response) => void;
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') return new Promise<Response>((resolve) => { finishUpload = resolve; });
+        if (url.includes('/v1/audio')) return new Promise<Response>((resolve) => { finishWorkerGet = resolve; });
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      });
+      const destination = await podB.persistAudioToR2('versions', 'stems/crosspod-0.wav', '/v1/audio?path=vocals.wav');
+      expect(wipsPipelines).toBe(1);
+      expect(kv.get(`r2:uploading:${destination}`)).toBe('1');
+      expect(kv.get(`r2:inflight:${destination}`)).toBe('/v1/audio?path=vocals.wav');
+      expect(kv.has(`r2:blob:pending:${destination}`)).toBe(false);
+
+      // Small (<=8 MiB) audio writes r2:blob so peer pod reads from Valkey L2 with ZERO duplicate /v1/audio fetch
+      finishWorkerGet(response(Buffer.from('RIFF-peer-pod-vocals'), { headers: { 'content-type': 'audio/wav' } }));
+      await vi.waitFor(() => {
+        expect(kv.get(`r2:blob:${destination}`)).toEqual(Buffer.from('RIFF-peer-pod-vocals'));
+      });
+      vi.resetModules();
+      const podA = await import('../../storage/r2.js');
+      const peerRead = await podA.readAudio(destination);
+      expect(peerRead.buffer.toString()).toBe('RIFF-peer-pod-vocals');
+      expect(fetchMock.mock.calls.filter(([u]) => String(u).includes('/v1/audio')).length).toBe(1);
+
+      await vi.waitFor(() => {
+        expect(typeof finishUpload).toBe('function');
+      });
+      finishUpload(response({ success: true, result: { key: 'stems/crosspod-0.wav' } }));
+      await podB.waitForInFlightAudio(destination);
+
+      // Large (>8 MiB) audio skips Valkey blob upload completely to avoid saturating WAN Valkey
+      const bigBuf = Buffer.alloc(9 * 1024 * 1024, 7);
+      let finishBigUpload!: (val: Response) => void;
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') return new Promise<Response>((resolve) => { finishBigUpload = resolve; });
+        if (url.includes('/v1/audio')) return Promise.resolve(response(bigBuf, { headers: { 'content-type': 'audio/wav' } }));
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      });
+      const bigDest = await podB.persistAudioToR2('versions', 'edits/big-track.wav', '/v1/audio?path=big.wav');
+      await vi.waitFor(() => {
+        expect(typeof finishBigUpload).toBe('function');
+      });
+      expect(kv.has(`r2:blob:${bigDest}`)).toBe(false);
+      finishBigUpload(response({ success: true, result: { key: 'edits/big-track.wav' } }));
+      await podB.waitForInFlightAudio(bigDest);
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('caches worker local path hint in memory and pipelines r2:worker-path EX 600 without deleting it after upload completes', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    vi.stubEnv('CF_R2_VERSIONS_URL', 'https://versions.r2.test');
+    const kv = new Map<string, string | Buffer>();
+    const ttls = new Map<string, number>();
+    let wipsPipelines = 0;
+    const wipsGet = vi.fn(async (k: string) => {
+      const v = kv.get(k);
+      return typeof v === 'string' ? v : null;
+    });
+    const makePipeline = (countWips = false) => {
+      const ops: Array<() => void> = [];
+      const pipe = {
+        set(k: string, v: string | Buffer, mode?: string, sec?: number) {
+          ops.push(() => {
+            kv.set(k, v);
+            if (mode === 'EX' && typeof sec === 'number') ttls.set(k, sec);
+          });
+          return pipe;
+        },
+        del(...keys: string[]) {
+          ops.push(() => keys.forEach((k) => kv.delete(k)));
+          return pipe;
+        },
+        async exec() {
+          if (countWips) wipsPipelines++;
+          ops.forEach((fn) => fn());
+          return [];
+        },
+      };
+      return pipe;
+    };
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: () => makePipeline(true),
+        set: vi.fn(async (k: string, v: string) => { kv.set(k, v); return 'OK'; }),
+        get: wipsGet,
+        exists: vi.fn(async (k: string) => (kv.has(k) ? 1 : 0)),
+        del: vi.fn(async (...keys: string[]) => { keys.forEach((k) => kv.delete(k)); return keys.length; }),
+      },
+      valkeyCache: {
+        pipeline: () => makePipeline(false),
+        set: vi.fn(async (k: string, v: string | Buffer) => { kv.set(k, v); return 'OK'; }),
+        getBuffer: vi.fn(async (k: string) => { const v = kv.get(k); return Buffer.isBuffer(v) ? v : null; }),
+        get: vi.fn(async (k: string) => { const v = kv.get(k); return typeof v === 'string' ? v : null; }),
+        exists: vi.fn(async (k: string) => (kv.has(k) ? 1 : 0)),
+        del: vi.fn(async (...keys: string[]) => { keys.forEach((k) => kv.delete(k)); return keys.length; }),
+      },
+    }));
+
+    try {
+      vi.resetModules();
+      const podA = await import('../../storage/r2.js');
+      let finishUpload!: (val: Response) => void;
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT') return new Promise<Response>((resolve) => { finishUpload = resolve; });
+        if (url.includes('/v1/audio')) {
+          return Promise.resolve(response(Buffer.from('RIFF-local-hint'), { headers: { 'content-type': 'audio/wav' } }));
+        }
+        return Promise.reject(new Error(`Unexpected fetch: ${url}`));
+      });
+
+      const localPath = '/tmp/acestep/api_audio/edit-42.wav';
+      const destination = await podA.persistAudioToR2(
+        'versions',
+        'edits/hint-42.wav',
+        `/v1/audio?path=${encodeURIComponent(localPath)}`,
+      );
+
+      // Single valkeyWips pipeline writes uploading + inflight + worker-path (EX 600) with 0 extra RTTs
+      expect(wipsPipelines).toBe(1);
+      expect(kv.get(`r2:worker-path:${destination}`)).toBe(localPath);
+      expect(ttls.get(`r2:worker-path:${destination}`)).toBe(600);
+
+      // Same-pod peek hits in-memory Map with 0 Valkey gets
+      expect(await podA.peekWorkerLocalPath(destination)).toBe(localPath);
+      expect(wipsGet).not.toHaveBeenCalled();
+
+      // Complete R2 upload -> uploading & inflight are cleaned up, r2:worker-path survives for back-to-back edits
+      await vi.waitFor(() => expect(typeof finishUpload).toBe('function'));
+      finishUpload(response({ success: true, result: { key: 'edits/hint-42.wav' } }));
+      await podA.waitForInFlightAudio(destination);
+      await vi.waitFor(() => expect(kv.has(`r2:uploading:${destination}`)).toBe(false));
+      expect(kv.has(`r2:inflight:${destination}`)).toBe(false);
+      expect(kv.get(`r2:worker-path:${destination}`)).toBe(localPath);
+
+      // Peer pod reads from Valkey once and caches locally in L1
+      vi.resetModules();
+      const podB = await import('../../storage/r2.js');
+      expect(await podB.peekWorkerLocalPath(destination)).toBe(localPath);
+      expect(wipsGet).toHaveBeenCalledTimes(1);
+      expect(await podB.peekWorkerLocalPath(destination)).toBe(localPath);
+      expect(wipsGet).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('caps open-ended Range: bytes=0- to 2 MiB from local RAM and reuses cached ETag with 0 Valkey calls', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    const wipsMget = vi.fn(async () => [null, null]);
+    const cacheGetBuffer = vi.fn(async () => null);
+    const makePipeline = () => {
+      const pipe = {
+        set() { return pipe; },
+        del() { return pipe; },
+        async exec() { return []; },
+      };
+      return pipe;
+    };
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: () => makePipeline(),
+        mget: wipsMget,
+        get: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+        del: vi.fn(async () => 0),
+      },
+      valkeyCache: {
+        pipeline: () => makePipeline(),
+        getBuffer: cacheGetBuffer,
+        get: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+        del: vi.fn(async () => 0),
+      },
+    }));
+
+    try {
+      vi.resetModules();
+      const Fastify = (await import('fastify')).default;
+      const r2 = await import('../../storage/r2.js');
+      let finishUpload!: (val: Response) => void;
+      fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finishUpload = resolve; }));
+
+      const totalBytes = 5 * 1024 * 1024;
+      const payload = Buffer.alloc(totalBytes, 0x2a);
+      const identity = 'a'.repeat(64);
+      const url = await r2.stageToR2('songs', `generated/${identity}/1.wav`, payload, 'audio/wav', {
+        workerSource: '/v1/audio?path=track-1.wav',
+      });
+
+      const server = Fastify();
+      server.get('/audio/*', async (req, reply) => r2.serveMedia(req, reply, url, 'audio/wav'));
+
+      const firstChunk = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=0-' },
+      });
+      expect(firstChunk.statusCode).toBe(206);
+      expect(firstChunk.headers['content-range']).toBe(`bytes 0-2097151/${totalBytes}`);
+      expect(firstChunk.headers['content-length']).toBe('2097152');
+      expect(firstChunk.headers['accept-ranges']).toBe('bytes');
+      expect(firstChunk.rawPayload.byteLength).toBe(2 * 1024 * 1024);
+      const etag = String(firstChunk.headers.etag || '');
+      expect(etag.startsWith('"') && etag.endsWith('"')).toBe(true);
+
+      const secondChunk = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=2097152-' },
+      });
+      expect(secondChunk.statusCode).toBe(206);
+      expect(secondChunk.headers['content-range']).toBe(`bytes 2097152-4194303/${totalBytes}`);
+      expect(secondChunk.headers.etag).toBe(etag);
+
+      const notModified = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { 'if-none-match': etag },
+      });
+      expect(notModified.statusCode).toBe(304);
+
+      expect(wipsMget).not.toHaveBeenCalled();
+      expect(cacheGetBuffer).not.toHaveBeenCalled();
+
+      finishUpload(response({ success: true, result: { key: `generated/${identity}/1.wav` } }));
+      await r2.waitForInFlightAudio(url);
+      await server.close();
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('proxies peer-pod serveMedia capped Range directly to workerSource in 1 valkeyWips.mget RTT without touching valkeyCache, and falls back to 302 on 404', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    const kv = new Map<string, string>();
+    const wipsMget = vi.fn(async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null));
+    const cacheGetBuffer = vi.fn(async () => null);
+    const cacheGet = vi.fn(async () => null);
+    const cacheExists = vi.fn(async () => 0);
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        mget: wipsMget,
+        get: vi.fn(async (k: string) => kv.get(k) ?? null),
+        exists: vi.fn(async (k: string) => (kv.has(k) ? 1 : 0)),
+      },
+      valkeyCache: {
+        getBuffer: cacheGetBuffer,
+        get: cacheGet,
+        exists: cacheExists,
+      },
+    }));
+
+    try {
+      vi.resetModules();
+      const Fastify = (await import('fastify')).default;
+      const bucket = await import('../../storage/bucket.js');
+      const r2 = await import('../../storage/r2.js');
+
+      const identity = 'b'.repeat(64);
+      const destination = bucket.getR2Url('songs', `generated/${identity}/1.wav`);
+      kv.set(`r2:inflight:${destination}`, '/v1/audio?path=peer-track.wav');
+      kv.set(`r2:uploading:${destination}`, '1');
+
+      const chunk = Buffer.from('RIFF-streamed-2mib-head');
+      fetchMock.mockResolvedValueOnce(
+        new Response(chunk, {
+          status: 206,
+          headers: {
+            'content-type': 'audio/wav',
+            'content-range': 'bytes 0-2097151/32660000',
+            'content-length': String(chunk.byteLength),
+            'accept-ranges': 'bytes',
+          },
+        }),
+      );
+
+      const server = Fastify();
+      let redirectCalls = 0;
+      server.get('/audio/*', async (req, reply) => {
+        const origRedirect = reply.redirect.bind(reply);
+        reply.redirect = ((...args: any[]) => {
+          redirectCalls += 1;
+          return (origRedirect as any)(...args);
+        }) as typeof reply.redirect;
+        return r2.serveMedia(req, reply, destination, 'audio/wav');
+      });
+
+      const proxied = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=0-' },
+      });
+      expect(proxied.statusCode).toBe(206);
+      expect(redirectCalls).toBe(0);
+      expect(proxied.headers['content-range']).toBe('bytes 0-2097151/32660000');
+      expect(proxied.headers['content-type']).toBe('audio/wav');
+      expect(proxied.headers['accept-ranges']).toBe('bytes');
+      expect(proxied.headers['cache-control']).toBe('no-store');
+      expect(proxied.rawPayload.toString()).toBe('RIFF-streamed-2mib-head');
+
+      expect(wipsMget).toHaveBeenCalledTimes(1);
+      expect(wipsMget).toHaveBeenCalledWith(`r2:inflight:${destination}`, `r2:uploading:${destination}`);
+      expect(cacheGetBuffer).not.toHaveBeenCalled();
+      expect(cacheGet).not.toHaveBeenCalled();
+      expect(cacheExists).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://worker.invalid:8001/v1/audio?path=peer-track.wav',
+        expect.objectContaining({
+          method: 'GET',
+          headers: {
+            Authorization: 'Bearer test-worker-key',
+            Range: 'bytes=0-2097151',
+          },
+          redirect: 'manual',
+        }),
+      );
+
+      // Cloud Run 404 (evicted after R2 upload finished) falls through cleanly to 302 redirect
+      fetchMock.mockResolvedValueOnce(new Response('not found', { status: 404 }));
+      const evicted = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=0-' },
+      });
+      expect(evicted.statusCode).toBe(302);
+      expect(evicted.headers.location).toBe(destination);
+      expect(cacheGetBuffer).not.toHaveBeenCalled();
+
+      await server.close();
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('redirects 302 in 1 valkeyWips.mget RTT with 0 valkeyCache calls when neither r2:inflight nor r2:uploading exists', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    const wipsMget = vi.fn(async () => [null, null]);
+    const cacheGetBuffer = vi.fn(async () => null);
+    const cacheGet = vi.fn(async () => null);
+    const cacheExists = vi.fn(async () => 0);
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        mget: wipsMget,
+        get: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+      },
+      valkeyCache: {
+        getBuffer: cacheGetBuffer,
+        get: cacheGet,
+        exists: cacheExists,
+      },
+    }));
+
+    try {
+      vi.resetModules();
+      const Fastify = (await import('fastify')).default;
+      const bucket = await import('../../storage/bucket.js');
+      const r2 = await import('../../storage/r2.js');
+
+      const identity = 'c'.repeat(64);
+      const destination = bucket.getR2Url('songs', `generated/${identity}/1.wav`);
+      const server = Fastify();
+      server.get('/audio/*', async (req, reply) => r2.serveMedia(req, reply, destination, 'audio/wav'));
+
+      const res = await server.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=0-' },
+      });
+      expect(res.statusCode).toBe(302);
+      expect(res.headers.location).toBe(destination);
+      expect(wipsMget).toHaveBeenCalledTimes(1);
+      expect(wipsMget).toHaveBeenCalledWith(`r2:inflight:${destination}`, `r2:uploading:${destination}`);
+      expect(cacheGetBuffer).not.toHaveBeenCalled();
+      expect(cacheGet).not.toHaveBeenCalled();
+      expect(cacheExists).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      await server.close();
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('rewrites in-flight generated/<id>/1.wav URLs to /api/generation/audio/<id>/1.wav in GET /api/songs?creator=...', async () => {
+    vi.stubEnv('API_BASE_URL', 'https://api.rawchunks.space');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    const creator = '0x1111111111111111111111111111111111111111';
+    const idLive = 'd'.repeat(64);
+    const idDone = 'e'.repeat(64);
+    const liveUrl = getR2Url('songs', `generated/${idLive}/1.wav`);
+    const doneUrl = getR2Url('songs', `generated/${idDone}/1.wav`);
+    const kv = new Map<string, string>([[`r2:uploading:${liveUrl}`, '1']]);
+    const wipsMget = vi.fn(async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null));
+
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: { mget: wipsMget },
+      valkeyCache: {},
+    }));
+    vi.doMock('../../databases/guard.js', async (orig) => ({
+      ...(await orig<any>()),
+      readUser: () => creator,
+      checkUserOrPair: async () => {},
+    }));
+    vi.doMock('../../databases/songs.js', async (orig) => ({
+      ...(await orig<any>()),
+      listSongsByCreator: vi.fn(async () => [
+        { id: 'sng-live', title: 'Fresh (#1)', creator, url: liveUrl, origin: 'generated' },
+        { id: 'sng-done', title: 'Settled (#1)', creator, url: doneUrl, origin: 'generated' },
+      ]),
+    }));
+    vi.doMock('../../databases/market.js', async (orig) => ({
+      ...(await orig<any>()),
+      projectSongs: vi.fn(async (rows: any[]) => rows),
+    }));
+
+    try {
+      vi.resetModules();
+      const Fastify = (await import('fastify')).default;
+      const { songRoutes } = await import('../../databases/routes/songs.js');
+      const server = Fastify();
+      await server.register(songRoutes, { prefix: '/api' });
+
+      const res = await server.inject({
+        method: 'GET',
+        url: `/api/songs?creator=${creator}`,
+        headers: { 'x-session-user-address': creator },
+      });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual([
+        expect.objectContaining({
+          id: 'sng-live',
+          url: `https://api.rawchunks.space/api/generation/audio/${idLive}/1.wav`,
+        }),
+        expect.objectContaining({
+          id: 'sng-done',
+          url: doneUrl,
+        }),
+      ]);
+      expect(wipsMget).toHaveBeenCalledTimes(1);
+      expect(wipsMget).toHaveBeenCalledWith(`r2:uploading:${liveUrl}`, `r2:uploading:${doneUrl}`);
+      await server.close();
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+      vi.doUnmock('../../databases/guard.js');
+      vi.doUnmock('../../databases/songs.js');
+      vi.doUnmock('../../databases/market.js');
+    }
+  });
+
+  it('proxies byte-exact signed in-flight audio across GKE pods via authenticated /internal/media with matching Content-Range total and ETag', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('POD_IP', '10.56.2.25');
+    vi.stubEnv('PORT', '3005');
+    vi.stubEnv('ACESTEP_API_KEY', 'test-acestep-secret-for-hmac');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+
+    const kv = new Map<string, string>();
+    const wipsMget = vi.fn(async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null));
+    const wipsPipeline = () => {
+      const ops: Array<() => void> = [];
+      const pipe: any = {
+        set: (k: string, v: string) => {
+          ops.push(() => kv.set(k, v));
+          return pipe;
+        },
+        exec: async () => {
+          ops.forEach((fn) => fn());
+          return [];
+        },
+      };
+      return pipe;
+    };
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        mget: wipsMget,
+        pipeline: wipsPipeline,
+        del: vi.fn(async () => 1),
+        exists: vi.fn(async () => 0),
+      },
+      valkeyCache: {
+        getBuffer: vi.fn(async () => null),
+        get: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+        pipeline: wipsPipeline,
+        del: vi.fn(async () => 1),
+      },
+    }));
+
+    try {
+      vi.resetModules();
+      const Fastify = (await import('fastify')).default;
+      const bucket = await import('../../storage/bucket.js');
+      const r2 = await import('../../storage/r2.js');
+
+      const identity = 'd'.repeat(64);
+      const key = `generated/${identity}/1.wav`;
+      const destination = bucket.getR2Url('songs', key);
+      // Simulate C2PA-signed WAV (head + payload + 100-byte JUMBF trailer)
+      const signedWav = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(1024, 0x41), Buffer.from('C2PA-JUMBF-TRAILER')]);
+
+      // Hold R2 PUT open so upload stays in flight during test
+      let resolvePut!: () => void;
+      const putHeld = new Promise<void>((resolve) => {
+        resolvePut = resolve;
+      });
+      fetchMock.mockImplementation(async (input: any, init?: any) => {
+        const u = String(input);
+        if (u.includes('/internal/media')) {
+          const parsed = new URL(u);
+          const injected = await podA.inject({
+            method: 'GET',
+            url: `${parsed.pathname}${parsed.search}`,
+            headers: (init?.headers ?? {}) as Record<string, string>,
+          });
+          return new Response(injected.rawPayload, {
+            status: injected.statusCode,
+            headers: Object.fromEntries(
+              Object.entries(injected.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : String(v)]),
+            ),
+          });
+        }
+        await putHeld;
+        return new Response('', { status: 200 });
+      });
+
+      const podA = Fastify();
+      podA.get('/internal/media', (req, reply) => r2.serveInternalMedia(req, reply));
+      podA.get('/audio/*', (req, reply) => r2.serveMedia(req, reply, destination, 'audio/wav'));
+
+      await r2.stageToR2('songs', key, signedWav, 'audio/wav', { workerSource: '/v1/audio?path=unsigned.wav' });
+
+      // Valkey r2:inflight MUST point to Pod A's authenticated /internal/media URL, NOT unsigned workerSource
+      const inflightVal = kv.get(`r2:inflight:${destination}`);
+      expect(inflightVal).toBe(`http://10.56.2.25:3005/internal/media?u=${encodeURIComponent(destination)}`);
+
+      // Unauthenticated request to /internal/media MUST return 403
+      const unauth = await podA.inject({
+        method: 'GET',
+        url: `/internal/media?u=${encodeURIComponent(destination)}`,
+      });
+      expect(unauth.statusCode).toBe(403);
+
+      // Request 1 hits Pod A directly (RAM): check total length + ETag
+      const headRes = await podA.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: 'bytes=0-127' },
+      });
+      expect(headRes.statusCode).toBe(206);
+      expect(headRes.headers['content-range']).toBe(`bytes 0-127/${signedWav.byteLength}`);
+      const podAEtag = headRes.headers.etag;
+      expect(podAEtag).toBeTruthy();
+
+      // Request 2 hits Pod B (fresh module instance with empty local RAM) requesting the C2PA trailer!
+      vi.resetModules();
+      const r2PodB = await import('../../storage/r2.js');
+      const podB = Fastify();
+      let podBRedirects = 0;
+      podB.get('/audio/*', (req, reply) => {
+        const orig = reply.redirect.bind(reply);
+        reply.redirect = ((...args: any[]) => {
+          podBRedirects += 1;
+          return (orig as any)(...args);
+        }) as typeof reply.redirect;
+        return r2PodB.serveMedia(req, reply, destination, 'audio/wav');
+      });
+
+      const tailStart = signedWav.byteLength - 18;
+      const tailRes = await podB.inject({
+        method: 'GET',
+        url: `/audio/${identity}/1.wav`,
+        headers: { range: `bytes=${tailStart}-` },
+      });
+      expect(tailRes.statusCode).toBe(206);
+      expect(podBRedirects).toBe(0);
+      expect(tailRes.headers['content-range']).toBe(
+        `bytes ${tailStart}-${signedWav.byteLength - 1}/${signedWav.byteLength}`,
+      );
+      expect(tailRes.headers.etag).toBe(podAEtag);
+      expect(tailRes.rawPayload.toString()).toBe('C2PA-JUMBF-TRAILER');
+
+      resolvePut();
+      await Promise.all([podA.close(), podB.close()]);
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('retries transient fetch/PUT failures during background worker stem persist and awaits active uploads on drainInFlightUploads', async () => {
+    delete process.env.VITEST;
+    vi.resetModules();
+    const kv = new Map<string, string>();
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: () => {
+          const ops: Array<() => void> = [];
+          const p: any = {
+            set: (k: string, v: string) => {
+              ops.push(() => kv.set(k, v));
+              return p;
+            },
+            exec: async () => {
+              ops.forEach((fn) => fn());
+              return [];
+            },
+          };
+          return p;
+        },
+        del: async (...keys: string[]) => {
+          keys.forEach((k) => kv.delete(k));
+          return keys.length;
+        },
+        mget: async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null),
+        get: async (k: string) => kv.get(k) ?? null,
+      },
+      valkeyCache: {
+        getBuffer: async () => null,
+        get: async () => null,
+        exists: async () => 0,
+        del: async () => 0,
+        pipeline: () => {
+          const p: any = { set: () => p, del: () => p, exec: async () => [] };
+          return p;
+        },
+      },
+    }));
+
+    try {
+      const r2 = await import('../../storage/r2.js');
+      const stemBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(512, 0x22)]);
+      let workerAttempts = 0;
+      let putAttempts = 0;
+      let putCompleted = false;
+
+      fetchMock.mockImplementation(async (input: any, init?: any) => {
+        const u = String(input);
+        const method = String(init?.method || 'GET').toUpperCase();
+        if (u.includes('/v1/audio')) {
+          workerAttempts += 1;
+          if (workerAttempts === 1) {
+            throw new TypeError('fetch failed');
+          }
+          return new Response(stemBytes, { status: 200, headers: { 'content-type': 'audio/wav' } });
+        }
+        if (method === 'PUT') {
+          putAttempts += 1;
+          if (putAttempts === 1) {
+            throw new TypeError('fetch failed');
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          putCompleted = true;
+          return new Response(
+            JSON.stringify({ success: true, result: { key: 'stems/retry-stem-3.wav' } }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('', { status: 404 });
+      });
+
+      const url = await r2.persistAudioToR2(
+        'versions',
+        'stems/retry-stem-3.wav',
+        '/v1/audio?path=retry-stem-3.wav',
+        'audio/wav',
+      );
+      expect(url).toContain('/stems/retry-stem-3.wav');
+      expect(r2.isInFlightAudio(url)).toBe(true);
+      expect(putCompleted).toBe(false);
+
+      await r2.drainInFlightUploads(5_000);
+      expect(workerAttempts).toBe(2);
+      expect(putAttempts).toBe(2);
+      expect(putCompleted).toBe(true);
+      expect(r2.isInFlightAudio(url)).toBe(false);
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
+  });
+
+  it('caps concurrent putR2Object uploads to 2 and retries HTTP/2 stream transport errors', async () => {
+    delete process.env.VITEST;
+    vi.resetModules();
+    const bucket = await import('../../storage/bucket.js');
+    const payload = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(256, 0x33)]);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const attemptsByKey = new Map<string, number>();
+
+    fetchMock.mockImplementation(async (input: any, init?: any) => {
+      const u = String(input);
+      const key = decodeURIComponent(u.split('/objects/')[1] ?? '');
+      const attempt = (attemptsByKey.get(key) ?? 0) + 1;
+      attemptsByKey.set(key, attempt);
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        if (key === 'stems/h2-0.wav' && attempt === 1) {
+          const cause = Object.assign(new Error('Stream closed with error code NGHTTP2_PROTOCOL_ERROR'), {
+            code: 'ERR_HTTP2_STREAM_ERROR',
+          });
+          throw new TypeError('fetch failed', { cause });
+        }
+        expect(init?.method).toBe('PUT');
+        return new Response(
+          JSON.stringify({ success: true, result: { key } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      } finally {
+        inFlight -= 1;
+      }
+    });
+
+    const urls = await Promise.all(
+      [0, 1, 2, 3, 4, 5, 6, 7].map((i) => bucket.putR2Object('versions', `stems/h2-${i}.wav`, payload, 'audio/wav')),
+    );
+    expect(urls).toHaveLength(8);
+    expect(peakInFlight).toBeLessThanOrEqual(6);
+    expect(attemptsByKey.get('stems/h2-0.wav')).toBe(2);
+  });
+
+  it('retains Valkey r2:inflight fallback when background R2 upload fails terminally', async () => {
+    delete process.env.VITEST;
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+    vi.resetModules();
+    const kv = new Map<string, string>();
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: () => {
+          const ops: Array<() => void> = [];
+          const p: any = {
+            set: (k: string, v: string) => {
+              ops.push(() => kv.set(k, v));
+              return p;
+            },
+            exec: async () => {
+              ops.forEach((fn) => fn());
+              return [];
+            },
+          };
+          return p;
+        },
+        del: async (...keys: string[]) => {
+          keys.forEach((k) => kv.delete(k));
+          return keys.length;
+        },
+        mget: async (...keys: string[]) => keys.map((k) => kv.get(k) ?? null),
+        get: async (k: string) => kv.get(k) ?? null,
+      },
+      valkeyCache: {
+        getBuffer: async () => null,
+        get: async () => null,
+        exists: async () => 0,
+        del: async () => 0,
+        pipeline: () => {
+          const p: any = { set: () => p, del: () => p, exec: async () => [] };
+          return p;
+        },
+      },
+    }));
+
+    try {
+      const r2 = await import('../../storage/r2.js');
+      const stemBytes = Buffer.concat([Buffer.from('RIFF'), Buffer.alloc(256, 0x44)]);
+      fetchMock.mockImplementation(async (input: any, init?: any) => {
+        const u = String(input);
+        if (u.includes('/v1/audio')) {
+          return new Response(stemBytes, { status: 200, headers: { 'content-type': 'audio/wav' } });
+        }
+        if (String(init?.method || '').toUpperCase() === 'PUT') {
+          return new Response('bad request', { status: 400, statusText: 'Bad Request' });
+        }
+        return new Response('', { status: 404 });
+      });
+
+      const dest = await r2.persistAudioToR2('versions', 'stems/fail-keep-inflight.wav', '/v1/audio?path=keep.wav');
+      await r2.drainInFlightUploads(5_000);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(kv.has(`r2:uploading:${dest}`)).toBe(false);
+      expect(kv.get(`r2:inflight:${dest}`)).toBe('/v1/audio?path=keep.wav');
+    } finally {
+      vi.doUnmock('../../broker/valkey.js');
+    }
   });
 });
