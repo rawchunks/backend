@@ -37,6 +37,21 @@ describe('Pure-Audio Mix & Master Engine (backend/agents/mix)', () => {
     const normalized = normalizeBands({ spectrum: flatSpectrum });
     expect(normalized).toHaveLength(8);
     expect(normalized).toEqual([-24, -24, -24, -24, -24, -24, -24, -24]);
+
+    const liveReport = analyzeMix({
+      targetLufs: -14.0,
+      master: { lufsI: -15.0, truePeakDbtp: -1.2, spectrum: flatSpectrum },
+      tracks: [{ id: 'voc', name: 'Vocals', role: 'vocals', lufsI: -18.0, peakDbfs: -4.0 }],
+    });
+    expect(liveReport.master.bands).toEqual([-24, -24, -24, -24, -24, -24, -24, -24]);
+    expect(liveReport.summary).not.toContain('Clean stem separation');
+
+    const silentReport = analyzeMix({
+      targetLufs: -14.0,
+      master: { lufsI: -60.0, spectrum: Array.from({ length: 128 }, () => -96) },
+      tracks: [],
+    });
+    expect(silentReport.master.bands).toBeNull();
   });
 
   it('detects vocal vs keys masking overlaps, rumble HPF, clipping headroom, and builds staged dynamic duck ops', () => {
