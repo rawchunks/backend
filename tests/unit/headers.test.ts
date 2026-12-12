@@ -64,13 +64,13 @@ describe('SDK userAddress header', () => {
 describe('song and take scope', () => {
   it('returns the song and one userAddress string', async () => {
     data.getSongById.mockResolvedValue({ id: 'song', creator: evm });
-    expect(await readSong(header(evm), 'song')).toEqual({ userAddress: evm, song: { id: 'song', creator: evm } });
+    expect(await readSong(header(evm), 'song')).toEqual({ userAddress: evm, song: { id: 'song', creator: evm }, role: 'owner' });
     expect(data.userSql).not.toHaveBeenCalled();
   });
   it.each([[evm, svm], [svm, evm]])('allows the stored paired wallet %s to edit a song created by %s', async (userAddress, creator) => {
     data.userSql.mockResolvedValueOnce([{ evm_address: evm, svm_address: svm }]);
     data.getSongById.mockResolvedValueOnce({ id: 'song', creator });
-    expect(await readSong(header(userAddress), 'song')).toEqual({ userAddress, song: { id: 'song', creator } });
+    expect(await readSong(header(userAddress), 'song')).toEqual({ userAddress, song: { id: 'song', creator }, role: 'owner' });
   });
   it('rejects a creator outside the stored wallet pair', async () => {
     data.userSql.mockResolvedValueOnce([{ evm_address: evm, svm_address: svm }]);
