@@ -82,72 +82,18 @@ describe('voice router JSON and retrieval endpoints', () => {
     expect((await app.inject(url)).json()).toEqual({ error: 'Failed to retrieve voice' + (fn === 'listVoices' ? 's' : '') });
   });
 });
-describe('voice multipart uploads through the actual parser', () => {
-  it('passes uploaded bytes, filename, MIME, creator and name to the service', async () => {
+describe('direct unverified upload gate', () => {
+  it('blocks raw POST /api/voices/upload with 403 and directs callers to /api/voices/verify', async () => {
     const response = await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), fieldPart('name', 'Fixture Name'), filePart()]);
-    expect(response.statusCode).toBe(202);
-    expect(service.cloneVoiceFromAudio).toHaveBeenCalledWith({ audioBuffer: Buffer.from('RIFF0000WAVEdata'), fileName: 'voice.wav', mimeType: 'audio/wav', creator: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'Fixture Name' });
-  });
-  it('reads creator/name fields that appear after the file once the stream is consumed', async () => {
-    const response = await upload([filePart(), fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), fieldPart('name', 'Later Name')]);
-    expect(response.statusCode).toBe(202);
-    expect(service.cloneVoiceFromAudio.mock.calls[0][0]).toMatchObject({ creator: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'Later Name' });
-  });
-  it('waits for trailing metadata delivered in a separate network chunk', async () => {
-    const payload = Readable.from((async function* () {
-      yield filePart();
-      yield Buffer.from(`--${boundary}\r\n`);
-      await new Promise(resolve => setTimeout(resolve, 30));
-      yield Buffer.from(`Content-Disposition: form-data; name="creator"\r\n\r\n0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n`);
-      yield fieldPart('name', 'Streamed voice');
-      yield Buffer.from(`--${boundary}--\r\n`);
-    })());
-    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload });
-    expect(response.statusCode).toBe(202);
-    expect(service.cloneVoiceFromAudio).toHaveBeenCalledWith(expect.objectContaining({ creator: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', name: 'Streamed voice' }));
-  });
-  it('rejects missing upload creator', async () => {
-    expect((await upload([filePart()])).statusCode).toBe(400);
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toEqual({
+      error: 'Direct voice upload requires ownership verification via /api/voices/verify',
+    });
     expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
   });
-  it('rejects multiple files before registering a voice', async () => {
-    const response = await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), filePart(), filePart()]);
-    expect(response.statusCode).toBe(400);
+  it('blocks /voices/upload alias with 403 as well', async () => {
+    const response = await app.inject({ method: 'POST', url: '/voices/upload', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: Buffer.concat([filePart(), Buffer.from(`--${boundary}--\r\n`)]) });
+    expect(response.statusCode).toBe(403);
     expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('rejects a multipart body containing fields but no file', async () => {
-    expect((await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')])).statusCode).toBe(400); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('returns 413 for the configured file-size violation', async () => {
-    const response = await upload([filePart(Buffer.alloc(65))]);
-    expect(response.statusCode).toBe(413); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('does not call cloning service for an invalid multipart boundary', async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': 'multipart/form-data' }, payload: 'invalid' });
-    expect(response.statusCode).toBe(400); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('does not call cloning service for a truncated multipart file', async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/voices/upload', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: filePart() });
-    expect(response.statusCode).toBe(400); expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('reports service errors after consuming an upload', async () => {
-    service.cloneVoiceFromAudio.mockRejectedValueOnce(new Error('fixture storage unavailable'));
-    const response = await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), filePart()]); expect(response.statusCode).toBe(500);
-    expect(response.json()).toEqual({ error: 'Failed to process voice upload' });
-  });
-  it('uses the upload fallback error text when no message exists', async () => {
-    service.cloneVoiceFromAudio.mockRejectedValueOnce({});
-    expect((await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), filePart()])).json()).toEqual({ error: 'Failed to process voice upload' });
-  });
-  it('rejects browser default text MIME when the file omits Content-Type', async () => {
-    const part = Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="audio"; filename="voice.wav"\r\n\r\nRIFF0000WAVEdata\r\n`);
-    expect((await upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), part])).statusCode).toBe(400);
-    expect(service.cloneVoiceFromAudio).not.toHaveBeenCalled();
-  });
-  it('keeps bytes separate across simultaneous uploads', async () => {
-    const payloads = Array.from({ length: 32 }, (_, i) => Buffer.from(`RIFF0000WAVEfixture-${i}`));
-    const responses = await Promise.all(payloads.map((bytes) => upload([fieldPart('creator', '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), filePart(bytes)])));
-    expect(responses.every((response) => response.statusCode === 202)).toBe(true);
-    expect(service.cloneVoiceFromAudio.mock.calls.map(([params]) => params.audioBuffer.toString()).sort()).toEqual(payloads.map((bytes) => bytes.toString()).sort());
   });
 });
