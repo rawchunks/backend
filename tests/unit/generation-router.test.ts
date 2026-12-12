@@ -1,12 +1,16 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn() }));
-vi.mock('../../broker/valkey.js', () => ({ subscribeTask: m.subscribeTask }));
+const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), getTaskContext: vi.fn(), valkeyCounts: new Map<string, number>(), valkeyIncr: vi.fn(), valkeyDecr: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn(), readUser: vi.fn(() => '0x1111111111111111111111111111111111111111') }));
+vi.mock('../../broker/valkey.js', () => ({
+  subscribeTask: m.subscribeTask,
+  getTaskContext: m.getTaskContext,
+  valkey: { incr: m.valkeyIncr, decr: m.valkeyDecr, status: 'ready' },
+}));
 vi.mock('../../generation/service.js', () => ({ service: { initiateGeneration: m.initiateGeneration, checkStatusAndFinalize: m.checkStatusAndFinalize } }));
 vi.mock('../../generation/client.js', () => ({ client: { formatInput: m.formatInput, createSample: m.createSample } }));
 vi.mock('../../databases/songs.js', () => ({ getFullSongProject: m.getFullSongProject }));
-vi.mock('../../databases/guard.js', () => ({ readSong: m.readSong, readUser: vi.fn(), checkUserOrPair: vi.fn(async () => {}) }));
+vi.mock('../../databases/guard.js', () => ({ readSong: m.readSong, readUser: m.readUser, checkUserOrPair: vi.fn(async () => {}) }));
 vi.mock('../../storage/bucket.js', () => ({ getR2Url: m.getR2Url }));
 vi.mock('../../storage/r2.js', () => ({
   uploadToR2: m.uploadToR2,
@@ -44,6 +48,20 @@ const base = { creatorAddress: '0x1234567890', prompt: 'a soulful song' };
 beforeEach(async () => {
   vi.resetAllMocks(); vi.stubEnv('NETWORK_MODE', 'testnet'); app = Fastify({ logger: false }); await app.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } }); await app.register(generationRouter, { prefix: '/api' });
   m.subscribeTask.mockResolvedValue(async () => {});
+  m.getTaskContext.mockResolvedValue(null);
+  m.valkeyCounts.clear();
+  m.valkeyIncr.mockImplementation(async (key: string) => {
+    const next = (m.valkeyCounts.get(key) ?? 0) + 1;
+    m.valkeyCounts.set(key, next);
+    return next;
+  });
+  m.valkeyDecr.mockImplementation(async (key: string) => {
+    const next = Math.max(0, (m.valkeyCounts.get(key) ?? 0) - 1);
+    m.valkeyCounts.set(key, next);
+    return next;
+  });
+  m.readUser.mockReturnValue('0x1111111111111111111111111111111111111111');
+  m.readSong.mockResolvedValue({ userAddress: '0x1111111111111111111111111111111111111111', song: { id: 'song-1' }, role: 'owner' });
   m.initiateGeneration.mockResolvedValue({ taskId: 't', songId: 's', status: 'pending' });
   m.checkStatusAndFinalize.mockResolvedValue({ status: 'pending', progress: 0 });
   m.formatInput.mockResolvedValue({ formatted_caption: 'clean', formatted_lyrics: 'words' });
@@ -111,7 +129,7 @@ describe('cover storage', () => {
     expect(result.statusCode).toBe(200);
     expect(result.json()).toEqual({ imageUrl: 'https://songs.test/covers/image' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.studio.nebius.com/v1/chat/completions', expect.objectContaining({
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.tokenfactory.nebius.com/v1/chat/completions', expect.objectContaining({
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer nebius-test-key' },
     }));
@@ -235,6 +253,82 @@ describe('cover storage', () => {
     const result = await app.inject({ method: 'POST', url: '/api/cover', payload: {} });
     expect(result.statusCode).toBe(400);
   });
+  it('[T16] rejects unauthorized songId on POST /api/cover with 403 strictly BEFORE upstream generation', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    m.readSong.mockRejectedValueOnce(Object.assign(new Error('Unauthorized access to song'), { statusCode: 403 }));
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      headers: {
+        'x-test-require-session': 'true',
+        'x-network-id': 'eip155:84532',
+      },
+      payload: { songId: 'foreign-song-99', prompt: 'neon skyline' },
+    });
+    expect(res.statusCode).toBe(403);
+    expect(m.readSong).toHaveBeenCalledWith(expect.anything(), 'foreign-song-99');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('serves /cover, /format, and /sample at FREE 0 CR and enforces max 3 generated covers per song (429 on 4th; multipart exempt)', async () => {
+    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('VIDEO_API_URL', 'https://video.test');
+    vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
+    const authHeaders = {
+      'x-test-require-session': 'true',
+      'x-network-id': 'eip155:84532',
+    };
+
+    // /format and /sample stay FREE (0 CR, zero 402 even when session enforcement header is present)
+    const fmtRes = await app.inject({ method: 'POST', url: '/api/format', headers: authHeaders, payload: { prompt: 'synthwave' } });
+    expect(fmtRes.statusCode).toBe(200);
+    const smpRes = await app.inject({ method: 'POST', url: '/api/sample', headers: authHeaders, payload: { query: 'techno' } });
+    expect(smpRes.statusCode).toBe(200);
+
+    // /cover is FREE (0 CR) for up to 3 generated covers per songId, then returns 429
+    let genCall = 0;
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/chat/completions')) {
+        genCall += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { content: `Studio photograph #${genCall} of glowing glass.` } }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(Buffer.from('cover-png'), { status: 200, headers: { 'content-type': 'image/png' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    m.getFullSongProject.mockResolvedValue({ song: { id: 'song-cap', title: 'Capped' }, takes: [] });
+
+    for (let i = 1; i <= 3; i++) {
+      const ok = await app.inject({
+        method: 'POST',
+        url: '/api/cover',
+        headers: authHeaders,
+        payload: { songId: 'song-cap', prompt: `cover attempt ${i}` },
+      });
+      expect(ok.statusCode).toBe(200);
+    }
+
+    const fourth = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      headers: authHeaders,
+      payload: { songId: 'song-cap', prompt: 'fourth attempt should 429' },
+    });
+    expect(fourth.statusCode).toBe(429);
+    expect(fourth.json().error).toContain('3');
+
+    // Multipart cover uploads remain exempt from the 3-generated-cover cap
+    const uploadAfterCap = await app.inject({
+      method: 'POST',
+      url: '/api/cover',
+      headers: { ...authHeaders, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: cover(Buffer.from('manual-upload-png')),
+    });
+    expect(uploadAfterCap.statusCode).toBe(200);
+  });
 });
 
 describe('generation Fastify routing and schemas', () => {
@@ -257,9 +351,9 @@ describe('generation Fastify routing and schemas', () => {
   it.each([
     [{ ...base, creatorAddress: 'short' }], [{ ...base, creatorAddress: 123 }], [{ ...base, prompt: 'ab' }],
     [{ ...base, prompt: null }], [{ ...base, lyrics: 23 }], [{ ...base, instrumental: 'false' }],
-    [{ ...base, modelVariant: 'base' }], [{ ...base, bpm: 29 }], [{ ...base, bpm: 301 }],
+    [{ ...base, modelVariant: 'bogus' }], [{ ...base, bpm: 29 }], [{ ...base, bpm: 301 }],
     [{ ...base, bpm: '120' }], [{ ...base, audioDuration: 4 }], [{ ...base, audioDuration: 301 }],
-    [{ ...base, voiceReferenceUrl: 'not-a-url' }], [{ ...base, voiceCoverStrength: -1 }],
+    [{ ...base, voiceReferenceUrl: 'not-a-url' }], [{ ...base, voiceReferenceUrl: 'https://voice.test/s.wav' }], [{ ...base, voiceCoverStrength: -1 }],
     [{ ...base, voiceCoverStrength: 1.01 }], [{ ...base, tags: [1] }], [{}], [null],
   ])('rejects invalid generation body %j without invoking the service', async (payload) => {
     const result = await app.inject({ method: 'POST', url: '/api/generate', payload: payload as any });
@@ -267,14 +361,14 @@ describe('generation Fastify routing and schemas', () => {
     expect(result.json()).toHaveProperty('error');
   });
   it.each([[30, 5, 0], [300, 300, 1]])('accepts bpm=%s duration=%s strength=%s boundary values', async (bpm, audioDuration, voiceCoverStrength) => {
-    const result = await app.inject({ method: 'POST', url: '/api/generate', payload: { ...base, bpm, audioDuration, voiceCoverStrength, voiceReferenceUrl: 'https://voice.test/s.wav', modelVariant: 'sft', tags: [] } });
+    const result = await app.inject({ method: 'POST', url: '/api/generate', payload: { ...base, bpm, audioDuration, voiceCoverStrength, voiceId: 'voice-1', voiceMode: 'instant', modelVariant: 'sft', tags: [] } });
     expect(result.statusCode).toBe(202);
-    expect(m.initiateGeneration).toHaveBeenCalledWith(expect.objectContaining({ bpm, audioDuration, voiceCoverStrength, modelVariant: 'sft' }));
+    expect(m.initiateGeneration).toHaveBeenCalledWith(expect.objectContaining({ bpm, audioDuration, voiceCoverStrength, voiceId: 'voice-1', voiceMode: 'instant', modelVariant: 'sft' }));
   });
-  it('returns the caught error message on failed generation', async () => {
+  it('sanitizes internal 500 errors on failed generation', async () => {
     m.initiateGeneration.mockRejectedValue(new Error('worker rejected task'));
     const result = await app.inject({ method: 'POST', url: '/api/generate', payload: base });
-    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'worker rejected task' });
+    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'Generation failed to initiate' });
   });
   it.each([
     ['generate', 'initiateGeneration', base, 'Generation failed to initiate'],
@@ -298,10 +392,10 @@ describe('generation Fastify routing and schemas', () => {
     expect(result.statusCode).toBe(200); expect(result.json()).toEqual({ status: 'pending', progress: 0 });
     expect(m.checkStatusAndFinalize).toHaveBeenCalledWith('task-1', 'song-1');
   });
-  it('returns 500 when status querying fails', async () => {
+  it('returns sanitized 500 when status querying fails', async () => {
     m.checkStatusAndFinalize.mockRejectedValue(new Error('worker unavailable'));
     const result = await app.inject('/api/status/t?songId=s');
-    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'worker unavailable' });
+    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'Failed to check status' });
   });
   it('formats a caption and lyrics using the worker', async () => {
     const result = await app.inject({ method: 'POST', url: '/api/format', payload: { prompt: 'caption', lyrics: 'lyrics' } });
@@ -312,10 +406,10 @@ describe('generation Fastify routing and schemas', () => {
     const result = await app.inject({ method: 'POST', url: '/api/format', payload });
     expect(result.statusCode).toBe(400); expect(m.formatInput).not.toHaveBeenCalled();
   });
-  it('reports formatter worker failures as 500', async () => {
+  it('sanitizes formatter internal 500 failures', async () => {
     m.formatInput.mockRejectedValue(new Error('LM unavailable'));
     const result = await app.inject({ method: 'POST', url: '/api/format', payload: { prompt: 'caption' } });
-    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'LM unavailable' });
+    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'Failed to format input' });
   });
   it('forwards sample query, instrumental and language settings', async () => {
     const result = await app.inject({ method: 'POST', url: '/api/sample', payload: { query: 'pop', instrumental: true, vocalLanguage: 'it' } });
@@ -325,10 +419,10 @@ describe('generation Fastify routing and schemas', () => {
     const result = await app.inject({ method: 'POST', url: '/api/sample', payload: {} });
     expect(result.statusCode).toBe(200); expect(m.createSample).toHaveBeenCalledWith('electronic', false, undefined);
   });
-  it('reports sample worker failures as 500', async () => {
+  it('sanitizes sample internal 500 failures', async () => {
     m.createSample.mockRejectedValue(new Error('LM unavailable'));
     const result = await app.inject({ method: 'POST', url: '/api/sample', payload: { query: 'song' } });
-    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'LM unavailable' });
+    expect(result.statusCode).toBe(500); expect(result.json()).toEqual({ error: 'Failed to create sample' });
   });
   it('has no route at the unprefixed path', async () => {
     expect((await app.inject({ method: 'POST', url: '/generate', payload: base })).statusCode).toBe(404);
@@ -348,6 +442,20 @@ describe('generation completion stream', () => {
   it('returns validation errors before opening a stream', async () => {
     expect((await app.inject('/api/events/task-1')).statusCode).toBe(400);
     expect(m.subscribeTask).not.toHaveBeenCalled();
+  });
+  it('polls generation status at 750ms intervals to minimize post-generation completion lag', async () => {
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
+    m.checkStatusAndFinalize
+      .mockResolvedValueOnce({ status: 'processing', progress: 85 })
+      .mockResolvedValueOnce({ status: 'ready', progress: 100, primaryUrl: 'audio.wav' });
+    const response = await app.inject('/api/events/task-1?songId=song-1');
+    expect(response.statusCode).toBe(200);
+    expect(intervalSpy.mock.calls.some(([, ms]) => ms === 750)).toBe(true);
+    expect(intervalSpy.mock.calls.some(([, ms]) => ms === 3000)).toBe(false);
+    expect(response.body.trim().split('\n').map((line) => JSON.parse(line))).toEqual([
+      { status: 'processing', progress: 85 },
+      { status: 'ready', progress: 100, primaryUrl: 'audio.wav' },
+    ]);
   });
 });
 
