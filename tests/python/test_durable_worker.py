@@ -1586,12 +1586,14 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
     expected_shapes = [
         (1, 4500, 128, 512, True),
         (2, 4500, 128, 512, True),
+        (1, 1500, 128, 512, True),
+        (2, 1500, 128, 512, True),
         (1, 1500, 64, 32, False),
         (2, 1500, 64, 32, False),
         (1, 250, 64, 32, False),
         (2, 250, 64, 32, False),
     ]
-    assert len(captured) == 6
+    assert len(captured) == 8
     actual_shapes = [
         (
             call["src_latents"].shape[0],
@@ -1710,8 +1712,10 @@ def test_http_execution_decouples_executor_workers_and_disables_on_demand_load(m
     monkeypatch.setenv("ACESTEP_HTTP_EXECUTION", "true")
     app_http, rt_http = asyncio.run(_build())
     try:
-        assert app_http.state.executor_workers == 4
-        assert rt_http.executor._max_workers == 4
+        assert app_http.state.executor_workers == 8
+        assert rt_http.executor._max_workers == 8
+        assert app_http.state.gen_lane_limit == 4
+        assert app_http.state.utility_lane_limit == 4
         assert job_model_selection._on_demand_load_enabled() is False
     finally:
         rt_http.executor.shutdown()
@@ -1729,7 +1733,9 @@ def test_http_execution_decouples_executor_workers_and_disables_on_demand_load(m
     monkeypatch.setenv("K_SERVICE", "acestep")
     app_cr, rt_cr = asyncio.run(_build())
     try:
-        assert app_cr.state.executor_workers == 4
+        assert app_cr.state.executor_workers == 8
+        assert app_cr.state.gen_lane_limit == 4
+        assert app_cr.state.utility_lane_limit == 4
         assert job_model_selection._on_demand_load_enabled() is False
     finally:
         rt_cr.executor.shutdown()
@@ -1981,8 +1987,13 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
     slots = [SlotHandler(0), SlotHandler(1), SlotHandler(2)]
     startup.kwargs["handler"], startup.kwargs["handler2"], startup.kwargs["handler3"] = slots
 
-    def fake_stage(bucket, prefixes, dest_root):
+    staged_exclusions: list[tuple[str, ...]] = []
+
+    def fake_stage(bucket, prefixes, dest_root, *, exclude_prefixes=()):
         events.append(("stage", tuple(prefixes)))
+        staged_exclusions.append(tuple(exclude_prefixes))
+        for p in prefixes:
+            (Path(dest_root) / p).mkdir(parents=True, exist_ok=True)
 
     def fake_evict(model_dir):
         events.append(("evict", Path(model_dir).name))
@@ -2000,6 +2011,7 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
 
     first_stage = events[0]
     assert first_stage[0] == "stage"
+    assert ("voice/duality-kara2/",) == staged_exclusions[0]
     assert "demucs" in first_stage[1]
     assert "acestep-v15-xl-turbo" in first_stage[1]
 
@@ -2177,14 +2189,10 @@ def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypat
     audio_sep_mod.Separator = FakeSeparator
     audio_sep_pkg.separator = audio_sep_mod
 
-    fake_sf = types.ModuleType("soundfile")
-
     class FakeArray:
         def clip(self, lo, hi):
             return self
 
-    fake_sf.read = lambda path, dtype=None, always_2d=False: (FakeArray(), 48000)
-    fake_sf.write = lambda path, data, sr, subtype=None: Path(path).write_bytes(b"pcm")
     fake_ta = types.ModuleType("torchaudio")
 
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
@@ -2192,12 +2200,19 @@ def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypat
     monkeypatch.setitem(sys.modules, "demucs.api", fake_demucs_api)
     monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
     monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_mod)
-    monkeypatch.setitem(sys.modules, "soundfile", fake_sf)
     monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
     monkeypatch.delitem(sys.modules, "acestep.api.http.separate", raising=False)
 
+    from acestep import audio_utils
     from acestep.api import gpu
     from acestep.api.http import separate
+
+    monkeypatch.setattr(audio_utils, "read_audio_array", lambda path, **kw: (FakeArray(), 48000))
+    def _fake_write_audio(out_path, data, sample_rate=48000, audio_format="wav", **kw):
+        target = Path(out_path).with_suffix(".wav")
+        target.write_bytes(b"pcm")
+        return target
+    monkeypatch.setattr(audio_utils, "write_audio_array", _fake_write_audio)
 
     roformer_dir = tmp_path / "roformer"
     roformer_dir.mkdir()
@@ -2218,6 +2233,7 @@ def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypat
     assert len(load_calls) == 1
     assert sep_inits[0]["use_native_fp16"] is True
     assert sep_inits[0]["use_autocast"] is False
+    assert sep_inits[0]["mdxc_params"]["batch_size"] == 16
     empty_cache.assert_not_called()
 
     monkeypatch.setattr(gpu, "_shared_active", 2)
@@ -2400,11 +2416,11 @@ def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
     slot = SimpleNamespace(model=DummySFTModel(), silence_latent=FakeTensor((1, 5000, 64)))
     kernels.warmup_handler_pipeline(slot)
 
-    assert len(captured) == 7
+    assert len(captured) == 9
     assert lora_events == ["warm", "deactivate"]
-    graph1_t_lens = [call["src_latents"].shape[1] for call in captured[:4]]
-    graph2_t_lens = [call["src_latents"].shape[1] for call in captured[4:]]
-    assert graph1_t_lens == [4500, 4500, 1500, 250]
+    graph1_t_lens = [call["src_latents"].shape[1] for call in captured[:6]]
+    graph2_t_lens = [call["src_latents"].shape[1] for call in captured[6:]]
+    assert graph1_t_lens == [4500, 4500, 1500, 1500, 1500, 250]
     assert graph2_t_lens == [1500, 1500, 250]
     for call in captured:
         assert "timesteps" not in call
@@ -2512,3 +2528,142 @@ def test_startup_model_init_installs_fx_safety_before_torch_compile_and_honors_d
     assert Target().call(1) == ("first", 1)
     patcher.patch_method(Target, "call", lambda self_t, x: ("nested", x), deduplicate=False)
     assert Target().call(1) == ("nested", 1)
+
+
+def test_http_execution_lease_default_180s_and_heartbeat_thread_reacquires_without_exit(durable, monkeypatch):
+    import threading
+    from acestep.api.jobs.durable import LeaseLost
+    from acestep.api.worker_runtime import _heartbeat_thread_loop
+
+    store, q = durable
+    assert q.lease_ms == 180000
+
+    monkeypatch.setenv("ACESTEP_HTTP_EXECUTION", "true")
+    # fatal_lease_loss must NEVER call os._exit(1) when ACESTEP_HTTP_EXECUTION=true
+    monkeypatch.setattr(os, "_exit", lambda code: (_ for _ in ()).throw(AssertionError(f"os._exit({code}) called")))
+    q.fatal_lease_loss()
+
+    events = []
+    stop_event = threading.Event()
+
+    class HttpFlakyQueue:
+        lease_ms = 300
+
+        def renew(self):
+            events.append("renew")
+            if len(events) == 1:
+                raise LeaseLost("transient lease expiry during GPU spike")
+            stop_event.set()
+
+        def acquire(self):
+            events.append("reacquire")
+            return True
+
+        def fatal_lease_loss(self):
+            raise AssertionError("HTTP execution heartbeat must never call fatal_lease_loss")
+
+    t = threading.Thread(
+        target=_heartbeat_thread_loop,
+        args=(HttpFlakyQueue(), stop_event),
+        kwargs={"http_execution": True},
+        daemon=True,
+    )
+    t.start()
+    t.join(timeout=3.0)
+    assert not t.is_alive()
+    assert events == ["renew", "reacquire", "renew"]
+
+
+def test_int16_wav_fastpath_bypasses_float32_roundtrip(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
+    from acestep import audio_utils
+
+    # Direct int16 PCM16 WAV fast-path writes valid RIFF WAV without calling _to_channels_first_f32
+    pcm = np.array([[0, 16384], [-16384, 32767], [1000, -1000]], dtype=np.int16)
+    monkeypatch.setattr(
+        audio_utils,
+        "_to_channels_first_f32",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_to_channels_first_f32 should be bypassed for int16 wav")),
+    )
+    out_wav = audio_utils.write_audio_array(tmp_path / "fast_pcm.wav", pcm, sample_rate=48000, audio_format="wav")
+    decoded, sr = audio_utils.read_audio_array(out_wav, always_2d=True)
+    assert sr == 48000
+    assert decoded.shape == (3, 2)
+    assert abs(float(decoded[0, 1]) - (16384.0 / 32768.0)) < 1e-4
+
+
+def test_roformer_bf16_autocast_default_batch16(monkeypatch, tmp_path):
+    # BF16-capable CUDA GPU defaults to use_autocast=True, use_native_fp16=False, batch_size=16, and bfloat16 autocast
+    autocast_calls = []
+
+    class DummyAutocast:
+        def __init__(self, device_type, dtype=None):
+            autocast_calls.append((device_type, dtype))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.bfloat16 = "bf16"
+    fake_torch.float16 = "fp16"
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        is_bf16_supported=lambda: True,
+        get_device_properties=lambda _dev: types.SimpleNamespace(major=12, minor=0),
+    )
+    fake_torch.amp = types.SimpleNamespace(autocast=DummyAutocast)
+
+    sep_inits = []
+
+    class FakeSeparator:
+        def __init__(self, **kwargs):
+            sep_inits.append(kwargs)
+            self.output_dir = kwargs["output_dir"]
+            self.output_single_stem = kwargs["output_single_stem"]
+            self.model_instance = None
+
+        def load_model(self, model_filename):
+            self.model_instance = types.SimpleNamespace(
+                output_dir=self.output_dir,
+                output_single_stem=self.output_single_stem,
+                is_native_fp16=False,
+                model_run=None,
+            )
+
+    audio_sep_pkg = types.ModuleType("audio_separator")
+    audio_sep_mod = types.ModuleType("audio_separator.separator")
+    audio_sep_mod.Separator = FakeSeparator
+    audio_sep_pkg.separator = audio_sep_mod
+
+    fake_demucs = types.ModuleType("demucs")
+    fake_demucs_api = types.ModuleType("demucs.api")
+    fake_demucs_api.Separator = Mock(return_value=Mock())
+    fake_demucs.api = fake_demucs_api
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
+    monkeypatch.setitem(sys.modules, "demucs.api", fake_demucs_api)
+    monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
+    monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_mod)
+    monkeypatch.delitem(sys.modules, "acestep.api.http.separate", raising=False)
+    monkeypatch.delenv("ACESTEP_ROFORMER_FP16", raising=False)
+    monkeypatch.delenv("ACESTEP_ROFORMER_BATCH_SIZE", raising=False)
+
+    from acestep.api.http import separate
+
+    separate.get_roformer_separator(model_dir=tmp_path)
+    assert sep_inits[0]["use_native_fp16"] is False
+    assert sep_inits[0]["use_autocast"] is True
+    assert sep_inits[0]["mdxc_params"]["batch_size"] == 16
+
+    fake_batch = types.SimpleNamespace(device=types.SimpleNamespace(type="cuda"))
+    out = separate._run_roformer_batch(
+        types.SimpleNamespace(is_native_fp16=False, is_torch_compiled=False),
+        lambda b: ("ok", b),
+        fake_batch,
+    )
+    assert out == ("ok", fake_batch)
+    assert autocast_calls == [("cuda", "bf16")]
