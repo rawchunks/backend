@@ -6,6 +6,7 @@ import base64
 import enum
 import importlib
 import json
+import logging
 import socket
 import sys
 import threading
@@ -27,6 +28,7 @@ VIDEO_MODULES = (
     "config",
     "schemas",
     "storage",
+    "mp4",
     "media",
     "msr",
     "upscale",
@@ -169,7 +171,15 @@ def _build_dependency_stubs() -> dict[str, types.ModuleType]:
         },
     )
     register("PIL", {}, is_pkg=True)
-    register("PIL.Image", {"open": MagicMock()})
+    register(
+        "PIL.Image",
+        {
+            "open": MagicMock(),
+            "frombytes": MagicMock(),
+            "fromarray": MagicMock(),
+            "Resampling": types.SimpleNamespace(BILINEAR=2, LANCZOS=1),
+        },
+    )
     register("safetensors", {"safe_open": MagicMock()}, is_pkg=True)
     register("safetensors.torch", {"load": MagicMock(return_value={}), "save": MagicMock(return_value=b""), "save_file": MagicMock()})
 
@@ -196,7 +206,8 @@ def _build_dependency_stubs() -> dict[str, types.ModuleType]:
         try:
             parsed = json.loads(text.rstrip()[start:])
             return parsed if isinstance(parsed, list) else None
-        except Exception:
+        except json.JSONDecodeError as exc:
+            logging.getLogger(__name__).debug("bbox stub json decode ignored: %s", exc)
             return None
 
     def _reconcile_bbox(text: str, rows: list[dict[str, Any]]) -> str:
@@ -306,7 +317,6 @@ def _build_dependency_stubs() -> dict[str, types.ModuleType]:
     register("ltx_pipelines.utils.constants", {"DEFAULT_NEGATIVE_PROMPT": "blurry", "DISTILLED_SIGMA_VALUES": (1.0, 0.0), "DISTILLED_SIGMAS": object(), "STAGE_2_DISTILLED_SIGMAS": object()})
     register("ltx_pipelines.utils.denoisers", {"GuidedDenoiser": object, "SimpleDenoiser": object})
     register("ltx_pipelines.utils.helpers", {"ensure_tiling_config": MagicMock(), "get_device": MagicMock(), "snap_frames_to_grid": _snap_frames_to_grid})
-    register("ltx_pipelines.utils.media_io", {"AudioInput": object, "decode_audio_from_file": MagicMock(), "decode_video_from_file": MagicMock(), "get_videostream_metadata": MagicMock()})
     register("ltx_pipelines.utils.model_paths", {"ModelPaths": object})
     register("ltx_pipelines.utils.samplers", {"gradient_estimating_euler_denoising_loop": MagicMock(), "res2s_audio_video_denoising_loop": MagicMock()})
     register("ltx_pipelines.utils.tiled_diffusion", {"diffusion_stage_with_tiling": MagicMock()})
@@ -317,7 +327,7 @@ def _build_dependency_stubs() -> dict[str, types.ModuleType]:
 
 @pytest.fixture
 def video_mods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Import all 14 backend/video/*.py modules cleanly with isolated stubs and temp cancel flag."""
+    """Import all 15 backend/video/*.py modules cleanly with isolated stubs and temp cancel flag."""
     stubs = _build_dependency_stubs()
     for name, mod in stubs.items():
         monkeypatch.setitem(sys.modules, name, mod)
@@ -326,7 +336,7 @@ def video_mods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     for target in VIDEO_MODULES:
         monkeypatch.delitem(sys.modules, target, raising=False)
 
-    monkeypatch.setenv("VIDEO_API_KEY", "test-secret-key")
+    monkeypatch.setenv("ACESTEP_API_KEY", "test-secret-key")
     monkeypatch.setenv("WORKER_ROLE", "all")
     monkeypatch.setenv("KLEIN_ENABLED", "false")
     monkeypatch.setenv("BURST_HEADLESS_HOST", "video-burst-headless.video.svc.cluster.local")
@@ -335,7 +345,7 @@ def video_mods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     monkeypatch.setenv("MAX_BURST_REPLICAS", "4")
 
     loaded: dict[str, types.ModuleType] = {}
-    for mod_name in ("config", "schemas", "storage", "media", "msr", "upscale", "flux", "runner"):
+    for mod_name in ("config", "schemas", "storage", "mp4", "media", "msr", "upscale", "flux", "runner"):
         loaded[mod_name] = importlib.import_module(mod_name)
 
     # Redirect /dev/shm/ltx_cancel_flag into tmp_path so real mmap CancelFlag runs on macOS & Linux.
@@ -356,8 +366,8 @@ def video_mods(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
     try:
         loaded["engine"].cancel_flag.close()
-    except Exception:
-        pass
+    except OSError as exc:
+        logging.getLogger(__name__).debug("test cancel_flag close ignored: %s", exc)
     for target in reversed(VIDEO_MODULES):
         sys.modules.pop(target, None)
 
@@ -386,7 +396,7 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
 
     # Strict 1-word lowercase module filenames
     for stem in stems:
-        assert stem.islower() and stem.isalpha(), f"Expected 1-word lowercase filename, got {stem}.py"
+        assert stem.islower() and stem.isalnum() and stem[0].isalpha(), f"Expected 1-word lowercase filename, got {stem}.py"
 
     # Transitive import closure of runner.py MUST exclude FastAPI/HTTP/server orchestration (spawn safety)
     graph: dict[str, set[str]] = {p.stem: _module_imports(p) for p in py_files}
@@ -405,8 +415,14 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
                 stack.append(dep)
 
     forbidden = {"fastapi", "uvicorn", "httpx", "server", "engine", "fleet", "stream", "render", "images", "storage"}
-    assert visited == {"runner", "config", "media", "msr", "upscale"}
+    assert visited == {"runner", "config", "media", "mp4", "msr", "upscale"}
     assert all_transitive.isdisjoint(forbidden), f"runner.py leaked forbidden spawn deps: {all_transitive & forbidden}"
+
+    # Zero GPL/LGPL multimedia imports or subprocess calls across all backend/video/*.py files
+    for py_file in py_files:
+        text = py_file.read_text(encoding="utf-8")
+        for banned in ("ffmpeg", "ffprobe", "import av", "media_io"):
+            assert banned not in text, f"Forbidden token {banned!r} found in {py_file.name}"
 
     # Strictly acyclic internal module dependency graph
     internal_graph = {m: (deps & stems) for m, deps in graph.items()}
@@ -425,11 +441,28 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
         if state.get(mod, 0) == 0:
             _dfs(mod)
 
-    # Dockerfile copies & smoke-imports every module
+    # Dockerfile copies & smoke-imports every module, installs official Cisco OpenH264 2.6.0 + MIT dsp==0.3.5, zero GPL
     dockerfile = (VIDEO_DIR / "Dockerfile").read_text()
     for mod in VIDEO_MODULES:
         assert f"COPY {mod}.py /app/{mod}.py" in dockerfile
         assert mod in dockerfile.splitlines()[-4]
+    for required in (
+        "bzip2",
+        "http://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2",
+        "27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b",
+        "2f0cde7c6a6abcf5cae76942894ea42897fa677bce4ed6c91a24dd1b041d5f04",
+        "/usr/local/lib/libopenh264.so.8",
+        "ldconfig",
+        "dsp==0.3.5",
+        "--mount=type=secret,id=ar_token",
+        "miniaudio==1.73",
+    ):
+        assert required in dockerfile, f"Missing required Dockerfile line/token: {required}"
+    assert "ffmpeg" not in dockerfile
+    assert "ffprobe" not in dockerfile
+    assert "\n    av \\\n" not in dockerfile
+    cb_yaml = (VIDEO_DIR / "cloudbuild.yaml").read_text()
+    assert "--secret id=ar_token,src=/workspace/.ar_token" in cb_yaml
 
 
 # ---------------------------------------------------------------------------
@@ -927,15 +960,18 @@ def test_msr_media_and_runner_pure_helpers(video_mods, tmp_path: Path):
     assert len(s2_carry) == 0
     assert len(s1_carry) == 1 and s1_carry[0].frame_idx == 107
 
-    # Shared NVENC pipe command builder preserves exact audio/copy flags
-    out = tmp_path / "out.mp4"
-    aud = tmp_path / "aud.wav"
-    cmd_aac = med.nvenc_pipe_cmd(width=1280, height=704, fps=24.0, out_path=out, audio_path=aud)
-    assert "h264_nvenc" in cmd_aac and "-c:a" in cmd_aac and "aac" in cmd_aac and str(out) == cmd_aac[-1]
-    cmd_copy = med.nvenc_pipe_cmd(width=1920, height=1080, fps=24.0, out_path=out, audio_path=aud, copy_audio=True)
-    assert "-map" in cmd_copy and "copy" in cmd_copy
-    cmd_mute = med.nvenc_pipe_cmd(width=1920, height=1080, fps=24.0, out_path=out, audio_path=None, copy_audio=True)
-    assert "-an" in cmd_mute and "-map" in cmd_mute
+    # Verify OpenH264 2.6.0 ctypes ABI structure sizes match official v2.6.0 LP64 headers byte-for-byte
+    import ctypes
+
+    mp4_mod = video_mods.mp4
+    assert ctypes.sizeof(mp4_mod.SSliceArgument) == 152
+    assert ctypes.sizeof(mp4_mod.SSpatialLayerConfig) == 200
+    assert ctypes.sizeof(mp4_mod.SEncParamExt) == 924
+    assert ctypes.sizeof(mp4_mod.SLayerBSInfo) == 56
+    assert ctypes.sizeof(mp4_mod.SFrameBSInfo) == 7192
+    assert ctypes.sizeof(mp4_mod.SSourcePicture) == 80
+    assert ctypes.sizeof(mp4_mod.SDecodingParam) == 32
+    assert ctypes.sizeof(mp4_mod.SBufferInfo) == 72
 
 
 # ---------------------------------------------------------------------------
@@ -1281,3 +1317,439 @@ def test_routes_stanza_edit_upscale_negative_embed_and_burst_scaler(video_mods, 
     now[0] += 80.0
     scaler.sync(desired=0, in_flight=0)
     assert patched == [3, 1]
+
+
+# ---------------------------------------------------------------------------
+# 7. Zero-GPL mp4.py Container, MP3-in-MP4 (0x6B), Audio Padding, Mask/Source, Upscaler & OpenH264
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_mp3_stream(num_audio_frames: int = 10, *, include_info_header: bool = True) -> bytes:
+    """Build valid MPEG-1 Layer III 48 kHz stereo 192 kbps (576-byte) CBR frames."""
+    hdr = bytes([0xFF, 0xFB, 0xB4, 0x04])  # MPEG-1, Layer III, no CRC, 192 kbps, 48 kHz, stereo
+    out = bytearray()
+    if include_info_header:
+        info_frame = bytearray(576)
+        info_frame[0:4] = hdr
+        info_frame[36:40] = b"Info"
+        out.extend(info_frame)
+    for i in range(num_audio_frames):
+        frame = bytearray(576)
+        frame[0:4] = hdr
+        frame[4] = (i + 1) & 0xFF
+        frame[-1] = (0xA0 + i) & 0xFF
+        out.extend(frame)
+    return bytes(out)
+
+
+def _sample_sps_pps() -> tuple[bytes, bytes]:
+    # Valid High-profile (0x64) SPS & PPS NAL bodies (without start codes)
+    sps = bytes.fromhex("67640c14ac18d02802dd350505050608000001")
+    pps = bytes.fromhex("68ee3c80")
+    return sps, pps
+
+
+def test_mp4_container_faststart_avcc_colr_mp3_0x6b_and_bitstream_copy(video_mods, tmp_path: Path):
+    mp4_mod = video_mods.mp4
+    med = video_mods.media
+
+    mp3_bytes = _make_synthetic_mp3_stream(12, include_info_header=True)
+    frames, sr, spf, ch, avg_br, mpeg_ver = mp4_mod.parse_mp3_frames(mp3_bytes)
+    assert len(frames) == 12
+    assert sr == 48000 and spf == 1152 and ch == 2 and avg_br == 192000 and mpeg_ver == 3
+
+    sps, pps = _sample_sps_pps()
+    av_mp4 = tmp_path / "clip_av.mp4"
+    with mp4_mod.Mp4Writer(av_mp4, width=640, height=352, fps=24.0, audio_mp3_bytes=mp3_bytes) as writer:
+        for i in range(12):
+            nal = bytes([0x65 if i == 0 else 0x41, i & 0xFF, 0xAA, 0xBB, 0xCC])
+            writer.write_h264_sample([nal], is_idr=(i == 0), sps=sps, pps=pps)
+
+    info = mp4_mod.parse_mp4(av_mp4)
+    assert info.is_faststart is True
+    assert 0 < info.moov_offset < info.mdat_offset
+
+    meta = mp4_mod.probe_video(av_mp4)
+    assert meta["width"] == 640
+    assert meta["height"] == 352
+    assert meta["fps"] == pytest.approx(24.0)
+    assert meta["num_frames"] == 12
+    assert meta["duration"] == pytest.approx(0.5)
+    assert meta["has_audio"] is True
+    assert med.has_audio_stream(av_mp4) is True
+
+    # Verify video avcC + BT.709 colr + audio mp4a OTI 0x6B
+    assert info.video is not None
+    assert info.video.codec == "avc1"
+    assert info.video.sps_list == [sps] and info.video.pps_list == [pps]
+    assert (info.video.color_primaries, info.video.color_trc, info.video.color_matrix, info.video.color_full_range) == (
+        1,
+        1,
+        1,
+        False,
+    )
+    assert info.audio is not None
+    assert info.audio.codec == "mp4a"
+    assert info.audio.object_type_indication == 0x6B
+    assert info.audio.sample_rate == 48000 and info.audio.channels == 2
+    assert len(info.audio.samples or []) == 12
+
+    # get_videostream_metadata matches probed dimensions/frames/fps
+    vshape = mp4_mod.get_videostream_metadata(av_mp4)
+    assert vshape.width == 640 and vshape.height == 352 and vshape.frames == 12 and vshape.fps == pytest.approx(24.0)
+
+    # Video-only MP4 has has_audio=False
+    v_only = tmp_path / "video_only.mp4"
+    with mp4_mod.Mp4Writer(v_only, width=320, height=176, fps=24.0) as writer:
+        writer.write_h264_sample([bytes([0x65, 1, 2, 3])], is_idr=True, sps=sps, pps=pps)
+    assert mp4_mod.probe_video(v_only)["has_audio"] is False
+    assert med.has_audio_stream(v_only) is False
+    assert mp4_mod.decode_audio_raw(v_only) is None
+
+    # Lossless audio bitstream copy with -shortest trim (6 video frames = 0.25s -> <= 11 MP3 frames)
+    copied = tmp_path / "copied_audio.mp4"
+    with mp4_mod.Mp4Writer(copied, width=1280, height=704, fps=24.0, copy_audio_from=av_mp4) as writer:
+        for i in range(6):
+            writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 7, 8])], is_idr=(i == 0), sps=sps, pps=pps)
+    c_info = mp4_mod.parse_mp4(copied)
+    assert c_info.is_faststart is True
+    assert c_info.audio is not None and c_info.audio.object_type_indication == 0x6B
+    assert len(c_info.audio.samples or []) == 11
+
+    # Pure-WAV PCM fallback when audio_wav_path is muxed without `dsp` + full audio decode round-trip
+    wav_src = tmp_path / "tone.wav"
+    tone_l = [0.25 if (i % 4 < 2) else -0.25 for i in range(2400)]
+    tone_r = [-0.15 if (i % 4 < 2) else 0.15 for i in range(2400)]
+    mp4_mod.write_wav_pcm(wav_src, [tone_l, tone_r], 48000)
+    pcm_mp4 = tmp_path / "pcm_fallback.mp4"
+    with mp4_mod.Mp4Writer(pcm_mp4, width=320, height=176, fps=24.0, audio_wav_path=wav_src) as writer:
+        for i in range(4):
+            writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 9])], is_idr=(i == 0), sps=sps, pps=pps)
+    p_info = mp4_mod.parse_mp4(pcm_mp4)
+    assert p_info.audio is not None and p_info.audio.codec == "sowt"
+    dec_audio = mp4_mod.decode_audio_raw(pcm_mp4)
+    assert dec_audio is not None
+    dec_cf, dec_sr = dec_audio
+    assert dec_sr == 48000 and len(dec_cf) == 2 and len(dec_cf[0]) == 2400
+    assert abs(dec_cf[0][0] - 0.25) < 1e-3 and abs(dec_cf[1][0] - (-0.15)) < 1e-3
+
+
+def test_pad_audio_to_duration_mono_resample_and_mp4_extract(video_mods, tmp_path: Path):
+    import wave as _wave
+
+    mp4_mod = video_mods.mp4
+    med = video_mods.media
+
+    # 1. Mono 24 kHz 0.25s WAV -> resampled to 48 kHz stereo and zero-padded to 1.0 + 0.25 = 1.25s (60000 frames)
+    mono_src = tmp_path / "mono24.wav"
+    mono_samples = [0.4 for _ in range(6000)]  # 0.25s @ 24 kHz
+    mp4_mod.write_wav_pcm(mono_src, [mono_samples], 24000)
+
+    padded_out = med.pad_audio_to_duration(mono_src, tmp_path / "padded.wav", target_sec=1.0)
+    assert padded_out.exists()
+    with _wave.open(str(padded_out), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 48000
+        assert wf.getnframes() == 60000
+    dec_cf, dec_sr = mp4_mod.decode_audio_raw(padded_out)
+    assert dec_sr == 48000 and len(dec_cf) == 2 and len(dec_cf[0]) == 60000
+    assert abs(dec_cf[0][100] - 0.4) < 0.02 and abs(dec_cf[1][100] - 0.4) < 0.02
+    assert abs(dec_cf[0][-1]) < 1e-4  # zero-padded tail
+
+    # 2. Extract & pad audio directly from an MP4 file (render.py edit path)
+    sps, pps = _sample_sps_pps()
+    src_mp4 = tmp_path / "src_with_audio.mp4"
+    with mp4_mod.Mp4Writer(src_mp4, width=320, height=176, fps=24.0, audio_wav_path=mono_src) as writer:
+        for i in range(6):
+            writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 5])], is_idr=(i == 0), sps=sps, pps=pps)
+    extracted = med.pad_audio_to_duration(src_mp4, tmp_path / "from_mp4.wav", target_sec=0.5)
+    with _wave.open(str(extracted), "rb") as wf:
+        assert wf.getnchannels() == 2 and wf.getframerate() == 48000 and wf.getnframes() == 36000
+
+
+def test_prepare_mask_video_prepare_source_video_and_upscale_video(
+    video_mods, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    mp4_mod = video_mods.mp4
+    med = video_mods.media
+    up_mod = video_mods.upscale
+    sps, pps = _sample_sps_pps()
+
+    # Fake OpenH264Encoder so prepare_mask_video / prepare_source_video / Upscaler run deterministically even without native .so
+    class _FakeEncoder:
+        def __init__(self, width: int, height: int, fps: float, **_kw: Any) -> None:
+            self.width = width
+            self.height = height
+            self.fps = fps
+            self.sps = sps
+            self.pps = pps
+            self.encoded_frames = 0
+
+        def encode_i420(self, yuv_frame: Any, timestamp_ms: int = 0) -> tuple[list[bytes], bool]:
+            assert len(bytes(yuv_frame)) == self.width * self.height * 3 // 2
+            is_idr = self.encoded_frames == 0
+            self.encoded_frames += 1
+            return [bytes([0x65 if is_idr else 0x41, self.encoded_frames & 0xFF, 0x33])], is_idr
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(mp4_mod, "OpenH264Encoder", _FakeEncoder)
+
+    # Minimal PIL image double for prepare_mask_video & prepare_source_video
+    class _FakePilImage:
+        def __init__(self, mode: str, size: tuple[int, int], fill: int = 200) -> None:
+            self.mode = mode
+            self.size = size
+            self._fill = fill
+
+        def __enter__(self) -> "_FakePilImage":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def convert(self, mode: str) -> "_FakePilImage":
+            return _FakePilImage(mode, self.size, self._fill)
+
+        def resize(self, size: tuple[int, int], _resample: Any = None) -> "_FakePilImage":
+            return _FakePilImage(self.mode, size, self._fill)
+
+        def crop(self, box: tuple[int, int, int, int]) -> "_FakePilImage":
+            return _FakePilImage(self.mode, (box[2] - box[0], box[3] - box[1]), self._fill)
+
+        def tobytes(self) -> bytes:
+            bpp = 1 if self.mode == "L" else 3
+            return bytes([self._fill]) * (self.size[0] * self.size[1] * bpp)
+
+    monkeypatch.setattr(med.Image, "open", lambda _p: _FakePilImage("RGB", (64, 64), 220))
+    monkeypatch.setattr(med.Image, "frombytes", lambda mode, size, _raw: _FakePilImage(mode, size, 140))
+
+    # 1. prepare_mask_video from still PNG image
+    mask_png = tmp_path / "mask.png"
+    mask_png.write_bytes(b"fake-png")
+    mask_mp4 = med.prepare_mask_video(mask_png, tmp_path / "mask.mp4", width=64, height=48, num_frames=9, fps=24.0)
+    m_meta = mp4_mod.probe_video(mask_mp4)
+    assert m_meta == {
+        "width": 64,
+        "height": 48,
+        "fps": 24.0,
+        "num_frames": 9,
+        "duration": pytest.approx(9 / 24.0),
+        "has_audio": False,
+    }
+
+    # 2. prepare_source_video from MP4 with MP3-in-MP4 (0x6B) audio -> resized/cropped MP4 preserving 0x6B audio
+    mp3_bytes = _make_synthetic_mp3_stream(12, include_info_header=True)
+    raw_src = tmp_path / "raw_src.mp4"
+    with mp4_mod.Mp4Writer(raw_src, width=80, height=60, fps=24.0, audio_mp3_bytes=mp3_bytes) as writer:
+        for i in range(6):
+            writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 1])], is_idr=(i == 0), sps=sps, pps=pps)
+
+    monkeypatch.setattr(
+        mp4_mod,
+        "decode_video_frames",
+        lambda _p, device=None, **_kw: iter([[bytes([120]) * (80 * 60 * 3) for _ in range(6)]]),
+    )
+    norm_mp4 = med.prepare_source_video(raw_src, tmp_path / "norm.mp4", width=64, height=48, num_frames=8, fps=24.0)
+    n_meta = mp4_mod.probe_video(norm_mp4)
+    assert n_meta["width"] == 64 and n_meta["height"] == 48 and n_meta["num_frames"] == 8 and n_meta["has_audio"] is True
+    assert mp4_mod.parse_mp4(norm_mp4).audio.object_type_indication == 0x6B
+
+    # 3. Upscaler.upscale_video streams through mp4.Mp4Writer with bitstream-copied 0x6B audio and zero subprocesses
+    class _FakeBatchTensor:
+        def __init__(self, n: int, h: int, w: int) -> None:
+            self.shape = (n, h, w, 3)
+            self.ndim = 4
+
+        def __getitem__(self, sl: slice) -> "_FakeBatchTensor":
+            indices = range(*sl.indices(self.shape[0]))
+            return _FakeBatchTensor(len(indices), self.shape[1], self.shape[2])
+
+        def permute(self, *_a: Any) -> "_FakeBatchTensor":
+            return self
+
+        def to(self, *_a: Any, **_kw: Any) -> "_FakeBatchTensor":
+            return self
+
+        def __truediv__(self, _v: float) -> "_FakeBatchTensor":
+            return self
+
+        def clamp(self, *_a: Any) -> "_FakeBatchTensor":
+            return self
+
+        def clamp_(self, *_a: Any) -> "_FakeBatchTensor":
+            return self
+
+        def float(self) -> "_FakeBatchTensor":
+            return self
+
+        def __mul__(self, _v: float) -> "_FakeBatchTensor":
+            return self
+
+        def __rmul__(self, _v: float) -> "_FakeBatchTensor":
+            return self
+
+        def __add__(self, _o: Any) -> "_FakeBatchTensor":
+            return self
+
+        def cpu(self) -> "_FakeBatchTensor":
+            return self
+
+        def contiguous(self) -> "_FakeBatchTensor":
+            return self
+
+        def numpy(self) -> Any:
+            n, h, w, _ = self.shape
+            return types.SimpleNamespace(tobytes=lambda: bytes(n * h * w * 3 // 2))
+
+    upscaler = up_mod.Upscaler(up_mod.torch.device("cpu"))
+    monkeypatch.setattr(upscaler, "_ensure_model", lambda: (lambda x: x))
+    monkeypatch.setattr(
+        up_mod.F,
+        "interpolate",
+        lambda x, size=None, **_kw: _FakeBatchTensor(x.shape[0], size[0], size[1]),
+        raising=False,
+    )
+    monkeypatch.setattr(up_mod, "yuv420p_bt709_converter_", lambda x: x)
+    monkeypatch.setattr(
+        mp4_mod,
+        "decode_video_frames",
+        lambda _p, device=None, **_kw: iter([_FakeBatchTensor(5, 32, 48)]),
+    )
+    up_out = tmp_path / "upscaled.mp4"
+    count = upscaler.upscale_video(
+        src_path=raw_src,
+        out_path=up_out,
+        target_width=96,
+        target_height=64,
+        fps=24.0,
+        check_cancelled=lambda: None,
+    )
+    assert count == 5
+    u_info = mp4_mod.parse_mp4(up_out)
+    assert u_info.is_faststart is True
+    assert mp4_mod.probe_video(up_out)["width"] == 96 and mp4_mod.probe_video(up_out)["height"] == 64
+    assert mp4_mod.probe_video(up_out)["num_frames"] == 5 and mp4_mod.probe_video(up_out)["has_audio"] is True
+    assert u_info.audio is not None and u_info.audio.object_type_indication == 0x6B
+
+    # 4. media.encode_segments streams segments into mp4.Mp4Writer with audio & returns collected carry frames
+    class _FakeSegVideo(_FakeBatchTensor):
+        dtype = "uint8"
+
+        def detach(self) -> "_FakeSegVideo":
+            return self
+
+        def movedim(self, *_a: Any) -> "_FakeSegVideo":
+            return self
+
+        def div_(self, _v: float) -> "_FakeSegVideo":
+            return self
+
+    monkeypatch.setattr(med, "yuv420p_bt709_converter_", lambda x: x)
+    monkeypatch.setattr(med.torch, "cat", lambda xs, dim=0: xs[0], raising=False)
+    seg_out = tmp_path / "encoded_seg.mp4"
+    seg = types.SimpleNamespace(video=_FakeSegVideo(4, 48, 64), audio=None)
+    fake_source_audio = types.SimpleNamespace(waveform=[[0.1] * 2400, [0.1] * 2400], sampling_rate=24000)
+    carry = med.encode_segments(
+        iter([seg]),
+        fps=24.0,
+        out_path=seg_out,
+        source_audio=fake_source_audio,
+        collect_carry_frames=True,
+    )
+    assert carry is not None and carry.shape == (4, 48, 64, 3)
+    s_info = mp4_mod.parse_mp4(seg_out)
+    assert s_info.is_faststart is True
+    assert mp4_mod.probe_video(seg_out)["num_frames"] == 4 and mp4_mod.probe_video(seg_out)["has_audio"] is True
+
+
+def test_sanitize_ltx_package_strips_pyav_cleanly(video_mods, tmp_path: Path):
+    mp4_mod = video_mods.mp4
+    pkg = tmp_path / "ltx_pipelines" / "utils" / "io_sub"
+    pkg.mkdir(parents=True)
+    for name in ("decode.py", "audio_stream.py", "video_stream.py", "writer.py"):
+        (pkg / name).write_text("from __future__ import annotations\nimport av\nX = 1\n", encoding="utf-8")
+    patched = mp4_mod.sanitize_ltx_package([tmp_path / "ltx_pipelines"])
+    assert patched == {"audio_stream.py": 1, "decode.py": 1, "video_stream.py": 1, "writer.py": 1}
+    for name in ("decode.py", "audio_stream.py", "video_stream.py", "writer.py"):
+        src = (pkg / name).read_text(encoding="utf-8")
+        assert not mp4_mod._imports_pyav(src)
+    assert "import mp4 as _mp4" in (pkg / "decode.py").read_text(encoding="utf-8")
+
+
+def test_real_openh264_encode_decode_roundtrip_if_available(video_mods, tmp_path: Path):
+    mp4_mod = video_mods.mp4
+    try:
+        ver = mp4_mod.openh264_version()
+    except RuntimeError:
+        pytest.skip("Official Cisco libopenh264 shared library not installed in local test env")
+
+    assert ver[0] == 2 and ver[1] >= 4
+    w, h, fps, n_frames = 160, 96, 24.0, 6
+    out = tmp_path / "live_oh264.mp4"
+    mp3_bytes = _make_synthetic_mp3_stream(12, include_info_header=True)
+    expected_rgb: list[bytes] = []
+    with mp4_mod.Mp4Writer(out, width=w, height=h, fps=fps, qp=19, audio_mp3_bytes=mp3_bytes) as writer:
+        for i in range(n_frames):
+            r, g, b = 40 + i * 32, 200 - i * 24, 128
+            rgb = bytes([r, g, b]) * (w * h)
+            expected_rgb.append(rgb)
+            writer.write_rgb(rgb)
+
+    info = mp4_mod.parse_mp4(out)
+    assert info.is_faststart is True
+    assert info.audio is not None and info.audio.object_type_indication == 0x6B
+    meta = mp4_mod.probe_video(out)
+    assert meta["width"] == w and meta["height"] == h and meta["num_frames"] == n_frames and meta["has_audio"] is True
+
+    decoded_frames: list[bytes] = []
+    for chunk in mp4_mod.decode_video_frames(out, device=None, chunk_size=3):
+        if isinstance(chunk, list):
+            decoded_frames.extend(chunk)
+        else:
+            for k in range(int(chunk.shape[0])):
+                decoded_frames.append(chunk[k].tobytes())
+    assert len(decoded_frames) == n_frames
+    for idx, (exp, got) in enumerate(zip(expected_rgb, decoded_frames, strict=True)):
+        mid = (h // 2 * w + w // 2) * 3
+        diff = sum(abs(exp[mid + c] - got[mid + c]) for c in range(3)) / 3.0
+        assert diff < 8.0, f"Frame {idx} center RGB drifted too far: exp={list(exp[mid:mid+3])} got={list(got[mid:mid+3])}"
+
+
+def test_video_endpoints_enforce_401_auth_strictly_before_422_validation(video_mods, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(video_mods.config, "API_KEY", "test-video-secret-key")
+    client = TestClient(video_mods.server.app)
+    for method, path in (
+        ("POST", "/encode"),
+        ("POST", "/demand"),
+        ("POST", "/cancel"),
+        ("POST", "/generate"),
+        ("POST", "/generate-stanza"),
+        ("POST", "/edit"),
+        ("POST", "/upscale"),
+        ("POST", "/image"),
+        ("POST", "/sketch-batch"),
+        ("POST", "/warm"),
+        ("GET", "/negative-embed"),
+    ):
+        res = client.request(method, path, json={"invalid": True} if method == "POST" else None)
+        assert res.status_code == 401, f"{method} {path} returned {res.status_code} instead of 401 before 422 validation"
+        wrong = client.request(
+            method,
+            path,
+            headers={"Authorization": "Bearer wrong"},
+            json={"invalid": True} if method == "POST" else None,
+        )
+        assert wrong.status_code == 401, f"{method} {path} with wrong token returned {wrong.status_code}"
+
+    # Authenticated malformed body still produces Pydantic 422 (proving validation runs strictly AFTER Depends auth)
+    auth_bad = client.post(
+        "/encode",
+        headers={"Authorization": "Bearer test-video-secret-key"},
+        json={"invalid": True},
+    )
+    assert auth_bad.status_code == 422
