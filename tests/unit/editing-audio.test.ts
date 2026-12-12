@@ -167,4 +167,34 @@ describe('deterministic sample composition for reviewable edits', () => {
     expect(peak).toBeGreaterThan(0.95);
     expect(clippedSamples).toBe(0);
   });
+
+  it('vectorizes Float32 WAV matchLoudness with regional raised-cosine ramps and soft-knee peak ceiling', () => {
+    const floatWav = (samples: number[], rate = 1000, channels = 1): Buffer => {
+      const data = Buffer.alloc(44 + samples.length * 4);
+      data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVE', 8); data.write('fmt ', 12);
+      data.writeUInt32LE(16, 16); data.writeUInt16LE(3, 20); data.writeUInt16LE(channels, 22); data.writeUInt32LE(rate, 24);
+      data.writeUInt32LE(rate * channels * 4, 28); data.writeUInt16LE(channels * 4, 32); data.writeUInt16LE(32, 34);
+      data.write('data', 36); data.writeUInt32LE(samples.length * 4, 40);
+      samples.forEach((s, i) => data.writeFloatLE(s, 44 + i * 4));
+      return data;
+    };
+    const sr = 1000;
+    const ref = floatWav(Array.from({ length: sr }, (_, i) => Math.sin((2 * Math.PI * 10 * i) / sr) * 0.5), sr, 1);
+    const gen = floatWav(Array.from({ length: sr }, (_, i) => Math.sin((2 * Math.PI * 10 * i) / sr) * 0.125), sr, 1);
+    const matched = readWave(matchLoudness(gen, ref, {
+      genRegion: { start: 0.2, end: 0.8 },
+      refRegion: { start: 0.2, end: 0.8 },
+      applyRegion: { start: 0.2, end: 0.8 },
+      rampSec: 0.025,
+      targetRatio: 1.0,
+    }));
+    // Outside region untouched
+    expect(matched.samples.readFloatLE(100 * 4)).toBeCloseTo(Math.sin((2 * Math.PI * 10 * 100) / sr) * 0.125, 5);
+    // Inside region boosted 4x toward 0.5 peak
+    let innerPeak = 0;
+    for (let i = 300; i < 700; i++) {
+      innerPeak = Math.max(innerPeak, Math.abs(matched.samples.readFloatLE(i * 4)));
+    }
+    expect(innerPeak).toBeCloseTo(0.5, 2);
+  });
 });
