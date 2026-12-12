@@ -121,7 +121,8 @@ it('keeps the admitted payout when the wallet pair changes before retry', async 
 
 it.each([['eip155:84532', svmCreator], [solana, evmCreator]])('requires restarting a legacy playback with an incompatible payout on %s', async (network, wrongCreator) => {
   const creatorAddress = network === solana ? svmCreator : evmCreator;
-  const args = { ...admission, network, creatorAddress, payTo: network === solana ? svmTreasury : evmTreasury };
+  const userAddress = network === solana ? svmTreasury : evmListener;
+  const args = { ...admission, network, userAddress, creatorAddress, payTo: network === solana ? svmTreasury : evmTreasury };
   const intent = await payment.prepareStreamPaymentIntent(args);
   const key = [...memory.data.keys()].find(k => k.startsWith('rawchunks:context:'))!;
   const state = JSON.parse(memory.data.get(key)!);
