@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -27,15 +28,32 @@ from pathlib import Path
 from unittest.mock import patch
 
 try:
-    import librosa  # noqa: F401
     import numpy as np
+    from scipy import signal as _scipy_signal  # noqa: F401
 
-    HAS_LIBROSA = True
+    HAS_NUMPY_SCIPY = True
 except ImportError:
     np = None  # type: ignore[assignment]
+    HAS_NUMPY_SCIPY = False
+
+try:
+    import librosa  # noqa: F401
+
+    HAS_LIBROSA = HAS_NUMPY_SCIPY
+except ImportError:
     HAS_LIBROSA = False
 
+try:
+    import onnx  # noqa: F401
+    import onnxruntime  # noqa: F401
+
+    HAS_ONNX_RUNTIME = True
+except ImportError:
+    HAS_ONNX_RUNTIME = False
+
 ANALYZE_PATH = Path(__file__).resolve().parents[2] / "editing" / "analyze.py"
+EDITING_DOCKERFILE_PATH = Path(__file__).resolve().parents[2] / "editing" / "Dockerfile"
+ANALYZE_K8S_PATH = Path(__file__).resolve().parents[2] / "k8s" / "analyze.yaml"
 
 
 class _DummyArray:
@@ -63,6 +81,21 @@ def _load_analyze():
         spec.loader.exec_module(module)
         return module
 
+    if HAS_NUMPY_SCIPY:
+        prev_librosa = sys.modules.get("librosa")
+        sys.modules["librosa"] = types.ModuleType("librosa")
+        try:
+            spec = importlib.util.spec_from_file_location("tested_editing_analyze_onnx", ANALYZE_PATH)
+            module = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(module)
+            return module
+        finally:
+            if prev_librosa is None:
+                sys.modules.pop("librosa", None)
+            else:
+                sys.modules["librosa"] = prev_librosa
+
     fake_np = types.ModuleType("numpy")
     fake_np.float32 = float
     fake_np.ndarray = object
@@ -70,11 +103,25 @@ def _load_analyze():
     fake_np.roll = lambda arr, *_a, **_kw: arr
     fake_np.stack = lambda *_a, **_kw: _DummyArray()
     fake_librosa = types.ModuleType("librosa")
+    fake_scipy = types.ModuleType("scipy")
+    fake_scipy_io = types.ModuleType("scipy.io")
+    fake_scipy_io.wavfile = types.SimpleNamespace(read=lambda *_a, **_kw: (22050, _DummyArray()))
+    fake_scipy_signal = types.ModuleType("scipy.signal")
+    fake_scipy_signal.resample_poly = lambda arr, *_a, **_kw: arr
+    fake_scipy_signal.decimate = lambda arr, *_a, **_kw: arr
+    fake_scipy_signal.firwin = lambda *_a, **_kw: _DummyArray()
+    fake_scipy.io = fake_scipy_io
+    fake_scipy.signal = fake_scipy_signal
 
-    prev_np = sys.modules.get("numpy")
-    prev_librosa = sys.modules.get("librosa")
+    prev_mods = {
+        name: sys.modules.get(name)
+        for name in ("numpy", "librosa", "scipy", "scipy.io", "scipy.signal")
+    }
     sys.modules["numpy"] = fake_np
     sys.modules["librosa"] = fake_librosa
+    sys.modules["scipy"] = fake_scipy
+    sys.modules["scipy.io"] = fake_scipy_io
+    sys.modules["scipy.signal"] = fake_scipy_signal
     try:
         spec = importlib.util.spec_from_file_location("tested_editing_analyze_stub", ANALYZE_PATH)
         module = importlib.util.module_from_spec(spec)
@@ -82,14 +129,11 @@ def _load_analyze():
         spec.loader.exec_module(module)
         return module
     finally:
-        if prev_np is None:
-            sys.modules.pop("numpy", None)
-        else:
-            sys.modules["numpy"] = prev_np
-        if prev_librosa is None:
-            sys.modules.pop("librosa", None)
-        else:
-            sys.modules["librosa"] = prev_librosa
+        for name, prev in prev_mods.items():
+            if prev is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = prev
 
 
 analyze = _load_analyze()
@@ -288,10 +332,12 @@ class TestAnalyzePipelines(unittest.TestCase):
             "bpm",
             "pulseBpm",
             "meter",
+            "timeSignature",
             "keyScale",
             "keyConfidence",
             "durationSec",
             "beats",
+            "downbeats",
             "bars",
             "hits",
             "segments",
@@ -540,51 +586,105 @@ class TestAsgiAndStdio(unittest.TestCase):
         )
 
     def test_health_and_bearer_auth_enforcement(self):
-        with patch.dict(os.environ, {"ACESTEP_API_KEY": "secret-token"}, clear=False):
-            status, headers, body = asyncio.run(_asgi_request("GET", "/health"))
-            self.assertEqual(status, 200)
-            self.assertEqual(headers.get("content-type"), "application/json")
-            self.assertEqual(json.loads(body), {"ok": True, "service": "analyze"})
-
-            for bad_headers in [
-                {},
-                {"authorization": "Bearer wrong-token"},
-                {"authorization": "Basic secret-token"},
-            ]:
-                st, _, err = asyncio.run(_asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=bad_headers))
-                self.assertEqual(st, 401)
-                self.assertEqual(json.loads(err), {"error": "Unauthorized"})
-
-            opts = base64.b64encode(json.dumps({"bpm": 120, "meter": 4}).encode()).decode("ascii")
-            req_headers = {"authorization": "Bearer secret-token", "x-analyze-options": opts}
-            if HAS_LIBROSA:
-                st, _, raw = asyncio.run(
-                    _asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=req_headers, chunk_size=16384)
+        with tempfile.TemporaryDirectory(prefix="test-empty-models-") as empty_models:
+            analyze.reset_model_cache()
+            with patch.dict(
+                os.environ,
+                {"ACESTEP_API_KEY": "secret-token", "ANALYZE_MODELS_DIR": empty_models},
+                clear=False,
+            ):
+                status, headers, body = asyncio.run(_asgi_request("GET", "/health"))
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("content-type"), "application/json")
+                self.assertEqual(
+                    json.loads(body),
+                    {
+                        "ok": True,
+                        "status": "ok",
+                        "service": "analyze",
+                        "models": {"skey_clean": False, "beat_this_live": False},
+                    },
                 )
-                self.assertEqual(st, 200)
-                parsed = json.loads(raw)
-                self.assertEqual(parsed["bpm"], 120.0)
-                self.assertEqual(parsed["meter"], 4)
-                self.assertGreater(len(parsed["beats"]), 5)
-                self.assertGreater(len(parsed["bars"]), 2)
-            else:
-                stub_result = {"bpm": 120.0, "meter": 4, "beats": [], "bars": []}
-                with patch.object(analyze, "_run_payload", return_value=stub_result) as runner:
+
+                for bad_headers in [
+                    {},
+                    {"authorization": "Bearer wrong-token"},
+                    {"authorization": "Basic secret-token"},
+                ]:
+                    st, _, err = asyncio.run(_asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=bad_headers))
+                    self.assertEqual(st, 401)
+                    self.assertEqual(json.loads(err), {"error": "Unauthorized"})
+
+                opts = base64.b64encode(json.dumps({"bpm": 120, "meter": 4}).encode()).decode("ascii")
+                req_headers = {"authorization": "Bearer secret-token", "x-analyze-options": opts}
+                if HAS_LIBROSA:
                     st, _, raw = asyncio.run(
-                        _asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=req_headers, chunk_size=4)
+                        _asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=req_headers, chunk_size=16384)
                     )
-                self.assertEqual(st, 200)
-                self.assertEqual(json.loads(raw), stub_result)
-                runner.assert_called_once_with("rhythm", self.wav_bytes, {"bpm": 120, "meter": 4})
+                    self.assertEqual(st, 200)
+                    parsed = json.loads(raw)
+                    self.assertEqual(parsed["bpm"], 120.0)
+                    self.assertEqual(parsed["meter"], 4)
+                    self.assertGreater(len(parsed["beats"]), 5)
+                    self.assertGreater(len(parsed["bars"]), 2)
+                else:
+                    stub_result = {"bpm": 120.0, "meter": 4, "beats": [], "bars": []}
+                    with patch.object(analyze, "_run_payload", return_value=stub_result) as runner:
+                        st, _, raw = asyncio.run(
+                            _asgi_request("POST", "/rhythm", body=self.wav_bytes, headers=req_headers, chunk_size=4)
+                        )
+                    self.assertEqual(st, 200)
+                    self.assertEqual(json.loads(raw), stub_result)
+                    runner.assert_called_once_with("rhythm", self.wav_bytes, {"bpm": 120, "meter": 4})
+
+    def test_fail_closed_503_when_api_key_unset_and_413_body_limit(self):
+        self.assertEqual(analyze.MAX_ANALYZE_BYTES, 64 * 1024 * 1024)
+        for raw_key in (None, "", "   "):
+            env_patch = {} if raw_key is None else {"ACESTEP_API_KEY": raw_key}
+            with patch.dict(os.environ, env_patch, clear=False):
+                if raw_key is None:
+                    os.environ.pop("ACESTEP_API_KEY", None)
+                st_health, _, _ = asyncio.run(_asgi_request("GET", "/health"))
+                self.assertEqual(st_health, 200)
+                st_rhythm, _, err_rhythm = asyncio.run(
+                    _asgi_request("POST", "/rhythm", body=self.wav_bytes, headers={"authorization": "Bearer anything"})
+                )
+                self.assertEqual(st_rhythm, 503)
+                self.assertIn("error", json.loads(err_rhythm))
+                st_hi, _, _ = asyncio.run(_asgi_request("POST", "/highlight", body=self.wav_bytes))
+                self.assertEqual(st_hi, 503)
+
+        with patch.dict(os.environ, {"ACESTEP_API_KEY": "limit-key"}, clear=False):
+            auth_h = {"authorization": "Bearer limit-key"}
+            st_cl, _, err_cl = asyncio.run(
+                _asgi_request(
+                    "POST",
+                    "/rhythm",
+                    body=b"tiny",
+                    headers={**auth_h, "content-length": str(analyze.MAX_ANALYZE_BYTES + 1)},
+                )
+            )
+            self.assertEqual(st_cl, 413)
+            self.assertIn("exceeds", json.loads(err_cl)["error"])
+
+            with patch.object(analyze, "MAX_ANALYZE_BYTES", 16), patch.object(
+                analyze, "_run_payload", side_effect=AssertionError("Must reject oversize body before decoding")
+            ):
+                st_stream, _, err_stream = asyncio.run(
+                    _asgi_request("POST", "/rhythm", body=b"x" * 24, headers=auth_h, chunk_size=5)
+                )
+                self.assertEqual(st_stream, 413)
+                self.assertIn("exceeds", json.loads(err_stream)["error"])
 
     def test_highlight_route_and_error_responses(self):
-        with patch.dict(os.environ, {"ACESTEP_API_KEY": ""}, clear=False):
-            st_404_method, _, _ = asyncio.run(_asgi_request("GET", "/rhythm"))
+        with patch.dict(os.environ, {"ACESTEP_API_KEY": "route-test-key"}, clear=False):
+            auth_headers = {"authorization": "Bearer route-test-key"}
+            st_404_method, _, _ = asyncio.run(_asgi_request("GET", "/rhythm", headers=auth_headers))
             self.assertEqual(st_404_method, 404)
-            st_404_path, _, _ = asyncio.run(_asgi_request("POST", "/unknown", body=self.wav_bytes))
+            st_404_path, _, _ = asyncio.run(_asgi_request("POST", "/unknown", body=self.wav_bytes, headers=auth_headers))
             self.assertEqual(st_404_path, 404)
 
-            st_empty, _, err_empty = asyncio.run(_asgi_request("POST", "/rhythm", body=b""))
+            st_empty, _, err_empty = asyncio.run(_asgi_request("POST", "/rhythm", body=b"", headers=auth_headers))
             self.assertEqual(st_empty, 400)
             self.assertEqual(json.loads(err_empty), {"error": "Empty audio body"})
 
@@ -593,7 +693,7 @@ class TestAsgiAndStdio(unittest.TestCase):
                     "POST",
                     "/highlight",
                     body=self.wav_bytes,
-                    headers={"x-analyze-options": "!!!not-base64!!!"},
+                    headers={**auth_headers, "x-analyze-options": "!!!not-base64!!!"},
                 )
             )
             self.assertEqual(st_bad_opts, 400)
@@ -602,7 +702,12 @@ class TestAsgiAndStdio(unittest.TestCase):
             opts = base64.b64encode(json.dumps({"targetSec": 18, "bpm": 120, "peakBins": 24}).encode()).decode("ascii")
             if HAS_LIBROSA:
                 st_hi, _, raw_hi = asyncio.run(
-                    _asgi_request("POST", "/highlight", body=self.wav_bytes, headers={"x-analyze-options": opts})
+                    _asgi_request(
+                        "POST",
+                        "/highlight",
+                        body=self.wav_bytes,
+                        headers={**auth_headers, "x-analyze-options": opts},
+                    )
                 )
                 self.assertEqual(st_hi, 200)
                 hi = json.loads(raw_hi)
@@ -610,21 +715,28 @@ class TestAsgiAndStdio(unittest.TestCase):
                 self.assertEqual(hi["bpm"], 120.0)
                 self.assertEqual(len(hi["peaks"]), 24)
 
-                st_err, _, raw_err = asyncio.run(_asgi_request("POST", "/rhythm", body=b"not-a-valid-audio-stream"))
+                st_err, _, raw_err = asyncio.run(
+                    _asgi_request("POST", "/rhythm", body=b"not-a-valid-audio-stream", headers=auth_headers)
+                )
                 self.assertEqual(st_err, 500)
                 self.assertIn("error", json.loads(raw_err))
             else:
                 stub_hi = {"startSec": 0.0, "endSec": 12.0, "durationSec": 12.0, "bpm": 120.0, "score": 0.8, "peaks": [0.5] * 24}
                 with patch.object(analyze, "_run_payload", return_value=stub_hi) as runner:
                     st_hi, _, raw_hi = asyncio.run(
-                        _asgi_request("POST", "/highlight", body=self.wav_bytes, headers={"x-analyze-options": opts})
+                        _asgi_request(
+                            "POST",
+                            "/highlight",
+                            body=self.wav_bytes,
+                            headers={**auth_headers, "x-analyze-options": opts},
+                        )
                     )
                 self.assertEqual(st_hi, 200)
                 self.assertEqual(json.loads(raw_hi), stub_hi)
                 runner.assert_called_once_with("highlight", self.wav_bytes, {"targetSec": 18, "bpm": 120, "peakBins": 24})
 
                 with patch.object(analyze, "_run_payload", side_effect=ValueError("corrupt")):
-                    st_err, _, raw_err = asyncio.run(_asgi_request("POST", "/rhythm", body=b"bad"))
+                    st_err, _, raw_err = asyncio.run(_asgi_request("POST", "/rhythm", body=b"bad", headers=auth_headers))
                 self.assertEqual(st_err, 500)
                 self.assertEqual(json.loads(raw_err), {"error": "ValueError: corrupt"})
 
@@ -668,6 +780,316 @@ class TestAsgiAndStdio(unittest.TestCase):
             self.assertFalse(responses[2]["ok"])
             self.assertIn("error", responses[2])
             self.assertIn("trace", responses[2])
+
+
+def _write_synthetic_skey_onnx(path: Path, target_key_idx: int) -> str:
+    """Build a valid opset-17 ONNX model accepting `cqt216 [B, 216, T]` -> `key_logits_24 [B, 24]`."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    bias = np.full((1, 24), -2.5, dtype=np.float32)
+    bias[0, int(target_key_idx)] = 4.0
+    zero_w = np.zeros((216, 24), dtype=np.float32)
+    w_init = numpy_helper.from_array(zero_w, name="w")
+    b_init = numpy_helper.from_array(bias, name="b")
+
+    mean_node = helper.make_node("ReduceMean", inputs=["cqt216"], outputs=["pooled"], axes=[2], keepdims=0)
+    mm_node = helper.make_node("MatMul", inputs=["pooled", "w"], outputs=["mm"])
+    add_node = helper.make_node("Add", inputs=["mm", "b"], outputs=["key_logits_24"])
+
+    graph = helper.make_graph(
+        [mean_node, mm_node, add_node],
+        "skey_clean_test",
+        [helper.make_tensor_value_info("cqt216", TensorProto.FLOAT, ["batch", 216, "frames"])],
+        [helper.make_tensor_value_info("key_logits_24", TensorProto.FLOAT, ["batch", 24])],
+        initializer=[w_init, b_init],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_synthetic_beat_onnx(path: Path, *, dual_output: bool = False) -> str:
+    """Build a valid opset-17 ONNX model accepting `log_mel [B, T, 128]` -> beat/downbeat logits."""
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
+
+    w = np.zeros((128, 2), dtype=np.float32)
+    w[0, 0] = 1.0
+    w[1, 1] = 1.0
+    b = np.array([-3.0, -4.0], dtype=np.float32)
+    w_init = numpy_helper.from_array(w, name="w")
+    b_init = numpy_helper.from_array(b, name="b")
+
+    nodes = [
+        helper.make_node("MatMul", inputs=["log_mel", "w"], outputs=["mm"]),
+        helper.make_node("Add", inputs=["mm", "b"], outputs=["beat_downbeat_logits"]),
+    ]
+    inits = [w_init, b_init]
+    if dual_output:
+        idx0 = numpy_helper.from_array(np.array(0, dtype=np.int64), name="idx0")
+        idx1 = numpy_helper.from_array(np.array(1, dtype=np.int64), name="idx1")
+        inits.extend([idx0, idx1])
+        nodes.extend([
+            helper.make_node("Gather", inputs=["beat_downbeat_logits", "idx0"], outputs=["beat_logits"], axis=2),
+            helper.make_node("Gather", inputs=["beat_downbeat_logits", "idx1"], outputs=["downbeat_logits"], axis=2),
+        ])
+        outputs = [
+            helper.make_tensor_value_info("beat_logits", TensorProto.FLOAT, ["batch", "frames"]),
+            helper.make_tensor_value_info("downbeat_logits", TensorProto.FLOAT, ["batch", "frames"]),
+        ]
+    else:
+        outputs = [
+            helper.make_tensor_value_info("beat_downbeat_logits", TensorProto.FLOAT, ["batch", "frames", 2]),
+        ]
+
+    graph = helper.make_graph(
+        nodes,
+        "beat_live_test",
+        [helper.make_tensor_value_info("log_mel", TensorProto.FLOAT, ["batch", "frames", 128])],
+        outputs,
+        initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    onnx.save(model, str(path))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+class TestCleanRoomOnnxAndHardening(unittest.TestCase):
+    def tearDown(self):
+        analyze.reset_model_cache()
+
+    @unittest.skipUnless(HAS_NUMPY_SCIPY, "numpy/scipy required")
+    def test_skey_cqt216_shape_key_labels_and_resampling(self):
+        self.assertEqual(len(analyze.SKEY_KEY_NAMES), 24)
+        self.assertEqual(analyze.SKEY_KEY_NAMES[0], "C major")
+        self.assertEqual(analyze.SKEY_KEY_NAMES[9], "A major")
+        self.assertEqual(analyze.SKEY_KEY_NAMES[12], "C minor")
+        self.assertEqual(analyze.SKEY_KEY_NAMES[21], "A minor")
+        self.assertEqual(analyze.SKEY_KEY_NAMES[23], "B minor")
+
+        sr = 22050
+        t = np.arange(sr * 4, dtype=np.float32) / float(sr)
+        wav = (0.4 * np.sin(2.0 * np.pi * 261.63 * t) + 0.3 * np.sin(2.0 * np.pi * 329.63 * t)).astype(np.float32)
+        cqt = analyze.compute_cqt216(wav, sr)
+        self.assertEqual(cqt.dtype, np.float32)
+        self.assertEqual(cqt.shape[0], 216)
+        self.assertEqual(cqt.shape[1], (wav.size - 2048) // 2048 + 1)
+        self.assertTrue(np.all(np.isfinite(cqt)))
+        frame_rms = np.sqrt(np.mean(cqt * cqt, axis=0))
+        self.assertTrue(np.allclose(frame_rms, 1.0, atol=1e-3))
+
+        # 48 kHz audio resamples cleanly into identical 216-bin representation
+        t48 = np.arange(48000 * 3, dtype=np.float32) / 48000.0
+        wav48 = (0.4 * np.sin(2.0 * np.pi * 440.0 * t48)).astype(np.float32)
+        cqt48 = analyze.compute_cqt216(wav48, 48000)
+        self.assertEqual(cqt48.shape[0], 216)
+        self.assertGreaterEqual(cqt48.shape[1], 30)
+        self.assertTrue(np.all(np.isfinite(cqt48)))
+
+    @unittest.skipUnless(HAS_NUMPY_SCIPY and HAS_ONNX_RUNTIME, "numpy/scipy/onnx/onnxruntime required")
+    def test_skey_onnx_inference_health_and_sha256_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="test-skey-onnx-") as td:
+            mdir = Path(td)
+            skey_path = mdir / "skey-clean.onnx"
+            good_sha = _write_synthetic_skey_onnx(skey_path, target_key_idx=21)  # A minor
+            sha_path = mdir / "sha256.json"
+            sha_path.write_text(
+                json.dumps(
+                    {
+                        "commercial_clean": True,
+                        "model_id": "skey-clean",
+                        "files": {
+                            "skey-clean.onnx": {"sha256": good_sha, "bytes": skey_path.stat().st_size},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch.dict(os.environ, {"ANALYZE_MODELS_DIR": str(mdir), "ORT_NUM_THREADS": "1"}, clear=False):
+                analyze.reset_model_cache()
+                verified, digest = analyze.verify_model_sha256(skey_path)
+                self.assertTrue(verified)
+                self.assertEqual(digest, good_sha)
+
+                status, _, body = asyncio.run(_asgi_request("GET", "/health"))
+                self.assertEqual(status, 200)
+                parsed = json.loads(body)
+                self.assertEqual(parsed["status"], "ok")
+                self.assertEqual(parsed["models"], {"skey_clean": True, "beat_this_live": False})
+
+                sess = analyze._get_model_session("skey-clean.onnx")
+                self.assertIsNotNone(sess)
+                wav = np.zeros(22050 * 3, dtype=np.float32)
+                key_scale, conf = analyze.predict_key_onnx(wav, 22050, sess)
+                self.assertEqual(key_scale, "A minor")
+                self.assertGreater(conf, 0.90)
+                self.assertLessEqual(conf, 1.0)
+
+                # Tamper with model bytes -> must fail closed everywhere (verify, readiness, /health, lifespan)
+                raw = bytearray(skey_path.read_bytes())
+                raw[-1] ^= 0xFF
+                skey_path.write_bytes(bytes(raw))
+                analyze.reset_model_cache()
+
+                with self.assertRaises(ValueError) as ctx:
+                    analyze.verify_model_sha256(skey_path)
+                self.assertIn("SHA-256 mismatch", str(ctx.exception))
+
+                with self.assertRaises(ValueError):
+                    analyze.get_model_readiness()
+
+                st_bad, _, bad_body = asyncio.run(_asgi_request("GET", "/health"))
+                self.assertEqual(st_bad, 503)
+                bad_json = json.loads(bad_body)
+                self.assertEqual(bad_json["status"], "error")
+                self.assertEqual(bad_json["models"], {"skey_clean": False, "beat_this_live": False})
+
+                events = iter([{"type": "lifespan.startup"}])
+                sent: list[dict] = []
+
+                async def receive():
+                    return next(events)
+
+                async def send(ev):
+                    sent.append(ev)
+
+                asyncio.run(analyze.app({"type": "lifespan"}, receive, send))
+                self.assertEqual([e["type"] for e in sent], ["lifespan.startup.failed"])
+
+    @unittest.skipUnless(HAS_NUMPY_SCIPY, "numpy/scipy required")
+    def test_beat_128mel_bounded_30s_chunking_and_viterbi_downbeat_decoding(self):
+        sr = 22050
+        t = np.arange(sr * 5, dtype=np.float32) / float(sr)
+        wav = (0.5 * np.sin(2.0 * np.pi * 110.0 * t)).astype(np.float32)
+        mel = analyze.compute_beat_log_mel(wav, sr)
+        self.assertEqual(mel.dtype, np.float32)
+        self.assertEqual(mel.shape[1], 128)
+        self.assertEqual(mel.shape[0], (wav.size // 441) + 1)
+        self.assertTrue(np.all(np.isfinite(mel)))
+        self.assertGreaterEqual(float(np.min(mel)), 0.0)
+
+        # Bounded 30s (1500-frame) sliding-window chunking over 75s (3750-frame) input
+        long_mel = np.zeros((3750, 128), dtype=np.float32)
+        seen_chunk_lengths: list[int] = []
+
+        class _ChunkRecorderSession:
+            def get_inputs(self):
+                return [types.SimpleNamespace(name="log_mel")]
+
+            def get_outputs(self):
+                return [types.SimpleNamespace(name="beat_downbeat_logits")]
+
+            def run(self, _outs, feeds):
+                x = feeds["log_mel"]
+                self.assert_shape = x.shape
+                seen_chunk_lengths.append(int(x.shape[1]))
+                return [np.zeros((1, x.shape[1], 2), dtype=np.float32)]
+
+        probs = analyze.infer_beat_onnx_chunked(_ChunkRecorderSession(), long_mel)
+        self.assertEqual(probs.shape, (3750, 2))
+        self.assertGreaterEqual(len(seen_chunk_lengths), 4)
+        self.assertTrue(all(16 <= n <= analyze.BEAT_MAX_CONTEXT_FRAMES for n in seen_chunk_lengths))
+
+        # Local-maxima NMS + beat-synchronous meter-phase Viterbi decoding on 120 BPM 4/4 & 3/4
+        for meter_expected, sig_expected in ((4, "4/4"), (3, "3/4")):
+            total_frames = 1200  # 24s @ 50 Hz
+            beat_probs = np.full(total_frames, 0.02, dtype=np.float32)
+            db_probs = np.full(total_frames, 0.02, dtype=np.float32)
+            true_beats: list[float] = []
+            true_dbs: list[float] = []
+            for k in range(44):
+                center = 25 + k * 25  # exact 0.50s = 120 BPM
+                # 3-frame plateau centered at `center` tests midpoint centering instead of rising-edge firing
+                beat_probs[center - 1 : center + 2] = 0.94
+                beat_probs[center - 2] = 0.62
+                beat_probs[center + 2] = 0.62
+                true_beats.append((center - analyze.BEAT_LABEL_SHIFT_FRAMES) / analyze.BEAT_FPS)
+                if k % meter_expected == 0:
+                    db_probs[center] = 0.93
+                    true_dbs.append((center - analyze.BEAT_LABEL_SHIFT_FRAMES) / analyze.BEAT_FPS)
+
+            # Inject spurious off-beat downbeat spike (between beats) & adjacent beat-2 double-downbeat spike
+            db_probs[38] = 0.99  # off-beat orphan
+            db_probs[25 + 25] = 0.85  # spurious beat-2 downbeat
+
+            est_b, est_db, strengths, is_db_mask, inferred_m = analyze.decode_beats_and_downbeats(
+                beat_probs,
+                db_probs,
+            )
+            self.assertEqual(inferred_m, meter_expected)
+            self.assertEqual(analyze._format_time_signature(inferred_m), sig_expected)
+            self.assertEqual(len(est_b), len(true_beats))
+            self.assertTrue(np.allclose(est_b, np.asarray(true_beats), atol=1e-6))
+            self.assertEqual(len(est_db), len(true_dbs))
+            self.assertTrue(np.allclose(est_db, np.asarray(true_dbs), atol=1e-6))
+            self.assertEqual(int(np.sum(is_db_mask)), len(est_db))
+            self.assertTrue(np.all((strengths >= 0.5) & (strengths <= 1.0)))
+            # Every decoded downbeat must lie strictly on a decoded beat (zero off-beat orphans)
+            for db_t in est_db:
+                self.assertTrue(any(abs(db_t - b_t) < 1e-9 for b_t in est_b))
+
+    @unittest.skipUnless(HAS_NUMPY_SCIPY and HAS_ONNX_RUNTIME, "numpy/scipy/onnx/onnxruntime required")
+    def test_beat_live_real_onnx_single_and_dual_outputs_and_health(self):
+        for dual in (False, True):
+            with tempfile.TemporaryDirectory(prefix="test-beat-onnx-") as td:
+                mdir = Path(td)
+                skey_path = mdir / "skey-clean.onnx"
+                beat_path = mdir / "beat-live.onnx"
+                skey_sha = _write_synthetic_skey_onnx(skey_path, target_key_idx=0)
+                beat_sha = _write_synthetic_beat_onnx(beat_path, dual_output=dual)
+                (mdir / "sha256.json").write_text(
+                    json.dumps(
+                        {
+                            "commercial_clean": True,
+                            "files": {
+                                "skey-clean.onnx": {"sha256": skey_sha},
+                                "beat-live.onnx": {"sha256": beat_sha},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch.dict(os.environ, {"ANALYZE_MODELS_DIR": str(mdir), "ORT_NUM_THREADS": "1"}, clear=False):
+                    analyze.reset_model_cache()
+                    st, _, raw = asyncio.run(_asgi_request("GET", "/health"))
+                    self.assertEqual(st, 200)
+                    self.assertEqual(
+                        json.loads(raw)["models"],
+                        {"skey_clean": True, "beat_this_live": True},
+                    )
+                    sess = analyze._get_model_session("beat-live.onnx")
+                    self.assertIsNotNone(sess)
+                    wav = np.zeros(22050 * 4, dtype=np.float32)
+                    pred = analyze.predict_beats_onnx(wav, 22050, sess, hint_bpm=120.0, meter=4)
+                    self.assertEqual(pred["bpm"], 120.0)
+                    self.assertEqual(pred["time_signature"], "4/4")
+
+    def test_dockerfile_and_k8s_analyze_hardening_contracts(self):
+        dockerfile = EDITING_DOCKERFILE_PATH.read_text(encoding="utf-8")
+        self.assertIn("FROM python:3.13-slim@sha256:", dockerfile)
+        self.assertIn("onnxruntime==1.32.0", dockerfile)
+        self.assertIn("--workers 2", dockerfile)
+        self.assertNotIn("--workers 4", dockerfile)
+        self.assertIn("ORT_NUM_THREADS=1", dockerfile)
+        self.assertIn("ANALYZE_MODELS_DIR=/app/models", dockerfile)
+        self.assertIn('sf = lazy.load(\\"soundfile\\")', dockerfile)
+        self.assertIn('soxr = lazy.load(\\"soxr\\")', dockerfile)
+        self.assertNotIn("ffmpeg", dockerfile.lower())
+        self.assertNotIn("libsndfile", dockerfile.lower())
+        self.assertIn("/app/models", dockerfile)
+
+        k8s_text = ANALYZE_K8S_PATH.read_text(encoding="utf-8")
+        self.assertIn("replicas: 2", k8s_text)
+        self.assertIn("kind: PodDisruptionBudget", k8s_text)
+        self.assertIn("minAvailable: 1", k8s_text)
+        self.assertIn("kind: HorizontalPodAutoscaler", k8s_text)
+        self.assertIn("minReplicas: 2", k8s_text)
+        self.assertIn("maxReplicas: 6", k8s_text)
+        self.assertIn("averageUtilization: 70", k8s_text)
 
 
 if __name__ == "__main__":
