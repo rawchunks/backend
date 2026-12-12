@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { ALGORITHMIC_COMPOSER_MODEL } from '../../agents/composer/service.js';
-import { DRUMS_LIBRARY } from '../../agents/composer/drums.js';
-import { HARMONY_LIBRARY, computeStrudelTheoryReference } from '../../agents/composer/harmony.js';
+import { ALGORITHMIC_COMPOSER_MODEL } from '../../agents/editor/composer/service.js';
+import { DRUMS_LIBRARY } from '../../agents/editor/composer/drums.js';
+import { HARMONY_LIBRARY, computeStrudelTheoryReference } from '../../agents/editor/composer/harmony.js';
 import {
   SYNTHS_LIBRARY,
   cleanGeneratedStrudelCode,
   validateGeneratedStrudelPattern,
-} from '../../agents/composer/synths.js';
-import { STRUDEL_ARCHETYPES_LIBRARY, matchStrudelArchetype } from '../../agents/composer/archetypes.js';
-import { buildStrudelComposerMessages, resolveComposerGraph } from '../../agents/composer/graph.js';
+} from '../../agents/editor/composer/synths.js';
+import { STRUDEL_ARCHETYPES_LIBRARY, matchStrudelArchetype } from '../../agents/editor/composer/archetypes.js';
+import { buildStrudelComposerMessages, resolveComposerGraph } from '../../agents/editor/composer/graph.js';
 
 describe('Algorithmic Composer agent', () => {
   it('configures Algorithmic Composer for Nemotron-3-Ultra with music theory and validation guards', () => {
