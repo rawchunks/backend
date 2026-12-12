@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fastify from 'fastify';
 import {
+  ensurePaymentPrepared,
   requireSessionPayment,
   installPaymentLifecycle,
 } from '../../broker/payment.js';
@@ -436,8 +437,15 @@ describe('Session Gate (Synchronous Compose SDK Payment Wrapper)', () => {
     await app.close();
   });
 
-  it('cannot bypass editing payment via query string or trailing slash while /extract and /isolate stay free', async () => {
+  it('enforces auth before payment and cannot bypass editing payment via query string or trailing slash while CPU slice stays free', async () => {
     const { editingRouter } = await import('../../editing/router.js');
+    const guard = await import('../../databases/guard.js');
+    vi.spyOn(guard, 'readSong').mockResolvedValue({
+      userAddress: EVM_USER,
+      song: { id: 'song-1', creator: EVM_USER, metadata_cid: null } as any,
+      role: 'owner',
+    });
+    vi.spyOn(guard, 'checkUser').mockImplementation(() => {});
     const app = fastify({ routerOptions: { ignoreTrailingSlash: true } });
     installPaymentLifecycle(app);
     await app.register(editingRouter, { prefix: '/api/editing' });
@@ -452,16 +460,31 @@ describe('Session Gate (Synchronous Compose SDK Payment Wrapper)', () => {
       expect(res.statusCode).toBe(402);
     }
 
-    for (const freeUrl of ['/api/editing/extract', '/api/editing/isolate']) {
-      const res = await app.inject({
-        method: 'POST',
-        url: freeUrl,
-        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
-        payload: {},
-      });
-      // Free routes reach body validation (400) rather than payment challenge (402)
-      expect(res.statusCode).not.toBe(402);
-    }
+    // AI /extract (with trackName) and /isolate (with valid payload) require payment
+    const aiExtractRes = await app.inject({
+      method: 'POST',
+      url: '/api/editing/extract',
+      headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+      payload: { songId: 'song-1', userAddress: EVM_USER, trackName: 'guitar' },
+    });
+    expect(aiExtractRes.statusCode).toBe(402);
+
+    const isolateRes = await app.inject({
+      method: 'POST',
+      url: '/api/editing/isolate',
+      headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+      payload: { songId: 'song-1', userAddress: EVM_USER, stemType: 'vocals' },
+    });
+    expect(isolateRes.statusCode).toBe(402);
+
+    // CPU slice mode (/extract without trackName/stemType) stays free (reaches 400 validation, never 402)
+    const freeSliceRes = await app.inject({
+      method: 'POST',
+      url: '/api/editing/extract',
+      headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+      payload: {},
+    });
+    expect(freeSliceRes.statusCode).not.toBe(402);
     await app.close();
   });
 
@@ -634,6 +657,157 @@ describe('Session Gate (Synchronous Compose SDK Payment Wrapper)', () => {
       const protectedCatalog = [mockSong].map((song) => ({ ...song, url: `/api/songs/${song.id}/stream` }));
       expect(protectedCatalog[0].url).toBe('/api/songs/sng-acid-test/stream');
       expect(protectedCatalog[0].url).not.toContain('r2.dev');
+    });
+
+    it('emits Server-Timing billing;dur=... across Compose, exempt, metered, and 402 paths and exposes Server-Timing in CORS', async () => {
+      const { readFileSync } = await import('node:fs');
+      const indexSrc = readFileSync(new URL('../../index.ts', import.meta.url), 'utf8');
+      expect(indexSrc).toContain("'Server-Timing'");
+
+      const app = fastify();
+      installPaymentLifecycle(app);
+      app.post(
+        '/paid',
+        { preHandler: requireSessionPayment({ action: 'lm-assist', amountWei: '10000', priceUsd: '0.01' }) },
+        async () => ({ ok: true }),
+      );
+      app.post(
+        '/exempt',
+        {
+          preHandler: requireSessionPayment(
+            { action: 'lm-assist', amountWei: '10000', priceUsd: '0.01' },
+            { isExempt: () => true },
+          ),
+        },
+        async () => ({ ok: true }),
+      );
+
+      // 402 challenge emits Server-Timing and exposes it in Access-Control-Expose-Headers
+      const res402 = await app.inject({
+        method: 'POST',
+        url: '/paid',
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+      });
+      expect(res402.statusCode).toBe(402);
+      expect(String(res402.headers['server-timing'])).toMatch(/billing;dur=\d+\.\d/);
+      expect(String(res402.headers['access-control-expose-headers'])).toContain('Server-Timing');
+
+      // Exempt / 0 CR cache-hit path omits billing Server-Timing
+      const resExempt = await app.inject({
+        method: 'POST',
+        url: '/exempt',
+        headers: { 'x-network-id': 'eip155:8453', 'x-test-require-session': 'true' },
+      });
+      expect(resExempt.statusCode).toBe(200);
+      expect(resExempt.headers['x-creator-exempt']).toBe('true');
+      expect(String(resExempt.headers['server-timing'] ?? '')).not.toContain('billing;');
+
+      // Compose USDC session prepare path emits Server-Timing
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: any) => {
+          const url = String(input);
+          if (url.includes('/prepare')) {
+            return new Response(JSON.stringify({ paymentIntentId: 'pi-timing-1' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json', 'x-session-budget-remaining': '90000' },
+            });
+          }
+          return new Response(JSON.stringify({ status: 'settled' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }),
+      );
+
+      const sessionToken = createMockJwt({
+        sub: EVM_USER,
+        keyId: 'timing-key-1',
+        network: 'eip155:8453',
+        budgetLimit: 100000,
+        budgetUsed: 0,
+      });
+      const resPaid = await app.inject({
+        method: 'POST',
+        url: '/paid',
+        headers: { authorization: `Bearer ${sessionToken}` },
+      });
+      expect(resPaid.statusCode).toBe(200);
+      expect(String(resPaid.headers['server-timing'])).toMatch(/billing;dur=\d+\.\d/);
+
+      await app.close();
+    });
+
+    it('emits honest billing_blocking;dur=0.0 when overlapped prepare already settled, and real >0 ms when ensurePaymentPrepared blocks', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: any) => {
+          const url = String(input);
+          if (url.includes('/prepare')) {
+            await new Promise((r) => setTimeout(r, 25));
+            return new Response(JSON.stringify({ paymentIntentId: 'pi-honest-1' }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ status: 'settled' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }),
+      );
+
+      const app = fastify();
+      installPaymentLifecycle(app);
+      app.post(
+        '/overlap-settled',
+        { preHandler: requireSessionPayment({ action: 'lm-assist', amountWei: '10000', priceUsd: 0.01 }, { overlap: true }) },
+        async (req, reply) => {
+          await new Promise((r) => setTimeout(r, 40));
+          await ensurePaymentPrepared(req, reply);
+          return { ok: true };
+        },
+      );
+      app.post(
+        '/overlap-blocked',
+        { preHandler: requireSessionPayment({ action: 'lm-assist', amountWei: '10000', priceUsd: 0.01 }, { overlap: true }) },
+        async (req, reply) => {
+          await ensurePaymentPrepared(req, reply);
+          return { ok: true };
+        },
+      );
+
+      const sessionToken = createMockJwt({
+        sub: EVM_USER,
+        keyId: 'honest-key-1',
+        network: 'eip155:8453',
+        budgetLimit: 100000,
+        budgetUsed: 0,
+      });
+
+      const settledRes = await app.inject({
+        method: 'POST',
+        url: '/overlap-settled',
+        headers: { authorization: `Bearer ${sessionToken}` },
+      });
+      expect(settledRes.statusCode).toBe(200);
+      expect(String(settledRes.headers['server-timing'])).toContain('billing_blocking;dur=0.0');
+
+      const blockedRes = await app.inject({
+        method: 'POST',
+        url: '/overlap-blocked',
+        headers: { authorization: `Bearer ${sessionToken}` },
+      });
+      expect(blockedRes.statusCode).toBe(200);
+      const blockedTiming = String(blockedRes.headers['server-timing'] || '');
+      const part = blockedTiming
+        .split(',')
+        .map((s) => s.trim())
+        .find((s) => s.startsWith('billing_blocking;dur='));
+      const blockedMs = part ? Number.parseFloat(part.slice('billing_blocking;dur='.length)) : 0;
+      expect(blockedMs).toBeGreaterThanOrEqual(10);
+
+      await app.close();
     });
   });
 });
