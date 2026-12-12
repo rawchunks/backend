@@ -2,6 +2,7 @@
 import asyncio
 import importlib
 import json
+import os
 import sys
 import types
 from pathlib import Path
@@ -234,21 +235,28 @@ def test_generation_manifest_pair_validates_before_admission(training,monkeypatc
 
 def test_decode_audio_preserves_full_file_and_refuses_too_long(training,tmp_path,monkeypatch):
     audio_mod = importlib.import_module("acestep.api.audio")
-    source=tmp_path/"source.m4a";source.write_bytes(b"compressed")
+    source=tmp_path/"source.wav";source.write_bytes(b"RIFF0000WAVE")
     destination=tmp_path/"decoded.wav"
-    calls=[]
-    def run(command,**kwargs):
-        calls.append(command)
-        if command[0] == "ffprobe":return types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"12"}]}))
-        destination.write_bytes(b"decoded");return types.SimpleNamespace(stdout="")
-    monkeypatch.setattr(audio_mod.subprocess,"run",run)
-    audio=types.ModuleType("soundfile");audio.info=lambda _: types.SimpleNamespace(frames=576000,samplerate=48000)
-    monkeypatch.setitem(sys.modules,"soundfile",audio)
-    assert audio_mod.decode_audio(source,destination) == 12
-    command=calls[-1]
-    assert "-t" not in command and "-af" not in command and "-ar" in command and "48000" in command
-    monkeypatch.setattr(audio_mod.subprocess,"run",lambda *_args,**_kwargs:types.SimpleNamespace(stdout=json.dumps({"streams":[{"channels":2,"duration":"361"}]})))
-    with pytest.raises(ValueError,match="360"):audio_mod.decode_audio(source,destination)
+    written=[]
+    class _FakeAudio:
+        def __init__(self, frames, channels):
+            self.ndim = 2
+            self.shape = (frames, channels)
+    monkeypatch.setattr(audio_mod, "read_audio_array", lambda src, always_2d=True: (_FakeAudio(576000, 2), 48000))
+    def _fake_write(dest, data, sample_rate=48000, audio_format="wav32", **kw):
+        written.append((Path(dest), sample_rate, audio_format))
+        Path(dest).write_bytes(b"decoded")
+        return Path(dest)
+    monkeypatch.setattr(audio_mod, "write_audio_array", _fake_write)
+    monkeypatch.setattr(audio_mod, "read_wav_info", lambda _p: types.SimpleNamespace(frames=576000, samplerate=48000, channels=2))
+    assert audio_mod.decode_audio(source, destination) == 12.0
+    assert written and written[-1][1:] == (48000, "wav32")
+    monkeypatch.setattr(audio_mod, "read_audio_array", lambda src, always_2d=True: (_FakeAudio(361 * 48000, 2), 48000))
+    with pytest.raises(ValueError, match="360"):
+        audio_mod.decode_audio(source, destination)
+    monkeypatch.setattr(audio_mod, "read_audio_array", lambda src, always_2d=True: (_FakeAudio(48000, 3), 48000))
+    with pytest.raises(ValueError, match="mono or stereo"):
+        audio_mod.decode_audio(source, destination)
 
 
 def test_role_startup_reuses_namespace_without_generation_handlers(training,monkeypatch,tmp_path):
@@ -413,10 +421,6 @@ def test_engine_single_logit_normal_and_min_snr_weights(monkeypatch):
     dm = types.ModuleType("acestep.training.data_module")
     dm.PreprocessedDataModule = object
     monkeypatch.setitem(sys.modules, "acestep.training.data_module", dm)
-    lokr = types.ModuleType("acestep.training.lokr_utils")
-    lokr.check_lycoris_available = lambda: False
-    lokr.inject_lokr_into_dit = lambda *a, **k: None
-    monkeypatch.setitem(sys.modules, "acestep.training.lokr_utils", lokr)
     linj = types.ModuleType("acestep.training.lora_injection")
     linj.inject_lora_into_dit = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "acestep.training.lora_injection", linj)
@@ -526,18 +530,8 @@ def test_preprocess_inference_parity_lyrics_silence_timbre_and_lm_hints(monkeypa
 
 def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatch, tmp_path):
     np = pytest.importorskip("numpy")
-    sf = pytest.importorskip("soundfile")
-    import os
-    import shutil
     audio_mod = importlib.import_module("acestep.api.audio")
-
-    def fake_ffmpeg(cmd, **kwargs):
-        if cmd and cmd[0] == "ffmpeg":
-            src_idx = cmd.index("-i") + 1
-            shutil.copyfile(cmd[src_idx], cmd[-1])
-        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
-
-    monkeypatch.setattr(audio_mod.subprocess, "run", fake_ffmpeg)
+    audio_utils = importlib.import_module("acestep.audio_utils")
 
     # Deterministic vx_ trigger tag persisted into manifest + metrics
     tag1 = audio_mod._deterministic_trigger_tag("voice-train-0123456789abcdef", {})
@@ -558,8 +552,8 @@ def test_trigger_tag_dual_domain_chunks_and_scratch_hygiene(training, monkeypatc
     wave = np.stack([0.2 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 220 * t)], axis=1)
     vocal_wav = tmp_path / "vocal.wav"
     mix_wav = tmp_path / "mix.wav"
-    sf.write(str(vocal_wav), wave, sr)
-    sf.write(str(mix_wav), wave * 0.8, sr)
+    audio_utils.write_audio_array(vocal_wav, wave, sample_rate=sr, audio_format="wav32")
+    audio_utils.write_audio_array(mix_wav, wave * 0.8, sample_rate=sr, audio_format="wav32")
     chunks = audio_mod._slice_vocal_chunks(
         vocal_wav,
         tmp_path / "chunks",
