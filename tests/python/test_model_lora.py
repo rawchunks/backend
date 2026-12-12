@@ -423,7 +423,6 @@ def test_resolve_repaint_config_explicit_ten_frames_and_deterministic_ref_audio(
     import ast
     torch = pytest.importorskip("torch")
     np = pytest.importorskip("numpy")
-    sf = pytest.importorskip("soundfile")
 
     # _resolve_repaint_config must honor explicit 10 frames (not treat 10 as sentinel)
     gm_path = FIXTURES.parent / "core/generation/handler/generate_music.py"
@@ -436,9 +435,10 @@ def test_resolve_repaint_config_explicit_ten_frames_and_deterministic_ref_audio(
     assert resolve_cfg("balanced", 0.5, 0.0, None) == (0.5, 12, 0.025)
     assert resolve_cfg("balanced", 0.5, 0.0, 0) == (0.5, 0, 0.025)
 
-    # Verify "complete" is NOT duration-locked to src_audio in generate_music.py
+    # Verify "complete" is NOT duration-locked down to src_audio in generate_music.py (may extend beyond full_src_duration)
     gm_source = gm_path.read_text()
-    assert 'task_type in ("cover", "cover-nofsq", "repaint", "lego", "extract")' in gm_source
+    assert 'if task_type == "complete":' in gm_source
+    assert "audio_duration = max(float(audio_duration or 0.0), full_src_duration)" in gm_source
 
     # Deterministic 3x10s reference crop in io_audio.py
     for name, path in [
@@ -454,11 +454,12 @@ def test_resolve_repaint_config_explicit_ten_frames_and_deterministic_ref_audio(
     monkeypatch.delitem(sys.modules, "acestep.core.generation.handler.io_audio", raising=False)
     io_audio = __import__("importlib").import_module("acestep.core.generation.handler.io_audio")
 
+    audio_utils = __import__("importlib").import_module("acestep.audio_utils")
     sr = 48000
     t = np.linspace(0, 45.0, int(45.0 * sr), endpoint=False, dtype=np.float32)
     wave = np.stack([0.3 * np.sin(2 * np.pi * (220 + 2 * t) * t), 0.3 * np.cos(2 * np.pi * (330 + t) * t)], axis=1)
     ref_wav = tmp_path / "ref45.wav"
-    sf.write(str(ref_wav), wave, sr)
+    audio_utils.write_audio_array(ref_wav, wave, sample_rate=sr, audio_format="wav32")
 
     class Host(io_audio.IoAudioMixin):
         def is_silence(self, audio):
