@@ -38,8 +38,70 @@ describe('musicOptions model ordering and editing parameters', () => {
     expect(params.timeSignature.tasks).toEqual(['edit', 'extend', 'lego', 'complete', 'remix']);
     expect(params.voiceMode.tasks).toEqual(['edit', 'extend', 'remix', 'lego']);
     expect(params.voiceCoverStrength.tasks).toEqual(['edit', 'extend', 'remix', 'lego']);
-    expect(params.refAudioUrl.tasks).toEqual(['edit', 'extend', 'remix']);
+    expect(params.refAudioUrl).toBeUndefined();
     expect(params.trackName.tasks).toEqual(['lego', 'extract']);
     expect(params.trackClasses.tasks).toEqual(['complete']);
+  });
+
+  it('exposes dynamic voice verification, HSVC voice options, credits, and sample screening policy options', () => {
+    const opts = musicOptions(workerOptions);
+    expect(opts.generation.modes).toEqual([
+      { id: 'turbo', label: 'FAST', credits: 5, description: expect.any(String) },
+      { id: 'sft', label: 'MASTER', credits: 10, description: expect.any(String) },
+    ]);
+    expect(opts.generation.duration).toEqual({ min: 5, max: 300, default: 120 });
+    expect(opts.generation.limits).toEqual({ genres: 3, production: 4, mood: 3, vocal: 4, voiceNameMax: 80 });
+    expect(opts.voices).toMatchObject({
+      minActiveSec: 4,
+      maxAttempts: 3,
+      challengeTtlSec: 60,
+      policyVersion: expect.any(String),
+      modes: [
+        { id: 'instant', label: 'INSTANT', credits: 0, description: expect.any(String) },
+        { id: 'trained', label: 'TRAINED', credits: 5, description: expect.any(String) },
+      ],
+      instant: { credits: 0, minSec: 10, maxSec: 30, maxBytesMb: 25 },
+      train: { credits: 5, minSec: 60, recommendedSec: 300, maxSec: 900, maxClips: 10, maxBytesMb: 50 },
+      parameters: {
+        resemblance: { label: 'Resemblance', min: 0, max: 1, step: 0.05, default: 0.7 },
+        pitch: { label: 'Pitch', min: -12, max: 12, step: 1, default: 0, auto: true },
+        harmony: { label: 'Harmony', type: 'boolean', default: true },
+        blend: { label: 'Blend', min: 0, max: 1, step: 0.05, default: 1 },
+        spacePresets: [
+          { id: 'off', label: 'OFF' },
+          { id: 'front', label: 'FRONT' },
+          { id: 'wide', label: 'WIDE' },
+          { id: 'close', label: 'CLOSE' },
+        ],
+        vibratoRate: { label: 'Vibrato Rate', type: 'number', min: 0, max: 12, step: 0.5, default: 0 },
+        vibratoDepth: { label: 'Vibrato Depth', type: 'number', min: 0, max: 150, step: 5, default: 0 },
+        fryRepair: { label: 'Fry Repair', type: 'number', min: 0, max: 1, step: 0.05, default: 0 },
+      },
+    });
+    const taskCredits = Object.fromEntries(opts.editing.tasks.map(t => [t.id, t.credits]));
+    expect(taskCredits).toEqual({ edit: 2, lego: 2, extend: 2, complete: 2, remix: 2, extract: 3 });
+    expect(opts.editing.tiers).toEqual({
+      fast: { model: 'turbo', steps: 8, credits: 2 },
+      balanced: { model: 'base', steps: 40, credits: 3 },
+      master: { model: 'sft', steps: 50, credits: 4 },
+    });
+    expect(opts.editing.qualityTiers.map(q => q.id)).toEqual(['fast', 'balanced', 'master']);
+    expect(opts.editing.separatorModes.map(s => s.id)).toEqual([
+      'pro-vocals',
+      'hybrid',
+      'standard',
+      '6stem',
+      'drum_kit',
+      'dereverb',
+      'debleed',
+    ]);
+    expect(opts.editing.takes).toEqual({ min: 1, max: 2, default: 1 });
+    expect(opts.editing.extendDeltas).toEqual([15, 30, 45, 60, 120]);
+    expect(opts.editing.remixModes.map(r => r.id)).toEqual(['style', 'preserve', 'voice']);
+    expect(opts.samples).toEqual({
+      minScanSec: 1.5,
+      tileTargetSec: 12,
+      thresholds: { caution: 50, match: 80 },
+    });
   });
 });
