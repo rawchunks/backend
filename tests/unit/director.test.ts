@@ -1,14 +1,18 @@
 import { describe, expect, it, vi } from 'vitest';
-import { buildUniformH264Args } from '../../agents/director/assemble.js';
+import { buildVideoProfile } from '../../agents/director/assemble.js';
 import { expandManualCaption, shouldSkipManualCaptionExpansion } from '../../agents/director/caption.js';
-import { resolveShotAudioWav } from '../../agents/director/clips/audio.js';
+import { prepareVocalAudioForA2V, resolveShotAudioWav } from '../../agents/director/clips/audio.js';
 import { buildShotPrompt, compileShotPrompt, isStartFrameStaleForRefs } from '../../agents/director/clips/prompt.js';
 import { reviewQualityScore, shouldEscalateShotRetry } from '../../agents/director/clips/render.js';
 import { approveConcept } from '../../agents/director/concepts.js';
 import {
+  alignVocalEnvelope,
+  bandpassVocalPcm,
   computeCrossCorrelationLag,
   computeMeanLumaFromGray,
   evaluateMotionFrames,
+  extractMp4AudioPcm,
+  extractSongAudioSlice,
 } from '../../agents/director/critic.js';
 import {
   extractApiErrorMeta,
@@ -32,7 +36,7 @@ import {
   withAbort,
 } from '../../agents/director/jobs.js';
 import { reconcileStaleWipInPlace, STALE_JOB_MS } from '../../agents/director/routes/stream.js';
-import { computeTrimInSec } from '../../agents/director/media.js';
+import { computeTrimInSec, probeVideoStream, runMedia } from '../../agents/director/media.js';
 import {
   applyShotFields,
   collectUserProvidedAssets,
@@ -888,13 +892,13 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     );
     expect(partitionParallelChunks(sevenSketched, { groupByStanza: true, maxStanzaSize: 5 }).map((c) => c.length)).toEqual([4, 3]);
 
-    // Assembly H.264 VBV budget strictly caps bitrate on long 1080p masters so MP4 never exceeds R2 300MB limit
-    const h264Short = buildUniformH264Args('1080p', 180);
-    const shortMax = Number(h264Short[h264Short.indexOf('-maxrate') + 1].replace('k', ''));
-    expect(shortMax).toBeLessThanOrEqual(7800);
-    const h264Long = buildUniformH264Args('1080p', 600);
-    const longMax = Number(h264Long[h264Long.indexOf('-maxrate') + 1].replace('k', ''));
-    expect(longMax * 600 / 8 / 1024).toBeLessThan(225);
+    // Assembly H.264 bitrate budget strictly caps bitrate on long 1080p masters so MP4 never exceeds R2 300MB limit
+    const profileShort = buildVideoProfile('1080p', 180);
+    expect(profileShort.maxBitrateKbps).toBeLessThanOrEqual(7800);
+    expect(profileShort.width).toBe(1920);
+    expect(profileShort.height).toBe(1080);
+    const profileLong = buildVideoProfile('1080p', 600);
+    expect((profileLong.maxBitrateKbps * 600) / 8 / 1024).toBeLessThan(225);
 
     // 2b-ii. Hard-fail-only Critic escalation: passing shots NEVER double wall time, hard failures escalate
     expect(
@@ -2161,5 +2165,160 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     errorWip.error = 'Boom';
     expect(reconcileStaleWipInPlace(errorWip, now)).toBe(false);
     expect(errorWip.stage).toBe('error');
+  });
+
+  it('runs pure-TS vocal conditioning, bandpass filtering, MP3 slicing, and zero-GPL media CLI + MP3-in-MP4 vocal alignment', async () => {
+    const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { readWave } = await import('../../editing/audio.js');
+    const { decodePcm, encodeMp3FromPcm } = await import('../../editing/codec.js');
+
+    // 1. prepareVocalAudioForA2V: HPF 80 Hz removes 30 Hz rumble, preserves 1 kHz voice, outputs 48 kHz mono WAV
+    const sr = 44100;
+    const durSec = 1.0;
+    const frames = sr * durSec;
+    const makeSineWav = (freqHz: number, amp: number): Buffer => {
+      const pcm = Buffer.alloc(frames * 2);
+      for (let i = 0; i < frames; i++) {
+        const s = Math.sin((2 * Math.PI * freqHz * i) / sr) * amp;
+        pcm.writeInt16LE(Math.round(s * 32767), i * 2);
+      }
+      const hdr = Buffer.alloc(44);
+      hdr.write('RIFF', 0, 'ascii');
+      hdr.writeUInt32LE(36 + pcm.length, 4);
+      hdr.write('WAVE', 8, 'ascii');
+      hdr.write('fmt ', 12, 'ascii');
+      hdr.writeUInt32LE(16, 16);
+      hdr.writeUInt16LE(1, 20);
+      hdr.writeUInt16LE(1, 22);
+      hdr.writeUInt32LE(sr, 24);
+      hdr.writeUInt32LE(sr * 2, 28);
+      hdr.writeUInt16LE(2, 32);
+      hdr.writeUInt16LE(16, 34);
+      hdr.write('data', 36, 'ascii');
+      hdr.writeUInt32LE(pcm.length, 40);
+      return Buffer.concat([hdr, pcm]);
+    };
+
+    const quietVoiceWav = makeSineWav(1000, 0.04);
+    const conditioned = await prepareVocalAudioForA2V(quietVoiceWav);
+    const condInfo = readWave(conditioned);
+    expect(condInfo.rate).toBe(48000);
+    expect(condInfo.channels).toBe(1);
+    expect(condInfo.bits).toBe(16);
+    const condPcm = await decodePcm(conditioned);
+    let rmsCond = 0;
+    for (let i = 4800; i < condPcm.left.length - 4800; i++) rmsCond += condPcm.left[i] * condPcm.left[i];
+    rmsCond = Math.sqrt(rmsCond / (condPcm.left.length - 9600));
+    expect(rmsCond).toBeGreaterThan(0.12); // dynamically lifted from 0.028 RMS toward ~0.20
+
+    // 2. bandpassVocalPcm passes 1 kHz vocal tone and attenuates 60 Hz sub-bass
+    const subPcm = await decodePcm(makeSineWav(60, 0.5));
+    const midPcm = await decodePcm(makeSineWav(1000, 0.5));
+    const subBp = bandpassVocalPcm(subPcm)!;
+    const midBp = bandpassVocalPcm(midPcm)!;
+    expect(subBp.length).toBeGreaterThan(10_000);
+    const rmsOf = (a: Float32Array) => {
+      let s = 0;
+      for (let i = 1000; i < a.length; i++) s += a[i] * a[i];
+      return Math.sqrt(s / (a.length - 1000));
+    };
+    expect(rmsOf(midBp)).toBeGreaterThan(rmsOf(subBp) * 8);
+
+    // 3. extractSongAudioSlice encodes real MP3 via pure-MIT/Apache WASM (zero subprocess)
+    const sliceMp3 = await extractSongAudioSlice({
+      masterWavBuffer: makeSineWav(880, 0.35),
+      startSec: 0,
+      endSec: 0.8,
+    });
+    expect(sliceMp3).not.toBeNull();
+    expect(sliceMp3!.length).toBeGreaterThan(2000);
+    const decodedSlice = await decodePcm(sliceMp3!);
+    expect(decodedSlice.sampleRate).toBe(32000);
+
+    // 4. End-to-end Rust `media` CLI + Cisco libopenh264 + MP3-in-MP4 (0x6B) + pure-TS vocal envelope sync
+    const dir = await mkdtemp(join(tmpdir(), 'rawchunks-dir-media-'));
+    try {
+      const segPath = join(dir, 'seg.mp4');
+      const mp3Path = join(dir, 'song.mp3');
+      const muxedPath = join(dir, 'muxed.mp4');
+
+      // Build a rhythmic burst WAV (2.0s @ 48 kHz) so cross-correlation has sharp envelope structure
+      const wavSr = 48000;
+      const wavN = wavSr * 2;
+      const burstL = new Float32Array(wavN);
+      for (let i = 0; i < wavN; i++) {
+        const t = i / wavSr;
+        const env = (t > 0.3 && t < 0.7) || (t > 1.1 && t < 1.5) ? 0.6 : 0.01;
+        burstL[i] = Math.sin(2 * Math.PI * 1000 * t) * env;
+      }
+      const mp3Buf = await encodeMp3FromPcm(
+        { left: burstL, right: burstL, channels: 2, sampleRate: wavSr },
+        { sampleRate: 48000, kbps: 192 }
+      );
+      await writeFile(mp3Path, mp3Buf);
+
+      await runMedia([
+        'black-mp4',
+        '--spec',
+        JSON.stringify({
+          outputPath: segPath,
+          width: 320,
+          height: 180,
+          fps: 24,
+          frames: 48,
+          targetBitrateKbps: 1200,
+          maxBitrateKbps: 1800,
+          gopFrames: 48,
+        }),
+      ]);
+
+      await runMedia([
+        'join',
+        '--spec',
+        JSON.stringify({
+          segments: [{ path: segPath, frames: 48, transition: null, transitionFrames: 0 }],
+          outputPath: muxedPath,
+          width: 320,
+          height: 180,
+          fps: 24,
+          targetBitrateKbps: 1200,
+          maxBitrateKbps: 1800,
+          gopFrames: 48,
+          audioMp3Path: mp3Path,
+        }),
+      ]);
+
+      const probed = await probeVideoStream(muxedPath);
+      expect(probed.width).toBe(320);
+      expect(probed.height).toBe(180);
+      expect(probed.frames).toBe(48);
+      expect(probed.hasAudio).toBe(true);
+
+      const muxedBuf = await readFile(muxedPath);
+      const extractedAudio = await extractMp4AudioPcm(muxedBuf);
+      expect(extractedAudio).not.toBeNull();
+      expect(extractedAudio!.sampleRate).toBe(48000);
+
+      // Verify alignVocalEnvelope correlates extracted MP3-in-MP4 track against master WAV
+      const { encodeWaveFromPcm } = await import('../../editing/codec.js');
+      const masterWav = encodeWaveFromPcm(
+        { left: burstL, right: burstL, channels: 1, sampleRate: wavSr },
+        { format: 1, channels: 1, rate: wavSr, bits: 16 }
+      );
+      const sync = await alignVocalEnvelope({
+        mp4Buffer: muxedBuf,
+        masterWavBuffer: masterWav,
+        shotStartSec: 0,
+        shotEndSec: 1.5,
+        leadInSec: 0,
+        clipDurationSec: 2.0,
+      });
+      expect(sync.correlation).toBeGreaterThan(0.8);
+      expect(Math.abs(sync.syncOffsetMs)).toBeLessThanOrEqual(40);
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
   });
 });
