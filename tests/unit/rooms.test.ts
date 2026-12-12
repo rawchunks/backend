@@ -76,7 +76,7 @@ vi.mock('../../databases/users.js', () => ({
   getWalletPairsByAddresses: mocks.getWalletPairsByAddresses,
 }));
 
-import { roomHub, roomsRouter, signRoomTicket, verifyRoomTicket } from '../../broker/rooms.js';
+import { RoomHub, roomHub, roomsRouter, signRoomTicket, verifyRoomTicket, type Store } from '../../broker/rooms.js';
 
 beforeEach(() => {
   vi.stubEnv('THIRDWEB_WEBHOOK_SECRET', 'test-room-secret-0123456789abcdef');
@@ -314,6 +314,146 @@ describe('Collaboration rooms: tickets, RBAC, Loro CRDT relay, presence & WebSoc
       wsEditor.close();
       wsViewer.close();
       await app.close();
+    }
+  });
+
+  it('B-R4: blocks POST /:songId/ticket with 403 for a kicked/revoked member and restores access after unrevoke', async () => {
+    const app = Fastify();
+    await app.register(roomsRouter, { prefix: '/api/rooms' });
+    await app.ready();
+
+    try {
+      // 1. Editor mints ticket normally before being kicked
+      mocks.currentUser = editor;
+      const beforeKick = await app.inject({ method: 'POST', url: '/api/rooms/song-kick/ticket' });
+      expect(beforeKick.statusCode).toBe(201);
+
+      // 2. Owner kicks editor (editor still remains in memberRoles DB until removed/unrevoked)
+      mocks.currentUser = owner;
+      const ownerTicket = (await app.inject({ method: 'POST', url: '/api/rooms/song-kick/ticket' })).json().ticket;
+      const kickRes = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-kick/kick',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: editor },
+      });
+      expect(kickRes.statusCode).toBe(200);
+      expect(kickRes.json().kicked).toBe(true);
+
+      // 3. Revoked editor is blocked from minting a fresh ticket with HTTP 403
+      mocks.currentUser = editor;
+      const blockedTicket = await app.inject({ method: 'POST', url: '/api/rooms/song-kick/ticket' });
+      expect(blockedTicket.statusCode).toBe(403);
+      expect(blockedTicket.json().error).toBe('Your access to this studio room has been revoked');
+
+      // 4. Re-inviting editor unrevokes them so ticket minting succeeds again
+      mocks.currentUser = owner;
+      const reinvite = await app.inject({
+        method: 'POST',
+        url: '/api/rooms/song-kick/members',
+        headers: { 'x-room-ticket': ownerTicket },
+        payload: { userAddress: editor, role: 'editor' },
+      });
+      expect(reinvite.statusCode).toBe(201);
+
+      mocks.currentUser = editor;
+      const afterUnrevoke = await app.inject({ method: 'POST', url: '/api/rooms/song-kick/ticket' });
+      expect(afterUnrevoke.statusCode).toBe(201);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('P1-SEC-03: queries Valkey authoritatively before localRevocations/closedRooms across 2 RoomHub pods with 0 WS peers', async () => {
+    const kv = new Map<string, string>();
+    let failMget = false;
+    const sharedStore: Store = {
+      mget: async (...keys: string[]) => {
+        if (failMget) throw new Error('Valkey transient ECONNRESET');
+        return keys.map((k) => kv.get(k) ?? null);
+      },
+      set: async (key: string, value: string) => {
+        kv.set(key, value);
+        return 'OK';
+      },
+      del: async (...keys: string[]) => {
+        let removed = 0;
+        for (const k of keys) {
+          if (kv.delete(k)) removed += 1;
+        }
+        return removed;
+      },
+    };
+
+    const subscribers = new Map<string, Set<(message: string) => void>>();
+    const transport = {
+      publish: async (channel: string, message: string) => {
+        const listeners = subscribers.get(channel);
+        if (!listeners) return 0;
+        for (const cb of listeners) cb(message);
+        return listeners.size;
+      },
+      subscribe: async (channel: string, onMessage: (message: string) => void) => {
+        let listeners = subscribers.get(channel);
+        if (!listeners) {
+          listeners = new Set();
+          subscribers.set(channel, listeners);
+        }
+        listeners.add(onMessage);
+        return async () => {
+          listeners?.delete(onMessage);
+        };
+      },
+    };
+
+    const podA = new RoomHub({ instanceId: 'api-pod-a', transport, store: sharedStore });
+    const podB = new RoomHub({ instanceId: 'api-pod-b', transport, store: sharedStore });
+    const songId = 'song-moq-unrevoke';
+
+    try {
+      // Native MoQ room: 0 WS peers on both pods -> neither pod is subscribed to room:events:${songId}
+      expect(podA.peerCount(songId)).toBe(0);
+      expect(podB.peerCount(songId)).toBe(0);
+
+      // 1. Kick hits Pod A -> writes Valkey revocation + populates Pod A localRevocations
+      await podA.kickUserAsync(songId, editor);
+      expect(podA.isLocallyRevoked(songId, editor)).toBe(true);
+      expect(kv.has(`room:revoked:${songId}:${editor}`)).toBe(true);
+      expect(kv.has(`moq:revoked:${songId}:${editor}`)).toBe(true);
+      expect(await podA.isRevokedAsync(songId, editor)).toBe(true);
+      expect(await podB.isRevokedAsync(songId, editor)).toBe(true);
+
+      // 2. Re-invite / unrevoke hits Pod B -> clears Valkey + publishes unrevoke (missed by Pod A with 0 WS peers!)
+      await podB.unrevokeUserAsync(songId, editor);
+      expect(kv.has(`room:revoked:${songId}:${editor}`)).toBe(false);
+      expect(kv.has(`moq:revoked:${songId}:${editor}`)).toBe(false);
+      expect(podB.isLocallyRevoked(songId, editor)).toBe(false);
+      // Confirm Pod A still holds the stale local entry prior to isRevokedAsync
+      expect(podA.isLocallyRevoked(songId, editor)).toBe(true);
+
+      // 3. Pod A checks isRevokedAsync -> queries Valkey FIRST, sees unrevoke, returns false AND clears localRevocations!
+      expect(await podA.isRevokedAsync(songId, editor)).toBe(false);
+      expect(podA.isLocallyRevoked(songId, editor)).toBe(false);
+
+      // 4. Stale local closedRooms entry is also reconciled authoritatively against Valkey
+      const preCloseIat = Math.floor(Date.now() / 1000) - 5;
+      await podA.closeRoomAsync(songId);
+      expect(podA.isRoomClosedLocally(songId, preCloseIat)).toBe(true);
+      expect(await podA.isRevokedAsync(songId, editor, preCloseIat)).toBe(true);
+
+      kv.delete(`room:revoked:${songId}:*`);
+      kv.delete(`moq:revoked:${songId}:*`);
+      expect(await podA.isRevokedAsync(songId, editor, preCloseIat)).toBe(false);
+      expect(podA.isRoomClosedLocally(songId, preCloseIat)).toBe(false);
+
+      // 5. On Valkey error, isRevokedAsync safely falls back to localRevocations (fail-closed)
+      await podA.kickUserAsync(songId, viewer);
+      expect(podA.isLocallyRevoked(songId, viewer)).toBe(true);
+      failMget = true;
+      expect(await podA.isRevokedAsync(songId, viewer)).toBe(true);
+    } finally {
+      podA.closeAll();
+      podB.closeAll();
     }
   });
 });
