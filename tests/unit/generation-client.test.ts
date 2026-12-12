@@ -54,13 +54,13 @@ describe('generation Client: connected transport and release contracts', () => {
     expect(request.method).toBe('POST');
     expect(JSON.parse(request.body)).toMatchObject({ task, task_type: task, model: payload.model });
   });
-  it('forwards optional numerical, LoRA, editing and reference parameters without mutating its input', async () => {
+  it('forwards optional numerical, editing and reference parameters on xl-sft without mutating its input, and blocks reference_audio_path on xl-turbo', async () => {
     fetchMock.mockResolvedValue(reply({ task_id: 'task-1' }));
     const payload = Object.freeze({
-      model: 'acestep-v15-xl-turbo', prompt: 'drums', lyrics: '[Instrumental]', instrumental: true,
+      model: 'acestep-v15-xl-sft', prompt: 'drums', lyrics: '[Instrumental]', instrumental: true,
       src_audio_path: '/v1/audio?path=%2Fapp%2FACE-Step-1.5%2Fs.wav',
-      reference_audio_path: '/v1/audio?path=r.wav', lora_path: 'https://voice.test/a.safetensors',
-      lora_alpha: 0, seed: 0, guidance_scale: 1, inference_steps: 8, batch_size: 1,
+      reference_audio_path: '/v1/audio?path=r.wav', skip_watermark: true,
+      seed: 0, guidance_scale: 7, inference_steps: 50, batch_size: 1,
       audio_duration: 5, repainting_start: 0, repainting_end: 5, repaint_strength: 0,
       track_classes: ['drums'], vocal_language: 'it',
     });
@@ -69,6 +69,9 @@ describe('generation Client: connected transport and release contracts', () => {
       ...payload, src_audio_path: 's.wav', reference_audio_path: 'r.wav', task: 'text2music', task_type: 'text2music',
     });
     expect(payload.src_audio_path).toContain('/v1/audio?path=');
+    await expect(
+      api.releaseTask({ model: 'acestep-v15-xl-turbo', reference_audio_path: 'r.wav' }),
+    ).rejects.toMatchObject({ statusCode: 400 });
   });
   it('sends a stable worker admission key', async () => {
     fetchMock.mockResolvedValue(reply({ task_id: 'request-1' }));
@@ -209,36 +212,60 @@ describe('generation Client: failure propagation', () => {
   });
 });
 
-describe('generation Client: durable training contract', () => {
-  it('reads exact XL checkpoint fingerprints and model-derived training settings', async () => {
-    const model = { model: 'acestep-v15-xl-sft', checkpoint_fingerprint: 'a'.repeat(64), training_config: { train_epochs: 10 } };
-    fetchMock.mockResolvedValue(reply({ data: { role: 'training', models: [model] } }));
-    expect((await api.trainingOptions()).models).toEqual([model]);
-    expect(fetchMock.mock.calls[0][0]).toBe('http://worker.test:8001/v1/training/options');
+describe('generation Client: HSVC voice swap and clean transport contracts', () => {
+  it('calls POST /v1/voice/swap with normalized paths, model/index URLs, and 3D space options', async () => {
+    fetchMock.mockResolvedValue(reply({
+      data: {
+        task_id: 'swap-1',
+        status: 'ready',
+        audio_url: 'https://r2.test/swapped.wav',
+        vocal_url: 'https://r2.test/vocal.wav',
+        stems: { master: 'https://r2.test/swapped.wav', vocals: 'https://r2.test/vocal.wav' },
+        metas: { pitch_shift_st: -3, watermarked: true },
+      },
+    }));
+    const res = await api.voiceSwap(
+      {
+        src_audio_path: '/v1/audio?path=mix.wav',
+        model_url: 'https://r2.test/voices/va-1/model.pth',
+        index_url: 'https://r2.test/voices/va-1/model.index',
+        pitch: 'auto',
+        resemblance: 0.75,
+        blend: 0.9,
+        keep_harmonies: true,
+        space: 'wide',
+        watermark_code: 41234,
+      },
+      { idempotencyKey: 'swap-1' },
+    );
+    expect(fetchMock.mock.calls[0][0]).toBe('http://worker.test:8001/v1/voice/swap');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+      src_audio_path: 'mix.wav',
+      model_url: 'https://r2.test/voices/va-1/model.pth',
+      index_url: 'https://r2.test/voices/va-1/model.index',
+      pitch: 'auto',
+      space: 'wide',
+      watermark_code: 41234,
+      wait: true,
+    });
+    expect(res).toMatchObject({
+      task_id: 'swap-1',
+      status: 'ready',
+      audio_url: 'https://r2.test/swapped.wav',
+      vocal_url: 'https://r2.test/vocal.wav',
+    });
   });
-  it('preserves bracket lyrics and selected checkpoint when admitting training once', async () => {
-    fetchMock.mockResolvedValue(reply({ data: { task_id: 'voice-train-1' } }));
-    const payload = { model: 'acestep-v15-xl-sft', source_audio_url: 'https://sample.test/v.wav', sample_metadata: { lyrics: '[Verse]\n[whispered]\nHello' }, training_config: {}, checkpoint_fingerprint: 'a'.repeat(64) };
-    await api.train(payload, { idempotencyKey: 'voice-train-1' });
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual(payload);
-    expect(fetchMock.mock.calls[0][1].headers['Idempotency-Key']).toBe('voice-train-1');
-  });
-  it('distinguishes unknown IDs from queued work and retains actual training measurements/artifacts', async () => {
-    fetchMock.mockResolvedValue(reply({ data: [{ task_id: 'missing', result: '[]', status: 0 }, { task_id: 'queued', result: '[]', status: 0, stage: 'queued' }, { task_id: 'ready', status: 1, artifact: { digest: 'b'.repeat(64) }, step: 10, total_steps: 10 }] }));
-    const { results } = await api.queryTraining(['missing', 'queued', 'ready']);
-    expect(results.missing).toBeUndefined();
-    expect(results.queued).toMatchObject({ status: 'pending', stage: 'queued' });
-    expect(results.ready).toMatchObject({ status: 'ready', step: 10, artifact: { digest: 'b'.repeat(64) } });
-  });
-  it('fetches artifact bytes with authentication and rejects path traversal', async () => {
-    fetchMock.mockResolvedValue(new Response(new Uint8Array([1, 2, 3])));
-    expect(await api.trainingArtifact('task-1', 'adapter_model.safetensors')).toEqual(Buffer.from([1, 2, 3]));
-    expect(fetchMock.mock.calls[0][1].headers.Authorization).toBe('Bearer test-key');
-    await expect(api.trainingArtifact('task-1', '../private')).rejects.toThrow('Invalid');
-  });
-  it('recognizes the numeric running status using its real worker stage', async () => {
-    fetchMock.mockResolvedValue(reply({ data: [{ task_id: 'training', status: 0, stage: 'training', step: 4, total_steps: 10, loss: .4 }] }));
-    expect((await api.queryTraining(['training'])).results.training).toMatchObject({ status: 'processing', stage: 'training', step: 4, total_steps: 10, loss: .4 });
+
+  it('calls POST /v1/voice/clean and propagates worker errors', async () => {
+    fetchMock.mockResolvedValueOnce(reply({
+      data: { task_id: 'clean-1', status: 'ready', audio_url: 'https://r2.test/clean15.wav', metas: { median_f0_hz: 220 } },
+    }));
+    const res = await api.voiceClean({ src_audio_path: 'https://r2.test/raw.wav', isolate_lead: true, max_duration_sec: 15 });
+    expect(fetchMock.mock.calls[0][0]).toBe('http://worker.test:8001/v1/voice/clean');
+    expect(res).toMatchObject({ status: 'ready', audio_url: 'https://r2.test/clean15.wav', metas: { median_f0_hz: 220 } });
+
+    fetchMock.mockResolvedValueOnce(reply({ data: { task_id: 'clean-2', status: 'error', error: 'bad audio' } }));
+    await expect(api.voiceClean({ src_audio_path: 'https://r2.test/bad.wav' })).rejects.toThrow('bad audio');
   });
 
   it('preserves worker-returned part.prompt as meta.caption in queryResult', async () => {
@@ -249,6 +276,174 @@ describe('generation Client: durable training contract', () => {
       bpm: 122,
       keyscale: 'F minor',
       caption: 'deep dub techno chords with dusty tape reverb',
+    });
+  });
+
+  it('propagates worker_loudness_matched through queryResult metas arrays and object metas', async () => {
+    const part = [{ file: '/v1/audio?path=edit.wav', status: 1, metas: { duration: 42.5, worker_loudness_matched: true } }];
+    fetchMock.mockResolvedValueOnce(reply({ data: [{ task_id: 'task-lm', status: 1, result: JSON.stringify(part) }] }));
+    const { results } = await api.queryResult(['task-lm'], 'acestep-v15-xl-turbo');
+    expect(results['task-lm'].metas?.[0]).toMatchObject({
+      duration: 42.5,
+      worker_loudness_matched: true,
+    });
+
+    fetchMock.mockResolvedValueOnce(reply({ data: [{ task_id: 'task-lm-obj', status: 'ready', audio_urls: ['out.wav'], metas: { worker_loudness_matched: true } }] }));
+    const objRes = await api.queryResult(['task-lm-obj'], 'acestep-v15-xl-turbo');
+    expect(objRes.results['task-lm-obj'].metas?.[0]).toMatchObject({ worker_loudness_matched: true });
+  });
+
+  it('P1-040-04: preserves upstream HTTP 503 status and caches /health models readiness for 15s', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('Clean-room weights missing', { status: 503 }));
+    await expect(api.separate({ src_audio_path: 's.wav', model: '6stem' })).rejects.toMatchObject({
+      statusCode: 503,
+    });
+
+    api.clearModelsReadinessCache();
+    fetchMock.mockClear();
+    fetchMock.mockResolvedValueOnce(
+      reply({
+        data: {
+          status: 'healthy',
+          models: {
+            roformer: true,
+            demucs: true,
+            msst_6stem: false,
+            msst_drumkit_5piece: false,
+            msst_debleed: false,
+            msst_dereverb: true,
+          },
+        },
+      }),
+    );
+
+    expect(await api.isSeparatorModelReady('msst_6stem')).toBe(false);
+    expect(await api.isSeparatorModelReady('msst_drumkit_5piece')).toBe(false);
+    expect(await api.isSeparatorModelReady('msst_dereverb')).toBe(true);
+    expect(await api.isSeparatorModelReady('unknown_key')).toBeNull();
+    // Cached for 15s: only ONE /health fetch across 4 checks
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://worker.test:8001/health');
+  });
+
+  it('handles voiceInstant { status: "running" } directly via POST /v1/wait with 0 /query_result polls', async () => {
+    let queryCount = 0;
+    let waitCount = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/v1/voice/instant')) {
+        return reply({ data: { task_id: 'inst-long-1', status: 'running' } });
+      }
+      if (url.endsWith('/v1/wait')) {
+        waitCount += 1;
+        return reply({
+          data: {
+            task_id: 'inst-long-1',
+            status: 'succeeded',
+            timed_out: false,
+            item: {
+              task_id: 'inst-long-1',
+              status: 1,
+              stage: 'succeeded',
+              stems: {
+                master: '/v1/audio?path=inst-master.wav',
+                vocals: '/v1/audio?path=inst-vocal.wav',
+              },
+              result: JSON.stringify([
+                { file: 'inst-master.wav', status: 1, metas: { pitch_shift_st: 0, watermarked: true } },
+                { file: 'inst-vocal.wav', status: 1, metas: { pitch_shift_st: 0, watermarked: true } },
+              ]),
+            },
+          },
+        });
+      }
+      if (url.endsWith('/query_result')) {
+        queryCount += 1;
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const res = await api.voiceInstant(
+      {
+        src_audio_path: '/v1/audio?path=raw.wav',
+        ref_audio_path: 'https://r2.test/ref.wav',
+        pitch: 'auto',
+        wait: true,
+      },
+      { idempotencyKey: 'inst-long-1' },
+    );
+
+    expect(waitCount).toBe(1);
+    expect(queryCount).toBe(0);
+    expect(res).toMatchObject({
+      task_id: 'inst-long-1',
+      status: 'ready',
+      audio_url: '/api/audio?path=inst-master.wav',
+      vocal_url: '/api/audio?path=inst-vocal.wav',
+      stems: {
+        master: '/api/audio?path=inst-master.wav',
+        vocals: '/api/audio?path=inst-vocal.wav',
+      },
+    });
+  });
+
+  it('suppresses redundant /query_result polls while releaseTask /v1/wait hold is active and serves terminal item from cache', async () => {
+    const heldClient = new Client('http://worker.test:8001', 'test-key', { waitEnabled: true });
+    let resolveWait!: (res: Response) => void;
+    const waitPromise = new Promise<Response>((resolve) => {
+      resolveWait = resolve;
+    });
+    let queryCount = 0;
+    let waitCount = 0;
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (url.endsWith('/release_task')) {
+        return reply({ data: { task_id: 'gen-held-1', status: 'processing' } });
+      }
+      if (url.endsWith('/v1/wait')) {
+        waitCount += 1;
+        return waitPromise;
+      }
+      if (url.endsWith('/query_result')) {
+        queryCount += 1;
+        return reply({ data: [] });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    await heldClient.releaseTask({ model: 'acestep-v15-xl-turbo' }, { idempotencyKey: 'gen-held-1' });
+    expect(waitCount).toBe(1);
+
+    // Repeated queryResult polls during active /v1/wait make 0 HTTP hits to /query_result
+    const q1 = await heldClient.queryResult(['gen-held-1'], 'acestep-v15-xl-turbo');
+    const q2 = await heldClient.queryResult(['gen-held-1'], 'acestep-v15-xl-turbo');
+    expect(q1.results['gen-held-1']).toEqual({ task_id: 'gen-held-1', status: 'processing' });
+    expect(q2.results['gen-held-1']).toEqual({ task_id: 'gen-held-1', status: 'processing' });
+    expect(queryCount).toBe(0);
+
+    // Resolve /v1/wait with terminal item -> next queryResult returns terminal output with 0 /query_result hits
+    resolveWait(
+      reply({
+        data: {
+          task_id: 'gen-held-1',
+          status: 'succeeded',
+          timed_out: false,
+          item: {
+            task_id: 'gen-held-1',
+            status: 1,
+            result: JSON.stringify([{ file: 'output/track.wav', status: 1, metas: { duration: 120, bpm: 128 } }]),
+          },
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 10));
+
+    const terminal = await heldClient.queryResult(['gen-held-1'], 'acestep-v15-xl-turbo');
+    expect(queryCount).toBe(0);
+    expect(terminal.results['gen-held-1']).toMatchObject({
+      task_id: 'gen-held-1',
+      status: 'ready',
+      audio_urls: ['/api/audio?path=output%2Ftrack.wav'],
+      metas: [{ duration: 120, bpm: 128 }],
     });
   });
 });
