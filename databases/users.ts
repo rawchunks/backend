@@ -960,6 +960,7 @@ export async function setWalletRoles(
       `;
   const updated = pairFromRow(rows[0]);
   if (!updated) throw new RequestError('Failed to update roles', 500);
+  await invalidateNicknameCaches(target.nickname, updated.nickname);
   await cachePair(updated);
   return updated;
 }
