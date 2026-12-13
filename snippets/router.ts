@@ -2,6 +2,7 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { FastifyPluginAsync } from 'fastify';
 import { renderEmbedHtml } from './player.js';
+import { parseR2Url } from '../storage/bucket.js';
 import { resolvePublicCard, type Card } from './service.js';
 import {
   escapeHtml,
@@ -96,7 +97,7 @@ function buildOembedPayload(card: Card, maxWidthRaw?: string, maxHeightRaw?: str
 const SNIPPET_RATE_LIMIT = {
   config: {
     rateLimit: {
-      max: 30,
+      max: 180,
       timeWindow: '1 minute',
     },
   },
@@ -126,6 +127,13 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
   ) => {
     if (!r2Url) {
       return reply.status(404).send({ error: 'Track preview asset not found' });
+    }
+    const parsed = parseR2Url(r2Url);
+    if (parsed?.bucket === 'songs') {
+      reply.header('Cache-Control', 'public, max-age=3600');
+      reply.header('Access-Control-Allow-Origin', '*');
+      reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
+      return reply.redirect(r2Url, 302);
     }
     const isHead = request.method === 'HEAD';
     const reqHeaders: Record<string, string> = {};
