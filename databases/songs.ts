@@ -628,7 +628,14 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   }
   invalidateSongReadCache(id);
   await Promise.all([
-    cacheDel(`songs:id:${id}`, `snippet:card:${id}`, `lyrics:public:${id}`, `lyrics:editor:${id}`),
+    cacheDel(
+      `songs:id:${id}`,
+      songInstrCacheKey(id),
+      `snippet:card:${id}`,
+      `lyrics:public:${id}`,
+      `lyrics:editor:${id}`,
+      ...peakPublicCacheKeys([song.url, song.snippet?.url, updated?.url, updated?.snippet?.url]),
+    ),
     invalidateAlbumCache(),
     invalidateMarketSongCache(),
   ]);
@@ -646,7 +653,7 @@ export async function updateSongSnippet(id: string, snippet: Snippet | null): Pr
   if (updated) {
     await Promise.all([
       cacheSet(`songs:id:${id}`, updated, SONG_L2_TTL, SONG_L1_TTL_MS),
-      cacheDel(`snippet:card:${id}`),
+      cacheDel(`snippet:card:${id}`, ...peakPublicCacheKeys([updated.url, updated.snippet?.url])),
       invalidateMarketSongCache(),
     ]);
   }
