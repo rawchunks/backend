@@ -1,15 +1,48 @@
 import { z } from 'zod';
 import { verifySignedChallenge } from '../auth/challenge.js';
 import { userSql } from './client.js';
-import { cacheGet, cacheMGet, cacheSet, cacheDel, singleFlight } from './cache.js';
+import { cacheGet, cacheMGet, cacheSet, cacheDel, l1Get, singleFlight } from './cache.js';
 import { RequestError } from './error.js';
 import { parseAddress, normalizeUrlSlug, safeDecodeUri } from './address.js';
 import { seedStarterSongForNewUser } from './starter.js';
 
 const PAIR_L2_TTL_SEC = 3600;
 const PAIR_L1_TTL_MS = 300_000;
+const NICK_L2_TTL_SEC = 300;
+const NICK_L1_TTL_MS = 60_000;
 const SYNCED_PAIRS_MAX = 10_000;
 const pairCacheKey = (addr: string) => `id:pair:${addr}`;
+const nickCacheKey = (nick: string) => `id:nick:${nick}`;
+
+function stripLeadingAt(raw: string): string {
+  let value = raw.trim();
+  while (value.startsWith('@')) {
+    value = value.slice(1);
+  }
+  return value.trim();
+}
+
+function nicknameCacheKeys(rawNickname: string | null | undefined): string[] {
+  if (typeof rawNickname !== 'string') return [];
+  const clean = stripLeadingAt(safeDecodeUri(rawNickname)).toLowerCase();
+  const slug = normalizeUrlSlug(rawNickname);
+  const keys = new Set<string>();
+  if (clean) keys.add(nickCacheKey(clean));
+  if (slug) keys.add(nickCacheKey(slug));
+  return Array.from(keys);
+}
+
+async function invalidateNicknameCaches(...rawNicknames: Array<string | null | undefined>): Promise<void> {
+  const keys = new Set<string>();
+  for (const raw of rawNicknames) {
+    for (const key of nicknameCacheKeys(raw)) {
+      keys.add(key);
+    }
+  }
+  if (keys.size > 0) {
+    await cacheDel(...keys);
+  }
+}
 
 export const SOCIAL_PLATFORMS = [
   'x',
