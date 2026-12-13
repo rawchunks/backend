@@ -38,7 +38,72 @@ export function isPrivateWorkspacePlaybackContext(request: FastifyRequest): bool
   return playbackContext.startsWith('profile') || playbackContext.startsWith('dashboard');
 }
 
+interface Session {
+  sub?: string;
+  evm?: string;
+  svm?: string;
+  addresses?: readonly string[];
+}
+
+export function extractVerifiedSessionAddresses(request: FastifyRequest): string[] {
+  const session = (request as FastifyRequest & { verifiedSession?: Session }).verifiedSession;
+  if (!session) return [];
+  const raw: unknown[] = [
+    ...(Array.isArray(session.addresses) ? session.addresses : []),
+    session.sub,
+    session.evm,
+    session.svm,
+  ];
+  const out: string[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string' || !entry.trim()) continue;
+    try {
+      out.push(parseAddress(entry).value);
+    } catch (err) {
+      if (!(err instanceof Error && err.message === 'Invalid wallet address')) {
+        request.log.warn({ err }, '[DatabaseRoutes] Unexpected address parse failure in verifiedSession');
+      }
+    }
+  }
+  return Array.from(new Set(out));
+}
+
 export async function isAuthenticatedOwner(request: FastifyRequest, ownerAddress: string): Promise<boolean> {
+  const sessionAddrs = extractVerifiedSessionAddresses(request);
+  if (sessionAddrs.length > 0) {
+    const rawHeader = request.headers['x-session-user-address'];
+    if (rawHeader !== undefined) {
+      if (typeof rawHeader !== 'string') return false;
+      let parsedHeader: string;
+      try {
+        parsedHeader = parseAddress(rawHeader).value;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Invalid wallet address') return false;
+        throw error;
+      }
+      if (!sessionAddrs.includes(parsedHeader)) return false;
+    }
+    let parsedOwner: string;
+    try {
+      parsedOwner = parseAddress(ownerAddress).value;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'Invalid wallet address') return false;
+      throw error;
+    }
+    if (sessionAddrs.includes(parsedOwner)) return true;
+    for (const addr of sessionAddrs) {
+      try {
+        await checkUserOrPair(addr, parsedOwner);
+        return true;
+      } catch (error) {
+        if (error instanceof RequestError || (error instanceof Error && error.message === 'Invalid wallet address')) {
+          continue;
+        }
+        throw error;
+      }
+    }
+    return false;
+  }
   if (request.headers['x-session-user-address'] !== undefined) {
     try {
       const userAddress = readUser(request);
@@ -108,7 +173,7 @@ export function resolveViewerAddresses(request: FastifyRequest): string[] {
 export async function requireSongReader(request: FastifyRequest, id: string) {
   const song = await getSongById(id);
   if (!song) throw new RequestError('Song not found', 404);
-  if (!isPublicInMode(song)) await readSong(request, id, { allowRole: 'viewer' });
+  if (!isPublicInMode(song)) await readSong(request, id, { allowRole: 'viewer', prefetchedSong: song });
   return song;
 }
 
