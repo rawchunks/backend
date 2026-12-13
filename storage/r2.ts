@@ -834,7 +834,7 @@ async function proxyWorkerMedia(
       return false;
     }
     if (res.status === 304) {
-      setMediaCrossOriginHeaders(reply);
+      setMediaCrossOriginHeaders(request, reply);
       const etag = res.headers.get('etag');
       if (etag) reply.header('ETag', etag);
       void res.body?.cancel().catch((err) => {
@@ -845,7 +845,7 @@ async function proxyWorkerMedia(
       return true;
     }
     if (res.status === 416) {
-      setMediaCrossOriginHeaders(reply);
+      setMediaCrossOriginHeaders(request, reply);
       const contentRange = res.headers.get('content-range');
       if (contentRange) reply.header('Content-Range', contentRange);
       void res.body?.cancel().catch((err) => {
@@ -869,7 +869,7 @@ async function proxyWorkerMedia(
     const acceptRanges = res.headers.get('accept-ranges') || 'bytes';
     const etag = res.headers.get('etag');
 
-    setMediaCrossOriginHeaders(reply);
+    setMediaCrossOriginHeaders(request, reply);
     reply.header('Accept-Ranges', acceptRanges);
     reply.header('Cache-Control', 'no-store');
     reply.header('Content-Type', contentType);
