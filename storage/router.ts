@@ -230,6 +230,59 @@ async function isBlobAccessibleForPresign(
   return false;
 }
 
+const CHUNK_AUTHZ_CACHE_TTL_MS = 60_000;
+const CHUNK_AUTHZ_CACHE_MAX = 4_096;
+const CHECK_CONCURRENCY = 8;
+const chunkAuthzCache = new Map<string, number>();
+
+export function clearChunkAuthzCache(): void {
+  chunkAuthzCache.clear();
+}
+
+function chunkAuthzCacheKey(userAddress: string, hash: string, requestedSongId: string | null): string {
+  return `${normalizeAddress(userAddress)}:${requestedSongId ?? '*'}:${hash}`;
+}
+
+function hasCachedChunkAuthz(key: string): boolean {
+  const expiresAt = chunkAuthzCache.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= Date.now()) {
+    chunkAuthzCache.delete(key);
+    return false;
+  }
+  chunkAuthzCache.delete(key);
+  chunkAuthzCache.set(key, expiresAt);
+  return true;
+}
+
+function rememberChunkAuthz(key: string): void {
+  const now = Date.now();
+  if (chunkAuthzCache.has(key)) {
+    chunkAuthzCache.delete(key);
+  } else if (chunkAuthzCache.size >= CHUNK_AUTHZ_CACHE_MAX) {
+    let pruned = 0;
+    for (const [candidate, expiresAt] of chunkAuthzCache) {
+      if (expiresAt <= now) {
+        chunkAuthzCache.delete(candidate);
+        pruned += 1;
+        if (pruned >= 64) break;
+      }
+    }
+    if (chunkAuthzCache.size >= CHUNK_AUTHZ_CACHE_MAX) {
+      const oldest = chunkAuthzCache.keys().next().value;
+      if (oldest !== undefined) chunkAuthzCache.delete(oldest);
+    }
+  }
+  chunkAuthzCache.set(key, now + CHUNK_AUTHZ_CACHE_TTL_MS);
+}
+
+async function runBounded<T>(items: readonly T[], limit: number, worker: (item: T) => Promise<void>): Promise<void> {
+  for (let i = 0; i < items.length; i += limit) {
+    const batch = items.slice(i, i + limit);
+    await Promise.all(batch.map(worker));
+  }
+}
+
 async function filterAccessibleCheckHashes(
   request: FastifyRequest,
   userAddress: string,
