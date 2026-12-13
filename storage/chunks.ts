@@ -304,32 +304,50 @@ function cacheKey(bucket: R2Bucket, hash: string): string {
 
 function setCachedChunk(bucket: R2Bucket, entry: CachedChunk): void {
   if (entry.buffer.byteLength === 0 || entry.buffer.byteLength > MAX_SINGLE_CACHED_CHUNK_BYTES) return;
+  const now = Date.now();
   const key = cacheKey(bucket, entry.hash);
-  const existing = chunkCache.get(key);
+  const existing = chunkReadCache.get(key);
   if (existing) {
-    chunkCacheBytes -= existing.buffer.byteLength;
-    chunkCache.delete(key);
+    chunkReadCacheBytes -= existing.buffer.byteLength;
+    chunkReadCache.delete(key);
+  }
+  if (
+    chunkReadCache.size >= MAX_CHUNK_READ_CACHE_ENTRIES ||
+    chunkReadCacheBytes + entry.buffer.byteLength > MAX_CHUNK_READ_CACHE_BYTES
+  ) {
+    for (const [candidateKey, candidate] of chunkReadCache) {
+      if (candidate.expiresAt <= now) {
+        chunkReadCache.delete(candidateKey);
+        chunkReadCacheBytes -= candidate.buffer.byteLength;
+      }
+    }
   }
   while (
-    chunkCache.size >= MAX_CHUNK_CACHE_ENTRIES ||
-    (chunkCacheBytes + entry.buffer.byteLength > MAX_CHUNK_CACHE_BYTES && chunkCache.size > 0)
+    chunkReadCache.size >= MAX_CHUNK_READ_CACHE_ENTRIES ||
+    (chunkReadCacheBytes + entry.buffer.byteLength > MAX_CHUNK_READ_CACHE_BYTES && chunkReadCache.size > 0)
   ) {
-    const oldestKey = chunkCache.keys().next().value;
+    const oldestKey = chunkReadCache.keys().next().value;
     if (oldestKey === undefined) break;
-    const oldest = chunkCache.get(oldestKey);
-    chunkCache.delete(oldestKey);
-    if (oldest) chunkCacheBytes -= oldest.buffer.byteLength;
+    const oldest = chunkReadCache.get(oldestKey);
+    chunkReadCache.delete(oldestKey);
+    if (oldest) chunkReadCacheBytes -= oldest.buffer.byteLength;
   }
-  chunkCache.set(key, entry);
-  chunkCacheBytes += entry.buffer.byteLength;
+  chunkReadCache.set(key, { ...entry, expiresAt: now + CHUNK_READ_CACHE_TTL_MS });
+  chunkReadCacheBytes += entry.buffer.byteLength;
 }
 
 function getCachedChunk(bucket: R2Bucket, hash: string): CachedChunk | null {
   const key = cacheKey(bucket, hash);
-  const entry = chunkCache.get(key);
+  const entry = chunkReadCache.get(key);
   if (!entry) return null;
-  chunkCache.delete(key);
-  chunkCache.set(key, entry);
+  if (entry.expiresAt <= Date.now()) {
+    chunkReadCache.delete(key);
+    chunkReadCacheBytes -= entry.buffer.byteLength;
+    return null;
+  }
+  chunkReadCache.delete(key);
+  entry.expiresAt = Date.now() + CHUNK_READ_CACHE_TTL_MS;
+  chunkReadCache.set(key, entry);
   return entry;
 }
 
@@ -339,8 +357,9 @@ export function clearPresignCredentialCache(): void {
 }
 
 export function clearChunkCache(): void {
-  chunkCache.clear();
-  chunkCacheBytes = 0;
+  chunkReadCache.clear();
+  chunkReadInFlight.clear();
+  chunkReadCacheBytes = 0;
   clearPresignCredentialCache();
 }
 
