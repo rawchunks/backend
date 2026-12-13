@@ -1627,6 +1627,7 @@ export async function stageToR2(
   const entry: InFlightUpload = {
     buffer: buf,
     contentType,
+    ...(options.workerSource ? { workerSource: options.workerSource } : {}),
     uploadPromise: Promise.resolve(destination),
     uploading: true,
   };
@@ -1718,7 +1719,7 @@ export async function stageToR2(
   const hadValkeyBlob = buf.byteLength <= MAX_VALKEY_BLOB_BYTES;
   let persisted = false;
   const uploadPromise = retryPersist(
-    () => uploadToR2(bucket, cleanKey, buf, contentType, effectiveCacheControl),
+    () => uploadAndWarmR2(bucket, cleanKey, buf, contentType, effectiveCacheControl, true),
     `upload ${destination}`,
   )
     .then((uploaded) => {
