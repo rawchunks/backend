@@ -161,16 +161,31 @@ BEAT_FPS = BEAT_SAMPLE_RATE / float(BEAT_HOP)
 BEAT_N_MELS = 128
 BEAT_MAX_CONTEXT_FRAMES = 1500
 BEAT_LABEL_SHIFT_FRAMES = 2
-BEAT_METERS: tuple[int, ...] = (2, 3, 4, 6)
-_TIME_SIGNATURE_BY_METER: dict[int, str] = {2: "2/4", 3: "3/4", 4: "4/4", 6: "6/8"}
+BEAT_METERS: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 12)
+_MAX_BEAT_METER = max(BEAT_METERS)
+_TIME_SIGNATURE_BY_METER: dict[int, str] = {
+    2: "2/4",
+    3: "3/4",
+    4: "4/4",
+    5: "5/4",
+    6: "6/8",
+    7: "7/8",
+    8: "8/8",
+    9: "9/8",
+    12: "12/8",
+}
 
 _CQT_OCTAVE_KERNEL_CACHE: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 _BEAT_MEL_FB_CACHE: dict[tuple[int, int, int], np.ndarray] = {}
 _MODEL_SESSION_CACHE: dict[tuple[str, str], tuple[tuple[int, int, tuple[Any, ...]], Any]] = {}
 
 
+def _clamp_meter(meter: int | None) -> int:
+    return max(2, min(_MAX_BEAT_METER, int(meter or 4)))
+
+
 def _format_time_signature(meter: int) -> str:
-    m = max(2, min(7, int(meter or 4)))
+    m = _clamp_meter(meter)
     return _TIME_SIGNATURE_BY_METER.get(m, f"{m}/4")
 
 
@@ -347,6 +362,31 @@ def get_model_readiness(models_dir: Path | str | None = None) -> dict[str, bool]
         "skey_clean": skey_sess is not None,
         "beat_this_live": beat_sess is not None,
     }
+
+
+def require_model_readiness(models_dir: Path | str | None = None) -> dict[str, bool]:
+    """Require BOTH clean-room ONNX sessions to be present and SHA-256 verified (fail closed)."""
+    models = get_model_readiness(models_dir=models_dir)
+    missing = [name for name, ready in models.items() if not ready]
+    if missing:
+        raise RuntimeError(f"Required ONNX models unavailable: {', '.join(missing)}")
+    return models
+
+
+def _require_model_session(
+    filename: str,
+    *,
+    models_dir: Path | str | None = None,
+    env_var: str | None = None,
+) -> Any:
+    """Load a required clean-room ONNX session or fail closed with RuntimeError."""
+    try:
+        session = _get_model_session(filename, models_dir=models_dir, env_var=env_var)
+    except Exception as exc:
+        raise RuntimeError(f"Required ONNX model '{filename}' unavailable") from exc
+    if session is None:
+        raise RuntimeError(f"Required ONNX model '{filename}' unavailable")
+    return session
 
 
 @lru_cache(maxsize=64)
