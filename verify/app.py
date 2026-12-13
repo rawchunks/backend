@@ -1141,8 +1141,13 @@ def _run_embed(
     min_silence_ms: int,
     isolation_threshold: float,
 ) -> dict[str, Any]:
-    if registry.vad is None or registry.encoder is None:
-        raise RuntimeError("Required models are not loaded")
+    if (
+        registry.vad is None
+        or registry.encoder is None
+        or registry.nap_matrix is None
+        or not registry.commercial_clean
+    ):
+        raise RuntimeError("Required clean-room verification models and NAP matrix are not loaded")
 
     audio: np.ndarray | None = None
     active: np.ndarray | None = None
@@ -1277,8 +1282,14 @@ def _run_liveness(
     vad_threshold: float,
     min_silence_ms: int,
 ) -> dict[str, Any]:
-    if registry.vad is None or registry.encoder is None or registry.spoof is None:
-        raise RuntimeError("Required liveness models are not loaded")
+    if (
+        registry.vad is None
+        or registry.encoder is None
+        or registry.spoof is None
+        or registry.nap_matrix is None
+        or not registry.commercial_clean
+    ):
+        raise RuntimeError("Required clean-room liveness models and NAP matrix are not loaded")
 
     audio: np.ndarray | None = None
     active: np.ndarray | None = None
