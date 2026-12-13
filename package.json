@@ -28,7 +28,7 @@
     "@napi-rs/canvas": "^1.2.1",
     "@neondatabase/serverless": "^1.2.2",
     "@noble/hashes": "^2.5.0",
-    "@rawchunks/dsp": "^0.4.0",
+    "@rawchunks/dsp": "^0.4.1",
     "@swig-wallet/kit": "^3.0.0",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.4",
@@ -38,7 +38,8 @@
     "libflacjs": "^5.6.0",
     "loro-crdt": "^1.20.0",
     "minimp3": "^2.0.0",
-    "music-metadata": "^13.4.0",
+    "music-metadata": "^13.5.1",
+    "onnxruntime-node": "^1.31.1",
     "viem": "2.58.13",
     "ws": "^8.23.2",
     "zod": "^4.6.7"

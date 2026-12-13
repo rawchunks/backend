@@ -8,6 +8,7 @@ FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da
 WORKDIR /app
 ENV SKIP_BINARY_DOWNLOAD=1
 ENV SKIP_RUST_BUILD=1
+ENV ONNXRUNTIME_NODE_INSTALL=skip
 COPY package*.json tsconfig.json ./
 RUN npm ci
 COPY . .
@@ -40,12 +41,19 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteract
     && apt-get purge -y --auto-remove curl bzip2 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=media-builder /media/target/release/media /usr/local/bin/media
+ENV ONNXRUNTIME_NODE_INSTALL=skip
 COPY package*.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=builder --chown=node:node /app/dist ./dist
+RUN mkdir -p /app/models /tmp/models-stage && chown -R node:node /app/models
+COPY package.json models* /tmp/models-stage/
+RUN find /tmp/models-stage -maxdepth 2 -type f \( -name '*.onnx' -o -name '*.json' \) ! -name 'package.json' -exec cp {} /app/models/ \; \
+    && chown -R node:node /app/models \
+    && rm -rf /tmp/models-stage
 USER node
 EXPOSE 3005
 ENV PORT=3005
 ENV HOST=0.0.0.0
 ENV XDG_CACHE_HOME=/tmp/cache
+ENV MUSCRIPTOR_MODEL_PATH=/app/models/muscriptor-clean.onnx
 CMD ["node", "dist/index.js"]
