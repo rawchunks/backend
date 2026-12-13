@@ -13,3 +13,5 @@ tests/reports
 .pytest_cache
 .venv/
 .vitest
+*/*/target
+*/target

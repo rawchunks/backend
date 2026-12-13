@@ -18,7 +18,7 @@
     "@compose-market/sdk": "^0.8.55",
     "@contentauth/c2pa-node": "^0.12.3",
     "@fastify/cors": "^11.4.3",
-    "@fastify/multipart": "^10.1.9",
+    "@fastify/multipart": "^10.1.10",
     "@fastify/rate-limit": "^11.3.0",
     "@fastify/swagger": "^9.10.0",
     "@fastify/swagger-ui": "^6.1.5",
@@ -38,7 +38,7 @@
     "libflacjs": "^5.6.0",
     "loro-crdt": "^1.20.0",
     "minimp3": "^2.0.0",
-    "music-metadata": "^13.3.0",
+    "music-metadata": "^13.4.0",
     "viem": "2.58.13",
     "ws": "^8.23.2",
     "zod": "^4.6.7"
@@ -47,7 +47,7 @@
     "@types/node": "^26.6.12",
     "@types/ws": "^8.18.2",
     "drizzle-kit": "^0.31.11",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
   }
