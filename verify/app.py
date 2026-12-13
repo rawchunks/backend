@@ -2,7 +2,7 @@
 
 Models (100% commercial-safe MIT / Apache-2.0 / Clean-Room):
   - Silero VAD v6.3 ONNX (MIT)
-  - Speaker encoder: clean-room redimnet2_clean.onnx + tidyvoice_nap_192.npy (or PalabraAI/redimnet2 b6-vox2-lm ONNX, 192-d, 16 kHz)
+  - Speaker encoder: clean-room redimnet2_clean.onnx + tidyvoice_nap_192.npy (192-d, 16 kHz)
   - lab260/Spectra-AASIST3 ONNX (Apache-2.0)
   - Meta audioseal 0.2.1 detector (MIT, 16-bit)
 """
@@ -34,9 +34,9 @@ from scipy.signal import resample_poly, stft
 log = logging.getLogger("verify")
 
 SR_TARGET = 16000
-ENCODER_DEFAULT = "redimnet2-b6-vox2-lm"
+ENCODER_DEFAULT = "redimnet2-clean"
 ENCODER_CLEAN = "redimnet2-clean"
-ENCODER_VARIANT_DEFAULT = "b6-vox2-lm"
+ENCODER_VARIANT_DEFAULT = "clean"
 ENCODER_VARIANT_CLEAN = "clean"
 CLEAN_ENCODER_FILENAME = "redimnet2_clean.onnx"
 CLEAN_NAP_FILENAME = "tidyvoice_nap_192.npy"
@@ -92,7 +92,7 @@ class ModelRegistry:
     watermark: WatermarkRunner | None = None
     encoder_name: str = ENCODER_DEFAULT
     encoder_variant: str = ENCODER_VARIANT_DEFAULT
-    commercial_clean: bool = False
+    commercial_clean: bool = True
     dim: int = EMBED_DIM
     nap_matrix: np.ndarray | None = None
 
@@ -105,7 +105,11 @@ class ModelRegistry:
         }
 
     def ready(self) -> bool:
-        return all(self.status().values())
+        return (
+            all(self.status().values())
+            and bool(self.commercial_clean)
+            and self.nap_matrix is not None
+        )
 
 
 ORTHOGONAL_GATES: tuple[str, str, str] = ("watermark", "antispoof", "speaker")
@@ -968,8 +972,10 @@ def _verify_clean_sha256_sidecar(models_dir: Path, sha_path: Path) -> dict[str, 
 
 
 def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
-    """Fail-closed SHA-256 verification of all artifacts declared in manifest.json."""
+    """Fail-closed SHA-256 and clean-room verification of all artifacts declared in manifest.json."""
     manifest_path = models_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing verification models manifest: {manifest_path}")
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -977,9 +983,37 @@ def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise ValueError("manifest.json must be a JSON object")
 
+    if manifest.get("variant") != ENCODER_VARIANT_DEFAULT:
+        raise ValueError(
+            f"manifest.json must declare variant '{ENCODER_VARIANT_DEFAULT}', got {manifest.get('variant')!r}"
+        )
+    if manifest.get("commercial_clean") is not True:
+        raise ValueError("manifest.json must declare commercial_clean: true")
+    raw_encoder_name = manifest.get("encoder")
+    if raw_encoder_name is not None and raw_encoder_name != ENCODER_DEFAULT:
+        raise ValueError(
+            f"manifest.json must declare encoder '{ENCODER_DEFAULT}', got {raw_encoder_name!r}"
+        )
+
     models_map = manifest.get("models")
     if not isinstance(models_map, dict) or not models_map:
         raise ValueError("manifest.json missing non-empty models map")
+
+    enc_entry = models_map.get("encoder")
+    if not isinstance(enc_entry, dict) or enc_entry.get("file") != CLEAN_ENCODER_FILENAME:
+        raise ValueError(f"Clean manifest.json must declare encoder file {CLEAN_ENCODER_FILENAME}")
+    if enc_entry.get("commercial_clean") is not True:
+        raise ValueError("Clean manifest.json encoder entry must declare commercial_clean: true")
+    if enc_entry.get("encoder") is not None and enc_entry.get("encoder") != ENCODER_DEFAULT:
+        raise ValueError(
+            f"Clean manifest.json encoder entry must declare encoder '{ENCODER_DEFAULT}', got {enc_entry.get('encoder')!r}"
+        )
+
+    nap_entry = models_map.get("nap")
+    if not isinstance(nap_entry, dict) or nap_entry.get("file") != CLEAN_NAP_FILENAME:
+        raise ValueError(f"Clean manifest.json must declare nap file {CLEAN_NAP_FILENAME}")
+    if nap_entry.get("commercial_clean") is not True:
+        raise ValueError("Clean manifest.json nap entry must declare commercial_clean: true")
 
     for model_key, entry in models_map.items():
         if not isinstance(entry, dict):
@@ -999,22 +1033,6 @@ def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
                 f"expected {expected_sha}, got {actual_sha}"
             )
 
-    enc_entry = models_map.get("encoder") if isinstance(models_map.get("encoder"), dict) else None
-    is_clean = (
-        manifest.get("variant") == ENCODER_VARIANT_CLEAN
-        or manifest.get("commercial_clean") is True
-        or (enc_entry is not None and enc_entry.get("commercial_clean") is True)
-    )
-    if is_clean:
-        nap_entry = models_map.get("nap")
-        if manifest.get("commercial_clean") is not True:
-            raise ValueError("Clean manifest.json must declare commercial_clean: true")
-        if enc_entry is None or enc_entry.get("file") != CLEAN_ENCODER_FILENAME:
-            raise ValueError(f"Clean manifest.json must declare encoder file {CLEAN_ENCODER_FILENAME}")
-        if enc_entry.get("commercial_clean") is not True:
-            raise ValueError("Clean manifest.json encoder entry must declare commercial_clean: true")
-        if not isinstance(nap_entry, dict) or nap_entry.get("file") != CLEAN_NAP_FILENAME:
-            raise ValueError(f"Clean manifest.json must declare nap file {CLEAN_NAP_FILENAME}")
     return manifest
 
 
@@ -1030,85 +1048,40 @@ def _infer_encoder_variant(encoder_name: str, encoder_path: Path, explicit_varia
 
 def load_registry(models_dir: Path) -> ModelRegistry:
     threads = max(1, int(os.getenv("ORT_NUM_THREADS") or os.getenv("OMP_NUM_THREADS") or "2"))
-    manifest_path = models_dir / "manifest.json"
-    sha_sidecar_path = models_dir / "sha256.json"
+    manifest = verify_manifest_digests(models_dir)
+    models_map = manifest["models"]
 
-    if manifest_path.is_file():
-        manifest = verify_manifest_digests(models_dir)
-        models_map = manifest["models"]
-        vad_path = (
-            models_dir / models_map["vad"]["file"]
-            if "vad" in models_map
-            else (models_dir / "silero_vad.onnx")
-        )
-        if "encoder" in models_map:
-            encoder_path = models_dir / models_map["encoder"]["file"]
-        else:
-            clean_encoder_path = models_dir / CLEAN_ENCODER_FILENAME
-            encoder_path = clean_encoder_path if clean_encoder_path.is_file() else (models_dir / "redimnet2.onnx")
-        spoof_path = (
-            models_dir / models_map["spoof"]["file"]
-            if "spoof" in models_map
-            else (models_dir / "spectra-aasist3.onnx")
-        )
-        watermark_path = (
-            models_dir / models_map["watermark"]["file"]
-            if "watermark" in models_map
-            else (models_dir / "audioseal_detector.pth")
-        )
+    encoder_path = models_dir / models_map["encoder"]["file"]
+    nap_path = models_dir / models_map["nap"]["file"]
+    nap_matrix = load_nap_matrix(nap_path)
+    if nap_matrix is None:
+        raise RuntimeError(f"Failed to load verified NAP matrix: {nap_path.name}")
+    encoder = ReDimNet2Onnx(encoder_path, threads=threads)
 
-        enc_entry = models_map.get("encoder") if isinstance(models_map.get("encoder"), dict) else {}
-        raw_encoder_name = manifest.get("encoder") or enc_entry.get("encoder")
-        encoder_name = (
-            raw_encoder_name
-            if isinstance(raw_encoder_name, str) and raw_encoder_name
-            else (ENCODER_CLEAN if encoder_path.name == CLEAN_ENCODER_FILENAME else ENCODER_DEFAULT)
-        )
-        encoder_variant = _infer_encoder_variant(
-            encoder_name,
-            encoder_path,
-            manifest.get("variant") or enc_entry.get("variant"),
-        )
-        commercial_clean = bool(
-            manifest.get("commercial_clean") is True
-            and enc_entry.get("commercial_clean") is True
-            and encoder_path.name == CLEAN_ENCODER_FILENAME
-            and "nap" in models_map
-        )
-        if "nap" in models_map:
-            nap_path = models_dir / models_map["nap"]["file"]
-            nap_matrix = load_nap_matrix(nap_path)
-            if nap_matrix is None:
-                raise RuntimeError(f"Failed to load verified NAP matrix: {nap_path.name}")
-        else:
-            nap_matrix = None
-    else:
-        vad_path = models_dir / "silero_vad.onnx"
-        clean_encoder_path = models_dir / CLEAN_ENCODER_FILENAME
-        encoder_path = clean_encoder_path if clean_encoder_path.is_file() else (models_dir / "redimnet2.onnx")
-        spoof_path = models_dir / "spectra-aasist3.onnx"
-        watermark_path = models_dir / "audioseal_detector.pth"
-        if sha_sidecar_path.is_file():
-            sha_doc = _verify_clean_sha256_sidecar(models_dir, sha_sidecar_path)
-            commercial_clean = bool(
-                sha_doc.get("commercial_clean") is True
-                and clean_encoder_path.is_file()
-                and (models_dir / CLEAN_NAP_FILENAME).is_file()
-            )
-        else:
-            commercial_clean = False
-        encoder_name = ENCODER_CLEAN if encoder_path.name == CLEAN_ENCODER_FILENAME else ENCODER_DEFAULT
-        encoder_variant = _infer_encoder_variant(encoder_name, encoder_path)
-        nap_matrix = load_nap_matrix(models_dir=models_dir)
+    vad = (
+        SileroVadOnnx(models_dir / models_map["vad"]["file"])
+        if "vad" in models_map
+        else None
+    )
+    spoof = (
+        SpectraAasist3Onnx(models_dir / models_map["spoof"]["file"], threads=threads)
+        if "spoof" in models_map
+        else None
+    )
+    watermark = (
+        AudioSealDetectorRunner(models_dir / models_map["watermark"]["file"], threads=threads)
+        if "watermark" in models_map
+        else None
+    )
 
     return ModelRegistry(
-        vad=SileroVadOnnx(vad_path) if vad_path.is_file() else None,
-        encoder=ReDimNet2Onnx(encoder_path, threads=threads) if encoder_path.is_file() else None,
-        spoof=SpectraAasist3Onnx(spoof_path, threads=threads) if spoof_path.is_file() else None,
-        watermark=AudioSealDetectorRunner(watermark_path, threads=threads) if watermark_path.is_file() else None,
-        encoder_name=encoder_name,
-        encoder_variant=encoder_variant,
-        commercial_clean=commercial_clean,
+        vad=vad,
+        encoder=encoder,
+        spoof=spoof,
+        watermark=watermark,
+        encoder_name=ENCODER_DEFAULT,
+        encoder_variant=ENCODER_VARIANT_DEFAULT,
+        commercial_clean=True,
         dim=EMBED_DIM,
         nap_matrix=nap_matrix,
     )
