@@ -68,10 +68,17 @@ interface CachedChunk {
   etag: string;
 }
 
+interface Entry extends CachedChunk {
+  expiresAt: number;
+}
+
 const DEFAULT_CHUNK_BUCKET: R2Bucket = 'versions';
+const MAX_CHUNK_READ_CACHE_BYTES = 128 * 1024 * 1024;
+const MAX_CHUNK_READ_CACHE_ENTRIES = 256;
 const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024;
 const MAX_CHUNK_CACHE_ENTRIES = 256;
-const MAX_SINGLE_CACHED_CHUNK_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_CACHED_CHUNK_BYTES = 64 * 1024 * 1024;
+const CHUNK_READ_CACHE_TTL_MS = 10 * 60 * 1000;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const DEFAULT_PRESIGN_TTL_SEC = 300;
 const MAX_STAGING_PRESIGN_TTL_SEC = 300;
@@ -84,6 +91,10 @@ const ALLOWED_NON_AUDIO_CHUNK_TYPES = new Set([
   'audio/x-midi',
   'application/vnd.rawchunks.loro+octet-stream',
 ]);
+
+const chunkReadCache = new Map<string, Entry>();
+const chunkReadInFlight = new Map<string, Promise<CachedChunk | null>>();
+let chunkReadCacheBytes = 0;
 
 const chunkCache = new Map<string, CachedChunk>();
 let chunkCacheBytes = 0;
@@ -243,6 +254,15 @@ export function etagMatches(headerValue: string | undefined, etag: string): bool
   return false;
 }
 
+function isAsciiDigits(value: string): boolean {
+  if (value.length === 0) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
+  }
+  return true;
+}
+
 export function parseByteRange(
   rangeHeader: string | undefined,
   total: number,
@@ -250,20 +270,26 @@ export function parseByteRange(
   if (!rangeHeader || typeof rangeHeader !== 'string') return null;
   const trimmed = rangeHeader.trim();
   if (!trimmed) return null;
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
-  if (!match || (!match[1] && !match[2])) return 'unsatisfiable';
+  if (trimmed.length < 7 || trimmed.slice(0, 6).toLowerCase() !== 'bytes=') return 'unsatisfiable';
+  const spec = trimmed.slice(6);
+  const dashIdx = spec.indexOf('-');
+  if (dashIdx < 0 || dashIdx !== spec.lastIndexOf('-')) return 'unsatisfiable';
+  const startRaw = spec.slice(0, dashIdx);
+  const endRaw = spec.slice(dashIdx + 1);
+  if (!startRaw && !endRaw) return 'unsatisfiable';
+  if ((startRaw && !isAsciiDigits(startRaw)) || (endRaw && !isAsciiDigits(endRaw))) return 'unsatisfiable';
   if (!Number.isSafeInteger(total) || total <= 0) return 'unsatisfiable';
 
   let start: number;
   let end: number;
-  if (!match[1]) {
-    const suffix = Number(match[2]);
+  if (!startRaw) {
+    const suffix = Number(endRaw);
     if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
     start = Math.max(0, total - suffix);
     end = total - 1;
   } else {
-    start = Number(match[1]);
-    end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+    start = Number(startRaw);
+    end = endRaw ? Math.min(total - 1, Number(endRaw)) : total - 1;
   }
 
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= total || start > end) {
