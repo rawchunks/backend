@@ -1386,8 +1386,10 @@ def _run_orthogonal_gates(
         or registry.encoder is None
         or registry.spoof is None
         or registry.watermark is None
+        or registry.nap_matrix is None
+        or not registry.commercial_clean
     ):
-        raise RuntimeError("All 3 orthogonal verification models are required")
+        raise RuntimeError("All 3 orthogonal clean-room verification models and NAP matrix are required")
 
     audio: np.ndarray | None = None
     wm_audio: np.ndarray | None = None
