@@ -762,24 +762,8 @@ def _resolve_rhythm_metadata(
 
 def _resolve_beats_and_downbeats(rec: Mapping[str, Any]) -> tuple[list[float], list[float]]:
     """Return inline `(beats, downbeats)` when present, else lazily parse `midi_path` via bounded LRU cache."""
-    if rec.get("beats") is not None or rec.get("downbeats") is not None:
-        return (
-            [float(t) for t in (rec.get("beats") or ())],
-            [float(t) for t in (rec.get("downbeats") or ())],
-        )
-    midi_p = rec.get("midi_path")
-    if isinstance(midi_p, (str, Path)) and str(midi_p) and Path(midi_p).is_file():
-        retrain_dir = str(Path(__file__).resolve().parent)
-        if retrain_dir not in sys.path:
-            sys.path.insert(0, retrain_dir)
-        from stage import load_midi_annotations_cached
-
-        parsed, _ = load_midi_annotations_cached(midi_p)
-        return (
-            [float(t) for t in (parsed.get("beats") or ())],
-            [float(t) for t in (parsed.get("downbeats") or ())],
-        )
-    return [], []
+    beats, downbeats, _midi_dur, _max_ts = _resolve_rhythm_metadata(rec)
+    return beats, downbeats
 
 
 class RhythmCorpusDataset(Dataset):
@@ -804,35 +788,116 @@ class RhythmCorpusDataset(Dataset):
         return len(self.items)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        rec = self.items[idx]
-        audio_path = str(rec["audio_path"])
+        n_items = len(self.items)
+        max_attempts = 16 if self.augment else min(n_items, 16)
         target_sec = float(self.seq_frames) / float(BEAT_FPS)
         crop_dur_sec = (target_sec * 1.22 + 1.4) if self.augment else (target_sec + 0.25)
 
-        total_frames, info_sr, _ch = read_audio_info(audio_path)
-        crop_frames = max(1, int(math.ceil(crop_dur_sec * float(info_sr)))) if info_sr > 0 else 0
-        cropped = False
-        crop_start_sec = 0.0
-        if total_frames > 0 and crop_frames > 0 and total_frames > crop_frames:
-            start_frame = random.randint(0, total_frames - crop_frames) if self.augment else 0
-            wav, sr = read_audio_crop(audio_path, start_frame=start_frame, num_frames=crop_frames, always_2d=False)
-            crop_start_sec = float(start_frame) / float(sr)
-            cropped = True
-        else:
-            wav, sr = read_audio(audio_path, always_2d=False)
-            crop_frames = max(1, int(math.ceil(crop_dur_sec * float(sr))))
-            if wav.shape[0] > crop_frames:
-                start_frame = random.randint(0, int(wav.shape[0]) - crop_frames) if self.augment else 0
-                wav = wav[start_frame : start_frame + crop_frames]
-                crop_start_sec = float(start_frame) / float(sr)
+        wav: Optional[np.ndarray] = None
+        sr = BEAT_SAMPLE_RATE
+        beats: list[float] = []
+        downbeats: list[float] = []
+        cur_idx = int(idx) % n_items
+
+        for attempt in range(max(1, max_attempts)):
+            if attempt > 0:
+                if n_items <= 1:
+                    break
+                if self.augment:
+                    cur_idx = (cur_idx + random.randint(1, n_items - 1)) % n_items
+                else:
+                    cur_idx = (int(idx) + attempt) % n_items
+            rec = self.items[cur_idx]
+            audio_path = str(rec["audio_path"])
+            raw_beats, raw_downbeats, midi_dur, max_ts_num = _resolve_rhythm_metadata(rec)
+
+            total_frames, info_sr, _ch = read_audio_info(audio_path)
+            if total_frames > 0 and info_sr > 0:
+                header_dur = float(total_frames) / float(info_sr)
+                if (
+                    _sanitize_beat_annotations(
+                        raw_beats,
+                        raw_downbeats,
+                        active_audio_end=header_dur,
+                        midi_dur=midi_dur,
+                        max_time_sig_num=max_ts_num,
+                    )
+                    is None
+                ):
+                    continue
+
+            crop_frames = max(1, int(math.ceil(crop_dur_sec * float(info_sr)))) if info_sr > 0 else 0
+            cropped = False
+            crop_start_sec = 0.0
+            if total_frames > 0 and crop_frames > 0 and total_frames > crop_frames:
+                start_frame = random.randint(0, total_frames - crop_frames) if self.augment else 0
+                cand_wav, cand_sr = read_audio_crop(audio_path, start_frame=start_frame, num_frames=crop_frames, always_2d=False)
+                crop_start_sec = float(start_frame) / float(cand_sr)
                 cropped = True
-        if wav.ndim > 1:
-            wav = wav.mean(axis=1)
-        beats, downbeats = _resolve_beats_and_downbeats(rec)
-        if cropped:
-            crop_end_sec = crop_start_sec + float(wav.shape[0]) / float(sr)
-            beats = [float(t) - crop_start_sec for t in beats if crop_start_sec <= float(t) <= crop_end_sec]
-            downbeats = [float(t) - crop_start_sec for t in downbeats if crop_start_sec <= float(t) <= crop_end_sec]
+            else:
+                cand_wav, cand_sr = read_audio(audio_path, always_2d=False)
+                if total_frames <= 0 and cand_wav.shape[0] > 0 and cand_sr > 0:
+                    full_active_end = _active_audio_end_sec(cand_wav, cand_sr)
+                    if (
+                        _sanitize_beat_annotations(
+                            raw_beats,
+                            raw_downbeats,
+                            active_audio_end=full_active_end,
+                            midi_dur=midi_dur,
+                            max_time_sig_num=max_ts_num,
+                        )
+                        is None
+                    ):
+                        continue
+                crop_frames = max(1, int(math.ceil(crop_dur_sec * float(cand_sr))))
+                if cand_wav.shape[0] > crop_frames:
+                    start_frame = random.randint(0, int(cand_wav.shape[0]) - crop_frames) if self.augment else 0
+                    cand_wav = cand_wav[start_frame : start_frame + crop_frames]
+                    crop_start_sec = float(start_frame) / float(cand_sr)
+                    cropped = True
+            if cand_wav.ndim > 1:
+                cand_wav = cand_wav.mean(axis=1)
+
+            crop_active_end = _active_audio_end_sec(cand_wav, cand_sr)
+            if cropped:
+                if crop_active_end <= 0.15:
+                    continue
+                crop_cutoff = crop_active_end - 0.15
+                cand_beats = [
+                    float(t) - crop_start_sec
+                    for t in raw_beats
+                    if math.isfinite(float(t)) and crop_start_sec <= float(t) < crop_start_sec + crop_cutoff
+                ]
+                cand_downbeats = [
+                    float(t) - crop_start_sec
+                    for t in raw_downbeats
+                    if math.isfinite(float(t)) and crop_start_sec <= float(t) < crop_start_sec + crop_cutoff
+                ]
+                if not cand_beats:
+                    continue
+            else:
+                sanitized = _sanitize_beat_annotations(
+                    raw_beats,
+                    raw_downbeats,
+                    active_audio_end=crop_active_end,
+                    midi_dur=midi_dur,
+                    max_time_sig_num=max_ts_num,
+                )
+                if sanitized is None:
+                    continue
+                cand_beats, cand_downbeats = sanitized
+
+            wav = cand_wav
+            sr = cand_sr
+            beats = cand_beats
+            downbeats = cand_downbeats
+            break
+
+        if wav is None:
+            return (
+                torch.zeros((self.seq_frames, N_MELS), dtype=torch.float32),
+                torch.zeros((self.seq_frames, 2), dtype=torch.float32),
+            )
 
         if self.augment:
             if random.random() < 0.75:
