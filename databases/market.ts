@@ -358,17 +358,12 @@ export async function getMarketFolds(foldLimit = 50, windowMinutes = 60): Promis
   if (cached) return cached;
 
   const rawFetchLimit = Math.min(safeLimit * 3, 250);
+  const recentPoolLimit = Math.max(rawFetchLimit, 250);
   const windowCutoff = new Date(Date.now() - safeWindow * 60 * 1000).toISOString();
   const publicCond = modePublicCondition();
 
   const publishedOrder = sql`coalesce(${songs.published_at}, ${songs.created_at}) desc`;
-  const [newReleasesRaw, popularRaw, recentPool, statsRows] = await Promise.all([
-    songDb
-      .select()
-      .from(songs)
-      .where(publicCond)
-      .orderBy(publishedOrder)
-      .limit(rawFetchLimit),
+  const [popularRaw, recentPool, statsRows] = await Promise.all([
     songDb
       .select()
       .from(songs)
@@ -380,7 +375,7 @@ export async function getMarketFolds(foldLimit = 50, windowMinutes = 60): Promis
       .from(songs)
       .where(publicCond)
       .orderBy(publishedOrder)
-      .limit(250),
+      .limit(recentPoolLimit),
     songDb
       .select({
         total: sql<number>`count(*)::int`,
@@ -390,6 +385,7 @@ export async function getMarketFolds(foldLimit = 50, windowMinutes = 60): Promis
       .where(publicCond),
   ]);
 
+  const newReleasesRaw = recentPool.slice(0, rawFetchLimit);
   const newReleases = groupSongsByFamilyLimit(newReleasesRaw.map(toMarketSong), safeLimit);
   const popular = groupSongsByFamilyLimit(popularRaw.map(toMarketSong), safeLimit);
   const totalPublic = statsRows[0]?.total ?? recentPool.length;

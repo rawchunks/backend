@@ -139,11 +139,13 @@ export async function getAlbumIdsBySongIds(
     result.set(songId, list);
   }
 
-  await Promise.all(
+  void Promise.all(
     missingIds.map((songId) =>
       cacheSet(keyOf(songId), fetched.get(songId) ?? [], SONG_ALBUMS_L2_TTL, SONG_ALBUMS_L1_TTL_MS),
     ),
-  );
+  ).catch((err) => {
+    console.warn('[Albums] Failed to backfill song album membership cache:', err instanceof Error ? err.message : err);
+  });
   return result;
 }
 
