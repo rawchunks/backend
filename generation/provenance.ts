@@ -330,7 +330,7 @@ const AI_GENERATION_TASKS = new Set([
 ]);
 const HUMAN_LANE_KINDS = new Set(['midi', 'synth', 'drums', 'sampler', 'pattern']);
 const VOCAL_ROLE_NAMES = new Set(['vocals', 'vocal', 'lead', 'backing', 'backing_vocals', 'choir', 'voice']);
-const AI_POST_MODELS = new Set(['dereverb', 'debleed', 'hsvc-48k']);
+const AI_POST_MODELS = new Set(['dereverb', 'debleed', 'msst-dereverb', 'msst-debleed', 'hsvc-48k']);
 
 function isHumanSourceType(uri: string): boolean {
   return uri === DIGITAL_CAPTURE_URI || uri === DIGITAL_CREATION_URI;
@@ -356,7 +356,7 @@ function inferRole(name: string, kind?: string): DisclosureCategory {
 function isAiModel(model?: string | null): boolean {
   if (!model) return false;
   const lower = model.trim().toLowerCase();
-  return lower.startsWith('acestep') || lower.startsWith('hsvc') || lower.startsWith('demucs') || lower.startsWith('bs-roformer') || lower.startsWith('duality');
+  return lower.startsWith('acestep') || lower.startsWith('hsvc') || lower.startsWith('msst');
 }
 
 function isAiTake(take: { task?: string | null; model?: string | null }): boolean {

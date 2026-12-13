@@ -349,7 +349,7 @@ export class Client {
     if (!model) return this.baseUrl;
     if (model.endsWith('-turbo')) return this.turboUrl;
     if (model.endsWith('-sft')) return this.sftUrl;
-    if (model.endsWith('-base') || model === 'demucs-htdemucs') return this.baseModelUrl;
+    if (model.endsWith('-base') || model.startsWith('msst-')) return this.baseModelUrl;
     return this.baseUrl;
   }
 
