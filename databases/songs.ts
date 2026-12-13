@@ -786,6 +786,7 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
     await Promise.all([
       cacheDel(
         `songs:id:${id}`,
+        songInstrCacheKey(id),
         `snippet:card:${id}`,
         `lyrics:public:${id}`,
         `lyrics:editor:${id}`,
@@ -793,6 +794,7 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
         `takes:song:${id}`,
         `commits:song:${id}`,
         `dag:branches:${id}`,
+        ...peakPublicCacheKeys([existing?.url, existing?.snippet?.url]),
       ),
       invalidateAlbumCache({ songIds: [id] }),
       invalidateMarketSongCache(),
@@ -865,10 +867,12 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
   invalidateSongReadCache(songId);
   await cacheDel(
     `songs:id:${songId}`,
+    songInstrCacheKey(songId),
     `snippet:card:${songId}`,
     `stems:song:${songId}`,
     `takes:song:${songId}`,
     `lyrics:public:${songId}`,
     `lyrics:editor:${songId}`,
+    ...peakPublicCacheKeys([outputs[0]?.url, master?.url, ...versions.map((take) => take.url)]),
   );
 }
