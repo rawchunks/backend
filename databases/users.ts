@@ -565,12 +565,29 @@ export async function getWalletPair(rawAddress: string): Promise<WalletPair | nu
 
 export async function getWalletPairByAddressOrNickname(raw: string): Promise<WalletPair | null> {
   if (!raw || !raw.trim()) return null;
+  let parsedAddress: ReturnType<typeof parseAddress> | null = null;
   try {
-    return await getWalletPair(raw);
-  } catch {
-    const clean = safeDecodeUri(raw).trim().replace(/^@+/, '').trim().toLowerCase();
-    const slug = normalizeUrlSlug(raw);
-    if ((!clean && !slug) || clean.length > 50) return null;
+    parsedAddress = parseAddress(raw);
+  } catch (err) {
+    if (!(err instanceof Error && err.message === 'Invalid wallet address')) {
+      console.warn('[Users] Unexpected address parse failure in nickname lookup:', err);
+    }
+  }
+  if (parsedAddress) {
+    try {
+      return await getWalletPair(parsedAddress.value);
+    } catch (err) {
+      console.warn('[Users] Wallet pair lookup failed for address:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+  const clean = stripLeadingAt(safeDecodeUri(raw)).toLowerCase();
+  const slug = normalizeUrlSlug(raw);
+  if ((!clean && !slug) || clean.length > 50) return null;
+  const primaryKey = nickCacheKey(clean || slug);
+  const cached = await cacheGet<WalletPair | null>(primaryKey, NICK_L1_TTL_MS);
+  if (cached !== undefined) return cached;
+  return singleFlight(`sf:${primaryKey}`, async () => {
     try {
       const rows = await userSql`
         SELECT * FROM public.wallet_pairs
@@ -579,12 +596,26 @@ export async function getWalletPairByAddressOrNickname(raw: string): Promise<Wal
         LIMIT 1
       `;
       const pair = pairFromRow(rows?.[0]);
-      if (pair) await cachePair(pair);
+      if (pair) {
+        await cachePair(pair);
+        const canonicalKeys = new Set(nicknameCacheKeys(pair.nickname));
+        const extraKeys = [clean ? nickCacheKey(clean) : '', slug ? nickCacheKey(slug) : ''].filter(
+          (key) => key && !canonicalKeys.has(key),
+        );
+        if (extraKeys.length > 0) {
+          await Promise.all(
+            Array.from(new Set(extraKeys)).map((key) => cacheSet(key, pair, NICK_L2_TTL_SEC, NICK_L1_TTL_MS)),
+          );
+        }
+      } else {
+        await cacheSet(primaryKey, null, 30, 15_000);
+      }
       return pair;
-    } catch {
+    } catch (err) {
+      console.warn('[Users] Nickname lookup failed:', err instanceof Error ? err.message : err);
       return null;
     }
-  }
+  });
 }
 
 export async function resolveIdentityAddresses(rawAddress: string): Promise<string[]> {
