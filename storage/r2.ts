@@ -477,21 +477,7 @@ export async function uploadToR2(
   contentType = 'audio/wav',
   cacheControl?: string,
 ): Promise<string> {
-  const effectiveCacheControl = resolveR2CacheControl(bucket, key, cacheControl);
-  const destination = await putR2Object(bucket, key, data, contentType, effectiveCacheControl);
-  if (bucket === 'versions' || bucket === 'songs') {
-    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    if (/^audio\//i.test(contentType)) {
-      warmWavHeaderCache(destination, buf);
-      if (!process.env.VITEST) {
-        setImmediate(() => cacheWavPeaks(destination, buf));
-      }
-    }
-    if (!process.env.VITEST) {
-      cacheMediaEntry(destination, buf, contentType, 180_000);
-    }
-  }
-  return destination;
+  return uploadAndWarmR2(bucket, key, data, contentType, cacheControl, false);
 }
 
 export async function waitForInFlightAudio(url: string): Promise<void> {
@@ -655,10 +641,43 @@ function parseByteRange(raw: string): { start?: number; end?: number } | null {
   };
 }
 
-function setMediaCrossOriginHeaders(reply: FastifyReply): void {
+function hasHeaderValue(value: string | string[] | undefined): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.some((item) => typeof item === 'string' && item.trim().length > 0);
+  return false;
+}
+
+function isAuthenticatedMediaRequest(request: FastifyRequest): boolean {
+  return (
+    hasHeaderValue(request.headers['x-session-user-address']) ||
+    hasHeaderValue(request.headers.authorization) ||
+    hasHeaderValue(request.headers['x-session-token']) ||
+    hasHeaderValue(request.headers['x-wallet-auth-token']) ||
+    hasHeaderValue(request.headers.cookie)
+  );
+}
+
+function isImmutableMediaDestination(destination: string): boolean {
+  const parsed = parseR2Url(destination);
+  if (!parsed) return false;
+  return resolveR2CacheControl(parsed.bucket, parsed.key) === IMMUTABLE_CACHE_CONTROL;
+}
+
+function setMediaCrossOriginHeaders(request: FastifyRequest, reply: FastifyReply): void {
   reply.header('Cross-Origin-Resource-Policy', 'cross-origin');
   if (!reply.getHeader('access-control-allow-origin')) {
-    reply.header('Access-Control-Allow-Origin', '*');
+    const origin = typeof request.headers.origin === 'string' ? request.headers.origin.trim() : '';
+    if (
+      isAuthenticatedMediaRequest(request) &&
+      origin &&
+      (origin.startsWith('https://') || origin.startsWith('http://'))
+    ) {
+      reply.header('Access-Control-Allow-Origin', origin);
+      reply.header('Access-Control-Allow-Credentials', 'true');
+      reply.header('Vary', 'Origin');
+    } else {
+      reply.header('Access-Control-Allow-Origin', '*');
+    }
   }
 }
 
@@ -672,9 +691,12 @@ function serveBuffer(
   const { buffer, contentType } = media;
   const total = buffer.byteLength;
   const etag = media.etag ?? computeMediaEtag(destination, buffer);
-  setMediaCrossOriginHeaders(reply);
+  setMediaCrossOriginHeaders(request, reply);
   reply.header('Accept-Ranges', 'bytes');
-  reply.header('Cache-Control', 'no-store');
+  reply.header(
+    'Cache-Control',
+    isImmutableMediaDestination(destination) ? 'private, max-age=300' : 'no-store',
+  );
   reply.header('Content-Type', contentType || defaultContentType);
   reply.header('ETag', etag);
   const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : '';
