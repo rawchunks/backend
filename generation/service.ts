@@ -547,7 +547,7 @@ export class Service {
           error: sanitizeTaskError(initial.result.error, 'Generation failed. Please try again.'),
         };
       }
-      return initial.result;
+      return presentCompletedResult(initial.result);
     }
     const lockSongId = initial.songId;
     return withJobLock(`song:${lockSongId}`, async (assertLease) => {
@@ -562,7 +562,7 @@ export class Service {
             error: sanitizeTaskError(ctx.result.error, 'Generation failed. Please try again.'),
           };
         }
-        return ctx.result;
+        return presentCompletedResult(ctx.result);
       }
       const slotIds = ctx.songs?.length ? ctx.songs.map((slot) => slot.id) : [ctx.songId];
       const records = await Promise.all(slotIds.map((id) => getSongById(id)));
@@ -684,7 +684,7 @@ export class Service {
       const identity = createHash('sha256').update(`${ctx.songId}:${taskId}`).digest('hex');
       const persistGenerated = async (index: number): Promise<string> => {
         const key = `generated/${identity}/${index + 1}.wav`;
-        return persistAudioToR2('songs', key, urls[index]);
+        return r2.persistAudioToR2('songs', key, urls[index]);
       };
       const missingIndices = urls.map((_, index) => index).filter((index) => !audioUrls[index]);
       if (missingIndices.length === 1) {
@@ -843,24 +843,18 @@ export class Service {
       }
       onProgress?.(96);
 
-      const apiBaseUrl = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
-      const playableUrls = audioUrls.map((url, index) =>
-        apiBaseUrl && typeof isInFlightAudio === 'function' && isInFlightAudio(url)
-          ? `${apiBaseUrl}/api/generation/audio/${identity}/${index + 1}.wav`
-          : url,
-      );
-      const completedResult = {
+      const storedResult = {
         status: 'ready' as const,
         progress: 100,
-        primaryUrl: playableUrls[0] ?? audioUrls[0],
-        audioUrls: playableUrls,
+        primaryUrl: audioUrls[0],
+        audioUrls: [...audioUrls],
         songAId: finalizedTargets[0]?.id ?? ctx.songId,
         ...(finalizedTargets[1] ? { songBId: finalizedTargets[1].id } : {}),
         songs: finalizedTargets.map((item, idx) => ({
           id: item.id,
           variation: item.variation,
           title: item.title,
-          url: playableUrls[idx] ?? item.url,
+          url: item.url,
           duration: item.duration,
           meta: ctx.metas?.[idx],
         })),
@@ -868,7 +862,7 @@ export class Service {
         durations: ctx.durations,
         metas: ctx.metas,
       };
-      ctx.result = completedResult;
+      ctx.result = storedResult;
       try {
         await assertLease.save(taskId, ctx, { terminal: true });
       } catch (err) {
@@ -895,7 +889,7 @@ export class Service {
           });
           if (shouldSign || shouldIndexAllowlist) {
             enqueuePostFinalize(`post-finalize ${item.id}`, async () => {
-              const audio = await readAudio(item.url, 'audio/wav');
+              const audio = await r2.readAudio(item.url, 'audio/wav');
               let workingBuffer = audio.buffer;
               if (shouldSign) {
                 try {
@@ -910,12 +904,25 @@ export class Service {
                   });
                   workingBuffer = signed.buffer;
                   if (signed.signed) {
-                    await uploadToR2('songs', item.key, signed.buffer, audio.contentType);
+                    await r2.uploadToR2('songs', item.key, signed.buffer, audio.contentType);
                   }
                 } catch (err) {
                   console.warn(`[Provenance] Background C2PA signing failed for ${item.key}:`, err instanceof Error ? err.message : err);
                 }
               }
+              void extractPeaks(workingBuffer, 512)
+                .then(async (peaks) => {
+                  setInMemoryPeaks(item.url, peaks, 512);
+                  if (!process.env.VITEST || typeof (setCachedPeaks as { mock?: unknown }).mock === 'object') {
+                    await setCachedPeaks(item.url, peaks, 512);
+                  }
+                })
+                .catch((peaksErr) => {
+                  console.warn(
+                    `[Generation] Failed to pre-warm waveform peaks for ${item.id}:`,
+                    peaksErr instanceof Error ? peaksErr.message : peaksErr,
+                  );
+                });
               if (shouldIndexAllowlist) {
                 const { indexAllowlistAudio } = await import('../checks/samples.js');
                 await indexAllowlistAudio({
@@ -930,7 +937,7 @@ export class Service {
         }
       }
 
-      return completedResult;
+      return presentCompletedResult(storedResult);
     });
   }
 }
