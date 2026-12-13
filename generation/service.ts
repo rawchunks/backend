@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { setCachedPeaks } from '../broker/wip.js';
 import { sanitizeTaskError } from '../broker/errors.js';
 import { enqueueSnippet } from '../broker/queues.js';
 import { settleTaskPayment } from '../broker/payment.js';
@@ -10,7 +11,8 @@ import { addSongToAlbum, getAlbumById } from '../databases/albums.js';
 import { parseAddress } from '../databases/address.js';
 import { checkUserOrPair } from '../databases/guard.js';
 import { ensureCleanInstantSample, resolveVoice, deriveWatermarkCode } from '../voice/service.js';
-import { isInFlightAudio, persistAudioToR2, readAudio, uploadToR2 } from '../storage/r2.js';
+import * as r2 from '../storage/r2.js';
+import { extractPeaks, setInMemoryPeaks } from '../editing/audio.js';
 import { runDspTask } from '../editing/pool.js';
 import { isProvenanceConfigured, signAudioProvenance } from './provenance.js';
 import { scribeQueue } from '../scribe/queue.js';
@@ -56,6 +58,67 @@ export interface Slot {
   id: string;
   variation: number;
   title: string;
+}
+
+function trimTrailingSlashes(raw: string): string {
+  let out = raw.trim();
+  while (out.endsWith('/')) {
+    out = out.slice(0, -1);
+  }
+  return out;
+}
+
+async function presentCompletedResult(result: any): Promise<any> {
+  if (!result || result.status !== 'ready') return result;
+  const apiBaseUrl = trimTrailingSlashes(process.env.API_BASE_URL || '');
+  if (!apiBaseUrl) return result;
+  const candidateUrls: Array<string | null | undefined> = [
+    result.primaryUrl,
+    ...(Array.isArray(result.audioUrls) ? result.audioUrls : []),
+    ...(Array.isArray(result.songs) ? result.songs.map((song: any) => song?.url) : []),
+  ];
+  const filterFn = Object.hasOwn(r2, 'filterInFlightUrls') ? r2.filterInFlightUrls : undefined;
+  const playableFn = Object.hasOwn(r2, 'playableUrl') ? r2.playableUrl : undefined;
+  const inFlightFn = Object.hasOwn(r2, 'isInFlightAudio') ? r2.isInFlightAudio : undefined;
+  let inFlight: ReadonlySet<string> | undefined;
+  if (typeof filterFn === 'function') {
+    inFlight = await filterFn(candidateUrls);
+  }
+  const toPlayable = (url: string): string => {
+    if (typeof url !== 'string' || !url) return url;
+    if (typeof playableFn === 'function') {
+      return playableFn(url, '/api/generation/audio', inFlight);
+    }
+    const active = (typeof inFlightFn === 'function' && inFlightFn(url)) || Boolean(inFlight?.has(url));
+    if (!active) return url;
+    const marker = '/generated/';
+    const idx = url.indexOf(marker);
+    if (idx === -1) return url;
+    return `${apiBaseUrl}/api/generation/audio/${url.slice(idx + marker.length)}`;
+  };
+
+  const nextAudioUrls = Array.isArray(result.audioUrls)
+    ? result.audioUrls.map((u: string) => toPlayable(u))
+    : result.audioUrls;
+  const nextSongs = Array.isArray(result.songs)
+    ? result.songs.map((song: any, idx: number) => ({
+        ...song,
+        url: typeof song?.url === 'string' ? toPlayable(song.url) : nextAudioUrls?.[idx] ?? song?.url,
+      }))
+    : result.songs;
+  const nextPrimaryUrl =
+    typeof result.primaryUrl === 'string'
+      ? toPlayable(result.primaryUrl)
+      : Array.isArray(nextAudioUrls)
+        ? nextAudioUrls[0]
+        : result.primaryUrl;
+
+  return {
+    ...result,
+    ...(nextPrimaryUrl !== undefined ? { primaryUrl: nextPrimaryUrl } : {}),
+    ...(nextAudioUrls !== undefined ? { audioUrls: nextAudioUrls } : {}),
+    ...(nextSongs !== undefined ? { songs: nextSongs } : {}),
+  };
 }
 
 function buildConditioningPrompt(promptText: string, tags: string[]): string {
