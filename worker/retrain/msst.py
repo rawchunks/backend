@@ -57,6 +57,7 @@ from common import (
     publish_clean_artifact_bundle,
     read_audio,
     read_audio_crop,
+    read_audio_info,
     resample_audio,
     resolve_gcs_bucket,
     resolve_num_workers,
@@ -309,10 +310,14 @@ class BSRoFormerSeparator(nn.Module):
             )
             self.onset_logits_proj = nn.Conv1d(self.dim, self.n_stems, kernel_size=1)
             self.onset_velocity_proj = nn.Conv1d(self.dim, self.n_stems, kernel_size=1)
+            self.onset_stem_proj = nn.Conv1d(self.n_stems * 3, self.dim, kernel_size=3, padding=1)
+            nn.init.zeros_(self.onset_stem_proj.weight)
+            nn.init.zeros_(self.onset_stem_proj.bias)
         else:
             self.onset_conv = None
             self.onset_logits_proj = None
             self.onset_velocity_proj = None
+            self.onset_stem_proj = None
 
     def _encode_bands(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int, int]:
         b, c, t_len = wav.shape
@@ -344,7 +349,23 @@ class BSRoFormerSeparator(nn.Module):
         h = self.final_norm(h)
         return h, ri, f_bins, tf
 
-    def _reconstruct_stems(self, h: torch.Tensor, src_ri: torch.Tensor, t_len: int) -> torch.Tensor:
+    @staticmethod
+    def _extract_stem_onset_features(
+        out_r: torch.Tensor,
+        out_i: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        mag_f = torch.sqrt(out_r.detach().float().pow(2) + out_i.detach().float().pow(2) + 1e-8).mean(dim=2)
+        log_e = torch.log1p(mag_f.pow(2).mean(dim=2).sqrt() * 10.0)
+        log_spec = torch.log1p(mag_f * 10.0)
+        spec_flux = F.pad(F.relu(log_spec[..., 1:] - log_spec[..., :-1]).mean(dim=2), (1, 0))
+        e_jump = F.pad(F.relu(log_e[..., 1:] - log_e[..., :-1]), (1, 0))
+        return torch.cat([log_e, spec_flux, e_jump], dim=1).to(dtype=dtype)
+
+    def _reconstruct_stems_with_stft(
+        self, h: torch.Tensor, src_ri: torch.Tensor, t_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         b, tf = int(h.shape[0]), int(h.shape[1])
         mask_bands = [
             est(h[:, :, bi, :]).reshape(b, tf, self.n_stems, bw, 2, 2)
@@ -365,7 +386,11 @@ class BSRoFormerSeparator(nn.Module):
             window=win,
             length=t_len,
         )
-        return out_wav.reshape(b, self.n_stems, 2, t_len)
+        return out_wav.reshape(b, self.n_stems, 2, t_len), out_r, out_i
+
+    def _reconstruct_stems(self, h: torch.Tensor, src_ri: torch.Tensor, t_len: int) -> torch.Tensor:
+        out_wav, _, _ = self._reconstruct_stems_with_stft(h, src_ri, t_len)
+        return out_wav
 
     def forward_with_onsets(
         self,
@@ -373,10 +398,14 @@ class BSRoFormerSeparator(nn.Module):
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         t_len = int(wav.shape[-1])
         h, src_ri, _f_bins, _tf = self._encode_bands(wav)
-        stems = self._reconstruct_stems(h, src_ri, t_len)
+        stems, out_r, out_i = self._reconstruct_stems_with_stft(h, src_ri, t_len)
         if not self.enable_onset_head or self.onset_conv is None:
             return stems, None, None
         temporal = h.mean(dim=2).transpose(1, 2).contiguous()
+        if self.onset_stem_proj is not None:
+            temporal = temporal + self.onset_stem_proj(
+                self._extract_stem_onset_features(out_r, out_i, dtype=h.dtype)
+            )
         feat = self.onset_conv(temporal)
         onset_logits = self.onset_logits_proj(feat)
         velocity_pred = torch.sigmoid(self.onset_velocity_proj(feat))
@@ -392,6 +421,9 @@ class BSRoFormerSeparator(nn.Module):
         if return_onsets:
             return stems, onset_logits, velocity_pred
         return stems
+
+
+_extract_stem_onset_features = BSRoFormerSeparator._extract_stem_onset_features
 
 
 def extract_peak_frames_1d(
@@ -569,6 +601,8 @@ def compute_mimo_separator_loss(
     velocity_pred: Optional[torch.Tensor] = None,
     velocity_targets: Optional[torch.Tensor] = None,
     onset_weight: float = 0.25,
+    onset_pos_weight: float = 4.0,
+    onset_valid_mask: Optional[torch.Tensor] = None,
     stem_hf_cutoffs: Optional[torch.Tensor] = None,
     sample_rate: int = 48000,
 ) -> tuple[torch.Tensor, dict[str, float]]:
@@ -642,14 +676,38 @@ def compute_mimo_separator_loss(
     )
     onset_loss = torch.zeros((), device=pred.device, dtype=torch.float32)
     if onset_logits is not None and onset_targets is not None:
-        pos_w = torch.tensor(12.0, device=pred.device, dtype=torch.float32)
-        onset_loss = F.binary_cross_entropy_with_logits(
-            onset_logits.float(), onset_targets.float(), pos_weight=pos_w
-        )
-        if velocity_pred is not None and velocity_targets is not None:
-            active_mask = (onset_targets.float() >= 0.5).float()
-            vel_err = F.smooth_l1_loss(velocity_pred.float(), velocity_targets.float(), reduction="none") * active_mask
-            onset_loss = onset_loss + vel_err.sum() / active_mask.sum().clamp_min(1.0)
+        pos_w = torch.tensor(float(onset_pos_weight), device=pred.device, dtype=torch.float32)
+        if onset_valid_mask is not None:
+            sample_mask = onset_valid_mask.to(device=pred.device, dtype=torch.float32).view(b, 1, 1)
+            bce_elem = F.binary_cross_entropy_with_logits(
+                onset_logits.float(), onset_targets.float(), pos_weight=pos_w, reduction="none"
+            )
+            denom = sample_mask.expand_as(bce_elem).sum()
+            if float(denom.item()) > 0.0:
+                onset_loss = (bce_elem * sample_mask).sum() / denom
+                if velocity_pred is not None and velocity_targets is not None:
+                    active_mask = ((onset_targets.float() >= 0.5) & (sample_mask > 0.5)).float()
+                    vel_err = (
+                        F.smooth_l1_loss(velocity_pred.float(), velocity_targets.float(), reduction="none")
+                        * active_mask
+                    )
+                    onset_loss = onset_loss + vel_err.sum() / active_mask.sum().clamp_min(1.0)
+            else:
+                # Keep all onset-head params connected to autograd with exact zero grad so DDP never hangs.
+                onset_loss = onset_logits.float().sum() * 0.0 + (
+                    velocity_pred.float().sum() * 0.0 if velocity_pred is not None else 0.0
+                )
+        else:
+            onset_loss = F.binary_cross_entropy_with_logits(
+                onset_logits.float(), onset_targets.float(), pos_weight=pos_w
+            )
+            if velocity_pred is not None and velocity_targets is not None:
+                active_mask = (onset_targets.float() >= 0.5).float()
+                vel_err = (
+                    F.smooth_l1_loss(velocity_pred.float(), velocity_targets.float(), reduction="none")
+                    * active_mask
+                )
+                onset_loss = onset_loss + vel_err.sum() / active_mask.sum().clamp_min(1.0)
 
     total = (
         float(wav_weight) * l1_wav
@@ -672,13 +730,15 @@ def compute_mimo_separator_loss(
     }
 
 
-def _resolve_drum_onsets(rec: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
-    """Return inline `drum_onsets` when present, else lazily parse `midi_path` via bounded LRU cache."""
+def _resolve_drum_midi_metadata(
+    rec: Mapping[str, Any],
+) -> tuple[Sequence[Mapping[str, Any]], Optional[float]]:
+    """Return `(drum_onsets, midi_duration_sec)` from inline fields or bounded-LRU MIDI parse."""
     inline = rec.get("drum_onsets")
-    if isinstance(inline, (list, tuple)) and inline:
-        return inline
-    if "drum_onsets" in rec and inline is not None:
-        return inline
+    if (isinstance(inline, (list, tuple)) and inline) or ("drum_onsets" in rec and inline is not None):
+        raw_md = rec.get("midi_duration_sec")
+        midi_dur = float(raw_md) if raw_md is not None else None
+        return inline, midi_dur
     midi_p = rec.get("midi_path")
     if isinstance(midi_p, (str, Path)) and str(midi_p) and Path(midi_p).is_file():
         retrain_dir = str(Path(__file__).resolve().parent)
@@ -687,8 +747,16 @@ def _resolve_drum_onsets(rec: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
         from stage import load_midi_annotations_cached
 
         parsed, _ = load_midi_annotations_cached(midi_p)
-        return parsed.get("drum_onsets") or ()
-    return ()
+        raw_md = parsed.get("duration_sec")
+        midi_dur = float(raw_md) if raw_md is not None else None
+        return parsed.get("drum_onsets") or (), midi_dur
+    return (), None
+
+
+def _resolve_drum_onsets(rec: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
+    """Return inline `drum_onsets` when present, else lazily parse `midi_path` via bounded LRU cache."""
+    events, _midi_dur = _resolve_drum_midi_metadata(rec)
+    return events
 
 
 def build_drum_onset_targets_from_midi(
@@ -696,6 +764,8 @@ def build_drum_onset_targets_from_midi(
     n_stft_frames: int,
     *,
     crop_start_sec: float = 0.0,
+    chunk_sec: Optional[float] = None,
+    boundary_margin_sec: float = 0.05,
     hop_length: int = 512,
     sample_rate: int = 48000,
     n_pieces: int = 5,
@@ -705,16 +775,18 @@ def build_drum_onset_targets_from_midi(
     onsets = np.zeros((n_pieces, n_stft_frames), dtype=np.float32)
     velocities = np.zeros((n_pieces, n_stft_frames), dtype=np.float32)
     frame_sec = float(hop_length) / float(sample_rate)
-    crop_end_sec = crop_start_sec + n_stft_frames * frame_sec
+    start = float(crop_start_sec)
+    eff_dur = float(chunk_sec) if chunk_sec is not None else float(n_stft_frames) * frame_sec
+    crop_end_sec = start + max(0.0, eff_dur - max(0.0, float(boundary_margin_sec)))
     for ev in drum_events:
         t = float(ev.get("time_sec", -1.0))
-        if t < crop_start_sec or t >= crop_end_sec:
+        if not math.isfinite(t) or t < start or t >= crop_end_sec:
             continue
         piece = str(ev.get("piece") or "").strip().lower()
         ki = DRUM_PIECE_INDEX.get(piece)
         if ki is None or ki >= n_pieces:
             continue
-        f_exact = (t - crop_start_sec) / frame_sec
+        f_exact = (t - start) / frame_sec
         fi = int(round(f_exact))
         vel = max(0.05, min(1.0, float(ev.get("velocity", 96)) / 127.0))
         for df in (-1, 0, 1):
@@ -726,6 +798,136 @@ def build_drum_onset_targets_from_midi(
                 if df == 0:
                     velocities[ki, idx] = max(velocities[ki, idx], vel)
     return onsets, velocities
+
+
+def sanitize_drum_midi_targets(
+    drum_events: Sequence[Mapping[str, Any]],
+    target_stems: np.ndarray,
+    n_stft_frames: int,
+    *,
+    crop_start_sec: float = 0.0,
+    chunk_sec: Optional[float] = None,
+    hop_length: int = 512,
+    sample_rate: int = 48000,
+    sigma_frames: float = 0.45,
+    track_dur_sec: Optional[float] = None,
+    midi_duration_sec: Optional[float] = None,
+    boundary_margin_sec: float = 0.05,
+    silent_rms_thresh: float = 1e-4,
+    local_window_sec: float = 0.025,
+    min_audible_hits_for_drift: int = 4,
+    min_local_match_ratio: float = 0.75,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Sanitize SPDMX drum MIDI onsets against physical stem waveforms & track duration.
+
+    Enforces four physical invariants identically across train & eval:
+    1. Track-level MIDI/audio sync: rejects MIDI (`has_midi=False`) when
+       `|track_dur_sec - midi_duration_sec| > max(3.0, 0.05 * max(track_dur_sec, midi_duration_sec))`.
+    2. Crop boundary guard: admits only `crop_start_sec <= t < crop_start_sec + chunk_sec - 0.05`.
+    3. Silent/absent stem masking: strictly zeroes any piece with `piece_rms < 1e-4`.
+    4. Local waveform energy & positive audio-flux transient verification (±25 ms): drops phantom
+       hits failing `win_peak >= max(1e-3, 0.15 * piece_rms)` or
+       `win_flux >= max(1e-4, 0.25 * rms_flux_k)`, and rejects MIDI for the crop (`has_midi=False`)
+       if `>= 4` hits on audible pieces achieve `< 75%` local transient match (tempo drift/desync).
+    """
+    target_arr = np.asarray(target_stems, dtype=np.float32)
+    n_pieces = int(target_arr.shape[0])
+    n_samples = int(target_arr.shape[-1])
+    sr = int(sample_rate)
+    eff_chunk_sec = float(chunk_sec) if chunk_sec is not None else (float(n_samples) / float(sr))
+    zero_on = np.zeros((n_pieces, n_stft_frames), dtype=np.float32)
+    zero_vel = np.zeros((n_pieces, n_stft_frames), dtype=np.float32)
+
+    if not drum_events or n_samples <= 0 or sr <= 0:
+        return zero_on, zero_vel, False
+
+    if midi_duration_sec is not None and track_dur_sec is not None:
+        md = float(midi_duration_sec)
+        td = float(track_dur_sec)
+        if math.isfinite(md) and md > 0.0 and math.isfinite(td) and td > 0.0:
+            tol = max(3.0, 0.05 * max(td, md))
+            if abs(td - md) > tol:
+                return zero_on, zero_vel, False
+
+    start = float(crop_start_sec)
+    end_guard = start + max(0.0, eff_chunk_sec - max(0.0, float(boundary_margin_sec)))
+    piece_rms = np.array(
+        [float(np.sqrt(np.mean(target_arr[ki].astype(np.float64) ** 2))) for ki in range(n_pieces)],
+        dtype=np.float64,
+    )
+    half_win = max(1, int(round(float(local_window_sec) * float(sr))))
+    flux_hop = 256
+    flux_win = 512
+    flux_pad = flux_win // 2
+    flux_half_win = max(1, int(round(float(local_window_sec) * float(sr) / float(flux_hop))))
+    piece_flux: dict[int, np.ndarray] = {}
+    piece_rms_flux: dict[int, float] = {}
+    for ki in range(n_pieces):
+        if float(piece_rms[ki]) < float(silent_rms_thresh):
+            continue
+        mono_k = (
+            target_arr[ki].mean(axis=0).astype(np.float64)
+            if target_arr.ndim >= 3
+            else target_arr[ki].astype(np.float64)
+        )
+        padded_k = np.pad(mono_k, (flux_pad, flux_pad), mode="constant")
+        frames_k = np.lib.stride_tricks.sliding_window_view(padded_k, flux_win)[::flux_hop]
+        env_k = np.sqrt(np.mean(frames_k * frames_k, axis=1))
+        flux_k = np.maximum(0.0, np.diff(env_k, prepend=env_k[:1]))
+        piece_flux[ki] = flux_k
+        piece_rms_flux[ki] = float(np.sqrt(np.mean(flux_k * flux_k)))
+
+    verified_events: list[Mapping[str, Any]] = []
+    audible_total = 0
+    audible_matched = 0
+    for ev in drum_events:
+        t = float(ev.get("time_sec", -1.0))
+        if not math.isfinite(t) or t < start or t >= end_guard:
+            continue
+        piece = str(ev.get("piece") or "").strip().lower()
+        ki = DRUM_PIECE_INDEX.get(piece)
+        if ki is None or ki >= n_pieces:
+            continue
+        rms_k = float(piece_rms[ki])
+        if rms_k < float(silent_rms_thresh):
+            continue
+        audible_total += 1
+        t_rel = t - start
+        center = int(round(t_rel * float(sr)))
+        lo = max(0, center - half_win)
+        hi = min(n_samples, center + half_win + 1)
+        win_peak = float(np.max(np.abs(target_arr[ki, ..., lo:hi]))) if hi > lo else 0.0
+        flux_k = piece_flux[ki]
+        rms_flux_k = piece_rms_flux[ki]
+        f_center = int(round(t_rel * float(sr) / float(flux_hop)))
+        f_lo = max(0, f_center - flux_half_win)
+        f_hi = min(int(flux_k.shape[0]), f_center + flux_half_win + 1)
+        win_flux = float(np.max(flux_k[f_lo:f_hi])) if f_hi > f_lo else 0.0
+        if win_peak >= max(1e-3, 0.15 * rms_k) and win_flux >= max(1e-4, 0.25 * rms_flux_k):
+            audible_matched += 1
+            verified_events.append(ev)
+
+    if audible_total >= int(min_audible_hits_for_drift) and (
+        float(audible_matched) / float(audible_total) < float(min_local_match_ratio)
+    ):
+        return zero_on, zero_vel, False
+
+    on_arr, vel_arr = build_drum_onset_targets_from_midi(
+        verified_events,
+        n_stft_frames,
+        crop_start_sec=start,
+        chunk_sec=eff_chunk_sec,
+        boundary_margin_sec=boundary_margin_sec,
+        hop_length=hop_length,
+        sample_rate=sr,
+        n_pieces=n_pieces,
+        sigma_frames=sigma_frames,
+    )
+    for ki in range(n_pieces):
+        if float(piece_rms[ki]) < float(silent_rms_thresh):
+            on_arr[ki] = 0.0
+            vel_arr[ki] = 0.0
+    return on_arr, vel_arr, True
 
 
 def build_drum_onset_targets_from_stems(
