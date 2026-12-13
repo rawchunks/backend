@@ -573,6 +573,11 @@ async function migrateStudio(): Promise<void> {
   await songSql`CREATE INDEX IF NOT EXISTS voices_creator_created_idx ON voices (creator, created_at DESC);`;
   await songSql`CREATE INDEX IF NOT EXISTS stems_song_idx ON stems (song_id);`;
   await songSql`CREATE INDEX IF NOT EXISTS takes_song_stem_idx ON takes (song_id, stem_id);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_songs_url ON songs (url);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_stems_url ON stems (url);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_takes_url ON takes (url);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_songs_metadata_cid ON songs (metadata_cid) WHERE metadata_cid IS NOT NULL;`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_songs_public_published ON songs (COALESCE(published_at, created_at) DESC) WHERE public = true;`;
   await songSql`CREATE INDEX IF NOT EXISTS commits_song_created_idx ON commits (song_id, created_at DESC);`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS stems_song_id_id_unique ON stems (song_id, id);`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS commits_song_id_id_unique ON commits (song_id, id);`;
