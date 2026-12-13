@@ -916,12 +916,16 @@ export async function separateStems(
     ...(prefetchedStems ? { prefetchedStems } : {}),
   });
   if (cachedStems) {
+    const inFlight =
+      typeof r2.filterInFlightUrls === 'function'
+        ? await r2.filterInFlightUrls(cachedStems.map((s) => s?.url))
+        : undefined;
     return {
       status: 'ready',
       cached: true,
       songId: params.songId,
       task: 'extract',
-      stems: cachedStems,
+      stems: cachedStems.map((s) => presentItem(s, inFlight, params.songId)),
     };
   }
   const operationId = `sep-${randomUUID()}`;
@@ -929,19 +933,19 @@ export async function separateStems(
   await assertSeparatorModeReady({
     stemType: workerStemType,
     separatorMode: effectiveSeparatorMode,
-    separatorModel: workerModel ?? params.separatorModel,
+    separatorModel: workerModel,
   });
   const workerSrcAudio = canonicalUrl(srcAudio);
   const payload: {
     src_audio_path: string;
     stem_type: string;
-    model?: SeparatorModel;
+    model: SeparatorModel;
     mimo_passes?: number;
     audio_format?: string;
   } = {
     src_audio_path: workerSrcAudio,
     stem_type: workerStemType,
-    ...(workerModel ? { model: workerModel } : {}),
+    model: workerModel,
     ...(params.mimoPasses !== undefined ? { mimo_passes: params.mimoPasses } : {}),
     ...(params.audioFormat && params.audioFormat !== 'wav' ? { audio_format: params.audioFormat } : {}),
   };
