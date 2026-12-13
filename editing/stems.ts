@@ -67,15 +67,30 @@ export function notifyStemsUpdated(songId: string): void {
   }
 }
 
-export function presentAudio(url: string, inFlight?: ReadonlySet<string>): string {
-  return playableUrl(url, '/api/editing/audio', inFlight);
+export function presentAudio(
+  url: string,
+  inFlight?: ReadonlySet<string>,
+  songId?: string | null,
+): string {
+  const resolved = typeof playableUrl === 'function' ? playableUrl(url, '/api/editing/audio', inFlight) : url;
+  const trimmedSongId = typeof songId === 'string' ? songId.trim() : '';
+  if (resolved !== url && trimmedSongId) {
+    const separator = resolved.includes('?') ? '&' : '?';
+    return `${resolved}${separator}songId=${encodeURIComponent(trimmedSongId)}`;
+  }
+  return resolved;
 }
 
-export function presentItem<T extends { url?: string | null }>(item: T, inFlight?: ReadonlySet<string>): T {
+export function presentItem<T extends { url?: string | null; song_id?: string | null; peaks?: unknown }>(
+  item: T,
+  inFlight?: ReadonlySet<string>,
+  songId?: string | null,
+): T {
   if (!item?.url) return item;
-  const peaks = getInMemoryPeaks(item.url);
-  const url = presentAudio(item.url, inFlight);
-  if (url === item.url && !peaks) return item;
+  const peaks = item.peaks ?? getInMemoryPeaks(item.url);
+  const resolvedSongId = songId ?? (typeof item.song_id === 'string' ? item.song_id : undefined);
+  const url = presentAudio(item.url, inFlight, resolvedSongId);
+  if (url === item.url && (!peaks || peaks === item.peaks)) return item;
   return { ...item, url, ...(peaks ? { peaks } : {}) };
 }
 
