@@ -1152,6 +1152,66 @@ export function encodeMusicXml(
   ].join('\n');
 }
 
+/** Derive bar-aligned chords and global key/scale strictly from decoded MuScriptor MIDI notes. */
+export function detectKeyAndChordsFromNotes(
+  notes: TranscribedNote[],
+  durationSec: number,
+  bpm: number,
+  meter: number,
+  overrideKeyScale?: string,
+): { chords: ScoreChord[]; keyScale: string } {
+  const safeBpm = Math.max(30, Math.min(300, bpm || 120));
+  const safeMeter = Math.max(2, Math.min(7, meter || 4));
+  const barSec = (60 / safeBpm) * safeMeter;
+  const chords: ScoreChord[] = [];
+  const totalChroma = new Array<number>(12).fill(0);
+  const chordStepSec = Math.min(barSec, Math.max(0.5, durationSec));
+
+  for (let t = 0; t < durationSec - 0.05; t += chordStepSec) {
+    const end = Math.min(durationSec, t + chordStepSec);
+    const chroma = new Array<number>(12).fill(0);
+    for (const note of notes) {
+      const overlap = Math.min(end, note.endSec) - Math.max(t, note.startSec);
+      if (overlap <= 0) continue;
+      const pc = ((Math.round(note.midi) % 12) + 12) % 12;
+      const velWeight = Math.max(0.05, Math.min(1, note.velocity / 127));
+      const confWeight = Math.max(0.05, Math.min(1, note.confidence));
+      const weight = overlap * velWeight * confWeight;
+      chroma[pc] += weight;
+      totalChroma[pc] += weight;
+    }
+    const matched = matchChromaToChord(chroma);
+    if (!matched) continue;
+    const prev = chords[chords.length - 1];
+    if (prev && prev.chord === matched.chord && Math.abs(prev.endSec - t) <= 0.1) {
+      prev.endSec = round3(end);
+    } else {
+      chords.push({
+        chord: matched.chord,
+        root: matched.root,
+        quality: matched.quality,
+        startSec: round3(t),
+        endSec: round3(end),
+        confidence: matched.confidence,
+      });
+    }
+  }
+
+  if (totalChroma.every((v) => v === 0)) {
+    for (const note of notes) {
+      const dur = Math.max(0.01, note.durationSec || note.endSec - note.startSec);
+      const pc = ((Math.round(note.midi) % 12) + 12) % 12;
+      totalChroma[pc] += dur * Math.max(0.05, note.velocity / 127) * Math.max(0.05, note.confidence);
+    }
+  }
+
+  const keyMatch = matchChromaToChord(totalChroma);
+  const keyScale =
+    overrideKeyScale ||
+    (keyMatch ? `${keyMatch.root} ${keyMatch.quality === 'min' || keyMatch.quality === 'm7' ? 'minor' : 'major'}` : 'C major');
+  return { chords, keyScale };
+}
+
 function extractBarChordsAndKey(
   mono: Float32Array,
   effectiveRate: number,
