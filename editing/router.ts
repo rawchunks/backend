@@ -647,121 +647,28 @@ async function verifyEditingAudioAccess(
 
 async function assertEditingAudioAccess(
   request: FastifyRequest,
+  cache: Media,
   userAddress: string,
   targetUrl: string,
   explicitSongId?: string,
+  prefetchedSong?: Song,
 ): Promise<void> {
   const canonical = canonicalUrl(targetUrl);
   const parsedR2 = bucket.parseR2Url(canonical);
   if (!parsedR2) {
     throw Object.assign(new Error('Only managed audio storage URLs are permitted'), { statusCode: 403 });
   }
-
-  let isAdmin = false;
-  try {
-    const pair = await getWalletPair(userAddress);
-    isAdmin = Boolean(pair?.isAdmin);
-  } catch (err) {
-    request.log.warn({ err }, '[EditingRouter] Failed to resolve admin status for audio access check');
+  const normalizedUser = userAddress.toLowerCase();
+  const genericKey = `${normalizedUser}||${canonical}`;
+  const authzKey = explicitSongId ? `${normalizedUser}|${explicitSongId}|${canonical}` : genericKey;
+  if (readAuthzCache(cache, authzKey) || (explicitSongId ? readAuthzCache(cache, genericKey) : false)) {
+    return;
   }
-  if (isAdmin) return;
-
-  const isOwnedByUser = async (creator: string): Promise<boolean> => {
-    try {
-      await assertSameOwner(userAddress, creator);
-      return true;
-    } catch (err) {
-      if ((err as { statusCode?: number })?.statusCode !== 403) {
-        request.log.warn({ err }, '[EditingRouter] Owner check failed during audio access check');
-      }
-      return false;
-    }
-  };
-
-  const canAccessSong = async (song: { id: string; creator: string; public: boolean }): Promise<boolean> => {
-    if (song.public) return true;
-    if (await isOwnedByUser(song.creator)) return true;
-    const role = await getMemberRole(song.id, userAddress);
-    return Boolean(role);
-  };
-
+  await verifyEditingAudioAccess(request, userAddress, canonical, parsedR2, explicitSongId, prefetchedSong);
+  writeAuthzCache(cache, authzKey);
   if (explicitSongId) {
-    const { song } = await guard.readSong(request, explicitSongId, { allowRole: 'viewer' });
-    const [songStems, songTakes] = await Promise.all([
-      listStemsBySong(song.id),
-      listTakesBySong(song.id),
-    ]);
-    const knownUrls = new Set<string>(
-      [song.url, ...songStems.map((s) => s.url), ...songTakes.map((t) => t.url)]
-        .filter((u): u is string => typeof u === 'string' && u.length > 0)
-        .map(canonicalUrl),
-    );
-    if (knownUrls.has(canonical)) return;
-    const keyParts = parsedR2.key.split('/');
-    if (
-      parsedR2.bucket === 'versions' &&
-      (keyParts[0] === 'sources' || keyParts[0] === 'samples' || keyParts[0] === 'exports') &&
-      keyParts[1] === song.id
-    ) {
-      return;
-    }
+    writeAuthzCache(cache, genericKey);
   }
-
-  if (parsedR2.bucket === 'songs') {
-    const matchedSongs = await songDb
-      .select({ id: songs.id, creator: songs.creator, public: songs.public })
-      .from(songs)
-      .where(or(eq(songs.url, canonical), eq(songs.image, canonical), eq(songs.video, canonical)))
-      .limit(5);
-    for (const song of matchedSongs) {
-      if (await canAccessSong(song)) return;
-    }
-    throw Object.assign(new Error('You do not have access to this audio resource'), { statusCode: 403 });
-  }
-
-  const parts = parsedR2.key.split('/');
-  if (
-    parsedR2.bucket === 'versions' &&
-    (parts[0] === 'sources' || parts[0] === 'samples' || parts[0] === 'exports' || parts[0] === 'snippets') &&
-    parts.length >= 3
-  ) {
-    const song = await getSongById(parts[1]);
-    if (song && (await canAccessSong(song))) return;
-    throw Object.assign(new Error('You do not have access to this audio resource'), { statusCode: 403 });
-  }
-
-  const [stemSongs, takeSongs, matchedBlobs] = await Promise.all([
-    songDb
-      .select({ id: songs.id, creator: songs.creator, public: songs.public })
-      .from(stems)
-      .innerJoin(songs, eq(songs.id, stems.song_id))
-      .where(or(eq(stems.url, canonical), eq(stems.waveform_peaks_url, canonical)))
-      .limit(5),
-    songDb
-      .select({ id: songs.id, creator: songs.creator, public: songs.public })
-      .from(takes)
-      .innerJoin(songs, eq(songs.id, takes.song_id))
-      .where(or(eq(takes.url, canonical), eq(takes.waveform_url, canonical)))
-      .limit(5),
-    songDb
-      .select({ song_id: blobs.song_id, created_by: blobs.created_by })
-      .from(blobs)
-      .where(and(eq(blobs.r2_bucket, parsedR2.bucket), eq(blobs.r2_key, parsedR2.key)))
-      .limit(5),
-  ]);
-
-  for (const song of [...stemSongs, ...takeSongs]) {
-    if (await canAccessSong(song)) return;
-  }
-  for (const blob of matchedBlobs) {
-    if (blob.created_by && (await isOwnedByUser(blob.created_by))) return;
-    if (blob.song_id) {
-      const song = await getSongById(blob.song_id);
-      if (song && (await canAccessSong(song))) return;
-    }
-  }
-
-  throw Object.assign(new Error('You do not have access to this audio resource'), { statusCode: 403 });
 }
 
 const branchQuerySchema = z.object({
