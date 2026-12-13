@@ -44,6 +44,7 @@ import {
   OWNER_VARY_HEADER,
   PUBLIC_CACHE_CONTROL,
   address,
+  extractVerifiedSessionAddresses,
   failure,
   isAuthenticatedOwner,
   isPrivateWorkspacePlaybackContext,
@@ -96,8 +97,9 @@ const songPatch = z
   .refine((data) => Object.keys(data).length > 0, 'At least one song field is required');
 
 const EDITING_PREFIXES = ['stems/', 'sections/', 'edits/', 'sources/'] as const;
+const IN_FLIGHT_WINDOW_MS = 10 * 60 * 1000;
 
-function resolveInFlightRoutePrefix(url: string): '/api/generation/audio' | '/api/editing/audio' | null {
+export function resolveInFlightRoutePrefix(url: string): '/api/generation/audio' | '/api/editing/audio' | null {
   const parsed = parseR2Url(url);
   if (!parsed) return null;
   if (parsed.bucket === 'songs' && parsed.key.startsWith('generated/')) {
@@ -107,14 +109,50 @@ function resolveInFlightRoutePrefix(url: string): '/api/generation/audio' | '/ap
     }
     return null;
   }
+  const lower = parsed.key.toLowerCase();
   if (
     parsed.bucket === 'versions' &&
     EDITING_PREFIXES.some((prefix) => parsed.key.startsWith(prefix)) &&
-    parsed.key.toLowerCase().endsWith('.wav')
+    (lower.endsWith('.wav') || lower.endsWith('.flac'))
   ) {
     return '/api/editing/audio';
   }
   return null;
+}
+
+function parseTimestampMs(value: unknown): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  if (typeof value === 'string' || typeof value === 'number') {
+    const ms = new Date(value).getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return null;
+}
+
+function shouldCheckInFlightProject(
+  song: { created_at?: unknown; published_at?: unknown } | null | undefined,
+  stems: ReadonlyArray<{ created_at?: unknown }>,
+  takes: ReadonlyArray<{ created_at?: unknown }>,
+  isPrivateRead: boolean,
+): boolean {
+  if (isPrivateRead) return true;
+  const now = Date.now();
+  const songCreatedMs = parseTimestampMs(song?.created_at);
+  if (songCreatedMs === null || now - songCreatedMs <= IN_FLIGHT_WINDOW_MS) return true;
+  const publishedMs = parseTimestampMs(song?.published_at);
+  if (publishedMs !== null && now - publishedMs <= IN_FLIGHT_WINDOW_MS) return true;
+  for (const stem of stems) {
+    const ms = parseTimestampMs(stem?.created_at);
+    if (ms === null || now - ms <= IN_FLIGHT_WINDOW_MS) return true;
+  }
+  for (const take of takes) {
+    const ms = parseTimestampMs(take?.created_at);
+    if (ms === null || now - ms <= IN_FLIGHT_WINDOW_MS) return true;
+  }
+  return false;
 }
 
 async function resolveInFlightProjectUrls(urls: Iterable<string | null | undefined>): Promise<Set<string>> {
