@@ -155,6 +155,9 @@ async function cachePair(pair: WalletPair): Promise<void> {
   if (pair.svmAddress) {
     writes.push(cacheSet(pairCacheKey(pair.svmAddress), pair, PAIR_L2_TTL_SEC, PAIR_L1_TTL_MS));
   }
+  for (const key of nicknameCacheKeys(pair.nickname)) {
+    writes.push(cacheSet(key, pair, NICK_L2_TTL_SEC, NICK_L1_TTL_MS));
+  }
   if (writes.length > 0) {
     await Promise.all(writes);
   }
@@ -395,6 +398,7 @@ export async function updateProfile(input: Patch): Promise<WalletPair> {
         `;
     const pair = pairFromRow(rows[0]);
     if (!pair) throw new RequestError('Failed to update profile');
+    await invalidateNicknameCaches(existing.nickname, nickname, pair.nickname);
     await cachePair(pair);
     return pair;
   }
@@ -426,6 +430,7 @@ export async function updateProfile(input: Patch): Promise<WalletPair> {
       `;
   const pair = pairFromRow(rows[0]);
   if (!pair) throw new RequestError('Failed to create profile');
+  await invalidateNicknameCaches(nickname, pair.nickname);
   await cachePair(pair);
   await seedStarterSongForNewUser(pair.evmAddress || pair.svmAddress);
   return pair;
@@ -452,11 +457,22 @@ export async function putWalletPair(
   }
 
   const allowRebind = Boolean(options?.allowRebind);
+  const cachedPrev =
+    (evm ? l1Get<WalletPair | null>(pairCacheKey(evm.value)) : undefined) ??
+    (svm ? l1Get<WalletPair | null>(pairCacheKey(svm.value)) : undefined) ??
+    null;
   let oldSvmForCacheEvict: string | null = null;
+  let oldNicknameForCacheEvict: string | null = cachedPrev?.nickname ?? null;
   if (allowRebind && evm && svm) {
-    const prev = await getWalletPair(evm.value).catch(() => null);
+    const prev = await getWalletPair(evm.value).catch((err) => {
+      console.warn('[Users] Failed to read prior wallet pair before rebind:', err instanceof Error ? err.message : err);
+      return null;
+    });
     if (prev?.svmAddress && prev.svmAddress !== svm.value) {
       oldSvmForCacheEvict = prev.svmAddress;
+    }
+    if (prev?.nickname) {
+      oldNicknameForCacheEvict = prev.nickname;
     }
   }
 
@@ -519,6 +535,7 @@ export async function putWalletPair(
   if (oldSvmForCacheEvict) {
     await cacheDel(pairCacheKey(oldSvmForCacheEvict));
   }
+  await invalidateNicknameCaches(oldNicknameForCacheEvict, input.nickname, pair.nickname);
   await cachePair(pair);
   if (!pair.consentedAt) {
     await seedStarterSongForNewUser(pair.evmAddress || pair.svmAddress);
