@@ -2040,7 +2040,7 @@ def _build_avcc_box(sps: bytes, pps: bytes) -> bytes:
     body.append(1)  # numOfPictureParameterSets=1
     body.extend(struct.pack(">H", len(pps)))
     body.extend(pps)
-    if sps[1] in (100, 110, 122, 144):
+    if sps[1] in (100, 110, 122, 244):
         body.extend(bytes([0xFD, 0xF8, 0xF8, 0x00]))
     return _box(b"avcC", bytes(body))
 
@@ -2064,7 +2064,7 @@ def _build_mp4a_mp3_stsd_entry(
     )
     dcd = _esds_descriptor(0x04, dcd_body)
     slc = _esds_descriptor(0x06, b"\x02")
-    esd = _esds_descriptor(0x03, struct.pack(">HB", 0, 0) + dcd + slc)
+    esd = _esds_descriptor(0x03, struct.pack(">HB", 2, 0) + dcd + slc)
     esds = _full_box(b"esds", 0, 0, esd)
 
     entry = (
@@ -2076,17 +2076,6 @@ def _build_mp4a_mp3_stsd_entry(
         + esds
     )
     return _box(b"mp4a", entry)
-
-
-def _build_pcm_stsd_entry(*, channels: int, sample_rate: int) -> bytes:
-    entry = (
-        b"\x00" * 6
-        + struct.pack(">H", 1)
-        + b"\x00" * 8
-        + struct.pack(">HHHH", channels, 16, 0, 0)
-        + struct.pack(">I", (sample_rate & 0xFFFF) << 16)
-    )
-    return _box(b"sowt", entry)
 
 
 def _encode_stts(durations: list[int]) -> bytes:
@@ -2492,43 +2481,9 @@ class Mp4Writer:
                 durations=[spf] * len(frames),
             )
 
-        # Pure-WAV/PCM fallback when audio-only WAV/waveform is passed without `dsp`
         if pcm_cf is not None and pcm_sr > 0:
-            if _has_real_numpy() and not isinstance(pcm_cf, list):
-                arr = np.asarray(pcm_cf, dtype=np.float32)
-                if arr.ndim == 1:
-                    arr = arr[None, :]
-                ch = min(2, int(arr.shape[0]))
-                arr = arr[:ch]
-                if video_duration_sec > 0.0:
-                    arr = arr[:, : max(1, int(round(video_duration_sec * pcm_sr)))]
-                i16 = np.clip(np.rint(arr.T * 32767.0), -32768.0, 32767.0).astype("<i2")
-                n_s = int(i16.shape[0])
-                raw_pcm = np.ascontiguousarray(i16).tobytes()
-            else:
-                ch_lists = pcm_cf[:2]
-                ch = len(ch_lists)
-                n_s = len(ch_lists[0]) if ch else 0
-                if video_duration_sec > 0.0:
-                    n_s = min(n_s, max(1, int(round(video_duration_sec * pcm_sr))))
-                vals: list[int] = []
-                for i in range(n_s):
-                    for c in range(ch):
-                        vals.append(max(-32768, min(32767, int(round(max(-1.0, min(1.0, float(ch_lists[c][i]))) * 32767.0)))))
-                raw_pcm = struct.pack(f"<{len(vals)}h", *vals)
-            frame_sz = 1024
-            bpf = ch * 2
-            chunks: list[bytes] = []
-            durs: list[int] = []
-            for off in range(0, n_s, frame_sz):
-                cnt = min(frame_sz, n_s - off)
-                chunks.append(raw_pcm[off * bpf : (off + cnt) * bpf])
-                durs.append(cnt)
-            return _PreparedAudioTrack(
-                timescale=pcm_sr,
-                raw_stsd_entry=_build_pcm_stsd_entry(channels=ch, sample_rate=pcm_sr),
-                samples=chunks,
-                durations=durs,
+            raise RuntimeError(
+                "MP3 audio encoder (dsp.encode_mp3) is required to mux PCM audio into an ISO-BMFF MP4 container"
             )
 
         return None
