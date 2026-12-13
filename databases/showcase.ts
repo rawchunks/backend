@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { getNetworkMode } from '../broker/chains.js';
 import { getR2Url, parseR2Url } from '../storage/bucket.js';
+import { parseByteRange } from '../storage/chunks.js';
 import { readAudio, uploadToR2 } from '../storage/r2.js';
 import { encodeWave, sliceWave } from '../editing/audio.js';
 import { SEPARATED_STEMS } from '../options/catalog.js';
@@ -307,9 +308,27 @@ export const showcaseRouter: FastifyPluginAsync = async (app) => {
       return wav;
     });
 
+    const total = sliced.byteLength;
     reply.header('Content-Type', 'audio/wav');
-    reply.header('Content-Length', String(sliced.byteLength));
+    reply.header('Accept-Ranges', 'bytes');
     reply.header('Cache-Control', 'public, max-age=86400, immutable');
+
+    const rangeHeader = typeof request.headers.range === 'string' ? request.headers.range : undefined;
+    if (rangeHeader) {
+      const parsedRange = parseByteRange(rangeHeader, total);
+      if (parsedRange === 'unsatisfiable') {
+        reply.header('Content-Range', `bytes */${total}`);
+        return reply.status(416).send();
+      }
+      if (parsedRange) {
+        const part = sliced.subarray(parsedRange.start, parsedRange.end + 1);
+        reply.header('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${total}`);
+        reply.header('Content-Length', String(part.byteLength));
+        return reply.status(206).send(part);
+      }
+    }
+
+    reply.header('Content-Length', String(total));
     return reply.send(sliced);
   });
 };
