@@ -1,4 +1,6 @@
-import { decodeToWave } from './codec.js';
+import { isMainThread } from 'node:worker_threads';
+import { decodeToWave, extractAudioPeaks } from './codec.js';
+import { resolveCompiledWorkerPath } from './pool.js';
 
 export interface Wave {
   format: number;
@@ -744,6 +746,9 @@ export async function extractPeaks(
   data: Buffer,
   numBins = 512,
 ): Promise<{ mins: number[]; maxs: number[]; duration: number }> {
+  if (isMainThread && !process.env.VITEST && resolveCompiledWorkerPath()) {
+    return extractAudioPeaks(data, numBins);
+  }
   const wav = await decodeWave(data);
   return extractWavBipolarPeaks(wav, numBins);
 }

@@ -266,13 +266,12 @@ async function finalizeSeparation(
           peaks = computedPeaks;
           flacBuffer = encodedFlac;
         }
-        const destUrl = await stageToR2('versions', `stems/${id}-${index}.flac`, flacBuffer, 'audio/flac');
-        setInMemoryPeaks(destUrl, peaks);
+        const destUrl = await stageToR2('versions', `stems/${id}-${index}.flac`, flacBuffer, 'audio/flac', {
+          workerSource: rawUrl,
+        });
+        setInMemoryPeaks(destUrl, peaks, 512);
         if (!process.env.VITEST) {
-          void Promise.all([
-            setCachedPeaks(`${destUrl}|512`, peaks),
-            setCachedPeaks(destUrl, peaks),
-          ]).catch((peaksErr) => {
+          void setCachedPeaks(destUrl, peaks, 512).catch((peaksErr) => {
             console.warn('[Finalize] Failed to cache stem peaks in Valkey:', destUrl, peaksErr instanceof Error ? peaksErr.message : peaksErr);
           });
         }
@@ -422,7 +421,12 @@ async function finalizeSeparation(
   ctx.result = { status: 'ready', progress: 100, stems: ctx.extracted, ...sepMetaExtras };
   await saveWithLease(assertLease, taskId, ctx, { terminal: true });
   notifyStemsUpdated(ctx.params.songId);
-  return { status: 'ready', progress: 100, stems: ctx.extracted.map((s: any) => presentItem(s)), ...sepMetaExtras };
+  return {
+    status: 'ready',
+    progress: 100,
+    stems: ctx.extracted.map((s: any) => presentItem(s, undefined, ctx.params.songId)),
+    ...sepMetaExtras,
+  };
 }
 
 export async function finalizeEditResult(params: {
@@ -445,7 +449,10 @@ export async function finalizeEditResult(params: {
   if (initial.result && !initial.result.take) {
     if (Array.isArray(initial.result.stems)) {
       const inFlight = await filterInFlightUrls(initial.result.stems.map((s: any) => s?.url));
-      return { ...initial.result, stems: initial.result.stems.map((s: any) => presentItem(s, inFlight)) };
+      return {
+        ...initial.result,
+        stems: initial.result.stems.map((s: any) => presentItem(s, inFlight, params.songId)),
+      };
     }
     if (initial.result.status === 'error' && typeof initial.result.error === 'string') {
       return {
@@ -478,8 +485,11 @@ export async function finalizeEditResult(params: {
         const take = await takesDb.getTakeById(ctx.result.take.id);
         const committed = !take && (await commitsDb.listCommitsBySong(params.songId)).some((commit) => (commit.timeline_snapshot as any)?.provenance?.candidates?.includes(ctx.result!.take.id));
         const inFlight = await filterInFlightUrls([take?.url, ctx.result.audioUrl]);
-        const presentedTake = take ? presentItem(take, inFlight) : null;
-        const presentedUrl = typeof ctx.result.audioUrl === 'string' ? presentAudio(ctx.result.audioUrl, inFlight) : ctx.result.audioUrl;
+        const presentedTake = take ? presentItem(take, inFlight, params.songId) : null;
+        const presentedUrl =
+          typeof ctx.result.audioUrl === 'string'
+            ? presentAudio(ctx.result.audioUrl, inFlight, params.songId)
+            : ctx.result.audioUrl;
         return {
           ...ctx.result,
           take: presentedTake,
@@ -489,7 +499,10 @@ export async function finalizeEditResult(params: {
       }
       if (Array.isArray(ctx.result.stems)) {
         const inFlight = await filterInFlightUrls(ctx.result.stems.map((s: any) => s?.url));
-        return { ...ctx.result, stems: ctx.result.stems.map((s: any) => presentItem(s, inFlight)) };
+        return {
+          ...ctx.result,
+          stems: ctx.result.stems.map((s: any) => presentItem(s, inFlight, params.songId)),
+        };
       }
       if (ctx.result.status === 'error' && typeof ctx.result.error === 'string') {
         return {
@@ -856,12 +869,14 @@ export async function finalizeEditResult(params: {
       ...(ctx.vocalUrl ? { vocalUrl: ctx.vocalUrl, masterUrl: ctx.audioUrl } : {}),
     };
     await saveWithLease(assertLease, params.taskId, ctx, { terminal: true });
-    const liveUrls = allAudioUrls.map((u) => presentAudio(u));
-    const liveVocalUrl = ctx.vocalUrl ? presentAudio(ctx.vocalUrl) : undefined;
+    const liveUrls = allAudioUrls.map((u) => presentAudio(u, undefined, params.songId));
+    const liveVocalUrl = ctx.vocalUrl ? presentAudio(ctx.vocalUrl, undefined, params.songId) : undefined;
     return {
       ...ctx.result,
-      take: presentItem(ctx.take),
-      ...(ctx.takes && ctx.takes.length > 1 ? { takes: ctx.takes.map((t: any) => presentItem(t)) } : {}),
+      take: presentItem(ctx.take, undefined, params.songId),
+      ...(ctx.takes && ctx.takes.length > 1
+        ? { takes: ctx.takes.map((t: any) => presentItem(t, undefined, params.songId)) }
+        : {}),
       audioUrl: liveUrls[0],
       audioUrls: liveUrls,
       ...(liveVocalUrl ? { vocalUrl: liveVocalUrl, masterUrl: liveUrls[0] } : {}),

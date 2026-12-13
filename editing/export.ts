@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { sanitizeClientError } from '../broker/errors.js';
+import { setCachedPeaks } from '../broker/wip.js';
 import { startSampleScan } from '../checks/samples.js';
 import { readSong, readUser } from '../databases/guard.js';
 import { listLanes } from '../databases/dag.js';
@@ -37,7 +38,7 @@ import {
 } from '../export/iamf.js';
 import { deriveWatermarkCode } from '../voice/service.js';
 import { readAudio, uploadToR2 } from '../storage/r2.js';
-import { decodeWave } from './audio.js';
+import { decodeWave, extractPeaks, setInMemoryPeaks } from './audio.js';
 import { buildC2paActions } from './c2pa.js';
 import { assertSongAudioAllowed } from './dispatch.js';
 import { canonicalUrl } from './lineage.js';
@@ -556,6 +557,19 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
 
     const hash = finalSha256.slice(0, 32);
     const url = await uploadToR2('versions', `exports/${song.id}/${hash}.wav`, finalBuffer, 'audio/wav');
+    void extractPeaks(finalBuffer, 512)
+      .then(async (peaks) => {
+        setInMemoryPeaks(url, peaks, 512);
+        if (!process.env.VITEST || typeof (setCachedPeaks as { mock?: unknown }).mock === 'object') {
+          await setCachedPeaks(url, peaks, 512);
+        }
+      })
+      .catch((peaksErr) => {
+        request.log.warn(
+          { err: peaksErr, songId: song.id, url },
+          '[ExportEditingRoutes] Failed to pre-warm export waveform peaks',
+        );
+      });
 
     const response: AdmExportResponse = {
       url,
