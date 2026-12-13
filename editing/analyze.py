@@ -1011,83 +1011,6 @@ def _extract_features(
     }
 
 
-def _extract_spectral_beats(
-    y: np.ndarray,
-    sr: int,
-    hint_bpm: float | None,
-    meter: int = 4,
-    *,
-    beat_session: Any | None = None,
-) -> dict:
-    S = np.abs(librosa.stft(y, n_fft=_N_FFT, hop_length=_HOP_LENGTH)).astype(np.float32)
-    S_pow = S ** 2
-    M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
-    n_frames = int(S.shape[1])
-
-    onset_env = librosa.onset.onset_strength(S=M_db, sr=sr, hop_length=_HOP_LENGTH)
-    p98_onset = float(np.percentile(onset_env, 98)) if len(onset_env) > 0 else 1.0
-    if p98_onset <= 1e-6:
-        p98_onset = 1.0
-    onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
-
-    resolved_meter = max(2, min(7, int(meter or 4)))
-    downbeat_times: np.ndarray | None = None
-    is_downbeat: np.ndarray | None = None
-    beat_strengths: np.ndarray | None = None
-
-    if beat_session is not None:
-        neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter)
-        bpm = neural["bpm"]
-        resolved_meter = neural["meter"]
-        beat_times = neural["beat_times"]
-        downbeat_times = neural["downbeat_times"]
-        is_downbeat = neural["is_downbeat"]
-        beat_strengths = neural["beat_strengths"]
-        if len(beat_times) > 0:
-            raw_frames = librosa.time_to_frames(beat_times, sr=sr, hop_length=_HOP_LENGTH)
-            beat_frames = np.clip(np.asarray(raw_frames, dtype=int), 0, max(0, n_frames - 1))
-        else:
-            beat_frames = np.array([], dtype=int)
-    else:
-        start_bpm = float(hint_bpm) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else 120.0
-        tempo_raw, beat_frames = librosa.beat.beat_track(
-            onset_envelope=onset_env,
-            sr=sr,
-            hop_length=_HOP_LENGTH,
-            start_bpm=start_bpm,
-            trim=False,
-        )
-        detected_bpm = float(np.atleast_1d(tempo_raw)[0]) if np.size(tempo_raw) > 0 else start_bpm
-        if not np.isfinite(detected_bpm) or detected_bpm < 45.0 or detected_bpm > 240.0:
-            detected_bpm = start_bpm
-        bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
-
-        beat_frames = np.asarray(beat_frames, dtype=int)
-        beat_times = librosa.frames_to_time(beat_frames, sr=sr, hop_length=_HOP_LENGTH) if len(beat_frames) > 0 else np.array([], dtype=np.float32)
-
-    rms = librosa.feature.rms(S=S)[0]
-    flatness = librosa.feature.spectral_flatness(S=S)[0]
-    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
-
-    return {
-        "S": S,
-        "M_db": M_db,
-        "n_frames": n_frames,
-        "onset_env": onset_env,
-        "onset_norm": onset_norm,
-        "bpm": bpm,
-        "meter": resolved_meter,
-        "beat_frames": beat_frames,
-        "beat_times": beat_times,
-        "downbeat_times": downbeat_times,
-        "is_downbeat": is_downbeat,
-        "beat_strengths": beat_strengths,
-        "rms": rms,
-        "flatness": flatness,
-        "chroma": chroma,
-    }
-
-
 def _build_bar_starts(
     beat_times: np.ndarray,
     meter: int,
@@ -1151,7 +1074,14 @@ def analyze_highlight(
     meter: int = 4,
     lyrics_cues: list[dict] | None = None,
     peak_bins: int = 64,
+    *,
+    beat_session: Any | None = None,
 ) -> dict:
+    beat_sess = (
+        beat_session
+        if beat_session is not None
+        else _require_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
+    )
     y, sr, duration_sec, meter = _load_audio(path, meter)
     peak_bins = max(16, min(256, int(peak_bins or 64)))
 
@@ -1171,8 +1101,7 @@ def analyze_highlight(
     else:
         fixed_len = max(15.0, min(20.0, float(target_sec)))
 
-    beat_sess = _get_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
-    core = _extract_spectral_beats(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+    core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
@@ -1228,7 +1157,7 @@ def analyze_highlight(
                     synced,
                     mode="affinity",
                     sym=True,
-                    width=max(3, meter),
+                    width=max(1, min(max(3, meter), (n_beats_sync - 1) // 2)),
                     self=False,
                 )
                 min_lag = max(meter * 2, int(round(12.0 * bpm / 60.0)))
@@ -1362,37 +1291,26 @@ def analyze_highlight(
     }
 
 
-_KEY_NOTES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-_KS_MAJOR = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88], dtype=np.float32)
-_KS_MINOR = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17], dtype=np.float32)
-_KS_RAW = np.stack([np.roll(_KS_MAJOR, i) for i in range(12)] + [np.roll(_KS_MINOR, i) for i in range(12)])
-_KS_TEMPLATES = (_KS_RAW - _KS_RAW.mean(axis=1, keepdims=True)) / (_KS_RAW.std(axis=1, keepdims=True) + 1e-8)
-
-
-def estimate_key_from_chroma(chroma: np.ndarray) -> tuple[str | None, float]:
-    """Krumhansl-Schmuckler key estimation reusing already-computed 12-bin chroma (<0.2 ms)."""
-    if chroma is None or chroma.ndim != 2 or chroma.shape[0] != 12 or chroma.shape[1] == 0:
-        return None, 0.0
-    c_mean = np.mean(chroma, axis=1, dtype=np.float32)
-    std = float(np.std(c_mean))
-    if not np.isfinite(std) or std <= 1e-6:
-        return None, 0.0
-    c_z = (c_mean - float(np.mean(c_mean))) / std
-    scores = (_KS_TEMPLATES @ c_z) / 12.0
-    best_idx = int(np.argmax(scores))
-    best_score = float(scores[best_idx])
-    if not np.isfinite(best_score) or best_score < 0.45:
-        return None, round3(max(0.0, best_score)) if np.isfinite(best_score) else 0.0
-    note = _KEY_NOTES[best_idx % 12]
-    mode = "major" if best_idx < 12 else "minor"
-    return f"{note} {mode}", round3(best_score)
-
-
-def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> dict:
+def analyze_file(
+    path: str,
+    hint_bpm: float | None = None,
+    meter: int = 4,
+    *,
+    skey_session: Any | None = None,
+    beat_session: Any | None = None,
+) -> dict:
+    beat_sess = (
+        beat_session
+        if beat_session is not None
+        else _require_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
+    )
+    skey_sess = (
+        skey_session
+        if skey_session is not None
+        else _require_model_session(SKEY_MODEL_FILENAME, env_var="SKEY_MODEL_SHA256")
+    )
     y, sr, duration_sec, meter = _load_audio(path, meter)
-    beat_sess = _get_model_session(BEAT_MODEL_FILENAME, env_var="BEAT_MODEL_SHA256")
-    skey_sess = _get_model_session(SKEY_MODEL_FILENAME, env_var="SKEY_MODEL_SHA256")
-    core = _extract_spectral_beats(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+    core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
@@ -1412,38 +1330,29 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
     pulse_bpm = round(bpm / 2.0, 1) if bpm >= 155.0 else bpm
 
     beats = []
-    if is_downbeat is not None and beat_strengths is not None and len(is_downbeat) == len(beat_times):
-        has_db = bool(np.any(is_downbeat))
-        bar_idx = -1 if (has_db and bool(is_downbeat[0])) else 0
-        beat_in_bar = 0
-        for idx, (bt, strength, is_db_flag) in enumerate(zip(beat_times, beat_strengths, is_downbeat)):
+    has_db = bool(np.any(is_downbeat))
+    bar_idx = -1 if (has_db and bool(is_downbeat[0])) else 0
+    beat_in_bar = 0
+    for idx, (bt, strength, is_db_flag) in enumerate(zip(beat_times, beat_strengths, is_downbeat)):
+        if has_db:
             if bool(is_db_flag):
                 bar_idx += 1
                 beat_in_bar = 0
-            beats.append({
-                "index": idx,
-                "bar": bar_idx,
-                "beatInBar": beat_in_bar,
-                "t": round3(bt),
-                "strength": round3(strength),
-            })
+            bar_val = bar_idx
+            bib_val = beat_in_bar
             beat_in_bar += 1
-    else:
-        for idx, (bf, bt) in enumerate(zip(beat_frames, beat_times)):
-            f_idx = max(0, min(len(onset_norm) - 1, int(bf)))
-            beats.append({
-                "index": idx,
-                "bar": idx // meter,
-                "beatInBar": idx % meter,
-                "t": round3(bt),
-                "strength": round3(onset_norm[f_idx]),
-            })
+        else:
+            bar_val = idx // meter
+            bib_val = idx % meter
+        beats.append({
+            "index": idx,
+            "bar": bar_val,
+            "beatInBar": bib_val,
+            "t": round3(bt),
+            "strength": round3(strength),
+        })
 
-    downbeats = (
-        [round3(t) for t in downbeat_times]
-        if downbeat_times is not None
-        else [b["t"] for b in beats if b["beatInBar"] == 0]
-    )
+    downbeats = [round3(t) for t in downbeat_times]
 
     onset_frames = librosa.onset.onset_detect(
         onset_envelope=onset_env,
@@ -1514,10 +1423,7 @@ def analyze_file(path: str, hint_bpm: float | None = None, meter: int = 4) -> di
             synced = librosa.util.sync(feat_z, fixed_beats, aggregate=np.mean)
             _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
 
-    if skey_sess is not None:
-        key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
-    else:
-        key_scale, key_confidence = estimate_key_from_chroma(chroma)
+    key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
 
     return {
         "bpm": bpm,
@@ -1607,7 +1513,7 @@ async def app(scope, receive, send):
             msg = await receive()
             if msg["type"] == "lifespan.startup":
                 try:
-                    get_model_readiness()
+                    require_model_readiness()
                 except Exception as exc:
                     await send({"type": "lifespan.startup.failed", "message": f"{type(exc).__name__}: {exc}"})
                     return
@@ -1626,7 +1532,7 @@ async def app(scope, receive, send):
     if method == "GET" and path == "/health":
         try:
             models = get_model_readiness()
-        except Exception as exc:
+        except Exception:
             await _send_json(
                 send,
                 503,
@@ -1634,8 +1540,21 @@ async def app(scope, receive, send):
                     "ok": False,
                     "status": "error",
                     "service": "analyze",
-                    "error": f"{type(exc).__name__}: {exc}",
+                    "error": "Analysis models unavailable",
                     "models": {"skey_clean": False, "beat_this_live": False},
+                },
+            )
+            return
+        if not (models.get("skey_clean") and models.get("beat_this_live")):
+            await _send_json(
+                send,
+                503,
+                {
+                    "ok": False,
+                    "status": "error",
+                    "service": "analyze",
+                    "error": "Analysis models unavailable",
+                    "models": models,
                 },
             )
             return
@@ -1704,6 +1623,8 @@ async def app(scope, receive, send):
     try:
         result = await asyncio.to_thread(_run_payload, mode, audio_bytes, options)
         await _send_json(send, 200, result)
+    except RuntimeError:
+        await _send_json(send, 503, {"error": "Analysis models unavailable"})
     except Exception as exc:
         await _send_json(send, 500, {"error": f"{type(exc).__name__}: {exc}"})
 
