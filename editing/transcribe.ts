@@ -560,7 +560,7 @@ function buildModelFingerprint(modelPath: string): string {
 
 async function loadMuscriptorSession(modelPath: string): Promise<CachedSession> {
   if (!existsSync(modelPath)) {
-    throw new Error(`Configured MuScriptor ONNX model not found: ${modelPath}`);
+    throw unavailable(`Configured MuScriptor ONNX model not found: ${modelPath}`);
   }
   const fingerprint = buildModelFingerprint(modelPath);
   const cached = muscriptorSessionCache.get(modelPath);
@@ -579,15 +579,22 @@ async function loadMuscriptorSession(modelPath: string): Promise<CachedSession> 
   try {
     ort = (await import(ortModuleName)) as OrtRuntime;
   } catch (err) {
-    throw new Error(
+    throw unavailable(
       `onnxruntime-node is required to execute ${basename(modelPath)}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  const session = await ort.InferenceSession.create(modelPath, {
-    executionProviders: ['cpu'],
-    intraOpNumThreads: threads,
-    interOpNumThreads: 1,
-  });
+  let session: Session;
+  try {
+    session = await ort.InferenceSession.create(modelPath, {
+      executionProviders: ['cpu'],
+      intraOpNumThreads: threads,
+      interOpNumThreads: 1,
+    });
+  } catch (err) {
+    throw unavailable(
+      `Failed to initialize ONNX session for ${basename(modelPath)}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const entry: CachedSession = {
     fingerprint,
     session,
@@ -618,48 +625,70 @@ export async function inferMuscriptorChunked(
   const makeTensor =
     options.tensorFactory ?? ((_type, data, dims) => ({ data, dims }));
 
+  const disposeTensor = (tensor: unknown): void => {
+    if (tensor && typeof tensor === 'object' && 'dispose' in tensor) {
+      const fn = (tensor as { dispose?: unknown }).dispose;
+      if (typeof fn === 'function') {
+        fn.call(tensor);
+      }
+    }
+  };
+
   const runChunk = async (s0: number, e0: number): Promise<Roll> => {
     const chunkFrames = e0 - s0;
     const chunkMel = mel.data.slice(s0 * mel.bins, e0 * mel.bins);
     const instArr = new BigInt64Array([BigInt(instId)]);
-    const outputs = await session.run({
-      log_mel: makeTensor('float32', chunkMel, [1, chunkFrames, mel.bins]),
-      instrument_id: makeTensor('int64', instArr, [1]),
-    });
+    const melTensor = makeTensor('float32', chunkMel, [1, chunkFrames, mel.bins]);
+    const instTensor = makeTensor('int64', instArr, [1]);
+    let outputs: Record<string, Tensor> | null = null;
+    try {
+      outputs = await session.run({
+        log_mel: melTensor,
+        instrument_id: instTensor,
+      });
 
-    const onTensor = outputs.onset_logits;
-    const frTensor = outputs.frame_logits;
-    const offTensor = outputs.offset_logits;
-    const velTensor = outputs.velocity_pred;
-    if (!onTensor || !frTensor || !offTensor || !velTensor) {
-      throw new Error('MuScriptor ONNX outputs must include onset_logits, frame_logits, offset_logits, velocity_pred');
-    }
-    const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
-    const onRaw = onTensor.data as Float32Array;
-    const frRaw = frTensor.data as Float32Array;
-    const offRaw = offTensor.data as Float32Array;
-    const velRaw = velTensor.data as Float32Array;
-    if (
-      onRaw.length !== expectedLen ||
-      frRaw.length !== expectedLen ||
-      offRaw.length !== expectedLen ||
-      velRaw.length !== expectedLen
-    ) {
-      throw new Error(`Unexpected MuScriptor ONNX output size: expected ${expectedLen} values per head`);
-    }
+      const onTensor = outputs.onset_logits;
+      const frTensor = outputs.frame_logits;
+      const offTensor = outputs.offset_logits;
+      const velTensor = outputs.velocity_pred;
+      if (!onTensor || !frTensor || !offTensor || !velTensor) {
+        throw new Error('MuScriptor ONNX outputs must include onset_logits, frame_logits, offset_logits, velocity_pred');
+      }
+      const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
+      const onRaw = onTensor.data as Float32Array;
+      const frRaw = frTensor.data as Float32Array;
+      const offRaw = offTensor.data as Float32Array;
+      const velRaw = velTensor.data as Float32Array;
+      if (
+        onRaw.length !== expectedLen ||
+        frRaw.length !== expectedLen ||
+        offRaw.length !== expectedLen ||
+        velRaw.length !== expectedLen
+      ) {
+        throw new Error(`Unexpected MuScriptor ONNX output size: expected ${expectedLen} values per head`);
+      }
 
-    const onset = new Float32Array(expectedLen);
-    const frame = new Float32Array(expectedLen);
-    const offset = new Float32Array(expectedLen);
-    const velocity = new Float32Array(expectedLen);
-    for (let i = 0; i < expectedLen; i++) {
-      onset[i] = sigmoidClamped(onRaw[i]);
-      frame[i] = sigmoidClamped(frRaw[i]);
-      offset[i] = sigmoidClamped(offRaw[i]);
-      const v = velRaw[i];
-      velocity[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+      const onset = new Float32Array(expectedLen);
+      const frame = new Float32Array(expectedLen);
+      const offset = new Float32Array(expectedLen);
+      const velocity = new Float32Array(expectedLen);
+      for (let i = 0; i < expectedLen; i++) {
+        onset[i] = sigmoidClamped(onRaw[i]);
+        frame[i] = sigmoidClamped(frRaw[i]);
+        offset[i] = sigmoidClamped(offRaw[i]);
+        const v = velRaw[i];
+        velocity[i] = v < 0 ? 0 : v > 1 ? 1 : v;
+      }
+      return { onset, frame, offset, velocity, frames: chunkFrames };
+    } finally {
+      disposeTensor(melTensor);
+      disposeTensor(instTensor);
+      if (outputs) {
+        for (const tensor of Object.values(outputs)) {
+          disposeTensor(tensor);
+        }
+      }
     }
-    return { onset, frame, offset, velocity, frames: chunkFrames };
   };
 
   if (totalFrames <= win) {
