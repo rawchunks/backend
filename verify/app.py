@@ -35,9 +35,7 @@ log = logging.getLogger("verify")
 
 SR_TARGET = 16000
 ENCODER_DEFAULT = "redimnet2-clean"
-ENCODER_CLEAN = "redimnet2-clean"
 ENCODER_VARIANT_DEFAULT = "clean"
-ENCODER_VARIANT_CLEAN = "clean"
 CLEAN_ENCODER_FILENAME = "redimnet2_clean.onnx"
 CLEAN_NAP_FILENAME = "tidyvoice_nap_192.npy"
 EMBED_DIM = 192
@@ -934,43 +932,6 @@ def _safe_model_filename(raw_name: Any, *, label: str) -> str:
     return raw_name
 
 
-def _extract_sidecar_sha256(sha_doc: dict[str, Any], filename: str) -> str | None:
-    files_map = sha_doc.get("files")
-    if isinstance(files_map, dict) and filename in files_map:
-        entry = files_map[filename]
-    else:
-        entry = sha_doc.get(filename)
-    if isinstance(entry, dict):
-        raw = entry.get("sha256")
-        return _validate_sha256_hex(raw) if isinstance(raw, str) else None
-    if isinstance(entry, str):
-        return _validate_sha256_hex(entry)
-    return None
-
-
-def _verify_clean_sha256_sidecar(models_dir: Path, sha_path: Path) -> dict[str, Any]:
-    try:
-        sha_doc = json.loads(sha_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Malformed sha256.json: {exc}") from exc
-    if not isinstance(sha_doc, dict):
-        raise ValueError("sha256.json must be a JSON object")
-    if sha_doc.get("commercial_clean") is not True:
-        raise ValueError("sha256.json must declare commercial_clean: true")
-
-    for filename in (CLEAN_ENCODER_FILENAME, CLEAN_NAP_FILENAME):
-        artifact = models_dir / filename
-        if not artifact.is_file():
-            continue
-        expected_sha = _extract_sidecar_sha256(sha_doc, filename)
-        if expected_sha is None:
-            raise ValueError(f"sha256.json missing digest entry for {filename}")
-        actual_sha = _sha256_file(artifact)
-        if not hmac.compare_digest(actual_sha, expected_sha):
-            raise ValueError(f"SHA-256 mismatch for {filename}: expected {expected_sha}, got {actual_sha}")
-    return sha_doc
-
-
 def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
     """Fail-closed SHA-256 and clean-room verification of all artifacts declared in manifest.json."""
     manifest_path = models_dir / "manifest.json"
@@ -1034,16 +995,6 @@ def verify_manifest_digests(models_dir: Path) -> dict[str, Any]:
             )
 
     return manifest
-
-
-def _infer_encoder_variant(encoder_name: str, encoder_path: Path, explicit_variant: Any = None) -> str:
-    if isinstance(explicit_variant, str) and explicit_variant.strip():
-        return explicit_variant.strip()
-    if encoder_name == ENCODER_CLEAN or encoder_path.name == CLEAN_ENCODER_FILENAME:
-        return ENCODER_VARIANT_CLEAN
-    if encoder_name.startswith("redimnet2-"):
-        return encoder_name[len("redimnet2-") :]
-    return encoder_name
 
 
 def load_registry(models_dir: Path) -> ModelRegistry:
@@ -1509,7 +1460,12 @@ def create_app(registry: ModelRegistry | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Invalid parameter: min_silence_ms")
 
         models: ModelRegistry = application.state.models
-        if models.vad is None or models.encoder is None:
+        if (
+            models.vad is None
+            or models.encoder is None
+            or models.nap_matrix is None
+            or not models.commercial_clean
+        ):
             raise HTTPException(status_code=503, detail="Verification models unavailable")
 
         tmp_path = await _stream_upload_to_temp(file)
@@ -1578,7 +1534,13 @@ def create_app(registry: ModelRegistry | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Invalid pass_threshold / borderline_threshold")
 
         models: ModelRegistry = application.state.models
-        if models.vad is None or models.encoder is None or models.spoof is None:
+        if (
+            models.vad is None
+            or models.encoder is None
+            or models.spoof is None
+            or models.nap_matrix is None
+            or not models.commercial_clean
+        ):
             _zero_arrays([ref_matrix, cohort_matrix])
             raise HTTPException(status_code=503, detail="Liveness models unavailable")
 
@@ -1692,6 +1654,8 @@ def create_app(registry: ModelRegistry | None = None) -> FastAPI:
             or models.encoder is None
             or models.spoof is None
             or models.watermark is None
+            or models.nap_matrix is None
+            or not models.commercial_clean
         ):
             _zero_arrays([ref_matrix, cohort_matrix])
             raise HTTPException(status_code=503, detail="Orthogonal verification models unavailable")
