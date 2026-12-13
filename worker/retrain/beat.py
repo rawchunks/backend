@@ -1243,32 +1243,76 @@ def evaluate_beat_tracker(
     downbeat_f1s: list[float] = []
     stratum_beat_f1s: dict[str, list[float]] = {}
     stratum_db_f1s: dict[str, list[float]] = {}
+    eval_skipped_corrupt = 0
+
+    def _eval_one(rec: Mapping[str, Any]) -> bool:
+        nonlocal eval_skipped_corrupt
+        wav, sr = read_audio(rec["audio_path"], always_2d=False)
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        active_end = _active_audio_end_sec(wav, sr)
+        raw_b, raw_db, midi_dur, max_ts_num = _resolve_rhythm_metadata(rec)
+        sanitized = _sanitize_beat_annotations(
+            raw_b,
+            raw_db,
+            active_audio_end=active_end,
+            midi_dur=midi_dur,
+            max_time_sig_num=max_ts_num,
+        )
+        if sanitized is None:
+            eval_skipped_corrupt += 1
+            return False
+        ref_b, ref_db = sanitized
+        mel = _compute_log_mel_50hz(wav, sr)
+        if mel.shape[0] < 8:
+            return False
+        probs = infer_beat_chunked(model, mel, device=device, window_frames=window_frames)
+        est_b, est_db = decode_beats_and_downbeats(
+            probs[:, 0],
+            probs[:, 1],
+            label_shift_frames=label_shift_frames,
+        )
+        stratum = classify_rhythm_stratum(rec)
+        if ref_b:
+            bf1 = _beat_f_measure(ref_b, est_b)
+            beat_f1s.append(bf1)
+            stratum_beat_f1s.setdefault(stratum, []).append(bf1)
+        if ref_db:
+            df1 = _beat_f_measure(ref_db, est_db)
+            downbeat_f1s.append(df1)
+            stratum_db_f1s.setdefault(stratum, []).append(df1)
+        return bool(ref_b)
+
     with torch.no_grad():
         for rec in eval_items:
-            wav, sr = read_audio(rec["audio_path"], always_2d=False)
-            if wav.ndim > 1:
-                wav = wav.mean(axis=1)
-            mel = _compute_log_mel_50hz(wav, sr)
-            if mel.shape[0] < 8:
-                continue
-            probs = infer_beat_chunked(model, mel, device=device, window_frames=window_frames)
-            ref_b, ref_db = _resolve_beats_and_downbeats(rec)
-            est_b, est_db = decode_beats_and_downbeats(
-                probs[:, 0],
-                probs[:, 1],
-                label_shift_frames=label_shift_frames,
-            )
-            stratum = classify_rhythm_stratum(rec)
-            if ref_b:
-                bf1 = _beat_f_measure(ref_b, est_b)
-                beat_f1s.append(bf1)
-                stratum_beat_f1s.setdefault(stratum, []).append(bf1)
-            if ref_db:
-                df1 = _beat_f_measure(ref_db, est_db)
-                downbeat_f1s.append(df1)
-                stratum_db_f1s.setdefault(stratum, []).append(df1)
+            _eval_one(rec)
+
+        present_strata = {classify_rhythm_stratum(rec) for rec in eval_items}
+        missing_strata = [s for s in sorted(present_strata) if not stratum_beat_f1s.get(s)]
+        if missing_strata:
+            seen_ids = {id(rec) for rec in eval_items}
+            for stratum in missing_strata:
+                for rec in val_items:
+                    if id(rec) in seen_ids or classify_rhythm_stratum(rec) != stratum:
+                        continue
+                    seen_ids.add(id(rec))
+                    if _eval_one(rec):
+                        break
+
     model.train()
-    metrics: dict[str, float] = {}
+    if eval_skipped_corrupt > 0:
+        print(
+            f"[retrain-beat] eval_skipped_corrupt={eval_skipped_corrupt}/{len(eval_items)} "
+            f"(valid={len(beat_f1s)})",
+            flush=True,
+        )
+        still_missing = [s for s in sorted(present_strata) if not stratum_beat_f1s.get(s)]
+        if still_missing:
+            raise RuntimeError(
+                f"Beat evaluation has 0 valid items in stratum(s) {still_missing} after skipping "
+                f"{eval_skipped_corrupt} physically corrupt record(s)"
+            )
+    metrics: dict[str, float] = {"eval_skipped_corrupt": float(eval_skipped_corrupt)}
     if beat_f1s:
         metrics["beat_f1"] = round(float(np.mean(beat_f1s)), 5)
     if downbeat_f1s:
@@ -1373,12 +1417,21 @@ def verify_beat_onnx_fp16_parity(
     f1_32: list[float] = []
     f1_16: list[float] = []
     for rec in _select_stratified_val_items(list(val_items), max_items=32):
-        ref_b, _ = _resolve_beats_and_downbeats(rec)
-        if not ref_b:
-            continue
         wav, sr = read_audio(rec["audio_path"], always_2d=False)
         if wav.ndim > 1:
             wav = wav.mean(axis=1)
+        active_end = _active_audio_end_sec(wav, sr)
+        raw_b, raw_db, midi_dur, max_ts_num = _resolve_rhythm_metadata(rec)
+        sanitized = _sanitize_beat_annotations(
+            raw_b,
+            raw_db,
+            active_audio_end=active_end,
+            midi_dur=midi_dur,
+            max_time_sig_num=max_ts_num,
+        )
+        if sanitized is None:
+            continue
+        ref_b, _ = sanitized
         mel = _compute_log_mel_50hz(wav, sr)
         p32 = infer_beat_onnx_chunked(sess32, inp32, mel)[:, 0]
         p16 = infer_beat_onnx_chunked(sess16, inp16, mel)[:, 0]
