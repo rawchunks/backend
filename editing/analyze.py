@@ -949,7 +949,66 @@ def _load_audio(path: str, meter: int) -> tuple[np.ndarray, int, float, int]:
     duration_sec = float(len(y) / _SR_TARGET)
     if duration_sec <= 0.0:
         raise ValueError("Empty audio buffer")
-    return y, _SR_TARGET, duration_sec, max(2, min(7, int(meter or 4)))
+    return y, _SR_TARGET, duration_sec, _clamp_meter(meter)
+
+
+def _extract_features(
+    y: np.ndarray,
+    sr: int,
+    hint_bpm: float | None,
+    meter: int,
+    beat_session: Any,
+) -> dict:
+    """Extract clean-room ONNX beats/downbeats plus Librosa structural spectral features (no beat fallback)."""
+    if beat_session is None:
+        raise RuntimeError(f"Required ONNX model '{BEAT_MODEL_FILENAME}' unavailable")
+
+    S = np.abs(librosa.stft(y, n_fft=_N_FFT, hop_length=_HOP_LENGTH)).astype(np.float32)
+    S_pow = S ** 2
+    M_db = librosa.power_to_db(librosa.feature.melspectrogram(S=S_pow, sr=sr), ref=np.max)
+    n_frames = int(S.shape[1])
+
+    onset_env = librosa.onset.onset_strength(S=M_db, sr=sr, hop_length=_HOP_LENGTH)
+    p98_onset = float(np.percentile(onset_env, 98)) if len(onset_env) > 0 else 1.0
+    if p98_onset <= 1e-6:
+        p98_onset = 1.0
+    onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
+
+    resolved_meter = _clamp_meter(meter)
+    neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter)
+    bpm = neural["bpm"]
+    resolved_meter = neural["meter"]
+    beat_times = neural["beat_times"]
+    downbeat_times = neural["downbeat_times"]
+    is_downbeat = neural["is_downbeat"]
+    beat_strengths = neural["beat_strengths"]
+    if len(beat_times) > 0:
+        raw_frames = librosa.time_to_frames(beat_times, sr=sr, hop_length=_HOP_LENGTH)
+        beat_frames = np.clip(np.asarray(raw_frames, dtype=int), 0, max(0, n_frames - 1))
+    else:
+        beat_frames = np.array([], dtype=int)
+
+    rms = librosa.feature.rms(S=S)[0]
+    flatness = librosa.feature.spectral_flatness(S=S)[0]
+    chroma = librosa.feature.chroma_stft(S=S_pow, sr=sr)
+
+    return {
+        "S": S,
+        "M_db": M_db,
+        "n_frames": n_frames,
+        "onset_env": onset_env,
+        "onset_norm": onset_norm,
+        "bpm": bpm,
+        "meter": resolved_meter,
+        "beat_frames": beat_frames,
+        "beat_times": beat_times,
+        "downbeat_times": downbeat_times,
+        "is_downbeat": is_downbeat,
+        "beat_strengths": beat_strengths,
+        "rms": rms,
+        "flatness": flatness,
+        "chroma": chroma,
+    }
 
 
 def _extract_spectral_beats(
