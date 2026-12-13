@@ -176,19 +176,47 @@ function presentInFlightUrl<T extends string | null | undefined>(url: T, inFligh
   return playableUrl(url, prefix, inFlight) as T;
 }
 
-async function projectFolds(folds: Folds) {
-  const [newReleasesSongs, popularSongs, genres, creators] = await Promise.all([
-    projectSongs(folds.newReleases.songs),
-    projectSongs(folds.popular.songs),
-    Promise.all(folds.genres.map(async (group) => ({ ...group, songs: await projectSongs(group.songs) }))),
-    Promise.all(folds.creators.map(async (group) => ({ ...group, songs: await projectSongs(group.songs) }))),
-  ]);
+export async function projectFolds(folds: Folds) {
+  const uniqueById = new Map<string, Folds['newReleases']['songs'][number]>();
+  const collect = (list: Folds['newReleases']['songs']) => {
+    for (const song of list) {
+      if (song?.id && !uniqueById.has(song.id)) {
+        uniqueById.set(song.id, song);
+      }
+    }
+  };
+  collect(folds.newReleases.songs);
+  collect(folds.popular.songs);
+  for (const group of folds.genres) collect(group.songs);
+  for (const group of folds.creators) collect(group.songs);
+
+  const uniqueSongs = Array.from(uniqueById.values());
+  const projectedList = uniqueSongs.length > 0 ? await marketModule.projectSongs(uniqueSongs) : [];
+  type Projected = (typeof projectedList)[number];
+  const projectedById = new Map<string, Projected>();
+  for (let i = 0; i < uniqueSongs.length; i++) {
+    const songId = uniqueSongs[i].id;
+    const projected = projectedList[i];
+    if (songId && projected) {
+      projectedById.set(songId, projected);
+    }
+  }
+
+  const rehydrate = (list: Folds['newReleases']['songs']): Projected[] => {
+    const out: Projected[] = [];
+    for (const song of list) {
+      const hit = song?.id ? projectedById.get(song.id) : undefined;
+      if (hit) out.push(hit);
+    }
+    return out;
+  };
+
   return {
     ...folds,
-    newReleases: { ...folds.newReleases, songs: newReleasesSongs },
-    popular: { ...folds.popular, songs: popularSongs },
-    genres,
-    creators,
+    newReleases: { ...folds.newReleases, songs: rehydrate(folds.newReleases.songs) },
+    popular: { ...folds.popular, songs: rehydrate(folds.popular.songs) },
+    genres: folds.genres.map((group) => ({ ...group, songs: rehydrate(group.songs) })),
+    creators: folds.creators.map((group) => ({ ...group, songs: rehydrate(group.songs) })),
   };
 }
 
@@ -203,7 +231,27 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
   const creator = normalizeAddress(song.creator);
   const publicInMode = isPublicInMode(song);
   let verifiedCreator = false;
-  if (typeof request.headers['x-wallet-auth-token'] === 'string' && request.headers['x-wallet-auth-token'].trim().length > 0) {
+  const sessionAddrs = extractVerifiedSessionAddresses(request);
+  if (sessionAddrs.length > 0) {
+    if (sessionAddrs.includes(creator)) {
+      verifiedCreator = true;
+    } else {
+      for (const addr of sessionAddrs) {
+        try {
+          await checkUserOrPair(addr, song.creator);
+          verifiedCreator = true;
+          break;
+        } catch (err) {
+          if (!(err instanceof RequestError && err.statusCode === 403)) {
+            request.log.warn({ err }, '[SongRoutes] Creator pair check failed for verifiedSession');
+          }
+        }
+      }
+    }
+    if (verifiedCreator && !request.headers['x-session-user-address']) {
+      request.headers['x-session-user-address'] = sessionAddrs[0];
+    }
+  } else if (typeof request.headers['x-wallet-auth-token'] === 'string' && request.headers['x-wallet-auth-token'].trim().length > 0) {
     const { authenticate } = await import('../../credits/auth.js');
     const identity = await authenticate(request);
     if (identity.addresses.includes(creator)) verifiedCreator = true;
@@ -212,12 +260,17 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
     const payload = token ? await verifyComposeToken(token) : null;
     if (payload?.sub) {
       const sub = normalizeAddress(payload.sub);
-      const isCreator =
-        sub === creator ||
-        (await checkUserOrPair(sub, song.creator).then(
-          () => true,
-          () => false,
-        ));
+      let isCreator = sub === creator;
+      if (!isCreator) {
+        try {
+          await checkUserOrPair(sub, song.creator);
+          isCreator = true;
+        } catch (err) {
+          if (!(err instanceof RequestError && err.statusCode === 403)) {
+            request.log.warn({ err }, '[SongRoutes] Creator pair check failed for compose token');
+          }
+        }
+      }
       if (isCreator) {
         request.headers['x-session-user-address'] = payload.sub;
         verifiedCreator = true;
@@ -225,11 +278,14 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
     } else {
       const signedSession = readSignedSessionToken(request, song.creator);
       if (signedSession?.sub) {
-        const isCreator = await checkUserOrPair(parseAddress(signedSession.sub).value, song.creator).then(
-          () => true,
-          () => false,
-        );
-        if (isCreator) verifiedCreator = true;
+        try {
+          await checkUserOrPair(parseAddress(signedSession.sub).value, song.creator);
+          verifiedCreator = true;
+        } catch (err) {
+          if (!(err instanceof RequestError && err.statusCode === 403)) {
+            request.log.warn({ err }, '[SongRoutes] Creator pair check failed for signed session');
+          }
+        }
       }
     }
   }
