@@ -506,11 +506,18 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           ? { takesBySong: new Map([[project.song.id, project.takes ?? []]]) }
           : {}),
       });
-      const inFlight = await resolveInFlightProjectUrls([
-        song?.url,
-        ...(project.stems ?? []).map((stem) => stem.url),
-        ...(project.takes ?? []).map((take) => take.url),
-      ]);
+      const inFlight = shouldCheckInFlightProject(
+        project.song,
+        project.stems ?? [],
+        project.takes ?? [],
+        isPrivateRead,
+      )
+        ? await resolveInFlightProjectUrls([
+            song?.url,
+            ...(project.stems ?? []).map((stem) => stem.url),
+            ...(project.takes ?? []).map((take) => take.url),
+          ])
+        : new Set<string>();
       if (inFlight.size > 0) {
         return reply.send({
           ...project,
