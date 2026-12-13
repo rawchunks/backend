@@ -1522,6 +1522,82 @@ export async function transcribeWaveWithMuscriptor(
 
 export const TRANSCRIBE_WORKER_TIMEOUT_MS = 45_000;
 
+/** Run clean-room `muscriptor-clean.onnx` 88-key polyphonic multi-instrument AMT over PCM WAV audio (strictly fail closed). */
+export async function transcribeAudioBuffer(
+  wavBuffer: Buffer,
+  options: Options = {},
+  runtime: Runtime = {},
+): Promise<TranscriptionResult> {
+  const wave = readWave(wavBuffer);
+  const mono = new Float32Array(wave.frames);
+  const invCh = 1 / wave.channels;
+  for (let f = 0; f < wave.frames; f++) {
+    let sum = 0;
+    for (let ch = 0; ch < wave.channels; ch++) sum += readSample(wave, f, ch);
+    mono[f] = sum * invCh;
+  }
+
+  const bpm = options.bpm ?? 120;
+  const meter = options.meter ?? 4;
+  const minNoteSec = (options.minNoteMs ?? 70) / 1000;
+  const formats = new Set<'notes' | 'chords' | 'midi' | 'musicxml'>(options.formats ?? ['notes', 'chords', 'midi', 'musicxml']);
+  const requestedInstrument = options.stemRole || options.instruments?.[0];
+  const defaultInstrument = (requestedInstrument || 'piano').toLowerCase();
+  const instrumentId = resolveMuscriptorInstrumentId(requestedInstrument);
+
+  let session: Session;
+  let tensorFactory = runtime.tensorFactory;
+  if (runtime.session) {
+    session = runtime.session;
+  } else {
+    const modelPath = runtime.modelPath ?? resolveMuscriptorModelPath();
+    if (!modelPath) {
+      throw unavailable('MuScriptor ONNX model is unavailable: muscriptor-clean.onnx not configured');
+    }
+    const loaded = await loadMuscriptorSession(modelPath);
+    session = loaded.session;
+    tensorFactory = tensorFactory ?? loaded.tensorFactory;
+  }
+
+  const mono24k =
+    wave.rate === MUSCRIPTOR_SAMPLE_RATE
+      ? mono
+      : resamplePcm({ left: mono, right: mono, channels: 1, sampleRate: wave.rate }, MUSCRIPTOR_SAMPLE_RATE).left;
+
+  const mel = computeMuscriptorLogMel(mono24k, MUSCRIPTOR_SAMPLE_RATE, runtime.nMels ?? MUSCRIPTOR_N_MELS);
+  const roll = await inferMuscriptorChunked(session, mel, {
+    instrumentId,
+    tensorFactory,
+  });
+  const notes = decodeMuscriptorPianoRoll(roll, {
+    frameSec: 1 / MUSCRIPTOR_FPS,
+    minNoteSec,
+    instrument: defaultInstrument,
+    stemRole: options.stemRole,
+  });
+
+  const { chords, keyScale } = detectKeyAndChordsFromNotes(
+    notes,
+    wave.duration,
+    bpm,
+    meter,
+    options.keyScale,
+  );
+
+  return assembleTranscriptionResult({
+    engine: 'muscriptor-clean',
+    bpm,
+    meter,
+    keyScale,
+    durationSec: wave.duration,
+    defaultInstrument,
+    stemRole: options.stemRole,
+    notes,
+    chords,
+    formats,
+  });
+}
+
 export async function transcribeWaveAsync(
   wavBuffer: Buffer,
   options: Parameters<typeof transcribeWave>[1] = {},
