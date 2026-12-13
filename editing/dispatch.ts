@@ -178,8 +178,16 @@ export interface Edit {
 
 export const SEPARATOR_UNAVAILABLE_MESSAGE = 'Requested stem separation mode is currently unavailable';
 
+const RETIRED_SEPARATOR_MODELS = new Set([
+  'duality_kara2',
+  'htdemucs',
+  'bs_roformer',
+  'hybrid',
+  'stems_cpp',
+]);
+
 export function assertSeparatorModelAvailable(model?: unknown): void {
-  if (typeof model === 'string' && model.trim().toLowerCase() === 'duality_kara2') {
+  if (typeof model === 'string' && RETIRED_SEPARATOR_MODELS.has(model.trim().toLowerCase())) {
     throw failure(SEPARATOR_UNAVAILABLE_MESSAGE, 503);
   }
 }
@@ -503,7 +511,6 @@ export function resolveCleanRoomSeparatorHealthKey(input: {
   const mode = (input.separatorMode || '').trim().toLowerCase();
   const model = (input.separatorModel || '').trim().toLowerCase();
   const stem = (input.stemType || input.trackName || '').trim().toLowerCase();
-  if (model === '6stem' || mode === '6stem' || stem === '6stem') return 'msst_6stem';
   if (model === 'drum_kit' || mode === 'drum_kit' || stem === 'drum_kit' || DRUM_PIECE_STEMS.has(stem)) {
     return 'msst_drumkit_5piece';
   }
@@ -512,6 +519,19 @@ export function resolveCleanRoomSeparatorHealthKey(input: {
   }
   if (model === 'dereverb' || mode === 'dereverb' || stem === 'dereverb' || DEREVERB_STEM_NAMES.has(stem)) {
     return 'msst_dereverb';
+  }
+  if (
+    model === '6stem' ||
+    mode === '6stem' ||
+    mode === 'standard' ||
+    mode === 'pro-vocals' ||
+    mode === 'hybrid' ||
+    stem === '6stem' ||
+    stem === '' ||
+    DEMUCS_STEMS.has(stem) ||
+    ISOLATE_STEMS.has(stem)
+  ) {
+    return 'msst_6stem';
   }
   return null;
 }
@@ -597,50 +617,32 @@ export async function assertSeparatorModeReady(input: {
   }
 }
 
-function resolveSeparatorChoice(
+export function resolveSeparatorChoice(
   mode?: SeparatorMode,
   model?: SeparatorModel,
   requestedStem?: string,
-): { workerModel?: SeparatorModel; modelLabel: string } {
+): { workerModel: SeparatorModel; modelLabel: string } {
   assertSeparatorModelAvailable(model);
-  const resolved: SeparatorModel | undefined =
+  const stem = (requestedStem || '').trim().toLowerCase();
+  const resolved: SeparatorModel =
     model ??
     (mode === '6stem' || mode === 'drum_kit' || mode === 'dereverb' || mode === 'debleed'
       ? mode
-      : mode === 'pro-vocals'
-        ? 'bs_roformer'
-        : mode === 'hybrid'
-          ? 'hybrid'
-          : mode === 'standard'
-            ? 'htdemucs'
-            : requestedStem && DRUM_PIECE_STEMS.has(requestedStem)
-              ? 'drum_kit'
-              : requestedStem && DEREVERB_STEM_NAMES.has(requestedStem)
-                ? 'dereverb'
-                : requestedStem && DEBLEED_STEM_NAMES.has(requestedStem)
-                  ? 'debleed'
-                  : requestedStem === 'vocals' || requestedStem === 'lead' || requestedStem === 'backing'
-                    ? 'bs_roformer'
-                    : requestedStem === 'all'
-                      ? 'hybrid'
-                      : undefined);
-  if (!resolved) return { workerModel: undefined, modelLabel: 'demucs-htdemucs' };
+      : stem && DRUM_PIECE_STEMS.has(stem)
+        ? 'drum_kit'
+        : stem && DEREVERB_STEM_NAMES.has(stem)
+          ? 'dereverb'
+          : stem && DEBLEED_STEM_NAMES.has(stem)
+            ? 'debleed'
+            : '6stem');
   const label =
-    resolved === '6stem'
-      ? 'msst-mimo-6stem'
-      : resolved === 'drum_kit'
-        ? 'msst-drum-kit'
-        : resolved === 'dereverb'
-          ? 'msst-dereverb'
-          : resolved === 'debleed'
-            ? 'msst-debleed'
-            : resolved === 'bs_roformer'
-              ? 'bs-roformer-ep317'
-              : resolved === 'hybrid'
-                ? 'hybrid-roformer-htdemucs'
-                : resolved === 'stems_cpp'
-                  ? 'stems-cpp-gguf'
-                  : 'demucs-htdemucs';
+    resolved === 'drum_kit'
+      ? 'msst-drum-kit'
+      : resolved === 'dereverb'
+        ? 'msst-dereverb'
+        : resolved === 'debleed'
+          ? 'msst-debleed'
+          : 'msst-mimo-6stem';
   return { workerModel: resolved, modelLabel: label };
 }
 
