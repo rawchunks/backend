@@ -3,7 +3,7 @@ import { networkInterfaces } from 'node:os';
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { blake3 } from '@noble/hashes/blake3.js';
-import { encodeWave, extractWavBipolarPeaks, setInMemoryPeaks } from '../editing/audio.js';
+import { encodeWave, setInMemoryPeaks } from '../editing/audio.js';
 import { assertPublicUrl, isPrivateHost, readBoundedBody } from './http.js';
 import {
   MAX_OBJECT_BYTES,
@@ -71,6 +71,7 @@ interface InFlightUpload {
   bufferPromise?: Promise<{ buffer: Buffer; contentType: string }>;
   contentType: string;
   etag?: string;
+  workerSource?: string;
   uploadPromise: Promise<string>;
   uploading: boolean;
 }
@@ -85,7 +86,7 @@ interface CachedMedia {
 const MAX_MEDIA_CACHE_BYTES = 256 * 1024 * 1024;
 const MAX_MEDIA_CACHE_ENTRIES = 128;
 const MAX_MEDIA_CACHE_ITEM_BYTES = 48 * 1024 * 1024;
-const MAX_OPEN_RANGE_BYTES = 2 * 1024 * 1024;
+const MAX_OPEN_RANGE_BYTES = 8 * 1024 * 1024;
 const MAX_VALKEY_BLOB_BYTES = 8 * 1024 * 1024;
 const SYNC_VALKEY_BLOB_BYTES = 4 * 1024 * 1024;
 const MAX_WORKER_PATH_ENTRIES = 512;
@@ -100,6 +101,7 @@ const workerLocalPaths = new Map<string, { path: string; expiresAt: number }>();
 
 let valkeyModule: Promise<typeof import('../broker/valkey.js')> | null = null;
 let wipModule: Promise<typeof import('../broker/wip.js')> | null = null;
+let codecModule: Promise<typeof import('../editing/codec.js')> | null = null;
 
 function loadValkey() {
   return (valkeyModule ??= import('../broker/valkey.js'));
@@ -107,6 +109,10 @@ function loadValkey() {
 
 function loadWip() {
   return (wipModule ??= import('../broker/wip.js'));
+}
+
+function loadCodec() {
+  return (codecModule ??= import('../editing/codec.js'));
 }
 
 function hasValkeyConfig(): boolean {
@@ -347,6 +353,7 @@ function readMediaCache(destination: string): { buffer: Buffer; contentType: str
 
 async function readLocalMedia(
   destination: string,
+  options: { awaitInFlight?: boolean } = {},
 ): Promise<{ buffer: Buffer; contentType: string; etag: string } | null> {
   const local = inFlightUploads.get(destination);
   if (local) {
@@ -356,7 +363,7 @@ async function readLocalMedia(
       }
       return { buffer: local.buffer, contentType: local.contentType, etag: local.etag };
     }
-    if (local.bufferPromise) {
+    if (local.bufferPromise && options.awaitInFlight !== false) {
       try {
         const fetched = await local.bufferPromise;
         if (!local.etag) {
@@ -380,25 +387,21 @@ function cacheWavPeaks(destination: string, buf: Buffer): void {
   ) {
     return;
   }
-  try {
-    const peaks = extractWavBipolarPeaks(buf, 512);
-    setInMemoryPeaks(destination, peaks);
-    setInMemoryPeaks(`${destination}|512`, peaks);
-    if (hasValkeyConfig()) {
-      void loadWip()
-        .then(({ setCachedPeaks }) =>
-          Promise.all([
-            setCachedPeaks(`${destination}|512`, peaks),
-            setCachedPeaks(destination, peaks),
-          ]),
-        )
-        .catch((err) => {
-          console.warn('[r2] Failed to persist precomputed WAV peaks to Valkey:', destination, formatError(err));
-        });
-    }
-  } catch (err) {
-    console.warn('[r2] Skipping WAV peak precomputation:', destination, formatError(err));
-  }
+  void loadCodec()
+    .then(({ extractAudioPeaks }) => extractAudioPeaks(buf, 512))
+    .then((peaks) => {
+      setInMemoryPeaks(destination, peaks, 512);
+      if (hasValkeyConfig()) {
+        return loadWip()
+          .then(({ setCachedPeaks }) => setCachedPeaks(destination, peaks, 512))
+          .catch((err) => {
+            console.warn('[r2] Failed to persist precomputed WAV peaks to Valkey:', destination, formatError(err));
+          });
+      }
+    })
+    .catch((err) => {
+      console.warn('[r2] Skipping WAV peak precomputation:', destination, formatError(err));
+    });
 }
 
 async function readValkeyBlob(destination: string): Promise<{ buffer: Buffer; contentType: string } | null> {
@@ -440,6 +443,31 @@ async function readCachedMedia(
     }
   }
   return null;
+}
+
+async function uploadAndWarmR2(
+  bucket: R2Bucket,
+  key: string,
+  data: Buffer | Uint8Array,
+  contentType = 'audio/wav',
+  cacheControl?: string,
+  skipPeakWarm = false,
+): Promise<string> {
+  const effectiveCacheControl = resolveR2CacheControl(bucket, key, cacheControl);
+  const destination = await putR2Object(bucket, key, data, contentType, effectiveCacheControl);
+  if (bucket === 'versions' || bucket === 'songs') {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    if (/^audio\//i.test(contentType)) {
+      warmWavHeaderCache(destination, buf);
+      if (!skipPeakWarm && !process.env.VITEST) {
+        setImmediate(() => cacheWavPeaks(destination, buf));
+      }
+    }
+    if (!process.env.VITEST) {
+      cacheMediaEntry(destination, buf, contentType, 180_000);
+    }
+  }
+  return destination;
 }
 
 export async function uploadToR2(
