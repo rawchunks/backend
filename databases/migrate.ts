@@ -988,7 +988,7 @@ async function migrateVerification(): Promise<void> {
       id TEXT PRIMARY KEY,
       artist_id TEXT NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
       cluster SMALLINT DEFAULT 0 NOT NULL,
-      encoder TEXT DEFAULT 'redimnet2-b6-vox2-lm' NOT NULL,
+      encoder TEXT DEFAULT 'redimnet2-clean' NOT NULL,
       embedding vector(192) NOT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
       CONSTRAINT voiceprints_cluster_check CHECK (cluster >= 0 AND cluster <= 7)
@@ -1001,7 +1001,7 @@ async function migrateVerification(): Promise<void> {
     CREATE TABLE IF NOT EXISTS cohort (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
-      encoder TEXT DEFAULT 'redimnet2-b6-vox2-lm' NOT NULL,
+      encoder TEXT DEFAULT 'redimnet2-clean' NOT NULL,
       embedding vector(192) NOT NULL,
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
       CONSTRAINT cohort_kind_check CHECK (kind IN ('speech', 'singing'))
