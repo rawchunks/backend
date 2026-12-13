@@ -1377,6 +1377,7 @@ def evaluate_msst(
     null_dbs: list[float] = []
     pcentre_shifts: list[float] = []
     onset_f1s: list[float] = []
+    onset_eval_skipped_desynced = 0
 
     with torch.no_grad():
         for bi, batch in enumerate(val_loader):
@@ -1399,12 +1400,22 @@ def evaluate_msst(
             if mode == "drum_kit" and onset_logits_b is not None:
                 import mir_eval
 
-                stem_on_ref, _ = build_drum_onset_targets_from_stems(
-                    target_b, int(onset_logits_b.shape[-1]), hop_length=model.hop_length
-                )
+                stem_on_ref: Optional[torch.Tensor] = None
+                if midi_on_b is None or has_midi_b is None:
+                    stem_on_ref, _ = build_drum_onset_targets_from_stems(
+                        target_b, int(onset_logits_b.shape[-1]), hop_length=model.hop_length
+                    )
                 frame_sec = float(model.hop_length) / 48000.0
                 min_gap_frames = max(1, int(round(0.045 / frame_sec)))
                 for i in range(pred_np.shape[0]):
+                    if midi_on_b is not None and has_midi_b is not None:
+                        if not bool(has_midi_b[i]):
+                            onset_eval_skipped_desynced += 1
+                            continue
+                        ref_grid = midi_on_b[i].detach().cpu().numpy()
+                    else:
+                        assert stem_on_ref is not None
+                        ref_grid = stem_on_ref[i].detach().cpu().numpy()
                     pred_events = decode_neural_drum_onsets(
                         onset_logits_b[i],
                         vel_pred_b[i] if vel_pred_b is not None else None,
@@ -1412,8 +1423,6 @@ def evaluate_msst(
                         sample_rate=48000,
                         hop_length=model.hop_length,
                     )
-                    use_midi = midi_on_b is not None and has_midi_b is not None and bool(has_midi_b[i])
-                    ref_grid = midi_on_b[i].numpy() if use_midi else stem_on_ref[i].numpy()
                     total_tp = 0
                     total_ref = 0
                     total_est = 0
@@ -1494,6 +1503,8 @@ def evaluate_msst(
         metrics["pcentre_shift_ms"] = round(float(np.mean(pcentre_shifts)), 3)
     if mode == "drum_kit" and onset_f1s:
         metrics["drum_onset_f1"] = round(float(np.mean(onset_f1s)), 4)
+    if mode == "drum_kit" and onset_eval_skipped_desynced > 0:
+        metrics["onset_eval_skipped_desynced"] = float(onset_eval_skipped_desynced)
     if mode == "dereverb" and "dry_sisdr_db" in metrics and mix_sisdr_in:
         metrics["sisdr_gain_db"] = round(metrics["dry_sisdr_db"] - float(np.median(mix_sisdr_in)), 4)
     if mode == "debleed" and "clean_sdr_db" in metrics and mix_sdr_in:
@@ -1531,12 +1542,10 @@ def run_msst_backward_step(
                 pred = model(mix_b)
                 onset_logits = vel_pred = None
             onset_tgt = vel_tgt = None
+            onset_valid_mask = None
             if is_drum_kit and onset_logits is not None:
-                stem_on, stem_vel = build_drum_onset_targets_from_stems(
-                    target_b, int(onset_logits.shape[-1]), hop_length=base.hop_length
-                )
+                tf_len = int(onset_logits.shape[-1])
                 if midi_on_b is not None and midi_vel_b is not None and has_midi_b is not None:
-                    tf_len = int(onset_logits.shape[-1])
                     m_on = (
                         F.interpolate(midi_on_b, size=tf_len, mode="linear", align_corners=False)
                         if midi_on_b.shape[-1] != tf_len
@@ -1547,11 +1556,13 @@ def run_msst_backward_step(
                         if midi_vel_b.shape[-1] != tf_len
                         else midi_vel_b
                     )
-                    m_mask = has_midi_b.view(-1, 1, 1)
-                    onset_tgt = torch.where(m_mask, m_on, stem_on)
-                    vel_tgt = torch.where(m_mask, m_vel, stem_vel)
+                    onset_tgt = m_on
+                    vel_tgt = m_vel
+                    onset_valid_mask = has_midi_b
                 else:
-                    onset_tgt, vel_tgt = stem_on, stem_vel
+                    onset_tgt, vel_tgt = build_drum_onset_targets_from_stems(
+                        target_b, tf_len, hop_length=base.hop_length
+                    )
             loss_p1, metrics = compute_mimo_separator_loss(
                 pred,
                 target_b,
@@ -1565,6 +1576,8 @@ def run_msst_backward_step(
                 onset_targets=onset_tgt,
                 velocity_pred=vel_pred,
                 velocity_targets=vel_tgt,
+                onset_weight=1.0 if is_drum_kit else 0.25,
+                onset_valid_mask=onset_valid_mask,
                 stem_hf_cutoffs=hf_b,
             )
         pred_detached = pred.detach() if run_p2 else None
@@ -1664,6 +1677,157 @@ def _assert_zero_msst_split_leakage(
     overlap_vocals = set(train_vocals) & set(val_vocals)
     if overlap_vocals:
         raise ValueError(f"MSST train/val vocal pool leakage detected: {sorted(overlap_vocals)[:5]}")
+
+
+def _msst_checkpoint_score(mode: str, val_m: Mapping[str, float]) -> float:
+    """Gate-aware checkpoint score: `+100.0` tier when ALL `MODE_QUALITY_GATES[mode]` pass, plus primary quality score."""
+    if mode not in MODE_QUALITY_GATES:
+        raise ValueError(f"Unsupported MSST mode for checkpoint scoring: {mode}")
+    if mode == "drum_kit":
+        mean_sdr = float(val_m.get("mean_sdr_db", float("nan")))
+        if not math.isfinite(mean_sdr):
+            return -1e9
+        onset_f1 = float(val_m.get("drum_onset_f1", float("nan")))
+        primary = mean_sdr + (10.0 * onset_f1 if math.isfinite(onset_f1) else 0.0)
+    elif mode == "dereverb":
+        primary = float(val_m.get("dry_sisdr_db", val_m.get("mean_sdr_db", float("nan"))))
+        if not math.isfinite(primary):
+            return -1e9
+    elif mode == "debleed":
+        primary = float(val_m.get("clean_sdr_db", val_m.get("mean_sdr_db", float("nan"))))
+        if not math.isfinite(primary):
+            return -1e9
+    else:
+        primary = float(val_m.get("mean_sdr_db", float("nan")))
+        if not math.isfinite(primary):
+            return -1e9
+
+    gates = MODE_QUALITY_GATES[mode]
+    passes_all = bool(gates)
+    for key, (op, thr) in gates.items():
+        if key not in val_m:
+            passes_all = False
+            break
+        val = float(val_m[key])
+        if not math.isfinite(val) or (op == "ge" and val < thr) or (op == "le" and val > thr):
+            passes_all = False
+            break
+    return (100.0 if passes_all else 0.0) + primary
+
+
+_ONSET_STEM_PROJ_KEYS: tuple[str, str] = ("onset_stem_proj.weight", "onset_stem_proj.bias")
+
+
+def _load_msst_resume_state(
+    raw_model: BSRoFormerSeparator,
+    ema: ModelEMA,
+    optim: torch.optim.Optimizer,
+    sched: Any,
+    ckpt: Mapping[str, Any],
+    *,
+    is_main: bool,
+    mode: str,
+    best_ckpt: Optional[Path] = None,
+) -> tuple[int, float]:
+    """Load MSST resume checkpoint strictly, or perform one-time zero-init `onset_stem_proj` warm-resume."""
+    ckpt_model = ckpt.get("model")
+    if not isinstance(ckpt_model, Mapping):
+        raise RuntimeError(f"[retrain-msst:{mode}] Resume checkpoint missing valid 'model' state_dict")
+
+    expected_keys = set(raw_model.state_dict().keys())
+    ckpt_keys = set(ckpt_model.keys())
+    missing = expected_keys - ckpt_keys
+    unexpected = ckpt_keys - expected_keys
+
+    if not missing and not unexpected:
+        raw_model.load_state_dict(ckpt_model, strict=True)
+        if "ema" in ckpt:
+            ema.load_state_dict(ckpt["ema"])
+        if "optim" in ckpt:
+            optim.load_state_dict(ckpt["optim"])
+        if "sched" in ckpt:
+            sched.load_state_dict(ckpt["sched"])
+        step = int(ckpt.get("step", 0))
+        best_score = float(ckpt.get("best_score", -1e9))
+        return step, best_score
+
+    if (
+        raw_model.enable_onset_head
+        and raw_model.onset_stem_proj is not None
+        and missing == set(_ONSET_STEM_PROJ_KEYS)
+        and not unexpected
+    ):
+        incompatible = raw_model.load_state_dict(ckpt_model, strict=False)
+        if set(incompatible.missing_keys) != set(_ONSET_STEM_PROJ_KEYS) or incompatible.unexpected_keys:
+            raise RuntimeError(
+                f"[retrain-msst:{mode}] Unexpected state_dict mismatch during onset_stem_proj warm-resume: "
+                f"missing={sorted(incompatible.missing_keys)} unexpected={sorted(incompatible.unexpected_keys)}"
+            )
+        nn.init.zeros_(raw_model.onset_stem_proj.weight)
+        nn.init.zeros_(raw_model.onset_stem_proj.bias)
+
+        if "ema" in ckpt:
+            ema.load_state_dict(ckpt["ema"])
+        raw_sd = raw_model.state_dict()
+        for key in _ONSET_STEM_PROJ_KEYS:
+            target_dev = ema.shadow[key].device if key in ema.shadow else raw_sd[key].device
+            ema.shadow[key] = raw_sd[key].detach().to(device=target_dev, dtype=torch.float32).clone()
+
+        preserved_params = 0
+        if "optim" in ckpt:
+            named_params = list(raw_model.named_parameters())
+            if [name for name, _ in named_params[-2:]] != list(_ONSET_STEM_PROJ_KEYS):
+                raise RuntimeError(
+                    f"[retrain-msst:{mode}] Expected last two model parameters to be {list(_ONSET_STEM_PROJ_KEYS)}, "
+                    f"got {[name for name, _ in named_params[-2:]]}"
+                )
+            old_opt = ckpt["optim"]
+            old_groups = old_opt.get("param_groups") if isinstance(old_opt, Mapping) else None
+            if not isinstance(old_groups, list) or len(old_groups) != 1 or len(optim.param_groups) != 1:
+                raise RuntimeError(
+                    f"[retrain-msst:{mode}] Cannot warm-resume AdamW state: expected single param_group, "
+                    f"got ckpt={len(old_groups) if isinstance(old_groups, list) else None} cur={len(optim.param_groups)}"
+                )
+            old_group = old_groups[0]
+            cur_params = optim.param_groups[0]["params"]
+            n_cur = len(cur_params)
+            n_old = n_cur - len(_ONSET_STEM_PROJ_KEYS)
+            old_param_ids = list(old_group.get("params") or ())
+            if len(old_param_ids) != n_old or old_param_ids != list(range(n_old)):
+                raise RuntimeError(
+                    f"[retrain-msst:{mode}] Cannot warm-resume AdamW state: expected {n_old} contiguous old params, "
+                    f"got {len(old_param_ids)}"
+                )
+            old_state_map = old_opt.get("state") or {}
+            extra_opt_keys = set(old_state_map.keys()) - set(range(n_old))
+            if extra_opt_keys:
+                raise RuntimeError(
+                    f"[retrain-msst:{mode}] Unexpected AdamW state indices in pre-upgrade checkpoint: {sorted(extra_opt_keys)[:5]}"
+                )
+            merged_state = {i: old_state_map[i] for i in range(n_old) if i in old_state_map}
+            merged_group = {**old_group, "params": list(range(n_cur))}
+            optim.load_state_dict({"state": merged_state, "param_groups": [merged_group]})
+            preserved_params = len(merged_state)
+
+        if "sched" in ckpt:
+            sched.load_state_dict(ckpt["sched"])
+
+        step = int(ckpt.get("step", 0))
+        best_score = -1e9
+        if is_main and best_ckpt is not None and best_ckpt.is_file():
+            best_ckpt.unlink()
+        if is_main:
+            print(
+                f"[retrain-msst:{mode}] Warm-resumed pre-onset_stem_proj checkpoint at step {step} "
+                f"(preserved {preserved_params} AdamW states, zero-init onset_stem_proj, reset best_score=-1e9)",
+                flush=True,
+            )
+        return step, best_score
+
+    raise RuntimeError(
+        f"[retrain-msst:{mode}] Incompatible checkpoint state_dict: "
+        f"missing={sorted(missing)} unexpected={sorted(unexpected)}"
+    )
 
 
 def train_msst(
