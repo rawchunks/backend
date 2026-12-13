@@ -475,6 +475,11 @@ async function assertChunkReadAccess(
   requestedSongId: string | null,
 ): Promise<string> {
   const hash = normalizeBlake3Hex(rawHash);
+  const authzKey = chunkAuthzCacheKey(userAddress, hash, requestedSongId);
+  if (hasCachedChunkAuthz(authzKey)) {
+    return hash;
+  }
+
   let isAdmin = false;
   try {
     const pair = await getWalletPair(userAddress);
@@ -491,6 +496,7 @@ async function assertChunkReadAccess(
       throw new RequestError('Chunk not found for this song', 404);
     }
     if (blob.song_id === requestedSongId || (await hasLaneReference(requestedSongId, hash))) {
+      rememberChunkAuthz(authzKey);
       return hash;
     }
     throw new RequestError('Chunk does not belong to this song', 403);
@@ -499,11 +505,15 @@ async function assertChunkReadAccess(
   if (!blob) {
     throw new RequestError('Chunk not found', 404);
   }
-  if (isAdmin) return hash;
+  if (isAdmin) {
+    rememberChunkAuthz(authzKey);
+    return hash;
+  }
 
   if (blob.created_by) {
     try {
       await guard.checkUserOrPair(userAddress, blob.created_by);
+      rememberChunkAuthz(authzKey);
       return hash;
     } catch (err) {
       if ((err as { statusCode?: number })?.statusCode !== 403) {
@@ -529,6 +539,7 @@ async function assertChunkReadAccess(
   };
 
   if (blob.song_id && (await canAccessSong(blob.song_id))) {
+    rememberChunkAuthz(authzKey);
     return hash;
   }
 
@@ -540,6 +551,7 @@ async function assertChunkReadAccess(
       .limit(10);
     for (const ref of refLanes) {
       if (ref.song_id && (await canAccessSong(ref.song_id))) {
+        rememberChunkAuthz(authzKey);
         return hash;
       }
     }
