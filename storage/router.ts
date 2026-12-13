@@ -325,6 +325,61 @@ async function filterAccessibleCheckHashes(
     }
   }
 
+  const accessibleSet = new Set<string>();
+
+  if (requestedSongId) {
+    const needsLaneCheck: string[] = [];
+    for (const hash of unique) {
+      const blob = byHash.get(hash);
+      if (!blob) continue;
+      if (blob.song_id === requestedSongId) {
+        accessibleSet.add(hash);
+      } else {
+        needsLaneCheck.push(hash);
+      }
+    }
+    if (needsLaneCheck.length > 0) {
+      const matchedLanes = await songDb
+        .select({ blob_hash: lanes.blob_hash })
+        .from(lanes)
+        .where(and(eq(lanes.song_id, requestedSongId), inArray(lanes.blob_hash, needsLaneCheck)))
+        .limit(needsLaneCheck.length);
+      for (const row of matchedLanes) {
+        if (row && typeof row.blob_hash === 'string') {
+          accessibleSet.add(row.blob_hash);
+        }
+      }
+    }
+    return { unique, accessible: unique.filter((hash) => accessibleSet.has(hash)) };
+  }
+
+  if (isAdmin) {
+    for (const hash of unique) {
+      if (byHash.has(hash)) accessibleSet.add(hash);
+    }
+    return { unique, accessible: unique.filter((hash) => accessibleSet.has(hash)) };
+  }
+
+  const ownerCheckCache = new Map<string, boolean>();
+  const uniqueCreators = Array.from(
+    new Set(
+      Array.from(byHash.values())
+        .map((blob) => blob.created_by)
+        .filter((creator): creator is string => typeof creator === 'string' && creator.length > 0),
+    ),
+  );
+  await runBounded(uniqueCreators, CHECK_CONCURRENCY, async (creator) => {
+    try {
+      await guard.checkUserOrPair(userAddress, creator);
+      ownerCheckCache.set(creator, true);
+    } catch (err) {
+      if ((err as { statusCode?: number })?.statusCode !== 403) {
+        request.log.warn({ err }, '[StorageRouter] Owner comparison failed during chunk check');
+      }
+      ownerCheckCache.set(creator, false);
+    }
+  });
+
   const songAccessCache = new Map<string, boolean>();
   const canAccessSong = async (songId: string): Promise<boolean> => {
     const cached = songAccessCache.get(songId);
@@ -353,62 +408,64 @@ async function filterAccessibleCheckHashes(
     return allowed;
   };
 
-  const accessible: string[] = [];
+  const pendingSongIds = new Set<string>();
+  const remainingAfterOwner: string[] = [];
   for (const hash of unique) {
     const blob = byHash.get(hash);
     if (!blob) continue;
-
-    if (requestedSongId) {
-      if (blob.song_id === requestedSongId || (await hasLaneReference(requestedSongId, hash))) {
-        accessible.push(hash);
-      }
+    if (blob.created_by && ownerCheckCache.get(blob.created_by) === true) {
+      accessibleSet.add(hash);
       continue;
     }
-
-    if (isAdmin) {
-      accessible.push(hash);
-      continue;
-    }
-
-    if (blob.created_by) {
-      let ownerMatch = false;
-      try {
-        await guard.checkUserOrPair(userAddress, blob.created_by);
-        ownerMatch = true;
-      } catch (err) {
-        if ((err as { statusCode?: number })?.statusCode !== 403) {
-          request.log.warn({ err }, '[StorageRouter] Owner comparison failed during chunk check');
-        }
-      }
-      if (ownerMatch) {
-        accessible.push(hash);
-        continue;
-      }
-    }
-
-    if (blob.song_id && (await canAccessSong(blob.song_id))) {
-      accessible.push(hash);
-      continue;
-    }
-
-    const refLanes = await songDb
-      .select({ song_id: lanes.song_id })
-      .from(lanes)
-      .where(eq(lanes.blob_hash, hash))
-      .limit(10);
-    let laneAllowed = false;
-    for (const ref of refLanes) {
-      if (ref.song_id && (await canAccessSong(ref.song_id))) {
-        laneAllowed = true;
-        break;
-      }
-    }
-    if (laneAllowed) {
-      accessible.push(hash);
+    remainingAfterOwner.push(hash);
+    if (blob.song_id) {
+      pendingSongIds.add(blob.song_id);
     }
   }
 
-  return { unique, accessible };
+  if (pendingSongIds.size > 0) {
+    await runBounded(Array.from(pendingSongIds), CHECK_CONCURRENCY, async (songId) => {
+      await canAccessSong(songId);
+    });
+  }
+
+  const needsLaneCheck: string[] = [];
+  for (const hash of remainingAfterOwner) {
+    const blob = byHash.get(hash)!;
+    if (blob.song_id && songAccessCache.get(blob.song_id) === true) {
+      accessibleSet.add(hash);
+    } else {
+      needsLaneCheck.push(hash);
+    }
+  }
+
+  if (needsLaneCheck.length > 0) {
+    const refLanes = await songDb
+      .select({ blob_hash: lanes.blob_hash, song_id: lanes.song_id })
+      .from(lanes)
+      .where(inArray(lanes.blob_hash, needsLaneCheck))
+      .limit(needsLaneCheck.length * 10);
+
+    const extraSongIds = Array.from(
+      new Set(
+        refLanes
+          .map((ref) => ref?.song_id)
+          .filter((sid): sid is string => typeof sid === 'string' && sid.length > 0 && !songAccessCache.has(sid)),
+      ),
+    );
+    if (extraSongIds.length > 0) {
+      await runBounded(extraSongIds, CHECK_CONCURRENCY, async (songId) => {
+        await canAccessSong(songId);
+      });
+    }
+    for (const ref of refLanes) {
+      if (ref && typeof ref.blob_hash === 'string' && ref.song_id && songAccessCache.get(ref.song_id) === true) {
+        accessibleSet.add(ref.blob_hash);
+      }
+    }
+  }
+
+  return { unique, accessible: unique.filter((hash) => accessibleSet.has(hash)) };
 }
 
 async function assertChunkReadAccess(
