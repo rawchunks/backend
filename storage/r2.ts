@@ -965,17 +965,178 @@ function resolveServeRedirectCacheControl(destination: string): string {
   return 'public, max-age=3600';
 }
 
+async function streamR2Media(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  destination: string,
+  defaultContentType: string,
+): Promise<FastifyReply> {
+  if (!parseR2Url(destination)) {
+    setMediaCrossOriginHeaders(request, reply);
+    return reply.status(400).send({ error: 'Invalid media destination' });
+  }
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30_000);
+  timeout.unref?.();
+  const onClientClose = () => {
+    if (!reply.raw?.writableEnded) {
+      controller.abort();
+    }
+  };
+  reply.raw?.once?.('close', onClientClose);
+  const detachClose = () => {
+    reply.raw?.off?.('close', onClientClose);
+  };
+
+  try {
+    const headers: Record<string, string> = {};
+    const rawRange = typeof request.headers.range === 'string' ? request.headers.range.trim() : '';
+    if (rawRange) {
+      const parsedRange = parseByteRange(rawRange);
+      if (
+        parsedRange &&
+        parsedRange.start !== undefined &&
+        parsedRange.end === undefined &&
+        Number.isSafeInteger(parsedRange.start) &&
+        parsedRange.start >= 0
+      ) {
+        headers.Range = `bytes=${parsedRange.start}-${parsedRange.start + MAX_OPEN_RANGE_BYTES - 1}`;
+      } else {
+        headers.Range = rawRange;
+      }
+    }
+    const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : '';
+    if (ifNoneMatch) {
+      headers['If-None-Match'] = ifNoneMatch;
+    }
+
+    const res = await fetch(destination, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: controller.signal,
+    });
+    clearTimeout(timeout);
+
+    const cacheControl = isImmutableMediaDestination(destination) ? 'private, max-age=300' : 'private, no-cache';
+
+    if (res.status === 304) {
+      setMediaCrossOriginHeaders(request, reply);
+      reply.header('Cache-Control', cacheControl);
+      const etag = res.headers.get('etag');
+      if (etag) reply.header('ETag', etag);
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel 304 direct R2 body:', formatError(err));
+      });
+      detachClose();
+      return reply.status(304).send();
+    }
+
+    if (res.status === 416) {
+      setMediaCrossOriginHeaders(request, reply);
+      reply.header('Accept-Ranges', 'bytes');
+      const contentRange = res.headers.get('content-range');
+      if (contentRange) reply.header('Content-Range', contentRange);
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel 416 direct R2 body:', formatError(err));
+      });
+      detachClose();
+      return reply.status(416).send();
+    }
+
+    if (res.status !== 200 && res.status !== 206) {
+      void res.body?.cancel().catch((err) => {
+        console.warn('[r2] Failed to cancel non-2xx direct R2 body:', formatError(err));
+      });
+      detachClose();
+      setMediaCrossOriginHeaders(request, reply);
+      reply.header('Cache-Control', 'no-store');
+      const status = res.status === 404 ? 404 : 502;
+      return reply.status(status).send({ error: status === 404 ? 'Media not found' : 'Failed to stream media' });
+    }
+
+    const contentType = res.headers.get('content-type') || defaultContentType;
+    const contentRange = res.headers.get('content-range');
+    const contentLength = res.headers.get('content-length');
+    const acceptRanges = res.headers.get('accept-ranges') || 'bytes';
+    const etag = res.headers.get('etag');
+
+    setMediaCrossOriginHeaders(request, reply);
+    reply.header('Accept-Ranges', acceptRanges);
+    reply.header('Cache-Control', cacheControl);
+    reply.header('Content-Type', contentType);
+    if (etag) reply.header('ETag', etag);
+    if (contentRange) reply.header('Content-Range', contentRange);
+    if (contentLength) reply.header('Content-Length', contentLength);
+
+    if (res.body) {
+      const stream = Readable.fromWeb(res.body as any);
+      stream.once('end', detachClose);
+      stream.once('close', detachClose);
+      stream.once('error', detachClose);
+      return reply.status(res.status).send(stream);
+    }
+    const body = Buffer.from(await res.arrayBuffer());
+    detachClose();
+    if (!etag) reply.header('ETag', computeMediaEtag(destination, body));
+    if (!contentLength) reply.header('Content-Length', body.byteLength);
+    return reply.status(res.status).send(body);
+  } catch (err) {
+    clearTimeout(timeout);
+    detachClose();
+    console.warn('[r2] Direct R2 media stream failed:', destination, formatError(err));
+    if (reply.sent) return reply;
+    setMediaCrossOriginHeaders(request, reply);
+    reply.header('Cache-Control', 'no-store');
+    return reply.status(502).send({ error: 'Failed to stream media' });
+  }
+}
+
+async function serveFinishedMedia(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  destination: string,
+  defaultContentType: string,
+  redirectCacheControl: string,
+): Promise<FastifyReply> {
+  if (isAuthenticatedMediaRequest(request)) {
+    return streamR2Media(request, reply, destination, defaultContentType);
+  }
+  setMediaCrossOriginHeaders(request, reply);
+  reply.header('Cache-Control', redirectCacheControl);
+  return reply.redirect(destination, 302);
+}
+
 export async function serveMedia(
   request: FastifyRequest,
   reply: FastifyReply,
   destination: string,
   defaultContentType = 'application/octet-stream',
 ): Promise<FastifyReply> {
-  const local = await readLocalMedia(destination);
+  const local = await readLocalMedia(destination, { awaitInFlight: false });
   if (local) {
     return serveBuffer(request, reply, destination, local, defaultContentType);
   }
+
+  const localEntry = inFlightUploads.get(destination);
+  if (localEntry?.uploading && localEntry.workerSource && localEntry.workerSource !== destination) {
+    const proxied = await proxyWorkerMedia(request, reply, localEntry.workerSource, defaultContentType);
+    if (proxied || reply.sent) return reply;
+    const localReady = await readLocalMedia(destination, { awaitInFlight: true });
+    if (localReady) {
+      return serveBuffer(request, reply, destination, localReady, defaultContentType);
+    }
+    if (localEntry.uploading) {
+      await waitForInFlightAudio(destination);
+      const cachedAfterWait = readMediaCache(destination);
+      if (cachedAfterWait) {
+        return serveBuffer(request, reply, destination, cachedAfterWait, defaultContentType);
+      }
+    }
+  }
+
   const redirectCacheControl = resolveServeRedirectCacheControl(destination);
+  let uploadUncertain = false;
 
   if (hasValkeyConfig()) {
     let workerSource: string | null = null;
@@ -987,21 +1148,26 @@ export async function serveMedia(
         `r2:uploading:${destination}`,
       );
     } catch (err) {
+      uploadUncertain = true;
       console.warn('[r2] Serve media in-flight check failed:', destination, formatError(err));
     }
 
     if (!workerSource && !uploading) {
-      setMediaCrossOriginHeaders(reply);
-      reply.header('Cache-Control', redirectCacheControl);
-      return reply.redirect(destination, 302);
+      return serveFinishedMedia(
+        request,
+        reply,
+        destination,
+        defaultContentType,
+        uploadUncertain ? 'no-store' : redirectCacheControl,
+      );
     }
 
     if (workerSource && workerSource !== destination) {
       const proxied = await proxyWorkerMedia(request, reply, workerSource, defaultContentType);
       if (proxied || reply.sent) return reply;
-      setMediaCrossOriginHeaders(reply);
-      reply.header('Cache-Control', redirectCacheControl);
-      return reply.redirect(destination, 302);
+      if (!uploading) {
+        return serveFinishedMedia(request, reply, destination, defaultContentType, redirectCacheControl);
+      }
     }
 
     if (uploading) {
@@ -1011,23 +1177,48 @@ export async function serveMedia(
         cacheMediaEntry(destination, blob.buffer, blob.contentType, 90_000, etag);
         return serveBuffer(request, reply, destination, { ...blob, etag }, defaultContentType);
       }
+      let stillUploading = true;
       try {
         const { valkeyWips } = await loadValkey();
         const uploadingKey = `r2:uploading:${destination}`;
         for (let attempt = 0; attempt < 100; attempt++) {
-          const stillUploading = await valkeyWips.exists(uploadingKey);
-          if (!stillUploading) break;
+          const exists = await valkeyWips.exists(uploadingKey);
+          if (!exists) {
+            stillUploading = false;
+            break;
+          }
           await new Promise((r) => setTimeout(r, 150));
         }
       } catch (err) {
         console.warn('[r2] Wait for peer R2 upload failed:', destination, formatError(err));
       }
+      if (stillUploading) {
+        uploadUncertain = true;
+      }
+      const localAfterWait = readMediaCache(destination);
+      if (localAfterWait) {
+        return serveBuffer(request, reply, destination, localAfterWait, defaultContentType);
+      }
+    }
+  } else if (localEntry?.uploading) {
+    const localReady = await readLocalMedia(destination, { awaitInFlight: true });
+    if (localReady) {
+      return serveBuffer(request, reply, destination, localReady, defaultContentType);
+    }
+    await waitForInFlightAudio(destination);
+    const localAfterWait = readMediaCache(destination);
+    if (localAfterWait) {
+      return serveBuffer(request, reply, destination, localAfterWait, defaultContentType);
     }
   }
 
-  setMediaCrossOriginHeaders(reply);
-  reply.header('Cache-Control', redirectCacheControl);
-  return reply.redirect(destination, 302);
+  return serveFinishedMedia(
+    request,
+    reply,
+    destination,
+    defaultContentType,
+    uploadUncertain ? 'no-store' : redirectCacheControl,
+  );
 }
 
 export async function readAudio(
