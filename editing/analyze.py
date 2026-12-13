@@ -677,7 +677,7 @@ def _build_bar_phase_hmm(
     clean_meters = tuple(dict.fromkeys(int(m) for m in meters if int(m) >= 2))
     if not clean_meters:
         raise ValueError("meters must contain at least one integer >= 2")
-    state_meta: list[tuple[int, int]] = [(0, -1)]
+    state_meta: list[tuple[int, int]] = []
     meter_to_start: dict[int, int] = {}
     for m in clean_meters:
         meter_to_start[m] = len(state_meta)
@@ -687,26 +687,15 @@ def _build_bar_phase_hmm(
     is_db = np.asarray([pos == 0 for _m, pos in state_meta], dtype=bool)
     state_meters = np.asarray([m for m, _pos in state_meta], dtype=np.int32)
 
-    p_none = 0.12
-    p_per_meter = (1.0 - p_none) / float(len(clean_meters))
+    p_per_meter = 1.0 / float(len(clean_meters))
     init_p = np.zeros(n_states, dtype=np.float64)
-    init_p[0] = p_none
     for s_idx, (m, _pos) in enumerate(state_meta):
-        if s_idx > 0:
-            init_p[s_idx] = p_per_meter / float(m)
+        init_p[s_idx] = p_per_meter / float(m)
 
     trans = np.zeros((n_states, n_states), dtype=np.float64)
-    p_enter_total = 0.02
-    trans[0, 0] = 1.0 - p_enter_total
-    for m in clean_meters:
-        trans[0, meter_to_start[m]] = p_enter_total / float(len(clean_meters))
-
     p_slip = 0.003
-    p_switch = 0.003
-    p_exit = 0.003
+    p_switch = 0.015
     for s_idx, (m, pos) in enumerate(state_meta):
-        if s_idx == 0:
-            continue
         base = meter_to_start[m]
         nxt = base + ((pos + 1) % m)
         used = 0.0
@@ -723,8 +712,6 @@ def _build_bar_phase_hmm(
                 if m2 != m:
                     trans[s_idx, meter_to_start[m2]] += p_switch
                     used += p_switch
-            trans[s_idx, 0] += p_exit
-            used += p_exit
         trans[s_idx, nxt] += max(1e-6, 1.0 - used)
 
     neg_inf = -1e9
@@ -739,7 +726,7 @@ def decode_beats_and_downbeats(
     *,
     fps: float = BEAT_FPS,
     beat_threshold: float = 0.50,
-    downbeat_threshold: float = 0.50,
+    downbeat_threshold: float = 0.35,
     min_beat_gap_sec: float = 0.20,
     nms_radius_frames: int = 3,
     beat_lock_radius_frames: int = 1,
@@ -774,6 +761,9 @@ def decode_beats_and_downbeats(
         lo = max(0, int(math.floor(center)) - lock_r)
         hi = min(n_db - 1, int(math.ceil(center)) + lock_r)
         sync_probs[idx] = float(np.max(dp_arr[lo : hi + 1])) if lo <= hi else 0.0
+
+    if float(np.max(sync_probs)) < 0.05:
+        return beat_times, np.zeros((0,), dtype=np.float64), beat_strengths, np.zeros((len(peaks),), dtype=bool), None
 
     eps = 1e-6
     p_clamped = np.clip(sync_probs, eps, 1.0 - eps)
@@ -840,9 +830,9 @@ def predict_beats_onnx(
                 detected_bpm = cand_bpm
     bpm = round(float(hint_bpm), 2) if (hint_bpm is not None and 45.0 <= float(hint_bpm) <= 240.0) else round(detected_bpm, 2)
     resolved_meter = (
-        max(2, min(7, int(inferred_meter)))
+        _clamp_meter(inferred_meter)
         if (inferred_meter is not None and downbeat_times.size >= 2)
-        else max(2, min(7, int(meter or 4)))
+        else _clamp_meter(meter)
     )
     return {
         "beat_times": beat_times.astype(np.float32, copy=False),
