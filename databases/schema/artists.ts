@@ -2,7 +2,7 @@ import { pgTable, text, smallint, timestamp, index, uniqueIndex, check, vector }
 import { sql } from 'drizzle-orm';
 
 export const EMBEDDING_DIMENSIONS = 192;
-export const DEFAULT_ENCODER = 'redimnet2-b6-vox2-lm';
+export const DEFAULT_ENCODER = 'redimnet2-clean';
 
 export type ArtistSource = 'catalog' | 'optout';
 export type ArtistStatus = 'active' | 'disabled';
