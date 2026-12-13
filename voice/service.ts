@@ -1259,7 +1259,7 @@ export class VoiceService {
           {
             src_audio_path: eligibility.song.url,
             stem_type: 'lead',
-            model: 'bs_roformer',
+            model: '6stem',
             wait: true,
           },
           { idempotencyKey: `voice-song-clip-${voice.id}-${songId}` },
@@ -1700,7 +1700,7 @@ export class VoiceService {
       const baseTaskId = voice.task_id.replace(/-r\d+$/, '');
       const activeTaskId = dispatched ? `${baseTaskId}-r${nextAttempt}` : voice.task_id;
       const receipt = await this.d.worker.separate(
-        { src_audio_path: voice.metadata.source_url, stem_type: 'lead', model: 'bs_roformer' },
+        { src_audio_path: voice.metadata.source_url, stem_type: 'lead', model: '6stem' },
         { idempotencyKey: activeTaskId },
       );
       if (receipt.task_id !== activeTaskId) {
@@ -1713,7 +1713,7 @@ export class VoiceService {
           ...voice.metadata,
           extraction_dispatched: true,
           extraction_attempts: nextAttempt,
-          separator: 'bs_roformer',
+          separator: 'msst-mimo-6stem',
         },
         error: null,
       });
@@ -1748,7 +1748,7 @@ export class VoiceService {
         metadata: {
           ...voice.metadata,
           isolated_vocals: true,
-          separator: 'bs_roformer',
+          separator: 'msst-mimo-6stem',
           byte_length: audio.buffer.length,
         },
       });

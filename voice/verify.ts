@@ -408,7 +408,7 @@ async function isolateIfNeeded(
     {
       src_audio_path: verification.staging_url,
       stem_type: 'lead',
-      model: 'bs_roformer',
+      model: '6stem',
       wait: true,
     },
     { idempotencyKey: taskId },
