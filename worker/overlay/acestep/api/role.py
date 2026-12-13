@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -139,8 +140,47 @@ _AUDIO_MEDIA_TYPES = {
 }
 
 
+logger = logging.getLogger(__name__)
+
+
 def _infer_audio_media_type(filename: str) -> str:
     return _AUDIO_MEDIA_TYPES.get(Path(filename).suffix.lower(), "audio/wav")
+
+
+def _parse_byte_range(header: str, total: int) -> tuple[str, int, int]:
+    """Parse a single HTTP byte Range header without regex.
+
+    Returns ("ok", start, end), ("unsatisfiable", 0, 0), or ("ignore", 0, 0).
+    """
+    if total <= 0:
+        return ("unsatisfiable", 0, 0)
+    trimmed = header.strip()
+    if len(trimmed) < 7 or trimmed[:6].lower() != "bytes=":
+        return ("ignore", 0, 0)
+    spec = trimmed[6:].strip()
+    if not spec or "," in spec:
+        return ("ignore", 0, 0)
+    parts = spec.split("-")
+    if len(parts) != 2:
+        return ("ignore", 0, 0)
+    start_raw, end_raw = parts[0].strip(), parts[1].strip()
+    if not start_raw and not end_raw:
+        return ("ignore", 0, 0)
+    if start_raw and not (start_raw.isascii() and start_raw.isdigit()):
+        return ("ignore", 0, 0)
+    if end_raw and not (end_raw.isascii() and end_raw.isdigit()):
+        return ("ignore", 0, 0)
+    if start_raw:
+        start = int(start_raw)
+        end = min(total - 1, int(end_raw)) if end_raw else total - 1
+        if start >= total or start > end:
+            return ("unsatisfiable", 0, 0)
+        return ("ok", start, end)
+    suffix = int(end_raw)
+    if suffix <= 0:
+        return ("unsatisfiable", 0, 0)
+    start = max(0, total - suffix)
+    return ("ok", start, total - 1)
 
 
 def register_role_middleware(app):
@@ -208,13 +248,43 @@ def register_role_middleware(app):
                                 for off in range(0, len(buf), chunk):
                                     yield buf[off : off + chunk]
 
+                            total = len(raw)
+                            media_type = _infer_audio_media_type(name)
+                            range_header = request.headers.get("range", "")
+                            if range_header:
+                                kind, start, end = _parse_byte_range(range_header, total)
+                                if kind == "unsatisfiable":
+                                    return Response(
+                                        status_code=416,
+                                        headers={
+                                            "Content-Range": f"bytes */{total}",
+                                            "Accept-Ranges": "bytes",
+                                        },
+                                    )
+                                if kind == "ok":
+                                    sliced = raw[start : end + 1]
+                                    return StreamingResponse(
+                                        _iter_raw(sliced),
+                                        status_code=206,
+                                        media_type=media_type,
+                                        headers={
+                                            "Accept-Ranges": "bytes",
+                                            "Content-Range": f"bytes {start}-{end}/{total}",
+                                            "Content-Length": str(len(sliced)),
+                                        },
+                                    )
+
                             return StreamingResponse(
                                 _iter_raw(raw),
                                 status_code=200,
-                                media_type=_infer_audio_media_type(name),
+                                media_type=media_type,
+                                headers={
+                                    "Accept-Ranges": "bytes",
+                                    "Content-Length": str(total),
+                                },
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Cross-instance /v1/audio fallback failed for %s: %s", target, exc)
             elif response.status_code == 200 and os.getenv("K_SERVICE"):
                 # Cloud Run HTTP/1.1 rejects non-streaming responses > 32 MiB (e.g., 180s 48kHz stereo WAV = 33 MiB).
                 # Stripping Content-Length switches Uvicorn to Transfer-Encoding: chunked (unlimited streaming size).
