@@ -769,7 +769,7 @@ class IsolateRequest(BaseModel):
             "dereverb",
             "debleed",
         ]
-    ] = "htdemucs"
+    ] = "6stem"
     mimo_passes: int = Field(default=2, ge=1, le=3)
     audio_format: Optional[Literal["wav", "wav32", "flac", "mp3"]] = "flac"
     wait: bool = True
@@ -781,7 +781,7 @@ def _is_clean_room_only() -> bool:
 
 def _assert_model_allowed(model: Optional[str]) -> str:
     """Fail closed with HTTP 503 on permanently blocked or non-clean-room separation models."""
-    resolved = (model or "htdemucs").strip()
+    resolved = (model or "6stem").strip()
     if resolved == "duality_kara2":
         raise HTTPException(503, "This separation mode is temporarily unavailable")
     if _is_clean_room_only() and resolved not in _MSST_MODE_CONFIG:
@@ -939,12 +939,11 @@ def _resolve_weights_manifest_path(manifest_path: Optional[Path] = None) -> Opti
     if env_path:
         return Path(env_path)
     here = Path(__file__).resolve()
-    candidates = [
-        here.parents[4] / "weights.json",  # backend/worker/weights.json
-        here.parents[5] / "weights.json",
-        Path("/app/ACE-Step-1.5/weights.json"),
-        Path("/app/weights.json"),
-    ]
+    candidates: list[Path] = []
+    for depth in (3, 4, 5):  # /app/ACE-Step-1.5/weights.json, backend/worker/weights.json, backend/weights.json
+        if len(here.parents) > depth:
+            candidates.append(here.parents[depth] / "weights.json")
+    candidates.extend((Path("/app/ACE-Step-1.5/weights.json"), Path("/app/weights.json")))
     return next((p for p in candidates if p.is_file()), None)
 
 
@@ -1126,6 +1125,71 @@ def mimo_iterative_project(
     else:
         null_db = round(20.0 * math.log10(diff_rms / mix_rms), 2)
     return out_f32, null_db
+
+
+def extract_separated_stem_drum_onsets(
+    projected: dict[str, Any],
+    *,
+    stem_names: tuple[str, ...] = ("kick", "snare", "toms", "hihat", "cymbals"),
+    sample_rate: int = 48000,
+    hop_length: int = 512,
+    n_frames: int = 0,
+) -> tuple[Any, Any]:
+    """Derive frame-aligned `[K, Tf]` onset probabilities and velocities from separated 5-piece drum stems.
+
+    Uses exact cumulative-sum windowed RMS and positive attack flux with a sliding local median floor,
+    fusing seamlessly with the neural Separate-and-Detect onset head on non-SoundFont real-world drum timbres.
+    """
+    if np is None or sample_rate <= 0 or hop_length <= 0 or n_frames <= 0:
+        return None, None
+    probs = np.zeros((len(stem_names), n_frames), dtype=np.float32)
+    vels = np.zeros((len(stem_names), n_frames), dtype=np.float32)
+    win = max(64, hop_length * 2)
+    frame_sec = float(hop_length) / float(sample_rate)
+    med_frames = max(9, int(round(0.45 / frame_sec)) | 1)
+    min_env = {"kick": 0.020, "snare": 0.018, "toms": 0.020, "hihat": 0.010, "cymbals": 0.018}
+    min_flux = {"kick": 0.012, "snare": 0.012, "toms": 0.012, "hihat": 0.006, "cymbals": 0.010}
+
+    for ki, name in enumerate(stem_names):
+        arr = projected.get(name)
+        if arr is None:
+            continue
+        mono = np.asarray(arr, dtype=np.float32)
+        if mono.size == 0:
+            continue
+        if mono.ndim == 2:
+            mono = mono.mean(axis=0)
+        sq = mono * mono
+        cs = np.concatenate(([0.0], np.cumsum(sq, dtype=np.float64)))
+        idx = np.arange(n_frames, dtype=np.int64) * hop_length
+        s0 = np.clip(idx - (win // 2), 0, mono.size)
+        s1 = np.clip(idx + (win // 2), 0, mono.size)
+        denom = np.maximum(1, s1 - s0)
+        env = np.sqrt(np.maximum(0.0, (cs[s1] - cs[s0]) / denom)).astype(np.float32)
+        e_floor = min_env.get(name, 0.020)
+        f_floor = min_flux.get(name, 0.012)
+        if float(env.max()) < e_floor:
+            continue
+        flux = np.maximum(0.0, np.diff(env, prepend=0.0)).astype(np.float32)
+        if float(flux.max()) < f_floor:
+            continue
+        eff_med = min(med_frames, n_frames if (n_frames % 2 == 1) else max(1, n_frames - 1))
+        if eff_med >= 3:
+            padded = np.pad(flux, eff_med // 2, mode="edge")
+            bg = np.median(np.lib.stride_tricks.sliding_window_view(padded, eff_med), axis=-1).astype(np.float32)
+        else:
+            bg = np.zeros_like(flux)
+        active = flux[flux >= f_floor]
+        if active.size == 0:
+            continue
+        scale = max(float(np.percentile(active, 95)), f_floor * 2.0)
+        norm_flux = np.clip((flux - bg) / scale, 0.0, 1.0)
+        gate = (env >= e_floor) & (flux >= f_floor) & (norm_flux >= 0.35)
+        probs[ki] = np.where(gate, np.clip(0.45 + 0.54 * norm_flux, 0.0, 0.99), 0.0).astype(np.float32)
+        active_env = env[env >= e_floor]
+        e_ref = max(float(np.percentile(active_env, 98)) if active_env.size else 0.1, 0.05)
+        vels[ki] = np.clip(env / e_ref, 0.15, 1.0).astype(np.float32)
+    return probs, vels
 
 
 def decode_neural_drum_onsets(
@@ -2517,10 +2581,34 @@ class BSRoFormerSeparator(_TorchModule):
             )
             self.onset_logits_proj = torch.nn.Conv1d(self.dim, self.n_stems, kernel_size=1)
             self.onset_velocity_proj = torch.nn.Conv1d(self.dim, self.n_stems, kernel_size=1)
+            self.onset_stem_proj = torch.nn.Conv1d(self.n_stems * 3, self.dim, kernel_size=3, padding=1)
+            torch.nn.init.zeros_(self.onset_stem_proj.weight)
+            torch.nn.init.zeros_(self.onset_stem_proj.bias)
         else:
             self.onset_conv = None
             self.onset_logits_proj = None
             self.onset_velocity_proj = None
+            self.onset_stem_proj = None
+
+    @staticmethod
+    def _extract_stem_onset_features(
+        out_r: torch.Tensor,
+        out_i: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        mag_f = torch.sqrt(out_r.detach().float().pow(2) + out_i.detach().float().pow(2) + 1e-8).mean(dim=2)
+        log_e = torch.log1p(mag_f.pow(2).mean(dim=2).sqrt() * 10.0)
+        log_spec = torch.log1p(mag_f * 10.0)
+        spec_flux = torch.nn.functional.pad(
+            torch.nn.functional.relu(log_spec[..., 1:] - log_spec[..., :-1]).mean(dim=2),
+            (1, 0),
+        )
+        e_jump = torch.nn.functional.pad(
+            torch.nn.functional.relu(log_e[..., 1:] - log_e[..., :-1]),
+            (1, 0),
+        )
+        return torch.cat([log_e, spec_flux, e_jump], dim=1).to(dtype=dtype)
 
     def forward_with_onsets(
         self,
@@ -2567,12 +2655,20 @@ class BSRoFormerSeparator(_TorchModule):
         ).reshape(b, self.n_stems, 2, t_len)
         if not self.enable_onset_head or self.onset_conv is None:
             return out_wav, None, None
-        feat = self.onset_conv(h.mean(dim=2).transpose(1, 2).contiguous())
+        temporal = h.mean(dim=2).transpose(1, 2).contiguous()
+        if self.onset_stem_proj is not None:
+            temporal = temporal + self.onset_stem_proj(
+                self._extract_stem_onset_features(out_r, out_i, dtype=h.dtype)
+            )
+        feat = self.onset_conv(temporal)
         return out_wav, self.onset_logits_proj(feat), torch.sigmoid(self.onset_velocity_proj(feat))
 
     def forward(self, wav: torch.Tensor) -> torch.Tensor:
         out_wav, _, _ = self.forward_with_onsets(wav)
         return out_wav
+
+
+_extract_stem_onset_features = BSRoFormerSeparator._extract_stem_onset_features
 
 
 def resolve_msst_checkpoint_path(mode: str, *, model_dir: Optional[Path] = None) -> Path:
@@ -2618,6 +2714,56 @@ def get_msst_separator(mode: str, *, model_dir: Optional[Path] = None, manifest_
         model.load_state_dict(state, strict=True)
         _msst_models[mode] = model
         return model
+
+
+def warmup_msst_separator(mode: str) -> None:
+    """Load and run a 2s stereo dummy pass through clean-room MSST so weights & CUDA kernels are hot at boot."""
+    if mode not in _MSST_MODE_CONFIG:
+        raise ValueError(f"Unsupported MSST/MIMO mode: {mode}")
+    with _msst_lock(mode):
+        model = get_msst_separator(mode)
+        params_fn = getattr(model, "parameters", None)
+        first_param = next(iter(params_fn()), None) if callable(params_fn) else None
+        device = (
+            getattr(first_param, "device", None)
+            if first_param is not None
+            else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+        )
+        if device is None:
+            device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        is_cuda = getattr(device, "type", str(device)) == "cuda"
+        msst_stream = _get_sep_stream(mode) if is_cuda else None
+        stream_ctx = torch.cuda.stream(msst_stream) if msst_stream is not None else contextlib.nullcontext()
+        use_amp = is_cuda and hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
+        use_bf16 = (
+            use_amp
+            and hasattr(torch.cuda, "is_bf16_supported")
+            and bool(torch.cuda.is_bf16_supported())
+        )
+        amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
+        dummy_len = 48000 * 2
+        _wait_current_stream(msst_stream)
+        with torch.inference_mode(), stream_ctx, amp_ctx:
+            dummy = torch.zeros((1, 2, dummy_len), dtype=torch.float32, device=device)
+            if (
+                mode == "drum_kit"
+                and bool(getattr(model, "enable_onset_head", False))
+                and callable(getattr(model, "forward_with_onsets", None))
+            ):
+                _ = model.forward_with_onsets(dummy)
+            else:
+                _ = model(dummy)
+            del dummy
+        if msst_stream is not None:
+            msst_stream.synchronize()
+        elif is_cuda and hasattr(torch.cuda, "synchronize"):
+            torch.cuda.synchronize()
+        print(
+            f"[Separate] Clean-room MSST '{mode}' warmed up on {device} "
+            f"(amp={'bf16' if use_bf16 else ('fp16' if use_amp else 'fp32')})",
+            flush=True,
+        )
 
 
 def _execute_msst_mimo(
@@ -2784,21 +2930,51 @@ def _execute_msst_mimo(
         if stem_type == "lead" and "lead" not in all_names and "vocals" in all_names
         else stem_type
     )
-    wanted = all_names if effective_stem in ("all", None) else [effective_stem]
-    items = [(name, projected[name]) for name in wanted if name in projected]
+    if mode == "6stem" and effective_stem == "instrumental" and "vocals" in projected:
+        instrumental_np = np.ascontiguousarray(
+            mix_np.astype(np.float64) - projected["vocals"].astype(np.float64),
+            dtype=np.float32,
+        )
+        items = [("instrumental", instrumental_np)]
+    else:
+        wanted = all_names if effective_stem in ("all", None) else [effective_stem]
+        items = [(name, projected[name]) for name in wanted if name in projected]
     if not items:
         raise RuntimeError(f"MSST/MIMO mode '{mode}' does not produce stem_type='{stem_type}'")
 
     midi_onsets: Optional[list[dict[str, Any]]] = None
-    if mode == "drum_kit" and onset_probs_np is not None and onset_vel_np is not None:
-        midi_onsets = decode_neural_drum_onsets(
-            onset_probs_np,
-            onset_vel_np,
+    if mode == "drum_kit":
+        n_onset_frames = (
+            int(onset_probs_np.shape[-1])
+            if onset_probs_np is not None
+            else (int(mix_np.shape[-1]) // max(1, hop_length)) + 1
+        )
+        stem_probs_np, stem_vel_np = extract_separated_stem_drum_onsets(
+            projected,
+            stem_names=stem_names,
             sample_rate=sr,
             hop_length=hop_length,
-            stem_names=stem_names,
-            cancel_check=check_active_job_cancelled,
+            n_frames=n_onset_frames,
         )
+        fused_probs_np = onset_probs_np
+        fused_vel_np = onset_vel_np
+        if stem_probs_np is not None and stem_vel_np is not None:
+            if fused_probs_np is not None and fused_vel_np is not None:
+                use_stem = stem_probs_np > fused_probs_np
+                fused_probs_np = np.where(use_stem, stem_probs_np, fused_probs_np)
+                fused_vel_np = np.where(use_stem, stem_vel_np, fused_vel_np)
+            else:
+                fused_probs_np = stem_probs_np
+                fused_vel_np = stem_vel_np
+        if fused_probs_np is not None and fused_vel_np is not None:
+            midi_onsets = decode_neural_drum_onsets(
+                fused_probs_np,
+                fused_vel_np,
+                sample_rate=sr,
+                hop_length=hop_length,
+                stem_names=stem_names,
+                cancel_check=check_active_job_cancelled,
+            )
 
     paths: list[str] = []
     stems: dict[str, str] = {}
@@ -3011,7 +3187,7 @@ def _execute(
     source: Path,
     job_id: str,
     stem_type: str,
-    model: str = "htdemucs",
+    model: str = "6stem",
     audio_format: str = "flac",
     mimo_passes: int = 2,
     exclude_stems: Optional[set[str]] = None,
@@ -3563,7 +3739,7 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
                     source,
                     job_id,
                     req.get("stem_type", "all"),
-                    req.get("model", "htdemucs"),
+                    req.get("model") or "6stem",
                     req.get("audio_format") or "flac",
                     mimo_passes=int(req.get("mimo_passes", 2) or 2),
                 )
