@@ -681,6 +681,7 @@ export async function ensureDagSchema(): Promise<void> {
   `;
   await songSql`CREATE INDEX IF NOT EXISTS blobs_song_idx ON blobs (song_id);`;
   await songSql`CREATE INDEX IF NOT EXISTS blobs_scan_idx ON blobs (scan_id);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_blobs_bucket_key ON blobs (r2_bucket, r2_key);`;
 
   await songSql`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -743,6 +744,7 @@ export async function ensureDagSchema(): Promise<void> {
     );
   `;
   await songSql`CREATE INDEX IF NOT EXISTS lanes_song_branch_idx ON lanes (song_id, branch_id, position);`;
+  await songSql`CREATE INDEX IF NOT EXISTS idx_lanes_blob_hash ON lanes (blob_hash);`;
 
   await songSql`
     CREATE TABLE IF NOT EXISTS members (
