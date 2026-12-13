@@ -18,7 +18,7 @@ import {
 } from '../broker/payment.js';
 import { PRICING, priceEdit, priceIsolate } from '../broker/pricing.js';
 import { stateStreams, streamTask } from '../broker/stream.js';
-import { getTaskContext, subscribeTask } from '../broker/valkey.js';
+import { getTaskContext, subscribeTask, valkeyCache } from '../broker/valkey.js';
 import {
   deleteWipState,
   getCachedPeaks,
@@ -35,6 +35,7 @@ import {
   subscribeScan,
   waitForSampleScan,
 } from '../checks/samples.js';
+import { onL1Invalidate } from '../databases/cache.js';
 import { songDb } from '../databases/client.js';
 import { getBlob, getMemberRole, listBranches, listLanes, listSnapshots } from '../databases/dag.js';
 import * as guard from '../databases/guard.js';
@@ -96,6 +97,154 @@ import { service, type Edit } from './service.js';
 const DISPATCH_WARM_ROUTES = new Set(['/edit', '/layer', '/extend', '/accompany', '/remix', '/apply']);
 const PUBLIC_PEAKS_CACHE_CONTROL = 'public, max-age=86400';
 const PRIVATE_PEAKS_CACHE_CONTROL = 'private, max-age=300';
+const PUBLIC_VERDICT_KEY_PREFIX = 'peaks:pub:';
+const PUBLIC_VERDICT_L1_TTL_MS = 30_000;
+const PUBLIC_VERDICT_L2_TTL_SEC = 120;
+const AUTHZ_L1_TTL_MS = 60_000;
+const MAX_MEDIA_CACHE_ENTRIES = 4_096;
+
+type Song = NonNullable<Awaited<ReturnType<typeof getSongById>>>;
+
+interface Media {
+  publicVerdicts: Map<string, { isPublic: boolean; expiresAt: number }>;
+  audioAuthz: Map<string, number>;
+}
+
+function createMediaCache(): Media {
+  return {
+    publicVerdicts: new Map(),
+    audioAuthz: new Map(),
+  };
+}
+
+function pruneBoundedMap<V>(map: Map<string, V>, maxEntries: number): void {
+  while (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function readPublicVerdictL1(cache: Media, canonical: string): boolean | undefined {
+  const entry = cache.publicVerdicts.get(canonical);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    cache.publicVerdicts.delete(canonical);
+    return undefined;
+  }
+  cache.publicVerdicts.delete(canonical);
+  cache.publicVerdicts.set(canonical, entry);
+  return entry.isPublic;
+}
+
+function writePublicVerdictL1(cache: Media, canonical: string, isPublic: boolean): void {
+  if (cache.publicVerdicts.has(canonical)) {
+    cache.publicVerdicts.delete(canonical);
+  } else {
+    pruneBoundedMap(cache.publicVerdicts, MAX_MEDIA_CACHE_ENTRIES);
+  }
+  cache.publicVerdicts.set(canonical, { isPublic, expiresAt: Date.now() + PUBLIC_VERDICT_L1_TTL_MS });
+}
+
+function canUsePublicVerdictL2(): boolean {
+  if (!valkeyCache || typeof valkeyCache.get !== 'function' || typeof valkeyCache.set !== 'function') {
+    return false;
+  }
+  if (!process.env.VITEST) return true;
+  return (
+    process.env.TEST_CACHE_ENABLED === 'true' ||
+    valkeyCache.status === 'ready' ||
+    typeof (valkeyCache.get as { mock?: unknown }).mock === 'object'
+  );
+}
+
+async function readPublicVerdictCache(
+  request: FastifyRequest,
+  cache: Media,
+  canonical: string,
+): Promise<boolean | undefined> {
+  const l1Hit = readPublicVerdictL1(cache, canonical);
+  if (l1Hit !== undefined) return l1Hit;
+  if (!canUsePublicVerdictL2()) return undefined;
+  try {
+    const raw = await valkeyCache.get(`${PUBLIC_VERDICT_KEY_PREFIX}${canonical}`);
+    if (raw === '1') {
+      writePublicVerdictL1(cache, canonical, true);
+      return true;
+    }
+    if (raw === '0') {
+      writePublicVerdictL1(cache, canonical, false);
+      return false;
+    }
+  } catch (err) {
+    request.log.warn({ err, url: canonical }, '[EditingRouter] Failed to read public peaks verdict from Valkey');
+  }
+  return undefined;
+}
+
+function writePublicVerdictCache(
+  request: FastifyRequest,
+  cache: Media,
+  canonical: string,
+  isPublic: boolean,
+): void {
+  writePublicVerdictL1(cache, canonical, isPublic);
+  if (!canUsePublicVerdictL2()) return;
+  void valkeyCache
+    .set(`${PUBLIC_VERDICT_KEY_PREFIX}${canonical}`, isPublic ? '1' : '0', 'EX', PUBLIC_VERDICT_L2_TTL_SEC)
+    .catch((err) => {
+      request.log.warn({ err, url: canonical }, '[EditingRouter] Failed to write public peaks verdict to Valkey');
+    });
+}
+
+function readAuthzCache(cache: Media, key: string): boolean {
+  const expiresAt = cache.audioAuthz.get(key);
+  if (expiresAt === undefined) return false;
+  if (expiresAt <= Date.now()) {
+    cache.audioAuthz.delete(key);
+    return false;
+  }
+  cache.audioAuthz.delete(key);
+  cache.audioAuthz.set(key, expiresAt);
+  return true;
+}
+
+function writeAuthzCache(cache: Media, key: string): void {
+  if (cache.audioAuthz.has(key)) {
+    cache.audioAuthz.delete(key);
+  } else {
+    pruneBoundedMap(cache.audioAuthz, MAX_MEDIA_CACHE_ENTRIES);
+  }
+  cache.audioAuthz.set(key, Date.now() + AUTHZ_L1_TTL_MS);
+}
+
+function extractSongAudioProxyId(rawUrl: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (err) {
+    console.warn('[EditingRouter] Ignoring malformed peaks audio URL:', err instanceof Error ? err.message : err);
+    return null;
+  }
+  const parts = parsed.pathname.split('/');
+  if (
+    parts.length === 5 &&
+    parts[0] === '' &&
+    parts[1] === 'api' &&
+    parts[2] === 'songs' &&
+    parts[3].length > 0 &&
+    parts[4] === 'audio'
+  ) {
+    try {
+      const decoded = decodeURIComponent(parts[3]).trim();
+      return decoded.length > 0 ? decoded : null;
+    } catch (err) {
+      console.warn('[EditingRouter] Failed to decode songId in audio proxy URL:', err instanceof Error ? err.message : err);
+      return null;
+    }
+  }
+  return null;
+}
 
 function isPublishedPublicSong(song: {
   public?: boolean | null;
@@ -107,6 +256,131 @@ function isPublishedPublicSong(song: {
   const mode = getNetworkMode();
   if (song.chain_song_id?.[mode]) return true;
   return !song.testnet && !song.mainnet && !song.chain_song_id;
+}
+
+async function resolvePublicSongAudioUrl(
+  request: FastifyRequest,
+  cache: Media,
+  canonical: string,
+  parsedR2: { bucket: bucket.R2Bucket; key: string } | null,
+  explicitSongId?: string,
+): Promise<{ isPublic: boolean; prefetchedSong?: Song }> {
+  if (!parsedR2) return { isPublic: false };
+
+  const cachedVerdict = await readPublicVerdictCache(request, cache, canonical);
+  if (cachedVerdict !== undefined) {
+    return { isPublic: cachedVerdict };
+  }
+
+  if (explicitSongId) {
+    if (typeof getSongById !== 'function') return { isPublic: false };
+    const song = await getSongById(explicitSongId);
+    if (!song) return { isPublic: false };
+    const matchesDirect = Boolean(
+      (song.url && canonicalUrl(song.url) === canonical) ||
+        (song.snippet?.url && canonicalUrl(song.snippet.url) === canonical),
+    );
+    if (!isPublishedPublicSong(song)) {
+      if (matchesDirect) {
+        writePublicVerdictCache(request, cache, canonical, false);
+      }
+      return { isPublic: false, prefetchedSong: song };
+    }
+    if (matchesDirect) {
+      writePublicVerdictCache(request, cache, canonical, true);
+      return { isPublic: true, prefetchedSong: song };
+    }
+    const [songStems, songTakes] = await Promise.all([
+      listStemsBySong(song.id),
+      listTakesBySong(song.id),
+    ]);
+    const knownUrls = new Set<string>(
+      [...songStems.map((s) => s.url), ...songTakes.map((t) => t.url)]
+        .filter((u): u is string => typeof u === 'string' && u.length > 0)
+        .map(canonicalUrl),
+    );
+    const matched = knownUrls.has(canonical);
+    if (matched) {
+      writePublicVerdictCache(request, cache, canonical, true);
+    }
+    return { isPublic: matched, prefetchedSong: song };
+  }
+
+  try {
+    if (parsedR2.bucket === 'songs') {
+      if (typeof songDb?.select !== 'function') return { isPublic: false };
+      const matchedSongs = await songDb
+        .select({
+          id: songs.id,
+          public: songs.public,
+          testnet: songs.testnet,
+          mainnet: songs.mainnet,
+          chain_song_id: songs.chain_song_id,
+        })
+        .from(songs)
+        .where(and(eq(songs.public, true), eq(songs.url, canonical)))
+        .limit(5);
+      const isPublic = matchedSongs.some((row) => isPublishedPublicSong(row));
+      writePublicVerdictCache(request, cache, canonical, isPublic);
+      return { isPublic };
+    }
+
+    if (parsedR2.bucket === 'versions') {
+      const parts = parsedR2.key.split('/');
+      if (parts[0] === 'snippets' && parts.length >= 3 && typeof getSongById === 'function') {
+        const song = await getSongById(parts[1]);
+        const isPublic = Boolean(song && isPublishedPublicSong(song));
+        writePublicVerdictCache(request, cache, canonical, isPublic);
+        return { isPublic, ...(song ? { prefetchedSong: song } : {}) };
+      }
+      if (typeof songDb?.select !== 'function') return { isPublic: false };
+      const [directSongs, stemSongs, takeSongs] = await Promise.all([
+        songDb
+          .select({
+            id: songs.id,
+            public: songs.public,
+            testnet: songs.testnet,
+            mainnet: songs.mainnet,
+            chain_song_id: songs.chain_song_id,
+          })
+          .from(songs)
+          .where(and(eq(songs.public, true), eq(songs.url, canonical)))
+          .limit(5),
+        songDb
+          .select({
+            id: songs.id,
+            public: songs.public,
+            testnet: songs.testnet,
+            mainnet: songs.mainnet,
+            chain_song_id: songs.chain_song_id,
+          })
+          .from(stems)
+          .innerJoin(songs, eq(songs.id, stems.song_id))
+          .where(and(eq(songs.public, true), or(eq(stems.url, canonical), eq(stems.waveform_peaks_url, canonical))))
+          .limit(5),
+        songDb
+          .select({
+            id: songs.id,
+            public: songs.public,
+            testnet: songs.testnet,
+            mainnet: songs.mainnet,
+            chain_song_id: songs.chain_song_id,
+          })
+          .from(takes)
+          .innerJoin(songs, eq(songs.id, takes.song_id))
+          .where(and(eq(songs.public, true), or(eq(takes.url, canonical), eq(takes.waveform_url, canonical))))
+          .limit(5),
+      ]);
+      const isPublic = [...directSongs, ...stemSongs, ...takeSongs].some((row) => isPublishedPublicSong(row));
+      writePublicVerdictCache(request, cache, canonical, isPublic);
+      return { isPublic };
+    }
+  } catch (err) {
+    request.log.warn({ err, url: canonical }, '[EditingRouter] Public song lookup failed for peaks');
+    return { isPublic: false };
+  }
+
+  return { isPublic: false };
 }
 
 async function isPublicSongAudioUrl(
