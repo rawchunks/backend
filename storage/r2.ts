@@ -1784,6 +1784,7 @@ async function stageWorkerAudioToR2(
     buffer: null,
     bufferPromise,
     contentType: fallbackContentType,
+    workerSource: sourceUrl,
     uploadPromise: Promise.resolve(destination),
     uploading: true,
   };
@@ -1854,7 +1855,7 @@ async function stageWorkerAudioToR2(
       }
       const effectiveCacheControl = resolveR2CacheControl(bucket, cleanKey);
       const uploaded = await retryPersist(
-        () => uploadToR2(bucket, cleanKey, buffer, contentType, effectiveCacheControl),
+        () => uploadAndWarmR2(bucket, cleanKey, buffer, contentType, effectiveCacheControl, true),
         `upload ${destination}`,
       );
       persisted = true;
