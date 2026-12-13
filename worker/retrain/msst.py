@@ -1223,9 +1223,11 @@ class MultitrackStemDataset(Dataset):
         stems_map: Mapping[str, Any] = rec.get("stems") or {}
         targets: list[np.ndarray] = []
         loaded_stems = 0
+        loaded_stem_paths: list[str] = []
         for si, name in enumerate(self.stem_names):
             valid_paths = _resolve_existing_stem_paths(stems_map.get(name))
             if valid_paths:
+                loaded_stem_paths.extend(valid_paths)
                 if len(valid_paths) == 1:
                     stem_arr = self._load_stereo_crop(valid_paths[0], start_sec)
                 else:
@@ -1262,17 +1264,29 @@ class MultitrackStemDataset(Dataset):
         # ALWAYS reconstruct mix from augmented stems so Σ stems == mix is 100% exact!
         mix_arr = np.ascontiguousarray(target_arr.sum(axis=0), dtype=np.float32)
         if self.return_midi_targets:
-            drum_ev = _resolve_drum_onsets(rec)
+            drum_ev, midi_dur_sec = _resolve_drum_midi_metadata(rec)
             if drum_ev:
-                on_arr, vel_arr = build_drum_onset_targets_from_midi(
+                track_dur_sec: Optional[float] = None
+                if midi_dur_sec is not None and loaded_stem_paths:
+                    durs: list[float] = []
+                    for sp in loaded_stem_paths:
+                        nf, sr_i, _ = read_audio_info(sp)
+                        if nf > 0 and sr_i > 0:
+                            durs.append(float(nf) / float(sr_i))
+                    if durs:
+                        track_dur_sec = max(durs)
+                on_arr, vel_arr, has_midi_ok = sanitize_drum_midi_targets(
                     drum_ev,
+                    target_arr,
                     self.n_stft_frames,
                     crop_start_sec=start_sec,
+                    chunk_sec=chunk_dur,
                     hop_length=self.hop_length,
                     sample_rate=self.sample_rate,
-                    n_pieces=len(self.stem_names),
+                    track_dur_sec=track_dur_sec,
+                    midi_duration_sec=midi_dur_sec,
                 )
-                has_midi = 1
+                has_midi = 1 if has_midi_ok else 0
             else:
                 on_arr = np.zeros((len(self.stem_names), self.n_stft_frames), dtype=np.float32)
                 vel_arr = np.zeros((len(self.stem_names), self.n_stft_frames), dtype=np.float32)
