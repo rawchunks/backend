@@ -13,7 +13,6 @@ import { decodeWave, readSample, readWave } from './audio.js';
 import { resamplePcm } from './codec.js';
 import { assertSongAudioAllowed } from './dispatch.js';
 import { canonicalUrl } from './lineage.js';
-import { runDspTask } from './pool.js';
 import { audioUrlSchema } from './schema.js';
 
 export interface TranscribedNote {
@@ -36,7 +35,7 @@ export interface TranscriptionTrack {
 }
 
 export interface TranscriptionResult {
-  engine: 'spectral-amt' | 'muscriptor-clean';
+  engine: 'muscriptor-clean';
   bpm: number;
   keyScale: string;
   meter: number;
@@ -46,6 +45,23 @@ export interface TranscriptionResult {
   tracks: TranscriptionTrack[];
   midiBase64?: string;
   musicXml?: string;
+}
+
+export interface Options {
+  bpm?: number;
+  keyScale?: string;
+  meter?: number;
+  minNoteMs?: number;
+  stemRole?: string;
+  instruments?: string[];
+  formats?: Array<'notes' | 'chords' | 'midi' | 'musicxml'>;
+}
+
+export interface Runtime {
+  modelPath?: string;
+  session?: Session;
+  tensorFactory?: (type: 'float32' | 'int64', data: Float32Array | BigInt64Array, dims: number[]) => unknown;
+  nMels?: number;
 }
 
 export interface Digest {
@@ -89,6 +105,8 @@ export const MUSCRIPTOR_MIDI_MIN = 21;
 export const MUSCRIPTOR_MIDI_MAX = 108;
 export const MUSCRIPTOR_NUM_KEYS = 88;
 export const DEFAULT_MUSCRIPTOR_MODEL_PATH = '/app/models/muscriptor-clean.onnx';
+export const PINNED_MUSCRIPTOR_SHA256 =
+  '4ae9846c1fa2a8f0198b4d49b19663821c858c28519ddb7324f75184fbf1d66f';
 
 export const MUSCRIPTOR_INSTRUMENTS = [
   'mix',
@@ -422,10 +440,14 @@ function extractSha256Entry(doc: Record<string, unknown>, filename: string): str
   return null;
 }
 
-/** Verify ONNX model SHA-256 against configured digest or sidecar sha256.json (fail closed). */
+function unavailable(message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 503 });
+}
+
+/** Verify ONNX model SHA-256 against configured digest, sidecar sha256.json, or pinned digest (strictly fail closed). */
 export function verifyModelSha256(modelPath: string, expectedSha256?: string): Digest {
   if (!existsSync(modelPath)) {
-    throw new Error(`ONNX model not found: ${modelPath}`);
+    throw unavailable(`ONNX model not found: ${modelPath}`);
   }
   const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
   const fileName = basename(modelPath);
@@ -434,11 +456,11 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
 
   if (configured !== null) {
     if (!isHex64(configured)) {
-      throw new Error(`Invalid configured SHA-256 digest for ${fileName}`);
+      throw unavailable(`Invalid configured SHA-256 digest for ${fileName}`);
     }
     const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(configured, 'hex'));
     if (!ok) {
-      throw new Error(`SHA-256 mismatch for ${fileName}: expected ${configured.slice(0, 12)}, got ${actual.slice(0, 12)}`);
+      throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${configured.slice(0, 12)}, got ${actual.slice(0, 12)}`);
     }
     return { verified: true, sha256: actual, expected: configured };
   }
@@ -450,28 +472,34 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
   const sharedPath = join(dir, 'sha256.json');
   const manifestPath = existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null;
   if (!manifestPath) {
-    return { verified: false, sha256: actual, expected: null };
+    const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(PINNED_MUSCRIPTOR_SHA256, 'hex'));
+    if (!ok) {
+      throw unavailable(
+        `SHA-256 mismatch for ${fileName}: expected ${PINNED_MUSCRIPTOR_SHA256.slice(0, 12)}, got ${actual.slice(0, 12)}`,
+      );
+    }
+    return { verified: true, sha256: actual, expected: PINNED_MUSCRIPTOR_SHA256 };
   }
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
   } catch (err) {
-    throw new Error(
+    throw unavailable(
       `Failed to parse SHA-256 manifest ${basename(manifestPath)}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`Invalid SHA-256 manifest ${basename(manifestPath)}: expected JSON object`);
+    throw unavailable(`Invalid SHA-256 manifest ${basename(manifestPath)}: expected JSON object`);
   }
 
   const expected = extractSha256Entry(parsed as Record<string, unknown>, fileName);
   if (!isHex64(expected)) {
-    throw new Error(`SHA-256 manifest ${basename(manifestPath)} missing valid digest for ${fileName}`);
+    throw unavailable(`SHA-256 manifest ${basename(manifestPath)} missing valid digest for ${fileName}`);
   }
   const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
   if (!ok) {
-    throw new Error(`SHA-256 mismatch for ${fileName}: expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)}`);
+    throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)}`);
   }
   return { verified: true, sha256: actual, expected };
 }
