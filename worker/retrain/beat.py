@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import random
 import sys
-from typing import Any, Iterator, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
 import numpy as np
 from scipy.signal import fftconvolve
@@ -75,7 +75,7 @@ BEAT_QUALITY_GATES: dict[str, tuple[str, float]] = {
     "onnx_max_diff": ("le", 1e-4),
 }
 
-BEAT_METERS: tuple[int, ...] = (2, 3, 4, 6)
+BEAT_METERS: tuple[int, ...] = (2, 3, 4, 5, 6, 7, 8, 9, 12)
 RHYTHM_STRATUM_ORDER: tuple[str, ...] = ("mix", "stem", "acoustic")
 RHYTHM_STRATUM_WEIGHTS: dict[str, float] = {
     "mix": 0.55,
@@ -355,7 +355,7 @@ def shift_tolerant_bce_loss(
     *,
     pos_weight: float = 1.0,
     downbeat_pos_weight: Optional[float] = None,
-    downbeat_loss_weight: float = 2.0,
+    downbeat_loss_weight: float = 3.0,
     tolerance_frames: int = 2,
 ) -> torch.Tensor:
     """Calibrated shift-tolerant binary cross-entropy (`±tolerance_frames`; `train_beat` uses ±3 = ±60 ms).
@@ -457,7 +457,7 @@ def _build_bar_phase_hmm(meters: Sequence[int]) -> tuple[np.ndarray, np.ndarray,
     clean_meters = tuple(dict.fromkeys(int(m) for m in meters if int(m) >= 2))
     if not clean_meters:
         raise ValueError("meters must contain at least one integer >= 2")
-    state_meta: list[tuple[int, int]] = [(0, -1)]
+    state_meta: list[tuple[int, int]] = []
     meter_to_start: dict[int, int] = {}
     for m in clean_meters:
         meter_to_start[m] = len(state_meta)
@@ -466,26 +466,15 @@ def _build_bar_phase_hmm(meters: Sequence[int]) -> tuple[np.ndarray, np.ndarray,
     n_states = len(state_meta)
     is_db = np.asarray([pos == 0 for _m, pos in state_meta], dtype=bool)
 
-    p_none = 0.12
-    p_per_meter = (1.0 - p_none) / float(len(clean_meters))
+    p_per_meter = 1.0 / float(len(clean_meters))
     init_p = np.zeros(n_states, dtype=np.float64)
-    init_p[0] = p_none
     for s_idx, (m, _pos) in enumerate(state_meta):
-        if s_idx > 0:
-            init_p[s_idx] = p_per_meter / float(m)
+        init_p[s_idx] = p_per_meter / float(m)
 
     trans = np.zeros((n_states, n_states), dtype=np.float64)
-    p_enter_total = 0.02
-    trans[0, 0] = 1.0 - p_enter_total
-    for m in clean_meters:
-        trans[0, meter_to_start[m]] = p_enter_total / float(len(clean_meters))
-
     p_slip = 0.003
-    p_switch = 0.003
-    p_exit = 0.003
+    p_switch = 0.015
     for s_idx, (m, pos) in enumerate(state_meta):
-        if s_idx == 0:
-            continue
         base = meter_to_start[m]
         nxt = base + ((pos + 1) % m)
         used = 0.0
@@ -499,14 +488,12 @@ def _build_bar_phase_hmm(meters: Sequence[int]) -> tuple[np.ndarray, np.ndarray,
         if not (pos == 0 and skip_pos == 0) and skip_dst != nxt and skip_dst != s_idx:
             trans[s_idx, skip_dst] += p_slip
             used += p_slip
-        # Real mid-song meter change or exit to NONE at bar boundary
+        # Real mid-song meter change strictly at bar boundary
         if pos == m - 1:
             for m2 in clean_meters:
                 if m2 != m:
                     trans[s_idx, meter_to_start[m2]] += p_switch
                     used += p_switch
-            trans[s_idx, 0] += p_exit
-            used += p_exit
         trans[s_idx, nxt] += max(1e-6, 1.0 - used)
 
     neg_inf = -1e9
@@ -521,7 +508,7 @@ def decode_beats_and_downbeats(
     *,
     fps: float = BEAT_FPS,
     beat_threshold: float = 0.50,
-    downbeat_threshold: float = 0.50,
+    downbeat_threshold: float = 0.35,
     min_beat_gap_sec: float = 0.20,
     nms_radius_frames: int = 3,
     beat_lock_radius_frames: int = 1,
@@ -556,6 +543,9 @@ def decode_beats_and_downbeats(
         hi = min(n_db - 1, int(math.ceil(center)) + lock_r)
         sync_probs[idx] = float(np.max(dp_arr[lo : hi + 1])) if lo <= hi else 0.0
 
+    if not causal and float(np.max(sync_probs)) < 0.05:
+        return beat_times, np.zeros((0,), dtype=np.float64)
+
     eps = 1e-6
     p_clamped = np.clip(sync_probs, eps, 1.0 - eps)
     thr_clamped = min(1.0 - eps, max(eps, float(downbeat_threshold)))
@@ -583,11 +573,13 @@ def decode_beats_and_downbeats(
 
     if causal:
         states = np.argmax(dp_table, axis=1)
-    else:
-        states = np.empty(n_beats, dtype=np.int32)
-        states[n_beats - 1] = int(np.argmax(dp_table[n_beats - 1]))
-        for k in range(n_beats - 2, -1, -1):
-            states[k] = backptr[k + 1, states[k + 1]]
+        active_mask = np.maximum.accumulate(sync_probs) >= 0.05
+        return beat_times, beat_times[is_db[states] & active_mask]
+
+    states = np.empty(n_beats, dtype=np.int32)
+    states[n_beats - 1] = int(np.argmax(dp_table[n_beats - 1]))
+    for k in range(n_beats - 2, -1, -1):
+        states[k] = backptr[k + 1, states[k + 1]]
 
     return beat_times, beat_times[is_db[states]]
 
@@ -649,6 +641,123 @@ def _tempo_stretch_waveform_and_times(
     scaled_beats = [float(t) / actual_ratio for t in beats]
     scaled_downbeats = [float(t) / actual_ratio for t in downbeats]
     return stretched, scaled_beats, scaled_downbeats
+
+
+def _active_audio_end_sec(wav: np.ndarray, sr: int, *, amp_threshold: float = 1e-4) -> float:
+    """Return exact timestamp (sec) immediately after the last sample with `|wav| > amp_threshold`."""
+    arr = np.asarray(wav)
+    n_samples = int(arr.shape[0]) if arr.ndim >= 1 else 0
+    if n_samples == 0 or int(sr) <= 0:
+        return 0.0
+    thr = float(amp_threshold)
+    block = max(1, int(sr))
+    end = n_samples
+    while end > 0:
+        start = max(0, end - block)
+        chunk = arr[start:end]
+        if chunk.ndim > 1:
+            active = np.any(np.abs(chunk) > thr, axis=1)
+        else:
+            active = np.abs(chunk) > thr
+        nz = np.flatnonzero(active)
+        if nz.size > 0:
+            return float(start + int(nz[-1]) + 1) / float(sr)
+        end = start
+    return 0.0
+
+
+def _sanitize_beat_annotations(
+    beats: Sequence[float],
+    downbeats: Sequence[float],
+    *,
+    active_audio_end: float,
+    midi_dur: Optional[float] = None,
+    max_time_sig_num: Optional[int] = None,
+    eof_margin_sec: float = 0.15,
+) -> Optional[tuple[list[float], list[float]]]:
+    """Deterministic physical-integrity guard for rhythm annotations (applied identically to train & eval).
+
+    - Rejects physically desynced MIDI/audio tracks (`abs(active_audio_end - midi_dur) > max(3.0, 0.05 * max(...))`)
+      when `midi_dur > 0` (catches multi-track FluidSynth tempo collisions and multi-minute digital-silence tails).
+    - Rejects barless/unmeasured scores (`max_time_sig_num >= 16` or `median_beats_per_bar >= 15.0`, e.g. `16/4..64/4`).
+    - Clips beats and downbeats strictly to `0.0 <= t < active_audio_end - eof_margin_sec` (stripping trailing silence).
+    - Preserves fast `> 220 BPM` compound eighth-note grids and inline-annotation fixtures (`midi_dur=None`).
+    """
+    act_end = float(active_audio_end)
+    if not math.isfinite(act_end) or act_end <= 0.0:
+        return None
+    if midi_dur is not None:
+        md = float(midi_dur)
+        if math.isfinite(md) and md > 0.0:
+            tol = max(3.0, 0.05 * max(act_end, md))
+            if abs(act_end - md) > tol:
+                return None
+    if max_time_sig_num is not None and int(max_time_sig_num) >= 16:
+        return None
+
+    cutoff = act_end - max(0.0, float(eof_margin_sec))
+    if cutoff <= 0.0:
+        return None
+
+    raw_b = np.asarray([float(t) for t in beats], dtype=np.float64)
+    raw_b = raw_b[np.isfinite(raw_b) & (raw_b >= 0.0) & (raw_b < cutoff)]
+    if raw_b.size == 0:
+        return None
+    raw_b.sort()
+
+    raw_db = np.asarray([float(t) for t in downbeats], dtype=np.float64)
+    raw_db = raw_db[np.isfinite(raw_db) & (raw_db >= 0.0) & (raw_db < cutoff)]
+    if raw_db.size > 0:
+        raw_db.sort()
+
+    if raw_db.size >= 2 and raw_b.size >= 2:
+        db_pos = np.searchsorted(raw_b, raw_db - 1e-3, side="left")
+        bar_lens = np.diff(db_pos)
+        bar_lens = bar_lens[bar_lens > 0]
+        if bar_lens.size > 0 and float(np.median(bar_lens)) >= 15.0:
+            return None
+    elif raw_db.size == 1 and raw_b.size >= 15:
+        tail_beats = int(np.sum(raw_b >= raw_db[0] - 1e-3))
+        if tail_beats >= 15:
+            return None
+
+    return raw_b.tolist(), raw_db.tolist()
+
+
+def _resolve_rhythm_metadata(
+    rec: Mapping[str, Any],
+) -> tuple[list[float], list[float], Optional[float], Optional[int]]:
+    """Return `(beats, downbeats, midi_dur, max_time_sig_num)` from inline fields or bounded-LRU MIDI parse."""
+    if rec.get("beats") is not None or rec.get("downbeats") is not None:
+        raw_midi_dur = rec.get("midi_duration_sec")
+        midi_dur = float(raw_midi_dur) if raw_midi_dur is not None else None
+        raw_max_ts = rec.get("max_time_sig_num")
+        max_ts = int(raw_max_ts) if raw_max_ts is not None else None
+        return (
+            [float(t) for t in (rec.get("beats") or ())],
+            [float(t) for t in (rec.get("downbeats") or ())],
+            midi_dur,
+            max_ts,
+        )
+    midi_p = rec.get("midi_path")
+    if isinstance(midi_p, (str, Path)) and str(midi_p) and Path(midi_p).is_file():
+        retrain_dir = str(Path(__file__).resolve().parent)
+        if retrain_dir not in sys.path:
+            sys.path.insert(0, retrain_dir)
+        from stage import load_midi_annotations_cached
+
+        parsed, _ = load_midi_annotations_cached(midi_p)
+        raw_dur = parsed.get("duration_sec")
+        midi_dur = float(raw_dur) if raw_dur is not None else None
+        raw_max_ts = parsed.get("max_time_sig_num")
+        max_ts = int(raw_max_ts) if raw_max_ts is not None else None
+        return (
+            [float(t) for t in (parsed.get("beats") or ())],
+            [float(t) for t in (parsed.get("downbeats") or ())],
+            midi_dur,
+            max_ts,
+        )
+    return [], [], None, None
 
 
 def _resolve_beats_and_downbeats(rec: Mapping[str, Any]) -> tuple[list[float], list[float]]:
