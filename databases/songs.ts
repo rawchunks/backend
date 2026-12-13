@@ -10,7 +10,7 @@ import { normalizeAddress } from './address.js';
 import { getWalletPair, resolveIdentityAddresses } from './users.js';
 import { remapIds } from './starter.js';
 import * as cacheDb from './cache.js';
-import { cached, cacheSet, cacheDel, invalidateMarketSongCache, invalidateAlbumCache } from './cache.js';
+import { cached, cacheMGet, cacheSet, cacheDel, invalidateMarketSongCache, invalidateAlbumCache } from './cache.js';
 import { listStemsBySong } from './stems.js';
 import { listTakesBySong } from './takes.js';
 import { ensureGenreCovers } from './genres.js';
@@ -72,9 +72,52 @@ export function isSongVoiceEligible(
   return true;
 }
 
+const SONG_INSTR_L2_TTL = 300;
+const SONG_INSTR_L1_TTL_MS = 60_000;
+const songInstrCacheKey = (songId: string) => `song:instr:${songId}`;
+
+function canonicalPeakUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch (err) {
+    if (rawUrl.includes('://')) {
+      console.warn('[Songs] Failed to canonicalize peak URL for cache invalidation:', rawUrl, err instanceof Error ? err.message : err);
+    }
+    return rawUrl;
+  }
+}
+
+function peakPublicCacheKeys(urls: ReadonlyArray<string | null | undefined>): string[] {
+  const keys = new Set<string>();
+  for (const raw of urls) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    keys.add(`peaks:pub:${canonicalPeakUrl(trimmed)}`);
+  }
+  return Array.from(keys);
+}
+
 export async function getInstrumentalSongIds(songIds: string[]): Promise<Set<string>> {
   const uniqueIds = Array.from(new Set(songIds.filter(Boolean)));
   if (uniqueIds.length === 0) return new Set();
+
+  const cachedMap = await cacheMGet<boolean>(uniqueIds.map(songInstrCacheKey), SONG_INSTR_L1_TTL_MS);
+  const instrumental = new Set<string>();
+  const missingIds: string[] = [];
+  for (const songId of uniqueIds) {
+    const hit = cachedMap.get(songInstrCacheKey(songId));
+    if (hit !== undefined) {
+      if (hit) instrumental.add(songId);
+    } else {
+      missingIds.push(songId);
+    }
+  }
+  if (missingIds.length === 0) return instrumental;
+
   const rows = await songDb
     .select({
       song_id: takes.song_id,
@@ -83,7 +126,7 @@ export async function getInstrumentalSongIds(songIds: string[]): Promise<Set<str
       provenance: takes.provenance,
     })
     .from(takes)
-    .where(inArray(takes.song_id, uniqueIds));
+    .where(inArray(takes.song_id, missingIds));
 
   const bySong = new Map<
     string,
@@ -94,12 +137,19 @@ export async function getInstrumentalSongIds(songIds: string[]): Promise<Set<str
     if (list) list.push(row);
     else bySong.set(row.song_id, [row]);
   }
-  const instrumental = new Set<string>();
-  for (const [songId, songTakes] of bySong) {
-    if (isInstrumentalSong(songTakes)) {
+  for (const songId of missingIds) {
+    const songTakes = bySong.get(songId);
+    if (songTakes && isInstrumentalSong(songTakes)) {
       instrumental.add(songId);
     }
   }
+  void Promise.all(
+    missingIds.map((songId) =>
+      cacheSet(songInstrCacheKey(songId), instrumental.has(songId), SONG_INSTR_L2_TTL, SONG_INSTR_L1_TTL_MS),
+    ),
+  ).catch((err) => {
+    console.warn('[Songs] Failed to backfill instrumental cache:', err instanceof Error ? err.message : err);
+  });
   return instrumental;
 }
 
