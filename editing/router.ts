@@ -383,92 +383,6 @@ async function resolvePublicSongAudioUrl(
   return { isPublic: false };
 }
 
-async function isPublicSongAudioUrl(
-  request: FastifyRequest,
-  canonical: string,
-  parsedR2: { bucket: bucket.R2Bucket; key: string } | null,
-  explicitSongId?: string,
-): Promise<boolean> {
-  if (!parsedR2) return false;
-
-  if (explicitSongId) {
-    if (typeof getSongById !== 'function') return false;
-    const song = await getSongById(explicitSongId);
-    if (!song || !isPublishedPublicSong(song)) return false;
-    if (song.url && canonicalUrl(song.url) === canonical) return true;
-    if (song.snippet?.url && canonicalUrl(song.snippet.url) === canonical) return true;
-    const [songStems, songTakes] = await Promise.all([
-      listStemsBySong(song.id),
-      listTakesBySong(song.id),
-    ]);
-    const knownUrls = new Set<string>(
-      [...songStems.map((s) => s.url), ...songTakes.map((t) => t.url)]
-        .filter((u): u is string => typeof u === 'string' && u.length > 0)
-        .map(canonicalUrl),
-    );
-    return knownUrls.has(canonical);
-  }
-
-  try {
-    if (parsedR2.bucket === 'songs') {
-      if (typeof songDb?.select !== 'function') return false;
-      const matchedSongs = await songDb
-        .select({
-          id: songs.id,
-          public: songs.public,
-          testnet: songs.testnet,
-          mainnet: songs.mainnet,
-          chain_song_id: songs.chain_song_id,
-        })
-        .from(songs)
-        .where(and(eq(songs.public, true), eq(songs.url, canonical)))
-        .limit(5);
-      return matchedSongs.some((row) => isPublishedPublicSong(row));
-    }
-
-    if (parsedR2.bucket === 'versions') {
-      const parts = parsedR2.key.split('/');
-      if (parts[0] === 'snippets' && parts.length >= 3 && typeof getSongById === 'function') {
-        const song = await getSongById(parts[1]);
-        return Boolean(song && isPublishedPublicSong(song));
-      }
-      if (typeof songDb?.select !== 'function') return false;
-      const [stemSongs, takeSongs] = await Promise.all([
-        songDb
-          .select({
-            id: songs.id,
-            public: songs.public,
-            testnet: songs.testnet,
-            mainnet: songs.mainnet,
-            chain_song_id: songs.chain_song_id,
-          })
-          .from(stems)
-          .innerJoin(songs, eq(songs.id, stems.song_id))
-          .where(and(eq(songs.public, true), or(eq(stems.url, canonical), eq(stems.waveform_peaks_url, canonical))))
-          .limit(5),
-        songDb
-          .select({
-            id: songs.id,
-            public: songs.public,
-            testnet: songs.testnet,
-            mainnet: songs.mainnet,
-            chain_song_id: songs.chain_song_id,
-          })
-          .from(takes)
-          .innerJoin(songs, eq(songs.id, takes.song_id))
-          .where(and(eq(songs.public, true), or(eq(takes.url, canonical), eq(takes.waveform_url, canonical))))
-          .limit(5),
-      ]);
-      return [...stemSongs, ...takeSongs].some((row) => isPublishedPublicSong(row));
-    }
-  } catch (err) {
-    request.log.warn({ err, url: canonical }, '[EditingRouter] Public song lookup failed for peaks');
-    return false;
-  }
-
-  return false;
-}
-
 const licenseSourceSchema = z.enum(['tracklib', 'splice', 'loopcloud', 'original', 'other']);
 const MAX_PROOF_BYTES = 25 * 1024 * 1024;
 const PROOF_MIME_EXTENSIONS: Record<string, string> = {
@@ -785,6 +699,27 @@ const resolveEditAction = (url: string, routeUrl?: string, body?: unknown): stri
 
 export const editingRouter: FastifyPluginAsync = async (fastify) => {
   const streamState = stateStreams(fastify);
+  const mediaCache = createMediaCache();
+  const unsubscribeMediaCache =
+    typeof onL1Invalidate === 'function'
+      ? onL1Invalidate((keys) => {
+          if (!keys) {
+            mediaCache.publicVerdicts.clear();
+            mediaCache.audioAuthz.clear();
+            return;
+          }
+          for (const key of keys) {
+            if (key.startsWith(PUBLIC_VERDICT_KEY_PREFIX)) {
+              mediaCache.publicVerdicts.delete(key.slice(PUBLIC_VERDICT_KEY_PREFIX.length));
+            }
+          }
+        })
+      : null;
+  if (unsubscribeMediaCache) {
+    fastify.addHook('onClose', async () => {
+      unsubscribeMediaCache();
+    });
+  }
 
   // 1. Auth, song access, published-song 409 check, and payment admission.
   //    T16: Strictly complete song authorization, published-song 409 check, and user match
@@ -814,7 +749,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       };
       const isIsolateRoute = request.method === 'POST' && tail === '/isolate';
 
-      if (body && typeof body === 'object' && body.separatorModel === 'duality_kara2') {
+      if (body && typeof body === 'object' && !Array.isArray(body) && body.separatorModel !== undefined) {
         guard.readUser(request);
         assertSeparatorModelAvailable(body.separatorModel);
       }
@@ -1896,7 +1831,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
   });
 
   const PUBLIC_PEAK_BINS = new Set([64, 128, 256, 512, 1024, 2048]);
-  const MAX_CONCURRENT_UNCACHED_PEAKS = 4;
+  const MAX_CONCURRENT_UNCACHED_PEAKS = 16;
   let activeUncachedPeaks = 0;
   const inFlightPeaks = new Map<string, Promise<{ mins: number[]; maxs: number[]; duration: number }>>();
 
@@ -1904,17 +1839,46 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { url: rawUrl, bins, songId } = z
         .object({
-          url: z.string().url(),
+          url: z.string().url().optional(),
           bins: z.coerce.number().int().min(16).max(2048).optional(),
           songId: z.string().min(1).optional(),
         })
+        .refine((q) => Boolean(q.url || q.songId), {
+          message: 'Either url or songId is required',
+        })
         .parse(request.query);
-      const url = canonicalUrl(rawUrl);
-      const parsedR2 = bucket.parseR2Url(url);
-      const isPublicSong = await isPublicSongAudioUrl(request, url, parsedR2, songId);
+
+      const proxySongId = rawUrl ? extractSongAudioProxyId(rawUrl) : null;
+      let url: string;
+      let isPublicSong = false;
+      let resolvedSongId = songId;
+      let prefetchedSong: Song | undefined;
+
+      if (!rawUrl || proxySongId) {
+        if (proxySongId && songId && proxySongId !== songId) {
+          return reply.status(400).send({ error: 'songId does not match audio proxy URL' });
+        }
+        const targetSongId = proxySongId ?? songId!;
+        resolvedSongId = targetSongId;
+        const song = typeof getSongById === 'function' ? await getSongById(targetSongId) : null;
+        if (!song || !song.url) {
+          return reply.status(404).send({ error: 'Song audio is not ready yet' });
+        }
+        prefetchedSong = song;
+        url = canonicalUrl(song.url);
+        isPublicSong = isPublishedPublicSong(song);
+        writePublicVerdictCache(request, mediaCache, url, isPublicSong);
+      } else {
+        url = canonicalUrl(rawUrl);
+        const parsedR2 = bucket.parseR2Url(url);
+        const lookup = await resolvePublicSongAudioUrl(request, mediaCache, url, parsedR2, songId);
+        isPublicSong = lookup.isPublic;
+        prefetchedSong = lookup.prefetchedSong;
+      }
+
       if (!isPublicSong) {
         const userAddress = guard.readUser(request);
-        await assertEditingAudioAccess(request, userAddress, url, songId);
+        await assertEditingAudioAccess(request, mediaCache, userAddress, url, resolvedSongId, prefetchedSong);
       } else if (bins !== undefined && !PUBLIC_PEAK_BINS.has(bins)) {
         let authenticated = false;
         try {
@@ -2453,7 +2417,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const query = (request.query ?? {}) as { songId?: unknown };
       const songId = typeof query.songId === 'string' && query.songId.trim() ? query.songId.trim() : undefined;
       const destination = bucket.getR2Url('versions', key);
-      await assertEditingAudioAccess(request, userAddress, destination, songId);
+      await assertEditingAudioAccess(request, mediaCache, userAddress, destination, songId);
       const contentType = key.toLowerCase().endsWith('.flac') ? 'audio/flac' : 'audio/wav';
       return r2.serveMedia(request, reply, destination, contentType);
     } catch (err: any) {
