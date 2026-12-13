@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { normalizeAddress } from '../address.js';
 import { readUser } from '../guard.js';
@@ -13,7 +13,23 @@ import {
   toggleCreatorFollow,
   toggleSongLike,
 } from '../social.js';
-import { address, failure } from './shared.js';
+import {
+  OWNER_CACHE_CONTROL,
+  OWNER_VARY_HEADER,
+  PUBLIC_CACHE_CONTROL,
+  address,
+  failure,
+} from './shared.js';
+
+function hasViewerHeaders(request: FastifyRequest): boolean {
+  return Boolean(
+    request.headers['x-session-user-address'] ||
+      request.headers['x-wallet-auth-token'] ||
+      request.headers['x-session-token'] ||
+      request.headers.authorization ||
+      (request as FastifyRequest & { verifiedSession?: { sub?: string } }).verifiedSession?.sub,
+  );
+}
 
 const commentBody = z.object({
   body: z.string().trim().min(1).max(280),
@@ -44,6 +60,7 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
           authorAvatar: prof?.avatar ?? null,
         };
       });
+      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
       return reply.send(enriched);
     } catch (error) {
       return failure(request, reply, error, 'Failed to fetch song comments');
@@ -87,6 +104,9 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
   app.get('/likes', async (request, reply) => {
     try {
       const { user } = request.query as { user?: string };
+      const isPrivate = hasViewerHeaders(request);
+      reply.header('Vary', OWNER_VARY_HEADER);
+      reply.header('Cache-Control', isPrivate ? OWNER_CACHE_CONTROL : PUBLIC_CACHE_CONTROL);
       const targetUser = user?.trim() || (request.headers['x-session-user-address'] as string | undefined)?.trim();
       if (!targetUser) {
         return reply.send({ songIds: [] });
@@ -114,6 +134,9 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
   app.get('/follows', async (request, reply) => {
     try {
       const { user } = request.query as { user?: string };
+      const isPrivate = hasViewerHeaders(request);
+      reply.header('Vary', OWNER_VARY_HEADER);
+      reply.header('Cache-Control', isPrivate ? OWNER_CACHE_CONTROL : PUBLIC_CACHE_CONTROL);
       const targetUser = user?.trim() || (request.headers['x-session-user-address'] as string | undefined)?.trim();
       if (!targetUser) {
         return reply.send({ creators: [] });
@@ -135,6 +158,9 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
         viewer?.trim() ||
         (request.headers['x-session-user-address'] as string | undefined)?.trim() ||
         null;
+      const isPrivate = Boolean(viewerAddr) || hasViewerHeaders(request);
+      reply.header('Vary', OWNER_VARY_HEADER);
+      reply.header('Cache-Control', isPrivate ? OWNER_CACHE_CONTROL : PUBLIC_CACHE_CONTROL);
       const stats = await getCreatorFollowStats(creatorAddress, viewerAddr);
       return reply.send(stats);
     } catch (error) {

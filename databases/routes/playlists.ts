@@ -69,14 +69,21 @@ async function canViewerAccessSong(request: FastifyRequest, song: Song): Promise
   }
 }
 
+const ASSERT_ACCESS_CONCURRENCY = 8;
+
 async function assertSongsAccessible(request: FastifyRequest, songIds: readonly string[]): Promise<void> {
   const uniqueIds = Array.from(new Set(songIds.map((s) => s.trim()).filter(Boolean)));
-  for (const songId of uniqueIds) {
-    const song = await getSongById(songId);
-    if (!song) throw new RequestError('Song not found', 404);
-    if (!isPublicInMode(song)) {
-      await readSong(request, songId, { allowRole: 'viewer', prefetchedSong: song });
-    }
+  for (let i = 0; i < uniqueIds.length; i += ASSERT_ACCESS_CONCURRENCY) {
+    const batch = uniqueIds.slice(i, i + ASSERT_ACCESS_CONCURRENCY);
+    await Promise.all(
+      batch.map(async (songId) => {
+        const song = await getSongById(songId);
+        if (!song) throw new RequestError('Song not found', 404);
+        if (!isPublicInMode(song)) {
+          await readSong(request, songId, { allowRole: 'viewer', prefetchedSong: song });
+        }
+      }),
+    );
   }
 }
 
