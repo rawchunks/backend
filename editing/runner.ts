@@ -157,8 +157,8 @@ function collectTransferList(value: unknown): ArrayBuffer[] {
 
 async function executeTask(task: Task, payload: any): Promise<unknown> {
   if (task === 'transcribe') {
-    const { transcribeWave } = await import('./transcribe.js');
-    return transcribeWave(toBuffer(payload.wav), payload.options);
+    const { transcribeAudioBuffer } = await import('./transcribe.js');
+    return transcribeAudioBuffer(toBuffer(payload.wav), payload.options);
   }
   if (task === 'acoustic') {
     return extractAcousticFeatures(toBuffer(payload.wav), payload.mimeType);
