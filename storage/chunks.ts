@@ -75,8 +75,6 @@ interface Entry extends CachedChunk {
 const DEFAULT_CHUNK_BUCKET: R2Bucket = 'versions';
 const MAX_CHUNK_READ_CACHE_BYTES = 128 * 1024 * 1024;
 const MAX_CHUNK_READ_CACHE_ENTRIES = 256;
-const MAX_CHUNK_CACHE_BYTES = 64 * 1024 * 1024;
-const MAX_CHUNK_CACHE_ENTRIES = 256;
 const MAX_SINGLE_CACHED_CHUNK_BYTES = 64 * 1024 * 1024;
 const CHUNK_READ_CACHE_TTL_MS = 10 * 60 * 1000;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
@@ -95,9 +93,6 @@ const ALLOWED_NON_AUDIO_CHUNK_TYPES = new Set([
 const chunkReadCache = new Map<string, Entry>();
 const chunkReadInFlight = new Map<string, Promise<CachedChunk | null>>();
 let chunkReadCacheBytes = 0;
-
-const chunkCache = new Map<string, CachedChunk>();
-let chunkCacheBytes = 0;
 const presignCredCache = new Map<string, S3PresignCredentials>();
 const presignCredInFlight = new Map<string, Promise<S3PresignCredentials>>();
 
@@ -860,27 +855,42 @@ export async function getChunk(
   const clean = normalizeBlake3Hex(hash);
   const cached = getCachedChunk(bucket, clean);
   if (cached) return cached;
+  const flightKey = cacheKey(bucket, clean);
+  const existing = chunkReadInFlight.get(flightKey);
+  if (existing) return existing;
+
   const key = chunkKey(clean);
-  try {
-    const fetched = await getR2Object(bucket, key);
-    const actualHash = blake3Hex(fetched.buffer);
-    if (actualHash !== clean) {
-      throw Object.assign(new Error(`Corrupted chunk detected on read: expected ${clean}, got ${actualHash}`), { statusCode: 502 });
+  const promise = (async (): Promise<CachedChunk | null> => {
+    try {
+      const fetched = await getR2Object(bucket, key);
+      const actualHash = blake3Hex(fetched.buffer);
+      if (actualHash !== clean) {
+        throw Object.assign(new Error(`Corrupted chunk detected on read: expected ${clean}, got ${actualHash}`), {
+          statusCode: 502,
+        });
+      }
+      const entry: CachedChunk = {
+        buffer: fetched.buffer,
+        contentType: fetched.contentType || 'application/octet-stream',
+        hash: clean,
+        etag: formatChunkEtag(clean),
+      };
+      setCachedChunk(bucket, entry);
+      return entry;
+    } catch (err: any) {
+      const msg = typeof err?.message === 'string' ? err.message : '';
+      if (msg.includes('404') || msg.toLowerCase().includes('not found')) {
+        return null;
+      }
+      throw err;
     }
-    const entry: CachedChunk = {
-      buffer: fetched.buffer,
-      contentType: fetched.contentType || 'application/octet-stream',
-      hash: clean,
-      etag: formatChunkEtag(clean),
-    };
-    setCachedChunk(bucket, entry);
-    return entry;
-  } catch (err: any) {
-    if (typeof err?.message === 'string' && /404|Not Found/i.test(err.message)) {
-      return null;
+  })().finally(() => {
+    if (chunkReadInFlight.get(flightKey) === promise) {
+      chunkReadInFlight.delete(flightKey);
     }
-    throw err;
-  }
+  });
+  chunkReadInFlight.set(flightKey, promise);
+  return promise;
 }
 
 function setChunkCrossOriginHeaders(reply: FastifyReply): void {
