@@ -119,7 +119,7 @@ def do_model_initialization(
     vae_checkpoint = (os.getenv("ACESTEP_VAE_CHECKPOINT") or "").strip()
     use_custom_vae = bool(vae_checkpoint and vae_checkpoint.lower() not in ("official", "vae"))
     lm_name = _resolve_lm_model_name(get_model_name, gpu_memory_gb)
-    clean_room_only = env_bool("ACESTEP_CLEAN_ROOM_ONLY", False)
+    clean_room_only = env_bool("ACESTEP_CLEAN_ROOM_ONLY", True)
     if gcs_bucket:
         os.makedirs(checkpoint_dir, exist_ok=True)
         vae_prefixes = (
@@ -334,6 +334,31 @@ def do_model_initialization(
             print(f"[API Server] AudioSeal 0.2.1 watermark generator warm-loaded on GPU ({wm_warmup_sec}s chunk)")
     except Exception as exc:
         print(f"[API Server] Warning: AudioSeal warm-load skipped: {exc}")
+
+    if clean_room_only and env_bool("ACESTEP_INIT_MSST", True):
+        try:
+            from acestep.api.http import separate as separate_mod
+
+            for msst_mode in ("6stem", "drum_kit"):
+                if separate_mod.is_msst_ready(msst_mode):
+                    try:
+                        separate_mod.warmup_msst_separator(msst_mode)
+                        print(
+                            f"[API Server] Clean-room MSST '{msst_mode}' separator warm-loaded and warmed up on GPU",
+                            flush=True,
+                        )
+                    except Exception as mode_exc:
+                        print(
+                            f"[API Server] Warning: Clean-room MSST '{msst_mode}' warm-load skipped: {mode_exc}",
+                            flush=True,
+                        )
+                else:
+                    print(
+                        f"[API Server] Clean-room MSST '{msst_mode}' checkpoint not staged; skipping startup warmup",
+                        flush=True,
+                    )
+        except Exception as exc:
+            print(f"[API Server] Warning: Clean-room MSST warm-load skipped: {exc}", flush=True)
 
     if not clean_room_only and env_bool("ACESTEP_INIT_DEMUCS", True):
         try:
