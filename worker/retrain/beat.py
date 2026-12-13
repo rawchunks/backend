@@ -1442,6 +1442,26 @@ def verify_beat_onnx_fp16_parity(
     return result
 
 
+_BEAT_EVAL_GATE_KEYS: tuple[str, ...] = ("beat_f1", "downbeat_f1")
+
+
+def _beat_checkpoint_score(val_m: Mapping[str, float]) -> float:
+    """Score validation metrics by `beat_f1 + 1.2*downbeat_f1` with a `+10.0` all-eval-gates-pass tier."""
+    beat_f1 = float(val_m.get("beat_f1", 0.0))
+    downbeat_f1 = float(val_m.get("downbeat_f1", 0.0))
+    passes_all = True
+    for key in _BEAT_EVAL_GATE_KEYS:
+        if key not in val_m:
+            passes_all = False
+            break
+        op, thr = BEAT_QUALITY_GATES[key]
+        val = float(val_m[key])
+        if not math.isfinite(val) or (op == "ge" and val < thr) or (op == "le" and val > thr):
+            passes_all = False
+            break
+    return (10.0 if passes_all else 0.0) + beat_f1 + 1.2 * downbeat_f1
+
+
 def train_beat(
     *,
     manifest_path: Path,
@@ -1459,10 +1479,12 @@ def train_beat(
     seq_frames: int = BEAT_MAX_CONTEXT_FRAMES,
     label_shift_frames: int = 2,
     tolerance_frames: int = 3,
+    downbeat_loss_weight: float = 3.0,
     save_every: int = 2000,
     eval_every: int = 2500,
     max_wall_sec: int = DEFAULT_MAX_WALL_SEC,
     enforce_quality_gates: bool = True,
+    init_from: Optional[Union[Path, str]] = None,
     device: Optional[str] = None,
 ) -> dict[str, Any]:
     configure_blackwell_runtime()
@@ -1508,6 +1530,28 @@ def train_beat(
         step = int(ckpt.get("step", 0))
         best_f1 = float(ckpt.get("best_f1", -1.0))
         epoch = int(ckpt.get("epoch", 0))
+    elif init_from is not None and str(init_from).strip():
+        init_path = Path(init_from)
+        if not init_path.is_file():
+            raise FileNotFoundError(f"Warm-start checkpoint not found: {init_path}")
+        init_state = load_checkpoint_safe(init_path)
+        if isinstance(init_state, Mapping) and "model" in init_state:
+            weights = init_state["model"]
+            src_step = init_state.get("step")
+        elif isinstance(init_state, Mapping) and init_state and all(isinstance(v, torch.Tensor) for v in init_state.values()):
+            weights = init_state
+            src_step = None
+        else:
+            raise ValueError(f"Warm-start checkpoint missing 'model' state_dict: {init_path}")
+        unwrap_model(model).load_state_dict(weights, strict=True)
+        ema = ModelEMA(unwrap_model(model), decay=ema_decay)
+        ddp_barrier(world_size)
+        if is_main:
+            print(
+                f"[retrain-beat] Warm-started model + EMA from {init_path} "
+                f"(source_step={src_step}, fresh optim/sched for {steps} steps @ lr={lr})",
+                flush=True,
+            )
 
     dataset = RhythmCorpusDataset(
         train_items,
@@ -1577,7 +1621,7 @@ def train_beat(
                         logits,
                         tgt_b,
                         pos_weight=1.0,
-                        downbeat_loss_weight=2.0,
+                        downbeat_loss_weight=downbeat_loss_weight,
                         tolerance_frames=tolerance_frames,
                     )
                 loss.backward()
@@ -1610,7 +1654,7 @@ def train_beat(
                             eval_net = ema.clone_eval_model(model).to(dev)
                             val_m = evaluate_beat_tracker(eval_net, val_items, device=dev, label_shift_frames=label_shift_frames)
                             last_val_metrics = val_m
-                            score = float(val_m.get("beat_f1", 0.0)) + float(val_m.get("downbeat_f1", 0.0))
+                            score = _beat_checkpoint_score(val_m)
                             if score > best_f1:
                                 best_f1 = score
                                 save_checkpoint_atomic(
@@ -1685,11 +1729,14 @@ def main() -> None:
     parser.add_argument("--save-every", type=int, default=int(os.environ.get("PRETRAIN_SAVE_EVERY", "2000")))
     parser.add_argument("--eval-every", type=int, default=int(os.environ.get("PRETRAIN_EVAL_EVERY", "2500")))
     parser.add_argument("--max-wall-sec", type=int, default=int(os.environ.get("PRETRAIN_MAX_WALL_SEC", "0")))
+    parser.add_argument("--init-from", type=str, default=os.environ.get("RETRAIN_INIT_FROM", ""))
     args = parser.parse_args()
 
-    from google.cloud import storage
+    bucket = None
+    if args.bucket:
+        from google.cloud import storage
 
-    bucket = storage.Client().bucket(args.bucket) if args.bucket else None
+        bucket = storage.Client().bucket(args.bucket)
     prepared_root = resolve_prepared_root(args.gcs_mount, args.work_dir, f"{args.gcs_prefix}/prepared")
     train_beat(
         manifest_path=prepared_root / "manifest.json",
@@ -1706,6 +1753,7 @@ def main() -> None:
         save_every=args.save_every,
         eval_every=args.eval_every,
         max_wall_sec=args.max_wall_sec,
+        init_from=(Path(args.init_from) if args.init_from.strip() else None),
     )
 
 
