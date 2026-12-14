@@ -320,9 +320,13 @@ interface GenerationPrep {
   oneshotReady?: boolean;
   albumVerified?: boolean;
   untitledCount?: number;
+  intakePromise?: Promise<Intake>;
+  intakeController?: AbortController;
+  intakeCleanup?: ReturnType<typeof setTimeout>;
 }
 
 const generationPrepCache = new WeakMap<object, GenerationPrep>();
+const INTAKE_ORPHAN_ABORT_MS = 7_000;
 
 export class Service {
   /**
@@ -337,39 +341,65 @@ export class Service {
     const albumId = params.albumId?.trim() || undefined;
     const hasTitle = Boolean(params.title?.trim());
 
-    const [resolvedVoice, oneshotReady, albumVerified, untitledCount] = await Promise.all([
-      params.voiceId && params.voiceMode
-        ? resolveVoice(
-            params.voiceId,
-            model,
-            params.voiceMode,
-            params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7),
-            params.creatorAddress,
-          )
-        : Promise.resolve(undefined),
-      params.voiceId && params.voiceMode === 'instant'
-        ? typeof client.isVoiceOneshotReady === 'function'
-          ? client.isVoiceOneshotReady()
-          : Promise.resolve(false)
-        : Promise.resolve(undefined),
-      albumId
-        ? (async () => {
-            const album = await getAlbumById(albumId);
-            if (!album) throw failure('Album not found', 404);
-            const normalizedCreator = parseAddress(params.creatorAddress).value;
-            await checkUserOrPair(normalizedCreator, album.creator);
-            return true;
-          })()
-        : Promise.resolve(undefined),
-      !hasTitle ? countUntitledSongsByCreator(creator) : Promise.resolve(undefined),
-    ]);
+    let intakePromise: Promise<Intake> | undefined;
+    let intakeController: AbortController | undefined;
+    let intakeCleanup: ReturnType<typeof setTimeout> | undefined;
+    if (shouldClassifyPrompt(params)) {
+      intakeController = new AbortController();
+      intakePromise = classifyPromptIntake(params.prompt!.trim(), intakeController.signal);
+      intakeCleanup = setTimeout(() => intakeController?.abort(), INTAKE_ORPHAN_ABORT_MS);
+      intakeCleanup.unref?.();
+      // Absorb rejection during pre-payment transit and clear the orphan timer as soon as intake settles.
+      void intakePromise.then(
+        () => {
+          if (intakeCleanup) clearTimeout(intakeCleanup);
+        },
+        () => {
+          if (intakeCleanup) clearTimeout(intakeCleanup);
+        },
+      );
+    }
 
-    generationPrepCache.set(params, {
-      ...(resolvedVoice !== undefined ? { resolvedVoice } : {}),
-      ...(oneshotReady !== undefined ? { oneshotReady } : {}),
-      ...(albumVerified !== undefined ? { albumVerified } : {}),
-      ...(untitledCount !== undefined ? { untitledCount } : {}),
-    });
+    try {
+      const [resolvedVoice, oneshotReady, albumVerified, untitledCount] = await Promise.all([
+        !params.instrumental && params.voiceId && params.voiceMode
+          ? resolveVoice(
+              params.voiceId,
+              model,
+              params.voiceMode,
+              params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7),
+              params.creatorAddress,
+            )
+          : Promise.resolve(undefined),
+        !params.instrumental && params.voiceId && params.voiceMode === 'instant'
+          ? typeof client.isVoiceOneshotReady === 'function'
+            ? client.isVoiceOneshotReady()
+            : Promise.resolve(false)
+          : Promise.resolve(undefined),
+        albumId
+          ? (async () => {
+              const album = await getAlbumById(albumId);
+              if (!album) throw failure('Album not found', 404);
+              const normalizedCreator = parseAddress(params.creatorAddress).value;
+              await checkUserOrPair(normalizedCreator, album.creator);
+              return true;
+            })()
+          : Promise.resolve(undefined),
+        !hasTitle ? countUntitledSongsByCreator(creator) : Promise.resolve(undefined),
+      ]);
+
+      generationPrepCache.set(params, {
+        ...(resolvedVoice !== undefined ? { resolvedVoice } : {}),
+        ...(oneshotReady !== undefined ? { oneshotReady } : {}),
+        ...(albumVerified !== undefined ? { albumVerified } : {}),
+        ...(untitledCount !== undefined ? { untitledCount } : {}),
+        ...(intakePromise ? { intakePromise, intakeController, intakeCleanup } : {}),
+      });
+    } catch (err) {
+      if (intakeCleanup) clearTimeout(intakeCleanup);
+      intakeController?.abort();
+      throw err;
+    }
   }
 
   async initiateGeneration(params: Generate) {
