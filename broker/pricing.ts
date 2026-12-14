@@ -169,6 +169,10 @@ export function priceVoiceCapture(params: {
   return params.isAlreadyVocalStem ? null : PRICING.isolate2Stem;
 }
 
+export function priceComposer(): Config {
+  return PRICING.composer;
+}
+
 export function computeCreatorShare(gross: bigint, prevGross?: bigint): bigint {
   const cumulative = (gross * CREATOR_SHARE_BPS) / BPS_DENOMINATOR;
   if (prevGross === undefined) return cumulative;
