@@ -33,6 +33,9 @@ export const generateSchema = z.object({
   } else if (!value.instrumental && !hasPrompt && !hasLyrics && !hasTags) {
     context.addIssue({ code: 'custom', path: ['prompt'], message: 'Either prompt or lyrics is required for non-instrumental songs' });
   }
+  if (value.instrumental && (value.voiceId || value.voiceMode)) {
+    context.addIssue({ code: 'custom', path: ['voiceId'], message: 'Voice cannot be used on instrumental songs' });
+  }
   if (value.voiceId && !value.voiceMode) context.addIssue({ code: 'custom', path: ['voiceMode'], message: 'Choose instant or trained voice mode' });
   if (value.voiceMode === 'trained' && !value.voiceId) context.addIssue({ code: 'custom', path: ['voiceId'], message: 'A trained voice requires its saved voice ID' });
   if (value.voiceMode === 'instant' && !value.voiceId) context.addIssue({ code: 'custom', path: ['voiceId'], message: 'An instant voice requires its saved voice ID' });
