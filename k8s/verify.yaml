@@ -24,7 +24,7 @@ spec:
         role: system
       containers:
         - name: verify
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/verify@sha256:2862ec478cb4cbe32514811a3006d80c794184c997f6eb91eb46fbd9715026a5
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/verify@sha256:0874a57d4e762bdeed3c1da8a24e49fc00c3b62f8e92391ba31549e1b0716db0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8003

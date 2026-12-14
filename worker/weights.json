@@ -130,19 +130,6 @@
       "clean_room_retrain_required": false
     },
     {
-      "model_id": "flux2-klein-4b",
-      "gcs_prefix": "gs://rawchunks-acestep-us-central1/image/flux2-klein-4b/",
-      "repo_url": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
-      "commit_sha": "pending-gcs-stage",
-      "sha256": "pending-gcs-stage",
-      "status": "pending-gcs-stage",
-      "code_license": "Apache-2.0",
-      "weight_license": "Apache-2.0",
-      "training_data_audit": "verified-permissive",
-      "commercial_clean": false,
-      "clean_room_retrain_required": false
-    },
-    {
       "model_id": "audioseal_wm_16bits",
       "gcs_prefix": "bundled-offline:/app/ACE-Step-1.5/.cache/audioseal/generator_base.pth",
       "repo_url": "https://github.com/facebookresearch/audioseal",
@@ -184,7 +171,7 @@
     {
       "model_id": "inworld-voice-isolator",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/voice/inworld-voice-isolator/denoiser.safetensors",
-      "repo_url": "https://github.com/inworld-ai/inworld-voice-isolation",
+      "repo_url": "https://github.com/inworld-ai/voice-isolator",
       "commit_sha": "inworld-voice-isolation==1.0.0",
       "sha256": "647335a6aeb4dc706b895532c209d51e0e84a4849d17b339f00d4392a050ae53",
       "status": "verified-gcs",
@@ -262,12 +249,17 @@
       "repo_url": "https://github.com/musetric/musetric",
       "commit_sha": "pinned-in-gcs-stage",
       "sha256": "1f2dfa76eb7968bbaa004850b0f4654691da21cf60b4e5df3f9a2784ab765845",
-      "status": "retrain-required",
+      "status": "retired",
       "code_license": "MIT",
       "weight_license": "MIT",
       "training_data_audit": "audit-pending-distillation-source-verification",
       "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "clean_room_retrain_required": false,
+      "replaced_by": [
+        "msst-6stem-clean",
+        "msst-dereverb-clean",
+        "msst-debleed-clean"
+      ]
     },
     {
       "model_id": "bs-roformer-ep317",
@@ -275,12 +267,15 @@
       "repo_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training",
       "commit_sha": "pinned-in-gcs-stage",
       "sha256": "5b84f37e8d444c8cb30c79d77f613a41c05868ff9c9ac6c7049c00aefae115aa",
-      "status": "retrain-required",
+      "status": "retired",
       "code_license": "MIT",
       "weight_license": "MIT",
       "training_data_audit": "gate4-requires-clean-room-retrain-musdb18hq-nc-excluded",
       "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "clean_room_retrain_required": false,
+      "replaced_by": [
+        "msst-6stem-clean"
+      ]
     },
     {
       "model_id": "htdemucs",
@@ -288,12 +283,16 @@
       "repo_url": "https://github.com/facebookresearch/demucs",
       "commit_sha": "955717e8",
       "sha256": "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd",
-      "status": "retrain-required",
+      "status": "retired",
       "code_license": "MIT",
       "weight_license": "MIT",
       "training_data_audit": "gate4-requires-clean-room-retrain-musdb18hq-nc-excluded",
       "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "clean_room_retrain_required": false,
+      "replaced_by": [
+        "msst-6stem-clean",
+        "msst-drumkit-5piece-clean"
+      ]
     },
     {
       "model_id": "redimnet2-b6-vox2-lm",
@@ -301,103 +300,149 @@
       "repo_url": "https://github.com/PalabraAI/redimnet2",
       "commit_sha": "c5bbe0b76e37df698c403f8844e41304ceab6307",
       "sha256": "99dddb8012968f7f0b33c9b24f5cb19cc433dbe78b6830caa97a96a3e15a12fa",
-      "status": "retrain-required",
+      "status": "retired",
       "code_license": "MIT",
       "weight_license": "MIT",
       "training_data_audit": "gate4-requires-clean-room-retrain-voxceleb2-excluded",
       "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "clean_room_retrain_required": false,
+      "replaced_by": [
+        "redimnet2-clean",
+        "tidyvoice-nap-clean"
+      ]
     },
     {
       "model_id": "msst-6stem-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/msst/6stem/latest/msst_6stem_clean.safetensors",
       "repo_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-msst-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "e4e6bba632991047bb4bba71c743dcb3a280cb18beb4616d1f3cc9b5df7021b7",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "spdmx-cc-by-4.0+guitarset-cc-by-4.0+vocalset-cc-by-4.0+consented-studio-zero-musdb18",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "spdmx:CC-BY-4.0+guitarset:CC-BY-4.0+vocalset:CC-BY-4.0+jacrc:CC-BY-4.0+ccmixter_clean:CC-BY-4.0+lem_singing:CC-BY-4.0+parirset:CC0-1.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/msst/6stem/latest/msst_6stem_clean.safetensors",
+      "eval_metrics": {
+        "vocals_sdr_db": 28.9372,
+        "mean_sdr_db": 21.8914,
+        "mimo_null_db": -54.66
+      }
     },
     {
       "model_id": "msst-drumkit-5piece-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/msst/drum_kit/latest/msst_drumkit_5piece_clean.safetensors",
       "repo_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-msst-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "996b8e0a81d64bbd08a4dd0e8c69a67393b0fb0d669a048698280417a9abf196",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "spdmx-cc-by-4.0+consented-studio-drum-multitracks-zero-musdb18",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "spdmx:CC-BY-4.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/msst/drum_kit/latest/msst_drumkit_5piece_clean.safetensors",
+      "eval_metrics": {
+        "mean_sdr_db": 19.1762,
+        "pcentre_shift_ms": 0.084,
+        "drum_onset_f1": 0.9258
+      }
     },
     {
       "model_id": "msst-dereverb-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/msst/dereverb/latest/msst_dereverb_clean.safetensors",
       "repo_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-msst-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "b8ee0f6566c71ac60ade7f8b9a0e9c014e8326390ad986f4a9dfc53b69e140b9",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "parirset-cc0-1.0+spdmx-cc-by-4.0+vctk-odc-by-1.0-dry-wet-pairs",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "vocalset:CC-BY-4.0+jacrc:CC-BY-4.0+ccmixter_clean:CC-BY-4.0+lem_singing:CC-BY-4.0+vctk:ODC-By-1.0+mcspeech:CC0-1.0+lada_uk:Apache-2.0+siwis_fr:CC-BY-4.0+tts_pt:CC-BY-4.0+hifitts:CC-BY-4.0+hui_german:CC0-1.0+aishell3:Apache-2.0+dns4_ru:BSD-3-Clause+dns4_en:CC0-1.0+parirset:CC0-1.0+openslr28:Apache-2.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/msst/dereverb/latest/msst_dereverb_clean.safetensors",
+      "eval_metrics": {
+        "dry_sisdr_db": 19.2071,
+        "sisdr_gain_db": 14.5456
+      }
     },
     {
       "model_id": "msst-debleed-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/msst/debleed/latest/msst_debleed_clean.safetensors",
       "repo_url": "https://github.com/ZFTurbo/Music-Source-Separation-Training",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-msst-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "1752851db09ec4197d988e71da3f6d2470f342b50269551490a44087cdf8973e",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "spdmx-cc-by-4.0+parirset-cc0-1.0+consented-studio-bleed-pairs",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "vocalset:CC-BY-4.0+jacrc:CC-BY-4.0+ccmixter_clean:CC-BY-4.0+lem_singing:CC-BY-4.0+vctk:ODC-By-1.0+mcspeech:CC0-1.0+lada_uk:Apache-2.0+siwis_fr:CC-BY-4.0+tts_pt:CC-BY-4.0+hifitts:CC-BY-4.0+hui_german:CC0-1.0+aishell3:Apache-2.0+dns4_ru:BSD-3-Clause+dns4_en:CC0-1.0+parirset:CC0-1.0+openslr28:Apache-2.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/msst/debleed/latest/msst_debleed_clean.safetensors",
+      "eval_metrics": {
+        "clean_sdr_db": 29.8592,
+        "sdr_gain_db": 14.9822
+      }
     },
     {
       "model_id": "beat-this-live-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/beat-this-live/latest/beat-live.onnx",
       "repo_url": "https://github.com/CPJKU/beat_this_live",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-beat-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "a39bdba8993172b3c8acf3d78397e873824bff41a24f4e4faebb50aa122fa609",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "spdmx-cc-by-4.0+guitarset-cc-by-4.0+consented-studio-rhythm-corpora",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "spdmx:CC-BY-4.0+guitarset:CC-BY-4.0+parirset:CC0-1.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/cleanroom/beat-this-live/latest/beat-live.onnx",
+      "eval_metrics": {
+        "beat_f1": 0.90495,
+        "downbeat_f1": 0.78856,
+        "fp16_f1_drop": 0.0
+      }
     },
     {
       "model_id": "redimnet2-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/speaker/latest/redimnet2_clean.safetensors",
       "repo_url": "https://github.com/PalabraAI/redimnet2",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-speaker-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "97cd184cfd22135b14b0ad6529a6053263efb7ff2cf4c13d41c42945c0012819",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "librispeech-cc-by-4.0+libritts-r-cc-by-4.0+mls-cc-by-4.0+vctk-odc-by-1.0+hifitts-cc-by-4.0+hui-german-cc0-1.0+aishell3-apache-2.0+dns4-en-cc0-1.0+vocalset-cc-by-4.0+lem-singing-cc-by-4.0+jacrc-cc-by-4.0+ccmixter-cc-by-4.0+parirset-cc0-1.0+openslr28-apache-2.0-zero-voxceleb2",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "lem_singing:CC-BY-4.0+librispeech:CC-BY-4.0+libritts_r:CC-BY-4.0+mls:CC-BY-4.0+hifitts:CC-BY-4.0+ccmixter_clean:CC-BY-4.0+vocalset:CC-BY-4.0+jacrc:CC-BY-4.0+hui_german:CC0-1.0+dns4_en:CC0-1.0+vctk:ODC-By-1.0+siwis_fr:CC-BY-4.0+mcspeech:CC0-1.0+tts_pt:CC-BY-4.0+dns4_ru:BSD-3-Clause+aishell3:Apache-2.0+lada_uk:Apache-2.0+parirset:CC0-1.0+openslr28:Apache-2.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/cleanroom/speaker/latest/redimnet2_clean.safetensors",
+      "eval_metrics": {
+        "clean_eer": 0.00523,
+        "noisy_eer": 0.01133,
+        "cross_eer_nap": 0.01139,
+        "onnx_min_cos": 1.0
+      }
     },
     {
       "model_id": "tidyvoice-nap-clean",
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/speaker/latest/tidyvoice_nap_192.npy",
       "repo_url": "https://github.com/PalabraAI/redimnet2",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-speaker-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "065e9a2eac93c90a6639e3dc4e2c1f0723ca06a84d91af3b6219066cc2574143",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "librispeech-cc-by-4.0+libritts-r-cc-by-4.0+mls-cc-by-4.0+vctk-odc-by-1.0+hifitts-cc-by-4.0+hui-german-cc0-1.0+aishell3-apache-2.0+dns4-en-cc0-1.0+vocalset-cc-by-4.0+lem-singing-cc-by-4.0+jacrc-cc-by-4.0+ccmixter-cc-by-4.0+parirset-cc0-1.0+openslr28-apache-2.0-zero-voxceleb2",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "lem_singing:CC-BY-4.0+librispeech:CC-BY-4.0+libritts_r:CC-BY-4.0+mls:CC-BY-4.0+hifitts:CC-BY-4.0+ccmixter_clean:CC-BY-4.0+vocalset:CC-BY-4.0+jacrc:CC-BY-4.0+hui_german:CC0-1.0+dns4_en:CC0-1.0+vctk:ODC-By-1.0+siwis_fr:CC-BY-4.0+mcspeech:CC0-1.0+tts_pt:CC-BY-4.0+dns4_ru:BSD-3-Clause+aishell3:Apache-2.0+lada_uk:Apache-2.0+parirset:CC0-1.0+openslr28:Apache-2.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/cleanroom/speaker/latest/tidyvoice_nap_192.npy",
+      "eval_metrics": {
+        "clean_eer": 0.00523,
+        "noisy_eer": 0.01133,
+        "cross_eer_nap": 0.01139,
+        "onnx_min_cos": 1.0
+      }
     },
     {
       "model_id": "skey-clean",
@@ -423,13 +468,20 @@
       "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/muscriptor/latest/muscriptor-clean.onnx",
       "repo_url": "https://github.com/RawChunks/rawchunks",
       "commit_sha": "rawchunks-gate4-cleanroom",
-      "sha256": "published-in-muscriptor-sha256.json",
-      "status": "pending-retrain",
+      "sha256": "4ae9846c1fa2a8f0198b4d49b19663821c858c28519ddb7324f75184fbf1d66f",
+      "status": "ready",
       "code_license": "MIT",
       "weight_license": "RawChunks-CleanRoom-Commercial",
-      "training_data_audit": "spdmx-cc-by-4.0+guitarset-cc-by-4.0-zero-maestro-zero-slakh",
-      "commercial_clean": false,
-      "clean_room_retrain_required": true
+      "training_data_audit": "spdmx:CC-BY-4.0+guitarset:CC-BY-4.0+nsynth:CC-BY-4.0+parirset:CC0-1.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "gcs_uri": "gs://rawchunks-acestep-us-central1/cleanroom/muscriptor/latest/muscriptor-clean.onnx",
+      "eval_metrics": {
+        "onset_f1": 0.89988,
+        "onset_offset_f1": 0.83837,
+        "onset_vel_f1": 0.82903,
+        "onnx_max_diff": 8e-06
+      }
     },
     {
       "model_id": "livesynth-clean",

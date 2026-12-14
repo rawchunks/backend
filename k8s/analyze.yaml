@@ -24,7 +24,7 @@ spec:
         role: system
       containers:
         - name: analyze
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:a749b4371ec94d8fad363cc28488fdf04424e141560fbc7ebe6f0912bbb89581
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:96713a051000c08f4b52c12c608d86125fbe434571de677bfbbabb02fc3be61c
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8002
