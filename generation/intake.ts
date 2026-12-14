@@ -143,3 +143,22 @@ export function resolveIntakeResponse(rawPrompt: string, rawContent: string): In
     ...langField,
   };
 }
+
+export async function classifyPromptIntake(promptText: string, signal?: AbortSignal): Promise<Intake> {
+  const source = normalizeNewlines(promptText).trim();
+  const content = await completeChat({
+    model: MODEL,
+    messages: [
+      { role: 'system', content: INTAKE_SYSTEM_PROMPT },
+      { role: 'user', content: source },
+    ],
+    temperature: 0,
+    maxTokens: MAX_TOKENS,
+    enableThinking: false,
+    responseFormat: INTAKE_SCHEMA,
+    signal,
+    timeoutMs: TIMEOUT_MS,
+    errorPrefix: 'Prompt intake',
+  });
+  return resolveIntakeResponse(source, content);
+}
