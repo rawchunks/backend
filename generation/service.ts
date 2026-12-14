@@ -6,7 +6,7 @@ import { enqueueSnippet } from '../broker/queues.js';
 import { settleTaskPayment } from '../broker/payment.js';
 import { generateSchema } from './schema.js';
 import { client, refinementShift, type Release, type AudioMeta } from './client.js';
-import { createSong, finalizeSong, getSongById, countUntitledSongsByCreator } from '../databases/songs.js';
+import { createSong, deleteSong, finalizeSong, getSongById, countUntitledSongsByCreator } from '../databases/songs.js';
 import { addSongToAlbum, getAlbumById } from '../databases/albums.js';
 import { parseAddress } from '../databases/address.js';
 import { checkUserOrPair } from '../databases/guard.js';
@@ -17,6 +17,7 @@ import { runDspTask } from '../editing/pool.js';
 import { isProvenanceConfigured, signAudioProvenance } from './provenance.js';
 import { scribeQueue } from '../scribe/queue.js';
 import { partitionSongTags } from '../options/tags.js';
+import { classifyPromptIntake, type Intake } from './intake.js';
 
 export const DEFAULT_VARIATIONS = 2;
 
@@ -121,12 +122,63 @@ async function presentCompletedResult(result: any): Promise<any> {
   };
 }
 
-function buildConditioningPrompt(promptText: string, tags: string[]): string {
-  if (!tags.length) return promptText;
+function isWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 45
+  );
+}
+
+function containsWholeTerm(haystackLower: string, needleLower: string): boolean {
+  if (!needleLower) return true;
+  let from = 0;
+  while (from <= haystackLower.length - needleLower.length) {
+    const idx = haystackLower.indexOf(needleLower, from);
+    if (idx === -1) return false;
+    const beforeOk = idx === 0 || !isWordChar(haystackLower.charCodeAt(idx - 1));
+    const afterIdx = idx + needleLower.length;
+    const afterOk = afterIdx === haystackLower.length || !isWordChar(haystackLower.charCodeAt(afterIdx));
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
+function isBoundaryPunct(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',' || ch === '.' || ch === '!' || ch === '-';
+}
+
+function trimEdgePunct(text: string, preserveTerminal: boolean): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isBoundaryPunct(text[start])) start++;
+  while (end > start) {
+    const ch = text[end - 1];
+    if (preserveTerminal && (ch === '.' || ch === '!')) break;
+    if (isBoundaryPunct(ch)) {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return text.slice(start, end);
+}
+
+export function buildConditioningPrompt(promptText: string, tags: string[]): string {
+  const cleanedTags = tags.map(tag => trimEdgePunct(tag, false)).filter(Boolean);
+  if (!cleanedTags.length) return promptText;
   const lowerPrompt = promptText.toLowerCase();
-  const missing = tags.filter(tag => !lowerPrompt.includes(tag.toLowerCase()));
+  const missing = cleanedTags.filter(tag => !containsWholeTerm(lowerPrompt, tag.toLowerCase()));
   if (!missing.length) return promptText;
-  return promptText ? `${promptText}, ${missing.join(', ')}` : missing.join(', ');
+  const cleanPrompt = trimEdgePunct(promptText, true);
+  if (!cleanPrompt) return missing.join(', ');
+  return `${missing.join(', ')}. ${cleanPrompt}`;
+}
+
+function shouldClassifyPrompt(params: Generate): boolean {
+  return !params.instrumental && !(params.lyrics?.trim()) && Boolean(params.prompt?.trim());
 }
 
 interface VoiceSwapSpec {
