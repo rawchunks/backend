@@ -1916,15 +1916,16 @@ def train_msst(
     best_score = -1e9
     ckpt = ddp_restore_resume_checkpoint(bucket, f"{gcs_prefix}/{mode}", local_ckpt, is_main=is_main, world_size=world_size)
     if ckpt is not None:
-        unwrap_model(model).load_state_dict(ckpt["model"])
-        if "ema" in ckpt:
-            ema.load_state_dict(ckpt["ema"])
-        if "optim" in ckpt:
-            optim.load_state_dict(ckpt["optim"])
-        if "sched" in ckpt:
-            sched.load_state_dict(ckpt["sched"])
-        step = int(ckpt.get("step", 0))
-        best_score = float(ckpt.get("best_score", -1e9))
+        step, best_score = _load_msst_resume_state(
+            unwrap_model(model),
+            ema,
+            optim,
+            sched,
+            ckpt,
+            is_main=is_main,
+            mode=mode,
+            best_ckpt=best_ckpt,
+        )
         if is_main:
             print(f"[retrain-msst:{mode}] Resumed from step {step}/{steps} (best={best_score:.3f})", flush=True)
 
@@ -2123,8 +2124,7 @@ def train_msst(
                             eval_net = ema.clone_eval_model(model).to(dev)
                             val_m = evaluate_msst(eval_net, val_loader, mode=mode, device=dev)
                             last_val_metrics = val_m
-                            primary_key = "mean_sdr_db" if mode in ("6stem", "drum_kit") else ("dry_sisdr_db" if mode == "dereverb" else "clean_sdr_db")
-                            score = float(val_m.get(primary_key, -1e9))
+                            score = _msst_checkpoint_score(mode, val_m)
                             if score > best_score:
                                 best_score = score
                                 save_checkpoint_atomic(
@@ -2180,6 +2180,7 @@ def train_msst(
                 "band_widths": list(export_net.band_widths),
                 "chunk_samples": export_net.chunk_samples,
                 "enable_onset_head": export_net.enable_onset_head,
+                "onset_stem_proj": bool(export_net.enable_onset_head),
             },
             indent=2,
         ),
