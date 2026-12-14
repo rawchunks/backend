@@ -703,11 +703,13 @@ export async function runVibeAgentStream(params: {
     coreFieldsEmitted: 0,
   };
 
-  if (measuredBpm !== undefined) {
-    emit({ type: 'field', field: 'bpm', value: measuredBpm });
-  }
-  if (measuredKey !== undefined) {
-    emit({ type: 'field', field: 'keyScale', value: measuredKey });
+  if (!rawUserPrompt) {
+    if (measuredBpm !== undefined) {
+      emit({ type: 'field', field: 'bpm', value: measuredBpm });
+    }
+    if (measuredKey !== undefined) {
+      emit({ type: 'field', field: 'keyScale', value: measuredKey });
+    }
   }
 
   emit({ type: 'status', step: 'Shaping sound and structure...' });
@@ -716,8 +718,10 @@ export async function runVibeAgentStream(params: {
     rawUserPrompt,
     scene: visualScene,
     audio: audioAnalysis,
+    defaultPalette: sampleDefaultPalette(measuredKey === undefined),
   });
 
+  let detectedVocalLanguage: Language | undefined = audioLanguage;
   const briefT0 = performance.now();
   let briefUsage: Usage | undefined;
 
@@ -729,8 +733,8 @@ export async function runVibeAgentStream(params: {
     ],
     tools: BRIEF_TOOLS,
     toolChoice: 'required',
-    temperature: rawUserPrompt ? 0.55 : 0.75,
-    topP: 0.9,
+    temperature: rawUserPrompt ? 0.65 : 0.75,
+    topP: 0.92,
     forceNonemptyContent: true,
     maxTokens: 900,
     timeoutMs: BRIEF_TIMEOUT_MS,
@@ -766,8 +770,10 @@ export async function runVibeAgentStream(params: {
         }
         case 'set_vocal_config': {
           const canRequestInstrumental = Boolean(rawUserPrompt || audioAnalysis?.transcript.trim());
-          const isInst = canRequestInstrumental && Boolean(args.instrumental);
+          const allowsInstrumental = !state.blueprint || state.blueprint.lyricsMode === 'generate';
+          const isInst = canRequestInstrumental && allowsInstrumental && Boolean(args.instrumental);
           const lang = normalizeLanguage(args.vocalLanguage) ?? audioLanguage;
+          if (lang) detectedVocalLanguage = lang;
           state.instrumental = isInst;
           state.coreFieldsEmitted += 1;
           emit({ type: 'field', field: 'instrumental', value: isInst });
@@ -814,6 +820,8 @@ export async function runVibeAgentStream(params: {
           const blendProfile = getGenre(args.blend);
           const validBlend =
             blendProfile && blendProfile.id !== genreProfile.id ? blendProfile.id : undefined;
+          const lyricsMode = parseLyricsMode(args.lyricsMode);
+          const customStructure = Boolean(args.customStructure);
           const vocalProfile =
             typeof args.vocalProfile === 'string' ? normalizeWhitespace(args.vocalProfile) : '';
           const storySeed =
@@ -823,7 +831,18 @@ export async function runVibeAgentStream(params: {
             typeof args.hookLine === 'string' ? normalizeWhitespace(args.hookLine) : '';
           const inputKind = parseInputKind(args.inputKind);
 
+          if (lyricsMode !== 'generate' && state.instrumental) {
+            state.instrumental = false;
+            emit({ type: 'field', field: 'instrumental', value: false });
+            if (detectedVocalLanguage) {
+              state.vocalLanguage = detectedVocalLanguage;
+              emit({ type: 'field', field: 'vocalLanguage', value: detectedVocalLanguage });
+            }
+          }
+
           state.blueprint = {
+            lyricsMode,
+            ...(customStructure ? { customStructure: true } : {}),
             genre: genreProfile.id,
             ...(validBlend ? { blend: validBlend } : {}),
             craft: craftVoice.id,
@@ -928,6 +947,8 @@ export async function runVibeAgentStream(params: {
     let usage: Usage | undefined;
     await streamSongLyrics({
       userPrompt: lyricsPrompt,
+      lyricsMode: state.blueprint?.lyricsMode,
+      customStructure: state.blueprint?.customStructure,
       sonicPrompt: state.prompt || undefined,
       title: state.title || undefined,
       vocalLanguage: state.vocalLanguage,
