@@ -138,6 +138,8 @@ export interface Scene {
 }
 
 export interface Blueprint {
+  readonly lyricsMode: Mode;
+  readonly customStructure?: boolean;
   readonly genre: Genre;
   readonly blend?: Genre;
   readonly craft: Craft;
@@ -398,9 +400,19 @@ function formatBudgetSchedule(
   bpm: number,
   meter: Meter,
   durationSec: number,
+  customStructure = false,
 ): string {
   const meterLabel =
     PARAMETERS_LIBRARY.timeSignature.values.find((t) => t.id === meter)?.label ?? `${meter}/4`;
+  if (customStructure) {
+    const verseSyl = budget.sections.find((s) => s.tag.startsWith('[Verse'))?.syllables ?? [6, 9];
+    const chorusSyl = budget.sections.find((s) => s.tag === '[Chorus]')?.syllables ?? [5, 8];
+    return [
+      `[USER-SPECIFIED STRUCTURE OVERRIDES DEFAULT TIMELINE: ${durationSec}s @ ${bpm} BPM in ${meterLabel} = ${budget.totalBars} total bars]`,
+      '- Emit ONLY the exact sections and counts requested by the user (omit unrequested [Verse 2], [Pre-Chorus], [Bridge], or mid-song [Instrumental]/[Breakdown] blocks).',
+      `- Pacing Reference: Verse ~${verseSyl[0]}-${verseSyl[1]} syllables/line, Chorus ~${chorusSyl[0]}-${chorusSyl[1]} syllables/line; stack 2-3 [Bracket] header tags directly above the first sung line of every section.`,
+    ].join('\n');
+  }
   return [
     `[STRUCTURAL BUDGET: ${durationSec}s @ ${bpm} BPM in ${meterLabel} = ${budget.totalBars} total bars (${budget.sungBars} sung bars)]`,
     ...budget.sections.map((section) => {
@@ -417,6 +429,8 @@ function formatBudgetSchedule(
 
 export async function streamSongLyrics(params: {
   userPrompt: string;
+  lyricsMode?: Mode;
+  customStructure?: boolean;
   sonicPrompt?: string;
   title?: string;
   vocalLanguage?: string;
@@ -436,10 +450,43 @@ export async function streamSongLyrics(params: {
   onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
 }): Promise<string> {
+  const mode: Mode = params.lyricsMode ?? 'generate';
+  const rawPrompt = params.userPrompt.trim();
   const profile: Profile | undefined = params.genre ? getGenre(params.genre) : undefined;
   const blendProfile: Profile | undefined = params.blend ? getGenre(params.blend) : undefined;
-  const voice = params.craft ? getCraft(params.craft) : undefined;
 
+  if (mode === 'verbatim') {
+    const verbatimMaxTokens = Math.max(1200, Math.min(2400, Math.ceil(rawPrompt.length * 0.6) + 400));
+    const verbatimUser = [
+      'User-Provided Verbatim Lyrics (preserve every sung line 100% word-for-word, in exact order; strip non-lyric instructions; stack 2-3 total [Bracket] tags directly above each section):',
+      rawPrompt,
+      '',
+      params.title ? `Song Title: ${params.title}` : '',
+      params.vocalProfile ? `Vocal Direction: ${params.vocalProfile}` : '',
+      profile ? `Genre Delivery Reference: ${profile.id} (Idiomatic cues: ${profile.cues.join(', ')})` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return streamText({
+      model: SONGWRITER_MODEL,
+      messages: [
+        { role: 'system', content: VERBATIM_LYRICS_SYSTEM_PROMPT },
+        { role: 'user', content: verbatimUser },
+      ],
+      temperature: 0.1,
+      topP: 0.9,
+      presencePenalty: 0,
+      maxTokens: verbatimMaxTokens,
+      timeoutMs: LYRICS_TIMEOUT_MS,
+      onDelta: params.onDelta,
+      onUsage: params.onUsage,
+      signal: params.signal,
+      errorPrefix: 'Lyrics stream',
+    });
+  }
+
+  const voice = params.craft ? getCraft(params.craft) : undefined;
   const blocks: string[] = [];
 
   if (profile) {
@@ -450,7 +497,15 @@ export async function streamSongLyrics(params: {
   }
   if (profile && params.bpm && params.timeSignature && params.audioDuration) {
     const budget = computeBudget(params.bpm, params.timeSignature, params.audioDuration, profile);
-    blocks.push(formatBudgetSchedule(budget, params.bpm, params.timeSignature, params.audioDuration));
+    blocks.push(
+      formatBudgetSchedule(
+        budget,
+        params.bpm,
+        params.timeSignature,
+        params.audioDuration,
+        Boolean(params.customStructure),
+      ),
+    );
   }
 
   const meterLabel = params.timeSignature
@@ -468,7 +523,11 @@ export async function streamSongLyrics(params: {
     .join(' | ');
 
   const details = [
-    params.userPrompt.trim() ? `User Vibe Prompt: ${params.userPrompt.trim()}` : '',
+    rawPrompt
+      ? mode === 'partial'
+        ? `USER-PROVIDED VERBATIM LINES & INSTRUCTIONS (keep every lyric line supplied by the user 100% word-for-word in its designated section—never alter, paraphrase, or omit any user line; compose only the remaining sections requested in matching language, meter, tone, and audible end-rhymes):\n${rawPrompt}`
+        : `User Vibe Prompt: ${rawPrompt}`
+      : '',
     params.title ? `Song Title: ${params.title}` : '',
     params.sonicPrompt
       ? `Silent Production Context (DO NOT sing, quote, or mention these instruments/mix terms in lyrics): ${params.sonicPrompt}`
@@ -476,15 +535,15 @@ export async function streamSongLyrics(params: {
     params.vocalProfile ? `Vocal Direction: ${params.vocalProfile}` : '',
     musicalContext ? `Musical Context: ${musicalContext}` : '',
     params.storySeed ? `Story Premise: ${params.storySeed}` : '',
-    params.sensoryAnchors && params.sensoryAnchors.length > 0
-      ? `Concrete Sensory Anchors: ${params.sensoryAnchors.join(' | ')}`
+    mode === 'generate' && params.sensoryAnchors && params.sensoryAnchors.length > 0
+      ? `Sensory Motifs (weave naturally into rhymed imagery, never paste verbatim): ${params.sensoryAnchors.join(' | ')}`
       : '',
-    params.hookLine ? `Central Chorus Hook: ${params.hookLine}` : '',
+    mode === 'generate' && params.hookLine ? `Central Chorus Hook: ${params.hookLine}` : '',
     params.sungLines
       ? `Sung Lines From User Clip (incorporate verbatim and build around them): "${params.sungLines}"`
       : '',
     params.vocalLanguage && params.vocalLanguage !== 'en'
-      ? `Write all sung lyrics in ISO language "${params.vocalLanguage}" (keep [Bracketed] structural and delivery tags in English).`
+      ? buildCrossLanguageCue(params.vocalLanguage)
       : '',
   ]
     .filter(Boolean)
@@ -500,9 +559,9 @@ export async function streamSongLyrics(params: {
       { role: 'system', content: LYRICS_SYSTEM_PROMPT },
       { role: 'user', content: blocks.join('\n\n') },
     ],
-    temperature: 0.9,
-    topP: 0.95,
-    presencePenalty: 0.2,
+    temperature: mode === 'partial' ? 0.72 : 0.85,
+    topP: 0.92,
+    presencePenalty: 0,
     maxTokens: 1200,
     timeoutMs: LYRICS_TIMEOUT_MS,
     onDelta: params.onDelta,
