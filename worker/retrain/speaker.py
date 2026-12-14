@@ -1118,6 +1118,7 @@ def evaluate_speaker_verification(
     rir_paths: Sequence[str] = (),
 ) -> dict[str, float]:
     """Evaluate clean, noisy, singing, and cross-condition speaker verification EER/minDCF on held-out speakers."""
+    eval_items = [r for r in eval_items if not is_unverified_multi_speaker_id(str(r["speaker"]))]
     if len(eval_items) < 4:
         return {}
     model.eval()
@@ -1182,10 +1183,7 @@ def evaluate_speaker_verification(
                     rir = rir.mean(axis=1)
                 if rsr != SPEAKER_SR:
                     rir = resample_audio(rir, rsr, SPEAKER_SR, axis=-1)
-                rir = rir[: SPEAKER_SR]
-                if rir.size > 8:
-                    rir = rir / max(float(np.sqrt(np.mean(rir ** 2))), 1e-6)
-                    wav_deg = fftconvolve(wav_deg, rir, mode="full")[: wav.size].astype(np.float32)
+                wav_deg = _convolve_rir_unity(wav_deg, rir)
             ns = rng.standard_normal(wav_deg.size).astype(np.float32)
             sig_rms = max(float(np.sqrt(np.mean(wav_deg ** 2))), 1e-6)
             wav_n = wav_deg + ns * (sig_rms / max(float(np.sqrt(np.mean(ns ** 2))), 1e-6)) * (10.0 ** (-10.0 / 20.0))
@@ -1229,7 +1227,8 @@ def evaluate_speaker_verification(
     iu, ju = np.triu_indices(n, k=1)
     sing_both_mask = sing_arr[iu] & sing_arr[ju]
     cross_role_mask = sing_arr[iu] != sing_arr[ju]
-    has_native_cross = bool(np.any((sids_arr[iu] == sids_arr[ju]) & (conds_arr[iu] != conds_arr[ju])))
+    native_cross_pos = int(np.sum((sids_arr[iu] == sids_arr[ju]) & (conds_arr[iu] != conds_arr[ju])))
+    has_native_cross = native_cross_pos >= 25
 
     clean_res = _pair_eer(mat_c, mat_c) or (1.0, 1.0)
     noisy_res = _pair_eer(mat_c, mat_n) or (1.0, 1.0)
