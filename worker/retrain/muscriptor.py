@@ -7,7 +7,7 @@ model (`muscriptor-clean`, MIT) strictly on commercial-clean multi-instrument co
     with **Multi-Instrument FiLM Conditioning** across 9 structured GM families (`mix`, `piano`, `guitar`,
     `bass`, `strings`, `brass`, `winds`, `synth`, `vocals`)
   - Preserves exact `MuScriptor(dim=64, depth=2, heads=4)` / `n_mels=229` contract for lightweight tests
-  - Soft Gaussian onset/offset targets (`sigma_frames=1.0`) + asymmetric focal BCE + onset-masked velocity L1
+  - Soft Gaussian onset/offset targets (`sigma_frames=1.0`) + Bayes-calibrated BCE + onset-masked velocity SmoothL1
   - Dynamic SPDMX multitrack stem-subset mixing + PaRIRset RIR + exact pitch-shift augmentation
   - Real `mir_eval.transcription` 50 ms Note Onset / Onset+Offset / Onset+Velocity F1 evaluator + hard gates
   - Distilled Lane-2 WebGPU student exporter (`muscriptor-webgpu.onnx` + `muscriptor-webgpu-int8.onnx`)
@@ -22,7 +22,7 @@ import os
 from pathlib import Path
 import random
 import sys
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
 import numpy as np
 from scipy.signal import fftconvolve
@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from torch.utils.data.distributed import DistributedSampler
 
 from common import (
@@ -57,7 +57,6 @@ from common import (
     resolve_gcs_bucket,
     resolve_num_workers,
     resolve_prepared_root,
-    restore_resume_checkpoint,
     save_checkpoint_atomic,
     unwrap_model,
     validate_corpus_provenance,
@@ -94,6 +93,8 @@ MUSCRIPTOR_QUALITY_GATES: dict[str, tuple[str, float]] = {
     "onset_vel_f1": ("ge", 0.82),
     "onnx_max_diff": ("le", 1e-4),
 }
+
+AMT_STRATUM_TEMPER_ALPHA: float = 0.35
 
 
 def _onnx_export_kwargs() -> dict[str, Any]:
@@ -264,6 +265,11 @@ class MuScriptor(nn.Module):
         self.frame_head = nn.Linear(self.dim, NUM_KEYS)
         self.offset_head = nn.Linear(self.dim, NUM_KEYS)
         self.velocity_head = nn.Linear(self.dim, NUM_KEYS)
+        with torch.no_grad():
+            # Calibrated sparse 88-key 50 Hz log-odds priors avoid step-0 bias shock
+            self.onset_head.bias.fill_(-5.0)
+            self.frame_head.bias.fill_(-3.0)
+            self.offset_head.bias.fill_(-5.0)
 
     def forward(
         self,
@@ -373,14 +379,13 @@ def compute_muscriptor_loss(
     offset_tgt: torch.Tensor,
     vel_tgt: torch.Tensor,
 ) -> torch.Tensor:
-    """Multi-task polyphonic AMT loss: asymmetric focal onset/offset + balanced frame + onset-masked velocity."""
-    l_onset = _asymmetric_focal_bce(onset_logits, onset_tgt, pos_weight=14.0, gamma_neg=2.0, gamma_pos=0.5)
-    l_offset = _asymmetric_focal_bce(offset_logits, offset_tgt, pos_weight=10.0, gamma_neg=2.0, gamma_pos=0.5)
-    pw_frame = torch.tensor(6.0, device=frame_logits.device, dtype=torch.float32)
-    l_frame = F.binary_cross_entropy_with_logits(frame_logits.float(), frame_tgt.float(), pos_weight=pw_frame)
+    """Bayes-calibrated multi-task polyphonic AMT loss: exact FP32 BCE (`pos_weight=1.0`) + onset-masked velocity SmoothL1."""
+    l_onset = F.binary_cross_entropy_with_logits(onset_logits.float(), onset_tgt.float())
+    l_offset = F.binary_cross_entropy_with_logits(offset_logits.float(), offset_tgt.float())
+    l_frame = F.binary_cross_entropy_with_logits(frame_logits.float(), frame_tgt.float())
     mask = (onset_tgt > 0.5).float()
     l_vel = (F.smooth_l1_loss(vel_pred.float(), vel_tgt.float(), reduction="none") * mask).sum() / mask.sum().clamp_min(1.0)
-    return 2.0 * l_onset + 1.0 * l_frame + 0.8 * l_offset + 0.6 * l_vel
+    return 2.0 * l_onset + 1.0 * l_frame + 0.8 * l_offset + 1.5 * l_vel
 
 
 def decode_piano_roll_to_midi(
@@ -567,6 +572,26 @@ def slice_notes_for_window(
             continue
         out.append({**n, "start_sec": s - start, "end_sec": e - start})
     return out
+
+
+def _convolve_aligned_unity_rir(
+    wav: np.ndarray,
+    rir: np.ndarray,
+    *,
+    max_len: int = AMT_SAMPLE_RATE,
+) -> np.ndarray:
+    """Strip RIR pre-delay to direct-path peak (0.0 ms timing shift) and convolve at exact unity L2 energy."""
+    wav_f32 = np.asarray(wav, dtype=np.float32)
+    rir_arr = np.asarray(rir, dtype=np.float32).reshape(-1)
+    if wav_f32.size == 0 or rir_arr.size <= 8:
+        return wav_f32
+    peak_idx = int(np.argmax(np.abs(rir_arr)))
+    trimmed = rir_arr[peak_idx : peak_idx + max(1, int(max_len))]
+    l2 = float(np.sqrt(np.sum(trimmed.astype(np.float64) ** 2)))
+    if l2 <= 1e-6:
+        return wav_f32
+    norm_rir = (trimmed / l2).astype(np.float32)
+    return fftconvolve(wav_f32, norm_rir, mode="full")[: wav_f32.size].astype(np.float32)
 
 
 class AmtCorpusDataset(Dataset):
