@@ -108,6 +108,27 @@ function buildCrossLanguageCue(vocalLanguage: string): string {
   return `Write all sung lyrics natively in ISO language "${vocalLanguage}" (never translated English idioms); ${cadence}, and keep [Bracketed] structural and delivery tags in English.`;
 }
 
+function sampleDefaultPalette(includeKey: boolean): string {
+  const genreId = GENRE_IDS[randomInt(GENRE_IDS.length)];
+  const profile = getGenre(genreId)!;
+  const craftId = CRAFT_IDS[randomInt(CRAFT_IDS.length)];
+  const mood = profile.mood[randomInt(profile.mood.length)];
+  let keySegment = '';
+  if (includeKey) {
+    const root = ROOT_NOTES[randomInt(ROOT_NOTES.length)];
+    const scale =
+      profile.keyBias === 'major'
+        ? 'major'
+        : profile.keyBias === 'minor'
+          ? 'minor'
+          : randomInt(2) === 0
+            ? 'major'
+            : 'minor';
+    keySegment = `, key=${root} ${scale}`;
+  }
+  return `Bare-Input Tie-Breaker (use ONLY when User Prompt is empty or a bare greeting with zero topic, story, emotion, genre, style, or lyrics; ignore completely for any story, lyrics, or single-word genre or mood): genre=${genreId}, craft=${craftId}, mood=${mood}${keySegment}`;
+}
+
 export interface Scene {
   readonly objects: string[];
   readonly setting: string;
