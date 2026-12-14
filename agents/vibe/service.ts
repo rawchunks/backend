@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { cacheGet, cached } from '../../databases/cache.js';
 import { assertPublicUrl } from '../../storage/http.js';
 import { completeChat, streamText, streamToolTurn, type Usage } from '../llm.js';
 import { analyzeAudioVibe, type AudioVibe } from './audio.js';
-import { CRAFT_INDEX, getCraft, renderCraftCard, type Craft } from './craft.js';
+import { CRAFT_IDS, CRAFT_INDEX, getCraft, renderCraftCard, type Craft } from './craft.js';
 import {
+  GENRE_IDS,
   GENRE_INDEX,
   computeBudget,
   getGenre,
@@ -15,9 +16,10 @@ import {
   type Genre,
   type Profile,
 } from './genres.js';
-import { LYRICS_SYSTEM_PROMPT } from './lyrics.js';
+import { LYRICS_SYSTEM_PROMPT, VERBATIM_LYRICS_SYSTEM_PROMPT, type Mode } from './lyrics.js';
 import {
   PARAMETERS_LIBRARY,
+  ROOT_NOTES,
   getParametersLibraryContext,
   normalizeBpm,
   normalizeDuration,
@@ -27,6 +29,7 @@ import {
   type Language,
   type Meter,
 } from './parameters.js';
+import { getBriefSkill } from './skills.js';
 import {
   TAG_CATALOG_PROMPT,
   buildTagResponseSchema,
@@ -38,7 +41,7 @@ import { BRIEF_TOOLS, parseToolArgs } from './tools.js';
 export const SONGWRITER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
 export const VISION_PROMPT_MODEL = 'nvidia/Nemotron-3.5-Super-VL';
 export const VISION_SYSTEM_PROMPT =
-  'Translate this image into a concrete human emotional story, setting, physical details, natural lighting mood, and real playable musical instruments or vocal feel for songwriting. Return strictly valid JSON. Even when artwork shows stylized lines or glowing color, describe real playable instruments, vocal timbres, and human emotion rather than audio-engineering test measurements or technical terminology. Be vivid, grounded, and concise.';
+  'Translate this image into a concrete human emotional story, setting, physical details, natural lighting mood, and real playable musical instruments or vocal feel for songwriting. Return strictly valid JSON. Even when artwork shows stylized lines or vivid color, describe real playable instruments, vocal timbres, and human emotion rather than audio-engineering test measurements or technical terminology. Be vivid, grounded, and concise.';
 
 const VISION_CACHE_L2_TTL_SEC = 3600;
 const VISION_CACHE_L1_TTL_MS = 60_000;
@@ -82,13 +85,7 @@ const VISION_RESPONSE_SCHEMA: Record<string, unknown> = Object.freeze({
 });
 
 const BRIEF_SYSTEM_PROMPT: string = [
-  'You are the Studio Songwriter and Producer Agent.',
-  'Call `set_title`, `set_prompt`, `set_vocal_config`, `set_global_parameters`, and `set_creative_blueprint` in parallel in this turn.',
-  'Rules:',
-  `- set_prompt: write 130-190 chars (max ${MAX_PROMPT_CHARS}) as 1-2 complete, self-contained musical phrases describing real playable instruments, vocal feel, groove pocket, and arrangement arc in vivid musical language (never technical audio-test measurements, and do not repeat genre, mood, or vocal tag names).`,
-  `- set_global_parameters: choose BPM, meter, key, and duration matching the chosen genre priors. If measured audio includes bpm, honor it unless the user text explicitly asks for a different tempo. If measured audio includes keyScale with keyConfidence >= ${KEY_CONFIDENCE_THRESHOLD}, honor it unless the user text overrides.`,
-  '- set_vocal_config: set instrumental=true ONLY when the user explicitly requests an instrumental or beat with no vocals. When user text is empty (image-only or hum-only), default instrumental=false unless an instrumental track was explicitly requested. Choose the exact authoritative ISO language code matching user text or sung/spoken transcript.',
-  '- set_creative_blueprint: choose 1 exact genre ID (plus optional blend ID for fusions) and 1 exact craft ID. Ground storySeed and all 3 sensoryAnchors in tactile everyday human life (rooms, weather, streets, food, objects, gestures) drawn from the full breadth of organic, band, vocal, acoustic, and electronic traditions. When audio is attached, reserve inputKind="lyrics" strictly for clear multi-word sung phrases (2+ words); treat isolated single-word or boilerplate transcription artifacts (e.g. "you", "yeah", "thank you") on melodic clips as inputKind="hum", and spoken creative direction as inputKind="speech_brief". For hum-only inputs with no user text, match the genre and mood organically to the measured key, tempo, and contour across all 7 genre pillars (for example, bright major-key upbeat hums fit pop, funk, soul, indie, folk, bossa, or rock rather than dark nocturnal tropes), and invent a grounded everyday human story matching the scene or melodic arc.',
+  getBriefSkill(),
   '',
   GENRE_INDEX,
   '',
@@ -96,6 +93,20 @@ const BRIEF_SYSTEM_PROMPT: string = [
   '',
   getParametersLibraryContext(),
 ].join('\n');
+
+const SYLLABLE_TIMED_LANGUAGES = new Set([
+  'bn', 'ca', 'es', 'fr', 'hi', 'id', 'it', 'ms', 'pa', 'pt', 'ro', 'sw', 'ta', 'te', 'tl', 'tr',
+]);
+const TONAL_OR_MORA_LANGUAGES = new Set(['ja', 'ko', 'th', 'vi', 'yue', 'zh']);
+
+function buildCrossLanguageCue(vocalLanguage: string): string {
+  const cadence = SYLLABLE_TIMED_LANGUAGES.has(vocalLanguage)
+    ? 'honor syllable-timed cadence and crisp vowel-matched rhymes native to this language'
+    : TONAL_OR_MORA_LANGUAGES.has(vocalLanguage)
+      ? 'honor natural tonal/mora phrasing and phonetic rhymes native to this language'
+      : 'honor natural stress-timed phrasing and phonetic rhymes native to this language';
+  return `Write all sung lyrics natively in ISO language "${vocalLanguage}" (never translated English idioms); ${cadence}, and keep [Bracketed] structural and delivery tags in English.`;
+}
 
 export interface Scene {
   readonly objects: string[];
