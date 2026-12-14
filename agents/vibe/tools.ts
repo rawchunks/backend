@@ -6,98 +6,23 @@ export const BRIEF_TOOLS = [
   {
     type: 'function',
     function: {
-      name: 'set_title',
-      description: 'Populate the song title field.',
-      parameters: {
-        type: 'object',
-        properties: {
-          title: {
-            type: 'string',
-            description: 'Evocative, concise song title (2-5 words). Avoid clichés.',
-          },
-        },
-        required: ['title'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_prompt',
-      description:
-        'Populate the concise musical arrangement prompt describing instrumentation, groove, dynamics, and sonic texture.',
-      parameters: {
-        type: 'object',
-        properties: {
-          prompt: {
-            type: 'string',
-            description:
-              'Dense, non-redundant sonic and instrumentation texture in 130-190 characters (max 250 chars), written as 1-2 complete, self-contained musical phrases describing specific instruments, groove feel, and arrangement arc without repeating genre, mood, or vocal tag names.',
-          },
-        },
-        required: ['prompt'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
       name: 'set_vocal_config',
-      description: 'Configure whether the track is instrumental and its vocal language.',
+      description: 'Configure vocal language and whether the piece has vocals or is strictly instrumental.',
       parameters: {
         type: 'object',
         properties: {
-          instrumental: {
-            type: 'boolean',
-            description:
-              'true ONLY if the user explicitly asked for an instrumental/beat with no vocals; false otherwise.',
-          },
           vocalLanguage: {
             type: 'string',
             description:
               'Authoritative ISO language code (e.g. "en", "es", "ja", "ko", "yue", "zh"). Match the language of the user input unless another language is requested.',
           },
-        },
-        required: ['instrumental', 'vocalLanguage'],
-        additionalProperties: false,
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'set_global_parameters',
-      description:
-        'Populate global musical parameters (BPM, time signature, key & scale, and duration in seconds) using the genre BPM/meter priors unless measured audio overrides.',
-      parameters: {
-        type: 'object',
-        properties: {
-          bpm: {
-            type: 'integer',
-            minimum: PARAMETERS_LIBRARY.bpm.min,
-            maximum: PARAMETERS_LIBRARY.bpm.max,
-            description: `Tempo in BPM (${PARAMETERS_LIBRARY.bpm.min}-${PARAMETERS_LIBRARY.bpm.max}).`,
-          },
-          timeSignature: {
-            type: 'string',
-            enum: ['2', '3', '4', '6'],
+          instrumental: {
+            type: 'boolean',
             description:
-              'Meter numerator: "4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), or "2" (2/4 March).',
-          },
-          keyScale: {
-            type: 'string',
-            description: 'Musical key and scale, e.g. "A minor", "C major", "F# minor".',
-          },
-          audioDuration: {
-            type: 'integer',
-            minimum: PARAMETERS_LIBRARY.audioDuration.min,
-            maximum: PARAMETERS_LIBRARY.audioDuration.max,
-            description: `Song duration in seconds (${PARAMETERS_LIBRARY.audioDuration.min}-${PARAMETERS_LIBRARY.audioDuration.max}, step 5; e.g. 90, 120, 150, 180).`,
+              'Default false for all vocal songs, stories, scenes, moods, tracks, images, or hums. Set true strictly when the user explicitly writes "instrumental", "no vocals", "beat only", or "karaoke".',
           },
         },
-        required: ['bpm', 'timeSignature', 'keyScale', 'audioDuration'],
+        required: ['vocalLanguage', 'instrumental'],
         additionalProperties: false,
       },
     },
@@ -107,10 +32,21 @@ export const BRIEF_TOOLS = [
     function: {
       name: 'set_creative_blueprint',
       description:
-        'Select the exact Genre and Craft profiles and lock the concrete thematic/hook blueprint for songwriting and tagging.',
+        'Classify lyricsMode and customStructure, select exact Genre and Craft IDs, and lock the thematic/hook blueprint for songwriting and tagging.',
       parameters: {
         type: 'object',
         properties: {
+          lyricsMode: {
+            type: 'string',
+            enum: ['generate', 'partial', 'verbatim'],
+            description:
+              '"verbatim" if the user supplied complete lyrics to sing as written; "partial" if the user supplied specific lines, verse, or chorus to keep word-for-word while composing the rest; "generate" otherwise.',
+          },
+          customStructure: {
+            type: 'boolean',
+            description:
+              'true only if the user explicitly constrained section layout or counts (e.g. "only 1 verse and 1 chorus", "no bridge"); false otherwise.',
+          },
           genre: {
             type: 'string',
             enum: [...GENRE_IDS],
@@ -129,34 +65,110 @@ export const BRIEF_TOOLS = [
           vocalProfile: {
             type: 'string',
             description:
-              'Concise vocal timbre and delivery direction (e.g. "warm breathy alto, close-mic phrasing"); use "instrumental" when instrumental=true.',
+              'Concise vocal timbre, register, and delivery style; use "instrumental" when instrumental=true.',
           },
           storySeed: {
             type: 'string',
             description:
-              'One concrete human premise and POV grounded in a real moment (mandatory for hum-only or image-only inputs; zero acoustic or production jargon).',
+              'One concrete human premise in vocalLanguage grounded in a real moment (brief summary or empty in verbatim mode; zero acoustic or production jargon).',
           },
           sensoryAnchors: {
             type: 'array',
-            minItems: 3,
+            minItems: 0,
             maxItems: 3,
             items: { type: 'string' },
             description:
-              'Exactly 3 concrete physical objects, places, lighting textures, or gestures to ground the lyrics.',
+              'Up to 3 short concrete physical object or place nouns (2-3 words each, in vocalLanguage) prioritizing touch, movement, temperature, smell, taste, or physical sound native to storySeed. Pass [] in verbatim or partial mode.',
           },
           hookLine: {
             type: 'string',
             description:
-              'One punchy, open-vowel central chorus hook line (3-7 words) contrasting with verse cadence.',
+              'One singable, open-vowel central chorus hook line (3-7 words, in vocalLanguage; quote user hook if supplied, or empty in verbatim mode).',
           },
           inputKind: {
             type: 'string',
             enum: ['lyrics', 'hum', 'speech_brief'],
             description:
-              'Optional classification when audio input was attached: sung/spoken lyrics, non-lexical hum, or spoken creative brief.',
+              'Set strictly when Attached Audio Analysis is present: sung/spoken lyrics, non-lexical hum, or spoken creative brief; omit when no audio is attached.',
           },
         },
-        required: ['genre', 'craft', 'vocalProfile', 'storySeed', 'sensoryAnchors', 'hookLine'],
+        required: ['lyricsMode', 'genre', 'craft', 'vocalProfile', 'storySeed', 'sensoryAnchors', 'hookLine'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'set_global_parameters',
+      description:
+        'Populate global musical parameters (BPM, time signature, key & scale, and duration in seconds) honoring user constraints first, then measured audio, then genre priors.',
+      parameters: {
+        type: 'object',
+        properties: {
+          bpm: {
+            type: 'integer',
+            minimum: PARAMETERS_LIBRARY.bpm.min,
+            maximum: PARAMETERS_LIBRARY.bpm.max,
+            description: `Tempo in BPM (${PARAMETERS_LIBRARY.bpm.min}-${PARAMETERS_LIBRARY.bpm.max}).`,
+          },
+          timeSignature: {
+            type: 'string',
+            enum: ['2', '3', '4', '6'],
+            description:
+              'Meter numerator: "4" (4/4 Common), "3" (3/4 Waltz), "6" (6/8 Compound), or "2" (2/4 March).',
+          },
+          keyScale: {
+            type: 'string',
+            description: 'Musical key and scale in "<Root> <major|minor>" format from the Parameters Library.',
+          },
+          audioDuration: {
+            type: 'integer',
+            minimum: PARAMETERS_LIBRARY.audioDuration.min,
+            maximum: PARAMETERS_LIBRARY.audioDuration.max,
+            description: `Song duration in seconds (${PARAMETERS_LIBRARY.audioDuration.min}-${PARAMETERS_LIBRARY.audioDuration.max}, step 5). When lyricsMode is "verbatim" or customStructure=true with no user duration, fit actual sung line count (<=10 lines: 60s, 11-18: 90s, 19-28: 120s, 29+: 150-210s).`,
+          },
+        },
+        required: ['bpm', 'timeSignature', 'keyScale', 'audioDuration'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'set_title',
+      description: 'Populate the song title field.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: {
+            type: 'string',
+            description:
+              'Distinctive 2-5 word chorus-ready song title in vocalLanguage grounded in hookLine or storySeed (verbatim only if the user explicitly named a title).',
+          },
+        },
+        required: ['title'],
+        additionalProperties: false,
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'set_prompt',
+      description:
+        'Populate the concise musical arrangement prompt describing how the track sounds without artist or song names.',
+      parameters: {
+        type: 'object',
+        properties: {
+          prompt: {
+            type: 'string',
+            description:
+              '1-2 complete short sentences ending in a period (130-190 chars, strictly under 220 chars, max 250) describing groove pocket, playable instruments, vocal texture, and dynamic arc without recording artist or song names, technical audio measurements, or repeated genre, mood, or vocal tag names.',
+          },
+        },
+        required: ['prompt'],
         additionalProperties: false,
       },
     },
