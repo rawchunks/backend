@@ -215,14 +215,14 @@ describe('editing Service: dispatch and model routing', () => {
   it('delegates extract to actual separation instead of release_task when no ACE-Step instrument is requested', async () => {
     contexts.delete('task-1');
     expect(await api.dispatchEditTask({ ...base, task: 'extract' })).toMatchObject({ task: 'extract', taskId: 'sep-1' });
-    expect(m.separate.mock.calls[0][0]).toEqual({ src_audio_path: 'original.wav', stem_type: 'all', model: 'hybrid' });
+    expect(m.separate.mock.calls[0][0]).toEqual({ src_audio_path: 'original.wav', stem_type: 'all', model: '6stem' });
     expect(m.releaseTask).not.toHaveBeenCalled();
   });
-  it('routes full-track vocal extract to MIT BS-Roformer separateStems instead of xl-base', async () => {
+  it('routes full-track vocal extract to clean-room MSST 6stem separateStems instead of xl-base', async () => {
     contexts.delete('task-1');
     const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'vocals', modelQuality: 'base' });
     expect(result).toMatchObject({ task: 'extract', taskId: 'sep-1', status: 'ready' });
-    expect(m.separate).toHaveBeenCalledWith({ src_audio_path: 'original.wav', stem_type: 'vocals', model: 'bs_roformer' }, expect.anything());
+    expect(m.separate).toHaveBeenCalledWith({ src_audio_path: 'original.wav', stem_type: 'vocals', model: '6stem' }, expect.anything());
     expect(m.releaseTask).not.toHaveBeenCalled();
   });
   it('routes sub-region vocals extract to acestep-v15-xl-base with bounds', async () => {
@@ -272,28 +272,67 @@ describe('editing Service: real separation and snapshots', () => {
     m.separate.mockResolvedValue({ task_id: 'sep-1', status: 'ready', stems: { Vocals: 'v.wav', drums: 'd.wav', empty: '' } });
     const ownedOverride = 'https://r2.test/versions/sources/song-1/override.wav';
     const result = await api.separateStems({ songId: 'song-1', userAddress: '0xABC', srcAudioUrl: ownedOverride, stemType: 'vocals' });
-    expect(m.separate.mock.calls[0][0]).toEqual({ src_audio_path: ownedOverride, stem_type: 'vocals', model: 'bs_roformer' });
+    expect(m.separate.mock.calls[0][0]).toEqual({ src_audio_path: ownedOverride, stem_type: 'vocals', model: '6stem' });
     expect(m.persistAudioToR2.mock.calls).toEqual([
-      ['versions', expect.stringMatching(/^stems\/[a-f0-9]+-0\.flac$/), expect.any(Buffer), 'audio/flac'],
-      ['versions', expect.stringMatching(/^stems\/[a-f0-9]+-1\.flac$/), expect.any(Buffer), 'audio/flac'],
+      ['versions', expect.stringMatching(/^stems\/[a-f0-9]+-0\.flac$/), expect.any(Buffer), 'audio/flac', { workerSource: 'v.wav' }],
+      ['versions', expect.stringMatching(/^stems\/[a-f0-9]+-1\.flac$/), expect.any(Buffer), 'audio/flac', { workerSource: 'd.wav' }],
     ]);
     expect((m.persistAudioToR2.mock.calls[0][2] as Buffer).toString('ascii', 0, 4)).toBe('fLaC');
     expect((m.persistAudioToR2.mock.calls[1][2] as Buffer).toString('ascii', 0, 4)).toBe('fLaC');
     expect(m.createStem.mock.calls.map(([stem]) => stem.name)).toEqual(['vocals', 'drums']);
-    expect(m.createTake.mock.calls.map(([take]) => [take.model, take.task, take.is_active])).toEqual([['bs-roformer-ep317', 'extract', true], ['bs-roformer-ep317', 'extract', true]]);
+    expect(m.createTake.mock.calls.map(([take]) => [take.model, take.task, take.is_active])).toEqual([['msst-mimo-6stem', 'extract', true], ['msst-mimo-6stem', 'extract', true]]);
     expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ user_address: '0xabc', timeline_snapshot: expect.objectContaining({ stemsCount: 2 }) }));
     expect(result).toMatchObject({ taskId: 'sep-1', task: 'extract', status: 'ready', stems: expect.any(Array) });
     expect(result.stems[0].peaks?.mins?.length).toBe(512);
     expect(result.stems[0].peaks?.maxs?.length).toBe(512);
   });
-  it('rejects explicit duality_kara2 separatorModel with sanitized 503 before DB or worker access and blocks cross-song R2 URLs (L7)', async () => {
-    m.getSongById.mockClear();
-    m.separate.mockClear();
-    await expect(
-      api.separateStems({ songId: 'song-1', stemType: 'vocals', separatorModel: 'duality_kara2' }),
-    ).rejects.toMatchObject({ statusCode: 503 });
-    expect(m.getSongById).not.toHaveBeenCalled();
-    expect(m.separate).not.toHaveBeenCalled();
+  it('defaults all general separation modes to clean-room 6stem, routes specialist MSST modes cleanly, rejects all retired legacy models with 503 before DB/worker access, and blocks cross-song R2 URLs (L7)', async () => {
+    const { resolveSeparatorChoice } = await import('../../editing/dispatch.js');
+    for (const mode of ['6stem', 'standard', 'pro-vocals', 'hybrid', undefined] as const) {
+      for (const stem of ['all', 'vocals', 'lead', 'instrumental', 'drums', 'bass', 'other', undefined]) {
+        expect(resolveSeparatorChoice(mode, undefined, stem)).toEqual({
+          workerModel: '6stem',
+          modelLabel: 'msst-mimo-6stem',
+        });
+      }
+    }
+    for (const drumStem of ['kick', 'snare', 'toms', 'hihat', 'cymbals', 'room_residual']) {
+      expect(resolveSeparatorChoice(undefined, undefined, drumStem)).toEqual({
+        workerModel: 'drum_kit',
+        modelLabel: 'msst-drum-kit',
+      });
+    }
+    expect(resolveSeparatorChoice('drum_kit', undefined, 'all')).toEqual({
+      workerModel: 'drum_kit',
+      modelLabel: 'msst-drum-kit',
+    });
+    expect(resolveSeparatorChoice(undefined, undefined, 'dry')).toEqual({
+      workerModel: 'dereverb',
+      modelLabel: 'msst-dereverb',
+    });
+    expect(resolveSeparatorChoice('dereverb', undefined, 'all')).toEqual({
+      workerModel: 'dereverb',
+      modelLabel: 'msst-dereverb',
+    });
+    expect(resolveSeparatorChoice(undefined, undefined, 'clean')).toEqual({
+      workerModel: 'debleed',
+      modelLabel: 'msst-debleed',
+    });
+    expect(resolveSeparatorChoice('debleed', undefined, 'all')).toEqual({
+      workerModel: 'debleed',
+      modelLabel: 'msst-debleed',
+    });
+
+    for (const retired of ['duality_kara2', 'htdemucs', 'bs_roformer', 'hybrid', 'stems_cpp'] as const) {
+      m.getSongById.mockClear();
+      m.separate.mockClear();
+      expect(() => resolveSeparatorChoice(undefined, retired, 'all')).toThrow();
+      await expect(
+        api.separateStems({ songId: 'song-1', stemType: 'vocals', separatorModel: retired }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+      expect(m.getSongById).not.toHaveBeenCalled();
+      expect(m.separate).not.toHaveBeenCalled();
+    }
 
     const foreignUrl = 'https://r2.test/songs/generated/victim-other/1.wav';
     await expect(

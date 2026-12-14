@@ -728,15 +728,17 @@ describe('editing Fastify status and track-management routes', () => {
       audioFormat: 'wav32',
     }));
 
-    const isoCpp = await app.inject({
-      method: 'POST',
-      url: '/api/edit/isolate',
-      payload: { ...base, stemType: 'all', separatorModel: 'stems_cpp' },
-    });
-    expect(isoCpp.statusCode).toBe(200);
-    expect(m.separateStems).toHaveBeenLastCalledWith(expect.objectContaining({
-      separatorModel: 'stems_cpp',
-    }));
+    for (const cleanModel of ['6stem', 'drum_kit', 'dereverb', 'debleed'] as const) {
+      const isoClean = await app.inject({
+        method: 'POST',
+        url: '/api/edit/isolate',
+        payload: { ...base, stemType: 'all', separatorModel: cleanModel },
+      });
+      expect(isoClean.statusCode, `Clean-room ${cleanModel} must return 200`).toBe(200);
+      expect(m.separateStems).toHaveBeenLastCalledWith(expect.objectContaining({
+        separatorModel: cleanModel,
+      }));
+    }
 
     const cancelRes = await app.inject({ method: 'POST', url: '/api/edit/cancel/job-cancel-1' });
     expect(cancelRes.statusCode).toBe(200);
@@ -976,30 +978,37 @@ describe('editing Fastify status and track-management routes', () => {
       const res = await app.inject({ method: 'POST', url, payload: {} });
       expect(res.statusCode, `Unauthenticated ${url} must return 401`).toBe(401);
     }
-    // Unauthenticated explicit duality_kara2 still returns 401 (post-readUser)
-    const unauthDuality = await app.inject({
-      method: 'POST',
-      url: '/api/edit/isolate',
-      payload: { ...base, stemType: 'vocals', separatorModel: 'duality_kara2' },
-    });
-    expect(unauthDuality.statusCode).toBe(401);
+    // Unauthenticated explicit retired separatorModel still returns 401 (post-readUser)
+    for (const retired of ['duality_kara2', 'htdemucs', 'bs_roformer', 'hybrid', 'stems_cpp'] as const) {
+      const unauthRetired = await app.inject({
+        method: 'POST',
+        url: '/api/edit/isolate',
+        payload: { ...base, stemType: 'vocals', separatorModel: retired },
+      });
+      expect(unauthRetired.statusCode, `Unauthenticated ${retired} must return 401`).toBe(401);
+    }
 
-    // Authenticated explicit duality_kara2 returns sanitized 503 BEFORE readSong (DB) and BEFORE payment
+    // Authenticated explicit retired legacy models ALL return sanitized 503 BEFORE readSong (DB) and BEFORE payment
     m.readUser.mockImplementation(() => '0x1234567890');
-    m.readSong.mockClear();
-    paymentMock.requireSessionPayment.mockClear();
-    m.separateStems.mockClear();
-    const dualityRes = await app.inject({
-      method: 'POST',
-      url: '/api/edit/isolate',
-      payload: { ...base, stemType: 'vocals', separatorModel: 'duality_kara2' },
-    });
-    expect(dualityRes.statusCode).toBe(503);
-    expect(dualityRes.json().error.toLowerCase()).not.toContain('duality');
-    expect(dualityRes.json().error.toLowerCase()).not.toContain('kara');
-    expect(m.readSong).not.toHaveBeenCalled();
-    expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
-    expect(m.separateStems).not.toHaveBeenCalled();
+    for (const retired of ['duality_kara2', 'htdemucs', 'bs_roformer', 'hybrid', 'stems_cpp'] as const) {
+      m.readSong.mockClear();
+      paymentMock.requireSessionPayment.mockClear();
+      m.separateStems.mockClear();
+      const retiredRes = await app.inject({
+        method: 'POST',
+        url: '/api/edit/isolate',
+        payload: { ...base, stemType: 'vocals', separatorModel: retired },
+      });
+      expect(retiredRes.statusCode, `Retired ${retired} must return 503`).toBe(503);
+      const errLower = retiredRes.json().error.toLowerCase();
+      expect(errLower).not.toContain('duality');
+      expect(errLower).not.toContain('kara');
+      expect(errLower).not.toContain('roformer');
+      expect(errLower).not.toContain('demucs');
+      expect(m.readSong).not.toHaveBeenCalled();
+      expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
+      expect(m.separateStems).not.toHaveBeenCalled();
+    }
   });
 
   it('P1-040-04: rejects unstaged clean-room separation modes (6stem/drum_kit/debleed/dereverb) with sanitized 503 BEFORE billing prep', async () => {

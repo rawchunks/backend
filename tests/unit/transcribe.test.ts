@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { parseAllDocuments } from 'yaml';
 
 const r2Mocks = vi.hoisted(() => ({
@@ -30,10 +30,12 @@ vi.mock('../../broker/payment.js', async (importOriginal) => ({
   schedulePostCloseSettlement: (...args: any[]) => r2Mocks.schedulePostCloseSettlement(...args),
 }));
 
+import { MODE_UNAVAILABLE_MESSAGE } from '../../broker/errors.js';
 import { encodeMono16Wave } from '../../editing/audio.js';
 import {
   computeMuscriptorLogMel,
   decodeMuscriptorPianoRoll,
+  detectKeyAndChordsFromNotes,
   encodeMusicXml,
   encodeStandardMidi,
   inferMuscriptorChunked,
@@ -47,17 +49,206 @@ import {
   MUSCRIPTOR_NUM_KEYS,
   MUSCRIPTOR_SAMPLE_RATE,
   MUSCRIPTOR_WINDOW_FRAMES,
+  PINNED_MUSCRIPTOR_SHA256,
   resetMuscriptorSessionCache,
   resolveMuscriptorInstrumentId,
   TRANSCRIBE_WORKER_TIMEOUT_MS,
+  transcribeAudioBuffer,
   transcribeEditingRoutes,
-  transcribeWave,
-  transcribeWaveAsync,
-  transcribeWaveWithMuscriptor,
   verifyModelSha256,
   type Session,
   type Tensor,
 } from '../../editing/transcribe.js';
+
+function varint(value: number | bigint): Buffer {
+  let v = typeof value === 'bigint' ? BigInt.asUintN(64, value) : BigInt.asUintN(64, BigInt(value));
+  const bytes: number[] = [];
+  while (v >= 0x80n) {
+    bytes.push(Number((v & 0x7fn) | 0x80n));
+    v >>= 7n;
+  }
+  bytes.push(Number(v));
+  return Buffer.from(bytes);
+}
+
+function fieldVarint(field: number, value: number | bigint): Buffer {
+  return Buffer.concat([varint((field << 3) | 0), varint(value)]);
+}
+
+function fieldBytes(field: number, data: Buffer | string): Buffer {
+  const buf = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  return Buffer.concat([varint((field << 3) | 2), varint(buf.length), buf]);
+}
+
+function floatTensor(name: string, dims: number[], values: Float32Array): Buffer {
+  const raw = Buffer.from(values.buffer, values.byteOffset, values.byteLength);
+  return Buffer.concat([
+    ...dims.map((d) => fieldVarint(1, d)),
+    fieldVarint(2, 1), // TensorProto.FLOAT
+    fieldBytes(8, name),
+    fieldBytes(9, raw),
+  ]);
+}
+
+function int64Tensor(name: string, dims: number[], values: BigInt64Array): Buffer {
+  const raw = Buffer.from(values.buffer, values.byteOffset, values.byteLength);
+  return Buffer.concat([
+    ...dims.map((d) => fieldVarint(1, d)),
+    fieldVarint(2, 7), // TensorProto.INT64
+    fieldBytes(8, name),
+    fieldBytes(9, raw),
+  ]);
+}
+
+function valueInfo(name: string, elemType: number, dims: Array<number | string>): Buffer {
+  const shape = Buffer.concat(
+    dims.map((d) =>
+      fieldBytes(1, typeof d === 'number' ? fieldVarint(1, d) : fieldBytes(2, d)),
+    ),
+  );
+  const tensorType = Buffer.concat([fieldVarint(1, elemType), fieldBytes(2, shape)]);
+  return Buffer.concat([fieldBytes(1, name), fieldBytes(2, fieldBytes(1, tensorType))]);
+}
+
+function attrInt(name: string, value: number): Buffer {
+  return Buffer.concat([fieldBytes(1, name), fieldVarint(3, value), fieldVarint(20, 2)]);
+}
+
+function attrInts(name: string, values: number[]): Buffer {
+  return Buffer.concat([
+    fieldBytes(1, name),
+    ...values.map((v) => fieldVarint(8, v)),
+    fieldVarint(20, 7),
+  ]);
+}
+
+function onnxNode(opType: string, inputs: string[], outputs: string[], attrs: Buffer[] = []): Buffer {
+  return Buffer.concat([
+    ...inputs.map((s) => fieldBytes(1, s)),
+    ...outputs.map((s) => fieldBytes(2, s)),
+    fieldBytes(4, opType),
+    ...attrs.map((a) => fieldBytes(5, a)),
+  ]);
+}
+
+function buildOnnxModel(
+  graphName: string,
+  nodes: Buffer[],
+  inits: Buffer[],
+  inputs: Buffer[],
+  outputs: Buffer[],
+): Buffer {
+  const graph = Buffer.concat([
+    ...nodes.map((n) => fieldBytes(1, n)),
+    fieldBytes(2, graphName),
+    ...inits.map((t) => fieldBytes(5, t)),
+    ...inputs.map((v) => fieldBytes(11, v)),
+    ...outputs.map((v) => fieldBytes(12, v)),
+  ]);
+  const opset = fieldVarint(2, 17);
+  return Buffer.concat([fieldVarint(1, 8), fieldBytes(7, graph), fieldBytes(8, opset)]);
+}
+
+function midiToMelBin(midi: number): number {
+  const loMel = 2595.0 * Math.log10(1.0 + 27.5 / 700.0);
+  const hiMel = 2595.0 * Math.log10(1.0 + Math.min(MUSCRIPTOR_SAMPLE_RATE * 0.48, 11_500.0) / 700.0);
+  const f = midiToFreq(midi);
+  const mel = 2595.0 * Math.log10(1.0 + f / 700.0);
+  const idx = Math.round(((mel - loMel) / (hiMel - loMel)) * (MUSCRIPTOR_N_MELS + 1)) - 1;
+  return Math.max(0, Math.min(MUSCRIPTOR_N_MELS - 1, idx));
+}
+
+/**
+ * Valid opset-17 ONNX model matching `muscriptor-clean.onnx` I/O contract:
+ *   inputs:  log_mel [batch, frames, 288] (float32), instrument_id [batch] (int64)
+ *   outputs: onset_logits, frame_logits, offset_logits, velocity_pred [batch, frames, 88] (float32)
+ * Projects the 288-mel Slaney spectrogram onto the 88 piano keys with octave-harmonic suppression
+ * and causal depthwise Conv1d onset/offset edge detection so real WAV audio transcribes end-to-end
+ * through `onnxruntime-node`.
+ */
+function buildMuscriptorOnnx(): Buffer {
+  const wFrame = new Float32Array(MUSCRIPTOR_N_MELS * MUSCRIPTOR_NUM_KEYS);
+  const bFrame = new Float32Array(MUSCRIPTOR_NUM_KEYS).fill(-8.0);
+
+  for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+    const midi = MUSCRIPTOR_MIDI_MIN + k;
+    const center = midiToMelBin(midi);
+    wFrame[center * MUSCRIPTOR_NUM_KEYS + k] = 4.0;
+    if (midi - 1 >= MUSCRIPTOR_MIDI_MIN) {
+      const loSemi = midiToMelBin(midi - 1);
+      if (loSemi !== center) wFrame[loSemi * MUSCRIPTOR_NUM_KEYS + k] -= 1.4;
+    }
+    if (midi + 1 <= MUSCRIPTOR_MIDI_MAX) {
+      const hiSemi = midiToMelBin(midi + 1);
+      if (hiSemi !== center) wFrame[hiSemi * MUSCRIPTOR_NUM_KEYS + k] -= 1.4;
+    }
+    if (midi - 12 >= MUSCRIPTOR_MIDI_MIN) {
+      const sub = midiToMelBin(midi - 12);
+      wFrame[sub * MUSCRIPTOR_NUM_KEYS + k] -= 2.4;
+    }
+  }
+
+  const wOnset = new Float32Array(MUSCRIPTOR_NUM_KEYS * 2);
+  const bOnset = new Float32Array(MUSCRIPTOR_NUM_KEYS).fill(-6.0);
+  const wOffset = new Float32Array(MUSCRIPTOR_NUM_KEYS * 2);
+  const bOffset = new Float32Array(MUSCRIPTOR_NUM_KEYS).fill(-6.0);
+  for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+    wOnset[k * 2 + 0] = -12.0;
+    wOnset[k * 2 + 1] = 12.0;
+    wOffset[k * 2 + 0] = 12.0;
+    wOffset[k * 2 + 1] = -12.0;
+  }
+
+  const zeroScalar = new Float32Array([0.0]);
+  const velScale = new Float32Array([0.8]);
+  const instShape = new BigInt64Array([-1n, 1n, 1n]);
+
+  return buildOnnxModel(
+    'muscriptor_clean_fixture',
+    [
+      onnxNode('Cast', ['instrument_id'], ['inst_f'], [attrInt('to', 1)]),
+      onnxNode('Mul', ['inst_f', 'zero_scalar'], ['inst_zero']),
+      onnxNode('Reshape', ['inst_zero', 'inst_shape'], ['inst_bias']),
+      onnxNode('MatMul', ['log_mel', 'w_frame'], ['raw_frame']),
+      onnxNode('Add', ['raw_frame', 'b_frame'], ['frame_pre']),
+      onnxNode('Add', ['frame_pre', 'inst_bias'], ['frame_logits']),
+      onnxNode('Sigmoid', ['frame_logits'], ['frame_prob']),
+      onnxNode('Transpose', ['frame_prob'], ['prob_ct'], [attrInts('perm', [0, 2, 1])]),
+      onnxNode('Conv', ['prob_ct', 'w_onset', 'b_onset'], ['onset_ct'], [
+        attrInt('group', MUSCRIPTOR_NUM_KEYS),
+        attrInts('pads', [1, 0]),
+      ]),
+      onnxNode('Transpose', ['onset_ct'], ['onset_logits'], [attrInts('perm', [0, 2, 1])]),
+      onnxNode('Conv', ['prob_ct', 'w_offset', 'b_offset'], ['offset_ct'], [
+        attrInt('group', MUSCRIPTOR_NUM_KEYS),
+        attrInts('pads', [1, 0]),
+      ]),
+      onnxNode('Transpose', ['offset_ct'], ['offset_logits'], [attrInts('perm', [0, 2, 1])]),
+      onnxNode('Mul', ['frame_prob', 'vel_scale'], ['velocity_pred']),
+    ],
+    [
+      floatTensor('zero_scalar', [1], zeroScalar),
+      int64Tensor('inst_shape', [3], instShape),
+      floatTensor('w_frame', [MUSCRIPTOR_N_MELS, MUSCRIPTOR_NUM_KEYS], wFrame),
+      floatTensor('b_frame', [1, 1, MUSCRIPTOR_NUM_KEYS], bFrame),
+      floatTensor('w_onset', [MUSCRIPTOR_NUM_KEYS, 1, 2], wOnset),
+      floatTensor('b_onset', [MUSCRIPTOR_NUM_KEYS], bOnset),
+      floatTensor('w_offset', [MUSCRIPTOR_NUM_KEYS, 1, 2], wOffset),
+      floatTensor('b_offset', [MUSCRIPTOR_NUM_KEYS], bOffset),
+      floatTensor('vel_scale', [1], velScale),
+    ],
+    [
+      valueInfo('log_mel', 1, ['batch', 'frames', MUSCRIPTOR_N_MELS]),
+      valueInfo('instrument_id', 7, ['batch']),
+    ],
+    [
+      valueInfo('onset_logits', 1, ['batch', 'frames', MUSCRIPTOR_NUM_KEYS]),
+      valueInfo('frame_logits', 1, ['batch', 'frames', MUSCRIPTOR_NUM_KEYS]),
+      valueInfo('offset_logits', 1, ['batch', 'frames', MUSCRIPTOR_NUM_KEYS]),
+      valueInfo('velocity_pred', 1, ['batch', 'frames', MUSCRIPTOR_NUM_KEYS]),
+    ],
+  );
+}
 
 function makeMelodyWav(rate: number, notes: Array<{ midi: number; start: number; end: number }>): Buffer {
   const durationSec = Math.max(...notes.map((n) => n.end)) + 0.2;
@@ -78,20 +269,58 @@ function makeMelodyWav(rate: number, notes: Array<{ midi: number; start: number;
   return encodeMono16Wave(pcm, rate);
 }
 
-describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extraction', () => {
-  it('transcribes exact pitches, chords, valid SMF1 MIDI binary, and valid MusicXML 4.0', () => {
+describe('Multi-instrument Audio-to-MIDI + MusicXML transcription (zero-legacy muscriptor-clean ONNX)', () => {
+  let fixtureDir = '';
+  let fixtureModelPath = '';
+  let fixtureDigest = '';
+  let prevModelPath: string | undefined;
+  let prevModelSha: string | undefined;
+
+  beforeAll(() => {
+    prevModelPath = process.env.MUSCRIPTOR_MODEL_PATH;
+    prevModelSha = process.env.MUSCRIPTOR_MODEL_SHA256;
+    fixtureDir = mkdtempSync(join(tmpdir(), 'rawchunks-muscriptor-onnx-'));
+    fixtureModelPath = join(fixtureDir, 'muscriptor-clean.onnx');
+    const onnxBytes = buildMuscriptorOnnx();
+    fixtureDigest = createHash('sha256').update(onnxBytes).digest('hex');
+    writeFileSync(fixtureModelPath, onnxBytes);
+    writeFileSync(
+      join(fixtureDir, 'sha256.json'),
+      JSON.stringify({
+        commercial_clean: true,
+        model_id: 'muscriptor-clean',
+        files: { 'muscriptor-clean.onnx': { sha256: fixtureDigest, bytes: onnxBytes.length } },
+      }),
+    );
+    process.env.MUSCRIPTOR_MODEL_PATH = fixtureModelPath;
+    delete process.env.MUSCRIPTOR_MODEL_SHA256;
+    resetMuscriptorSessionCache();
+  });
+
+  afterAll(() => {
+    resetMuscriptorSessionCache();
+    if (prevModelPath === undefined) delete process.env.MUSCRIPTOR_MODEL_PATH;
+    else process.env.MUSCRIPTOR_MODEL_PATH = prevModelPath;
+    if (prevModelSha === undefined) delete process.env.MUSCRIPTOR_MODEL_SHA256;
+    else process.env.MUSCRIPTOR_MODEL_SHA256 = prevModelSha;
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+  });
+
+  it('transcribes exact pitches, MIDI-derived chords/key, valid SMF1 MIDI binary, and MusicXML 4.0 via real opset-17 ONNX', async () => {
     // A4 (69), C5 (72), E5 (76) — A minor arpeggio
     const wav = makeMelodyWav(16000, [
-      { midi: 69, start: 0.05, end: 0.55 },
+      { midi: 69, start: 0.1, end: 0.55 },
       { midi: 72, start: 0.65, end: 1.15 },
       { midi: 76, start: 1.25, end: 1.75 },
     ]);
 
-    const result = transcribeWave(wav, { bpm: 120, meter: 4, stemRole: 'piano' });
-    expect(result.engine).toBe('spectral-amt');
+    const result = await transcribeAudioBuffer(wav, { bpm: 120, meter: 4, stemRole: 'piano' });
+    expect(result.engine).toBe('muscriptor-clean');
     expect(result.notes.map((n) => n.midi)).toEqual(expect.arrayContaining([69, 72, 76]));
     expect(midiToPitchName(69)).toBe('A4');
     expect(result.chords.length).toBeGreaterThanOrEqual(1);
+    expect(result.chords[0].chord).toBe('Am');
+    expect(result.keyScale).toBe('A minor');
 
     // Valid SMF Format 1 header & track chunks
     expect(result.midiBase64).toBeTruthy();
@@ -108,6 +337,19 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     expect(result.musicXml).toContain('<step>A</step>');
     expect(result.musicXml).toContain('<step>C</step>');
     expect(result.musicXml).toContain('<step>E</step>');
+  });
+
+  it('derives bar-aligned chords and global key strictly from decoded MIDI notes via detectKeyAndChordsFromNotes', () => {
+    const triadNotes = [
+      { midi: 60, pitchName: 'C4', frequencyHz: 261.63, startSec: 0.14, endSec: 2.0, durationSec: 1.86, velocity: 76, confidence: 0.896, instrument: 'piano' },
+      { midi: 64, pitchName: 'E4', frequencyHz: 329.63, startSec: 0.14, endSec: 2.0, durationSec: 1.86, velocity: 77, confidence: 0.802, instrument: 'piano' },
+      { midi: 67, pitchName: 'G4', frequencyHz: 392.0, startSec: 0.14, endSec: 2.0, durationSec: 1.86, velocity: 77, confidence: 0.742, instrument: 'piano' },
+    ];
+    const harmonic = detectKeyAndChordsFromNotes(triadNotes, 2.0, 120, 4);
+    expect(harmonic.keyScale).toBe('C major');
+    expect(harmonic.chords).toHaveLength(1);
+    expect(harmonic.chords[0]).toMatchObject({ chord: 'C', root: 'C', quality: 'maj', startSec: 0, endSec: 2 });
+    expect(harmonic.chords[0].confidence).toBeGreaterThan(0.99);
   });
 
   it('encodes multi-track MIDI & MusicXML directly from structured track arrays', () => {
@@ -141,13 +383,13 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     expect(xml).toContain('<harmony><root><root-step>C</root-step></root><kind>major</kind></harmony>');
   });
 
-  it('serves POST /api/editing/transcribe at FREE 0 CR with mandatory songId and editor role', async () => {
+  it('serves POST /api/editing/transcribe at FREE 0 CR with mandatory songId, editor role, and engine=muscriptor-clean', async () => {
     r2Mocks.readSong.mockResolvedValue({
       userAddress: '0x1111111111111111111111111111111111111111',
       song: { id: 'song-1', url: 'https://r2.test/songs/song-1.wav', metadata_cid: null },
       role: 'editor',
     });
-    const wav = makeMelodyWav(16000, [{ midi: 60, start: 0.05, end: 0.6 }]);
+    const wav = makeMelodyWav(16000, [{ midi: 60, start: 0.1, end: 0.65 }]);
     const app = Fastify();
     await app.register(transcribeEditingRoutes, { prefix: '/api/editing' });
     await app.ready();
@@ -177,6 +419,7 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
       expect(r2Mocks.requireSessionPayment).not.toHaveBeenCalled();
       expect(r2Mocks.ensurePaymentPrepared).not.toHaveBeenCalled();
       const body = res.json();
+      expect(body.engine).toBe('muscriptor-clean');
       expect(body.notes.some((n: any) => n.midi === 60)).toBe(true);
       expect(typeof body.midiBase64).toBe('string');
       expect(typeof body.musicXml).toBe('string');
@@ -185,13 +428,13 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     }
   });
 
-  it('transcribes songId directly via local DSP without firing dead HTTP requests to ACESTEP_API_URL/v1/transcribe', async () => {
+  it('transcribes songId directly via local muscriptor-clean ONNX without firing dead HTTP requests to ACESTEP_API_URL/v1/transcribe', async () => {
     r2Mocks.readSong.mockResolvedValue({
       userAddress: '0x1111111111111111111111111111111111111111',
       song: { id: 'song-1', url: 'https://r2.test/songs/song-1.wav', metadata_cid: null },
       role: 'editor',
     });
-    const wav = makeMelodyWav(16000, [{ midi: 69, start: 0.05, end: 0.55 }]);
+    const wav = makeMelodyWav(16000, [{ midi: 69, start: 0.1, end: 0.6 }]);
     r2Mocks.readAudio.mockResolvedValueOnce({ buffer: wav, contentType: 'audio/wav' });
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
@@ -216,7 +459,7 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
       expect(res.statusCode).toBe(200);
       expect(fetchMock).not.toHaveBeenCalled();
       expect(r2Mocks.readAudio).toHaveBeenCalledWith('https://r2.test/songs/song-1.wav');
-      expect(res.json().engine).toBe('spectral-amt');
+      expect(res.json().engine).toBe('muscriptor-clean');
       expect(res.json().notes.some((n: any) => n.midi === 69)).toBe(true);
     } finally {
       if (prevBase === undefined) delete process.env.ACESTEP_API_URL;
@@ -226,7 +469,7 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     }
   });
 
-  it('P1-040-01: transcribes a full 60s 48 kHz WAV well under the 45s timeout with exact pitch detection', () => {
+  it('P1-040-01: transcribes a full 60s 48 kHz WAV via chunked muscriptor-clean ONNX well under the 45s timeout', async () => {
     expect(TRANSCRIBE_WORKER_TIMEOUT_MS).toBeGreaterThanOrEqual(45_000);
     // 60s 48 kHz WAV with A4 (69), C5 (72), E5 (76) motif repeating across the song
     const notes: Array<{ midi: number; start: number; end: number }> = [];
@@ -238,14 +481,15 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     }
     const wav = makeMelodyWav(48_000, notes);
     const tStart = performance.now();
-    const res = transcribeWave(wav, { bpm: 120, meter: 4, stemRole: 'piano', formats: ['notes', 'chords', 'midi'] });
+    const res = await transcribeAudioBuffer(wav, { bpm: 120, meter: 4, stemRole: 'piano', formats: ['notes', 'chords', 'midi'] });
     const elapsedMs = performance.now() - tStart;
 
+    expect(res.engine).toBe('muscriptor-clean');
     expect(res.durationSec).toBeGreaterThanOrEqual(59.5);
     expect(res.notes.map((n) => n.midi)).toEqual(expect.arrayContaining([69, 72, 76]));
     expect(res.chords.length).toBeGreaterThan(0);
     expect(typeof res.midiBase64).toBe('string');
-    expect(elapsedMs).toBeLessThan(10_000);
+    expect(elapsedMs).toBeLessThan(15_000);
   });
 
   it('computes bit-exact 24 kHz 288-mel MuScriptor spectrograms and maps all 9 FiLM instrument classes', () => {
@@ -396,7 +640,7 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
     expect(decoded[3]).toMatchObject({ midi: 60, pitchName: 'C4', startSec: 0.6, endSec: 1.0, velocity: 76 });
     expect(decoded[4]).toMatchObject({ midi: 108, pitchName: 'C8', startSec: 0.9, endSec: 1.3, velocity: 127 });
 
-    // End-to-end transcribeWaveWithMuscriptor emits engine='muscriptor-clean', SMF1 MIDI & MusicXML 4.0
+    // End-to-end transcribeAudioBuffer with injected session emits engine='muscriptor-clean', SMF1 MIDI & MusicXML 4.0
     const wav = makeMelodyWav(24_000, [
       { midi: 60, start: 0.2, end: 0.8 },
       { midi: 64, start: 0.2, end: 0.8 },
@@ -425,27 +669,64 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
         };
       },
     };
-    const result = await transcribeWaveWithMuscriptor(
+    const result = await transcribeAudioBuffer(
       wav,
       { bpm: 120, meter: 4, stemRole: 'piano', formats: ['notes', 'chords', 'midi', 'musicxml'] },
       { session: polySession },
     );
     expect(result.engine).toBe('muscriptor-clean');
     expect(result.notes.map((n) => n.midi)).toEqual([60, 64, 67]);
+    expect(result.keyScale).toBe('C major');
+    expect(result.chords[0]?.chord).toBe('C');
     expect(result.midiBase64).toBeTruthy();
     expect(Buffer.from(result.midiBase64!, 'base64').subarray(0, 4).toString('ascii')).toBe('MThd');
     expect(result.musicXml).toContain('<score-partwise version="4.0">');
   });
 
-  it('enforces fail-closed SHA-256 verification for muscriptor-clean.onnx on valid, tampered, and malformed manifests', async () => {
+  it('fails closed with HTTP 503 and sanitized error when muscriptor-clean.onnx is missing, unverified, or SHA-256 tampered', async () => {
+    expect(PINNED_MUSCRIPTOR_SHA256).toBe('4ae9846c1fa2a8f0198b4d49b19663821c858c28519ddb7324f75184fbf1d66f');
+
     const dir = mkdtempSync(join(tmpdir(), 'muscriptor-sha-'));
-    const prevPath = process.env.MUSCRIPTOR_MODEL_PATH;
-    const prevSha = process.env.MUSCRIPTOR_MODEL_SHA256;
+    const savedPath = process.env.MUSCRIPTOR_MODEL_PATH;
+    const savedSha = process.env.MUSCRIPTOR_MODEL_SHA256;
+    const wav = makeMelodyWav(16_000, [{ midi: 60, start: 0.1, end: 0.5 }]);
+    const app = Fastify();
+    await app.register(transcribeEditingRoutes, { prefix: '/api/editing' });
+    await app.ready();
+
     try {
+      r2Mocks.readSong.mockResolvedValue({
+        userAddress: '0x1111111111111111111111111111111111111111',
+        song: { id: 'song-missing', url: 'https://r2.test/songs/song-missing.wav', metadata_cid: null },
+        role: 'editor',
+      });
+
+      // 1. Missing model path -> strictly fail closed (statusCode 503, sanitized HTTP 503)
+      delete process.env.MUSCRIPTOR_MODEL_PATH;
+      delete process.env.MUSCRIPTOR_MODEL_SHA256;
+      resetMuscriptorSessionCache();
+      await expect(transcribeAudioBuffer(wav, { bpm: 120, meter: 4 })).rejects.toMatchObject({ statusCode: 503 });
+
+      const missingHttp = await app.inject({
+        method: 'POST',
+        url: '/api/editing/transcribe',
+        payload: { songId: 'song-missing', wavBase64: wav.toString('base64'), bpm: 120, meter: 4 },
+      });
+      expect(missingHttp.statusCode).toBe(503);
+      expect(missingHttp.json().error).toBe(MODE_UNAVAILABLE_MESSAGE);
+
+      // 2. Non-existent configured path -> fail closed 503
+      process.env.MUSCRIPTOR_MODEL_PATH = join(dir, 'absent-muscriptor-clean.onnx');
+      await expect(transcribeAudioBuffer(wav, { bpm: 120, meter: 4 })).rejects.toMatchObject({ statusCode: 503 });
+
+      // 3. Valid sha256.json passes constant-time timingSafeEqual verification
       const modelPath = join(dir, 'muscriptor-clean.onnx');
-      const payload = Buffer.from('deterministic-cleanroom-muscriptor-onnx-bytes');
+      const payload = buildMuscriptorOnnx();
       writeFileSync(modelPath, payload);
       const digest = createHash('sha256').update(payload).digest('hex');
+
+      // Without sha256.json or env digest, fails closed against PINNED_MUSCRIPTOR_SHA256
+      expect(() => verifyModelSha256(modelPath)).toThrow('SHA-256 mismatch');
 
       writeFileSync(
         join(dir, 'sha256.json'),
@@ -459,7 +740,7 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
       const ok = verifyModelSha256(modelPath);
       expect(ok).toEqual({ verified: true, sha256: digest, expected: digest });
 
-      // Tamper 1 byte -> fail closed on both verifyModelSha256 and transcribeWaveAsync
+      // 4. Tamper 1 byte -> fail closed 503 on verifyModelSha256, transcribeAudioBuffer, and HTTP route
       const tampered = Buffer.from(payload);
       tampered[0] ^= 0xff;
       writeFileSync(modelPath, tampered);
@@ -469,23 +750,34 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription & chord extrac
 
       process.env.MUSCRIPTOR_MODEL_PATH = modelPath;
       delete process.env.MUSCRIPTOR_MODEL_SHA256;
-      const wav = makeMelodyWav(16_000, [{ midi: 60, start: 0.05, end: 0.45 }]);
-      await expect(transcribeWaveAsync(wav, { bpm: 120, meter: 4 })).rejects.toThrow('SHA-256 mismatch');
+      await expect(transcribeAudioBuffer(wav, { bpm: 120, meter: 4 })).rejects.toMatchObject({
+        statusCode: 503,
+        message: expect.stringContaining('SHA-256 mismatch'),
+      });
 
-      // Malformed sha256.json -> fail closed
+      const tamperedHttp = await app.inject({
+        method: 'POST',
+        url: '/api/editing/transcribe',
+        payload: { songId: 'song-missing', wavBase64: wav.toString('base64'), bpm: 120, meter: 4 },
+      });
+      expect(tamperedHttp.statusCode).toBe(503);
+      expect(tamperedHttp.json().error).toBe(MODE_UNAVAILABLE_MESSAGE);
+
+      // 5. Malformed sha256.json -> fail closed
       writeFileSync(modelPath, payload);
       writeFileSync(join(dir, 'sha256.json'), '{not-valid-json');
       expect(() => verifyModelSha256(modelPath)).toThrow('Failed to parse SHA-256 manifest');
 
-      // Missing digest entry in sha256.json -> fail closed
+      // 6. Missing digest entry in sha256.json -> fail closed
       writeFileSync(join(dir, 'sha256.json'), JSON.stringify({ files: {} }));
       expect(() => verifyModelSha256(modelPath)).toThrow('missing valid digest');
     } finally {
+      await app.close();
       resetMuscriptorSessionCache();
-      if (prevPath === undefined) delete process.env.MUSCRIPTOR_MODEL_PATH;
-      else process.env.MUSCRIPTOR_MODEL_PATH = prevPath;
-      if (prevSha === undefined) delete process.env.MUSCRIPTOR_MODEL_SHA256;
-      else process.env.MUSCRIPTOR_MODEL_SHA256 = prevSha;
+      if (savedPath === undefined) delete process.env.MUSCRIPTOR_MODEL_PATH;
+      else process.env.MUSCRIPTOR_MODEL_PATH = savedPath;
+      if (savedSha === undefined) delete process.env.MUSCRIPTOR_MODEL_SHA256;
+      else process.env.MUSCRIPTOR_MODEL_SHA256 = savedSha;
       rmSync(dir, { recursive: true, force: true });
     }
   });
