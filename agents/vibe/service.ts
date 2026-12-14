@@ -575,6 +575,7 @@ function buildBriefUserMessage(params: {
   rawUserPrompt: string;
   scene: Scene | null;
   audio: AudioVibe | null;
+  defaultPalette: string;
 }): string {
   const sections: string[] = [];
 
@@ -593,6 +594,7 @@ function buildBriefUserMessage(params: {
       })}`,
     );
   }
+  sections.push(params.defaultPalette);
 
   return sections.join('\n\n');
 }
@@ -600,6 +602,11 @@ function buildBriefUserMessage(params: {
 function parseInputKind(raw: unknown): Blueprint['inputKind'] {
   if (raw === 'lyrics' || raw === 'hum' || raw === 'speech_brief') return raw;
   return undefined;
+}
+
+function parseLyricsMode(raw: unknown): Mode {
+  if (raw === 'verbatim' || raw === 'partial' || raw === 'generate') return raw;
+  return 'generate';
 }
 
 export async function runVibeAgentStream(params: {
