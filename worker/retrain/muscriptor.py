@@ -352,23 +352,6 @@ def build_soft_note_targets(
     return onset, frame, offset, vel
 
 
-def _asymmetric_focal_bce(
-    logits: torch.Tensor,
-    targets: torch.Tensor,
-    *,
-    pos_weight: float = 12.0,
-    gamma_neg: float = 2.0,
-    gamma_pos: float = 0.5,
-) -> torch.Tensor:
-    """Asymmetric focal BCE tailored for sparse 88-key soft-Gaussian polyphonic onsets and offsets."""
-    probs = torch.sigmoid(logits.float())
-    tgt = targets.float()
-    bce = F.binary_cross_entropy_with_logits(logits.float(), tgt, reduction="none")
-    pos_w = (1.0 + (pos_weight - 1.0) * tgt) * torch.pow((1.0 - probs).clamp_min(1e-4), gamma_pos * tgt)
-    neg_w = torch.pow(probs.clamp_min(1e-4), gamma_neg * (1.0 - tgt))
-    return (bce * pos_w * neg_w).mean()
-
-
 def compute_muscriptor_loss(
     onset_logits: torch.Tensor,
     frame_logits: torch.Tensor,
@@ -1444,13 +1427,28 @@ def train_muscriptor(
     heads: int = 8,
     ff_mult: int = 4,
     distill_steps: int = 15000,
+    distill_batch_size: int = 16,
+    distill_lr: float = 6e-4,
+    student_dim: int = 192,
+    student_depth: int = 4,
+    student_heads: int = 6,
     save_every: int = 2000,
     eval_every: int = 4000,
     max_wall_sec: int = DEFAULT_MAX_WALL_SEC,
     grad_checkpoint: bool = True,
     enforce_quality_gates: bool = True,
+    init_from: Optional[Union[Path, str]] = None,
+    distill_only_from: Optional[Union[Path, str]] = None,
     device: Optional[str] = None,
 ) -> dict[str, Any]:
+    distill_src_str = str(distill_only_from).strip() if distill_only_from is not None else ""
+    distill_only = bool(distill_src_str)
+    teacher_ckpt_path = Path(distill_src_str) if distill_only else None
+    if distill_only:
+        assert teacher_ckpt_path is not None
+        if not teacher_ckpt_path.is_file():
+            raise FileNotFoundError(f"Distill-only teacher checkpoint not found: {teacher_ckpt_path}")
+
     configure_blackwell_runtime()
     rank, local_rank, world_size = init_ddp()
     is_main = rank == 0
@@ -1462,57 +1460,121 @@ def train_muscriptor(
     val_items = list(manifest.get("val") or [])
     rir_paths = list(manifest.get("rirs") or ())
     if not train_items:
+        cleanup_ddp()
         raise RuntimeError(f"No train items in AMT manifest: {manifest_path}")
 
     dev = device or (f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    raw_model = MuScriptor(
-        n_mels=n_mels,
-        dim=dim,
-        depth=depth,
-        heads=heads,
-        ff_mult=ff_mult,
-        grad_checkpoint=grad_checkpoint,
-    ).to(dev)
-    ema = ModelEMA(raw_model, decay=ema_decay)
-    model: nn.Module = raw_model
-    if world_size > 1:
-        model = DDP(model, device_ids=[local_rank] if dev.startswith("cuda") else None)
-    model = maybe_compile_model(model)
-
-    optim = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = build_warmup_cosine_scheduler(optim, warmup_steps=warmup_steps, total_steps=steps, min_lr_ratio=0.02)
+    dataset = AmtCorpusDataset(train_items, n_mels=n_mels, augment=True, rir_paths=rir_paths)
+    num_workers = resolve_num_workers(dev, default_cap=6)
 
     local_ckpt = out_dir / "latest_ckpt.pt"
     best_ckpt = out_dir / "best_ckpt.pt"
     step = 0
     best_f1 = -1.0
-    ckpt = ddp_restore_resume_checkpoint(bucket, gcs_prefix, local_ckpt, is_main=is_main, world_size=world_size)
-    if ckpt is not None:
-        unwrap_model(model).load_state_dict(ckpt["model"])
-        if "ema" in ckpt:
-            ema.load_state_dict(ckpt["ema"])
-        if "optim" in ckpt:
-            optim.load_state_dict(ckpt["optim"])
-        if "sched" in ckpt:
-            sched.load_state_dict(ckpt["sched"])
-        step = int(ckpt.get("step", 0))
-        best_f1 = float(ckpt.get("best_f1", -1.0))
+    last_loss = 0.0
+    last_val_metrics: dict[str, float] = {}
+    model: Optional[nn.Module] = None
+    ema: Optional[ModelEMA] = None
+    optim: Optional[torch.optim.Optimizer] = None
+    sched: Any = None
+    sampler: Optional[DistributedSampler] = None
+    loader: Optional[DataLoader] = None
+    teacher_net: Optional[MuScriptor] = None
 
-    dataset = AmtCorpusDataset(train_items, n_mels=n_mels, augment=True, rir_paths=rir_paths)
-    sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
-    num_workers = resolve_num_workers(dev, default_cap=6)
-    loader = DataLoader(
-        dataset,
-        batch_size=min(batch_size, max(1, len(dataset))),
-        shuffle=(sampler is None),
-        sampler=sampler,
-        drop_last=False,
-        num_workers=num_workers,
-        pin_memory=dev.startswith("cuda"),
-        persistent_workers=(num_workers > 0),
-    )
+    if distill_only:
+        assert teacher_ckpt_path is not None
+        teacher_state = load_checkpoint_safe(teacher_ckpt_path)
+        if not isinstance(teacher_state, Mapping) or "model" not in teacher_state:
+            cleanup_ddp()
+            raise ValueError(f"Distill-only teacher checkpoint missing 'model' state_dict: {teacher_ckpt_path}")
+        teacher_net = MuScriptor(
+            n_mels=n_mels,
+            dim=dim,
+            depth=depth,
+            heads=heads,
+            ff_mult=ff_mult,
+            grad_checkpoint=False,
+        ).to(dev).eval()
+        teacher_net.load_state_dict(teacher_state["model"], strict=True)
+        for p in teacher_net.parameters():
+            p.requires_grad_(False)
+        if is_main and isinstance(teacher_state.get("val_metrics"), Mapping):
+            last_val_metrics = {k: float(v) for k, v in teacher_state["val_metrics"].items()}
+        ddp_barrier(world_size)
+        if is_main:
+            print(
+                f"[retrain-muscriptor] Distill-only mode: loaded frozen teacher from {teacher_ckpt_path} "
+                f"(source_step={teacher_state.get('step')}, world_size={world_size}, "
+                f"distill_steps={distill_steps}, batch_size={distill_batch_size}/gpu, lr={distill_lr})",
+                flush=True,
+            )
+    else:
+        raw_model = MuScriptor(
+            n_mels=n_mels,
+            dim=dim,
+            depth=depth,
+            heads=heads,
+            ff_mult=ff_mult,
+            grad_checkpoint=grad_checkpoint,
+        ).to(dev)
+        ema = ModelEMA(raw_model, decay=ema_decay)
+        model = raw_model
+        if world_size > 1:
+            model = DDP(model, device_ids=[local_rank] if dev.startswith("cuda") else None)
+        model = maybe_compile_model(model)
+
+        optim = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        sched = build_warmup_cosine_scheduler(optim, warmup_steps=warmup_steps, total_steps=steps, min_lr_ratio=0.02)
+
+        ckpt = ddp_restore_resume_checkpoint(bucket, gcs_prefix, local_ckpt, is_main=is_main, world_size=world_size)
+        if ckpt is not None:
+            unwrap_model(model).load_state_dict(ckpt["model"])
+            if "ema" in ckpt:
+                ema.load_state_dict(ckpt["ema"])
+            if "optim" in ckpt:
+                optim.load_state_dict(ckpt["optim"])
+            if "sched" in ckpt:
+                sched.load_state_dict(ckpt["sched"])
+            step = int(ckpt.get("step", 0))
+            best_f1 = float(ckpt.get("best_f1", -1.0))
+        elif init_from is not None and str(init_from).strip():
+            init_path = Path(init_from)
+            if not init_path.is_file():
+                cleanup_ddp()
+                raise FileNotFoundError(f"Warm-start checkpoint not found: {init_path}")
+            init_state = load_checkpoint_safe(init_path)
+            if isinstance(init_state, Mapping) and "model" in init_state:
+                weights = init_state["model"]
+                src_step = init_state.get("step")
+            elif isinstance(init_state, Mapping) and init_state and all(isinstance(v, torch.Tensor) for v in init_state.values()):
+                weights = init_state
+                src_step = None
+            else:
+                cleanup_ddp()
+                raise ValueError(f"Warm-start checkpoint missing 'model' state_dict: {init_path}")
+            unwrap_model(model).load_state_dict(weights, strict=True)
+            ema = ModelEMA(unwrap_model(model), decay=ema_decay)
+            ddp_barrier(world_size)
+            if is_main:
+                print(
+                    f"[retrain-muscriptor] Warm-started model + EMA from {init_path} "
+                    f"(source_step={src_step}, fresh optim/sched for {steps} steps @ lr={lr})",
+                    flush=True,
+                )
+
+        sampler = DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True) if world_size > 1 else None
+        loader = DataLoader(
+            dataset,
+            batch_size=min(batch_size, max(1, len(dataset))),
+            shuffle=(sampler is None),
+            sampler=sampler,
+            drop_last=False,
+            num_workers=num_workers,
+            pin_memory=dev.startswith("cuda"),
+            persistent_workers=(num_workers > 0),
+        )
 
     budget = SliceBudget(max_wall_sec=max_wall_sec, enable_spot_watchdog=is_main)
     budget.install_signal_handlers()
@@ -1522,134 +1584,204 @@ def train_muscriptor(
 
     handed_off = False
     ddp_cleaned = False
-    last_loss = 0.0
-    last_val_metrics: dict[str, float] = {}
     onnx_path: Optional[Path] = None
     wgpu_fp32: Optional[Path] = None
     wgpu_int8: Optional[Path] = None
     epoch = 0
     try:
-        model.train()
-        while step < steps:
-            if sampler is not None:
-                sampler.set_epoch(epoch)
-            epoch += 1
-            for mel_b, on_b, fr_b, off_b, vel_b, inst_b in loader:
-                if step >= steps:
-                    break
-                if budget.should_stop(world_size=world_size, device=dev):
-                    ddp_save_checkpoint_atomic(
-                        lambda: {
-                            "step": step,
-                            "best_f1": best_f1,
-                            "model": unwrap_model(model).state_dict(),
-                            "ema": ema.state_dict(),
-                            "optim": optim.state_dict(),
-                            "sched": sched.state_dict(),
-                        },
-                        local_ckpt,
-                        is_main=is_main,
-                        world_size=world_size,
-                    )
-                    handed_off = True
-                    break
-                mel_b = mel_b.to(dev, non_blocking=True)
-                on_b = on_b.to(dev, non_blocking=True)
-                fr_b = fr_b.to(dev, non_blocking=True)
-                off_b = off_b.to(dev, non_blocking=True)
-                vel_b = vel_b.to(dev, non_blocking=True)
-                inst_b = inst_b.to(dev, non_blocking=True)
-                optim.zero_grad(set_to_none=True)
-                use_amp = dev.startswith("cuda")
-                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    on_l, fr_l, off_l, vel_p = model(mel_b, inst_b)
-                    loss = compute_muscriptor_loss(on_l, fr_l, off_l, vel_p, on_b, fr_b, off_b, vel_b)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-                optim.step()
-                sched.step()
-                ema.update(model)
-                step += 1
-                last_loss = float(loss.detach().item())
+        if not distill_only:
+            assert model is not None and ema is not None and optim is not None and sched is not None and loader is not None
+            model.train()
+            while step < steps:
+                if sampler is not None:
+                    sampler.set_epoch(epoch)
+                epoch += 1
+                for mel_b, on_b, fr_b, off_b, vel_b, inst_b in loader:
+                    if step >= steps:
+                        break
+                    if budget.should_stop(world_size=world_size, device=dev):
+                        ddp_save_checkpoint_atomic(
+                            lambda: {
+                                "step": step,
+                                "best_f1": best_f1,
+                                "model": unwrap_model(model).state_dict(),
+                                "ema": ema.state_dict(),
+                                "optim": optim.state_dict(),
+                                "sched": sched.state_dict(),
+                            },
+                            local_ckpt,
+                            is_main=is_main,
+                            world_size=world_size,
+                        )
+                        handed_off = True
+                        break
+                    mel_b = mel_b.to(dev, non_blocking=True)
+                    on_b = on_b.to(dev, non_blocking=True)
+                    fr_b = fr_b.to(dev, non_blocking=True)
+                    off_b = off_b.to(dev, non_blocking=True)
+                    vel_b = vel_b.to(dev, non_blocking=True)
+                    inst_b = inst_b.to(dev, non_blocking=True)
+                    optim.zero_grad(set_to_none=True)
+                    use_amp = dev.startswith("cuda")
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        on_l, fr_l, off_l, vel_p = model(mel_b, inst_b)
+                        loss = compute_muscriptor_loss(on_l, fr_l, off_l, vel_p, on_b, fr_b, off_b, vel_b)
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    optim.step()
+                    sched.step()
+                    ema.update(model)
+                    step += 1
+                    last_loss = float(loss.detach().item())
 
-                if step % save_every == 0 or step == steps:
-                    ddp_save_checkpoint_atomic(
-                        lambda: {
-                            "step": step,
-                            "best_f1": best_f1,
-                            "model": unwrap_model(model).state_dict(),
-                            "ema": ema.state_dict(),
-                            "optim": optim.state_dict(),
-                            "sched": sched.state_dict(),
-                        },
-                        local_ckpt,
-                        is_main=is_main,
-                        world_size=world_size,
-                    )
-                if step % eval_every == 0 or step == steps:
-                    if is_main:
-                        val_m: dict[str, float] = {}
-                        if val_items:
-                            eval_net = ema.clone_eval_model(model).to(dev)
-                            val_m = evaluate_muscriptor(eval_net, val_items, device=dev)
-                            last_val_metrics = val_m
-                            score = float(val_m.get("onset_f1", 0.0)) + 0.5 * float(val_m.get("onset_offset_f1", 0.0))
-                            if score > best_f1:
-                                best_f1 = score
-                                save_checkpoint_atomic(
-                                    {"step": step, "best_f1": best_f1, "model": eval_net.state_dict(), "val_metrics": val_m},
-                                    best_ckpt,
-                                )
-                            del eval_net
-                        append_eval_history(out_dir, {"model": "muscriptor-clean", "step": step, "loss": round(last_loss, 5), **val_m})
-                    ddp_barrier(world_size)
-            if handed_off:
-                break
+                    if step % save_every == 0 or step == steps:
+                        ddp_save_checkpoint_atomic(
+                            lambda: {
+                                "step": step,
+                                "best_f1": best_f1,
+                                "model": unwrap_model(model).state_dict(),
+                                "ema": ema.state_dict(),
+                                "optim": optim.state_dict(),
+                                "sched": sched.state_dict(),
+                            },
+                            local_ckpt,
+                            is_main=is_main,
+                            world_size=world_size,
+                        )
+                    if step % eval_every == 0 or step == steps:
+                        if is_main:
+                            val_m: dict[str, float] = {}
+                            if val_items:
+                                eval_net = ema.clone_eval_model(model).to(dev)
+                                val_m = evaluate_muscriptor(eval_net, val_items, device=dev)
+                                last_val_metrics = val_m
+                                score = _muscriptor_checkpoint_score(val_m)
+                                if score > best_f1:
+                                    best_f1 = score
+                                    save_checkpoint_atomic(
+                                        {"step": step, "best_f1": best_f1, "model": eval_net.state_dict(), "val_metrics": val_m},
+                                        best_ckpt,
+                                    )
+                                del eval_net
+                            append_eval_history(out_dir, {"model": "muscriptor-clean", "step": step, "loss": round(last_loss, 5), **val_m})
+                        ddp_barrier(world_size)
+                if handed_off:
+                    break
+
+            if not handed_off:
+                ddp_barrier(world_size)
+                teacher_net = ema.clone_eval_model(model).to(dev).eval()
+                if best_ckpt.is_file():
+                    best_state = load_checkpoint_safe(best_ckpt)
+                    if best_state is not None and "model" in best_state:
+                        teacher_net.load_state_dict(best_state["model"], strict=True)
+                        if is_main and isinstance(best_state.get("val_metrics"), dict):
+                            last_val_metrics = {k: float(v) for k, v in best_state["val_metrics"].items()}
+                for p in teacher_net.parameters():
+                    p.requires_grad_(False)
 
         if not handed_off:
-            # Release DDP cleanly before rank-0 WebGPU student distillation so NCCL timeout never triggers,
-            # while keeping Spot watchdog (`budget`) AND GCS `syncer` active across all distillation steps!
+            assert teacher_net is not None
+            distill_loader: Optional[DataLoader] = None
+            if distill_steps > 0:
+                distill_sampler = DistributedAmtBalancedSampler(
+                    train_items,
+                    num_replicas=world_size,
+                    rank=rank,
+                )
+                eff_distill_bs = min(max(1, int(distill_batch_size)), max(1, len(dataset)))
+                distill_loader = DataLoader(
+                    dataset,
+                    batch_size=eff_distill_bs,
+                    shuffle=False,
+                    sampler=distill_sampler,
+                    drop_last=False,
+                    num_workers=num_workers,
+                    pin_memory=dev.startswith("cuda"),
+                    persistent_workers=(num_workers > 0),
+                )
+            try:
+                wgpu_fp32, wgpu_int8 = export_muscriptor_webgpu_onnx(
+                    teacher_net,
+                    out_dir,
+                    distill_loader=distill_loader,
+                    distill_steps=distill_steps,
+                    device=dev,
+                    student_dim=student_dim,
+                    student_depth=student_depth,
+                    student_heads=student_heads,
+                    distill_lr=distill_lr,
+                    bucket=bucket,
+                    gcs_prefix=gcs_prefix,
+                    budget=budget,
+                    save_every=max(1, min(save_every, 1000)),
+                    rank=rank,
+                    world_size=world_size,
+                    local_rank=local_rank,
+                )
+            except DistillResumeHandoff:
+                handed_off = True
+
+        if not handed_off:
             ddp_barrier(world_size)
             cleanup_ddp()
             ddp_cleaned = True
             if is_main:
-                export_net = ema.clone_eval_model(model).cpu().eval()
-                if best_ckpt.is_file():
-                    best_state = load_checkpoint_safe(best_ckpt)
-                    if best_state is not None and "model" in best_state:
-                        export_net.load_state_dict(best_state["model"], strict=True)
-                        if isinstance(best_state.get("val_metrics"), dict):
-                            last_val_metrics = dict(best_state["val_metrics"])
+                assert teacher_net is not None
+                if distill_only and not all(k in last_val_metrics for k in _EVAL_GATE_KEYS) and val_items:
+                    last_val_metrics.update(evaluate_muscriptor(teacher_net, val_items, device=dev))
+                existing_onnx = out_dir / "muscriptor-clean.onnx"
+                if distill_only and existing_onnx.is_file():
+                    onnx_path = existing_onnx
+                else:
+                    onnx_path = export_muscriptor_onnx(teacher_net, out_dir)
+                last_val_metrics["onnx_max_diff"] = round(verify_muscriptor_onnx_parity(teacher_net, onnx_path), 8)
 
-                onnx_path = export_muscriptor_onnx(export_net, out_dir)
-                last_val_metrics["onnx_max_diff"] = round(verify_muscriptor_onnx_parity(export_net, onnx_path), 8)
-                distill_loader = (
-                    loader
-                    if world_size <= 1
-                    else DataLoader(
-                        dataset,
-                        batch_size=min(batch_size, max(1, len(dataset))),
-                        shuffle=True,
-                        drop_last=False,
-                        num_workers=num_workers,
-                        pin_memory=dev.startswith("cuda"),
-                        persistent_workers=(num_workers > 0),
-                    )
-                )
-                try:
-                    wgpu_fp32, wgpu_int8 = export_muscriptor_webgpu_onnx(
-                        export_net,
-                        out_dir,
-                        distill_loader=distill_loader,
-                        distill_steps=distill_steps,
-                        device=dev,
-                        bucket=bucket,
-                        gcs_prefix=gcs_prefix,
-                        budget=budget,
-                        save_every=max(1, min(save_every, 1000)),
-                    )
-                except DistillResumeHandoff:
-                    handed_off = True
+                student_best_ckpt = out_dir / "student_best_ckpt.pt"
+                if distill_steps > 0 and val_items and student_best_ckpt.is_file():
+                    s_best_state = load_checkpoint_safe(student_best_ckpt)
+                    if isinstance(s_best_state, Mapping) and "student" in s_best_state:
+                        eval_student = MuScriptor(
+                            n_mels=n_mels,
+                            dim=student_dim,
+                            depth=student_depth,
+                            heads=student_heads,
+                            ff_mult=3,
+                            num_instruments=teacher_net.num_instruments,
+                            grad_checkpoint=False,
+                        ).to(dev).eval()
+                        eval_student.load_state_dict(s_best_state["student"], strict=True)
+                        s_val_m = evaluate_muscriptor(eval_student, val_items, device=dev, max_items=64)
+                        strat_val_items = _select_stratified_amt_val_items(val_items, max_items=128)
+                        s_strat_m = evaluate_muscriptor(
+                            eval_student,
+                            strat_val_items,
+                            device=dev,
+                            max_items=len(strat_val_items),
+                        )
+                        student_summary: dict[str, float] = {}
+                        if "onset_f1" in s_val_m:
+                            student_summary["student_val_onset_f1"] = float(s_val_m["onset_f1"])
+                            student_summary["student_val_onset_offset_f1"] = float(s_val_m["onset_offset_f1"])
+                            student_summary["student_val_onset_vel_f1"] = float(s_val_m["onset_vel_f1"])
+                        if "onset_f1" in s_strat_m:
+                            student_summary["student_val_strat_onset_f1"] = float(s_strat_m["onset_f1"])
+                            student_summary["student_val_strat_onset_offset_f1"] = float(s_strat_m["onset_offset_f1"])
+                            student_summary["student_val_strat_onset_vel_f1"] = float(s_strat_m["onset_vel_f1"])
+                        last_val_metrics.update(student_summary)
+                        if student_summary:
+                            append_eval_history(
+                                out_dir,
+                                {"model": "muscriptor-webgpu", "step": distill_steps, **student_summary},
+                            )
+                            print(
+                                f"[retrain-muscriptor] WebGPU student val: "
+                                f"onset={student_summary.get('student_val_onset_f1', float('nan')):.5f} "
+                                f"strat_onset={student_summary.get('student_val_strat_onset_f1', float('nan')):.5f} "
+                                f"(strat_n={len(strat_val_items)})",
+                                flush=True,
+                            )
+                        del eval_student
     finally:
         budget.stop_watchdog()
         if syncer is not None:
@@ -1697,14 +1829,20 @@ def main() -> None:
     parser.add_argument("--depth", type=int, default=int(os.environ.get("AMT_DEPTH", "12")))
     parser.add_argument("--heads", type=int, default=int(os.environ.get("AMT_HEADS", "8")))
     parser.add_argument("--distill-steps", type=int, default=int(os.environ.get("AMT_DISTILL_STEPS", "15000")))
+    parser.add_argument("--distill-batch-size", type=int, default=int(os.environ.get("AMT_DISTILL_BATCH_SIZE", "16")))
+    parser.add_argument("--distill-lr", type=float, default=float(os.environ.get("AMT_DISTILL_LR", "6e-4")))
     parser.add_argument("--save-every", type=int, default=int(os.environ.get("PRETRAIN_SAVE_EVERY", "2000")))
     parser.add_argument("--eval-every", type=int, default=int(os.environ.get("PRETRAIN_EVAL_EVERY", "4000")))
     parser.add_argument("--max-wall-sec", type=int, default=int(os.environ.get("PRETRAIN_MAX_WALL_SEC", "0")))
+    parser.add_argument("--init-from", type=str, default=os.environ.get("RETRAIN_INIT_FROM", ""))
+    parser.add_argument("--distill-only-from", type=str, default=os.environ.get("RETRAIN_DISTILL_ONLY_FROM", ""))
     args = parser.parse_args()
 
-    from google.cloud import storage
+    bucket = None
+    if args.bucket:
+        from google.cloud import storage
 
-    bucket = storage.Client().bucket(args.bucket) if args.bucket else None
+        bucket = storage.Client().bucket(args.bucket)
     prepared_root = resolve_prepared_root(args.gcs_mount, args.work_dir, f"{args.gcs_prefix}/prepared")
     train_muscriptor(
         manifest_path=prepared_root / "manifest.json",
@@ -1720,9 +1858,13 @@ def main() -> None:
         depth=args.depth,
         heads=args.heads,
         distill_steps=args.distill_steps,
+        distill_batch_size=args.distill_batch_size,
+        distill_lr=args.distill_lr,
         save_every=args.save_every,
         eval_every=args.eval_every,
         max_wall_sec=args.max_wall_sec,
+        init_from=(Path(args.init_from) if args.init_from.strip() else None),
+        distill_only_from=(Path(args.distill_only_from) if args.distill_only_from.strip() else None),
     )
 
 
