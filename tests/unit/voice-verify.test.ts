@@ -245,7 +245,7 @@ describe('voice/client.ts HTTP client', () => {
             active_sec: 8.4,
             total_sec: 10.0,
             needs_isolation: false,
-            encoder: 'redimnet2-b6-vox2-lm',
+            encoder: 'redimnet2-clean',
             embeddings: [unitVec(1)],
           }),
           { status: 200, headers: { 'content-type': 'application/json' } },
@@ -537,14 +537,14 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
         active_sec: 12,
         total_sec: 15,
         needs_isolation: true,
-        encoder: 'redimnet2-b6-vox2-lm',
+        encoder: 'redimnet2-clean',
         embeddings: [unitVec(10)],
       })
       .mockResolvedValueOnce({
         active_sec: 11,
         total_sec: 15,
         needs_isolation: false,
-        encoder: 'redimnet2-b6-vox2-lm',
+        encoder: 'redimnet2-clean',
         embeddings: [unitVec(11)],
       });
     mocks.separate.mockResolvedValueOnce({
@@ -573,7 +573,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
     expect(staged.challenge.phrase.split(' ')).toHaveLength(6);
     expect(mocks.separate).toHaveBeenCalledOnce();
     expect(mocks.separate).toHaveBeenCalledWith(
-      expect.objectContaining({ model: 'bs_roformer', stem_type: 'lead', wait: true }),
+      expect.objectContaining({ model: '6stem', stem_type: 'lead', wait: true }),
       expect.anything(),
     );
 
@@ -683,7 +683,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       active_sec: 10,
       total_sec: 12,
       needs_isolation: false,
-      encoder: 'redimnet2-b6-vox2-lm',
+      encoder: 'redimnet2-clean',
       embeddings: [unitVec(77)],
     });
 
@@ -834,7 +834,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       active_sec: 9,
       total_sec: 10,
       needs_isolation: false,
-      encoder: 'redimnet2-b6-vox2-lm',
+      encoder: 'redimnet2-clean',
       embeddings: [unitVec(33)],
     });
 
@@ -878,7 +878,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       active_sec: 10,
       total_sec: 12,
       needs_isolation: false,
-      encoder: 'redimnet2-b6-vox2-lm',
+      encoder: 'redimnet2-clean',
       embeddings: [unitVec(91, 93, 0.05), unitVec(91, 94, 0.05)],
     });
 
@@ -962,7 +962,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       active_sec: 10,
       total_sec: 12,
       needs_isolation: false,
-      encoder: 'redimnet2-b6-vox2-lm',
+      encoder: 'redimnet2-clean',
       embeddings: [unitVec(77)],
     };
     mocks.embedAudio
@@ -1026,7 +1026,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       active_sec: 10,
       total_sec: 12,
       needs_isolation: false,
-      encoder: 'redimnet2-b6-vox2-lm',
+      encoder: 'redimnet2-clean',
       embeddings: [unitVec(60)],
     });
 
@@ -1159,7 +1159,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
                 active_sec: 1,
                 total_sec: 1,
                 needs_isolation: false,
-                encoder: 'redimnet2-b6-vox2-lm',
+                encoder: 'redimnet2-clean',
                 embeddings: [unitVec(90)],
               }),
               { status: 200, headers: { 'content-type': 'application/json' } },
@@ -1179,7 +1179,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
               active_sec: 1,
               total_sec: 1,
               needs_isolation: false,
-              encoder: 'redimnet2-b6-vox2-lm',
+              encoder: 'redimnet2-clean',
               embeddings: [unitVec(hot)],
             }),
             { status: 200, headers: { 'content-type': 'application/json' } },
@@ -1408,7 +1408,7 @@ describe('Flow 4 provenance & resolveVoice hardening', () => {
           active_sec: 10,
           total_sec: 12,
           needs_isolation: false,
-          encoder: 'redimnet2-b6-vox2-lm',
+          encoder: 'redimnet2-clean',
           embeddings: [unitVec(71)],
         })),
       }),
@@ -1484,7 +1484,7 @@ describe('Flow 4 provenance & resolveVoice hardening', () => {
           active_sec: 10,
           total_sec: 12,
           needs_isolation: false,
-          encoder: 'redimnet2-b6-vox2-lm',
+          encoder: 'redimnet2-clean',
           embeddings: [unitVec(72)],
         })),
         insertAttestation: failingInsert,

@@ -39,7 +39,7 @@ describe('durable voice coordinator (HSVC-48k + Duality Kara2)', () => {
     expect(a.voice.training_group).not.toBe(b.voice.training_group);
   });
 
-  it('song save commits an extracting receipt and separates lead vocals via MIT BS-Roformer', async () => {
+  it('song save commits an extracting receipt and separates lead vocals via clean-room MSST 6stem', async () => {
     const r = await service.cloneVoiceFromSong({ songId: 'song', creator });
     expect(r.voice.status).toBe('extracting');
     expect(r.voice.sample_url).toBeNull();
@@ -47,10 +47,11 @@ describe('durable voice coordinator (HSVC-48k + Duality Kara2)', () => {
     expect(f.deps.worker.separate).not.toHaveBeenCalled();
     await service.reconcile();
     expect(f.deps.worker.separate).toHaveBeenCalledWith(
-      expect.objectContaining({ model: 'bs_roformer', stem_type: 'lead' }),
+      expect.objectContaining({ model: '6stem', stem_type: 'lead' }),
       expect.objectContaining({ idempotencyKey: r.voice.task_id }),
     );
     expect(f.rows.get(r.voice.id).status).toBe('extracting');
+    expect(f.rows.get(r.voice.id).metadata.separator).toBe('msst-mimo-6stem');
   });
 
   it('persists isolated lead vocal as saved instant voice without auto-charging GPU training', async () => {

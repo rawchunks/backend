@@ -142,7 +142,7 @@ describe('HSVC-48k resolution, cached clean instant sample, and multi-clip train
     });
     const started = await service.startTraining(created.id, creator, { songIds: ['song'] });
     expect(f.deps.worker.separate).toHaveBeenCalledWith(
-      expect.objectContaining({ model: 'bs_roformer', stem_type: 'lead', wait: true }),
+      expect.objectContaining({ model: '6stem', stem_type: 'lead', wait: true }),
       expect.anything(),
     );
     const launchArgs = f.deps.launcher.launchTrainingJob.mock.calls[0][0];
