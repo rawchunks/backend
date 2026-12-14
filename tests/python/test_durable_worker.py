@@ -978,7 +978,7 @@ def test_missing_input_and_inference_error_terminalize(separation):
     f.separator.separate_audio_file.side_effect = RuntimeError("inference failed")
     r = f.client.post(
         "/isolate",
-        json={"src_audio_path": str(f.source)},
+        json={"src_audio_path": str(f.source), "model": "htdemucs"},
         headers={**f.headers, "Idempotency-Key": "sep-error"},
     )
     assert r.status_code == 500 and f.store.get("sep-error").status == "failed"
@@ -998,12 +998,12 @@ def test_missing_stems_all_skips_and_explicit_mode_fails(separation):
     f = separation
     f.separator.separate_audio_file.return_value = (0, {"vocals": 1})
     all_result = f.client.post(
-        "/isolate", json={"src_audio_path": str(f.source)}, headers=f.headers
+        "/isolate", json={"src_audio_path": str(f.source), "model": "htdemucs"}, headers=f.headers
     )
     assert list(all_result.json()["data"]["stems"]) == ["vocals"]
     explicit = f.client.post(
         "/isolate",
-        json={"src_audio_path": str(f.source), "stem_type": "instrumental"},
+        json={"src_audio_path": str(f.source), "stem_type": "instrumental", "model": "htdemucs"},
         headers=f.headers,
     )
     assert explicit.status_code == 500
@@ -1028,7 +1028,7 @@ def test_remote_success_streams_then_cleans_input(separation, monkeypatch):
     )
     result = f.client.post(
         "/isolate",
-        json={"src_audio_path": "https://audio.example/file"},
+        json={"src_audio_path": "https://audio.example/file", "model": "htdemucs"},
         headers={**f.headers, "Idempotency-Key": "remote-success"},
     )
     assert (
@@ -2012,7 +2012,10 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
     first_stage = events[0]
     assert first_stage[0] == "stage"
     assert ("voice/duality-kara2/",) == staged_exclusions[0]
-    assert "demucs" in first_stage[1]
+    assert "msst/6stem/latest" in first_stage[1]
+    assert "msst/drum_kit/latest" in first_stage[1]
+    assert "demucs" not in first_stage[1]
+    assert "roformer" not in first_stage[1]
     assert "acestep-v15-xl-turbo" in first_stage[1]
 
     assert "shared_vae" not in slots[0].calls[0]

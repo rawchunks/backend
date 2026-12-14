@@ -1057,17 +1057,12 @@ class Phase0WorkerTests(unittest.TestCase):
 
         fake_wm_gen = object()
         with tempfile.TemporaryDirectory() as td:
-            rf_dir = Path(td) / "roformer"
-            rf_dir.mkdir(parents=True, exist_ok=True)
-            (rf_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt").write_bytes(b"0")
             env = {
                 "ACESTEP_GCS_BUCKET": "",
                 "ACESTEP_VAE_CHECKPOINT": "scragvae",
                 "ACESTEP_CONFIG_PATH": "acestep-v15-xl-turbo",
                 "ACESTEP_INIT_LLM": "true",
-                "ACESTEP_INIT_DEMUCS": "false",
-                "ACESTEP_INIT_ROFORMER": "true",
-                "ACESTEP_ROFORMER_DIR": str(rf_dir),
+                "ACESTEP_INIT_MSST": "true",
                 "ACESTEP_WATERMARK_ENABLED": "true",
                 "ACESTEP_DEVICE": "cpu",
             }
@@ -1079,8 +1074,11 @@ class Phase0WorkerTests(unittest.TestCase):
                  mock.patch.object(startup_mod.kernels, "compile_and_warmup_vae_decoder", side_effect=lambda *a: events.append("vae_warmup")), \
                  mock.patch("acestep.api.http.watermark.get_generator", side_effect=lambda: (events.append("wm_load") or fake_wm_gen)), \
                  mock.patch("acestep.api.http.watermark.watermark_waveform", side_effect=lambda wav, **kw: (events.append("wm_warmup") or wav)), \
-                 mock.patch("acestep.api.http.separate.get_roformer_separator", side_effect=lambda **kw: (events.append("rf_load") or object())), \
-                 mock.patch("acestep.api.http.separate.warmup_roformer_separator", side_effect=lambda *a: events.append("rf_warmup")):
+                 mock.patch("acestep.api.http.separate.is_msst_ready", side_effect=lambda mode: mode in ("6stem", "drum_kit")), \
+                 mock.patch("acestep.api.http.separate.warmup_msst_separator", side_effect=lambda mode: events.append(f"msst_warmup:{mode}")), \
+                 mock.patch("acestep.api.http.separate.get_separator", side_effect=AssertionError("Legacy demucs must not warm under default clean-room boot")), \
+                 mock.patch("acestep.api.http.separate.get_roformer_separator", side_effect=AssertionError("Legacy roformer must not warm under default clean-room boot")):
+                os.environ.pop("ACESTEP_CLEAN_ROOM_ONLY", None)
                 startup_mod.do_model_initialization(
                     app=app,
                     handler=handler,
@@ -1100,9 +1098,9 @@ class Phase0WorkerTests(unittest.TestCase):
         self.assertGreater(events.index("vae_warmup"), events.index("llm_warmup"), f"VAE must warm AFTER LLM: {events}")
         self.assertIn("wm_load", events)
         self.assertIn("wm_warmup", events)
-        self.assertIn("rf_load", events)
-        self.assertIn("rf_warmup", events)
-        self.assertGreater(events.index("rf_warmup"), events.index("rf_load"))
+        self.assertIn("msst_warmup:6stem", events)
+        self.assertIn("msst_warmup:drum_kit", events)
+        self.assertGreater(events.index("msst_warmup:6stem"), events.index("wm_warmup"))
         self.assertIs(handler2.vae, handler.vae)
 
     def test_16_roformer_tukey_cola_1s_overlap_identity_and_30_chunks(self) -> None:
@@ -1332,17 +1330,12 @@ class Phase0WorkerTests(unittest.TestCase):
             app.state.llm_handler = llm_handler
 
             with tempfile.TemporaryDirectory() as td:
-                rf_dir = Path(td) / "roformer"
-                rf_dir.mkdir(parents=True, exist_ok=True)
-                (rf_dir / "model_bs_roformer_ep_317_sdr_12.9755.ckpt").write_bytes(b"0")
                 env = {
                     "ACESTEP_GCS_BUCKET": "",
                     "ACESTEP_VAE_CHECKPOINT": "scragvae",
                     "ACESTEP_CONFIG_PATH": "acestep-v15-xl-turbo",
                     "ACESTEP_INIT_LLM": "true",
-                    "ACESTEP_INIT_DEMUCS": "true",
-                    "ACESTEP_INIT_ROFORMER": "true",
-                    "ACESTEP_ROFORMER_DIR": str(rf_dir),
+                    "ACESTEP_INIT_MSST": "true",
                     "ACESTEP_WATERMARK_ENABLED": "true",
                     "ACESTEP_DEVICE": "cpu",
                 }
@@ -1356,10 +1349,12 @@ class Phase0WorkerTests(unittest.TestCase):
                      mock.patch.object(startup_mod.kernels, "compile_and_warmup_vae_decoder", side_effect=lambda *a: events.append("vae_compile")), \
                      mock.patch("acestep.api.http.watermark.get_generator", return_value=object()), \
                      mock.patch("acestep.api.http.watermark.watermark_waveform", side_effect=lambda wav, **kw: (events.append("wm_warmup") or wav)), \
-                     mock.patch("acestep.api.http.separate.get_separator", side_effect=lambda: events.append("demucs_load")), \
-                     mock.patch("acestep.api.http.separate.get_roformer_separator", side_effect=lambda **kw: (events.append("rf_load") or object())), \
-                     mock.patch("acestep.api.http.separate.warmup_roformer_separator", side_effect=lambda *a: events.append("rf_warmup")), \
+                     mock.patch("acestep.api.http.separate.is_msst_ready", side_effect=lambda mode: mode in ("6stem", "drum_kit")), \
+                     mock.patch("acestep.api.http.separate.warmup_msst_separator", side_effect=lambda mode: events.append(f"msst_warmup:{mode}")), \
+                     mock.patch("acestep.api.http.separate.get_separator", side_effect=AssertionError("Legacy demucs must not load on clean-room boot")), \
+                     mock.patch("acestep.api.http.separate.get_roformer_separator", side_effect=AssertionError("Legacy roformer must not load on clean-room boot")), \
                      mock.patch("acestep.api.gpu.ensure_all_handlers_threadsafe", side_effect=lambda *a: events.append("threadsafe")):
+                    os.environ.pop("ACESTEP_CLEAN_ROOM_ONLY", None)
                     # Avoid moving dummy_wm to real cuda device on CPU-only test container
                     orig_zeros = torch.zeros
                     with mock.patch.object(
@@ -1383,7 +1378,7 @@ class Phase0WorkerTests(unittest.TestCase):
 
             self.assertIn("final_vae_5250", events)
             final_idx = events.index("final_vae_5250")
-            for prior in ("llm_warmup", "vae_compile", "wm_warmup", "demucs_load", "rf_warmup", "threadsafe", "load_ctx:vae"):
+            for prior in ("llm_warmup", "vae_compile", "wm_warmup", "msst_warmup:6stem", "msst_warmup:drum_kit", "threadsafe", "load_ctx:vae"):
                 self.assertIn(prior, events)
                 self.assertLess(events.index(prior), final_idx, f"{prior} must precede final_vae_5250: {events}")
             self.assertNotEqual(observed["tid"], main_tid, "Final VAE warmup must execute on app.state.executor thread")

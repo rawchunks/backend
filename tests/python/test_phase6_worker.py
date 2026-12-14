@@ -282,9 +282,37 @@ def test_verify_clean_room_checkpoint_enforces_manifest_and_sha256(overlay_env):
         with pytest.raises(RuntimeError, match="not cleared as commercial_clean"):
             sep_mod.verify_clean_room_checkpoint("htdemucs", fake_weights, manifest_path=real_manifest)
 
-        # Unretrained pending-retrain checkpoint in real manifest MUST stay commercial_clean: false (zero false-green)
+        # Graduated 12/12 clean-room MSST models in real manifest are commercial_clean with verified 64-hex SHA-256 -> rejects mismatched bytes
+        for graduated_id in (
+            "msst-6stem-clean",
+            "msst-drumkit-5piece-clean",
+            "msst-dereverb-clean",
+            "msst-debleed-clean",
+        ):
+            with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+                sep_mod.verify_clean_room_checkpoint(graduated_id, fake_weights, manifest_path=real_manifest)
+
+        # Synthetic non-commercial-clean entry MUST still be rejected (zero false-green guard)
+        pending_manifest = td_path / "pending-manifest.json"
+        pending_manifest.write_text(
+            json.dumps(
+                {
+                    "models": [
+                        {
+                            "model_id": "msst-pending-test",
+                            "code_license": "MIT",
+                            "weight_license": "RawChunks-CleanRoom-Commercial",
+                            "sha256": good_sha,
+                            "commercial_clean": False,
+                            "clean_room_retrain_required": True,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
         with pytest.raises(RuntimeError, match="not cleared as commercial_clean"):
-            sep_mod.verify_clean_room_checkpoint("msst-6stem-clean", fake_weights, manifest_path=real_manifest)
+            sep_mod.verify_clean_room_checkpoint("msst-pending-test", fake_weights, manifest_path=pending_manifest)
 
         # Sibling sha256.json verification when a manifest entry IS cleared as commercial_clean
         sibling_manifest = td_path / "sibling-manifest.json"
@@ -605,10 +633,11 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     }
     for mid, suffix in expected_msst_gcs.items():
         assert by_id[mid]["gcs_prefix"].endswith(suffix), by_id[mid]["gcs_prefix"]
+    assert "flux2-klein-4b" not in by_id
+    assert by_id["inworld-voice-isolator"]["repo_url"] == "https://github.com/inworld-ai/voice-isolator"
     for required_id in (
         "acestep-5Hz-lm-4B",
         "scragvae",
-        "flux2-klein-4b",
         "msst-6stem-clean",
         "msst-drumkit-5piece-clean",
         "msst-dereverb-clean",
@@ -701,3 +730,237 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     ):
         assert required in deploy_src, f"Missing {required} in deploy.mjs"
     assert "GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS" not in deploy_src
+
+
+def test_cleanroom_12of12_6stem_defaults_instrumental_reconstruction_and_warmup(monkeypatch, tmp_path):
+    """12/12 cutover: default model='6stem', exact 6stem instrumental=(mix - vocals), and warmup_msst_separator on CUDA stream w/ BF16."""
+    import contextlib
+    import inspect
+    import numpy as np
+    import torch
+
+    for pkg, path in [
+        ("acestep", OVERLAY_DIR / "acestep"),
+        ("acestep.api", OVERLAY_DIR / "acestep" / "api"),
+        ("acestep.api.http", OVERLAY_DIR / "acestep" / "api" / "http"),
+        ("acestep.api.jobs", OVERLAY_DIR / "acestep" / "api" / "jobs"),
+    ]:
+        mod = types.ModuleType(pkg)
+        mod.__path__ = [str(path)]
+        monkeypatch.setitem(sys.modules, pkg, mod)
+    for key in list(sys.modules):
+        if key.startswith("acestep.") and key not in (
+            "acestep.api",
+            "acestep.api.http",
+            "acestep.api.jobs",
+        ):
+            monkeypatch.delitem(sys.modules, key, raising=False)
+    demucs = types.ModuleType("demucs")
+    demucs_api = types.ModuleType("demucs.api")
+    demucs.api = demucs_api
+    monkeypatch.setitem(sys.modules, "demucs", demucs)
+    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api)
+
+    from acestep.api.http import separate as sep_mod
+    from acestep.audio_utils import read_audio_array, write_audio_array
+
+    # 1. Default model is strictly clean-room '6stem' across request schema, admission, and execution
+    req_default = sep_mod.IsolateRequest(src_audio_path="https://cdn.example.com/mix.wav")
+    assert req_default.model == "6stem"
+    monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "true")
+    assert sep_mod._assert_model_allowed(None) == "6stem"
+    assert sep_mod._assert_model_allowed("") == "6stem"
+    assert inspect.signature(sep_mod._execute).parameters["model"].default == "6stem"
+    assert sep_mod._resolve_weights_manifest_path() == WORKER_DIR / "weights.json"
+
+    # 2. _execute_msst_mimo(..., mode="6stem", stem_type="instrumental") computes exact mix - vocals
+    sr = 48000
+    t = np.arange(sr // 4, dtype=np.float32) / float(sr)
+    vocals_sig = np.stack([0.30 * np.sin(2.0 * np.pi * 440.0 * t), 0.25 * np.sin(2.0 * np.pi * 440.0 * t)], axis=0).astype(np.float32)
+    drums_sig = np.stack([0.20 * np.sin(2.0 * np.pi * 110.0 * t), 0.20 * np.sin(2.0 * np.pi * 110.0 * t)], axis=0).astype(np.float32)
+    bass_sig = np.stack([0.15 * np.sin(2.0 * np.pi * 65.0 * t), 0.15 * np.sin(2.0 * np.pi * 65.0 * t)], axis=0).astype(np.float32)
+    mix_sig = (vocals_sig + drums_sig + bass_sig).astype(np.float32)
+    src_wav = write_audio_array(tmp_path / "mix.wav", mix_sig.T, sample_rate=sr, audio_format="wav32")
+
+    class _Exact6StemModel(torch.nn.Module):
+        supports_mimo_refine = False
+        chunk_samples = sr // 4
+        hop_length = 512
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.ones(1))
+
+        def forward(self, batch: torch.Tensor) -> dict[str, torch.Tensor]:
+            bsz, _, length = batch.shape
+            voc = torch.from_numpy(vocals_sig[:, :length]).to(batch.device).unsqueeze(0).expand(bsz, -1, -1)
+            drm = torch.from_numpy(drums_sig[:, :length]).to(batch.device).unsqueeze(0).expand(bsz, -1, -1)
+            bas = torch.from_numpy(bass_sig[:, :length]).to(batch.device).unsqueeze(0).expand(bsz, -1, -1)
+            zeros = torch.zeros_like(voc)
+            return {
+                "vocals": voc,
+                "drums": drm,
+                "bass": bas,
+                "guitar": zeros,
+                "piano": zeros,
+                "other": zeros,
+            }
+
+    exact_model = _Exact6StemModel().eval()
+    monkeypatch.setattr(sep_mod, "get_msst_separator", lambda mode, **_kw: exact_model)
+
+    inst_res = sep_mod._execute_msst_mimo(tmp_path, src_wav, "job-inst", "instrumental", "6stem", audio_format="wav32", mimo_passes=1)
+    assert list(inst_res["stems"].keys()) == ["instrumental"]
+    inst_decoded, inst_sr = read_audio_array(Path(inst_res["audio_paths"][0]), always_2d=True)
+    assert inst_sr == sr
+    expected_inst = (mix_sig - vocals_sig).T
+    assert float(np.max(np.abs(inst_decoded - expected_inst))) < 1e-4
+
+    lead_res = sep_mod._execute_msst_mimo(tmp_path, src_wav, "job-lead", "lead", "6stem", audio_format="wav32", mimo_passes=1)
+    assert list(lead_res["stems"].keys()) == ["vocals"]
+
+    all_res = sep_mod._execute_msst_mimo(tmp_path, src_wav, "job-all", "all", "6stem", audio_format="wav32", mimo_passes=1)
+    assert set(all_res["stems"].keys()) == {"vocals", "drums", "bass", "guitar", "piano", "other"}
+
+    # 3. warmup_msst_separator("6stem") passes a 2s stereo dummy tensor (1, 2, 96000) on _get_sep_stream("6stem") with _wait_current_stream + BF16 autocast
+    warm_events: list[tuple] = []
+
+    class _FakeStream:
+        def synchronize(self) -> None:
+            warm_events.append(("sync",))
+
+    class _WarmProbeModel:
+        def parameters(self):
+            return iter([types.SimpleNamespace(device=types.SimpleNamespace(type="cuda"))])
+
+        def __call__(self, x):
+            warm_events.append(("forward", tuple(x.shape), str(x.dtype)))
+            return x
+
+    fake_stream = _FakeStream()
+    monkeypatch.setattr(sep_mod, "get_msst_separator", lambda mode, **_kw: (warm_events.append(("load", mode)) or _WarmProbeModel()))
+    monkeypatch.setattr(sep_mod, "_get_sep_stream", lambda mode: (warm_events.append(("stream_get", mode)) or fake_stream))
+    monkeypatch.setattr(sep_mod, "_wait_current_stream", lambda s: warm_events.append(("wait_stream", s is fake_stream)))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: (warm_events.append(("stream_enter", s is fake_stream)) or contextlib.nullcontext()), raising=False)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True, raising=False)
+
+    orig_zeros = torch.zeros
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda shape, dtype=None, device=None: orig_zeros(shape, dtype=dtype, device="cpu"),
+    )
+
+    @contextlib.contextmanager
+    def _fake_autocast(dev_type: str, dtype=None):
+        warm_events.append(("autocast", dev_type, dtype))
+        yield
+
+    monkeypatch.setattr(torch.amp, "autocast", _fake_autocast)
+    sep_mod.warmup_msst_separator("6stem")
+    assert ("load", "6stem") in warm_events
+    assert ("stream_get", "6stem") in warm_events
+    assert ("wait_stream", True) in warm_events
+    assert ("stream_enter", True) in warm_events
+    assert ("autocast", "cuda", torch.bfloat16) in warm_events
+    assert ("forward", (1, 2, 96000), "torch.float32") in warm_events
+    assert ("sync",) in warm_events
+
+    with pytest.raises(ValueError, match="Unsupported MSST/MIMO mode"):
+        sep_mod.warmup_msst_separator("htdemucs")
+
+
+def test_drum_kit_separated_stem_onset_fusion_detects_real_hits_and_rejects_silence(monkeypatch):
+    """Verify drum_kit fuses neural + separated-stem attack flux so non-SoundFont drums emit accurate MIDI onsets with 0 silent spam."""
+    import numpy as np
+
+    for pkg, path in [
+        ("acestep", OVERLAY_DIR / "acestep"),
+        ("acestep.api", OVERLAY_DIR / "acestep" / "api"),
+        ("acestep.api.http", OVERLAY_DIR / "acestep" / "api" / "http"),
+        ("acestep.api.jobs", OVERLAY_DIR / "acestep" / "api" / "jobs"),
+    ]:
+        mod = types.ModuleType(pkg)
+        mod.__path__ = [str(path)]
+        monkeypatch.setitem(sys.modules, pkg, mod)
+    for key in list(sys.modules):
+        if key.startswith("acestep.") and key not in (
+            "acestep.api",
+            "acestep.api.http",
+            "acestep.api.jobs",
+        ):
+            monkeypatch.delitem(sys.modules, key, raising=False)
+    demucs = types.ModuleType("demucs")
+    demucs_api = types.ModuleType("demucs.api")
+    demucs.api = demucs_api
+    monkeypatch.setitem(sys.modules, "demucs", demucs)
+    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api)
+
+    from acestep.api.http import separate as sep_mod
+    sr = 48000
+    hop = 512
+    dur_sec = 4
+    n_samples = sr * dur_sec
+    n_frames = (n_samples // hop) + 1
+    stem_names = ("kick", "snare", "toms", "hihat", "cymbals")
+
+    kick = np.zeros((2, n_samples), dtype=np.float32)
+    snare = np.zeros((2, n_samples), dtype=np.float32)
+    rng = np.random.default_rng(123)
+    for beat_sec in (0.5, 1.5, 2.5, 3.5):
+        s0 = int(beat_sec * sr)
+        tt = np.arange(int(0.18 * sr), dtype=np.float32) / sr
+        hit = (0.8 * np.sin(2.0 * np.pi * 60.0 * tt) * np.exp(-tt * 16.0)).astype(np.float32)
+        kick[:, s0 : s0 + hit.size] += hit
+    for beat_sec in (1.0, 2.0, 3.0):
+        s0 = int(beat_sec * sr)
+        tt = np.arange(int(0.14 * sr), dtype=np.float32) / sr
+        hit = (0.6 * rng.standard_normal(tt.size) * np.exp(-tt * 24.0)).astype(np.float32)
+        snare[:, s0 : s0 + hit.size] += hit
+
+    projected = {
+        "kick": kick,
+        "snare": snare,
+        "toms": np.full((2, n_samples), 1e-4, dtype=np.float32),
+        "hihat": np.zeros((2, n_samples), dtype=np.float32),
+        "cymbals": np.zeros((2, n_samples), dtype=np.float32),
+    }
+
+    stem_probs, stem_vels = sep_mod.extract_separated_stem_drum_onsets(
+        projected,
+        stem_names=stem_names,
+        sample_rate=sr,
+        hop_length=hop,
+        n_frames=n_frames,
+    )
+    # Simulate collapsed neural logits on real-world timbres (all < 0.05) + 1 confident neural hihat hit at 0.75s
+    neural_probs = np.full((5, n_frames), 0.02, dtype=np.float32)
+    neural_vels = np.full((5, n_frames), 0.5, dtype=np.float32)
+    hh_frame = int(round(0.75 * sr / hop))
+    neural_probs[3, hh_frame] = 0.91
+    neural_vels[3, hh_frame] = 0.80
+
+    use_stem = stem_probs > neural_probs
+    fused_probs = np.where(use_stem, stem_probs, neural_probs)
+    fused_vels = np.where(use_stem, stem_vels, neural_vels)
+    events = sep_mod.decode_neural_drum_onsets(
+        fused_probs,
+        fused_vels,
+        sample_rate=sr,
+        hop_length=hop,
+        stem_names=stem_names,
+    )
+
+    kicks = [e["time_sec"] for e in events if e["piece"] == "kick"]
+    snares = [e["time_sec"] for e in events if e["piece"] == "snare"]
+    hihats = [e["time_sec"] for e in events if e["piece"] == "hihat"]
+    toms = [e["time_sec"] for e in events if e["piece"] == "toms"]
+    cymbals = [e["time_sec"] for e in events if e["piece"] == "cymbals"]
+
+    assert len(kicks) == 4, kicks
+    assert all(abs(got - exp) < 0.03 for got, exp in zip(kicks, (0.5, 1.5, 2.5, 3.5))), kicks
+    assert len(snares) == 3, snares
+    assert all(abs(got - exp) < 0.03 for got, exp in zip(snares, (1.0, 2.0, 3.0))), snares
+    assert len(hihats) == 1 and abs(hihats[0] - 0.75) < 0.02, hihats
+    assert toms == [] and cymbals == [], (toms, cymbals)
+

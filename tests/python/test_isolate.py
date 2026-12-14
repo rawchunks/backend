@@ -210,6 +210,38 @@ def isolate_harness(monkeypatch, tmp_path):
     separate._wips_client = None
     separate._wips_client_uri = ""
 
+    msst_calls: list[dict[str, object]] = []
+
+    def _fake_msst_mimo(temp_dir, source, job_id, stem_type, mode, audio_format="flac", mimo_passes=2):
+        msst_calls.append(
+            {
+                "source": str(Path(source).resolve()),
+                "mode": mode,
+                "stem_type": stem_type,
+                "job_id": job_id,
+                "audio_format": audio_format,
+                "mimo_passes": mimo_passes,
+            }
+        )
+        stem_names = ("vocals", "drums", "bass", "guitar", "piano", "other")
+        stems = {}
+        paths = []
+        for name in stem_names:
+            out_path = Path(temp_dir) / f"{job_id}_{name}.{audio_format}"
+            out_path.write_bytes(b"RIFFstem")
+            paths.append(str(out_path))
+            stems[name] = "/v1/audio?" + urllib.parse.urlencode({"path": str(out_path)})
+        return {
+            "task_id": job_id,
+            "status": "ready",
+            "stems": stems,
+            "audio_paths": paths,
+            "metas": {"separator": f"msst_mimo_{mode}", "mimo_passes": mimo_passes},
+        }
+
+    monkeypatch.setattr(separate, "is_msst_ready", lambda mode: mode == "6stem")
+    monkeypatch.setattr(separate, "_execute_msst_mimo", _fake_msst_mimo)
+
     monkeypatch.setattr(
         net,
         "resolve_host",
@@ -255,6 +287,7 @@ def isolate_harness(monkeypatch, tmp_path):
             audio_dir=audio_dir,
             source=source,
             separator=separator,
+            msst_calls=msst_calls,
             headers={"Authorization": "Bearer key"},
             tmp_path=tmp_path,
         )
@@ -276,8 +309,9 @@ def test_isolate_resolves_inflight_r2_url_via_valkey_worker_path_without_http(is
     assert res.status_code == 200
     body = res.json()["data"]
     assert body["status"] == "ready"
-    assert set(body["stems"].keys()) == {"vocals", "drums", "bass", "other"}
-    assert h.separator.separate_audio_file.call_args.args[0] == str(h.source.resolve())
+    assert set(body["stems"].keys()) == {"vocals", "drums", "bass", "guitar", "piano", "other"}
+    assert h.msst_calls[-1]["mode"] == "6stem"
+    assert h.msst_calls[-1]["source"] == str(h.source.resolve())
 
 
 def test_isolate_ignores_out_of_sandbox_valkey_hint_and_resolves_inflight_query(isolate_harness, monkeypatch):
@@ -294,7 +328,8 @@ def test_isolate_ignores_out_of_sandbox_valkey_hint_and_resolves_inflight_query(
     monkeypatch.setattr(h.separate, "fetch_cached_url", _http_ok)
     res = h.client.post("/isolate", json={"src_audio_path": r2_url}, headers=h.headers)
     assert res.status_code == 200
-    assert h.separator.separate_audio_file.call_args.args[0] != str(outside.resolve())
+    assert h.msst_calls[-1]["mode"] == "6stem"
+    assert h.msst_calls[-1]["source"] != str(outside.resolve())
 
     # Now verify r2:inflight query hint resolves locally inside sandbox
     r2_url_2 = "https://pub-test.r2.dev/generated/ghi789/1.wav"
@@ -307,7 +342,8 @@ def test_isolate_ignores_out_of_sandbox_valkey_hint_and_resolves_inflight_query(
     )
     res2 = h.client.post("/isolate", json={"src_audio_path": r2_url_2}, headers=h.headers)
     assert res2.status_code == 200
-    assert h.separator.separate_audio_file.call_args.args[0] == str(h.source.resolve())
+    assert h.msst_calls[-1]["mode"] == "6stem"
+    assert h.msst_calls[-1]["source"] == str(h.source.resolve())
 
 
 def test_isolate_retries_transient_http_404_and_fails_cleanly_on_persistent_404(isolate_harness, monkeypatch):
@@ -364,7 +400,8 @@ def test_isolate_resolves_self_worker_audio_url_locally_and_enforces_sandbox(iso
     valid_self_url = "https://worker.example.com/v1/audio?" + urllib.parse.urlencode({"path": str(h.source)})
     res = h.client.post("/isolate", json={"src_audio_path": valid_self_url}, headers=h.headers)
     assert res.status_code == 200
-    assert h.separator.separate_audio_file.call_args.args[0] == str(h.source.resolve())
+    assert h.msst_calls[-1]["mode"] == "6stem"
+    assert h.msst_calls[-1]["source"] == str(h.source.resolve())
 
     outside = h.tmp_path / "escape.wav"
     outside.write_bytes(b"nope")

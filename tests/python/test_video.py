@@ -1416,25 +1416,32 @@ def test_mp4_container_faststart_avcc_colr_mp3_0x6b_and_bitstream_copy(video_mod
     assert c_info.audio is not None and c_info.audio.object_type_indication == 0x6B
     assert len(c_info.audio.samples or []) == 11
 
-    # Pure-WAV PCM fallback when audio_wav_path is muxed without `dsp` + full audio decode round-trip
+    # Verify avcC High-profile extension uses profile_idc=244 (not 144) + 0xFD (4:2:0) and ES_ID=2 in esds
+    for prof in (100, 110, 122, 244):
+        avcc_box = mp4_mod._build_avcc_box(bytes([0x67, prof, 0x00, 0x28, 0xAC]), pps)
+        assert avcc_box[-4:] == bytes([0xFD, 0xF8, 0xF8, 0x00])
+    non_high_avcc = mp4_mod._build_avcc_box(bytes([0x67, 144, 0x00, 0x28, 0xAC]), pps)
+    assert non_high_avcc[-4:] != bytes([0xFD, 0xF8, 0xF8, 0x00])
+
+    mp4a_entry = mp4_mod._build_mp4a_mp3_stsd_entry(channels=2, sample_rate=48000, avg_bitrate=192000)
+    esds_pos = mp4a_entry.index(b"esds")
+    # FullBox header (4) + ES_DescrTag (1) + 4-byte length (4) -> 2-byte big-endian ES_ID == 2
+    assert mp4a_entry[esds_pos + 13 : esds_pos + 15] == b"\x00\x02"
+
+    # Illegal QuickTime `sowt` fallback is removed: muxing WAV without dsp.encode_mp3 fails closed
+    assert not hasattr(mp4_mod, "_build_pcm_stsd_entry")
     wav_src = tmp_path / "tone.wav"
     tone_l = [0.25 if (i % 4 < 2) else -0.25 for i in range(2400)]
     tone_r = [-0.15 if (i % 4 < 2) else 0.15 for i in range(2400)]
     mp4_mod.write_wav_pcm(wav_src, [tone_l, tone_r], 48000)
-    pcm_mp4 = tmp_path / "pcm_fallback.mp4"
-    with mp4_mod.Mp4Writer(pcm_mp4, width=320, height=176, fps=24.0, audio_wav_path=wav_src) as writer:
-        for i in range(4):
-            writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 9])], is_idr=(i == 0), sps=sps, pps=pps)
-    p_info = mp4_mod.parse_mp4(pcm_mp4)
-    assert p_info.audio is not None and p_info.audio.codec == "sowt"
-    dec_audio = mp4_mod.decode_audio_raw(pcm_mp4)
-    assert dec_audio is not None
-    dec_cf, dec_sr = dec_audio
-    assert dec_sr == 48000 and len(dec_cf) == 2 and len(dec_cf[0]) == 2400
-    assert abs(dec_cf[0][0] - 0.25) < 1e-3 and abs(dec_cf[1][0] - (-0.15)) < 1e-3
+    pcm_mp4 = tmp_path / "pcm_rejected.mp4"
+    with pytest.raises(RuntimeError, match="dsp.encode_mp3"):
+        with mp4_mod.Mp4Writer(pcm_mp4, width=320, height=176, fps=24.0, audio_wav_path=wav_src) as writer:
+            for i in range(4):
+                writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 9])], is_idr=(i == 0), sps=sps, pps=pps)
 
 
-def test_pad_audio_to_duration_mono_resample_and_mp4_extract(video_mods, tmp_path: Path):
+def test_pad_audio_to_duration_mono_resample_and_mp4_extract(video_mods, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     import wave as _wave
 
     mp4_mod = video_mods.mp4
@@ -1457,12 +1464,23 @@ def test_pad_audio_to_duration_mono_resample_and_mp4_extract(video_mods, tmp_pat
     assert abs(dec_cf[0][100] - 0.4) < 0.02 and abs(dec_cf[1][100] - 0.4) < 0.02
     assert abs(dec_cf[0][-1]) < 1e-4  # zero-padded tail
 
-    # 2. Extract & pad audio directly from an MP4 file (render.py edit path)
+    # 2. Extract & pad compliant mp4a (0x6B) audio directly from an MP4 file (render.py edit path)
     sps, pps = _sample_sps_pps()
+    mp3_bytes = _make_synthetic_mp3_stream(12)
     src_mp4 = tmp_path / "src_with_audio.mp4"
-    with mp4_mod.Mp4Writer(src_mp4, width=320, height=176, fps=24.0, audio_wav_path=mono_src) as writer:
+    with mp4_mod.Mp4Writer(src_mp4, width=320, height=176, fps=24.0, audio_mp3_bytes=mp3_bytes) as writer:
         for i in range(6):
             writer.write_h264_sample([bytes([0x65 if i == 0 else 0x41, i, 5])], is_idr=(i == 0), sps=sps, pps=pps)
+
+    fake_ma = types.SimpleNamespace(
+        SampleFormat=types.SimpleNamespace(FLOAT32="f32"),
+        decode=lambda _raw, output_format=None: types.SimpleNamespace(
+            sample_rate=24000,
+            nchannels=1,
+            samples=list(mono_samples),
+        ),
+    )
+    monkeypatch.setattr(mp4_mod, "_try_import_miniaudio", lambda: fake_ma)
     extracted = med.pad_audio_to_duration(src_mp4, tmp_path / "from_mp4.wav", target_sec=0.5)
     with _wave.open(str(extracted), "rb") as wf:
         assert wf.getnchannels() == 2 and wf.getframerate() == 48000 and wf.getnframes() == 36000
@@ -1649,6 +1667,7 @@ def test_prepare_mask_video_prepare_source_video_and_upscale_video(
 
     monkeypatch.setattr(med, "yuv420p_bt709_converter_", lambda x: x)
     monkeypatch.setattr(med.torch, "cat", lambda xs, dim=0: xs[0], raising=False)
+    monkeypatch.setattr(mp4_mod, "encode_pcm_to_mp3", lambda _wf, _sr, kbps=192: mp3_bytes)
     seg_out = tmp_path / "encoded_seg.mp4"
     seg = types.SimpleNamespace(video=_FakeSegVideo(4, 48, 64), audio=None)
     fake_source_audio = types.SimpleNamespace(waveform=[[0.1] * 2400, [0.1] * 2400], sampling_rate=24000)
@@ -1662,6 +1681,7 @@ def test_prepare_mask_video_prepare_source_video_and_upscale_video(
     assert carry is not None and carry.shape == (4, 48, 64, 3)
     s_info = mp4_mod.parse_mp4(seg_out)
     assert s_info.is_faststart is True
+    assert s_info.audio is not None and s_info.audio.codec == "mp4a" and s_info.audio.object_type_indication == 0x6B
     assert mp4_mod.probe_video(seg_out)["num_frames"] == 4 and mp4_mod.probe_video(seg_out)["has_audio"] is True
 
 
