@@ -748,10 +748,8 @@ class AmtCorpusDataset(Dataset):
             cur_sr = AMT_SAMPLE_RATE
 
         if self.augment and self.rir_paths and random.random() < 0.30:
-            rir = self._load_mono_24k(random.choice(self.rir_paths))[: AMT_SAMPLE_RATE]
-            if rir.size > 8:
-                rir = rir / max(float(np.sqrt(np.mean(rir ** 2))), 1e-6)
-                wav = fftconvolve(wav, rir, mode="full")[: wav.size].astype(np.float32)
+            rir = self._load_mono_24k(random.choice(self.rir_paths))
+            wav = _convolve_aligned_unity_rir(wav, rir, max_len=AMT_SAMPLE_RATE)
 
         mel = compute_amt_log_mel(wav, AMT_SAMPLE_RATE, n_mels=self.n_mels)
         n_frames = mel.shape[0]
@@ -778,6 +776,161 @@ class AmtCorpusDataset(Dataset):
             torch.from_numpy(vel),
             inst_id,
         )
+
+
+def classify_amt_stratum(rec: Mapping[str, Any]) -> str:
+    """Classify an AMT manifest record into its structured `corpus_id:instrument` stratum."""
+    corpus = str(rec.get("corpus_id") or rec.get("source") or "unknown").strip().lower() or "unknown"
+    inst = str(rec.get("instrument") or "mix").strip().lower() or "mix"
+    return f"{corpus}:{inst}"
+
+
+class DistributedAmtBalancedSampler(Sampler[int]):
+    """Deterministic, DDP-sharded 16-stratum tempered balanced sampler (`w_s ∝ count_s ** alpha`).
+
+    Groups AMT records by `f"{corpus_id}:{instrument}"` (e.g. `spdmx:*`, `guitarset:guitar`, `nsynth:*`)
+    with tempered weighting (`alpha=0.35`, normalized to sum `1.0`) so rare/single-note strata receive
+    strong balanced representation across every DDP rank while keeping major capacity on polyphonic `spdmx`.
+    """
+
+    def __init__(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        num_replicas: int = 1,
+        rank: int = 0,
+        epoch_samples: Optional[int] = None,
+        temper_alpha: float = AMT_STRATUM_TEMPER_ALPHA,
+        seed: int = 42,
+    ) -> None:
+        if not items:
+            raise ValueError("DistributedAmtBalancedSampler requires a non-empty items sequence")
+        if int(num_replicas) < 1:
+            raise ValueError(f"num_replicas must be >= 1, got {num_replicas}")
+        if not (0 <= int(rank) < int(num_replicas)):
+            raise ValueError(f"rank must satisfy 0 <= rank < num_replicas ({num_replicas}), got {rank}")
+        alpha = float(temper_alpha)
+        if not math.isfinite(alpha) or alpha < 0.0:
+            raise ValueError(f"temper_alpha must be finite and >= 0.0, got {temper_alpha}")
+
+        self.num_replicas = int(num_replicas)
+        self.rank = int(rank)
+        self.temper_alpha = alpha
+        self.seed = int(seed)
+        self.epoch = 0
+
+        self.stratum_to_indices: dict[str, list[int]] = {}
+        for idx, rec in enumerate(items):
+            st = classify_amt_stratum(rec)
+            self.stratum_to_indices.setdefault(st, []).append(idx)
+
+        self.active_strata: tuple[str, ...] = tuple(sorted(self.stratum_to_indices.keys()))
+        raw_w = {s: float(len(self.stratum_to_indices[s])) ** self.temper_alpha for s in self.active_strata}
+        total_w = sum(raw_w.values())
+        self.effective_weights: dict[str, float] = {s: raw_w[s] / total_w for s in self.active_strata}
+
+        base_total = int(epoch_samples) if (epoch_samples is not None and int(epoch_samples) > 0) else len(items)
+        self.num_samples = max(1, math.ceil(base_total / float(self.num_replicas)))
+        self.total_size = self.num_samples * self.num_replicas
+        self.rank_stratum_counts = self._allocate_counts(self.num_samples)
+
+    def _allocate_counts(self, total_slots: int) -> dict[str, int]:
+        exact = {s: float(total_slots) * self.effective_weights[s] for s in self.active_strata}
+        counts = {s: int(math.floor(exact[s])) for s in self.active_strata}
+        rem = total_slots - sum(counts.values())
+        if rem > 0:
+            by_frac = sorted(self.active_strata, key=lambda s: (-(exact[s] - counts[s]), s))
+            for s in by_frac[:rem]:
+                counts[s] += 1
+        if total_slots >= len(self.active_strata):
+            for s in self.active_strata:
+                if counts[s] == 0 and self.effective_weights[s] > 0.0:
+                    donor = max(self.active_strata, key=lambda k: (counts[k], k))
+                    if counts[donor] > 1:
+                        counts[donor] -= 1
+                        counts[s] += 1
+        return counts
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __len__(self) -> int:
+        return self.num_samples
+
+    def __iter__(self) -> Iterator[int]:
+        rank_indices: list[int] = []
+        for s_pos, stratum in enumerate(self.active_strata):
+            per_rank_need = self.rank_stratum_counts[stratum]
+            if per_rank_need <= 0:
+                continue
+            pool = self.stratum_to_indices[stratum]
+            u = len(pool)
+            need_global = per_rank_need * self.num_replicas
+            global_rng = random.Random(
+                (self.seed * 1000003) ^ (self.epoch * 9176) ^ ((s_pos + 1) * 2654435761)
+            )
+            full_passes, rem = divmod(need_global, u)
+            seq: list[int] = []
+            for _ in range(full_passes):
+                pass_copy = list(pool)
+                global_rng.shuffle(pass_copy)
+                seq.extend(pass_copy)
+            if rem > 0:
+                rem_copy = list(pool)
+                global_rng.shuffle(rem_copy)
+                seq.extend(rem_copy[:rem])
+            rank_indices.extend(seq[self.rank : need_global : self.num_replicas])
+
+        mix_rng = random.Random((self.seed * 1000003) ^ (self.epoch * 192837) ^ (self.rank * 65537))
+        mix_rng.shuffle(rank_indices)
+        return iter(rank_indices)
+
+
+def _select_stratified_amt_val_items(
+    val_items: Sequence[dict[str, Any]],
+    max_items: int,
+) -> list[dict[str, Any]]:
+    """Deterministically select up to `max_items` unmodified AMT validation items spanning all present strata."""
+    if max_items <= 0 or len(val_items) <= max_items:
+        return list(val_items)
+    by_stratum: dict[str, list[dict[str, Any]]] = {}
+    for rec in val_items:
+        by_stratum.setdefault(classify_amt_stratum(rec), []).append(rec)
+    ordered = sorted(by_stratum.keys())
+
+    quotas = {s: 0 for s in ordered}
+    remaining = int(max_items)
+    active = list(ordered)
+    while remaining > 0 and active:
+        share = max(1, remaining // len(active))
+        next_active: list[str] = []
+        progressed = False
+        for s in active:
+            avail = len(by_stratum[s]) - quotas[s]
+            if avail <= 0:
+                continue
+            take = min(avail, share, remaining)
+            quotas[s] += take
+            remaining -= take
+            progressed = True
+            if len(by_stratum[s]) - quotas[s] > 0:
+                next_active.append(s)
+            if remaining == 0:
+                break
+        if not progressed:
+            break
+        active = next_active
+
+    selected: list[dict[str, Any]] = []
+    for s in ordered:
+        bucket = by_stratum[s]
+        k = quotas[s]
+        if k >= len(bucket):
+            selected.extend(bucket)
+        elif k > 0:
+            indices = [int(i * len(bucket) // k) for i in range(k)]
+            selected.extend(bucket[i] for i in indices)
+    return selected
 
 
 def infer_muscriptor_chunked(
