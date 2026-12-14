@@ -486,25 +486,41 @@ def parse_midi_track_annotations(midi_source: Union[Path, bytes]) -> tuple[dict[
 
     # Exact beat & downbeat extraction from MIDI time_signature + tempo timeline
     time_sigs.sort(key=lambda x: x[0])
-    if not time_sigs or time_sigs[0][0] > 0:
-        time_sigs.insert(0, (0, 4, 4))
+    by_tick_sigs: list[tuple[int, int, int]] = [(0, 4, 4)]
+    for ev_tick, ev_num, ev_den in time_sigs:
+        clean_num = max(1, int(ev_num))
+        clean_den = max(1, int(ev_den))
+        if ev_tick == by_tick_sigs[-1][0]:
+            by_tick_sigs[-1] = (ev_tick, clean_num, clean_den)
+        else:
+            by_tick_sigs.append((ev_tick, clean_num, clean_den))
+    dedup_sigs: list[tuple[int, int, int]] = []
+    for ev_tick, ev_num, ev_den in by_tick_sigs:
+        if dedup_sigs and dedup_sigs[-1][1] == ev_num and dedup_sigs[-1][2] == ev_den:
+            continue
+        dedup_sigs.append((ev_tick, ev_num, ev_den))
+
     beats: list[float] = []
     downbeats: list[float] = []
-    for idx, (seg_start, num, den) in enumerate(time_sigs):
-        seg_end = time_sigs[idx + 1][0] if idx + 1 < len(time_sigs) else max_tick
-        beat_ticks = max(1, int(round(tpb * (4.0 / float(max(1, den))))))
+    last_seg_idx = len(dedup_sigs) - 1
+    for idx, (seg_start, num, den) in enumerate(dedup_sigs):
+        is_last = idx == last_seg_idx
+        seg_end = max_tick if is_last else dedup_sigs[idx + 1][0]
+        beat_ticks = max(1, int(round(tpb * (4.0 / float(den)))))
         beat_idx = 0
         cur_tick = seg_start
-        while cur_tick <= seg_end:
+        while cur_tick < seg_end:
             t_sec = round(_tick_to_sec(cur_tick, tempo_segs, tpb), 5)
-            beats.append(t_sec)
-            if beat_idx % max(1, num) == 0:
-                downbeats.append(t_sec)
+            if not beats or t_sec > beats[-1] + 1e-5:
+                beats.append(t_sec)
+                if beat_idx % num == 0:
+                    downbeats.append(t_sec)
             cur_tick += beat_ticks
             beat_idx += 1
 
     notes.sort(key=lambda n: (n["start_sec"], n["pitch"]))
     drum_onsets.sort(key=lambda d: (d["time_sec"], d["midi_note"]))
+    max_time_sig_num = max((int(num) for _t, num, _d in dedup_sigs), default=4)
     parsed = {
         "notes": notes,
         "drum_onsets": drum_onsets,
@@ -512,6 +528,7 @@ def parse_midi_track_annotations(midi_source: Union[Path, bytes]) -> tuple[dict[
         "downbeats": downbeats,
         "key_index": key_index,
         "duration_sec": round(_tick_to_sec(max_tick, tempo_segs, tpb), 4),
+        "max_time_sig_num": max_time_sig_num,
     }
     return parsed, track_records
 
