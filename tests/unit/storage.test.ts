@@ -423,7 +423,7 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
     }
   });
 
-  it('caps open-ended Range: bytes=0- to 2 MiB from local RAM and reuses cached ETag with 0 Valkey calls', async () => {
+  it('caps open-ended Range: bytes=0- to 8 MiB from local RAM and reuses cached ETag with 0 Valkey calls', async () => {
     vi.stubEnv('VITEST', '');
     vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
     const wipsMget = vi.fn(async () => [null, null]);
@@ -460,7 +460,7 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
       let finishUpload!: (val: Response) => void;
       fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finishUpload = resolve; }));
 
-      const totalBytes = 5 * 1024 * 1024;
+      const totalBytes = 11 * 1024 * 1024;
       const payload = Buffer.alloc(totalBytes, 0x2a);
       const identity = 'a'.repeat(64);
       const url = await r2.stageToR2('songs', `generated/${identity}/1.wav`, payload, 'audio/wav', {
@@ -476,20 +476,20 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
         headers: { range: 'bytes=0-' },
       });
       expect(firstChunk.statusCode).toBe(206);
-      expect(firstChunk.headers['content-range']).toBe(`bytes 0-2097151/${totalBytes}`);
-      expect(firstChunk.headers['content-length']).toBe('2097152');
+      expect(firstChunk.headers['content-range']).toBe(`bytes 0-8388607/${totalBytes}`);
+      expect(firstChunk.headers['content-length']).toBe('8388608');
       expect(firstChunk.headers['accept-ranges']).toBe('bytes');
-      expect(firstChunk.rawPayload.byteLength).toBe(2 * 1024 * 1024);
+      expect(firstChunk.rawPayload.byteLength).toBe(8 * 1024 * 1024);
       const etag = String(firstChunk.headers.etag || '');
       expect(etag.startsWith('"') && etag.endsWith('"')).toBe(true);
 
       const secondChunk = await server.inject({
         method: 'GET',
         url: `/audio/${identity}/1.wav`,
-        headers: { range: 'bytes=2097152-' },
+        headers: { range: 'bytes=8388608-' },
       });
       expect(secondChunk.statusCode).toBe(206);
-      expect(secondChunk.headers['content-range']).toBe(`bytes 2097152-4194303/${totalBytes}`);
+      expect(secondChunk.headers['content-range']).toBe(`bytes 8388608-${totalBytes - 1}/${totalBytes}`);
       expect(secondChunk.headers.etag).toBe(etag);
 
       const notModified = await server.inject({
@@ -542,13 +542,13 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
       kv.set(`r2:inflight:${destination}`, '/v1/audio?path=peer-track.wav');
       kv.set(`r2:uploading:${destination}`, '1');
 
-      const chunk = Buffer.from('RIFF-streamed-2mib-head');
+      const chunk = Buffer.from('RIFF-streamed-8mib-head');
       fetchMock.mockResolvedValueOnce(
         new Response(chunk, {
           status: 206,
           headers: {
             'content-type': 'audio/wav',
-            'content-range': 'bytes 0-2097151/32660000',
+            'content-range': 'bytes 0-8388607/32660000',
             'content-length': String(chunk.byteLength),
             'accept-ranges': 'bytes',
           },
@@ -573,11 +573,11 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
       });
       expect(proxied.statusCode).toBe(206);
       expect(redirectCalls).toBe(0);
-      expect(proxied.headers['content-range']).toBe('bytes 0-2097151/32660000');
+      expect(proxied.headers['content-range']).toBe('bytes 0-8388607/32660000');
       expect(proxied.headers['content-type']).toBe('audio/wav');
       expect(proxied.headers['accept-ranges']).toBe('bytes');
       expect(proxied.headers['cache-control']).toBe('no-store');
-      expect(proxied.rawPayload.toString()).toBe('RIFF-streamed-2mib-head');
+      expect(proxied.rawPayload.toString()).toBe('RIFF-streamed-8mib-head');
 
       expect(wipsMget).toHaveBeenCalledTimes(1);
       expect(wipsMget).toHaveBeenCalledWith(`r2:inflight:${destination}`, `r2:uploading:${destination}`);
@@ -590,13 +590,14 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
           method: 'GET',
           headers: {
             Authorization: 'Bearer test-worker-key',
-            Range: 'bytes=0-2097151',
+            Range: 'bytes=0-8388607',
           },
           redirect: 'manual',
         }),
       );
 
-      // Cloud Run 404 (evicted after R2 upload finished) falls through cleanly to 302 redirect
+      // Cloud Run 404 (evicted after R2 upload finished and uploading marker cleared) falls through cleanly to 302 redirect
+      kv.delete(`r2:uploading:${destination}`);
       fetchMock.mockResolvedValueOnce(new Response('not found', { status: 404 }));
       const evicted = await server.inject({
         method: 'GET',
