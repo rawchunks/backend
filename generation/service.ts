@@ -403,212 +403,277 @@ export class Service {
   }
 
   async initiateGeneration(params: Generate) {
-    if (params.modelVariant && !['turbo', 'sft'].includes(params.modelVariant)) {
-      throw failure(`Invalid modelVariant '${params.modelVariant}'`);
-    }
     const prep = generationPrepCache.get(params);
     generationPrepCache.delete(params);
-    const parsed = generateSchema.parse(params);
-    const variant = parsed.modelVariant;
-    const variations = DEFAULT_VARIATIONS;
-    let model = variant === 'sft' ? 'acestep-v15-xl-sft' : 'acestep-v15-xl-turbo';
-    let steps = variant === 'sft' ? 50 : 8;
-    let guidanceScale = variant === 'turbo' ? 1.0 : 7.0;
-    const promptText = params.prompt?.trim() || '';
-    const partitioned = partitionSongTags(params);
-    const conditioningPrompt = buildConditioningPrompt(promptText, partitioned.allConditioningTags);
-    const lyrics = params.instrumental ? '[Instrumental]' : params.lyrics?.trim() ? params.lyrics : '';
-    const sampleMode = !params.instrumental && !lyrics;
-    const thinking = params.thinking ?? true;
-    const useCotMetas = params.bpm === undefined || !params.keyScale || params.audioDuration === undefined;
-    let voiceProvenance: Record<string, unknown> | undefined;
-    let voiceSwap: VoiceSwapSpec | undefined;
-    let instantRefUrl: string | undefined;
-    let instantCoverStrength: number | undefined;
-    if (params.voiceId) {
-      if (!params.voiceMode) throw failure('Choose instant or trained voice mode');
-      const strength = params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7);
-      const resolved =
-        prep?.resolvedVoice ??
-        (await resolveVoice(params.voiceId, model, params.voiceMode, strength, params.creatorAddress));
-      voiceProvenance = resolved.provenance;
-      if (params.voiceMode === 'trained') {
-        if (!resolved.artifactUrl || !resolved.artifactDigest) {
-          throw failure('Trained voice profile is not ready', 409);
-        }
-        voiceSwap = {
-          kind: 'trained',
-          modelUrl: resolved.artifactUrl,
-          modelDigest: resolved.artifactDigest,
-          ...(resolved.indexUrl ? { indexUrl: resolved.indexUrl } : {}),
-          ...(resolved.indexDigest ? { indexDigest: resolved.indexDigest } : {}),
-          ...(resolved.medianF0Hz !== undefined ? { targetF0Hz: resolved.medianF0Hz } : {}),
-          ...(resolved.targetF0IqrSt !== undefined ? { targetF0IqrSt: resolved.targetF0IqrSt } : {}),
-          pitch: params.voicePitch ?? 'auto',
-          resemblance: params.voiceCoverStrength ?? 0.7,
-          blend: 1.0,
-          keepHarmonies: params.voiceHarmony ?? true,
-          space: 'off',
-          watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
-        };
-      } else {
-        const [cleanUrl, oneshotReady] = await Promise.all([
-          resolved.cleanSampleUrl
-            ? Promise.resolve(resolved.cleanSampleUrl)
-            : ensureCleanInstantSample(resolved.canonicalId),
-          prep?.oneshotReady !== undefined
-            ? Promise.resolve(prep.oneshotReady)
-            : typeof client.isVoiceOneshotReady === 'function'
-              ? client.isVoiceOneshotReady()
-              : Promise.resolve(false),
-        ]);
-        if (oneshotReady) {
-          // Phase 2B zero-shot instant swap: preserve chosen model (incl. 8-step xl-turbo) & omit refer_audio.
+    if (prep?.intakeCleanup) clearTimeout(prep.intakeCleanup);
+    const abortPrepIntake = () => {
+      prep?.intakeController?.abort();
+    };
+
+    try {
+      if (params.modelVariant && !['turbo', 'sft'].includes(params.modelVariant)) {
+        throw failure(`Invalid modelVariant '${params.modelVariant}'`);
+      }
+      const parsed = generateSchema.parse(params);
+      const variant = parsed.modelVariant;
+      const variations = DEFAULT_VARIATIONS;
+      let model = variant === 'sft' ? 'acestep-v15-xl-sft' : 'acestep-v15-xl-turbo';
+      let steps = variant === 'sft' ? 50 : 8;
+      let guidanceScale = variant === 'turbo' ? 1.0 : 7.0;
+      const promptText = params.prompt?.trim() || '';
+      const partitioned = partitionSongTags(params);
+      const thinking = params.thinking ?? true;
+      let voiceProvenance: Record<string, unknown> | undefined;
+      let voiceSwap: VoiceSwapSpec | undefined;
+      let instantRefUrl: string | undefined;
+      let instantCoverStrength: number | undefined;
+      if (!params.instrumental && params.voiceId) {
+        if (!params.voiceMode) throw failure('Choose instant or trained voice mode');
+        const strength = params.voiceCoverStrength ?? (params.voiceMode === 'instant' ? 0.3 : 0.7);
+        const resolved =
+          prep?.resolvedVoice ??
+          (await resolveVoice(params.voiceId, model, params.voiceMode, strength, params.creatorAddress));
+        voiceProvenance = resolved.provenance;
+        if (params.voiceMode === 'trained') {
+          if (!resolved.artifactUrl || !resolved.artifactDigest) {
+            throw failure('Trained voice profile is not ready', 409);
+          }
           voiceSwap = {
-            kind: 'instant',
-            refAudioUrl: cleanUrl,
+            kind: 'trained',
+            modelUrl: resolved.artifactUrl,
+            modelDigest: resolved.artifactDigest,
+            ...(resolved.indexUrl ? { indexUrl: resolved.indexUrl } : {}),
+            ...(resolved.indexDigest ? { indexDigest: resolved.indexDigest } : {}),
             ...(resolved.medianF0Hz !== undefined ? { targetF0Hz: resolved.medianF0Hz } : {}),
             ...(resolved.targetF0IqrSt !== undefined ? { targetF0IqrSt: resolved.targetF0IqrSt } : {}),
             pitch: params.voicePitch ?? 'auto',
-            resemblance: params.voiceCoverStrength ?? 0.3,
+            resemblance: params.voiceCoverStrength ?? 0.7,
             blend: 1.0,
             keepHarmonies: params.voiceHarmony ?? true,
             space: 'off',
             watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
           };
         } else {
-          // Phase 2A instant voice: never send reference_audio_path to xl-turbo; route cleanly to xl-sft.
-          instantRefUrl = cleanUrl;
-          instantCoverStrength = params.voiceCoverStrength ?? 0.3;
-          model = 'acestep-v15-xl-sft';
-          steps = variant === 'sft' ? 50 : 14;
-          guidanceScale = 7.0;
+          const [cleanUrl, oneshotReady] = await Promise.all([
+            resolved.cleanSampleUrl
+              ? Promise.resolve(resolved.cleanSampleUrl)
+              : ensureCleanInstantSample(resolved.canonicalId),
+            prep?.oneshotReady !== undefined
+              ? Promise.resolve(prep.oneshotReady)
+              : typeof client.isVoiceOneshotReady === 'function'
+                ? client.isVoiceOneshotReady()
+                : Promise.resolve(false),
+          ]);
+          if (oneshotReady) {
+            // Phase 2B zero-shot instant swap: preserve chosen model (incl. 8-step xl-turbo) & omit refer_audio.
+            voiceSwap = {
+              kind: 'instant',
+              refAudioUrl: cleanUrl,
+              ...(resolved.medianF0Hz !== undefined ? { targetF0Hz: resolved.medianF0Hz } : {}),
+              ...(resolved.targetF0IqrSt !== undefined ? { targetF0IqrSt: resolved.targetF0IqrSt } : {}),
+              pitch: params.voicePitch ?? 'auto',
+              resemblance: params.voiceCoverStrength ?? 0.3,
+              blend: 1.0,
+              keepHarmonies: params.voiceHarmony ?? true,
+              space: 'off',
+              watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
+            };
+          } else {
+            // Phase 2A instant voice: never send reference_audio_path to xl-turbo; route cleanly to xl-sft.
+            instantRefUrl = cleanUrl;
+            instantCoverStrength = params.voiceCoverStrength ?? 0.3;
+            model = 'acestep-v15-xl-sft';
+            steps = variant === 'sft' ? 50 : 14;
+            guidanceScale = 7.0;
+          }
         }
       }
-    }
-    const payload: Release = {
-      model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics,
-      instrumental: !!params.instrumental, sample_mode: sampleMode, sample_query: sampleMode ? conditioningPrompt : undefined,
-      vocal_language: params.vocalLanguage, bpm: params.bpm, key_scale: params.keyScale, seed: params.seed,
-      thinking, use_format: false, use_cot_metas: useCotMetas, use_cot_caption: false, use_cot_language: false,
-      use_adg: params.useAdg ?? false, lm_cfg_scale: params.lmCfgScale ?? 2.0, lm_temperature: params.lmTemperature ?? 0.85, lm_top_p: 0.9,
-      use_random_seed: params.seed === undefined,
-      batch_size: variations, inference_steps: steps, guidance_scale: guidanceScale, shift: refinementShift(model), audio_format: 'wav',
-      ...(params.audioDuration === undefined ? {} : { audio_duration: params.audioDuration }),
-      ...(params.timeSignature === undefined ? {} : { time_signature: params.timeSignature }),
-      ...(instantRefUrl ? { reference_audio_path: instantRefUrl, audio_cover_strength: instantCoverStrength } : {}),
-      ...(voiceSwap ? { skip_watermark: true } : {}),
-    };
 
-    const taskId = `gen-${randomUUID()}`;
-    const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
-    const albumId = params.albumId?.trim() || undefined;
-    if (albumId && !prep?.albumVerified) {
-      const album = await getAlbumById(albumId);
-      if (!album) throw failure('Album not found', 404);
-      const normalizedCreator = parseAddress(params.creatorAddress).value;
-      await checkUserOrPair(normalizedCreator, album.creator);
-    }
-    let baseTitle = params.title?.trim();
-    if (!baseTitle) {
-      const untitledCount =
-        prep?.untitledCount !== undefined ? prep.untitledCount : await countUntitledSongsByCreator(creator);
-      baseTitle = `Untitled #${untitledCount + 1}`;
-    }
-    const slots: Slot[] = Array.from({ length: variations }, (_, i) => ({
-      id: `sng-${randomUUID()}`,
-      variation: i + 1,
-      title: `${baseTitle} (#${i + 1})`,
-    }));
-    const watermarkCode =
-      typeof voiceProvenance?.watermark_code === 'number' && Number.isInteger(voiceProvenance.watermark_code)
-        ? voiceProvenance.watermark_code
-        : deriveWatermarkCode(slots[0].id);
-    payload.watermark_code = watermarkCode;
-    if (voiceSwap) {
-      voiceSwap.watermarkCode = watermarkCode;
-    }
+      const taskId = `gen-${randomUUID()}`;
+      const creator = params.creatorAddress.startsWith('0x') ? params.creatorAddress.toLowerCase() : params.creatorAddress;
+      const albumId = params.albumId?.trim() || undefined;
+      if (albumId && !prep?.albumVerified) {
+        const album = await getAlbumById(albumId);
+        if (!album) throw failure('Album not found', 404);
+        const normalizedCreator = parseAddress(params.creatorAddress).value;
+        await checkUserOrPair(normalizedCreator, album.creator);
+      }
+      let baseTitle = params.title?.trim();
+      if (!baseTitle) {
+        const untitledCount =
+          prep?.untitledCount !== undefined ? prep.untitledCount : await countUntitledSongsByCreator(creator);
+        baseTitle = `Untitled #${untitledCount + 1}`;
+      }
+      const slots: Slot[] = Array.from({ length: variations }, (_, i) => ({
+        id: `sng-${randomUUID()}`,
+        variation: i + 1,
+        title: `${baseTitle} (#${i + 1})`,
+      }));
+      const watermarkCode =
+        typeof voiceProvenance?.watermark_code === 'number' && Number.isInteger(voiceProvenance.watermark_code)
+          ? voiceProvenance.watermark_code
+          : deriveWatermarkCode(slots[0].id);
+      if (voiceSwap) {
+        voiceSwap.watermarkCode = watermarkCode;
+      }
 
-    const ctx: Context = {
-      kind: 'generate',
-      songId: slots[0].id,
-      songs: slots,
-      baseTitle,
-      prompt: promptText,
-      lyrics,
-      model,
-      creator,
-      submitted: params,
-      voice: voiceProvenance,
-      ...(voiceSwap ? { voiceSwap } : {}),
-      watermarkCode,
-      dispatch: payload,
-    };
+      const createSongsFlow = async () => {
+        const created = await Promise.all(
+          slots.map((slot) =>
+            createSong({
+              id: slot.id,
+              title: slot.title,
+              version: 1,
+              source: null,
+              origin: 'generated',
+              creator,
+              url: '',
+              licenses: params.licenses ?? 0,
+              stream_price: params.stream_price ?? 0.02,
+              license_price: params.license_price ?? 25,
+              duration: params.audioDuration,
+              tags: partitioned.genres,
+              genres: partitioned.genres,
+              production: partitioned.production,
+              mood: partitioned.mood,
+              vocal: partitioned.vocal,
+              image: params.image || '',
+            }),
+          ),
+        );
+        if (albumId) {
+          for (const slot of slots) {
+            await addSongToAlbum(albumId, slot.id);
+          }
+        }
+        return created;
+      };
 
-    const createSongsFlow = async () => {
-      const created = await Promise.all(
-        slots.map((slot) =>
-          createSong({
-            id: slot.id,
-            title: slot.title,
-            version: 1,
-            source: null,
-            origin: 'generated',
-            creator,
-            url: '',
-            licenses: params.licenses ?? 0,
-            stream_price: params.stream_price ?? 0.02,
-            license_price: params.license_price ?? 25,
-            duration: params.audioDuration,
-            tags: partitioned.genres,
-            genres: partitioned.genres,
-            production: partitioned.production,
-            mood: partitioned.mood,
-            vocal: partitioned.vocal,
-            image: params.image || '',
-          }),
-        ),
-      );
-      if (albumId) {
-        for (const slot of slots) {
-          await addSongToAlbum(albumId, slot.id);
+      const needsIntake = shouldClassifyPrompt(params);
+      let intake: Intake | undefined;
+      let songsCreated = false;
+      if (needsIntake) {
+        const intakePromise = prep?.intakePromise ?? classifyPromptIntake(promptText);
+        const [songsRes, intakeRes] = await Promise.allSettled([createSongsFlow(), intakePromise]);
+        if (intakeRes.status === 'rejected') {
+          if (songsRes.status === 'fulfilled') {
+            await Promise.allSettled(slots.map((slot) => deleteSong(slot.id)));
+          }
+          throw intakeRes.reason;
+        }
+        if (songsRes.status === 'rejected') {
+          abortPrepIntake();
+          throw songsRes.reason;
+        }
+        intake = intakeRes.value;
+        songsCreated = true;
+      }
+
+      let resolvedPrompt = promptText;
+      let lyrics = params.instrumental ? '[Instrumental]' : params.lyrics?.trim() ? params.lyrics : '';
+      let sampleMode = !params.instrumental && !lyrics;
+      let intakeVocalLanguage: string | undefined;
+      if (intake) {
+        intakeVocalLanguage = intake.vocalLanguage;
+        if (intake.kind === 'lyrics_only') {
+          resolvedPrompt = '';
+          lyrics = intake.lyrics;
+          sampleMode = false;
+        } else if (intake.kind === 'mixed') {
+          resolvedPrompt = intake.caption;
+          lyrics = intake.lyrics;
+          sampleMode = false;
+        } else {
+          resolvedPrompt = intake.caption;
+          lyrics = '';
+          sampleMode = true;
         }
       }
-      return created;
-    };
 
-    await Promise.all([
-      createSongsFlow(),
-      setTaskContext(taskId, ctx),
-    ]);
+      const conditioningPrompt = buildConditioningPrompt(resolvedPrompt, partitioned.allConditioningTags);
+      const resolvedVocalLanguage = params.vocalLanguage?.trim() || intakeVocalLanguage || undefined;
+      const needsCaption = !sampleMode && !conditioningPrompt;
+      const useCotLanguage = !sampleMode && !params.instrumental && !resolvedVocalLanguage;
+      const useCotMetas =
+        !sampleMode &&
+        (params.bpm === undefined ||
+          !params.keyScale ||
+          params.timeSignature === undefined ||
+          params.audioDuration === undefined ||
+          needsCaption ||
+          useCotLanguage);
 
-    const response = await client.releaseTask(payload, { idempotencyKey: taskId });
-    if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
-    if (response.task_id === taskId) {
-      ctx.dispatched = true;
-      void setTaskContext(taskId, ctx).catch((err) => {
-        console.warn(`[Generation] Failed to persist dispatched context for ${taskId}:`, err instanceof Error ? err.message : err);
-      });
-    } else {
-      await withJobLock(`task:${response.task_id}`, async (assertLease) => {
-        const existing = await getTaskContext<Context>(response.task_id);
-        if (existing && response.task_id !== taskId) throw failure('Worker returned an already bound task identifier', 502);
+      const payload: Release = {
+        model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics,
+        instrumental: !!params.instrumental, sample_mode: sampleMode, sample_query: sampleMode ? conditioningPrompt : undefined,
+        vocal_language: resolvedVocalLanguage || 'unknown', bpm: params.bpm, key_scale: params.keyScale, seed: params.seed,
+        thinking, use_format: false, use_cot_metas: useCotMetas, use_cot_caption: needsCaption, use_cot_language: useCotLanguage,
+        use_adg: params.useAdg ?? false, lm_cfg_scale: params.lmCfgScale ?? 2.0, lm_temperature: params.lmTemperature ?? 0.85, lm_top_p: 0.9,
+        use_random_seed: params.seed === undefined,
+        batch_size: variations, inference_steps: steps, guidance_scale: guidanceScale, shift: refinementShift(model), audio_format: 'wav',
+        watermark_code: watermarkCode,
+        ...(params.audioDuration === undefined ? {} : { audio_duration: params.audioDuration }),
+        ...(params.timeSignature === undefined ? {} : { time_signature: params.timeSignature }),
+        ...(instantRefUrl ? { reference_audio_path: instantRefUrl, audio_cover_strength: instantCoverStrength } : {}),
+        ...(voiceSwap ? { skip_watermark: true } : {}),
+      };
+
+      const ctx: Context = {
+        kind: 'generate',
+        songId: slots[0].id,
+        songs: slots,
+        baseTitle,
+        prompt: conditioningPrompt,
+        lyrics,
+        model,
+        creator,
+        submitted: params,
+        voice: voiceProvenance,
+        ...(voiceSwap ? { voiceSwap } : {}),
+        watermarkCode,
+        dispatch: payload,
+      };
+
+      if (songsCreated) {
+        await setTaskContext(taskId, ctx);
+      } else {
+        await Promise.all([
+          createSongsFlow(),
+          setTaskContext(taskId, ctx),
+        ]);
+      }
+
+      const response = await client.releaseTask(payload, { idempotencyKey: taskId });
+      if (typeof response.task_id !== 'string' || !response.task_id.trim() || !['pending', 'processing', 'ready'].includes(response.status)) throw failure('Invalid worker task release response', 502);
+      if (response.task_id === taskId) {
         ctx.dispatched = true;
-        await assertLease.save(response.task_id, ctx);
-      });
-      await setTaskContext(taskId, { ...ctx, workerTaskId: response.task_id }, { terminal: true });
+        void setTaskContext(taskId, ctx).catch((err) => {
+          console.warn(`[Generation] Failed to persist dispatched context for ${taskId}:`, err instanceof Error ? err.message : err);
+        });
+      } else {
+        await withJobLock(`task:${response.task_id}`, async (assertLease) => {
+          const existing = await getTaskContext<Context>(response.task_id);
+          if (existing && response.task_id !== taskId) throw failure('Worker returned an already bound task identifier', 502);
+          ctx.dispatched = true;
+          await assertLease.save(response.task_id, ctx);
+        });
+        await setTaskContext(taskId, { ...ctx, workerTaskId: response.task_id }, { terminal: true });
+      }
+      return {
+        songId: slots[0].id,
+        ...(slots[1] ? { songBId: slots[1].id } : {}),
+        songs: slots,
+        title: baseTitle,
+        taskId: response.task_id,
+        status: response.status,
+        model,
+        steps,
+        lyrics: lyrics || undefined,
+      };
+    } catch (err) {
+      abortPrepIntake();
+      throw err;
     }
-    return {
-      songId: slots[0].id,
-      ...(slots[1] ? { songBId: slots[1].id } : {}),
-      songs: slots,
-      title: baseTitle,
-      taskId: response.task_id,
-      status: response.status,
-      model,
-      steps,
-      lyrics: lyrics || undefined,
-    };
   }
 
   async checkStatusAndFinalize(
