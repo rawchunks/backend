@@ -1125,6 +1125,90 @@ class DistillResumeHandoff(Exception):
         self.step = int(step)
 
 
+_EVAL_GATE_KEYS: tuple[str, ...] = ("onset_f1", "onset_offset_f1", "onset_vel_f1")
+
+
+def _muscriptor_checkpoint_score(val_m: Mapping[str, float]) -> float:
+    """Score validation metrics by `onset_f1 + 0.5*onset_offset_f1 + 0.5*onset_vel_f1` with a `+10.0` all-gates-pass tier."""
+    onset = float(val_m.get("onset_f1", 0.0))
+    offset = float(val_m.get("onset_offset_f1", 0.0))
+    vel = float(val_m.get("onset_vel_f1", 0.0))
+    passes_all = True
+    for key in _EVAL_GATE_KEYS:
+        if key not in val_m:
+            passes_all = False
+            break
+        op, thr = MUSCRIPTOR_QUALITY_GATES[key]
+        val = float(val_m[key])
+        if not math.isfinite(val) or (op == "ge" and val < thr) or (op == "le" and val > thr):
+            passes_all = False
+            break
+    return (10.0 if passes_all else 0.0) + onset + 0.5 * offset + 0.5 * vel
+
+
+def compute_muscriptor_distill_loss(
+    s_on: torch.Tensor,
+    s_fr: torch.Tensor,
+    s_off: torch.Tensor,
+    s_vel: torch.Tensor,
+    t_on: torch.Tensor,
+    t_fr: torch.Tensor,
+    t_off: torch.Tensor,
+    t_vel: torch.Tensor,
+    on_tgt: torch.Tensor,
+    fr_tgt: torch.Tensor,
+    off_tgt: torch.Tensor,
+    vel_tgt: torch.Tensor,
+    *,
+    logit_mse_weight: float = 0.10,
+    logit_clamp: float = 12.0,
+) -> torch.Tensor:
+    """Calibrated teacher soft-BCE + clamped FP32 logit-MSE + onset-masked velocity KD combined with GT loss."""
+    s_on_f = s_on.float()
+    s_fr_f = s_fr.float()
+    s_off_f = s_off.float()
+    s_vel_f = s_vel.float()
+
+    t_on_f = t_on.detach().float()
+    t_fr_f = t_fr.detach().float()
+    t_off_f = t_off.detach().float()
+    t_vel_f = t_vel.detach().float()
+
+    t_on_p = torch.sigmoid(t_on_f)
+    t_fr_p = torch.sigmoid(t_fr_f)
+    t_off_p = torch.sigmoid(t_off_f)
+
+    clamp_val = float(logit_clamp)
+    s_on_c = s_on_f.clamp(-clamp_val, clamp_val)
+    s_fr_c = s_fr_f.clamp(-clamp_val, clamp_val)
+    s_off_c = s_off_f.clamp(-clamp_val, clamp_val)
+    t_on_c = t_on_f.clamp(-clamp_val, clamp_val)
+    t_fr_c = t_fr_f.clamp(-clamp_val, clamp_val)
+    t_off_c = t_off_f.clamp(-clamp_val, clamp_val)
+
+    w_mse = max(0.0, float(logit_mse_weight))
+    l_logit_mse = (
+        2.0 * F.mse_loss(s_on_c, t_on_c)
+        + 1.0 * F.mse_loss(s_fr_c, t_fr_c)
+        + 0.8 * F.mse_loss(s_off_c, t_off_c)
+    )
+
+    vel_mask = ((on_tgt.float() > 0.3) | (t_on_p >= 0.20)).float()
+    l_vel_kd = (
+        F.smooth_l1_loss(s_vel_f, t_vel_f, reduction="none") * vel_mask
+    ).sum() / vel_mask.sum().clamp_min(1.0)
+
+    loss_kd = (
+        2.0 * F.binary_cross_entropy_with_logits(s_on_f, t_on_p)
+        + 1.0 * F.binary_cross_entropy_with_logits(s_fr_f, t_fr_p)
+        + 0.8 * F.binary_cross_entropy_with_logits(s_off_f, t_off_p)
+        + w_mse * l_logit_mse
+        + 1.5 * l_vel_kd
+    )
+    loss_gt = compute_muscriptor_loss(s_on, s_fr, s_off, s_vel, on_tgt, fr_tgt, off_tgt, vel_tgt)
+    return 0.5 * loss_kd + 0.5 * loss_gt
+
+
 def export_muscriptor_webgpu_onnx(
     teacher: MuScriptor,
     out_dir: Path,
@@ -1135,14 +1219,27 @@ def export_muscriptor_webgpu_onnx(
     student_dim: int = 192,
     student_depth: int = 4,
     student_heads: int = 6,
+    student_ema_decay: float = 0.995,
+    distill_lr: float = 6e-4,
+    distill_warmup_steps: int = 500,
+    logit_mse_weight: float = 0.10,
+    grad_clip: float = 1.0,
     bucket: Any = None,
     gcs_prefix: str = "cleanroom/muscriptor",
     budget: Optional[SliceBudget] = None,
     save_every: int = 1000,
-) -> tuple[Path, Optional[Path]]:
-    """Distill compact Lane-2 WebGPU `MuScriptor` student (~8M) with checkpoint resume & Spot watchdog, then export FP32 + INT8 ONNX."""
-    out_dir.mkdir(parents=True, exist_ok=True)
-    student = MuScriptor(
+    rank: int = 0,
+    world_size: int = 1,
+    local_rank: int = 0,
+) -> tuple[Optional[Path], Optional[Path]]:
+    """Distill compact Lane-2 WebGPU `MuScriptor` student (~8M) with DDP + logit-MSE KD + EMA, then export FP32 + INT8 ONNX."""
+    is_main = int(rank) == 0
+    ws = max(1, int(world_size))
+    if is_main:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    ddp_barrier(ws)
+
+    raw_student = MuScriptor(
         n_mels=teacher.n_mels,
         dim=student_dim,
         depth=student_depth,
@@ -1151,101 +1248,182 @@ def export_muscriptor_webgpu_onnx(
         num_instruments=teacher.num_instruments,
         grad_checkpoint=False,
     ).to(device)
+    student: nn.Module = raw_student
     student_latest_ckpt = out_dir / "student_latest_ckpt.pt"
     student_best_ckpt = out_dir / "student_best_ckpt.pt"
+    student_ema: Optional[ModelEMA] = None
+    step = 0
+    distill_epoch = 0
+    ema_loss: Optional[float] = None
 
     if distill_loader is not None and distill_steps > 0:
-        teacher_dev = teacher.to(device).eval()
-        optim = torch.optim.AdamW(student.parameters(), lr=4e-4, weight_decay=1e-4)
-        step = 0
-        best_loss = float("inf")
-        ema_loss: Optional[float] = None
+        if ws > 1:
+            student = DDP(
+                student,
+                device_ids=[int(local_rank)] if str(device).startswith("cuda") else None,
+            )
+        teacher_dev = unwrap_model(teacher).to(device).eval()
+        student_ema = ModelEMA(unwrap_model(student), decay=student_ema_decay)
+        optim = torch.optim.AdamW(student.parameters(), lr=float(distill_lr), weight_decay=1e-4)
+        warmup = min(int(distill_warmup_steps), distill_steps // 10)
+        sched = build_warmup_cosine_scheduler(optim, warmup_steps=warmup, total_steps=distill_steps, min_lr_ratio=0.05)
         save_interval = max(1, int(save_every))
+        use_amp = str(device).startswith("cuda")
 
-        s_ckpt = restore_resume_checkpoint(bucket, gcs_prefix, student_latest_ckpt)
+        s_ckpt = ddp_restore_resume_checkpoint(
+            bucket,
+            gcs_prefix,
+            student_latest_ckpt,
+            is_main=is_main,
+            world_size=ws,
+        )
         if s_ckpt is not None:
             if "student" in s_ckpt:
-                student.load_state_dict(s_ckpt["student"])
+                unwrap_model(student).load_state_dict(s_ckpt["student"])
+            if "student_ema" in s_ckpt:
+                student_ema.load_state_dict(s_ckpt["student_ema"])
+            else:
+                student_ema = ModelEMA(unwrap_model(student), decay=student_ema_decay)
             if "optim" in s_ckpt:
                 optim.load_state_dict(s_ckpt["optim"])
+            if "sched" in s_ckpt:
+                sched.load_state_dict(s_ckpt["sched"])
             step = int(s_ckpt.get("step", 0))
-            best_loss = float(s_ckpt.get("best_loss", float("inf")))
-            print(
-                f"[retrain-muscriptor] Resumed WebGPU student distillation at step {step}/{distill_steps} (best_loss={best_loss:.5f})",
-                flush=True,
-            )
+            distill_epoch = int(s_ckpt.get("epoch", 0))
+            if s_ckpt.get("ema_loss") is not None:
+                ema_loss = float(s_ckpt["ema_loss"])
+            if is_main:
+                print(
+                    f"[retrain-muscriptor] Resumed WebGPU student distillation at step {step}/{distill_steps} "
+                    f"(world_size={ws}, ema_loss={ema_loss if ema_loss is not None else float('nan'):.5f})",
+                    flush=True,
+                )
 
+        distill_sampler = getattr(distill_loader, "sampler", None)
         student.train()
         while step < distill_steps:
+            if distill_sampler is not None and hasattr(distill_sampler, "set_epoch"):
+                distill_sampler.set_epoch(distill_epoch)
+            distill_epoch += 1
             for mel_b, on_b, fr_b, off_b, vel_b, inst_b in distill_loader:
                 if step >= distill_steps:
                     break
-                if budget is not None and budget.should_stop(world_size=1, device=device):
-                    save_checkpoint_atomic(
-                        {
-                            "step": step,
-                            "best_loss": best_loss,
-                            "student": student.state_dict(),
-                            "optim": optim.state_dict(),
-                        },
-                        student_latest_ckpt,
-                    )
+                if budget is not None and budget.should_stop(world_size=ws, device=device):
+                    ddp_barrier(ws)
+                    if is_main:
+                        raw_s = unwrap_model(student)
+                        save_checkpoint_atomic(
+                            {
+                                "step": step,
+                                "epoch": distill_epoch,
+                                "ema_loss": ema_loss,
+                                "student": raw_s.state_dict(),
+                                "student_ema": student_ema.state_dict(),
+                                "optim": optim.state_dict(),
+                                "sched": sched.state_dict(),
+                            },
+                            student_latest_ckpt,
+                        )
+                    ddp_barrier(ws)
                     raise DistillResumeHandoff(step)
-                mel_b = mel_b.to(device)
-                inst_b = inst_b.to(device)
+                mel_b = mel_b.to(device, non_blocking=use_amp)
+                on_b_dev = on_b.to(device, non_blocking=use_amp)
+                fr_b_dev = fr_b.to(device, non_blocking=use_amp)
+                off_b_dev = off_b.to(device, non_blocking=use_amp)
+                vel_b_dev = vel_b.to(device, non_blocking=use_amp)
+                inst_b = inst_b.to(device, non_blocking=use_amp)
                 with torch.no_grad():
-                    t_on, t_fr, t_off, t_vel = teacher_dev(mel_b, instrument_id=inst_b)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        t_on, t_fr, t_off, t_vel = teacher_dev(mel_b, instrument_id=inst_b)
                 optim.zero_grad(set_to_none=True)
-                s_on, s_fr, s_off, s_vel = student(mel_b, instrument_id=inst_b)
-                loss_kd = (
-                    F.binary_cross_entropy_with_logits(s_on, torch.sigmoid(t_on))
-                    + F.binary_cross_entropy_with_logits(s_fr, torch.sigmoid(t_fr))
-                    + F.binary_cross_entropy_with_logits(s_off, torch.sigmoid(t_off))
-                    + F.mse_loss(s_vel, t_vel)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    s_on, s_fr, s_off, s_vel = student(mel_b, instrument_id=inst_b)
+                loss = compute_muscriptor_distill_loss(
+                    s_on,
+                    s_fr,
+                    s_off,
+                    s_vel,
+                    t_on,
+                    t_fr,
+                    t_off,
+                    t_vel,
+                    on_b_dev,
+                    fr_b_dev,
+                    off_b_dev,
+                    vel_b_dev,
+                    logit_mse_weight=logit_mse_weight,
                 )
-                loss_gt = compute_muscriptor_loss(
-                    s_on, s_fr, s_off, s_vel, on_b.to(device), fr_b.to(device), off_b.to(device), vel_b.to(device)
-                )
-                loss = 0.5 * loss_kd + 0.5 * loss_gt
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), float(grad_clip))
                 optim.step()
+                sched.step()
+                student_ema.update(student)
                 step += 1
                 cur_loss = float(loss.detach().item())
                 ema_loss = cur_loss if ema_loss is None else (0.95 * ema_loss + 0.05 * cur_loss)
 
-                if step % save_interval == 0 or step == distill_steps:
-                    if ema_loss < best_loss:
-                        best_loss = ema_loss
-                        save_checkpoint_atomic(
-                            {"step": step, "best_loss": best_loss, "student": student.state_dict()},
-                            student_best_ckpt,
-                        )
-                    save_checkpoint_atomic(
-                        {
-                            "step": step,
-                            "best_loss": best_loss,
-                            "student": student.state_dict(),
-                            "optim": optim.state_dict(),
-                        },
-                        student_latest_ckpt,
+                if is_main and (step % min(save_interval, 500) == 0 or step == distill_steps):
+                    print(
+                        f"[retrain-muscriptor] WebGPU student distill step {step}/{distill_steps} "
+                        f"loss={cur_loss:.5f} ema_loss={ema_loss:.5f} lr={sched.get_last_lr()[0]:.2e} world_size={ws}",
+                        flush=True,
                     )
 
-        if student_best_ckpt.is_file():
-            best_state = load_checkpoint_safe(student_best_ckpt)
-            if best_state is not None and "student" in best_state:
-                student.load_state_dict(best_state["student"], strict=True)
+                if step % save_interval == 0 or step == distill_steps:
+                    ddp_barrier(ws)
+                    if is_main:
+                        raw_s = unwrap_model(student)
+                        save_checkpoint_atomic(
+                            {
+                                "step": step,
+                                "epoch": distill_epoch,
+                                "ema_loss": ema_loss,
+                                "student": student_ema.export_state_dict(raw_s),
+                            },
+                            student_best_ckpt,
+                        )
+                        save_checkpoint_atomic(
+                            {
+                                "step": step,
+                                "epoch": distill_epoch,
+                                "ema_loss": ema_loss,
+                                "student": raw_s.state_dict(),
+                                "student_ema": student_ema.state_dict(),
+                                "optim": optim.state_dict(),
+                                "sched": sched.state_dict(),
+                            },
+                            student_latest_ckpt,
+                        )
+                    ddp_barrier(ws)
 
-    fp32_path = export_muscriptor_onnx(student.cpu().eval(), out_dir, filename="muscriptor-webgpu.onnx")
+    ddp_barrier(ws)
+    fp32_path: Optional[Path] = None
     int8_path: Optional[Path] = None
-    try:
-        from onnxruntime.quantization import QuantType, quantize_dynamic
+    if is_main:
+        export_student = unwrap_model(student)
+        if student_ema is not None:
+            # Always export final cosine-converged EMA weights (never revert to an early noisy train-loss batch)
+            student_ema.apply_to(export_student)
+            if not student_best_ckpt.is_file():
+                save_checkpoint_atomic(
+                    {
+                        "step": step,
+                        "epoch": distill_epoch,
+                        "ema_loss": ema_loss,
+                        "student": export_student.state_dict(),
+                    },
+                    student_best_ckpt,
+                )
+        fp32_path = export_muscriptor_onnx(export_student.cpu().eval(), out_dir, filename="muscriptor-webgpu.onnx")
+        try:
+            from onnxruntime.quantization import QuantType, quantize_dynamic
 
-        cand = out_dir / "muscriptor-webgpu-int8.onnx"
-        quantize_dynamic(str(fp32_path), str(cand), weight_type=QuantType.QUInt8)
-        int8_path = cand
-    except Exception as exc:
-        print(f"[retrain-muscriptor] WebGPU INT8 quantization skipped ({exc})", flush=True)
+            cand = out_dir / "muscriptor-webgpu-int8.onnx"
+            quantize_dynamic(str(fp32_path), str(cand), weight_type=QuantType.QUInt8)
+            int8_path = cand
+        except Exception as exc:
+            print(f"[retrain-muscriptor] WebGPU INT8 quantization skipped ({exc})", flush=True)
+    ddp_barrier(ws)
     return fp32_path, int8_path
 
 
