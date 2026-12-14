@@ -388,7 +388,7 @@ describe('Public vs private GET /api/editing/peaks caching & authorization', () 
     const owner = '0x1111111111111111111111111111111111111111';
     const makeUrl = (n: number) => `https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/cap-track-${n}/1.wav`;
     const songsById = new Map<string, any>();
-    for (let i = 1; i <= 5; i += 1) {
+    for (let i = 1; i <= 17; i += 1) {
       songsById.set(`cap-song-${i}`, {
         id: `cap-song-${i}`,
         creator: owner,
@@ -454,32 +454,306 @@ describe('Public vs private GET /api/editing/peaks caching & authorization', () 
     await app.ready();
 
     try {
-      const pendingReqs = [1, 2, 3, 4].map((i) =>
+      const pendingReqs = Array.from({ length: 16 }, (_, idx) => idx + 1).map((i) =>
         app.inject({
           method: 'GET',
           url: `/api/editing/peaks?songId=cap-song-${i}&url=${encodeURIComponent(makeUrl(i))}&bins=512`,
         }),
       );
-      // Wait for all 4 concurrent uncached reads to enter readAudio
-      for (let attempt = 0; attempt < 20 && resolvers.length < 4; attempt += 1) {
+      // Wait for all 16 concurrent uncached reads to enter readAudio
+      for (let attempt = 0; attempt < 40 && resolvers.length < 16; attempt += 1) {
         await new Promise((r) => setTimeout(r, 5));
       }
-      expect(resolvers.length).toBe(4);
+      expect(resolvers.length).toBe(16);
 
-      // 5th distinct uncached extraction MUST be rejected with 429 + Retry-After
-      const fifth = await app.inject({
+      // 17th distinct uncached extraction MUST be rejected with 429 + Retry-After
+      const seventeenth = await app.inject({
         method: 'GET',
-        url: `/api/editing/peaks?songId=cap-song-5&url=${encodeURIComponent(makeUrl(5))}&bins=512`,
+        url: `/api/editing/peaks?songId=cap-song-17&url=${encodeURIComponent(makeUrl(17))}&bins=512`,
       });
-      expect(fifth.statusCode).toBe(429);
-      expect(fifth.headers['retry-after']).toBe('2');
+      expect(seventeenth.statusCode).toBe(429);
+      expect(seventeenth.headers['retry-after']).toBe('2');
 
-      // Release all 4 and confirm they complete cleanly and free slots
+      // Release all 16 and confirm they complete cleanly and free slots
       for (const release of resolvers) release();
       const settled = await Promise.all(pendingReqs);
       expect(settled.every((r) => r.statusCode === 200)).toBe(true);
     } finally {
       await app.close();
+    }
+  });
+
+  it('resolves ?songId-only, /api/songs/:id/audio, private songId with single fetch, versions-bucket public/private masters, warm zero-DB /peaks cache, and 60s authz LRU', async () => {
+    vi.resetModules();
+    vi.stubEnv('NETWORK_MODE', 'testnet');
+    vi.stubEnv('TEST_CACHE_ENABLED', 'true');
+
+    const owner = '0x1111111111111111111111111111111111111111';
+    const publicSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/pub-song-id/1.wav';
+    const privateSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/priv-song-id/1.wav';
+    const versionsPublicUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/edits/public-master.wav';
+    const versionsPrivateUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/edits/private-master.wav';
+    const samplePeaks = { mins: [-0.45, -0.25], maxs: [0.55, 0.35], duration: 96 };
+
+    const songsById = new Map<string, any>([
+      [
+        'pub-song',
+        {
+          id: 'pub-song',
+          creator: owner,
+          url: publicSongUrl,
+          public: true,
+          testnet: 'eip155:84532',
+          chain_song_id: { testnet: '77' },
+        },
+      ],
+      [
+        'priv-song',
+        {
+          id: 'priv-song',
+          creator: owner,
+          url: privateSongUrl,
+          public: false,
+          testnet: null,
+          chain_song_id: null,
+        },
+      ],
+      [
+        'ver-pub-song',
+        {
+          id: 'ver-pub-song',
+          creator: owner,
+          url: versionsPublicUrl,
+          public: true,
+          testnet: 'eip155:84532',
+          chain_song_id: { testnet: '78' },
+        },
+      ],
+      [
+        'ver-priv-song',
+        {
+          id: 'ver-priv-song',
+          creator: owner,
+          url: versionsPrivateUrl,
+          public: false,
+          testnet: null,
+          chain_song_id: null,
+        },
+      ],
+    ]);
+
+    const valkeyKv = new Map<string, string>();
+    const valkeyCacheGet = vi.fn(async (k: string) => valkeyKv.get(k) ?? null);
+    const valkeyCacheSet = vi.fn(async (k: string, v: string) => {
+      valkeyKv.set(k, v);
+      return 'OK';
+    });
+    const valkeyCacheDel = vi.fn(async (...keys: string[]) => {
+      let n = 0;
+      for (const k of keys) {
+        if (valkeyKv.delete(k)) n += 1;
+      }
+      return n;
+    });
+
+    vi.doMock('../../broker/valkey.js', async (orig) => ({
+      ...(await orig<any>()),
+      valkeyCache: {
+        status: 'ready',
+        get: valkeyCacheGet,
+        set: valkeyCacheSet,
+        del: valkeyCacheDel,
+        mget: vi.fn(async (...keys: string[]) => keys.map((k) => valkeyKv.get(k) ?? null)),
+      },
+      publishCacheInvalidation: vi.fn(async () => undefined),
+      subscribeCacheInvalidation: vi.fn(async () => async () => undefined),
+    }));
+
+    const getSongByIdMock = vi.fn(async (id: string) => songsById.get(id) ?? null);
+    const readSongMock = vi.fn(async (req: any, songId: string, opts?: { prefetchedSong?: any }) => {
+      if (req.headers['x-session-token'] !== 'valid-owner') {
+        throw Object.assign(new Error('Verified session authentication is required'), { statusCode: 401 });
+      }
+      const song = opts?.prefetchedSong ?? songsById.get(songId);
+      if (!song) throw Object.assign(new Error('Song not found'), { statusCode: 404 });
+      return { userAddress: owner, song, role: 'owner' };
+    });
+
+    let activeSelectRows: any[] = [];
+    const songDbSelectMock = vi.fn(() => ({
+      from: (table: any) => ({
+        where: () => ({
+          limit: async () => (table?.url ? activeSelectRows : []),
+        }),
+        innerJoin: () => ({
+          where: () => ({
+            limit: async () => [],
+          }),
+        }),
+      }),
+    }));
+
+    const getCachedPeaksMock = vi.fn(async () => samplePeaks);
+    const serveMediaMock = vi.fn(async (_req: any, reply: any, dest: string) => reply.code(200).send(dest));
+
+    vi.doMock('../../databases/songs.js', async (orig) => ({
+      ...(await orig<any>()),
+      getSongById: getSongByIdMock,
+    }));
+    vi.doMock('../../databases/stems.js', async (orig) => ({
+      ...(await orig<any>()),
+      listStemsBySong: vi.fn(async () => []),
+    }));
+    vi.doMock('../../databases/takes.js', async (orig) => ({
+      ...(await orig<any>()),
+      listTakesBySong: vi.fn(async () => []),
+    }));
+    vi.doMock('../../databases/users.js', async (orig) => ({
+      ...(await orig<any>()),
+      getWalletPair: vi.fn(async () => null),
+    }));
+    vi.doMock('../../databases/dag.js', async (orig) => ({
+      ...(await orig<any>()),
+      getMemberRole: vi.fn(async () => null),
+    }));
+    vi.doMock('../../databases/client.js', () => ({
+      songDb: { select: songDbSelectMock },
+      songSql: vi.fn(async () => []),
+    }));
+    vi.doMock('../../databases/guard.js', () => ({
+      readUser: vi.fn((req: any) => {
+        if (req.headers['x-session-token'] === 'valid-owner') return owner;
+        throw Object.assign(new Error('Verified session authentication is required'), { statusCode: 401 });
+      }),
+      readSong: readSongMock,
+      readTake: vi.fn(async () => ({})),
+      readStem: vi.fn(async () => ({})),
+      checkUser: vi.fn(),
+      checkUserOrPair: vi.fn(async () => undefined),
+    }));
+    vi.doMock('../../broker/wip.js', () => ({
+      WIP_TTL_SECONDS: 604800,
+      getCachedPeaks: getCachedPeaksMock,
+      setCachedPeaks: vi.fn(async () => undefined),
+      getWipState: vi.fn(async () => null),
+      setWipState: vi.fn(async () => null),
+      deleteWipState: vi.fn(async () => false),
+    }));
+    vi.doMock('../../storage/r2.js', async (orig) => ({
+      ...(await orig<any>()),
+      serveMedia: serveMediaMock,
+      readAudio: vi.fn(async () => {
+        throw new Error('should serve from cache');
+      }),
+    }));
+
+    const cache = await import('../../databases/cache.js');
+    cache.resetCache();
+    const { editingRouter } = await import('../../editing/router.js');
+    const app = Fastify({ logger: false });
+    await app.register(editingRouter, { prefix: '/api/editing' });
+    await app.ready();
+
+    try {
+      // 1. ?songId=pub-song&bins=512 (no url) -> 200, public, exact canonical cache key
+      const bySongIdOnly = await app.inject({
+        method: 'GET',
+        url: '/api/editing/peaks?songId=pub-song&bins=512',
+      });
+      expect(bySongIdOnly.statusCode).toBe(200);
+      expect(bySongIdOnly.headers['cache-control']).toBe('public, max-age=86400');
+      expect(bySongIdOnly.json()).toEqual(samplePeaks);
+      expect(getCachedPeaksMock).toHaveBeenCalledWith(publicSongUrl, 512);
+      expect(valkeyCacheSet).toHaveBeenCalledWith(`peaks:pub:${publicSongUrl}`, '1', 'EX', 120);
+
+      // 2. /api/songs/:id/audio proxy URL -> 200 public (no 401); mismatched songId -> 400
+      const byAudioProxy = await app.inject({
+        method: 'GET',
+        url: `/api/editing/peaks?url=${encodeURIComponent('https://api.rawchunks.space/api/songs/pub-song/audio')}&bins=512`,
+      });
+      expect(byAudioProxy.statusCode).toBe(200);
+      expect(byAudioProxy.headers['cache-control']).toBe('public, max-age=86400');
+
+      const mismatch = await app.inject({
+        method: 'GET',
+        url: `/api/editing/peaks?songId=other-song&url=${encodeURIComponent('https://api.rawchunks.space/api/songs/pub-song/audio')}&bins=512`,
+      });
+      expect(mismatch.statusCode).toBe(400);
+
+      // 3. Private ?songId=priv-song&bins=512 -> 401 unauthenticated, 200 authenticated with prefetchedSong (zero double getSongById)
+      const privUnauth = await app.inject({
+        method: 'GET',
+        url: '/api/editing/peaks?songId=priv-song&bins=512',
+      });
+      expect(privUnauth.statusCode).toBe(401);
+
+      getSongByIdMock.mockClear();
+      readSongMock.mockClear();
+      const privAuthed = await app.inject({
+        method: 'GET',
+        url: '/api/editing/peaks?songId=priv-song&bins=512',
+        headers: { 'x-session-token': 'valid-owner' },
+      });
+      expect(privAuthed.statusCode).toBe(200);
+      expect(privAuthed.headers['cache-control']).toBe('private, max-age=300');
+      expect(getSongByIdMock).toHaveBeenCalledTimes(1);
+      expect(readSongMock).toHaveBeenCalledWith(
+        expect.anything(),
+        'priv-song',
+        expect.objectContaining({ allowRole: 'viewer', prefetchedSong: songsById.get('priv-song') }),
+      );
+
+      // 4. versions-bucket public song master resolves WITHOUT songId -> 200 public
+      songDbSelectMock.mockClear();
+      activeSelectRows = [songsById.get('ver-pub-song')];
+      const verPubCold = await app.inject({
+        method: 'GET',
+        url: `/api/editing/peaks?url=${encodeURIComponent(versionsPublicUrl)}&bins=512`,
+      });
+      expect(verPubCold.statusCode).toBe(200);
+      expect(verPubCold.headers['cache-control']).toBe('public, max-age=86400');
+      const coldSelectCalls = songDbSelectMock.mock.calls.length;
+      expect(coldSelectCalls).toBeGreaterThan(0);
+
+      // 5. Warm repeat /peaks executes ZERO Neon DB queries (hits pod RAM L1)
+      songDbSelectMock.mockClear();
+      getSongByIdMock.mockClear();
+      const verPubWarm = await app.inject({
+        method: 'GET',
+        url: `/api/editing/peaks?url=${encodeURIComponent(versionsPublicUrl)}&bins=512`,
+      });
+      expect(verPubWarm.statusCode).toBe(200);
+      expect(verPubWarm.headers['cache-control']).toBe('public, max-age=86400');
+      expect(songDbSelectMock).not.toHaveBeenCalled();
+      expect(getSongByIdMock).not.toHaveBeenCalled();
+
+      // Invalidation via cacheDel('peaks:pub:<url>') evicts L1 & L2 cleanly
+      await cache.cacheDel(`peaks:pub:${versionsPublicUrl}`);
+      const verPubAfterEvict = await app.inject({
+        method: 'GET',
+        url: `/api/editing/peaks?url=${encodeURIComponent(versionsPublicUrl)}&bins=512`,
+      });
+      expect(verPubAfterEvict.statusCode).toBe(200);
+      expect(songDbSelectMock).toHaveBeenCalled();
+
+      // 6. versions-bucket private master via /api/editing/audio/* never 403s AND 206 Range bursts hit DB ONCE (60s authz LRU)
+      songDbSelectMock.mockClear();
+      activeSelectRows = [songsById.get('ver-priv-song')];
+      for (let i = 0; i < 5; i += 1) {
+        const audioRes = await app.inject({
+          method: 'GET',
+          url: '/api/editing/audio/edits/private-master.wav',
+          headers: { 'x-session-token': 'valid-owner', range: `bytes=${i * 1024}-${(i + 1) * 1024 - 1}` },
+        });
+        expect(audioRes.statusCode).toBe(200);
+        expect(audioRes.body).toBe(versionsPrivateUrl);
+      }
+      // 4 parallel queries on first miss (songs, stems, takes, blobs), ZERO on requests 2..5
+      expect(songDbSelectMock).toHaveBeenCalledTimes(4);
+    } finally {
+      await app.close();
+      vi.doUnmock('../../broker/valkey.js');
+      vi.doUnmock('../../databases/dag.js');
     }
   });
 });
