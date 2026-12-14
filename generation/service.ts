@@ -829,8 +829,36 @@ export class Service {
       const urls = ctx.swappedUrls ?? ctx.urls;
       const audioUrls = ctx.audioUrls ??= [];
       const identity = createHash('sha256').update(`${ctx.songId}:${taskId}`).digest('hex');
+      const shouldSign = isProvenanceConfigured();
+      const persistedBuffers = new Map<number, { buffer: Buffer; contentType: string }>();
       const persistGenerated = async (index: number): Promise<string> => {
         const key = `generated/${identity}/${index + 1}.wav`;
+        const target = records[index];
+        if (shouldSign && target) {
+          const audio = await r2.readAudio(urls[index], 'audio/wav');
+          let finalBuffer = audio.buffer;
+          const songIdentity = createHash('sha256').update(`${target.id}:${taskId}:${index + 1}`).digest('hex');
+          const takeId = `take-${songIdentity}-1`;
+          try {
+            const signed = await signProvenanceOffThread(audio.buffer, audio.contentType, {
+              songId: target.id,
+              title: target.title,
+              takeId,
+              voiceId: typeof ctx.voice?.voice_id === 'string' ? ctx.voice.voice_id : null,
+              origin: typeof ctx.voice?.origin === 'string' ? ctx.voice.origin : 'generated',
+              attestationId: typeof ctx.voice?.attestation_id === 'string' ? ctx.voice.attestation_id : null,
+              watermarkCode: ctx.watermarkCode ?? null,
+            });
+            if (signed.signed && signed.buffer.byteLength > 0) {
+              finalBuffer = signed.buffer;
+            }
+          } catch (err) {
+            console.warn(`[Provenance] Pre-stage C2PA signing failed for ${key}:`, err instanceof Error ? err.message : err);
+          }
+          persistedBuffers.set(index, { buffer: finalBuffer, contentType: audio.contentType });
+          // Never pass unsigned workerSource: pod-to-pod /internal/media and R2 must serve identical signed bytes.
+          return r2.stageToR2('songs', key, finalBuffer, audio.contentType);
+        }
         return r2.persistAudioToR2('songs', key, urls[index]);
       };
       const missingIndices = urls.map((_, index) => index).filter((index) => !audioUrls[index]);
@@ -859,6 +887,7 @@ export class Service {
         key: string;
         takeId: string;
         duration?: number;
+        index: number;
       }> = [];
 
       try {
@@ -875,6 +904,7 @@ export class Service {
             key: string;
             takeId: string;
             duration?: number;
+            index: number;
           };
         }> = [];
         for (let index = 0; index < targetCount; index++) {
@@ -968,6 +998,7 @@ export class Service {
               key,
               takeId,
               duration: ctx.durations?.[index],
+              index,
             },
           });
         }
@@ -1022,7 +1053,6 @@ export class Service {
         console.warn(`[Generation] Failed to settle completed task payment for ${taskId}:`, err instanceof Error ? err.message : err);
       });
 
-      const shouldSign = isProvenanceConfigured();
       const shouldIndexAllowlist = !process.env.VITEST;
       for (const item of finalizedTargets) {
         if (!isInstrumental && item.url) {
@@ -1034,29 +1064,11 @@ export class Service {
           void enqueueSnippet(item.id, { priority: 'urgent' }).catch((err) => {
             console.warn(`[Generation] Failed to enqueue snippet for ${item.id}:`, err instanceof Error ? err.message : err);
           });
-          if (shouldSign || shouldIndexAllowlist) {
+          const preloaded = persistedBuffers.get(item.index);
+          if (preloaded || shouldIndexAllowlist) {
             enqueuePostFinalize(`post-finalize ${item.id}`, async () => {
-              const audio = await r2.readAudio(item.url, 'audio/wav');
-              let workingBuffer = audio.buffer;
-              if (shouldSign) {
-                try {
-                  const signed = await signProvenanceOffThread(audio.buffer, audio.contentType, {
-                    songId: item.id,
-                    title: item.title,
-                    takeId: item.takeId,
-                    voiceId: typeof ctx.voice?.voice_id === 'string' ? ctx.voice.voice_id : null,
-                    origin: typeof ctx.voice?.origin === 'string' ? ctx.voice.origin : 'generated',
-                    attestationId: typeof ctx.voice?.attestation_id === 'string' ? ctx.voice.attestation_id : null,
-                    watermarkCode: ctx.watermarkCode ?? null,
-                  });
-                  workingBuffer = signed.buffer;
-                  if (signed.signed) {
-                    await r2.uploadToR2('songs', item.key, signed.buffer, audio.contentType);
-                  }
-                } catch (err) {
-                  console.warn(`[Provenance] Background C2PA signing failed for ${item.key}:`, err instanceof Error ? err.message : err);
-                }
-              }
+              const audio = preloaded ?? (await r2.readAudio(item.url, 'audio/wav'));
+              const workingBuffer = audio.buffer;
               void extractPeaks(workingBuffer, 512)
                 .then(async (peaks) => {
                   setInMemoryPeaks(item.url, peaks, 512);
