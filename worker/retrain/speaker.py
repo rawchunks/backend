@@ -87,6 +87,37 @@ def _onnx_export_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+def is_unverified_multi_speaker_id(speaker_id: str) -> bool:
+    """Return True for unverified multi-speaker pseudo-IDs (e.g., DNS4 book buckets or *_spk0 single-bucket IDs)."""
+    low = str(speaker_id or "").strip().lower()
+    if not low:
+        return True
+    if "dns4en_book_" in low:
+        return True
+    if low.endswith("_spk0") or low.endswith(":spk0"):
+        return True
+    if "_book_" in low:
+        _, _, suffix = low.rpartition("_book_")
+        if suffix and suffix.isdigit():
+            return True
+    return False
+
+
+def _convolve_rir_unity(wav: np.ndarray, rir: np.ndarray) -> np.ndarray:
+    """Trim RIR direct-path pre-delay and apply unity L2 energy convolution without RMS gain blowup."""
+    if wav.size == 0 or rir.size <= 8:
+        return wav
+    peak_idx = int(np.argmax(np.abs(rir[: SPEAKER_SR * 2])))
+    trimmed = rir[peak_idx : peak_idx + SPEAKER_SR]
+    if trimmed.size <= 8:
+        trimmed = rir[: SPEAKER_SR]
+    energy = float(np.sqrt(np.sum(trimmed.astype(np.float64) ** 2)))
+    if energy < 1e-6:
+        return wav
+    trimmed = (trimmed.astype(np.float64) / energy).astype(np.float32)
+    return fftconvolve(wav, trimmed, mode="full")[: wav.size].astype(np.float32)
+
+
 def build_mel72_basis(
     sr: int = SPEAKER_SR,
     n_fft: int = SPEAKER_N_FFT,
@@ -763,10 +794,8 @@ class SpeakerWaveformDataset(Dataset):
         if self.augment:
             # Room impulse response augmentation (PaRIRset / OpenSLR-28)
             if self.rir_paths and random.random() < 0.45:
-                rir = self._load_mono_16k(random.choice(self.rir_paths))[: SPEAKER_SR]
-                if rir.size > 8:
-                    rir = rir / max(float(np.sqrt(np.mean(rir ** 2))), 1e-6)
-                    wav = fftconvolve(wav, rir, mode="full")[: wav.size].astype(np.float32)
+                rir = self._load_mono_16k(random.choice(self.rir_paths))
+                wav = _convolve_rir_unity(wav, rir)
             # Additive noise augmentation (SNR 5..20 dB)
             if random.random() < 0.45:
                 snr_db = random.uniform(5.0, 20.0)
