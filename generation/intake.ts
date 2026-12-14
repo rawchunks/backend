@@ -44,3 +44,102 @@ const INTAKE_SCHEMA: Record<string, unknown> = Object.freeze({
     },
   },
 });
+
+function intakeFailure(message: string): Error {
+  return Object.assign(new Error(message), { statusCode: 502 });
+}
+
+function normalizeNewlines(value: string): string {
+  return value.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+}
+
+function stripOuterEdges(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end) {
+    const ch = value[start];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === ':' || ch === '-' || ch === ',' || ch === '"' || ch === "'") {
+      start++;
+    } else {
+      break;
+    }
+  }
+  while (end > start) {
+    const ch = value[end - 1];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === ':' || ch === '-' || ch === ',' || ch === '"' || ch === "'") {
+      end--;
+    } else {
+      break;
+    }
+  }
+  return value.slice(start, end);
+}
+
+export function resolveIntakeResponse(rawPrompt: string, rawContent: string): Intake {
+  const source = normalizeNewlines(rawPrompt).trim();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent.trim());
+  } catch {
+    throw intakeFailure('Prompt intake returned invalid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw intakeFailure('Prompt intake returned a non-object payload');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const kind = obj.kind;
+  if (kind !== 'style_only' && kind !== 'lyrics_only' && kind !== 'mixed') {
+    throw intakeFailure('Prompt intake returned an unsupported kind');
+  }
+  if (
+    typeof obj.lyricsStart !== 'string' ||
+    typeof obj.lyricsEnd !== 'string' ||
+    typeof obj.caption !== 'string' ||
+    typeof obj.vocalLanguage !== 'string'
+  ) {
+    throw intakeFailure('Prompt intake payload is missing required string fields');
+  }
+
+  const vocalLanguage = normalizeLanguage(obj.vocalLanguage);
+  const langField = vocalLanguage ? { vocalLanguage } : {};
+
+  if (kind === 'style_only') {
+    return { kind: 'style_only', caption: source, lyrics: '', ...langField };
+  }
+  if (kind === 'lyrics_only') {
+    return { kind: 'lyrics_only', caption: '', lyrics: source, ...langField };
+  }
+
+  const startAnchor = normalizeNewlines(obj.lyricsStart).trim();
+  const endAnchor = normalizeNewlines(obj.lyricsEnd).trim();
+  if (!startAnchor || !endAnchor) {
+    throw intakeFailure('Prompt intake mixed classification lacked lyric span anchors');
+  }
+  const startIdx = source.indexOf(startAnchor);
+  const endIdx = source.lastIndexOf(endAnchor);
+  if (startIdx < 0 || endIdx < 0) {
+    throw intakeFailure('Prompt intake lyric span anchors were not found verbatim in prompt');
+  }
+  const endBound = endIdx + endAnchor.length;
+  if (endBound < startIdx + startAnchor.length) {
+    throw intakeFailure('Prompt intake lyric span bounds were inverted');
+  }
+  const slicedLyrics = source.slice(startIdx, endBound).trim();
+  if (!slicedLyrics) {
+    throw intakeFailure('Prompt intake produced an empty lyric slice');
+  }
+
+  let caption = normalizeNewlines(obj.caption).trim();
+  if (!caption) {
+    const before = stripOuterEdges(source.slice(0, startIdx));
+    const after = stripOuterEdges(source.slice(endBound));
+    caption = [before, after].filter(Boolean).join('. ');
+  }
+
+  return {
+    kind: 'mixed',
+    caption,
+    lyrics: slicedLyrics,
+    ...langField,
+  };
+}
