@@ -363,15 +363,18 @@ def test_zero_weights_only_false_across_swap_refenc_and_verify_export():
     for rel_path in (
         "worker/overlay/acestep/api/http/swap.py",
         "worker/train/refenc.py",
-        "verify/export.py",
     ):
         src = (BACKEND_ROOT / rel_path).read_text(encoding="utf-8")
         assert "weights_only=False" not in src, f"Unsafe weights_only=False still present in {rel_path}"
         assert "weights_only=True" in src, f"Expected weights_only=True in {rel_path}"
 
     export_src = (VERIFY_DIR / "export.py").read_text(encoding="utf-8")
-    assert "REDIMNET2_COMMIT" in export_src
-    assert '["git", "clone", "--depth", "1"' not in export_src
+    assert "weights_only=False" not in export_src, "Unsafe weights_only=False still present in verify/export.py"
+    assert "torch.load" not in export_src
+    for forbidden in ("PalabraAI/redimnet2", "b6-vox2-lm", "b3-vox2-lm", "REDIMNET2_COMMIT", "git clone", "export_redimnet2"):
+        assert forbidden not in export_src, f"Legacy token '{forbidden}' still present in verify/export.py"
+    assert 'REDIMNET2_CLEAN_SHA256 = "08d75248cf1d58cbbe9b4c3628c0bac758aac579903f632bb759280ae3b86135"' in export_src
+    assert 'TIDYVOICE_NAP_SHA256 = "065e9a2eac93c90a6639e3dc4e2c1f0723ca06a84d91af3b6219066cc2574143"' in export_src
 
 
 # ---------------------------------------------------------------------------
@@ -725,11 +728,25 @@ def test_weights_manifest_honest_pending_status_and_no_fake_hashes():
     manifest = json.loads((WORKER_DIR / "weights.json").read_text(encoding="utf-8"))
     by_id = {m["model_id"]: m for m in manifest["models"]}
     assert len(by_id) >= 26
-    for mid in ("acestep-5Hz-lm-1.7B", "acestep-vae", "silero-vad-v6.3", "spectra-aasist3", "redimnet2-b6-vox2-lm"):
+    for mid in (
+        "acestep-5Hz-lm-1.7B",
+        "acestep-vae",
+        "silero-vad-v6.3",
+        "spectra-aasist3",
+        "redimnet2-b6-vox2-lm",
+        "redimnet2-clean",
+        "tidyvoice-nap-clean",
+    ):
         assert mid in by_id, f"Missing deployed model '{mid}' in weights.json"
     assert by_id["spectra-aasist3"]["code_license"] == "Apache-2.0"
     assert by_id["redimnet2-b6-vox2-lm"]["commercial_clean"] is False
-    assert by_id["redimnet2-b6-vox2-lm"]["clean_room_retrain_required"] is True
+    assert by_id["redimnet2-b6-vox2-lm"]["status"] == "retired"
+    assert by_id["redimnet2-b6-vox2-lm"]["clean_room_retrain_required"] is False
+    assert by_id["redimnet2-b6-vox2-lm"]["replaced_by"] == ["redimnet2-clean", "tidyvoice-nap-clean"]
+    assert by_id["redimnet2-clean"]["status"] == "ready"
+    assert by_id["redimnet2-clean"]["commercial_clean"] is True
+    assert by_id["tidyvoice-nap-clean"]["status"] == "ready"
+    assert by_id["tidyvoice-nap-clean"]["commercial_clean"] is True
 
     # Ensure zero fabricated placeholder hex hashes like 000... or aaa...
     for m in manifest["models"]:
@@ -2247,7 +2264,9 @@ def test_slice22_verify_onnx_messages_and_speaker_train_only(tmp_path, monkeypat
     assert "Spectra-AASIST3 ONNX" in str(spoof_exc.value)
     assert "Speaker ONNX" not in str(spoof_exc.value)
 
-    # 2. load_registry prefers redimnet2_clean.onnx when present and falls back to redimnet2.onnx
+    # 2. load_registry fails closed on legacy redimnet2.onnx / missing manifest and loads clean-room redimnet2_clean.onnx + tidyvoice_nap_192.npy
+    import numpy as np
+
     loaded_paths: list[str] = []
 
     class _Good2DSession:
@@ -2260,14 +2279,37 @@ def test_slice22_verify_onnx_messages_and_speaker_train_only(tmp_path, monkeypat
     fake_ort.InferenceSession = _Good2DSession
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    (models_dir / "redimnet2.onnx").write_bytes(b"fallback")
-    reg_fallback = verify_mod.load_registry(models_dir)
-    assert reg_fallback.encoder is not None
-    assert loaded_paths[-1] == "redimnet2.onnx"
+    (models_dir / "redimnet2.onnx").write_bytes(b"legacy")
+    with pytest.raises(FileNotFoundError):
+        verify_mod.load_registry(models_dir)
 
-    (models_dir / "redimnet2_clean.onnx").write_bytes(b"clean")
+    clean_bytes = b"clean"
+    (models_dir / "redimnet2_clean.onnx").write_bytes(clean_bytes)
+    nap_path = models_dir / "tidyvoice_nap_192.npy"
+    np.save(str(nap_path), np.eye(192, dtype=np.float32))
+    manifest = {
+        "encoder": "redimnet2-clean",
+        "variant": "clean",
+        "commercial_clean": True,
+        "dim": 192,
+        "models": {
+            "encoder": {
+                "file": "redimnet2_clean.onnx",
+                "sha256": hashlib.sha256(clean_bytes).hexdigest(),
+                "commercial_clean": True,
+            },
+            "nap": {
+                "file": "tidyvoice_nap_192.npy",
+                "sha256": hashlib.sha256(nap_path.read_bytes()).hexdigest(),
+                "commercial_clean": True,
+            },
+        },
+    }
+    (models_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     reg_clean = verify_mod.load_registry(models_dir)
     assert reg_clean.encoder is not None
+    assert reg_clean.nap_matrix is not None
+    assert reg_clean.commercial_clean is True
     assert loaded_paths[-1] == "redimnet2_clean.onnx"
 
     # 3. speaker.py builds spk_to_id strictly from train_items and isolates cal_spk_to_id

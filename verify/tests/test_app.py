@@ -160,20 +160,32 @@ class _StubWatermark:
         return self.prob, bits
 
 
+_DEFAULT_NAP: Any = object()
+
+
+def _identity_nap() -> np.ndarray:
+    return np.eye(verify_app.EMBED_DIM, dtype=np.float32)
+
+
 def _build_client(
     *,
     vad: Any = None,
     encoder: Any = None,
     spoof: Any = None,
     watermark: Any = None,
+    nap_matrix: Any = _DEFAULT_NAP,
+    commercial_clean: bool = True,
 ) -> TestClient:
     registry = verify_app.ModelRegistry(
         vad=vad if vad is not None else _StubVad(),
         encoder=encoder if encoder is not None else _StubEncoder(_unit_vec(1)),
         spoof=spoof if spoof is not None else _StubSpoof(0.95),
         watermark=watermark if watermark is not None else _StubWatermark(0.97, 0xA123),
-        encoder_name="redimnet2-b6-vox2-lm",
+        encoder_name="redimnet2-clean",
+        encoder_variant="clean",
+        commercial_clean=commercial_clean,
         dim=192,
+        nap_matrix=_identity_nap() if nap_matrix is _DEFAULT_NAP else nap_matrix,
     )
     application = verify_app.create_app(registry=registry)
     return TestClient(application)
@@ -193,10 +205,10 @@ def test_health_ready_without_auth(monkeypatch: pytest.MonkeyPatch) -> None:
         assert body == {
             "ok": True,
             "models": {"vad": True, "encoder": True, "spoof": True, "watermark": True},
-            "encoder": "redimnet2-b6-vox2-lm",
-            "encoder_variant": "b6-vox2-lm",
-            "commercial_clean": False,
-            "nap_applied": False,
+            "encoder": "redimnet2-clean",
+            "encoder_variant": "clean",
+            "commercial_clean": True,
+            "nap_applied": True,
             "dim": 192,
         }
         raw_text = res.text
@@ -213,6 +225,44 @@ def test_health_unready_returns_503() -> None:
         body = res.json()
         assert body["ok"] is False
         assert body["models"] == {"vad": True, "encoder": False, "spoof": False, "watermark": False}
+        assert body["nap_applied"] is False
+
+
+def test_missing_nap_or_non_clean_registry_fails_closed_on_health_and_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _enable_auth(monkeypatch)
+    wav = _wav_bytes(_dry_vocal_signal(5.0))
+    ref_json = json.dumps([_unit_vec(1).tolist()])
+
+    for kw in ({"nap_matrix": None}, {"commercial_clean": False}):
+        with _build_client(**kw) as client:
+            health = client.get("/health")
+            assert health.status_code == 503
+            h_body = health.json()
+            assert h_body["ok"] is False
+            if kw.get("nap_matrix") is None and "nap_matrix" in kw:
+                assert h_body["nap_applied"] is False
+            if kw.get("commercial_clean") is False:
+                assert h_body["commercial_clean"] is False
+
+            assert client.post(
+                "/embed",
+                headers=headers,
+                files={"file": ("v.wav", wav, "audio/wav")},
+            ).status_code == 503
+            assert client.post(
+                "/liveness",
+                headers=headers,
+                files={"file": ("v.wav", wav, "audio/wav")},
+                data={"reference_embeddings": ref_json},
+            ).status_code == 503
+            assert client.post(
+                "/verify/orthogonal",
+                headers=headers,
+                files={"file": ("v.wav", wav, "audio/wav")},
+                data={"reference_embeddings": ref_json},
+            ).status_code == 503
 
 
 def test_auth_enforced_with_constant_time_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -394,7 +444,7 @@ def test_embed_dry_vocal_returns_unit_192d_windows(monkeypatch: pytest.MonkeyPat
         )
         assert res.status_code == 200
         body = res.json()
-        assert body["encoder"] == "redimnet2-b6-vox2-lm"
+        assert body["encoder"] == "redimnet2-clean"
         assert body["needs_isolation"] is False
         assert 5.5 <= body["active_sec"] <= 6.5
         assert 7.9 <= body["total_sec"] <= 8.1
@@ -543,6 +593,7 @@ def test_liveness_rejects_silent_audio_and_zeroes_buffers(monkeypatch: pytest.Mo
         encoder=_StubEncoder(_unit_vec(5)),
         spoof=_StubSpoof(0.99),
         watermark=_StubWatermark(),
+        nap_matrix=_identity_nap(),
     )
     out = verify_app._run_liveness(
         registry,
@@ -650,6 +701,7 @@ def test_inference_semaphore_caps_concurrency_at_two(monkeypatch: pytest.MonkeyP
         encoder=_StubEncoder(_unit_vec(1)),
         spoof=_StubSpoof(0.95),
         watermark=_SlowWatermark(),
+        nap_matrix=_identity_nap(),
     )
     application = verify_app.create_app(registry=registry)
     assert isinstance(application.state.inference_semaphore, asyncio.Semaphore)
@@ -714,13 +766,27 @@ def test_streamed_upload_enforces_limit_and_cleans_temp_files(
 
 
 def test_export_allows_only_commercial_safe_urls_and_blocks_nc_artifacts() -> None:
-    for spec in verify_export.ALLOWED_REDIMNET2_VARIANTS.values():
-        verify_export.assert_commercial_safe_url(spec["url"])
-        assert "vox2" in spec["url"]
-        assert "vb2" not in spec["url"]
-        assert spec["dim"] == 192
-        assert len(spec["sha256"]) == 64
-        int(spec["sha256"], 16)
+    assert not hasattr(verify_export, "ALLOWED_REDIMNET2_VARIANTS")
+    assert not hasattr(verify_export, "REDIMNET2_REPO_URL")
+    assert not hasattr(verify_export, "REDIMNET2_COMMIT")
+    assert not hasattr(verify_export, "export_redimnet2")
+    assert verify_export.CLEAN_VARIANT == "clean"
+    assert verify_export.CLEAN_ENCODER_NAME == "redimnet2-clean"
+    assert verify_export.ENCODER_DIM == 192
+    assert set(verify_export.PINNED_MODEL_SHA256) == {"vad", "encoder", "spoof", "watermark", "nap"}
+    assert (
+        verify_export.PINNED_MODEL_SHA256["encoder"]
+        == verify_export.REDIMNET2_CLEAN_SHA256
+        == "08d75248cf1d58cbbe9b4c3628c0bac758aac579903f632bb759280ae3b86135"
+    )
+    assert (
+        verify_export.PINNED_MODEL_SHA256["nap"]
+        == verify_export.TIDYVOICE_NAP_SHA256
+        == "065e9a2eac93c90a6639e3dc4e2c1f0723ca06a84d91af3b6219066cc2574143"
+    )
+    for digest in verify_export.PINNED_MODEL_SHA256.values():
+        assert len(digest) == 64
+        int(digest, 16)
 
     for url, digest in (
         (verify_export.SPECTRA_ONNX_URL, verify_export.SPECTRA_ONNX_SHA256),
@@ -736,7 +802,11 @@ def test_export_allows_only_commercial_safe_urls_and_blocks_nc_artifacts() -> No
     int(verify_export.SILERO_VAD_SHA256, 16)
 
     forbidden_urls = [
+        "https://github.com/PalabraAI/redimnet2/releases/download/v1.0.0/b6-vox2-lm.pt",
+        "https://github.com/PalabraAI/redimnet2/releases/download/v1.0.0/b3-vox2-lm.pt",
         "https://github.com/PalabraAI/redimnet2/releases/download/v1.0.0/b6-vb2+vox2+cnc2_v0-lm.pt",
+        "https://example.com/voxceleb2/speaker.pt",
+        "https://example.com/tidyvoicex/nap.npy",
         "https://huggingface.co/diarizeapp/redimnet2-b6-multi-onnx/resolve/main/model.onnx",
         "https://huggingface.co/lab260/redimnet2-plus/resolve/main/model.pt",
         "https://huggingface.co/lab260/AASIST3/resolve/main/model.safetensors",
@@ -1044,6 +1114,8 @@ def test_redimnet2_and_spectra_aasist3_onnx_rank_errors_and_clean_encoder_loadin
     assert "Spectra-AASIST3 ONNX" in str(spoof_err.value)
     assert "Speaker ONNX" not in str(spoof_err.value)
 
+    import hashlib
+
     loaded_names: list[str] = []
 
     class _Good2DSession:
@@ -1056,14 +1128,90 @@ def test_redimnet2_and_spectra_aasist3_onnx_rank_errors_and_clean_encoder_loadin
     fake_ort.InferenceSession = _Good2DSession
     models_dir = tmp_path / "models"
     models_dir.mkdir()
-    (models_dir / "redimnet2.onnx").write_bytes(b"base")
-    reg_base = verify_app.load_registry(models_dir)
-    assert reg_base.encoder is not None
-    assert loaded_names[-1] == "redimnet2.onnx"
+    # Legacy redimnet2.onnx without clean-room manifest.json MUST fail closed
+    (models_dir / "redimnet2.onnx").write_bytes(b"legacy-vox2")
+    with pytest.raises(FileNotFoundError):
+        verify_app.load_registry(models_dir)
 
-    (models_dir / "redimnet2_clean.onnx").write_bytes(b"clean")
+    # Legacy manifest declaring b6-vox2-lm / redimnet2.onnx MUST fail closed
+    (models_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "encoder": "redimnet2-b6-vox2-lm",
+                "variant": "b6-vox2-lm",
+                "commercial_clean": False,
+                "dim": 192,
+                "models": {
+                    "encoder": {
+                        "file": "redimnet2.onnx",
+                        "sha256": hashlib.sha256(b"legacy-vox2").hexdigest(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        verify_app.load_registry(models_dir)
+
+    # Clean-room manifest missing NAP MUST fail closed
+    clean_onnx = models_dir / "redimnet2_clean.onnx"
+    clean_onnx.write_bytes(b"clean-onnx")
+    (models_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "encoder": "redimnet2-clean",
+                "variant": "clean",
+                "commercial_clean": True,
+                "dim": 192,
+                "models": {
+                    "encoder": {
+                        "file": "redimnet2_clean.onnx",
+                        "encoder": "redimnet2-clean",
+                        "commercial_clean": True,
+                        "sha256": hashlib.sha256(clean_onnx.read_bytes()).hexdigest(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="tidyvoice_nap_192.npy"):
+        verify_app.load_registry(models_dir)
+
+    # Complete clean-room manifest with verified ONNX + NAP loads redimnet2_clean.onnx cleanly
+    nap_path = models_dir / "tidyvoice_nap_192.npy"
+    np.save(str(nap_path), _identity_nap())
+    (models_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "encoder": "redimnet2-clean",
+                "variant": "clean",
+                "commercial_clean": True,
+                "dim": 192,
+                "models": {
+                    "encoder": {
+                        "file": "redimnet2_clean.onnx",
+                        "encoder": "redimnet2-clean",
+                        "commercial_clean": True,
+                        "sha256": hashlib.sha256(clean_onnx.read_bytes()).hexdigest(),
+                    },
+                    "nap": {
+                        "file": "tidyvoice_nap_192.npy",
+                        "commercial_clean": True,
+                        "sha256": hashlib.sha256(nap_path.read_bytes()).hexdigest(),
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     reg_clean = verify_app.load_registry(models_dir)
     assert reg_clean.encoder is not None
+    assert reg_clean.encoder_name == "redimnet2-clean"
+    assert reg_clean.encoder_variant == "clean"
+    assert reg_clean.commercial_clean is True
+    assert reg_clean.nap_matrix is not None
     assert loaded_names[-1] == "redimnet2_clean.onnx"
 
 
@@ -1155,26 +1303,51 @@ def test_export_clean_variant_verifies_sha256_writes_manifest_and_fails_closed_o
     vad_fn, vad_sha = _fake_export("silero_vad.onnx", b"silero-vad-clean-test", "MIT")
     spoof_fn, spoof_sha = _fake_export("spectra-aasist3.onnx", b"spectra-clean-test", "Apache-2.0")
     wm_fn, wm_sha = _fake_export("audioseal_detector.pth", b"audioseal-clean-test", "MIT")
+    syn_onnx_sha = verify_export.sha256_file(onnx_src)
+    syn_nap_sha = verify_export.sha256_file(nap_src)
+
+    # 0. Pinned SHA-256 enforcement: unpinned synthetic bundle fails closed on ONNX pin, then on NAP pin
+    out_unpinned_onnx = tmp_path / "out-unpinned-onnx"
+    with pytest.raises(ValueError, match="Pinned SHA-256 mismatch"):
+        verify_export.export_clean_speaker(out_unpinned_onnx, bundle_dir)
+    assert not (out_unpinned_onnx / "redimnet2_clean.onnx").exists()
+    assert not (out_unpinned_onnx / "tidyvoice_nap_192.npy").exists()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(verify_export, "REDIMNET2_CLEAN_SHA256", syn_onnx_sha)
+        out_unpinned_nap = tmp_path / "out-unpinned-nap"
+        with pytest.raises(ValueError, match="Pinned SHA-256 mismatch"):
+            verify_export.export_clean_speaker(out_unpinned_nap, bundle_dir)
+        assert not (out_unpinned_nap / "redimnet2_clean.onnx").exists()
+        assert not (out_unpinned_nap / "tidyvoice_nap_192.npy").exists()
 
     monkeypatch.setattr(verify_export, "export_silero_vad", vad_fn)
     monkeypatch.setattr(verify_export, "export_spectra_aasist3", spoof_fn)
     monkeypatch.setattr(verify_export, "export_audioseal_detector", wm_fn)
+    monkeypatch.setattr(verify_export, "REDIMNET2_CLEAN_SHA256", syn_onnx_sha)
+    monkeypatch.setattr(verify_export, "TIDYVOICE_NAP_SHA256", syn_nap_sha)
     monkeypatch.setattr(
         verify_export,
         "PINNED_MODEL_SHA256",
-        {"vad": vad_sha, "spoof": spoof_sha, "watermark": wm_sha},
+        {
+            "vad": vad_sha,
+            "encoder": syn_onnx_sha,
+            "spoof": spoof_sha,
+            "watermark": wm_sha,
+            "nap": syn_nap_sha,
+        },
     )
 
-    # 1. --variant clean without --clean-speaker-dir fails closed
+    # 1. Missing --clean-speaker-dir fails closed
     with pytest.raises(ValueError, match="--clean-speaker-dir is required"):
-        verify_export.export_all(tmp_path / "missing-dir", variant="clean", clean_speaker_dir=None)
+        verify_export.export_all(tmp_path / "missing-dir", clean_speaker_dir=None)  # type: ignore[arg-type]
 
-    # 2. Valid clean-room export succeeds via CLI main() and writes verified manifest.json
+    # 2. Valid clean-room export succeeds via CLI main() (no --variant arg) and writes verified manifest.json
     models_dir = tmp_path / "exported-models"
     monkeypatch.setattr(
         sys,
         "argv",
-        ["export.py", str(models_dir), "--variant", "clean", "--clean-speaker-dir", str(bundle_dir)],
+        ["export.py", str(models_dir), "--clean-speaker-dir", str(bundle_dir)],
     )
     verify_export.main()
 
@@ -1186,10 +1359,31 @@ def test_export_clean_variant_verifies_sha256_writes_manifest_and_fails_closed_o
     assert set(manifest["models"]) == {"vad", "encoder", "spoof", "watermark", "nap"}
     assert manifest["models"]["encoder"]["file"] == "redimnet2_clean.onnx"
     assert manifest["models"]["encoder"]["commercial_clean"] is True
-    assert manifest["models"]["encoder"]["sha256"] == verify_export.sha256_file(onnx_src)
+    assert manifest["models"]["encoder"]["sha256"] == syn_onnx_sha
     assert manifest["models"]["nap"]["file"] == "tidyvoice_nap_192.npy"
     assert manifest["models"]["nap"]["commercial_clean"] is True
-    assert manifest["models"]["nap"]["sha256"] == verify_export.sha256_file(nap_src)
+    assert manifest["models"]["nap"]["sha256"] == syn_nap_sha
+
+    # 2b. verify_models_manifest fails closed on pinned SHA-256 mismatch for encoder or nap
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            verify_export,
+            "PINNED_MODEL_SHA256",
+            {**verify_export.PINNED_MODEL_SHA256, "encoder": "0" * 64},
+        )
+        with pytest.raises(ValueError, match="Pinned SHA-256 mismatch"):
+            verify_export.verify_models_manifest(models_dir)
+        # Disabling pinned check still verifies file digests against manifest.json
+        verify_export.verify_models_manifest(models_dir, verify_pinned_sha256=False)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            verify_export,
+            "PINNED_MODEL_SHA256",
+            {**verify_export.PINNED_MODEL_SHA256, "nap": "1" * 64},
+        )
+        with pytest.raises(ValueError, match="Pinned SHA-256 mismatch"):
+            verify_export.verify_models_manifest(models_dir)
 
     # 3. Post-export tampering fails closed in verify_models_manifest
     nap_exported = models_dir / "tidyvoice_nap_192.npy"
@@ -1250,7 +1444,11 @@ def test_app_loads_clean_speaker_and_nap_verifies_parity_health_and_startup_fail
     _spk_mod, wrapper, _onnx_src, _nap_src, nap_matrix = _build_real_clean_speaker_bundle(bundle_dir)
 
     models_dir = tmp_path / "models"
-    encoder_info, nap_info = verify_export.export_clean_speaker(models_dir, bundle_dir)
+    encoder_info, nap_info = verify_export.export_clean_speaker(
+        models_dir,
+        bundle_dir,
+        verify_pinned_sha256=False,
+    )
     manifest = {
         "encoder": "redimnet2-clean",
         "variant": "clean",
@@ -1405,8 +1603,34 @@ def test_k8s_verify_manifest_and_dockerfile_hardening_contracts() -> None:
     assert len(from_lines) == 2
     for line in from_lines:
         assert "python:3.13-slim@sha256:" in line
-    assert "ARG REDIMNET2_VARIANT=b6-vox2-lm" in dockerfile
-    assert "clean-models*" in dockerfile
-    assert "--variant clean --clean-speaker-dir /build/clean-models" in dockerfile
+    assert "COPY clean-models /build/clean-models" in dockerfile
+    assert "python /build/export.py /app/models --clean-speaker-dir /build/clean-models" in dockerfile
     assert "export.verify_models_manifest(models_dir)" in dockerfile
+    assert "export.PINNED_MODEL_SHA256" in dockerfile
     assert '"nap"' in dockerfile
+    assert '"clean"' in dockerfile
+    assert 'commercial_clean' in dockerfile
+
+    # Zero-legacy VoxCeleb2 source checks across Dockerfile, export.py, and app.py
+    apt_block = dockerfile.split("apt-get install", 1)[1].split("rm -rf", 1)[0]
+    assert "git" not in apt_block.split()
+    for forbidden_df in ("ARG REDIMNET2_VARIANT", "b6-vox2-lm", "b3-vox2-lm", "--variant"):
+        assert forbidden_df not in dockerfile, f"Legacy token {forbidden_df!r} found in verify/Dockerfile"
+
+    export_src = (VERIFY_DIR / "export.py").read_text(encoding="utf-8")
+    for forbidden_exp in (
+        "b6-vox2-lm",
+        "b3-vox2-lm",
+        "PalabraAI/redimnet2",
+        "REDIMNET2_REPO_URL",
+        "REDIMNET2_COMMIT",
+        "ALLOWED_REDIMNET2_VARIANTS",
+        "export_redimnet2",
+        "git clone",
+        "weights_only=False",
+    ):
+        assert forbidden_exp not in export_src, f"Legacy token {forbidden_exp!r} found in verify/export.py"
+
+    app_src = (VERIFY_DIR / "app.py").read_text(encoding="utf-8")
+    for forbidden_app in ("b6-vox2-lm", "b3-vox2-lm", "redimnet2.onnx"):
+        assert forbidden_app not in app_src, f"Legacy token {forbidden_app!r} found in verify/app.py"
