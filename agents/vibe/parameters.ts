@@ -64,7 +64,7 @@ export const PARAMETERS_LIBRARY = {
   keyScale: {
     roots: ROOT_NOTES,
     scales: SCALE_MODES,
-    format: '<Root> <scale> (e.g., "A minor", "C major", "F# minor")',
+    format: '<Root> <major|minor>',
   },
   audioDuration: {
     min: 5,
