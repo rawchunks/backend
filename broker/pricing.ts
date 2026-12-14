@@ -116,6 +116,59 @@ export function priceIsolate(params: {
   return PRICING.isolate2Stem;
 }
 
+export function priceExtract(params: {
+  separable: boolean;
+  stemType?: string | null;
+  separatorMode?: string | null;
+  separatorModel?: string | null;
+  qualityTier?: string | null;
+  modelQuality?: string | null;
+  modelVariant?: string | null;
+  batchSize?: number | null;
+  variations?: number | null;
+  action?: string;
+}): Config {
+  if (params.separable) {
+    return priceIsolate({
+      stemType: params.stemType,
+      separatorMode: params.separatorMode,
+      separatorModel: params.separatorModel,
+    });
+  }
+  const requestedExtractTier: Tier =
+    typeof params.qualityTier === 'string'
+      ? params.qualityTier === 'master'
+        ? 'master'
+        : 'balanced'
+      : params.modelQuality === 'sft' || params.modelVariant === 'sft'
+        ? 'master'
+        : 'balanced';
+  return priceEdit({
+    qualityTier: requestedExtractTier,
+    batchSize: params.batchSize,
+    variations: params.variations,
+    action: params.action ?? 'edit-extract',
+  });
+}
+
+export function priceVoiceSwap(action = PRICING.voiceSwap.action): Config {
+  return {
+    amountWei: PRICING.voiceSwap.amountWei,
+    priceUsd: PRICING.voiceSwap.priceUsd,
+    action,
+  };
+}
+
+export function priceVoiceCapture(params: {
+  mode: 'instant' | 'trained';
+  isAlreadyVocalStem?: boolean;
+}): Config | null {
+  if (params.mode === 'trained') {
+    return PRICING.voiceTrain;
+  }
+  return params.isAlreadyVocalStem ? null : PRICING.isolate2Stem;
+}
+
 export function computeCreatorShare(gross: bigint, prevGross?: bigint): bigint {
   const cumulative = (gross * CREATOR_SHARE_BPS) / BPS_DENOMINATOR;
   if (prevGross === undefined) return cumulative;
