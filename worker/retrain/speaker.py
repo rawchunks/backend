@@ -1313,6 +1313,18 @@ def train_speaker(
     spk_to_id = {s: i for i, s in enumerate(speakers)}
     num_classes = max(2, len(speakers)) * 3  # 3x speed perturbation speaker classes
 
+    verified_train_items = [r for r in train_items if not is_unverified_multi_speaker_id(str(r["speaker"]))]
+    if not verified_train_items:
+        raise RuntimeError(f"No verified speaker train items remain in speaker manifest: {manifest_path}")
+    verified_val_items = [r for r in val_items if not is_unverified_multi_speaker_id(str(r["speaker"]))]
+    verified_test_items = [r for r in test_items if not is_unverified_multi_speaker_id(str(r["speaker"]))]
+    verified_cal_items = [r for r in raw_cal_items if not is_unverified_multi_speaker_id(str(r["speaker"]))]
+    excluded_train = len(train_items) - len(verified_train_items)
+    excluded_val = len(val_items) - len(verified_val_items)
+    excluded_test = len(test_items) - len(verified_test_items)
+    excluded_cal = len(raw_cal_items) - len(verified_cal_items)
+    verified_speakers = len({str(x["speaker"]) for x in verified_train_items})
+
     dev = device or (f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1346,11 +1358,20 @@ def train_speaker(
         if "sched" in ckpt:
             sched.load_state_dict(ckpt["sched"])
         step = int(ckpt.get("step", 0))
-        best_eer = float(ckpt.get("best_eer", 1.0))
+        if ckpt.get("verified_speaker_eval", False):
+            best_eer = float(ckpt.get("best_eer", 1.0))
+        else:
+            best_eer = 1.0
+            if is_main:
+                print(
+                    f"[retrain-speaker] Resetting best_eer=1.0 on resume from step={step} "
+                    "(checkpoint missing verified_speaker_eval=True)",
+                    flush=True,
+                )
 
     lmft_start = int(steps * (1.0 - max(0.0, min(0.5, lmft_ratio)))) if steps >= 100 else steps + 1
     dataset = SpeakerWaveformDataset(
-        train_items,
+        verified_train_items,
         spk_to_id,
         crop_sec=6.0 if step >= lmft_start else 3.0,
         augment=True,
@@ -1359,7 +1380,7 @@ def train_speaker(
         noise_paths=noise_paths,
     )
     sampler = DistributedSpeakerBalancedSampler(
-        train_items,
+        verified_train_items,
         num_replicas=world_size,
         rank=rank,
         samples_per_speaker=1,
@@ -1401,9 +1422,12 @@ def train_speaker(
     steps_since_log = 0
     if is_main:
         print(
-            f"[retrain-speaker] Starting ReDimNet2-B6 training: train={len(train_items)} val={len(val_items)} "
-            f"speakers={len(speakers)} rirs={len(dataset.rir_paths)} noises={len(dataset.noise_paths)} "
-            f"step={step}/{steps} batch_size={batch_size} device={dev}",
+            f"[retrain-speaker] Starting ReDimNet2-B6 training: train={len(verified_train_items)}/{len(train_items)} "
+            f"val={len(verified_val_items)}/{len(val_items)} test={len(verified_test_items)}/{len(test_items)} "
+            f"cal={len(verified_cal_items)}/{len(raw_cal_items)} "
+            f"excluded_pseudo=(train:{excluded_train},val:{excluded_val},test:{excluded_test},cal:{excluded_cal}) "
+            f"speakers={verified_speakers}/{len(speakers)} rirs={len(dataset.rir_paths)} "
+            f"noises={len(dataset.noise_paths)} step={step}/{steps} batch_size={batch_size} device={dev}",
             flush=True,
         )
     try:
@@ -1435,6 +1459,7 @@ def train_speaker(
                         lambda: {
                             "step": step,
                             "best_eer": best_eer,
+                            "verified_speaker_eval": True,
                             "model": unwrap_model(model).state_dict(),
                             "ema": ema.state_dict(),
                             "head": unwrap_model(head).state_dict(),
@@ -1484,6 +1509,7 @@ def train_speaker(
                         lambda: {
                             "step": step,
                             "best_eer": best_eer,
+                            "verified_speaker_eval": True,
                             "model": unwrap_model(model).state_dict(),
                             "ema": ema.state_dict(),
                             "head": unwrap_model(head).state_dict(),
@@ -1497,14 +1523,20 @@ def train_speaker(
                 if step % eval_every == 0 or step == steps:
                     if is_main:
                         val_m: dict[str, float] = {}
-                        if val_items:
+                        if verified_val_items:
                             eval_net = ema.clone_eval_model(model).to(dev)
-                            val_m = evaluate_speaker_verification(eval_net, frontend, val_items, device=dev, rir_paths=eval_rirs)
+                            val_m = evaluate_speaker_verification(eval_net, frontend, verified_val_items, device=dev, rir_paths=eval_rirs)
                             c_eer = float(val_m.get("clean_eer", 1.0))
                             if c_eer < best_eer:
                                 best_eer = c_eer
                                 save_checkpoint_atomic(
-                                    {"step": step, "best_eer": best_eer, "model": eval_net.state_dict(), "val_metrics": val_m},
+                                    {
+                                        "step": step,
+                                        "best_eer": best_eer,
+                                        "verified_speaker_eval": True,
+                                        "model": eval_net.state_dict(),
+                                        "val_metrics": val_m,
+                                    },
                                     best_ckpt,
                                 )
                             del eval_net
@@ -1531,16 +1563,16 @@ def train_speaker(
     export_net = ema.clone_eval_model(model).to(dev)
     if best_ckpt.is_file():
         best_state = load_checkpoint_safe(best_ckpt)
-        if best_state is not None and "model" in best_state:
+        if best_state is not None and "model" in best_state and best_state.get("verified_speaker_eval", False):
             export_net.load_state_dict(best_state["model"], strict=True)
     export_net.eval()
 
     # Strictly out-of-sample clean-room NAP calibration: NEVER fit NAP on the same test/val split being scored!
     nap_cal_items, final_eval_items = split_disjoint_nap_calibration_and_eval(
-        train_items,
-        val_items,
-        raw_cal_items,
-        test_items,
+        verified_train_items,
+        verified_val_items,
+        verified_cal_items,
+        verified_test_items,
     )
     by_spk_cal: dict[str, list[dict[str, Any]]] = {}
     for rec in nap_cal_items:
@@ -1586,10 +1618,8 @@ def train_speaker(
                         rir = rir.mean(axis=1)
                     if rsr != SPEAKER_SR:
                         rir = resample_audio(rir, rsr, SPEAKER_SR, axis=-1)
-                    rir = rir[: SPEAKER_SR]
                     if rir.size > 8:
-                        rir = rir / max(float(np.sqrt(np.mean(rir ** 2))), 1e-6)
-                        wet = fftconvolve(wav_np, rir, mode="full")[: wav_np.size].astype(np.float32)
+                        wet = _convolve_rir_unity(wav_np, rir)
                         wet_t = torch.from_numpy(np.ascontiguousarray(wet)).unsqueeze(0).to(dev)
                         all_embs.append(export_net(frontend(wet_t)).float().cpu().numpy())
                         all_sids.extend(int(s) for s in sid_b)
