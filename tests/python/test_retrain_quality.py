@@ -77,6 +77,7 @@ def _build_spdmx_fixture_midi(
     key: str = "C",
     melodic_tracks: list[tuple[int, list[int]]] = (),
     drum_tracks: list[list[int]] = (),
+    note_ticks: int = 480,
 ) -> Path:
     import mido
 
@@ -87,20 +88,21 @@ def _build_spdmx_fixture_midi(
     meta.append(mido.MetaMessage("key_signature", key=key, time=0))
     mid.tracks.append(meta)
 
+    nt = max(1, int(note_ticks))
     for ch_idx, (prog, pitches) in enumerate(melodic_tracks):
         ch = ch_idx if ch_idx < 9 else ch_idx + 1
         tr = mido.MidiTrack()
         tr.append(mido.Message("program_change", channel=ch, program=int(prog), time=0))
         for p in pitches:
             tr.append(mido.Message("note_on", channel=ch, note=int(p), velocity=100, time=0))
-            tr.append(mido.Message("note_off", channel=ch, note=int(p), velocity=0, time=480))
+            tr.append(mido.Message("note_off", channel=ch, note=int(p), velocity=0, time=nt))
         mid.tracks.append(tr)
 
     for drum_notes in drum_tracks:
         tr = mido.MidiTrack()
         for dn in drum_notes:
             tr.append(mido.Message("note_on", channel=9, note=int(dn), velocity=108, time=0))
-            tr.append(mido.Message("note_off", channel=9, note=int(dn), velocity=0, time=480))
+            tr.append(mido.Message("note_off", channel=9, note=int(dn), velocity=0, time=nt))
         mid.tracks.append(tr)
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1185,6 +1187,7 @@ def test_spdmx_target_projected_manifests_lazy_midi_parity_and_metadata_blocklis
                 (40, [67 + (k % 10) for k in range(36)]),  # track 2: strings (midi_ddsp -> hf_cutoff 8000)
             ],
             drum_tracks=[[36] * 20, [38] * 20],            # tracks 3,4: separated kick + snare stems
+            note_ticks=40,                                 # 48 * 40 = 1920 ticks = exact 2.0s synced with 2.0s FLAC
         )
         for tr, prog, is_d, cat, bk in (
             (0, 0, "False", "piano", "fluidsynth"),
@@ -2947,11 +2950,12 @@ def test_cutover_cli_check_fail_closed_and_atomic_12_model_apply(tmp_path: Path)
         assert leg["clean_room_retrain_required"] is False
         assert leg["replaced_by"] == list(expected_replacements)
 
-    # 6. B-R3: Live pre-cutover deploy files stay ACESTEP_CLEAN_ROOM_ONLY=false; cutover --apply flips to true ONLY once all 12 models graduate
+    # 6. B-R3: Live post-12/12-cutover deploy files enforce ACESTEP_CLEAN_ROOM_ONLY=true;
+    #    simulated pre-cutover deploy files verify cutover --apply flips to true ONLY once all 12 models graduate.
     live_deploy_mjs = (BACKEND_ROOT / "deploy.mjs").read_text(encoding="utf-8")
     live_cr_yaml = (BACKEND_ROOT / "deploy" / "gpu.yaml").read_text(encoding="utf-8")
-    assert "'ACESTEP_CLEAN_ROOM_ONLY=false'" in live_deploy_mjs
-    assert '- name: ACESTEP_CLEAN_ROOM_ONLY\n              value: "false"' in live_cr_yaml
+    assert "'ACESTEP_CLEAN_ROOM_ONLY=true'" in live_deploy_mjs
+    assert '- name: ACESTEP_CLEAN_ROOM_ONLY\n              value: "true"' in live_cr_yaml
 
     sim_repo = tmp_path / "sim_backend"
     (sim_repo / "worker").mkdir(parents=True)
@@ -2960,8 +2964,17 @@ def test_cutover_cli_check_fail_closed_and_atomic_12_model_apply(tmp_path: Path)
     sim_deploy_mjs = sim_repo / "deploy.mjs"
     sim_cr_yaml = sim_repo / "deploy" / "gpu.yaml"
     sim_manifest.write_bytes(original_bytes)
-    sim_deploy_mjs.write_text(live_deploy_mjs, encoding="utf-8")
-    sim_cr_yaml.write_text(live_cr_yaml, encoding="utf-8")
+    sim_deploy_mjs.write_text(
+        live_deploy_mjs.replace("'ACESTEP_CLEAN_ROOM_ONLY=true'", "'ACESTEP_CLEAN_ROOM_ONLY=false'"),
+        encoding="utf-8",
+    )
+    sim_cr_yaml.write_text(
+        live_cr_yaml.replace(
+            '- name: ACESTEP_CLEAN_ROOM_ONLY\n              value: "true"',
+            '- name: ACESTEP_CLEAN_ROOM_ONLY\n              value: "false"',
+        ),
+        encoding="utf-8",
+    )
 
     # Partial cutover (--model hsvc-base) MUST NOT flip ACESTEP_CLEAN_ROOM_ONLY yet
     assert cutover.main(["--apply", "--model", "hsvc-base", "--manifest", str(sim_manifest), "--local-root", str(mirror)]) == 0
@@ -3694,9 +3707,25 @@ def test_a0_msst_drum_kit_achievable_f1_raw_mimo_null_and_leakage_free_val_split
     s_p = _write_pcm16_wav(tmp_path / "snare.wav", snare_w, sr=sr)
     h_p = _write_pcm16_wav(tmp_path / "hihat.wav", hihat_w, sr=sr)
     c_p = _write_pcm16_wav(tmp_path / "cym.wav", cym_w, sr=sr)
+
+    def _oracle_drum_burst(times: list[float], freq_hz: float, amp: float) -> np.ndarray:
+        wav = np.zeros(sr, dtype=np.float32)
+        blen = int(round(0.040 * sr))
+        tb = np.arange(blen, dtype=np.float32) / float(sr)
+        pulse = (amp * np.exp(-tb / 0.008) * np.sin(2.0 * np.pi * freq_hz * tb)).astype(np.float32)
+        for ts in times:
+            i0 = int(round(ts * sr))
+            i1 = min(sr, i0 + blen)
+            wav[i0:i1] += pulse[: i1 - i0]
+        return wav
+
+    dk_k_p = _write_pcm16_wav(tmp_path / "dk_kick.wav", _oracle_drum_burst([0.10, 0.55], 60.0, 0.5), sr=sr)
+    dk_s_p = _write_pcm16_wav(tmp_path / "dk_snare.wav", _oracle_drum_burst([0.10], 220.0, 0.45), sr=sr)
+    dk_h_p = _write_pcm16_wav(tmp_path / "dk_hihat.wav", _oracle_drum_burst([0.30], 6000.0, 0.35), sr=sr)
+    dk_c_p = _write_pcm16_wav(tmp_path / "dk_cym.wav", _oracle_drum_burst([0.80], 8000.0, 0.30), sr=sr)
     dk_rec = {
         "song_id": "dk_oracle",
-        "stems": {"kick": str(k_p), "snare": str(s_p), "hihat": str(h_p), "cymbals": str(c_p)},
+        "stems": {"kick": str(dk_k_p), "snare": str(dk_s_p), "hihat": str(dk_h_p), "cymbals": str(dk_c_p)},
         "drum_onsets": events,
     }
     ds_dk = msst.MultitrackStemDataset(
@@ -3987,14 +4016,14 @@ def test_a0_stage_spdmx_2part_zipslip_https_splits_and_speaker_oos_nap(tmp_path:
     for spk_mid in ("redimnet2-clean", "tidyvoice-nap-clean"):
         audit = wm_by_id[spk_mid]["training_data_audit"]
         for tok in (
-            "librispeech-cc-by-4.0",
-            "libritts-r-cc-by-4.0",
-            "mls-cc-by-4.0",
-            "vctk-odc-by-1.0",
-            "vocalset-cc-by-4.0",
-            "lem-singing-cc-by-4.0",
-            "jacrc-cc-by-4.0",
-            "ccmixter-cc-by-4.0",
+            "librispeech:CC-BY-4.0",
+            "libritts_r:CC-BY-4.0",
+            "mls:CC-BY-4.0",
+            "vctk:ODC-By-1.0",
+            "vocalset:CC-BY-4.0",
+            "lem_singing:CC-BY-4.0",
+            "jacrc:CC-BY-4.0",
+            "ccmixter_clean:CC-BY-4.0",
         ):
             assert tok in audit, f"Missing {tok} in {spk_mid} training_data_audit"
     assert wm_by_id["livesynth-clean"]["gcs_prefix"].endswith("/livesynth_clean.safetensors")
@@ -5208,13 +5237,13 @@ def test_beat_nms_peak_centering_and_beatsync_viterbi_downbeat_decoding():
                 ref_dbs.append(t_sec)
                 # Shift every 3rd downbeat by ±1 frame to test beat-synchronous [b-1, b+1] locking
                 offset = (-1 if (k // meter) % 3 == 1 else (1 if (k // meter) % 3 == 2 else 0))
-                # Inject a weak beat-1 dip on bar 5 (below 0.50, recovered cleanly by Viterbi bar phase!)
-                val = 0.36 if (k // meter) == 5 else float(rng.uniform(0.76, 0.95))
+                # Inject a weak beat-1 dip on bar 5 (below 0.35, recovered cleanly by Viterbi bar phase!)
+                val = 0.24 if (k // meter) == 5 else float(rng.uniform(0.76, 0.95))
                 db_p[fi + offset] = val
             else:
                 # Secondary accent on beat-3 (4/4) or beat-4 (6/8) + spurious beat-2 noise spike on bar 3 & bar 9
                 if (meter == 4 and k % 4 == 2) or (meter == 6 and k % 6 == 3):
-                    db_p[fi] = float(rng.uniform(0.18, 0.34))
+                    db_p[fi] = float(rng.uniform(0.12, 0.24))
                 if k % meter == 1 and (k // meter) in (3, 9):
                     db_p[fi] = 0.72  # spurious adjacent beat-2 spike that MUST be rejected
             # Inject massive off-beat orphan downbeat spike halfway between beats (must NEVER fire!)
@@ -5240,12 +5269,12 @@ def test_beat_nms_peak_centering_and_beatsync_viterbi_downbeat_decoding():
         cutoff_t = float(cutoff_fi - 2) / float(beat.BEAT_FPS) - 0.05
         assert np.array_equal(est_db_c[est_db_c < cutoff_t], est_db_c_fut[est_db_c_fut < cutoff_t])
 
-    # 3. All-negative / silent track emits exact 0 beats and 0 downbeats (HMM NONE state)
+    # 3. All-negative / silent track emits exact 0 beats and 0 downbeats (< 0.05 silence guard)
     low_b = np.full(400, 0.03, dtype=np.float32)
     low_db = np.full(400, 0.02, dtype=np.float32)
     z_b, z_db = beat.decode_beats_and_downbeats(low_b, low_db, label_shift_frames=2)
     assert z_b.size == 0 and z_db.size == 0
-    # Detected beats with all-zero downbeat probs emit exact 0 downbeats (no forced periodic FPs)
+    # Detected beats with sub-0.05 downbeat probs emit exact 0 downbeats (no forced periodic FPs)
     only_b = np.zeros(400, dtype=np.float32)
     for fi in range(25, 375, 25):
         only_b[fi] = 0.92
@@ -5363,6 +5392,3031 @@ def test_beat_distributed_rhythm_balanced_sampler_stratified_eval_and_gates(tmp_
     assert parity["onnx_max_diff"] <= 1e-4, parity
     assert parity["fp16_logit_mae"] < 0.01, parity
     assert parity["fp16_f1_drop"] <= 0.005, parity
+
+
+# ---------------------------------------------------------------------------
+# 22. muscriptor.py SOTA Calibration, Unity-L2 RIR, --init-from & WebGPU EMA
+# ---------------------------------------------------------------------------
+
+def test_muscriptor_bayes_calibration_rir_unity_l2_init_from_and_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Prove unity-L2 pre-delay-stripped RIR (<= +0.5 dB, 0-frame shift), calibrated prior biases (-5/-3/-5),
+    Bayes-calibrated compute_muscriptor_loss (pos_weight=1.0, 1.5*l_vel), vel-aware best_ckpt selection,
+    --init-from warm-start + Spot resume precedence, and locked MUSCRIPTOR_QUALITY_GATES."""
+    _ensure_retrain_path()
+    import inspect
+    import math
+    import random
+    import common
+    import corpora
+    import cutover
+    import muscriptor
+
+    # 1. Locked quality gates (0.88 / 0.76 / 0.82 / 1e-4) + cutover.py parity + decoder defaults untouched
+    expected_gates = {
+        "onset_f1": ("ge", 0.88),
+        "onset_offset_f1": ("ge", 0.76),
+        "onset_vel_f1": ("ge", 0.82),
+        "onnx_max_diff": ("le", 1e-4),
+    }
+    assert muscriptor.MUSCRIPTOR_QUALITY_GATES == expected_gates
+    assert dict(cutover.TARGET_BY_KEY["muscriptor-clean"].gates) == expected_gates
+    dec_sig = inspect.signature(muscriptor.decode_piano_roll_to_midi)
+    assert float(dec_sig.parameters["onset_thresh"].default) == 0.5
+    assert float(dec_sig.parameters["frame_thresh"].default) == 0.4
+    assert float(dec_sig.parameters["offset_thresh"].default) == 0.5
+    assert not hasattr(muscriptor, "_asymmetric_focal_bce")
+
+    # 2. Prior-calibrated head biases (-5.0 onset/offset, -3.0 frame)
+    net = muscriptor.MuScriptor(n_mels=64, dim=32, depth=1, heads=4, ff_mult=2)
+    assert torch.allclose(net.onset_head.bias, torch.full((muscriptor.NUM_KEYS,), -5.0), atol=1e-6)
+    assert torch.allclose(net.offset_head.bias, torch.full((muscriptor.NUM_KEYS,), -5.0), atol=1e-6)
+    assert torch.allclose(net.frame_head.bias, torch.full((muscriptor.NUM_KEYS,), -3.0), atol=1e-6)
+
+    # 3. Exact closed-form loss formula (2.0*l_on + 1.0*l_fr + 0.8*l_off + 1.5*l_vel, pos_weight=1.0)
+    #    and Bayes-calibrated posterior convergence without all-zero collapse on sparse 88-key targets
+    torch.manual_seed(788)
+    on_l = torch.randn(2, 12, muscriptor.NUM_KEYS, requires_grad=True)
+    fr_l = torch.randn(2, 12, muscriptor.NUM_KEYS, requires_grad=True)
+    off_l = torch.randn(2, 12, muscriptor.NUM_KEYS, requires_grad=True)
+    vel_p = torch.rand(2, 12, muscriptor.NUM_KEYS, requires_grad=True)
+    on_t = torch.zeros(2, 12, muscriptor.NUM_KEYS)
+    fr_t = torch.zeros(2, 12, muscriptor.NUM_KEYS)
+    off_t = torch.zeros(2, 12, muscriptor.NUM_KEYS)
+    vel_t = torch.zeros(2, 12, muscriptor.NUM_KEYS)
+    on_t[:, 3, 39] = 1.0
+    fr_t[:, 3:8, 39] = 1.0
+    off_t[:, 8, 39] = 1.0
+    vel_t[:, 3, 39] = 0.78
+
+    loss_val = muscriptor.compute_muscriptor_loss(on_l, fr_l, off_l, vel_p, on_t, fr_t, off_t, vel_t)
+    ref_l_on = torch.nn.functional.binary_cross_entropy_with_logits(on_l.detach(), on_t)
+    ref_l_fr = torch.nn.functional.binary_cross_entropy_with_logits(fr_l.detach(), fr_t)
+    ref_l_off = torch.nn.functional.binary_cross_entropy_with_logits(off_l.detach(), off_t)
+    mask = (on_t > 0.5).float()
+    ref_l_vel = (
+        torch.nn.functional.smooth_l1_loss(vel_p.detach(), vel_t, reduction="none") * mask
+    ).sum() / mask.sum().clamp_min(1.0)
+    expected_loss = 2.0 * ref_l_on + 1.0 * ref_l_fr + 0.8 * ref_l_off + 1.5 * ref_l_vel
+    assert float(loss_val.item()) == pytest.approx(float(expected_loss.item()), abs=1e-6)
+    loss_val.backward()
+    assert all(t.grad is not None and torch.isfinite(t.grad).all() for t in (on_l, fr_l, off_l, vel_p))
+    # Verify exact 1.5x velocity gradient weight on active onset cells (zero on silent cells)
+    expected_vel_grad = (
+        1.5 * (vel_p.detach() - vel_t) / mask.sum()
+    ) * mask  # |vel_p - vel_t| <= 1.0 -> exact L2 branch of SmoothL1(beta=1.0)
+    assert torch.allclose(vel_p.grad, expected_vel_grad, atol=1e-6)
+
+    # Sparse Bernoulli posterior calibration proof (no threshold shift, no all-zero collapse)
+    n_batch, n_frames = 100, 16
+    b_on = torch.zeros((n_batch, n_frames, muscriptor.NUM_KEYS), dtype=torch.float32)
+    b_fr = torch.zeros((n_batch, n_frames, muscriptor.NUM_KEYS), dtype=torch.float32)
+    b_off = torch.zeros((n_batch, n_frames, muscriptor.NUM_KEYS), dtype=torch.float32)
+    b_vel = torch.zeros((n_batch, n_frames, muscriptor.NUM_KEYS), dtype=torch.float32)
+    # Ambiguous false-positive candidate (key 10 @ f=4): q = 0.25 / 0.20 / 0.15 (MUST stay < 0.50)
+    b_on[:25, 4, 10] = 1.0
+    b_fr[:20, 4, 10] = 1.0
+    b_off[:15, 4, 10] = 1.0
+    b_vel[:25, 4, 10] = 0.40
+    # True polyphonic note (key 20 @ f=8): q = 0.85 / 0.90 / 0.80, vel = 0.72 (MUST stay > 0.50)
+    b_on[:85, 8, 20] = 1.0
+    b_fr[:90, 8, 20] = 1.0
+    b_off[:80, 8, 20] = 1.0
+    b_vel[:85, 8, 20] = 0.72
+
+    z_on = torch.full((1, n_frames, muscriptor.NUM_KEYS), -5.0, requires_grad=True)
+    z_fr = torch.full((1, n_frames, muscriptor.NUM_KEYS), -3.0, requires_grad=True)
+    z_off = torch.full((1, n_frames, muscriptor.NUM_KEYS), -5.0, requires_grad=True)
+    z_vel = torch.zeros((1, n_frames, muscriptor.NUM_KEYS), requires_grad=True)
+    opt_cal = torch.optim.Adam([z_on, z_fr, z_off, z_vel], lr=0.2)
+    init_cal_loss: Optional[float] = None
+    last_cal_loss: float = float("inf")
+    for _ in range(300):
+        opt_cal.zero_grad()
+        cur = muscriptor.compute_muscriptor_loss(
+            z_on.expand(n_batch, -1, -1),
+            z_fr.expand(n_batch, -1, -1),
+            z_off.expand(n_batch, -1, -1),
+            torch.sigmoid(z_vel).expand(n_batch, -1, -1),
+            b_on,
+            b_fr,
+            b_off,
+            b_vel,
+        )
+        assert torch.isfinite(cur)
+        if init_cal_loss is None:
+            init_cal_loss = float(cur.item())
+        last_cal_loss = float(cur.item())
+        cur.backward()
+        opt_cal.step()
+    assert init_cal_loss is not None and last_cal_loss < init_cal_loss
+
+    p_on = torch.sigmoid(z_on.detach())[0]
+    p_fr = torch.sigmoid(z_fr.detach())[0]
+    p_off = torch.sigmoid(z_off.detach())[0]
+    p_vel = torch.sigmoid(z_vel.detach())[0]
+    assert abs(float(p_on[4, 10].item()) - 0.25) < 0.015 and float(p_on[4, 10].item()) < 0.50
+    assert abs(float(p_fr[4, 10].item()) - 0.20) < 0.015
+    assert abs(float(p_off[4, 10].item()) - 0.15) < 0.015
+    assert abs(float(p_on[8, 20].item()) - 0.85) < 0.015 and float(p_on[8, 20].item()) > 0.50
+    assert abs(float(p_fr[8, 20].item()) - 0.90) < 0.015
+    assert abs(float(p_off[8, 20].item()) - 0.80) < 0.015
+    assert abs(float(p_vel[8, 20].item()) - 0.72) < 0.015
+    assert float(p_on[12, 30].item()) < 0.01
+
+    # 4. RIR augmentation preserves unity L2 energy (<= +0.5 dB, NOT +42 dB) & strips 99.7 ms pre-delay (0-frame shift)
+    sr = muscriptor.AMT_SAMPLE_RATE
+    rng = np.random.default_rng(788)
+    n_sig = sr * 4
+    dry_wav = np.zeros(n_sig, dtype=np.float32)
+    note_times = [0.5, 1.0, 1.5, 2.0, 2.5, 3.0]
+    ref_notes: list[dict[str, Any]] = []
+    for t0 in note_times:
+        i0 = int(round(t0 * sr))
+        # Sharp broadband burst so impulse peak is unambiguous at 50 Hz (480-sample hop)
+        dry_wav[i0 : i0 + 8] = 0.7
+        ref_notes.append({"pitch": 60, "start_sec": t0, "end_sec": t0 + 0.25, "velocity": 100})
+    wav_p = _write_pcm16_wav(tmp_path / "amt_rir_dry.wav", dry_wav, sr=sr)
+
+    # Realistic 1.2s delayed room RIR with exact 99.7 ms (2393 samples) silent pre-delay + decaying tail
+    pre_delay = 2393
+    rir_len = int(sr * 1.2)
+    rir = np.zeros(rir_len, dtype=np.float32)
+    tail_len = rir_len - pre_delay
+    decay = np.exp(-np.arange(tail_len, dtype=np.float32) / (0.12 * sr))
+    rir[pre_delay:] = (0.04 * decay * rng.standard_normal(tail_len)).astype(np.float32)
+    rir[pre_delay] = 0.85  # unambiguous direct-path peak at 99.7 ms pre-delay
+    rir_p = _write_pcm16_wav(tmp_path / "delayed_parir.wav", rir, sr=sr)
+
+    # Direct unit test on _convolve_aligned_unity_rir: 0-sample lag, unity L2 energy, zero-RIR passthrough
+    unit_imp = np.zeros(sr, dtype=np.float32)
+    unit_imp[1200] = 1.0
+    delayed_delta = np.zeros(sr, dtype=np.float32)
+    delayed_delta[pre_delay] = 0.42
+    conv_delta = muscriptor._convolve_aligned_unity_rir(unit_imp, delayed_delta, max_len=sr)
+    assert int(np.argmax(np.abs(conv_delta))) == 1200
+    assert float(conv_delta[1200]) == pytest.approx(1.0, abs=1e-5)
+    assert np.array_equal(muscriptor._convolve_aligned_unity_rir(unit_imp, np.zeros(sr, dtype=np.float32)), unit_imp)
+
+    captured_wavs: list[np.ndarray] = []
+    orig_compute_mel = muscriptor.compute_amt_log_mel
+
+    def _spy_compute_mel(mono: np.ndarray, sample_rate: int, *, n_mels: int = muscriptor.AMT_N_MELS_FLAGSHIP):
+        captured_wavs.append(np.asarray(mono, dtype=np.float32).copy())
+        return orig_compute_mel(mono, sample_rate, n_mels=n_mels)
+
+    monkeypatch.setattr(muscriptor, "compute_amt_log_mel", _spy_compute_mel)
+
+    rec_rir = {"audio_path": str(wav_p), "instrument": "piano", "notes": ref_notes}
+    ds_dry = muscriptor.AmtCorpusDataset([rec_rir], n_mels=64, seq_frames=180, augment=True, rir_paths=[])
+    ds_rir = muscriptor.AmtCorpusDataset([rec_rir], n_mels=64, seq_frames=180, augment=True, rir_paths=[str(rir_p)])
+
+    orig_random = random.random
+    orig_randint = random.randint
+    try:
+        random.random = lambda: 0.99  # skip pitch-shift
+        random.randint = lambda a, b: a  # crop start s0 = 0
+        _mel_dry, _on_dry, _, _, _, _ = ds_dry[0]
+        wav_dry_seen = captured_wavs[-1]
+
+        draws = iter([0.99, 0.01])  # skip pitch-shift (0.99 >= 0.50), trigger RIR (0.01 < 0.30)
+        random.random = lambda: next(draws, 0.99)
+        random.randint = lambda a, b: a  # crop start s0 = 0
+        mel_rir, on_rir, _, _, _, _ = ds_rir[0]
+    finally:
+        random.random = orig_random
+        random.randint = orig_randint
+
+    wav_rir_seen = captured_wavs[-1]
+    assert wav_rir_seen.shape == wav_dry_seen.shape
+    assert not np.allclose(wav_rir_seen, wav_dry_seen), "RIR convolution did not execute"
+    e_dry = float(np.sum(wav_dry_seen.astype(np.float64) ** 2))
+    e_rir = float(np.sum(wav_rir_seen.astype(np.float64) ** 2))
+    gain_db = 10.0 * np.log10(max(e_rir, 1e-12) / max(e_dry, 1e-12))
+    assert -1.5 <= gain_db <= 0.5, f"Expected unity L2 RIR gain <= +0.5 dB, got {gain_db:+.2f} dB"
+
+    # Zero frame shift despite 99.7 ms (~5-frame) pre-delay in raw RIR
+    frame_energy = mel_rir.numpy().sum(axis=1)
+    onset_frames = np.where(on_rir[:, 60 - muscriptor.MIDI_MIN].numpy() >= 0.999)[0]
+    assert len(onset_frames) >= 4
+    for fi in onset_frames:
+        fi_int = int(fi)
+        if 6 <= fi_int < 170:
+            local_peak = fi_int - 2 + int(np.argmax(frame_energy[fi_int - 2 : fi_int + 8]))
+            assert local_peak == fi_int, f"99.7 ms RIR pre-delay shifted onset: expected {fi_int}, got {local_peak}"
+
+    monkeypatch.setattr(muscriptor, "compute_amt_log_mel", orig_compute_mel)
+
+    # 5. --init-from / init_from warm-start loads both model & EMA with fresh optim/sched,
+    #    best_ckpt score includes onset_vel_f1, and latest_ckpt.pt takes precedence on Spot resume
+    t_clip = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    clip_wav = (0.25 * np.sin(2.0 * np.pi * 261.63 * t_clip)).astype(np.float32)
+    train_wav = _write_pcm16_wav(tmp_path / "train_0.wav", clip_wav, sr=sr)
+    val_wav = _write_pcm16_wav(tmp_path / "val_0.wav", clip_wav, sr=sr)
+    manifest = corpora.build_clean_manifest(
+        target="muscriptor",
+        corpus_ids=("spdmx",),
+        train_items=[
+            {
+                "song_id": "spdmx_train_0",
+                "audio_path": str(train_wav),
+                "instrument": "piano",
+                "notes": [{"pitch": 60, "start_sec": 0.2, "end_sec": 0.8, "velocity": 96}],
+            }
+        ],
+        val_items=[
+            {
+                "song_id": "spdmx_val_0",
+                "audio_path": str(val_wav),
+                "instrument": "piano",
+                "notes": [{"pitch": 60, "start_sec": 0.2, "end_sec": 0.8, "velocity": 96}],
+            }
+        ],
+    )
+    manifest_p = tmp_path / "manifest.json"
+    manifest_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Build a distinct warm-start checkpoint (simulating step=244k best_ckpt.pt)
+    torch.manual_seed(244)
+    src_model = muscriptor.MuScriptor(n_mels=64, dim=32, depth=1, heads=4, ff_mult=2)
+    with torch.no_grad():
+        src_model.onset_head.bias.fill_(-4.25)
+    src_state = {k: v.detach().cpu().clone() for k, v in src_model.state_dict().items()}
+    source_ckpt = tmp_path / "source_best_244k.pt"
+    common.save_checkpoint_atomic(
+        {"step": 244000, "best_f1": 1.31, "model": src_state, "val_metrics": {"onset_f1": 0.884}},
+        source_ckpt,
+    )
+
+    # 5a. Fail-closed on missing or malformed --init-from
+    with pytest.raises(FileNotFoundError):
+        muscriptor.train_muscriptor(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "run_missing",
+            steps=1,
+            batch_size=1,
+            n_mels=64,
+            dim=32,
+            depth=1,
+            heads=4,
+            ff_mult=2,
+            distill_steps=0,
+            grad_checkpoint=False,
+            enforce_quality_gates=False,
+            init_from=tmp_path / "does_not_exist.pt",
+            device="cpu",
+        )
+    bad_ckpt = tmp_path / "bad_init.pt"
+    common.save_checkpoint_atomic({"step": 10}, bad_ckpt)
+    with pytest.raises(ValueError, match="model"):
+        muscriptor.train_muscriptor(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "run_bad",
+            steps=1,
+            batch_size=1,
+            n_mels=64,
+            dim=32,
+            depth=1,
+            heads=4,
+            ff_mult=2,
+            distill_steps=0,
+            grad_checkpoint=False,
+            enforce_quality_gates=False,
+            init_from=bad_ckpt,
+            device="cpu",
+        )
+
+    # 5b. Warm-start run (no latest_ckpt.pt): loads model + EMA bit-identically with fresh optim/sched
+    run_dir = tmp_path / "polish_run"
+    ema_init_snapshots: list[dict[str, torch.Tensor]] = []
+    orig_ema_cls = muscriptor.ModelEMA
+
+    class _SpyEMA(orig_ema_cls):
+        def __init__(self, m: Any, *, decay: float = 0.999) -> None:
+            super().__init__(m, decay=decay)
+            ema_init_snapshots.append({k: v.detach().cpu().clone() for k, v in self.shadow.items()})
+
+    eval_seq = iter(
+        [
+            {"onset_f1": 0.90, "onset_offset_f1": 0.80, "onset_vel_f1": 0.70},  # step 1 -> score 1.65
+            {"onset_f1": 0.90, "onset_offset_f1": 0.80, "onset_vel_f1": 0.86},  # step 2 -> score 1.73 (vel gain!)
+        ]
+    )
+    monkeypatch.setattr(muscriptor, "ModelEMA", _SpyEMA)
+    monkeypatch.setattr(muscriptor, "evaluate_muscriptor", lambda *_a, **_kw: next(eval_seq))
+
+    muscriptor.train_muscriptor(
+        manifest_path=manifest_p,
+        out_dir=run_dir,
+        steps=1,
+        batch_size=1,
+        lr=8e-5,
+        warmup_steps=1,
+        n_mels=64,
+        dim=32,
+        depth=1,
+        heads=4,
+        ff_mult=2,
+        distill_steps=0,
+        save_every=1,
+        eval_every=1,
+        grad_checkpoint=False,
+        enforce_quality_gates=False,
+        init_from=source_ckpt,
+        device="cpu",
+    )
+
+    # Second ModelEMA construction synced directly to warm-start source_ckpt weights
+    assert len(ema_init_snapshots) == 2
+    for k, src_t in src_state.items():
+        if src_t.is_floating_point():
+            assert torch.allclose(ema_init_snapshots[-1][k], src_t.float(), atol=0.0), f"EMA mismatch on {k}"
+        else:
+            assert torch.equal(ema_init_snapshots[-1][k], src_t), f"EMA buffer mismatch on {k}"
+
+    ckpt_s1 = common.load_checkpoint_safe(run_dir / "latest_ckpt.pt")
+    best_s1 = common.load_checkpoint_safe(run_dir / "best_ckpt.pt")
+    assert ckpt_s1 is not None and best_s1 is not None
+    assert ckpt_s1["step"] == 1  # fresh step counter, NOT 244001!
+    assert ckpt_s1["sched"]["last_epoch"] == 1
+    assert ckpt_s1["optim"]["param_groups"][0]["initial_lr"] == pytest.approx(8e-5)
+    assert best_s1["step"] == 1
+    assert best_s1["best_f1"] == pytest.approx(0.90 + 0.5 * 0.80 + 0.5 * 0.70, abs=1e-6)
+    # Weights evolved slightly from -4.25 (NOT from default -5.0 init!)
+    bias_s1 = ckpt_s1["model"]["onset_head.bias"].clone()
+    assert float((bias_s1 - (-4.25)).abs().max().item()) < 0.05
+
+    # 5c. Spot resume with --init-from STILL passed: latest_ckpt.pt takes precedence over init_from!
+    ema_init_snapshots.clear()
+    step_calls = 0
+    orig_loss_fn = muscriptor.compute_muscriptor_loss
+
+    def _count_loss(*args: Any, **kwargs: Any):
+        nonlocal step_calls
+        step_calls += 1
+        return orig_loss_fn(*args, **kwargs)
+
+    monkeypatch.setattr(muscriptor, "compute_muscriptor_loss", _count_loss)
+    muscriptor.train_muscriptor(
+        manifest_path=manifest_p,
+        out_dir=run_dir,
+        steps=2,
+        batch_size=1,
+        lr=8e-5,
+        warmup_steps=1,
+        n_mels=64,
+        dim=32,
+        depth=1,
+        heads=4,
+        ff_mult=2,
+        distill_steps=0,
+        save_every=1,
+        eval_every=1,
+        grad_checkpoint=False,
+        enforce_quality_gates=False,
+        init_from=source_ckpt,
+        device="cpu",
+    )
+    assert step_calls == 1, f"Expected Spot resume to run only step 1->2, ran {step_calls} steps"
+    assert len(ema_init_snapshots) == 1, "Spot resume must NOT re-init EMA from init_from when latest_ckpt.pt exists"
+    ckpt_s2 = common.load_checkpoint_safe(run_dir / "latest_ckpt.pt")
+    best_s2 = common.load_checkpoint_safe(run_dir / "best_ckpt.pt")
+    assert ckpt_s2 is not None and best_s2 is not None
+    assert ckpt_s2["step"] == 2 and ckpt_s2["sched"]["last_epoch"] == 2
+    # Higher onset_vel_f1 alone (0.70 -> 0.86) crosses ALL 3 eval gates and promotes best_ckpt.pt (+10.0 gate tier)!
+    assert best_s2["step"] == 2
+    assert best_s2["best_f1"] == pytest.approx(10.0 + 0.90 + 0.5 * 0.80 + 0.5 * 0.86, abs=1e-6)
+
+    # Gate-aware _muscriptor_checkpoint_score: ANY all-gates-passing ckpt strictly beats a higher-onset gate-failing ckpt
+    score_pass_min = muscriptor._muscriptor_checkpoint_score(
+        {"onset_f1": 0.88, "onset_offset_f1": 0.76, "onset_vel_f1": 0.82}
+    )
+    score_fail_vel = muscriptor._muscriptor_checkpoint_score(
+        {"onset_f1": 0.98, "onset_offset_f1": 0.95, "onset_vel_f1": 0.819}
+    )
+    assert score_pass_min == pytest.approx(10.0 + 0.88 + 0.38 + 0.41, abs=1e-6)
+    assert score_fail_vel == pytest.approx(0.98 + 0.475 + 0.4095, abs=1e-6)
+    assert score_pass_min > score_fail_vel
+
+    # 5d. WebGPU student distillation exports FINAL converged ModelEMA weights (NEVER reverts to an early noisy-batch low-loss step!)
+    import onnxruntime as ort
+    from torch.utils.data import DataLoader, TensorDataset
+
+    monkeypatch.setattr(muscriptor, "ModelEMA", orig_ema_cls)
+    monkeypatch.setattr(muscriptor, "compute_muscriptor_loss", orig_loss_fn)
+    torch.manual_seed(790)
+    teacher = muscriptor.MuScriptor(n_mels=64, dim=32, depth=1, heads=4, ff_mult=2).eval()
+    # Batch 0: pure silence (near-zero loss at step 1); Batches 1..3: dense notes (higher loss at steps 2..4)
+    # Old student_best_ckpt logic froze at step 1; fixed exporter MUST export final step-4 ModelEMA weights!
+    d_mel = torch.randn(4, 16, 64)
+    d_on = torch.zeros(4, 16, muscriptor.NUM_KEYS)
+    d_fr = torch.zeros(4, 16, muscriptor.NUM_KEYS)
+    d_off = torch.zeros(4, 16, muscriptor.NUM_KEYS)
+    d_vel = torch.zeros(4, 16, muscriptor.NUM_KEYS)
+    d_on[1:, 4, 30:40] = 1.0
+    d_fr[1:, 4:10, 30:40] = 1.0
+    d_off[1:, 10, 30:40] = 1.0
+    d_vel[1:, 4, 30:40] = 0.85
+    d_inst = torch.zeros(4, dtype=torch.long)
+    d_loader = DataLoader(TensorDataset(d_mel, d_on, d_fr, d_off, d_vel, d_inst), batch_size=1, shuffle=False)
+
+    distill_dir = tmp_path / "distill_final_ema"
+    step1_student_state: dict[str, torch.Tensor] = {}
+    orig_save_atomic = muscriptor.save_checkpoint_atomic
+
+    def _capture_step1(state: dict[str, Any], path: Path) -> Path:
+        if path.name == "student_best_ckpt.pt" and state.get("step") == 1 and not step1_student_state:
+            step1_student_state.update({k: v.detach().cpu().clone() for k, v in state["student"].items()})
+        return orig_save_atomic(state, path)
+
+    monkeypatch.setattr(muscriptor, "save_checkpoint_atomic", _capture_step1)
+    wgpu_fp32, _ = muscriptor.export_muscriptor_webgpu_onnx(
+        teacher,
+        distill_dir,
+        distill_loader=d_loader,
+        distill_steps=4,
+        device="cpu",
+        student_dim=24,
+        student_depth=1,
+        student_heads=4,
+        save_every=1,
+    )
+    monkeypatch.setattr(muscriptor, "save_checkpoint_atomic", orig_save_atomic)
+
+    s_best = common.load_checkpoint_safe(distill_dir / "student_best_ckpt.pt")
+    s_latest = common.load_checkpoint_safe(distill_dir / "student_latest_ckpt.pt")
+    assert s_best is not None and s_latest is not None
+    assert s_best["step"] == 4, f"student_best_ckpt must track final step=4, got {s_best['step']}"
+    assert "student_ema" in s_latest and "sched" in s_latest
+    assert step1_student_state, "Expected step-1 snapshot to be captured"
+
+    # Verify exported ONNX matches final step-4 student_ema bit-for-bit (< 1e-4) and differs from step-1 weights
+    s_final_net = muscriptor.MuScriptor(n_mels=64, dim=24, depth=1, heads=4, ff_mult=3).eval()
+    s_final_net.load_state_dict(s_best["student"], strict=True)
+    s_step1_net = muscriptor.MuScriptor(n_mels=64, dim=24, depth=1, heads=4, ff_mult=3).eval()
+    s_step1_net.load_state_dict(step1_student_state, strict=True)
+    probe_x = d_mel[:1]
+    probe_i = d_inst[:1]
+    sess = ort.InferenceSession(str(wgpu_fp32), providers=["CPUExecutionProvider"])
+    ort_on = sess.run(None, {"log_mel": probe_x.numpy(), "instrument_id": probe_i.numpy()})[0]
+    with torch.no_grad():
+        final_on = s_final_net(probe_x, instrument_id=probe_i)[0].numpy()
+        step1_on = s_step1_net(probe_x, instrument_id=probe_i)[0].numpy()
+    assert float(np.max(np.abs(ort_on - final_on))) < 1e-4
+    assert float(np.max(np.abs(ort_on - step1_on))) > 1e-4, "Exported WebGPU student reverted to early step-1 weights!"
+
+    # 5e. CLI --init-from parses and forwards exact Path to train_muscriptor
+    captured_cli: dict[str, Any] = {}
+    monkeypatch.setattr(muscriptor, "train_muscriptor", lambda **kw: captured_cli.update(kw) or {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "muscriptor.py",
+            "--bucket",
+            "",
+            "--work-dir",
+            str(tmp_path / "cli_work"),
+            "--steps",
+            "20000",
+            "--lr",
+            "8e-5",
+            "--init-from",
+            str(source_ckpt),
+        ],
+    )
+    muscriptor.main()
+    assert captured_cli["init_from"] == source_ckpt
+    assert captured_cli["steps"] == 20000
+    assert captured_cli["lr"] == pytest.approx(8e-5)
+
+
+# ---------------------------------------------------------------------------
+# 23. stage.py MIDI Time-Signature Dedup, 15-State No-NONE HMM & beat.py --init-from
+# ---------------------------------------------------------------------------
+
+def test_stage_midi_dedup_no_none_hmm_analyze_parity_and_beat_init_from(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Prove Format-1 MIDI time_signature dedup (0 duplicates), 15-state no-NONE HMM + <0.05 guard,
+    bit-exact beat.py/analyze.py decoder parity, --init-from warm-start + Spot resume, and locked gates."""
+    _ensure_retrain_path()
+    import importlib.util
+    import inspect
+    import types
+    import mido
+    import beat
+    import common
+    import corpora
+    import stage
+
+    analyze_path = BACKEND_ROOT / "editing" / "analyze.py"
+    prev_librosa = sys.modules.get("librosa")
+    if prev_librosa is None:
+        sys.modules["librosa"] = types.ModuleType("librosa")
+    try:
+        spec = importlib.util.spec_from_file_location("tested_editing_analyze_parity", analyze_path)
+        assert spec is not None and spec.loader is not None
+        analyze = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyze)
+    finally:
+        if prev_librosa is None:
+            sys.modules.pop("librosa", None)
+        else:
+            sys.modules["librosa"] = prev_librosa
+
+    # 1. Multi-track Format-1 MIDI with 4 identical (tick=0, 4/4) time_signature events, a redundant
+    #    mid-bar (tick=1440, 4/4) event, and a real mid-song meter change (tick=1920, 3/4) on 3 tracks:
+    #    MUST emit 0 duplicate beats, 0 duplicate downbeats, never reset bar phase on redundant (4,4),
+    #    and switch cleanly to 3/4 at tick=1920 (t=2.0s) without boundary duplicates!
+    mid = mido.MidiFile(type=1, ticks_per_beat=480)
+    for tr_idx in range(4):
+        tr = mido.MidiTrack()
+        if tr_idx == 0:
+            tr.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))  # 120 BPM (0.5s/beat)
+        tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+        if tr_idx == 1:
+            # Redundant identical (4, 4) mid-bar at tick 1440 (beat 4 of bar 1) must NOT reset downbeat phase
+            tr.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=1440))
+            tr.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=480))  # tick 1920
+        elif tr_idx in (0, 2):
+            tr.append(mido.MetaMessage("time_signature", numerator=3, denominator=4, time=1920))
+        if tr_idx == 0:
+            tr.append(mido.Message("note_on", channel=0, note=60, velocity=96, time=0))
+            tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=2880))  # max_tick = 4800 (5.0s)
+        mid.tracks.append(tr)
+
+    midi_p = tmp_path / "format1_multitrack_dedup.mid"
+    mid.save(str(midi_p))
+    parsed = stage.parse_midi_annotations(midi_p)
+    # Ticks 0..1440 (4/4: 0.0..1.5; db at 0.0) + ticks 1920..4320 (3/4: 2.0..4.5; dbs at 2.0, 3.5);
+    # ZERO phantom EOF barline emitted at max_tick = 4800 (t = 5.0s)!
+    expected_beats = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]
+    expected_dbs = [0.0, 2.0, 3.5]
+    assert parsed["beats"] == expected_beats
+    assert parsed["downbeats"] == expected_dbs
+    assert 5.0 not in parsed["beats"] and 5.0 not in parsed["downbeats"]
+    assert parsed["max_time_sig_num"] == 4
+    assert len(parsed["beats"]) == len(set(parsed["beats"]))
+    assert len(parsed["downbeats"]) == len(set(parsed["downbeats"]))
+    assert all(parsed["beats"][i] < parsed["beats"][i + 1] for i in range(len(parsed["beats"]) - 1))
+
+    # Compound 6/8 beat subdivision (beat_ticks = tpb * 4 / 8 = 240 -> 0.25s @ 120 BPM) stays intact with zero EOF phantom
+    mid68 = mido.MidiFile(type=1, ticks_per_beat=480)
+    for _ in range(3):
+        tr = mido.MidiTrack()
+        tr.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+        tr.append(mido.MetaMessage("time_signature", numerator=6, denominator=8, time=0))
+        tr.append(mido.Message("note_on", channel=0, note=60, velocity=90, time=0))
+        tr.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=1440))
+        mid68.tracks.append(tr)
+    midi68_p = tmp_path / "m68.mid"
+    mid68.save(str(midi68_p))
+    parsed68 = stage.parse_midi_annotations(midi68_p)
+    assert parsed68["beats"] == [0.0, 0.25, 0.5, 0.75, 1.0, 1.25]
+    assert parsed68["downbeats"] == [0.0]
+    assert 1.5 not in parsed68["beats"] and 1.5 not in parsed68["downbeats"]
+    assert parsed68["max_time_sig_num"] == 6
+
+    # 2. 56-state no-NONE row-stochastic HMM (2,3,4,5,6,7,8,9,12) & calibrated default downbeat_threshold=0.35
+    assert beat.BEAT_METERS == (2, 3, 4, 5, 6, 7, 8, 9, 12)
+    assert analyze.BEAT_METERS == beat.BEAT_METERS
+    b_init, b_trans, b_is_db = beat._build_bar_phase_hmm(beat.BEAT_METERS)
+    a_init, a_trans, a_is_db, a_meters = analyze._build_bar_phase_hmm(analyze.BEAT_METERS)
+    assert b_init.shape == (56,) and b_trans.shape == (56, 56) and int(b_is_db.sum()) == 9
+    assert np.allclose(np.exp(b_init).sum(), 1.0, atol=1e-12)
+    b_row_sums = np.where(b_trans > -1e8, np.exp(b_trans), 0.0).sum(axis=1)
+    assert np.allclose(b_row_sums, 1.0, atol=1e-12)
+    assert np.array_equal(b_init, a_init)
+    assert np.array_equal(b_trans, a_trans)
+    assert np.array_equal(b_is_db, a_is_db)
+    assert a_meters.tolist() == [m for m in (2, 3, 4, 5, 6, 7, 8, 9, 12) for _ in range(m)]
+    assert float(inspect.signature(beat.decode_beats_and_downbeats).parameters["downbeat_threshold"].default) == 0.35
+    assert float(inspect.signature(analyze.decode_beats_and_downbeats).parameters["downbeat_threshold"].default) == 0.35
+
+    # Uncertain 4/4 track with calibrated p_db = 0.42 (where old NONE-state HMM at 0.50 collapsed to 0 downbeats!)
+    # MUST recover 100% of true 4/4 downbeats AND match analyze.py bit-for-bit (0.0 diff)!
+    n_bars = 12
+    n_beats = 4 * n_bars
+    step_f = 25
+    total_f = (n_beats + 3) * step_f
+    bp_42 = np.full(total_f, 0.02, dtype=np.float32)
+    dp_42 = np.full(total_f, 0.04, dtype=np.float32)
+    ref_b42: list[float] = []
+    ref_db42: list[float] = []
+    for k in range(n_beats):
+        fi = 25 + k * step_f
+        bp_42[fi] = 0.92
+        t_s = float(fi - 2) / float(beat.BEAT_FPS)
+        ref_b42.append(t_s)
+        if k % 4 == 0:
+            dp_42[fi] = 0.42
+            ref_db42.append(t_s)
+
+    est_b_beat, est_db_beat = beat.decode_beats_and_downbeats(bp_42, dp_42, label_shift_frames=2)
+    est_b_ana, est_db_ana, _, is_db_ana, meter_ana = analyze.decode_beats_and_downbeats(bp_42, dp_42, label_shift_frames=2)
+    assert beat._beat_f_measure(ref_b42, est_b_beat) == pytest.approx(1.0, abs=1e-9)
+    assert beat._beat_f_measure(ref_db42, est_db_beat) == pytest.approx(1.0, abs=1e-9)
+    assert meter_ana == 4 and analyze._format_time_signature(meter_ana) == "4/4"
+    assert int(np.sum(is_db_ana)) == n_bars
+    assert np.array_equal(est_b_beat, est_b_ana)
+    assert np.array_equal(est_db_beat, est_db_ana)
+
+    # Silence / arhythmic guard (< 0.05): returns 0 downbeats in both beat.py (offline + causal) and analyze.py
+    dp_silent = np.full(total_f, 0.049, dtype=np.float32)
+    sb_b, sdb_b = beat.decode_beats_and_downbeats(bp_42, dp_silent, label_shift_frames=2)
+    sb_bc, sdb_bc = beat.decode_beats_and_downbeats(bp_42, dp_silent, label_shift_frames=2, causal=True)
+    sb_a, sdb_a, _, smask_a, smeter_a = analyze.decode_beats_and_downbeats(bp_42, dp_silent, label_shift_frames=2)
+    assert sb_b.size == n_beats and sdb_b.size == 0
+    assert sb_bc.size == n_beats and sdb_bc.size == 0
+    assert np.array_equal(sb_b, sb_a) and np.array_equal(sdb_b, sdb_a)
+    assert not bool(np.any(smask_a)) and smeter_a is None
+
+    # Strict causality under silence guard: future frames crossing 0.05 must NEVER alter past causal prefix
+    dp_late = dp_silent.copy()
+    cutoff_fi = 25 + 16 * step_f
+    dp_late[cutoff_fi::step_f * 4] = 0.90
+    _, sdb_late_c = beat.decode_beats_and_downbeats(bp_42, dp_late, label_shift_frames=2, causal=True)
+    cutoff_t = float(cutoff_fi - 2) / float(beat.BEAT_FPS) - 0.05
+    assert sdb_late_c[sdb_late_c < cutoff_t].size == 0 and sdb_late_c[sdb_late_c >= cutoff_t].size > 0
+
+    # Bit-exact parity across all 9 real musical meters (2/4, 3/4, 4/4, 5/4, 6/8, 7/8, 8/8, 9/8, 12/8)
+    for m_exp, sig_exp in (
+        (2, "2/4"),
+        (3, "3/4"),
+        (4, "4/4"),
+        (5, "5/4"),
+        (6, "6/8"),
+        (7, "7/8"),
+        (8, "8/8"),
+        (9, "9/8"),
+        (12, "12/8"),
+    ):
+        n_b_m = m_exp * 8
+        bp_m = np.full((n_b_m + 3) * 25, 0.02, dtype=np.float32)
+        dp_m = np.full((n_b_m + 3) * 25, 0.03, dtype=np.float32)
+        ref_db_m: list[float] = []
+        for k in range(n_b_m):
+            fi = 25 + k * 25
+            bp_m[fi] = 0.91
+            if k % m_exp == 0:
+                dp_m[fi] = 0.85
+                ref_db_m.append(float(fi - 2) / float(beat.BEAT_FPS))
+        bb, bdb = beat.decode_beats_and_downbeats(bp_m, dp_m, label_shift_frames=2)
+        ab, adb, _, _, am = analyze.decode_beats_and_downbeats(bp_m, dp_m, label_shift_frames=2)
+        assert np.array_equal(bb, ab) and np.array_equal(bdb, adb)
+        assert beat._beat_f_measure(ref_db_m, bdb) == pytest.approx(1.0, abs=1e-9)
+        assert am == m_exp and analyze._format_time_signature(am) == sig_exp
+
+    # 3. downbeat_loss_weight=3.0 default, gate-aware _beat_checkpoint_score, and locked BEAT_QUALITY_GATES
+    assert float(inspect.signature(beat.shift_tolerant_bce_loss).parameters["downbeat_loss_weight"].default) == 3.0
+    assert float(inspect.signature(beat.train_beat).parameters["downbeat_loss_weight"].default) == 3.0
+    assert beat.BEAT_QUALITY_GATES == {
+        "beat_f1": ("ge", 0.88),
+        "downbeat_f1": ("ge", 0.78),
+        "fp16_f1_drop": ("le", 0.005),
+        "onnx_max_diff": ("le", 1e-4),
+    }
+
+    score_pass_min = beat._beat_checkpoint_score({"beat_f1": 0.88, "downbeat_f1": 0.78})
+    score_fail_db = beat._beat_checkpoint_score({"beat_f1": 0.99, "downbeat_f1": 0.779})
+    score_fail_b = beat._beat_checkpoint_score({"beat_f1": 0.879, "downbeat_f1": 0.99})
+    assert score_pass_min == pytest.approx(10.0 + 0.88 + 1.2 * 0.78, abs=1e-6)
+    assert score_fail_db == pytest.approx(0.99 + 1.2 * 0.779, abs=1e-6)
+    assert score_pass_min > score_fail_db and score_pass_min > score_fail_b
+    # Higher downbeat_f1 prioritized 1.2x over equal beat_f1 delta within same tier
+    assert beat._beat_checkpoint_score({"beat_f1": 0.89, "downbeat_f1": 0.81}) > beat._beat_checkpoint_score(
+        {"beat_f1": 0.91, "downbeat_f1": 0.79}
+    )
+
+    # 4. --init-from warm-start (fail-closed, model+EMA sync, fresh optim/sched, Spot resume precedence, CLI)
+    sr = beat.BEAT_SAMPLE_RATE
+    t_clip = np.arange(sr * 3, dtype=np.float32) / float(sr)
+    clip_wav = (0.25 * np.sin(2.0 * np.pi * 220.0 * t_clip)).astype(np.float32)
+    train_wav = _write_pcm16_wav(tmp_path / "beat_train_0.wav", clip_wav, sr=sr)
+    val_wav = _write_pcm16_wav(tmp_path / "beat_val_0.wav", clip_wav, sr=sr)
+    manifest = corpora.build_clean_manifest(
+        target="beat",
+        corpus_ids=("guitarset",),
+        train_items=[
+            {
+                "song_id": "gs_train_0",
+                "corpus_id": "guitarset",
+                "audio_path": str(train_wav),
+                "beats": [0.5, 1.0, 1.5, 2.0, 2.5],
+                "downbeats": [0.5, 2.5],
+            }
+        ],
+        val_items=[
+            {
+                "song_id": "gs_val_0",
+                "corpus_id": "guitarset",
+                "audio_path": str(val_wav),
+                "beats": [0.5, 1.0, 1.5, 2.0, 2.5],
+                "downbeats": [0.5, 2.5],
+            }
+        ],
+    )
+    manifest_p = tmp_path / "beat_manifest.json"
+    manifest_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+    torch.manual_seed(925)
+    src_net = beat.BeatThisLive(n_mels=beat.N_MELS, dim=32, depth=1, heads=4, max_context_frames=120)
+    with torch.no_grad():
+        src_net.head.bias.copy_(torch.tensor([-2.6, -3.9], dtype=src_net.head.bias.dtype))
+    src_state = {k: v.detach().cpu().clone() for k, v in src_net.state_dict().items()}
+    source_ckpt = tmp_path / "beat_source_92k.pt"
+    common.save_checkpoint_atomic(
+        {"step": 92500, "best_f1": 1.62, "model": src_state, "val_metrics": {"beat_f1": 0.879, "downbeat_f1": 0.747}},
+        source_ckpt,
+    )
+
+    # 4a. Fail-closed on missing or malformed init_from
+    with pytest.raises(FileNotFoundError):
+        beat.train_beat(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "beat_missing",
+            steps=1,
+            batch_size=1,
+            dim=32,
+            depth=1,
+            heads=4,
+            seq_frames=120,
+            enforce_quality_gates=False,
+            init_from=tmp_path / "does_not_exist.pt",
+            device="cpu",
+        )
+    bad_ckpt = tmp_path / "beat_bad_init.pt"
+    common.save_checkpoint_atomic({"step": 5}, bad_ckpt)
+    with pytest.raises(ValueError, match="model"):
+        beat.train_beat(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "beat_bad",
+            steps=1,
+            batch_size=1,
+            dim=32,
+            depth=1,
+            heads=4,
+            seq_frames=120,
+            enforce_quality_gates=False,
+            init_from=bad_ckpt,
+            device="cpu",
+        )
+
+    # 4b. Warm-start run loads model + fresh EMA bit-identically with step=0->1 and fresh optim/sched
+    run_dir = tmp_path / "beat_polish_run"
+    ema_snapshots: list[dict[str, torch.Tensor]] = []
+    orig_ema_cls = beat.ModelEMA
+
+    class _SpyBeatEMA(orig_ema_cls):
+        def __init__(self, m: Any, *, decay: float = 0.999) -> None:
+            super().__init__(m, decay=decay)
+            ema_snapshots.append({k: v.detach().cpu().clone() for k, v in self.shadow.items()})
+
+    eval_seq = iter(
+        [
+            {"beat_f1": 0.89, "downbeat_f1": 0.76},  # step 1: fails downbeat gate -> score 1.802
+            {"beat_f1": 0.89, "downbeat_f1": 0.80},  # step 2: passes BOTH gates -> score 11.85 (+10 tier!)
+        ]
+    )
+    monkeypatch.setattr(beat, "ModelEMA", _SpyBeatEMA)
+    monkeypatch.setattr(beat, "evaluate_beat_tracker", lambda *_a, **_kw: next(eval_seq))
+    monkeypatch.setattr(beat, "verify_beat_onnx_fp16_parity", lambda *_a, **_kw: {"fp16_logit_mae": 0.0, "onnx_max_diff": 0.0, "fp16_f1_drop": 0.0})
+
+    beat.train_beat(
+        manifest_path=manifest_p,
+        out_dir=run_dir,
+        steps=1,
+        batch_size=1,
+        lr=8e-5,
+        warmup_steps=1,
+        dim=32,
+        depth=1,
+        heads=4,
+        seq_frames=120,
+        save_every=1,
+        eval_every=1,
+        enforce_quality_gates=False,
+        init_from=source_ckpt,
+        device="cpu",
+    )
+
+    assert len(ema_snapshots) == 2
+    for k, src_t in src_state.items():
+        if src_t.is_floating_point():
+            assert torch.allclose(ema_snapshots[-1][k], src_t.float(), atol=0.0), f"EMA mismatch on {k}"
+        else:
+            assert torch.equal(ema_snapshots[-1][k], src_t), f"EMA buffer mismatch on {k}"
+
+    ckpt_s1 = common.load_checkpoint_safe(run_dir / "latest_ckpt.pt")
+    best_s1 = common.load_checkpoint_safe(run_dir / "best_ckpt.pt")
+    assert ckpt_s1 is not None and best_s1 is not None
+    assert ckpt_s1["step"] == 1
+    assert ckpt_s1["sched"]["last_epoch"] == 1
+    assert ckpt_s1["optim"]["param_groups"][0]["initial_lr"] == pytest.approx(8e-5)
+    assert best_s1["step"] == 1
+    assert best_s1["best_f1"] == pytest.approx(0.89 + 1.2 * 0.76, abs=1e-6)
+    bias_s1 = ckpt_s1["model"]["head.bias"].clone()
+    assert float((bias_s1 - torch.tensor([-2.6, -3.9])).abs().max().item()) < 0.05
+
+    # 4c. Spot resume with init_from STILL passed: latest_ckpt.pt takes precedence over init_from!
+    ema_snapshots.clear()
+    loss_calls = 0
+    orig_loss_fn = beat.shift_tolerant_bce_loss
+
+    def _count_beat_loss(*args: Any, **kwargs: Any):
+        nonlocal loss_calls
+        loss_calls += 1
+        assert float(kwargs["downbeat_loss_weight"]) == 3.0
+        return orig_loss_fn(*args, **kwargs)
+
+    monkeypatch.setattr(beat, "shift_tolerant_bce_loss", _count_beat_loss)
+    beat.train_beat(
+        manifest_path=manifest_p,
+        out_dir=run_dir,
+        steps=2,
+        batch_size=1,
+        lr=8e-5,
+        warmup_steps=1,
+        dim=32,
+        depth=1,
+        heads=4,
+        seq_frames=120,
+        save_every=1,
+        eval_every=1,
+        enforce_quality_gates=False,
+        init_from=source_ckpt,
+        device="cpu",
+    )
+    assert loss_calls == 1, f"Expected Spot resume to run only step 1->2, ran {loss_calls}"
+    assert len(ema_snapshots) == 1, "Spot resume must NOT re-init EMA from init_from when latest_ckpt.pt exists"
+    ckpt_s2 = common.load_checkpoint_safe(run_dir / "latest_ckpt.pt")
+    best_s2 = common.load_checkpoint_safe(run_dir / "best_ckpt.pt")
+    assert ckpt_s2 is not None and best_s2 is not None
+    assert ckpt_s2["step"] == 2 and ckpt_s2["sched"]["last_epoch"] == 2
+    assert best_s2["step"] == 2
+    assert best_s2["best_f1"] == pytest.approx(10.0 + 0.89 + 1.2 * 0.80, abs=1e-6)
+
+    # 4d. CLI --init-from parses and forwards exact Path to train_beat without requiring GCS when --bucket=""
+    captured_cli: dict[str, Any] = {}
+    monkeypatch.setattr(beat, "train_beat", lambda **kw: captured_cli.update(kw) or {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "beat.py",
+            "--bucket",
+            "",
+            "--work-dir",
+            str(tmp_path / "beat_cli_work"),
+            "--steps",
+            "24000",
+            "--lr",
+            "8e-5",
+            "--init-from",
+            str(source_ckpt),
+        ],
+    )
+    beat.main()
+    assert captured_cli["init_from"] == source_ckpt
+    assert captured_cli["steps"] == 24000
+    assert captured_cli["lr"] == pytest.approx(8e-5)
+    assert captured_cli["bucket"] is None
+
+
+# ---------------------------------------------------------------------------
+# 25. beat-v4 SOTA Data-Hygiene Sanitizer, Zero EOF Barline & 56-State HMM
+# ---------------------------------------------------------------------------
+
+def test_beat_v4_eof_barline_sanitizer_odd_meters_and_meter_switch(tmp_path: Path):
+    """Prove stage.py zero-EOF barline + max_time_sig_num, _sanitize_beat_annotations physical-integrity
+    guard (train + eval), 56-state odd/compound HMM + mid-song meter switch parity, and locked gates."""
+    _ensure_retrain_path()
+    import importlib.util
+    import types
+    import mido
+    import beat
+    import stage
+
+    analyze_path = BACKEND_ROOT / "editing" / "analyze.py"
+    prev_librosa = sys.modules.get("librosa")
+    if prev_librosa is None:
+        sys.modules["librosa"] = types.ModuleType("librosa")
+    try:
+        spec = importlib.util.spec_from_file_location("tested_editing_analyze_v4", analyze_path)
+        assert spec is not None and spec.loader is not None
+        analyze = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyze)
+    finally:
+        if prev_librosa is None:
+            sys.modules.pop("librosa", None)
+        else:
+            sys.modules["librosa"] = prev_librosa
+
+    # 1. stage.py: exact 4-beat MIDI with max_tick = 4 * tpb emits [0.0, 0.5, 1.0, 1.5] with ZERO phantom beat at 2.0s;
+    #    barless 64/4 MIDI reports structured max_time_sig_num == 64.
+    mid4 = mido.MidiFile(type=1, ticks_per_beat=480)
+    tr4 = mido.MidiTrack()
+    tr4.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+    tr4.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    tr4.append(mido.Message("note_on", channel=0, note=60, velocity=96, time=0))
+    tr4.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=1920))
+    mid4.tracks.append(tr4)
+    mid4_p = tmp_path / "exact_4beats.mid"
+    mid4.save(str(mid4_p))
+    p4 = stage.parse_midi_annotations(mid4_p)
+    assert p4["beats"] == [0.0, 0.5, 1.0, 1.5]
+    assert p4["downbeats"] == [0.0]
+    assert p4["duration_sec"] == pytest.approx(2.0, abs=1e-4)
+    assert p4["max_time_sig_num"] == 4
+
+    mid64 = mido.MidiFile(type=1, ticks_per_beat=480)
+    tr64 = mido.MidiTrack()
+    tr64.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+    tr64.append(mido.MetaMessage("time_signature", numerator=64, denominator=4, time=0))
+    tr64.append(mido.Message("note_on", channel=0, note=60, velocity=96, time=0))
+    tr64.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * 8))
+    mid64.tracks.append(tr64)
+    mid64_p = tmp_path / "barless_64_4.mid"
+    mid64.save(str(mid64_p))
+    p64 = stage.parse_midi_annotations(mid64_p)
+    assert p64["max_time_sig_num"] == 64
+
+    # 2. _active_audio_end_sec & _sanitize_beat_annotations:
+    #    - Clips trailing digital-silence phantom beats strictly at t >= active_audio_end - 0.15s
+    sr = beat.BEAT_SAMPLE_RATE
+    t_act = np.arange(sr * 4, dtype=np.float32) / float(sr)
+    wav_tail = np.concatenate(
+        [
+            (0.25 * np.sin(2.0 * np.pi * 220.0 * t_act)).astype(np.float32),
+            np.zeros(sr * 2, dtype=np.float32),
+        ]
+    )
+    act_end = beat._active_audio_end_sec(wav_tail, sr)
+    assert act_end == pytest.approx(4.0, abs=1e-3)
+    assert beat._active_audio_end_sec(np.zeros(sr, dtype=np.float32), sr) == 0.0
+
+    # Trailing phantom beats at 3.90, 4.00, 4.50, 5.00 stripped cleanly while preserving active beats
+    san_tail = beat._sanitize_beat_annotations(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 3.90, 4.00, 4.50, 5.00],
+        [0.0, 2.0, 4.00],
+        active_audio_end=4.0,
+        midi_dur=4.0,
+    )
+    assert san_tail == ([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5], [0.0, 2.0])
+
+    # Rejects real FluidSynth 2.23x tempo desync (852s audio vs 382s MIDI) & 14-min silent-tail mismatch (700s vs 1543s)
+    beats_long = [0.5 * k for k in range(200)]
+    dbs_long = [2.0 * k for k in range(50)]
+    assert beat._sanitize_beat_annotations(beats_long, dbs_long, active_audio_end=852.0, midi_dur=382.0) is None
+    assert beat._sanitize_beat_annotations(beats_long, dbs_long, active_audio_end=700.0, midi_dur=1542.9) is None
+
+    # Rejects barless 16/4..64/4 scores via BOTH structured max_time_sig_num >= 16 AND median_beats_per_bar >= 15.0
+    assert beat._sanitize_beat_annotations([0.0, 0.5, 1.0, 1.5], [0.0], active_audio_end=2.0, midi_dur=2.0, max_time_sig_num=64) is None
+    beats_16 = [0.5 * k for k in range(48)]
+    dbs_16 = [0.0, 8.0, 16.0]
+    assert beat._sanitize_beat_annotations(beats_16, dbs_16, active_audio_end=25.0, midi_dur=24.0) is None
+    assert beat._sanitize_beat_annotations(beats_16[:20], [0.0], active_audio_end=11.0, midi_dur=10.0) is None
+
+    # Preserves > 220 BPM (260 BPM = 0.2308s spacing) compound 6/8 & 12/8 music + all clean odd/compound meters + inline fixtures
+    fast_ibi = 60.0 / 260.0
+    beats_260 = [round(fast_ibi * k, 5) for k in range(60)]
+    dbs_260 = [beats_260[k] for k in range(0, 60, 6)]
+    san_260 = beat._sanitize_beat_annotations(beats_260, dbs_260, active_audio_end=15.0, midi_dur=14.0, max_time_sig_num=6)
+    assert san_260 is not None and len(san_260[0]) == 60 and len(san_260[1]) == 10
+
+    for m_ok in (2, 3, 4, 5, 6, 7, 8, 9, 12):
+        b_ok = [0.5 * k for k in range(m_ok * 3)]
+        db_ok = [b_ok[k] for k in range(0, len(b_ok), m_ok)]
+        res_ok = beat._sanitize_beat_annotations(b_ok, db_ok, active_audio_end=b_ok[-1] + 1.0, midi_dur=b_ok[-1] + 0.5, max_time_sig_num=m_ok)
+        assert res_ok is not None and len(res_ok[0]) == len(b_ok) and len(res_ok[1]) == 3
+
+    # Inline test fixtures without midi_dur pass 100%
+    assert beat._sanitize_beat_annotations([0.5, 1.0, 1.5], [0.5], active_audio_end=2.0, midi_dur=None) == ([0.5, 1.0, 1.5], [0.5])
+
+    # 3. End-to-end RhythmCorpusDataset + evaluate_beat_tracker physical-integrity guard
+    clean_sig = (0.25 * np.sin(2.0 * np.pi * 220.0 * np.arange(sr * 2, dtype=np.float32) / float(sr))).astype(np.float32)
+    clean_mix = _write_pcm16_flac(tmp_path / "clean_mix" / "mix.flac", clean_sig, sr=sr)
+    clean_stem = _write_pcm16_flac(tmp_path / "clean_stem" / "0.flac", clean_sig, sr=sr)
+    clean_gs = _write_pcm16_wav(tmp_path / "clean_gs.wav", clean_sig, sr=sr)
+
+    # Desynced mix: 2.0s audio with 20.0s MIDI (10x tempo collision)
+    mid_desync = mido.MidiFile(type=1, ticks_per_beat=480)
+    tr_d = mido.MidiTrack()
+    tr_d.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+    tr_d.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+    tr_d.append(mido.Message("note_on", channel=0, note=60, velocity=96, time=0))
+    tr_d.append(mido.Message("note_off", channel=0, note=60, velocity=0, time=480 * 40))
+    mid_desync.tracks.append(tr_d)
+    mid_desync_p = tmp_path / "desync_20s.mid"
+    mid_desync.save(str(mid_desync_p))
+
+    rec_desync = {"song_id": "bad_desync", "corpus_id": "spdmx", "audio_path": str(clean_mix), "midi_path": str(mid_desync_p)}
+    rec_barless = {"song_id": "bad_barless", "corpus_id": "spdmx", "audio_path": str(clean_mix), "midi_path": str(mid64_p)}
+    rec_good_mix = {"song_id": "good_mix", "corpus_id": "spdmx", "audio_path": str(clean_mix), "midi_path": str(mid4_p)}
+    rec_good_stem = {"song_id": "good_stem", "corpus_id": "spdmx", "audio_path": str(clean_stem), "midi_path": str(mid4_p)}
+    rec_good_gs = {"song_id": "good_gs", "corpus_id": "guitarset", "audio_path": str(clean_gs), "beats": [0.5, 1.0, 1.5], "downbeats": [0.5]}
+
+    ds_guard = beat.RhythmCorpusDataset([rec_desync, rec_barless, rec_good_mix], seq_frames=100, augment=False)
+    mel_0, tgt_0 = ds_guard[0]
+    mel_2, tgt_2 = ds_guard[2]
+    assert torch.equal(mel_0, mel_2) and torch.equal(tgt_0, tgt_2)
+    assert float(tgt_0[:, 0].sum().item()) == 4.0 and float(tgt_0[:, 1].sum().item()) == 1.0
+
+    # evaluate_beat_tracker skips corrupt records, preserves >= 1 valid item per stratum (even via overflow replacement),
+    # and logs exact eval_skipped_corrupt count
+    net = beat.BeatThisLive(n_mels=beat.N_MELS, dim=32, depth=1, heads=4, max_context_frames=120).eval()
+    val_m = beat.evaluate_beat_tracker(
+        net,
+        [rec_desync, rec_barless, rec_good_mix, rec_good_stem, rec_good_gs],
+        device="cpu",
+        max_items=3,  # initial stratified pick takes rec_desync (mix) + rec_good_stem + rec_good_gs -> pulls rec_good_mix!
+    )
+    assert val_m["eval_skipped_corrupt"] >= 1.0
+    for k in ("beat_f1", "downbeat_f1", "mix_beat_f1", "stem_beat_f1", "acoustic_beat_f1"):
+        assert k in val_m, val_m
+
+    # 4. 56-state HMM tracks genuine mid-song meter changes (4/4 -> 3/4 and 4/4 -> 5/4) with 1.0 F1 & 0.0 parity diff
+    for bars_seq in ([4] * 6 + [3] * 6, [4] * 6 + [5] * 6):
+        n_sw = sum(bars_seq)
+        bp_sw = np.full((n_sw + 3) * 25, 0.02, dtype=np.float32)
+        dp_sw = np.full((n_sw + 3) * 25, 0.03, dtype=np.float32)
+        ref_sw_db: list[float] = []
+        cursor = 0
+        for bl in bars_seq:
+            for pos in range(bl):
+                fi = 25 + cursor * 25
+                bp_sw[fi] = 0.93
+                if pos == 0:
+                    dp_sw[fi] = 0.88
+                    ref_sw_db.append(float(fi - 2) / float(beat.BEAT_FPS))
+                cursor += 1
+        bb, bdb = beat.decode_beats_and_downbeats(bp_sw, dp_sw, label_shift_frames=2)
+        ab, adb, _, _, _ = analyze.decode_beats_and_downbeats(bp_sw, dp_sw, label_shift_frames=2)
+        assert np.array_equal(bb, ab) and np.array_equal(bdb, adb)
+        assert beat._beat_f_measure(ref_sw_db, bdb) == pytest.approx(1.0, abs=1e-9)
+
+    # 5. Locked BEAT_QUALITY_GATES strictly unchanged
+    assert beat.BEAT_QUALITY_GATES == {
+        "beat_f1": ("ge", 0.88),
+        "downbeat_f1": ("ge", 0.78),
+        "fp16_f1_drop": ("le", 0.005),
+        "onnx_max_diff": ("le", 1e-4),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 24. muscriptor.py 16-Stratum DDP Sampler, Logit-MSE KD & --distill-only-from
+# ---------------------------------------------------------------------------
+
+def test_muscriptor_16strata_ddp_balanced_sampler_logit_kd_and_distill_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Prove 16-stratum DistributedAmtBalancedSampler (w_s ∝ count_s**0.35, disjoint world_size=4 shards),
+    clamped FP32 logit-MSE + calibrated BCE KD + ModelEMA, frozen teacher --distill-only-from reuse &
+    3-ONNX + sha256.json publication, and fail-closed missing/malformed checkpoint guards."""
+    _ensure_retrain_path()
+    import inspect
+    import math
+    import common
+    import corpora
+    import muscriptor
+
+    # 0. Locked teacher gates & decoder thresholds remain 100% untouched
+    assert muscriptor.MUSCRIPTOR_QUALITY_GATES == {
+        "onset_f1": ("ge", 0.88),
+        "onset_offset_f1": ("ge", 0.76),
+        "onset_vel_f1": ("ge", 0.82),
+        "onnx_max_diff": ("le", 1e-4),
+    }
+    dec_sig = inspect.signature(muscriptor.decode_piano_roll_to_midi)
+    assert float(dec_sig.parameters["onset_thresh"].default) == 0.5
+    assert float(dec_sig.parameters["frame_thresh"].default) == 0.4
+    assert float(dec_sig.parameters["offset_thresh"].default) == 0.5
+
+    # 1. DistributedAmtBalancedSampler across all 16 strata (spdmx:7, guitarset:1, nsynth:8) & world_size=4
+    strata_spec: list[tuple[str, str, int]] = [
+        ("spdmx", "piano", 600),
+        ("spdmx", "mix", 400),
+        ("spdmx", "guitar", 300),
+        ("spdmx", "strings", 250),
+        ("spdmx", "brass", 200),
+        ("spdmx", "winds", 150),
+        ("spdmx", "bass", 80),
+        ("guitarset", "guitar", 6),
+        ("nsynth", "bass", 12),
+        ("nsynth", "brass", 10),
+        ("nsynth", "guitar", 12),
+        ("nsynth", "mix", 10),
+        ("nsynth", "piano", 12),
+        ("nsynth", "strings", 10),
+        ("nsynth", "vocals", 8),
+        ("nsynth", "winds", 8),
+    ]
+    imbalanced_items: list[dict[str, Any]] = []
+    for cid, inst, cnt in strata_spec:
+        for i in range(cnt):
+            imbalanced_items.append(
+                {
+                    "song_id": f"{cid}_{inst}_{i}",
+                    "corpus_id": cid,
+                    "instrument": inst,
+                    "audio_path": f"/data/{cid}/{inst}/{i}.wav",
+                }
+            )
+
+    world_size = 4
+    samplers = [
+        muscriptor.DistributedAmtBalancedSampler(
+            imbalanced_items,
+            num_replicas=world_size,
+            rank=r,
+            seed=19,
+        )
+        for r in range(world_size)
+    ]
+    s0 = samplers[0]
+    assert len(s0.active_strata) == 16
+    assert sum(s0.effective_weights.values()) == pytest.approx(1.0, abs=1e-12)
+
+    # Exact tempered weighting w_s = count_s ** 0.35 / sum(count_k ** 0.35)
+    raw_expected = {f"{cid}:{inst}": float(cnt) ** 0.35 for cid, inst, cnt in strata_spec}
+    raw_sum = sum(raw_expected.values())
+    for key, raw_val in raw_expected.items():
+        assert s0.effective_weights[key] == pytest.approx(raw_val / raw_sum, abs=1e-12)
+        assert s0.rank_stratum_counts[key] > 0, f"Stratum {key} starved on rank 0"
+
+    # Rare guitarset:guitar boosted >6x vs raw 0.29% share while polyphonic spdmx keeps >50% capacity
+    assert s0.effective_weights["guitarset:guitar"] > 6.0 * (6.0 / len(imbalanced_items))
+    spdmx_share = sum(w for k, w in s0.effective_weights.items() if k.startswith("spdmx:"))
+    nsynth_share = sum(w for k, w in s0.effective_weights.items() if k.startswith("nsynth:"))
+    assert 0.50 < spdmx_share < 0.75
+    assert 0.25 < nsynth_share < 0.45
+
+    all_epoch0: list[int] = []
+    for r, s in enumerate(samplers):
+        s.set_epoch(0)
+        seq_a = list(s)
+        seq_b = list(s)
+        assert seq_a == seq_b, "Sampler must be bit-deterministic for fixed (seed, epoch, rank)"
+        assert len(seq_a) == len(s) == s0.num_samples
+        assert all(0 <= idx < len(imbalanced_items) for idx in seq_a)
+        per_rank_seen: dict[str, int] = {}
+        for idx in seq_a:
+            st = muscriptor.classify_amt_stratum(imbalanced_items[idx])
+            per_rank_seen[st] = per_rank_seen.get(st, 0) + 1
+        assert len(per_rank_seen) == 16 and all(v > 0 for v in per_rank_seen.values())
+        all_epoch0.extend(seq_a)
+
+        s.set_epoch(1)
+        seq_e1 = list(s)
+        assert seq_e1 != seq_a
+
+    # Common strata where need_global <= count have ZERO cross-rank duplicates across all 4 ranks
+    for common_key, common_cnt in (("spdmx:piano", 600), ("spdmx:mix", 400), ("spdmx:guitar", 300)):
+        need_global = world_size * s0.rank_stratum_counts[common_key]
+        assert need_global <= common_cnt
+        draws = [idx for idx in all_epoch0 if muscriptor.classify_amt_stratum(imbalanced_items[idx]) == common_key]
+        assert len(draws) == len(set(draws)) == need_global
+
+    # Rare guitarset:guitar (6 items) has 100% uniform coverage (±1 across all 6 tracks across 4 ranks)
+    gs_counts: dict[int, int] = {}
+    for idx in all_epoch0:
+        if muscriptor.classify_amt_stratum(imbalanced_items[idx]) == "guitarset:guitar":
+            gs_counts[idx] = gs_counts.get(idx, 0) + 1
+    assert len(gs_counts) == 6 and (max(gs_counts.values()) - min(gs_counts.values())) <= 1
+
+    # Fail-closed sampler guards & stratified val selector
+    with pytest.raises(ValueError):
+        muscriptor.DistributedAmtBalancedSampler([])
+    with pytest.raises(ValueError):
+        muscriptor.DistributedAmtBalancedSampler(imbalanced_items, num_replicas=0)
+    with pytest.raises(ValueError):
+        muscriptor.DistributedAmtBalancedSampler(imbalanced_items, num_replicas=4, rank=4)
+    with pytest.raises(ValueError):
+        muscriptor.DistributedAmtBalancedSampler(imbalanced_items, temper_alpha=-0.1)
+
+    strat_selected = muscriptor._select_stratified_amt_val_items(imbalanced_items, max_items=96)
+    assert len(strat_selected) == 96
+    strat_counts: dict[str, int] = {}
+    for rec in strat_selected:
+        st = muscriptor.classify_amt_stratum(rec)
+        strat_counts[st] = strat_counts.get(st, 0) + 1
+    assert len(strat_counts) == 16 and strat_counts["guitarset:guitar"] == 6
+
+    # 2. Upgraded distillation loss: calibrated teacher soft-BCE + clamped FP32 logit-MSE (0.10) + vel mask (>0.3 | >=0.20)
+    torch.manual_seed(822)
+    s_on = torch.full((1, 10, muscriptor.NUM_KEYS), -5.0, requires_grad=True)
+    s_fr = torch.full((1, 10, muscriptor.NUM_KEYS), -3.0, requires_grad=True)
+    s_off = torch.full((1, 10, muscriptor.NUM_KEYS), -5.0, requires_grad=True)
+    s_vel = torch.full((1, 10, muscriptor.NUM_KEYS), 0.5, requires_grad=True)
+    t_on = torch.full((1, 10, muscriptor.NUM_KEYS), -6.0, requires_grad=True)
+    t_fr = torch.full((1, 10, muscriptor.NUM_KEYS), -4.0)
+    t_off = torch.full((1, 10, muscriptor.NUM_KEYS), -6.0)
+    t_vel = torch.full((1, 10, muscriptor.NUM_KEYS), 0.75)
+    with torch.no_grad():
+        # Rare borderline note logit (-1.5 -> p ≈ 0.18) + deep silence outlier (-40.0 clamped to -12.0)
+        t_on[0, 3, 20] = -1.5
+        t_on[0, 7, 40] = -40.0
+    on_tgt = torch.zeros(1, 10, muscriptor.NUM_KEYS)
+    fr_tgt = torch.zeros(1, 10, muscriptor.NUM_KEYS)
+    off_tgt = torch.zeros(1, 10, muscriptor.NUM_KEYS)
+    vel_tgt = torch.zeros(1, 10, muscriptor.NUM_KEYS)
+    on_tgt[0, 3, 20] = 0.35  # > 0.3 triggers vel_mask!
+    vel_tgt[0, 3, 20] = 0.80
+
+    loss_with_mse = muscriptor.compute_muscriptor_distill_loss(
+        s_on, s_fr, s_off, s_vel, t_on, t_fr, t_off, t_vel, on_tgt, fr_tgt, off_tgt, vel_tgt, logit_mse_weight=0.10
+    )
+    loss_with_mse.backward()
+    assert t_on.grad is None, "Teacher logits must stay strictly detached in distillation loss"
+    grad_rare_with_mse = float(s_on.grad[0, 3, 20].item())
+    grad_vel_active = float(s_vel.grad[0, 3, 20].item())
+    assert math.isfinite(float(loss_with_mse.item())) and grad_rare_with_mse < 0.0
+    assert abs(grad_vel_active) > 1e-4, "vel_mask must activate on on_tgt > 0.3"
+
+    s_on2 = s_on.detach().clone().requires_grad_(True)
+    loss_no_mse = muscriptor.compute_muscriptor_distill_loss(
+        s_on2, s_fr.detach(), s_off.detach(), s_vel.detach(),
+        t_on.detach(), t_fr, t_off, t_vel, on_tgt, fr_tgt, off_tgt, vel_tgt, logit_mse_weight=0.0,
+    )
+    loss_no_mse.backward()
+    grad_rare_no_mse = float(s_on2.grad[0, 3, 20].item())
+    # Clamped logit-MSE strengthens upward pull out of -5.0 collapse on rare borderline notes
+    assert abs(grad_rare_with_mse) > 2.0 * abs(grad_rare_no_mse)
+
+    # Extreme teacher silence outlier (-40.0) clamps identically to -12.0 in MSE term
+    t_on_clamped = t_on.detach().clone()
+    t_on_clamped[0, 7, 40] = -12.0
+    loss_ref_clamp = muscriptor.compute_muscriptor_distill_loss(
+        s_on.detach(), s_fr.detach(), s_off.detach(), s_vel.detach(),
+        t_on_clamped, t_fr, t_off, t_vel, on_tgt, fr_tgt, off_tgt, vel_tgt, logit_mse_weight=0.10,
+    )
+    assert abs(float(loss_with_mse.item()) - float(loss_ref_clamp.item())) < 1e-4
+
+    # export_muscriptor_webgpu_onnx preserves optional DDP & tuned KD defaults
+    exp_sig = inspect.signature(muscriptor.export_muscriptor_webgpu_onnx)
+    assert exp_sig.parameters["rank"].default == 0
+    assert exp_sig.parameters["world_size"].default == 1
+    assert exp_sig.parameters["local_rank"].default == 0
+    assert float(exp_sig.parameters["distill_lr"].default) == pytest.approx(6e-4)
+    assert int(exp_sig.parameters["distill_warmup_steps"].default) == 500
+    assert float(exp_sig.parameters["logit_mse_weight"].default) == pytest.approx(0.10)
+    assert float(exp_sig.parameters["grad_clip"].default) == pytest.approx(1.0)
+    assert float(exp_sig.parameters["student_ema_decay"].default) == pytest.approx(0.995)
+
+    # 3. End-to-end --distill-only-from: fail-closed, frozen teacher (zero mutation), logit-MSE KD + EMA,
+    #    3 ONNX exports + sha256.json + student stratified val metrics + existing muscriptor-clean.onnx reuse
+    sr = muscriptor.AMT_SAMPLE_RATE
+    t_clip = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    wav_p = _write_pcm16_wav(tmp_path / "amt_distill_piano.wav", (0.25 * np.sin(2.0 * np.pi * 261.63 * t_clip)).astype(np.float32), sr=sr)
+    wav_g = _write_pcm16_wav(tmp_path / "amt_distill_guitar.wav", (0.25 * np.sin(2.0 * np.pi * 329.63 * t_clip)).astype(np.float32), sr=sr)
+    wav_n = _write_pcm16_wav(tmp_path / "amt_distill_nsynth.wav", (0.25 * np.sin(2.0 * np.pi * 110.0 * t_clip)).astype(np.float32), sr=sr)
+    manifest = corpora.build_clean_manifest(
+        target="muscriptor",
+        corpus_ids=("spdmx", "guitarset", "nsynth"),
+        train_items=[
+            {"song_id": "spdmx_tr_0", "corpus_id": "spdmx", "audio_path": str(wav_p), "instrument": "piano", "notes": [{"pitch": 60, "start_sec": 0.2, "end_sec": 0.8, "velocity": 96}]},
+            {"song_id": "gs_tr_0", "corpus_id": "guitarset", "audio_path": str(wav_g), "instrument": "guitar", "notes": [{"pitch": 64, "start_sec": 0.2, "end_sec": 0.8, "velocity": 90}]},
+            {"song_id": "ns_tr_0", "corpus_id": "nsynth", "audio_path": str(wav_n), "instrument": "bass", "notes": [{"pitch": 45, "start_sec": 0.2, "end_sec": 0.8, "velocity": 100}]},
+        ],
+        val_items=[
+            {"song_id": "spdmx_va_0", "corpus_id": "spdmx", "audio_path": str(wav_p), "instrument": "piano", "notes": [{"pitch": 60, "start_sec": 0.2, "end_sec": 0.8, "velocity": 96}]},
+            {"song_id": "gs_va_0", "corpus_id": "guitarset", "audio_path": str(wav_g), "instrument": "guitar", "notes": [{"pitch": 64, "start_sec": 0.2, "end_sec": 0.8, "velocity": 90}]},
+            {"song_id": "ns_va_0", "corpus_id": "nsynth", "audio_path": str(wav_n), "instrument": "bass", "notes": [{"pitch": 45, "start_sec": 0.2, "end_sec": 0.8, "velocity": 100}]},
+        ],
+    )
+    manifest_p = tmp_path / "distill_only_manifest.json"
+    manifest_p.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # 3a. Fail-closed on missing or malformed --distill-only-from checkpoint
+    with pytest.raises(FileNotFoundError):
+        muscriptor.train_muscriptor(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "distill_missing",
+            n_mels=64,
+            dim=32,
+            depth=1,
+            heads=4,
+            ff_mult=2,
+            distill_steps=2,
+            distill_only_from=tmp_path / "missing_teacher.pt",
+            device="cpu",
+        )
+    bad_teacher_ckpt = tmp_path / "bad_teacher.pt"
+    common.save_checkpoint_atomic({"step": 100}, bad_teacher_ckpt)
+    with pytest.raises(ValueError, match="model"):
+        muscriptor.train_muscriptor(
+            manifest_path=manifest_p,
+            out_dir=tmp_path / "distill_bad",
+            n_mels=64,
+            dim=32,
+            depth=1,
+            heads=4,
+            ff_mult=2,
+            distill_steps=2,
+            distill_only_from=bad_teacher_ckpt,
+            device="cpu",
+        )
+
+    # 3b. Build frozen SOTA teacher best_ckpt.pt (with passing val_metrics)
+    torch.manual_seed(404)
+    teacher_src = muscriptor.MuScriptor(n_mels=64, dim=32, depth=1, heads=4, ff_mult=2)
+    with torch.no_grad():
+        teacher_src.onset_head.bias.fill_(-4.1)
+    teacher_weights_ref = {k: v.detach().cpu().clone() for k, v in teacher_src.state_dict().items()}
+    teacher_ckpt = tmp_path / "teacher_best_ckpt.pt"
+    common.save_checkpoint_atomic(
+        {
+            "step": 250000,
+            "best_f1": 11.73,
+            "model": teacher_weights_ref,
+            "val_metrics": {"onset_f1": 0.90, "onset_offset_f1": 0.84, "onset_vel_f1": 0.83},
+        },
+        teacher_ckpt,
+    )
+
+    # Spy on distill loss, EMA, and export_muscriptor_webgpu_onnx to verify exact wiring & zero teacher mutation
+    distill_loss_calls = 0
+    orig_distill_loss = muscriptor.compute_muscriptor_distill_loss
+
+    def _spy_distill_loss(*args: Any, **kwargs: Any):
+        nonlocal distill_loss_calls
+        distill_loss_calls += 1
+        assert float(kwargs.get("logit_mse_weight", 0.10)) == pytest.approx(0.10)
+        return orig_distill_loss(*args, **kwargs)
+
+    ema_decays_seen: list[float] = []
+    orig_ema_cls = muscriptor.ModelEMA
+
+    class _SpyDistillEMA(orig_ema_cls):
+        def __init__(self, m: Any, *, decay: float = 0.999) -> None:
+            ema_decays_seen.append(float(decay))
+            super().__init__(m, decay=decay)
+
+    captured_distill_call: dict[str, Any] = {}
+    orig_export_wgpu = muscriptor.export_muscriptor_webgpu_onnx
+
+    def _spy_export_wgpu(teacher: Any, out_dir: Path, **kw: Any):
+        before = {k: v.detach().cpu().clone() for k, v in teacher.state_dict().items()}
+        captured_distill_call["sampler_type"] = type(kw["distill_loader"].sampler)
+        captured_distill_call["distill_lr"] = kw["distill_lr"]
+        captured_distill_call["rank"] = kw["rank"]
+        captured_distill_call["world_size"] = kw["world_size"]
+        res = orig_export_wgpu(teacher, out_dir, **kw)
+        after = {k: v.detach().cpu().clone() for k, v in teacher.state_dict().items()}
+        for k in before:
+            assert torch.equal(before[k], after[k]), f"Frozen teacher weight mutated during distillation: {k}"
+        captured_distill_call["teacher_unchanged"] = True
+        return res
+
+    monkeypatch.setattr(muscriptor, "compute_muscriptor_distill_loss", _spy_distill_loss)
+    monkeypatch.setattr(muscriptor, "ModelEMA", _SpyDistillEMA)
+    monkeypatch.setattr(muscriptor, "export_muscriptor_webgpu_onnx", _spy_export_wgpu)
+
+    distill_out = tmp_path / "distill_only_out"
+    sha_doc = muscriptor.train_muscriptor(
+        manifest_path=manifest_p,
+        out_dir=distill_out,
+        n_mels=64,
+        dim=32,
+        depth=1,
+        heads=4,
+        ff_mult=2,
+        distill_steps=3,
+        distill_batch_size=2,
+        distill_lr=6e-4,
+        student_dim=24,
+        student_depth=1,
+        student_heads=4,
+        save_every=2,
+        enforce_quality_gates=True,
+        distill_only_from=teacher_ckpt,
+        device="cpu",
+    )
+
+    assert distill_loss_calls == 3
+    assert ema_decays_seen == [pytest.approx(0.995)]
+    assert captured_distill_call["sampler_type"] is muscriptor.DistributedAmtBalancedSampler
+    assert captured_distill_call["distill_lr"] == pytest.approx(6e-4)
+    assert captured_distill_call["rank"] == 0 and captured_distill_call["world_size"] == 1
+    assert captured_distill_call["teacher_unchanged"] is True
+    assert not (distill_out / "latest_ckpt.pt").exists(), "Distill-only mode must NOT run teacher training"
+
+    # All 3 ONNX files + sha256.json exported, gates passed, student val & stratified val logged
+    clean_onnx = distill_out / "muscriptor-clean.onnx"
+    wgpu_onnx = distill_out / "muscriptor-webgpu.onnx"
+    wgpu_int8_onnx = distill_out / "muscriptor-webgpu-int8.onnx"
+    sha_json_path = distill_out / "sha256.json"
+    assert clean_onnx.is_file() and wgpu_onnx.is_file() and wgpu_int8_onnx.is_file() and sha_json_path.is_file()
+    assert sha_doc["quality_gates"]["passed"] is True
+    assert set(sha_doc["files"].keys()) == {
+        "muscriptor-clean.onnx",
+        "muscriptor-webgpu.onnx",
+        "muscriptor-webgpu-int8.onnx",
+    }
+    for fname, meta in sha_doc["files"].items():
+        assert meta["sha256"] == common.sha256_file(distill_out / fname)
+    assert "student_val_onset_f1" in sha_doc["eval_metrics"]
+    assert "student_val_strat_onset_f1" in sha_doc["eval_metrics"]
+    assert sha_doc["eval_metrics"]["onnx_max_diff"] <= 1e-4
+
+    # 3c. Re-running --distill-only-from into same out_dir REUSES existing muscriptor-clean.onnx untouched
+    clean_sha_before = common.sha256_file(clean_onnx)
+    (distill_out / "student_latest_ckpt.pt").unlink()
+    (distill_out / "student_best_ckpt.pt").unlink()
+    exported_filenames: list[str] = []
+    orig_export_onnx = muscriptor.export_muscriptor_onnx
+
+    def _spy_export_onnx(m: Any, out_d: Path, *, filename: str = "muscriptor-clean.onnx") -> Path:
+        exported_filenames.append(filename)
+        return orig_export_onnx(m, out_d, filename=filename)
+
+    monkeypatch.setattr(muscriptor, "export_muscriptor_onnx", _spy_export_onnx)
+    sha_doc_reuse = muscriptor.train_muscriptor(
+        manifest_path=manifest_p,
+        out_dir=distill_out,
+        n_mels=64,
+        dim=32,
+        depth=1,
+        heads=4,
+        ff_mult=2,
+        distill_steps=2,
+        distill_batch_size=2,
+        distill_lr=6e-4,
+        student_dim=24,
+        student_depth=1,
+        student_heads=4,
+        save_every=2,
+        enforce_quality_gates=True,
+        distill_only_from=teacher_ckpt,
+        device="cpu",
+    )
+    assert "muscriptor-clean.onnx" not in exported_filenames
+    assert "muscriptor-webgpu.onnx" in exported_filenames
+    assert common.sha256_file(clean_onnx) == clean_sha_before
+    assert sha_doc_reuse["files"]["muscriptor-clean.onnx"]["sha256"] == clean_sha_before
+
+    # 4. CLI --distill-only-from, --distill-batch-size, --distill-lr parse and forward cleanly
+    captured_cli: dict[str, Any] = {}
+    monkeypatch.setattr(muscriptor, "train_muscriptor", lambda **kw: captured_cli.update(kw) or {})
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "muscriptor.py",
+            "--bucket",
+            "",
+            "--work-dir",
+            str(tmp_path / "cli_distill_work"),
+            "--distill-only-from",
+            str(teacher_ckpt),
+            "--distill-steps",
+            "15000",
+            "--distill-batch-size",
+            "16",
+            "--distill-lr",
+            "6e-4",
+        ],
+    )
+    muscriptor.main()
+    assert captured_cli["distill_only_from"] == teacher_ckpt
+    assert captured_cli["distill_steps"] == 15000
+    assert captured_cli["distill_batch_size"] == 16
+    assert captured_cli["distill_lr"] == pytest.approx(6e-4)
+
+
+def test_msst_drum_kit_midi_sanitizer_calibrated_bce_and_gate_aware_best_ckpt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Prove drum_kit onset fixes: tightened ±25ms/0.15*rms sanitizer, desynced-MIDI masking in train/eval, pos_weight=4.0 Bayes BCE, and gate-aware best_ckpt."""
+    _ensure_retrain_path()
+    import inspect
+
+    import mido
+    import msst
+    import torch.nn.functional as F
+    from torch.utils.data import DataLoader
+
+    sr = 48000
+    hop = 512
+    chunk_sec = 8.0
+    n_samples = int(round(chunk_sec * sr))
+    n_frames = (n_samples // hop) + 1
+    frame_sec = float(hop) / float(sr)
+
+    def _burst_stem(hit_times_sec: list[float], freq_hz: float, dur_sec: float = chunk_sec, amp: float = 0.6) -> np.ndarray:
+        total = int(round(dur_sec * sr))
+        wav = np.zeros(total, dtype=np.float32)
+        burst_len = int(round(0.030 * sr))
+        t_b = np.arange(burst_len, dtype=np.float32) / float(sr)
+        env = np.exp(-t_b / 0.008).astype(np.float32)
+        pulse = (amp * env * np.sin(2.0 * np.pi * freq_hz * t_b)).astype(np.float32)
+        for ts in hit_times_sec:
+            i0 = int(round(float(ts) * sr))
+            if 0 <= i0 < total:
+                i1 = min(total, i0 + burst_len)
+                wav[i0:i1] += pulse[: i1 - i0]
+        return np.clip(wav, -0.95, 0.95)
+
+    def _write_drum_midi(path: Path, events: list[tuple[float, int, int]], total_dur_sec: float) -> Path:
+        # 120 BPM (tempo=500000 us/beat), 480 ticks/beat -> exact 960 ticks/sec
+        mid = mido.MidiFile(ticks_per_beat=480)
+        meta = mido.MidiTrack()
+        meta.append(mido.MetaMessage("set_tempo", tempo=500000, time=0))
+        meta.append(mido.MetaMessage("time_signature", numerator=4, denominator=4, time=0))
+        mid.tracks.append(meta)
+
+        tr = mido.MidiTrack()
+        ticks_per_sec = 960.0
+        raw_msgs: list[tuple[int, int, str, int, int]] = []
+        for t_sec, note, vel in events:
+            t0 = max(0, int(round(float(t_sec) * ticks_per_sec)))
+            t1 = t0 + 48  # 50 ms note length
+            raw_msgs.append((t0, 0, "note_on", int(note), int(vel)))
+            raw_msgs.append((t1, 1, "note_off", int(note), 0))
+        end_tick = max(int(round(float(total_dur_sec) * ticks_per_sec)), max((m[0] for m in raw_msgs), default=0))
+        raw_msgs.sort(key=lambda x: (x[0], x[1]))
+        prev_tick = 0
+        for tick, _ord, kind, note, vel in raw_msgs:
+            tr.append(mido.Message(kind, channel=9, note=note, velocity=vel, time=tick - prev_tick))
+            prev_tick = tick
+        tr.append(mido.MetaMessage("end_of_track", time=max(0, end_tick - prev_tick)))
+        mid.tracks.append(tr)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        mid.save(str(path))
+        return path
+
+    # ------------------------------------------------------------------
+    # 1. Silent/absent drum stems get 0 phantom targets & crop boundary
+    #    hits at t = chunk_sec (8.000 s) / t >= 7.95 s are excluded
+    # ------------------------------------------------------------------
+    kick_hits = [0.5, 1.5, 2.5, 3.5]
+    snare_hits = [1.0, 2.0, 3.0, 4.0]
+    p_kick = _write_pcm16_wav(tmp_path / "clean_kick.wav", _burst_stem(kick_hits, 70.0), sr=sr)
+    p_snare = _write_pcm16_wav(tmp_path / "clean_snare.wav", _burst_stem(snare_hits, 240.0), sr=sr)
+    p_silent_cym = _write_pcm16_wav(tmp_path / "silent_cym.wav", np.zeros(n_samples, dtype=np.float32), sr=sr)
+    p_clean_mid = _write_drum_midi(
+        tmp_path / "clean.mid",
+        events=[
+            # True synced audible kick + snare hits
+            *[(t, 36, 110) for t in kick_hits],
+            *[(t, 38, 100) for t in snare_hits],
+            # Crop boundary ghosts (t=7.96 >= 7.95 and t=8.000 == chunk_sec)
+            (7.96, 36, 110),
+            (8.00, 36, 110),
+            # Isolated phantom snare hit in silent gap (still >= 60% overall audible match -> dropped individually)
+            (6.50, 38, 95),
+            # Phantom hits on absent stems (hihat=42, toms=45) and silent-WAV stem (cymbals=49)
+            (0.25, 42, 90),
+            (0.75, 42, 90),
+            (1.25, 42, 90),
+            (1.75, 42, 90),
+            (0.50, 45, 95),
+            (2.00, 45, 95),
+            (1.00, 49, 100),
+            (3.00, 49, 100),
+        ],
+        total_dur_sec=8.0,
+    )
+    clean_rec = {
+        "song_id": "dk_clean_phantom",
+        "stems": {"kick": str(p_kick), "snare": str(p_snare), "cymbals": str(p_silent_cym)},
+        "midi_path": str(p_clean_mid),
+        "duration": 8.0,
+    }
+    ds_clean = msst.MultitrackStemDataset(
+        [clean_rec],
+        msst.MODE_STEMS["drum_kit"],
+        mode="drum_kit",
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        augment=False,
+        return_midi_targets=True,
+    )
+    _mix_c, _tgt_c, _hf_c, on_c, vel_c, has_c = ds_clean[0]
+    assert bool(has_c.item()) is True
+    # Absent stems (toms=2, hihat=3) and silent WAV stem (cymbals=4) MUST have 0 phantom targets
+    assert float(on_c[2:].abs().max().item()) == 0.0
+    assert float(vel_c[2:].abs().max().item()) == 0.0
+    # Kick has exact 4 hits; boundary ghosts at 7.96s & 8.000s strictly excluded
+    kick_peak_times = msst.extract_peak_frames_1d(on_c[0].numpy(), threshold=0.5, min_gap_frames=4) * frame_sec
+    assert len(kick_peak_times) == 4
+    assert np.allclose(kick_peak_times, kick_hits, atol=frame_sec)
+    assert float(on_c[0, -6:].max().item()) == 0.0
+    # Snare has exact 4 hits; isolated phantom hit at 6.50s dropped
+    snare_peak_times = msst.extract_peak_frames_1d(on_c[1].numpy(), threshold=0.5, min_gap_frames=4) * frame_sec
+    assert len(snare_peak_times) == 4
+    assert np.allclose(snare_peak_times, snare_hits, atol=frame_sec)
+
+    # ------------------------------------------------------------------
+    # 2. Track-level physical MIDI/audio duration desync (|aud - midi| > max(3s, 5%))
+    # ------------------------------------------------------------------
+    p_desync_mid = _write_drum_midi(
+        tmp_path / "desync.mid",
+        events=[(t, 36, 110) for t in kick_hits] + [(t, 38, 100) for t in snare_hits],
+        total_dur_sec=12.5,  # 8.0s audio vs 12.5s MIDI -> |4.5| > max(3.0, 0.625)
+    )
+    desync_rec = {
+        "song_id": "dk_duration_desync",
+        "stems": {"kick": str(p_kick), "snare": str(p_snare)},
+        "midi_path": str(p_desync_mid),
+        "duration": 8.0,
+    }
+    ds_desync = msst.MultitrackStemDataset(
+        [desync_rec],
+        msst.MODE_STEMS["drum_kit"],
+        mode="drum_kit",
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        augment=False,
+        return_midi_targets=True,
+    )
+    _, _, _, on_ds, vel_ds, has_ds = ds_desync[0]
+    assert bool(has_ds.item()) is False
+    assert float(on_ds.abs().max().item()) == 0.0 and float(vel_ds.abs().max().item()) == 0.0
+
+    # Also verify long-track 5% boundary directly (e.g. 84.6s audio vs 76.8s MIDI -> 7.8s > 4.23s rejected)
+    _, _, ok_clip14 = msst.sanitize_drum_midi_targets(
+        [{"time_sec": 0.5, "piece": "kick", "velocity": 100}],
+        _tgt_c.numpy(),
+        n_frames,
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        sample_rate=sr,
+        track_dur_sec=84.6,
+        midi_duration_sec=76.8,
+    )
+    _, _, ok_synced = msst.sanitize_drum_midi_targets(
+        [{"time_sec": 0.5, "piece": "kick", "velocity": 100}],
+        _tgt_c.numpy(),
+        n_frames,
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        sample_rate=sr,
+        track_dur_sec=84.6,
+        midi_duration_sec=82.0,
+    )
+    assert ok_clip14 is False and ok_synced is True
+
+    # ------------------------------------------------------------------
+    # 3. Tightened local waveform check (±25 ms, 0.15 * rms_k) + desynced MIDI
+    #    masking in BOTH train (loss_onset==0, zero grad, DDP-safe) & eval (skip F1)
+    # ------------------------------------------------------------------
+    assert float(inspect.signature(msst.sanitize_drum_midi_targets).parameters["local_window_sec"].default) == 0.025
+
+    def _ringing_stem(
+        hit_times_sec: list[float],
+        freq_hz: float,
+        *,
+        amp: float = 0.6,
+        tau_sec: float = 0.006,
+        burst_sec: float = 0.100,
+    ) -> np.ndarray:
+        total = int(round(chunk_sec * sr))
+        wav = np.zeros(total, dtype=np.float32)
+        burst_len = int(round(burst_sec * sr))
+        t_b = np.arange(burst_len, dtype=np.float32) / float(sr)
+        env = np.exp(-t_b / float(tau_sec)).astype(np.float32)
+        pulse = (float(amp) * env * np.sin(2.0 * np.pi * float(freq_hz) * t_b)).astype(np.float32)
+        for ts in hit_times_sec:
+            i0 = int(round(float(ts) * sr))
+            if 0 <= i0 < total:
+                i1 = min(total, i0 + burst_len)
+                wav[i0:i1] += pulse[: i1 - i0]
+        return np.clip(wav, -0.95, 0.95)
+
+    # 3a. +60 ms constant-shifted track with 100 ms ringing decay tail is REJECTED by ±25 ms / 0.15*rms_k
+    shift_audio_hits = [0.5 * idx for idx in range(1, 15)]
+    shift_stems = np.zeros((5, 2, n_samples), dtype=np.float32)
+    ring_kick = _ringing_stem(shift_audio_hits, 180.0, amp=0.6, tau_sec=0.006, burst_sec=0.100)
+    shift_stems[0, 0] = ring_kick
+    shift_stems[0, 1] = ring_kick
+    shifted_events = [{"time_sec": t + 0.060, "piece": "kick", "velocity": 110} for t in shift_audio_hits]
+    on_sh, vel_sh, ok_sh = msst.sanitize_drum_midi_targets(
+        shifted_events,
+        shift_stems,
+        n_frames,
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        sample_rate=sr,
+    )
+    assert ok_sh is False
+    assert float(on_sh.max()) == 0.0 and float(vel_sh.max()) == 0.0
+
+    # 3b. Synced quiet snare with rms ~= 0.0056 passes cleanly with all hits intact
+    quiet_snare_hits = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    raw_qs = _burst_stem(quiet_snare_hits, 240.0, amp=1.0)
+    raw_qs_rms = float(np.sqrt(np.mean(raw_qs.astype(np.float64) ** 2)))
+    quiet_snare = (raw_qs * (0.0056 / raw_qs_rms)).astype(np.float32)
+    qs_rms = float(np.sqrt(np.mean(quiet_snare.astype(np.float64) ** 2)))
+    assert qs_rms == pytest.approx(0.0056, abs=1e-4)
+    quiet_stems = np.zeros((5, 2, n_samples), dtype=np.float32)
+    quiet_stems[1, 0] = quiet_snare
+    quiet_stems[1, 1] = quiet_snare
+    quiet_events = [{"time_sec": t, "piece": "snare", "velocity": 85} for t in quiet_snare_hits]
+    on_qs, vel_qs, ok_qs = msst.sanitize_drum_midi_targets(
+        quiet_events,
+        quiet_stems,
+        n_frames,
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        sample_rate=sr,
+    )
+    assert ok_qs is True
+    qs_peak_times = msst.extract_peak_frames_1d(on_qs[1], threshold=0.5, min_gap_frames=4) * frame_sec
+    assert len(qs_peak_times) == len(quiet_snare_hits)
+    assert np.allclose(qs_peak_times, quiet_snare_hits, atol=frame_sec)
+    assert float(vel_qs[1].max()) > 0.5
+
+    # 3c. Mid-song tempo drift (< 60% local audio match on >= 4 audible hits) sets has_midi=False
+    drift_kick_audio_hits = [1.0, 2.0, 3.0, 4.0, 5.0]
+    drift_snare_audio_hits = [1.5, 3.5]
+    p_dk_drift = _write_pcm16_wav(tmp_path / "drift_kick.wav", _burst_stem(drift_kick_audio_hits, 70.0), sr=sr)
+    p_ds_drift = _write_pcm16_wav(tmp_path / "drift_snare.wav", _burst_stem(drift_snare_audio_hits, 240.0), sr=sr)
+    # Same 8.0s duration (passes track duration check!), but kick hits drifted +250 ms (2/7 = 28.6% < 60%)
+    p_drift_mid = _write_drum_midi(
+        tmp_path / "drift.mid",
+        events=[
+            *[(t + 0.25, 36, 110) for t in drift_kick_audio_hits],
+            *[(t, 38, 100) for t in drift_snare_audio_hits],
+        ],
+        total_dur_sec=8.0,
+    )
+    drift_rec = {
+        "song_id": "dk_mid_drift",
+        "stems": {"kick": str(p_dk_drift), "snare": str(p_ds_drift)},
+        "midi_path": str(p_drift_mid),
+        "duration": 8.0,
+    }
+    ds_drift = msst.MultitrackStemDataset(
+        [drift_rec],
+        msst.MODE_STEMS["drum_kit"],
+        mode="drum_kit",
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        augment=False,
+        return_midi_targets=True,
+    )
+    mix_dr, tgt_dr, hf_dr, on_dr, vel_dr, has_dr = ds_drift[0]
+    assert bool(has_dr.item()) is False
+    stem_ref_on, stem_ref_vel = msst.build_drum_onset_targets_from_stems(tgt_dr.unsqueeze(0), n_frames, hop_length=hop)
+    assert float(stem_ref_on[0, 0].max().item()) == 1.0 and float(stem_ref_on[0, 1].max().item()) == 1.0
+
+    # 3d. Eval masking: has_midi=False clip is SKIPPED from onset F1 (never scored on stem_on_ref)
+    #     while mean_sdr_db & pcentre_shift_ms ARE still computed on the clip.
+    class _PerClipDrumOracle(torch.nn.Module):
+        def __init__(self, stems_list: list[torch.Tensor], grids_list: list[torch.Tensor], vels_list: list[torch.Tensor]) -> None:
+            super().__init__()
+            self.hop_length = hop
+            self.n_stems = 5
+            self.enable_onset_head = True
+            self.dummy = torch.nn.Parameter(torch.zeros(1))
+            self.stems_list = [s.clone() for s in stems_list]
+            self.grids_list = [g.clone() for g in grids_list]
+            self.vels_list = [v.clone() for v in vels_list]
+            self._cursor = 0
+
+        def forward_with_onsets(self, mix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            b = mix.shape[0]
+            idxs = [min(self._cursor + j, len(self.stems_list) - 1) for j in range(b)]
+            self._cursor += b
+            stems_b = torch.stack([self.stems_list[j] for j in idxs], dim=0).to(mix.device) + 0.0 * self.dummy
+            grids_b = torch.stack([self.grids_list[j] for j in idxs], dim=0).to(mix.device)
+            logits_b = torch.where(grids_b >= 0.5, torch.full_like(grids_b, 8.0), torch.full_like(grids_b, -8.0)) + 0.0 * self.dummy
+            vels_b = torch.stack([self.vels_list[j] for j in idxs], dim=0).to(mix.device) + 0.0 * self.dummy
+            return stems_b, logits_b, vels_b
+
+        def forward(self, mix: torch.Tensor, *, return_onsets: bool = False):
+            out = self.forward_with_onsets(mix)
+            return out if return_onsets else out[0]
+
+    eval_desynced_only = msst.evaluate_msst(
+        _PerClipDrumOracle([tgt_dr], [stem_ref_on[0]], [stem_ref_vel[0]]),
+        DataLoader(ds_drift, batch_size=1, shuffle=False),
+        mode="drum_kit",
+        device="cpu",
+    )
+    assert "drum_onset_f1" not in eval_desynced_only
+    assert eval_desynced_only["onset_eval_skipped_desynced"] == pytest.approx(1.0, abs=1e-6)
+    assert "mean_sdr_db" in eval_desynced_only and np.isfinite(eval_desynced_only["mean_sdr_db"])
+    assert "pcentre_shift_ms" in eval_desynced_only and np.isfinite(eval_desynced_only["pcentre_shift_ms"])
+
+    # Mixed batch [synced, drifted]: onset F1 scored STRICTLY on synced clip (1.0) even with wrong
+    # all-zero onset predictions on the drifted clip, and reports onset_eval_skipped_desynced == 1.0.
+    ds_mixed = msst.MultitrackStemDataset(
+        [clean_rec, drift_rec],
+        msst.MODE_STEMS["drum_kit"],
+        mode="drum_kit",
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        augment=False,
+        return_midi_targets=True,
+    )
+    eval_mixed = msst.evaluate_msst(
+        _PerClipDrumOracle(
+            [_tgt_c, tgt_dr],
+            [on_c, torch.zeros_like(on_c)],
+            [vel_c, torch.zeros_like(vel_c)],
+        ),
+        DataLoader(ds_mixed, batch_size=2, shuffle=False),
+        mode="drum_kit",
+        device="cpu",
+    )
+    assert eval_mixed["drum_onset_f1"] == pytest.approx(1.0, abs=1e-6)
+    assert eval_mixed["onset_eval_skipped_desynced"] == pytest.approx(1.0, abs=1e-6)
+    assert "mean_sdr_db" in eval_mixed and np.isfinite(eval_mixed["mean_sdr_db"])
+    assert "pcentre_shift_ms" in eval_mixed and np.isfinite(eval_mixed["pcentre_shift_ms"])
+
+    # Standalone non-MIDI dataset (return_midi_targets=False, has_midi_b is None) still scores stem_on_ref
+    ds_nomidi = msst.MultitrackStemDataset(
+        [drift_rec],
+        msst.MODE_STEMS["drum_kit"],
+        mode="drum_kit",
+        chunk_sec=chunk_sec,
+        hop_length=hop,
+        augment=False,
+        return_midi_targets=False,
+    )
+    eval_nomidi = msst.evaluate_msst(
+        _PerClipDrumOracle([tgt_dr], [stem_ref_on[0]], [stem_ref_vel[0]]),
+        DataLoader(ds_nomidi, batch_size=1, shuffle=False),
+        mode="drum_kit",
+        device="cpu",
+    )
+    assert eval_nomidi["drum_onset_f1"] == pytest.approx(1.0, abs=1e-6)
+    assert "onset_eval_skipped_desynced" not in eval_nomidi
+
+    # 3e. Train masking & DDP safety on a REAL BSRoFormerSeparator:
+    #     all-has_midi=False microbatch -> loss_onset == 0.0, ALL onset-head params get exact 0.0 grad
+    #     (never None, so DDP cannot hang), while separation loss & mask_estimator grads remain finite & non-zero!
+    tiny_dk_net = msst.BSRoFormerSeparator(
+        n_stems=5,
+        n_fft=512,
+        hop_length=128,
+        dim=16,
+        depth=1,
+        heads=2,
+        ff_mult=2,
+        max_bands=4,
+        enable_onset_head=True,
+        grad_checkpoint=False,
+    ).train()
+    # Slice around a real hit (1.0s) so separation targets have non-zero waveform energy
+    s0 = int(round(0.98 * sr))
+    s1 = s0 + 2048
+    mix_sub = mix_dr[:, s0:s1].unsqueeze(0)
+    tgt_sub = tgt_dr[:, :, s0:s1].unsqueeze(0)
+    tiny_dk_net.zero_grad(set_to_none=True)
+    m_desync_train = msst.run_msst_backward_step(
+        tiny_dk_net,
+        mix_sub,
+        tgt_sub,
+        mode="drum_kit",
+        hf_b=hf_dr.unsqueeze(0),
+        midi_on_b=on_dr.unsqueeze(0),
+        midi_vel_b=vel_dr.unsqueeze(0),
+        has_midi_b=has_dr.unsqueeze(0),
+    )
+    assert m_desync_train["loss_onset"] == 0.0
+    assert np.isfinite(m_desync_train["loss_total"])
+    assert m_desync_train["loss_wav"] > 0.0 and m_desync_train["loss_stft"] > 0.0
+    onset_head_modules = (
+        tiny_dk_net.onset_conv,
+        tiny_dk_net.onset_logits_proj,
+        tiny_dk_net.onset_velocity_proj,
+        tiny_dk_net.onset_stem_proj,
+    )
+    onset_params = [p for mod in onset_head_modules if mod is not None for p in mod.parameters()]
+    assert len(onset_params) > 0
+    for p in onset_params:
+        assert p.grad is not None, "Onset head param grad must be exact 0.0 (not None) for DDP safety"
+        assert float(p.grad.abs().max().item()) == 0.0
+    sep_grad_max = max(float(p.grad.abs().max().item()) for p in tiny_dk_net.mask_estimators.parameters() if p.grad is not None)
+    assert sep_grad_max > 0.0 and np.isfinite(sep_grad_max)
+
+    # Verify mixed [synced, drifted] onset_valid_mask isolates onset loss & gradients strictly to sample 0,
+    # and run_msst_backward_step applies onset_weight=1.0 for drum_kit.
+    batch_wav = torch.zeros((2, 5, 2, 1024), dtype=torch.float32)
+    batch_mix = torch.zeros((2, 2, 1024), dtype=torch.float32)
+    batch_logits = torch.randn((2, 5, 16), dtype=torch.float32, requires_grad=True)
+    batch_vel = torch.sigmoid(torch.randn((2, 5, 16), dtype=torch.float32)).detach().requires_grad_(True)
+    batch_on_tgt = torch.zeros((2, 5, 16), dtype=torch.float32)
+    batch_on_tgt[0, 0, 8] = 1.0
+    batch_on_tgt[1, 1, 4] = 1.0
+    batch_vel_tgt = torch.full((2, 5, 16), 0.7, dtype=torch.float32)
+    loss_mix_mask, m_mix_mask = msst.compute_mimo_separator_loss(
+        batch_wav,
+        batch_wav,
+        batch_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=batch_logits,
+        onset_targets=batch_on_tgt,
+        velocity_pred=batch_vel,
+        velocity_targets=batch_vel_tgt,
+        onset_weight=1.0,
+        onset_valid_mask=torch.tensor([True, False]),
+    )
+    loss_mix_mask.backward()
+    assert batch_logits.grad is not None and batch_vel.grad is not None
+    assert float(batch_logits.grad[0].abs().max().item()) > 0.0
+    assert float(batch_logits.grad[1].abs().max().item()) == 0.0
+    assert float(batch_vel.grad[0].abs().max().item()) > 0.0
+    assert float(batch_vel.grad[1].abs().max().item()) == 0.0
+
+    _, m_sync_only = msst.compute_mimo_separator_loss(
+        batch_wav[:1],
+        batch_wav[:1],
+        batch_mix[:1],
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=batch_logits[:1].detach(),
+        onset_targets=batch_on_tgt[:1],
+        velocity_pred=batch_vel[:1].detach(),
+        velocity_targets=batch_vel_tgt[:1],
+        onset_weight=1.0,
+        onset_valid_mask=None,
+    )
+    assert m_mix_mask["loss_onset"] == pytest.approx(m_sync_only["loss_onset"], abs=1e-6)
+
+    # Confirm run_msst_backward_step uses onset_weight=1.0 for drum_kit
+    m_dk_good = msst.run_msst_backward_step(
+        _PerClipDrumOracle([_tgt_c], [on_c], [vel_c]),
+        _mix_c.unsqueeze(0),
+        _tgt_c.unsqueeze(0),
+        mode="drum_kit",
+        hf_b=_hf_c.unsqueeze(0),
+        midi_on_b=on_c.unsqueeze(0),
+        midi_vel_b=vel_c.unsqueeze(0),
+        has_midi_b=has_c.unsqueeze(0),
+    )
+    m_dk_zero = msst.run_msst_backward_step(
+        _PerClipDrumOracle([_tgt_c], [torch.zeros_like(on_c)], [vel_c]),
+        _mix_c.unsqueeze(0),
+        _tgt_c.unsqueeze(0),
+        mode="drum_kit",
+        hf_b=_hf_c.unsqueeze(0),
+        midi_on_b=on_c.unsqueeze(0),
+        midi_vel_b=vel_c.unsqueeze(0),
+        has_midi_b=has_c.unsqueeze(0),
+    )
+    assert m_dk_zero["loss_onset"] > m_dk_good["loss_onset"]
+    assert (m_dk_zero["loss_total"] - m_dk_good["loss_total"]) == pytest.approx(
+        1.0 * (m_dk_zero["loss_onset"] - m_dk_good["loss_onset"]), abs=1e-5
+    )
+
+    # ------------------------------------------------------------------
+    # 4. Calibrated onset_pos_weight=4.0 exact Bayes math + decode threshold parity (0.45)
+    # ------------------------------------------------------------------
+    assert float(inspect.signature(msst.compute_mimo_separator_loss).parameters["onset_pos_weight"].default) == 4.0
+    assert float(inspect.signature(msst.decode_neural_drum_onsets).parameters["threshold"].default) == 0.45
+    dummy_wav = torch.zeros((1, 5, 2, 1024), dtype=torch.float32)
+    dummy_mix = torch.zeros((1, 2, 1024), dtype=torch.float32)
+    # Soft sigma=0.45 target with center=1.0, neighbor~=0.08465, bg=0.0
+    soft_tgt = torch.zeros((1, 5, 16), dtype=torch.float32)
+    neigh = float(np.exp(-0.5 / (0.45 ** 2)))
+    assert neigh == pytest.approx(0.084654, abs=1e-4)
+    soft_tgt[0, 0, 8] = 1.0
+    soft_tgt[0, 0, 7] = neigh
+    soft_tgt[0, 0, 9] = neigh
+
+    probe_logits = torch.full_like(soft_tgt, -2.0)
+    probe_logits[0, 0, 8] = 3.0
+    probe_logits[0, 0, 7] = -1.5
+    probe_logits[0, 0, 9] = -1.5
+    _, m_cal = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=probe_logits,
+        onset_targets=soft_tgt,
+        onset_weight=1.0,
+    )
+    expected_bce = float(
+        F.binary_cross_entropy_with_logits(probe_logits, soft_tgt, pos_weight=torch.tensor(4.0)).item()
+    )
+    assert m_cal["loss_onset"] == pytest.approx(expected_bce, abs=1e-6)
+
+    # Exact Bayes optimum at neighbor frame under pos_weight=4.0:
+    # p* = (4*y) / (4*y + 1 - y) ~= 0.2700 << 0.45 (strictly beats old pos_weight=12 optimum 0.527 FP inflation!)
+    p_star_4 = (4.0 * neigh) / (4.0 * neigh + (1.0 - neigh))
+    p_star_12 = (12.0 * neigh) / (12.0 * neigh + (1.0 - neigh))
+    assert p_star_4 == pytest.approx(0.2700, abs=5e-4)
+    assert p_star_4 < 0.45
+    assert p_star_12 > 0.52
+
+    opt_probs = soft_tgt.clamp(1e-4, 1.0 - 1e-4).clone()
+    opt_probs[0, 0, 7] = p_star_4
+    opt_probs[0, 0, 9] = p_star_4
+    opt_logits = torch.logit(opt_probs)
+    inflated_logits = opt_logits.clone()
+    inflated_logits[0, 0, 7] = float(torch.logit(torch.tensor(0.527)).item())
+    inflated_logits[0, 0, 9] = float(torch.logit(torch.tensor(0.527)).item())
+    unweighted_logits = opt_logits.clone()
+    unweighted_logits[0, 0, 7] = float(torch.logit(torch.tensor(neigh)).item())
+    unweighted_logits[0, 0, 9] = float(torch.logit(torch.tensor(neigh)).item())
+    _, m_opt = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=opt_logits,
+        onset_targets=soft_tgt,
+        onset_weight=1.0,
+    )
+    _, m_inf = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=inflated_logits,
+        onset_targets=soft_tgt,
+        onset_weight=1.0,
+    )
+    _, m_unw = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=unweighted_logits,
+        onset_targets=soft_tgt,
+        onset_weight=1.0,
+    )
+    assert m_opt["loss_onset"] < m_inf["loss_onset"]
+    assert m_opt["loss_onset"] < m_unw["loss_onset"]
+
+    # Recall boost on quiet hits: unweighted p_1=0.20 (< 0.45) shifts to Bayes-optimal p_4=0.50 (> 0.45)
+    p_1 = 0.20
+    p_4 = (4.0 * p_1) / (4.0 * p_1 + (1.0 - p_1))
+    assert p_4 == pytest.approx(0.50, abs=1e-6)
+    assert p_4 > 0.45
+    quiet_hit_tgt = torch.full((1, 5, 16), p_1, dtype=torch.float32)
+    _, m_q50 = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=torch.full_like(quiet_hit_tgt, float(torch.logit(torch.tensor(p_4)).item())),
+        onset_targets=quiet_hit_tgt,
+        onset_weight=1.0,
+    )
+    _, m_q20 = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=torch.full_like(quiet_hit_tgt, float(torch.logit(torch.tensor(p_1)).item())),
+        onset_targets=quiet_hit_tgt,
+        onset_weight=1.0,
+    )
+    _, m_q45 = msst.compute_mimo_separator_loss(
+        dummy_wav,
+        dummy_wav,
+        dummy_mix,
+        enforce_mixture_sum=False,
+        sisdr_weight=0.0,
+        sdr_weight=0.0,
+        wav_weight=0.0,
+        onset_logits=torch.full_like(quiet_hit_tgt, float(torch.logit(torch.tensor(0.45)).item())),
+        onset_targets=quiet_hit_tgt,
+        onset_weight=1.0,
+    )
+    assert m_q50["loss_onset"] < m_q20["loss_onset"]
+    assert m_q50["loss_onset"] < m_q45["loss_onset"]
+
+    # ------------------------------------------------------------------
+    # 5. Gate-aware _msst_checkpoint_score + MODE_QUALITY_GATES unchanged
+    # ------------------------------------------------------------------
+    assert msst.MODE_QUALITY_GATES == {
+        "6stem": {"vocals_sdr_db": ("ge", 11.5), "mean_sdr_db": ("ge", 9.0), "mimo_null_db": ("le", -24.0)},
+        "drum_kit": {"mean_sdr_db": ("ge", 10.5), "pcentre_shift_ms": ("le", 2.0), "drum_onset_f1": ("ge", 0.92)},
+        "dereverb": {"dry_sisdr_db": ("ge", 14.0), "sisdr_gain_db": ("ge", 10.0)},
+        "debleed": {"clean_sdr_db": ("ge", 16.0), "sdr_gain_db": ("ge", 11.0)},
+    }
+    s_dk_pass = msst._msst_checkpoint_score(
+        "drum_kit", {"mean_sdr_db": 14.0, "pcentre_shift_ms": 1.1, "drum_onset_f1": 0.93}
+    )
+    s_dk_fail_f1 = msst._msst_checkpoint_score(
+        "drum_kit", {"mean_sdr_db": 22.0, "pcentre_shift_ms": 0.4, "drum_onset_f1": 0.85}
+    )
+    s_dk_fail_pc = msst._msst_checkpoint_score(
+        "drum_kit", {"mean_sdr_db": 22.0, "pcentre_shift_ms": 2.5, "drum_onset_f1": 0.96}
+    )
+    s_dk_nan = msst._msst_checkpoint_score(
+        "drum_kit", {"mean_sdr_db": 18.0, "pcentre_shift_ms": float("nan"), "drum_onset_f1": 0.95}
+    )
+    assert s_dk_pass == pytest.approx(100.0 + 14.0 + 9.3, abs=1e-6)
+    assert s_dk_fail_f1 == pytest.approx(22.0 + 8.5, abs=1e-6)
+    assert s_dk_pass > s_dk_fail_f1 and s_dk_pass > s_dk_fail_pc and s_dk_pass > s_dk_nan
+    assert s_dk_pass > 18.79  # strictly beats pre-patch resumed SDR-only best_score
+    assert msst._msst_checkpoint_score("drum_kit", {}) == -1e9
+    assert msst._msst_checkpoint_score(
+        "6stem", {"vocals_sdr_db": 12.0, "mean_sdr_db": 10.0, "mimo_null_db": -26.0}
+    ) > msst._msst_checkpoint_score(
+        "6stem", {"vocals_sdr_db": 11.0, "mean_sdr_db": 14.0, "mimo_null_db": -26.0}
+    )
+    assert msst._msst_checkpoint_score(
+        "dereverb", {"dry_sisdr_db": 15.0, "sisdr_gain_db": 11.0}
+    ) > msst._msst_checkpoint_score(
+        "dereverb", {"dry_sisdr_db": 18.0, "sisdr_gain_db": 9.0}
+    )
+    assert msst._msst_checkpoint_score(
+        "debleed", {"clean_sdr_db": 17.0, "sdr_gain_db": 12.0}
+    ) > msst._msst_checkpoint_score(
+        "debleed", {"clean_sdr_db": 20.0, "sdr_gain_db": 10.0}
+    )
+
+    # End-to-end train_msst best_ckpt selection: never overwrites gate-passing ckpt with higher-SDR failing ckpt
+    import common
+    import corpora
+
+    tr_k = _write_pcm16_wav(tmp_path / "tr_k.wav", _burst_stem([0.1], 70.0, dur_sec=0.5), sr=sr)
+    tr_s = _write_pcm16_wav(tmp_path / "tr_s.wav", _burst_stem([0.2], 240.0, dur_sec=0.5), sr=sr)
+    va_k = _write_pcm16_wav(tmp_path / "va_k.wav", _burst_stem([0.1], 70.0, dur_sec=0.5), sr=sr)
+    va_s = _write_pcm16_wav(tmp_path / "va_s.wav", _burst_stem([0.2], 240.0, dur_sec=0.5), sr=sr)
+    dk_man = corpora.build_clean_manifest(
+        target="drum_kit",
+        corpus_ids=("spdmx",),
+        train_items=[{"song_id": "dk_tr_0", "stems": {"kick": str(tr_k), "snare": str(tr_s)}, "duration": 0.5}],
+        val_items=[{"song_id": "dk_va_0", "stems": {"kick": str(va_k), "snare": str(va_s)}, "duration": 0.5}],
+    )
+    man_p = tmp_path / "dk_manifest.json"
+    man_p.write_text(json.dumps(dk_man), encoding="utf-8")
+    out_dir = tmp_path / "dk_run"
+
+    eval_seq = iter(
+        [
+            {"mean_sdr_db": 16.0, "pcentre_shift_ms": 0.9, "drum_onset_f1": 0.94},  # step 1: ALL GATES PASS -> saved!
+            {"mean_sdr_db": 22.0, "pcentre_shift_ms": 0.5, "drum_onset_f1": 0.80},  # step 2: higher SDR, FAILS F1 -> MUST NOT overwrite!
+        ]
+    )
+    monkeypatch.setattr(msst, "evaluate_msst", lambda *a, **kw: next(eval_seq))
+    msst.train_msst(
+        mode="drum_kit",
+        manifest_path=man_p,
+        out_dir=out_dir,
+        steps=2,
+        batch_size=1,
+        save_every=2,
+        eval_every=1,
+        dim=16,
+        depth=1,
+        heads=2,
+        ff_mult=2,
+        max_bands=4,
+        chunk_sec=0.25,
+        grad_checkpoint=False,
+        enforce_quality_gates=True,
+        device="cpu",
+    )
+    best_saved = common.load_checkpoint_safe(out_dir / "best_ckpt.pt")
+    assert best_saved is not None
+    assert best_saved["step"] == 1
+    assert best_saved["val_metrics"]["drum_onset_f1"] == pytest.approx(0.94)
+    arch_meta = json.loads((out_dir / "msst_drumkit_5piece_clean.json").read_text(encoding="utf-8"))
+    assert arch_meta["enable_onset_head"] is True
+    assert arch_meta["onset_stem_proj"] is True
+
+
+def test_msst_drum_kit_separate_and_detect_onset_stem_proj_warm_resume_and_flux_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Prove SOTA Separate-and-Detect drum_kit upgrade: msst/separate bit-exact onset_stem_proj parity,
+    zero-init invariance & detached-mask gradient isolation, AdamW/EMA-preserving warm-resume, and
+    positive audio-flux MIDI sync guard."""
+    _ensure_retrain_path()
+    import inspect
+
+    import common
+    import msst
+    import torch.nn.functional as F
+
+    separate = _load_separate_module(monkeypatch)
+
+    # ------------------------------------------------------------------
+    # 1. Bit-exact msst.py <-> separate.py parity with NON-ZERO onset_stem_proj
+    #    & unchanged state_dict when enable_onset_head=False
+    # ------------------------------------------------------------------
+    m6_tr = msst.BSRoFormerSeparator(
+        n_stems=6, n_fft=512, hop_length=128, dim=32, depth=2, heads=4, max_bands=8, enable_onset_head=False
+    ).eval()
+    m6_in = separate.BSRoFormerSeparator(
+        n_stems=6, n_fft=512, hop_length=128, dim=32, depth=2, heads=4, max_bands=8, enable_onset_head=False
+    ).eval()
+    assert m6_tr.onset_stem_proj is None and m6_in.onset_stem_proj is None
+    assert "onset_stem_proj.weight" not in m6_tr.state_dict()
+    assert "onset_stem_proj.bias" not in m6_tr.state_dict()
+    m6_in.load_state_dict(m6_tr.state_dict(), strict=True)
+
+    torch.manual_seed(31)
+    m_tr = msst.BSRoFormerSeparator(
+        n_stems=5, n_fft=512, hop_length=128, dim=32, depth=2, heads=4, max_bands=8, enable_onset_head=True
+    ).eval()
+    m_in = separate.BSRoFormerSeparator(
+        n_stems=5, n_fft=512, hop_length=128, dim=32, depth=2, heads=4, max_bands=8, enable_onset_head=True
+    ).eval()
+    assert m_tr.onset_stem_proj is not None and m_in.onset_stem_proj is not None
+    # onset_stem_proj.{weight,bias} MUST be the exact last two parameters (AdamW moment index invariance!)
+    assert [n for n, _ in list(m_tr.named_parameters())[-2:]] == ["onset_stem_proj.weight", "onset_stem_proj.bias"]
+    assert [n for n, _ in list(m_in.named_parameters())[-2:]] == ["onset_stem_proj.weight", "onset_stem_proj.bias"]
+    assert float(m_tr.onset_stem_proj.weight.abs().max().item()) == 0.0
+    assert float(m_tr.onset_stem_proj.bias.abs().max().item()) == 0.0
+
+    wav_probe = torch.randn(2, 2, 2048) * 0.25
+    with torch.no_grad():
+        y_zero, on_zero, vel_zero = m_tr.forward_with_onsets(wav_probe)
+        # Pre-upgrade reference without onset_stem_proj (exact 0.0 diff vs zero-init!)
+        saved_proj = m_tr.onset_stem_proj
+        m_tr.onset_stem_proj = None
+        y_pre, on_pre, vel_pre = m_tr.forward_with_onsets(wav_probe)
+        m_tr.onset_stem_proj = saved_proj
+    assert float((y_zero - y_pre).abs().max().item()) == 0.0
+    assert float((on_zero - on_pre).abs().max().item()) == 0.0
+    assert float((vel_zero - vel_pre).abs().max().item()) == 0.0
+
+    # Non-zero onset_stem_proj weights: bit-exact lockstep parity between msst.py and separate.py
+    with torch.no_grad():
+        m_tr.onset_stem_proj.weight.copy_(torch.randn_like(m_tr.onset_stem_proj.weight) * 0.15)
+        m_tr.onset_stem_proj.bias.copy_(torch.randn_like(m_tr.onset_stem_proj.bias) * 0.05)
+    m_in.load_state_dict(m_tr.state_dict(), strict=True)
+    with torch.no_grad():
+        y_tr, on_tr, vel_tr = m_tr.forward_with_onsets(wav_probe)
+        y_in, on_in, vel_in = m_in.forward_with_onsets(wav_probe)
+    assert float((y_tr - y_in).abs().max().item()) < 1e-5
+    assert float((on_tr - on_in).abs().max().item()) < 1e-5
+    assert float((vel_tr - vel_in).abs().max().item()) < 1e-5
+    # Verify non-zero onset_stem_proj genuinely changes onset predictions while leaving stems identical
+    assert float((y_tr - y_zero).abs().max().item()) == 0.0
+    assert float((on_tr - on_zero).abs().max().item()) > 1e-3
+
+    # ------------------------------------------------------------------
+    # 2. Step-1 non-zero onset_stem_proj gradients, detached mask_estimators isolation,
+    #    and solo repeated drum transient flux features
+    # ------------------------------------------------------------------
+    torch.manual_seed(43)
+    m_grad = msst.BSRoFormerSeparator(
+        n_stems=5, n_fft=512, hop_length=128, dim=24, depth=1, heads=4, ff_mult=2, max_bands=6, enable_onset_head=True
+    ).train()
+    wav_g = torch.randn(1, 2, 2048) * 0.3
+    stems_g, logits_g, vel_g = m_grad.forward_with_onsets(wav_g)
+    on_tgt_g = torch.zeros_like(logits_g)
+    on_tgt_g[0, 1, logits_g.shape[-1] // 2] = 1.0
+    vel_tgt_g = torch.full_like(vel_g, 0.75)
+    loss_on_only = F.binary_cross_entropy_with_logits(
+        logits_g.float(), on_tgt_g, pos_weight=torch.tensor(4.0)
+    ) + F.smooth_l1_loss(vel_g.float(), vel_tgt_g)
+    m_grad.zero_grad(set_to_none=True)
+    loss_on_only.backward()
+    assert m_grad.onset_stem_proj is not None
+    w_grad = m_grad.onset_stem_proj.weight.grad
+    b_grad = m_grad.onset_stem_proj.bias.grad
+    assert w_grad is not None and b_grad is not None
+    assert torch.isfinite(w_grad).all() and torch.isfinite(b_grad).all()
+    assert float(w_grad.abs().max().item()) > 0.0
+    assert float(b_grad.abs().max().item()) > 0.0
+    for p in m_grad.mask_estimators.parameters():
+        assert p.grad is None or float(p.grad.abs().max().item()) == 0.0
+
+    # Full separator loss: mask_estimators gradients are bit-exact invariant between onset_weight=0 and onset_weight=1
+    tgt_g = torch.randn(1, 5, 2, 2048) * 0.2
+    mix_g = tgt_g.sum(dim=1)
+    mask_grads_by_w: dict[float, list[torch.Tensor]] = {}
+    for ow in (0.0, 1.0):
+        m_grad.zero_grad(set_to_none=True)
+        st_o, lg_o, vl_o = m_grad.forward_with_onsets(mix_g)
+        loss_tot, _ = msst.compute_mimo_separator_loss(
+            st_o,
+            tgt_g,
+            mix_g,
+            enforce_mixture_sum=False,
+            onset_logits=lg_o,
+            onset_targets=on_tgt_g,
+            velocity_pred=vl_o,
+            velocity_targets=vel_tgt_g,
+            onset_weight=ow,
+        )
+        loss_tot.backward()
+        mask_grads_by_w[ow] = [p.grad.detach().clone() for p in m_grad.mask_estimators.parameters() if p.grad is not None]
+    assert len(mask_grads_by_w[0.0]) == len(mask_grads_by_w[1.0]) and len(mask_grads_by_w[0.0]) > 0
+    for g0, g1 in zip(mask_grads_by_w[0.0], mask_grads_by_w[1.0]):
+        assert float((g0 - g1).abs().max().item()) == 0.0
+
+    # Solo repeated drum transients over ringing tail (identical spectral shape at every frame -> RMSNorm-blind!)
+    sr = 48000
+    n_fft_solo, hop_solo = 2048, 512
+    t_solo = np.arange(sr, dtype=np.float32) / float(sr)
+    carrier = (
+        0.5 * np.sin(2.0 * np.pi * 220.0 * t_solo)
+        + 0.3 * np.sin(2.0 * np.pi * 660.0 * t_solo)
+        + 0.2 * np.sin(2.0 * np.pi * 1320.0 * t_solo)
+    ).astype(np.float32)
+    env_solo = np.zeros(sr, dtype=np.float32)
+    hit_times_solo = [0.10, 0.30, 0.50, 0.70, 0.90]
+    for ts in hit_times_solo:
+        i0 = int(round(ts * sr))
+        dt = np.arange(sr - i0, dtype=np.float32) / float(sr)
+        env_solo[i0:] += 0.6 * np.exp(-dt / 0.20).astype(np.float32)
+    solo_wav = torch.from_numpy((carrier * env_solo).astype(np.float32))
+    spec_solo = torch.stft(
+        solo_wav.unsqueeze(0).repeat(2, 1),
+        n_fft=n_fft_solo,
+        hop_length=hop_solo,
+        window=torch.hann_window(n_fft_solo),
+        return_complex=True,
+    )
+    f_solo, tf_solo = int(spec_solo.shape[-2]), int(spec_solo.shape[-1])
+    out_r_solo = torch.zeros((1, 5, 2, f_solo, tf_solo), dtype=torch.float32)
+    out_i_solo = torch.zeros((1, 5, 2, f_solo, tf_solo), dtype=torch.float32)
+    out_r_solo[0, 1] = spec_solo.real
+    out_i_solo[0, 1] = spec_solo.imag
+    feats_solo = msst._extract_stem_onset_features(out_r_solo, out_i_solo, dtype=torch.float32)
+    assert feats_solo.shape == (1, 15, tf_solo)
+    # Channel layout: [0..4]=log_e, [5..9]=spec_flux, [10..14]=e_jump; snare is piece 1
+    snare_flux = feats_solo[0, 5 + 1].numpy()
+    snare_jump = feats_solo[0, 10 + 1].numpy()
+    reattack_flux_vals = []
+    for ts in hit_times_solo[1:]:
+        fi = int(round(ts * sr / hop_solo))
+        pk_flux = float(np.max(snare_flux[fi - 2 : fi + 3]))
+        reattack_flux_vals.append(pk_flux)
+        assert pk_flux > 0.01
+        assert float(np.max(snare_jump[fi - 2 : fi + 3])) > 0.05
+    tail_flux_vals = []
+    for ts_tail in (0.22, 0.42, 0.62, 0.82):
+        fi_tail = int(round(ts_tail * sr / hop_solo))
+        assert float(snare_jump[fi_tail]) == 0.0
+        tail_flux_vals.append(float(snare_flux[fi_tail]))
+    assert max(tail_flux_vals) < 5e-3
+    assert min(reattack_flux_vals) > 10.0 * max(tail_flux_vals)
+
+    # ------------------------------------------------------------------
+    # 3. Safe one-time warm-resume helper (_load_msst_resume_state)
+    # ------------------------------------------------------------------
+    dk_kw = dict(n_stems=5, n_fft=512, hop_length=128, dim=16, depth=1, heads=2, ff_mult=2, max_bands=4, enable_onset_head=True)
+    torch.manual_seed(77)
+    m_pre = msst.BSRoFormerSeparator(**dk_kw).train()
+    # Construct a true pre-upgrade checkpoint by stripping onset_stem_proj from model, ema, and AdamW
+    old_params = [p for n, p in m_pre.named_parameters() if not n.startswith("onset_stem_proj.")]
+    n_old_params = len(old_params)
+    opt_pre = torch.optim.AdamW(old_params, lr=3e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    sched_pre = common.build_warmup_cosine_scheduler(opt_pre, warmup_steps=2, total_steps=100, min_lr_ratio=0.02)
+    ema_pre = common.ModelEMA(m_pre, decay=0.999)
+    for _ in range(4):
+        opt_pre.zero_grad(set_to_none=True)
+        # Step all old params so every single index 0..N-1 has non-trivial AdamW moments
+        saved_p = m_pre.onset_stem_proj
+        m_pre.onset_stem_proj = None
+        st_p, lg_p, vl_p = m_pre.forward_with_onsets(mix_g)
+        m_pre.onset_stem_proj = saved_p
+        lp, _ = msst.compute_mimo_separator_loss(
+            st_p, tgt_g, mix_g, enforce_mixture_sum=False, onset_logits=lg_p, onset_targets=on_tgt_g,
+            velocity_pred=vl_p, velocity_targets=vel_tgt_g, onset_weight=1.0,
+        )
+        lp.backward()
+        opt_pre.step()
+        sched_pre.step()
+        ema_pre.update(m_pre)
+
+    pre_model_sd = {k: v.detach().clone() for k, v in m_pre.state_dict().items() if not k.startswith("onset_stem_proj.")}
+    pre_ema_sd = ema_pre.state_dict()
+    pre_ema_sd["shadow"] = {k: v.clone() for k, v in pre_ema_sd["shadow"].items() if not k.startswith("onset_stem_proj.")}
+    pre_opt_sd = opt_pre.state_dict()
+    pre_sched_sd = sched_pre.state_dict()
+    assert len(pre_opt_sd["state"]) == n_old_params
+
+    pre_ckpt = {
+        "step": 175000,
+        "best_score": 28.4,
+        "model": pre_model_sd,
+        "ema": pre_ema_sd,
+        "optim": pre_opt_sd,
+        "sched": pre_sched_sd,
+    }
+
+    stale_best = tmp_path / "stale_best_ckpt.pt"
+    common.save_checkpoint_atomic({"step": 170000, "best_score": 28.4, "model": pre_model_sd}, stale_best)
+    assert stale_best.is_file()
+
+    m_res = msst.BSRoFormerSeparator(**dk_kw).train()
+    # Perturb onset_stem_proj before warm-resume to prove helper forces exact zero-init
+    with torch.no_grad():
+        assert m_res.onset_stem_proj is not None
+        m_res.onset_stem_proj.weight.fill_(1.23)
+        m_res.onset_stem_proj.bias.fill_(-0.45)
+    ema_res = common.ModelEMA(m_res, decay=0.999)
+    opt_res = torch.optim.AdamW(m_res.parameters(), lr=3e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    sched_res = common.build_warmup_cosine_scheduler(opt_res, warmup_steps=2, total_steps=100, min_lr_ratio=0.02)
+
+    res_step, res_best = msst._load_msst_resume_state(
+        m_res, ema_res, opt_res, sched_res, pre_ckpt, is_main=True, mode="drum_kit", best_ckpt=stale_best
+    )
+    assert res_step == 175000
+    assert res_best == -1e9
+    assert not stale_best.exists(), "Stale pre-upgrade best_ckpt.pt must be unlinked on rank 0"
+    assert float(m_res.onset_stem_proj.weight.abs().max().item()) == 0.0
+    assert float(m_res.onset_stem_proj.bias.abs().max().item()) == 0.0
+    assert float(ema_res.shadow["onset_stem_proj.weight"].abs().max().item()) == 0.0
+    assert float(ema_res.shadow["onset_stem_proj.bias"].abs().max().item()) == 0.0
+    assert ema_res.updates == pre_ema_sd["updates"]
+    for k, v in pre_model_sd.items():
+        assert torch.equal(m_res.state_dict()[k], v), f"Model weight mismatch on {k}"
+        assert torch.equal(ema_res.shadow[k], pre_ema_sd["shadow"][k]), f"EMA shadow mismatch on {k}"
+
+    cur_opt_params = opt_res.param_groups[0]["params"]
+    assert len(cur_opt_params) == n_old_params + 2
+    for idx in range(n_old_params):
+        st_cur = opt_res.state[cur_opt_params[idx]]
+        st_old = pre_opt_sd["state"][idx]
+        assert torch.equal(st_cur["step"], st_old["step"])
+        assert torch.equal(st_cur["exp_avg"], st_old["exp_avg"])
+        assert torch.equal(st_cur["exp_avg_sq"], st_old["exp_avg_sq"])
+    assert sched_res.last_epoch == pre_sched_sd["last_epoch"]
+
+    # Step 1 after warm-resume trains cleanly, increments old param steps, initializes new param AdamW states
+    opt_res.zero_grad(set_to_none=True)
+    msst.run_msst_backward_step(
+        m_res,
+        mix_g,
+        tgt_g,
+        mode="drum_kit",
+        midi_on_b=on_tgt_g,
+        midi_vel_b=vel_tgt_g,
+        has_midi_b=torch.tensor([True]),
+    )
+    opt_res.step()
+    sched_res.step()
+    ema_res.update(m_res)
+    assert float(opt_res.state[cur_opt_params[0]]["step"].item()) == 5.0
+    assert float(opt_res.state[cur_opt_params[n_old_params]]["step"].item()) == 1.0
+    assert float(opt_res.state[cur_opt_params[n_old_params + 1]]["step"].item()) == 1.0
+    assert float(m_res.onset_stem_proj.weight.abs().max().item()) > 0.0
+    assert float(ema_res.shadow["onset_stem_proj.weight"].abs().max().item()) > 0.0
+    cloned_eval = ema_res.clone_eval_model(m_res)
+    assert "onset_stem_proj.weight" in cloned_eval.state_dict()
+
+    # Exact-match normal checkpoint preserves both step and best_score and keeps best_ckpt intact
+    keep_best = tmp_path / "upgraded_best_ckpt.pt"
+    keep_best.write_bytes(b"keep")
+    upgraded_ckpt = {
+        "step": 175001,
+        "best_score": 129.5,
+        "model": m_res.state_dict(),
+        "ema": ema_res.state_dict(),
+        "optim": opt_res.state_dict(),
+        "sched": sched_res.state_dict(),
+    }
+    m_norm = msst.BSRoFormerSeparator(**dk_kw).train()
+    ema_norm = common.ModelEMA(m_norm, decay=0.999)
+    opt_norm = torch.optim.AdamW(m_norm.parameters(), lr=3e-4, betas=(0.9, 0.99), weight_decay=1e-4)
+    sched_norm = common.build_warmup_cosine_scheduler(opt_norm, warmup_steps=2, total_steps=100, min_lr_ratio=0.02)
+    ns, nb = msst._load_msst_resume_state(
+        m_norm, ema_norm, opt_norm, sched_norm, upgraded_ckpt, is_main=True, mode="drum_kit", best_ckpt=keep_best
+    )
+    assert ns == 175001 and nb == pytest.approx(129.5) and keep_best.is_file()
+
+    # Fail-closed on ANY other missing/unexpected key, single missing key, non-onset model, or bad optim param count
+    bad_missing = {**pre_ckpt, "model": {k: v for k, v in pre_model_sd.items() if k != "final_norm.weight"}}
+    with pytest.raises(RuntimeError, match="Incompatible checkpoint"):
+        msst._load_msst_resume_state(m_norm, ema_norm, opt_norm, sched_norm, bad_missing, is_main=True, mode="drum_kit")
+
+    bad_unexpected = {**pre_ckpt, "model": {**pre_model_sd, "unexpected.weight": torch.zeros(1)}}
+    with pytest.raises(RuntimeError, match="Incompatible checkpoint"):
+        msst._load_msst_resume_state(m_norm, ema_norm, opt_norm, sched_norm, bad_unexpected, is_main=True, mode="drum_kit")
+
+    bad_half = {**pre_ckpt, "model": {**pre_model_sd, "onset_stem_proj.bias": torch.zeros(16)}}
+    with pytest.raises(RuntimeError, match="Incompatible checkpoint"):
+        msst._load_msst_resume_state(m_norm, ema_norm, opt_norm, sched_norm, bad_half, is_main=True, mode="drum_kit")
+
+    bad_opt = {
+        **pre_ckpt,
+        "optim": {"state": {}, "param_groups": [{**pre_opt_sd["param_groups"][0], "params": [0, 1]}]},
+    }
+    with pytest.raises(RuntimeError, match="AdamW"):
+        msst._load_msst_resume_state(m_norm, ema_norm, opt_norm, sched_norm, bad_opt, is_main=True, mode="drum_kit")
+
+    m_no_on = msst.BSRoFormerSeparator(
+        n_stems=6, n_fft=512, hop_length=128, dim=16, depth=1, heads=2, ff_mult=2, max_bands=4, enable_onset_head=False
+    )
+    ema_no_on = common.ModelEMA(m_no_on, decay=0.999)
+    opt_no_on = torch.optim.AdamW(m_no_on.parameters(), lr=3e-4)
+    sched_no_on = common.build_warmup_cosine_scheduler(opt_no_on, warmup_steps=2, total_steps=100)
+    bad_6s = {
+        "step": 10,
+        "model": {k: v for k, v in m_no_on.state_dict().items() if k != "final_norm.weight"},
+    }
+    with pytest.raises(RuntimeError, match="Incompatible checkpoint"):
+        msst._load_msst_resume_state(m_no_on, ema_no_on, opt_no_on, sched_no_on, bad_6s, is_main=True, mode="6stem")
+
+    # ------------------------------------------------------------------
+    # 4. Positive audio-flux transient alignment in sanitize_drum_midi_targets
+    # ------------------------------------------------------------------
+    assert float(inspect.signature(msst.sanitize_drum_midi_targets).parameters["min_local_match_ratio"].default) == 0.75
+    assert msst.MODE_QUALITY_GATES["drum_kit"] == {
+        "mean_sdr_db": ("ge", 10.5),
+        "pcentre_shift_ms": ("le", 2.0),
+        "drum_onset_f1": ("ge", 0.92),
+    }
+
+    chunk_sec = 8.0
+    n_samples = int(round(chunk_sec * sr))
+    hop = 512
+    n_frames = (n_samples // hop) + 1
+    frame_sec = float(hop) / float(sr)
+
+    def _make_drum_track(
+        times_and_amps: list[tuple[float, float]],
+        freq_hz: float,
+        *,
+        tau_sec: float = 0.008,
+        burst_sec: float = 0.040,
+    ) -> np.ndarray:
+        wav = np.zeros(n_samples, dtype=np.float32)
+        blen = int(round(burst_sec * sr))
+        tb = np.arange(blen, dtype=np.float32) / float(sr)
+        base = (np.exp(-tb / tau_sec) * (0.7 * np.sin(2.0 * np.pi * freq_hz * tb) + 0.3 * np.sin(2.0 * np.pi * (2.37 * freq_hz) * tb))).astype(np.float32)
+        for ts, amp in times_and_amps:
+            i0 = int(round(ts * sr))
+            if 0 <= i0 < n_samples:
+                i1 = min(n_samples, i0 + blen)
+                wav[i0:i1] += float(amp) * base[: i1 - i0]
+        return np.clip(wav, -0.95, 0.95)
+
+    # 4a. Tempo-drifted 120->100 BPM MIDI landing on loud ringing cymbal & snare decay tails (val idx=35 pattern):
+    #     amplitude peak alone stays high everywhere on the ringing tail, yet positive flux rejects it!
+    audio_120_hits = [0.5 * i for i in range(1, 15)]
+    midi_100_hits = [0.5] + [0.5 + 0.6 * i for i in range(1, 12)]
+    ring_cym = _make_drum_track([(t, 0.55) for t in audio_120_hits], 920.0, tau_sec=0.25, burst_sec=0.55)
+    ring_snr = _make_drum_track([(t, 0.50) for t in audio_120_hits], 240.0, tau_sec=0.22, burst_sec=0.55)
+    stems_tempo = np.zeros((5, 2, n_samples), dtype=np.float32)
+    stems_tempo[1, 0] = stems_tempo[1, 1] = ring_snr
+    stems_tempo[4, 0] = stems_tempo[4, 1] = ring_cym
+    # Confirm waveform peak alone would have matched 100% of drifted hits on the ringing tails
+    cym_rms = float(np.sqrt(np.mean(ring_cym.astype(np.float64) ** 2)))
+    hw_25 = int(round(0.025 * sr))
+    for tm in midi_100_hits:
+        ci = int(round(tm * sr))
+        assert float(np.max(np.abs(ring_cym[max(0, ci - hw_25) : min(n_samples, ci + hw_25 + 1)]))) >= max(1e-3, 0.15 * cym_rms)
+    drifted_100_events = [
+        {"time_sec": tm, "piece": "cymbals", "velocity": 100} for tm in midi_100_hits
+    ] + [{"time_sec": tm, "piece": "snare", "velocity": 100} for tm in midi_100_hits]
+    on_100, vel_100, ok_100 = msst.sanitize_drum_midi_targets(
+        drifted_100_events, stems_tempo, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr
+    )
+    assert ok_100 is False and float(on_100.max()) == 0.0 and float(vel_100.max()) == 0.0
+    # Synced 120 BPM events on the exact same ringing stems pass cleanly!
+    synced_120_events = [
+        {"time_sec": ta, "piece": "cymbals", "velocity": 100} for ta in audio_120_hits
+    ] + [{"time_sec": ta, "piece": "snare", "velocity": 100} for ta in audio_120_hits]
+    on_120, _, ok_120 = msst.sanitize_drum_midi_targets(
+        synced_120_events, stems_tempo, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr
+    )
+    assert ok_120 is True
+    assert len(msst.extract_peak_frames_1d(on_120[4], threshold=0.5, min_gap_frames=4)) == len(audio_120_hits)
+
+    # 4b. 67% drifted track (8/12 = 66.7% < 0.75, matching test idx=27 67.5% drift) is REJECTED
+    hits_12 = [0.5 + 0.5 * i for i in range(12)]
+    stems_67 = np.zeros((5, 2, n_samples), dtype=np.float32)
+    k_67 = _make_drum_track([(t, 0.6) for t in hits_12], 80.0, tau_sec=0.008, burst_sec=0.035)
+    stems_67[0, 0] = stems_67[0, 1] = k_67
+    ev_67 = [
+        {"time_sec": t + (0.12 if idx >= 8 else 0.0), "piece": "kick", "velocity": 105}
+        for idx, t in enumerate(hits_12)
+    ]
+    on_67, vel_67, ok_67 = msst.sanitize_drum_midi_targets(
+        ev_67, stems_67, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr
+    )
+    assert ok_67 is False and float(on_67.max()) == 0.0 and float(vel_67.max()) == 0.0
+
+    # 4c. Synced quiet snare (rms ~= 0.0056), multi-velocity ghost notes, and fast 16th-note rolls (60 ms spacing) ALL PASS!
+    qs_hits = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    qs_raw = _make_drum_track([(t, 1.0) for t in qs_hits], 240.0, tau_sec=0.008, burst_sec=0.030)
+    qs_scaled = (qs_raw * (0.0056 / float(np.sqrt(np.mean(qs_raw.astype(np.float64) ** 2))))).astype(np.float32)
+    assert float(np.sqrt(np.mean(qs_scaled.astype(np.float64) ** 2))) == pytest.approx(0.0056, abs=1e-4)
+    stems_qs = np.zeros((5, 2, n_samples), dtype=np.float32)
+    stems_qs[1, 0] = stems_qs[1, 1] = qs_scaled
+    on_qs2, _, ok_qs2 = msst.sanitize_drum_midi_targets(
+        [{"time_sec": t, "piece": "snare", "velocity": 70} for t in qs_hits],
+        stems_qs, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr,
+    )
+    assert ok_qs2 is True
+    assert len(msst.extract_peak_frames_1d(on_qs2[1], threshold=0.5, min_gap_frames=4)) == len(qs_hits)
+
+    # Multi-velocity ghost notes (1/12x loud hits alongside full-strength backbeats)
+    ghost_spec = [(0.5 + i, 0.80) for i in range(6)] + [(0.75 + i, 0.065) for i in range(6)]
+    ghost_wav = _make_drum_track(ghost_spec, 240.0, tau_sec=0.008, burst_sec=0.035)
+    stems_gh = np.zeros((5, 2, n_samples), dtype=np.float32)
+    stems_gh[1, 0] = stems_gh[1, 1] = ghost_wav
+    on_gh, _, ok_gh = msst.sanitize_drum_midi_targets(
+        [{"time_sec": t, "piece": "snare", "velocity": 115 if a > 0.5 else 30} for t, a in ghost_spec],
+        stems_gh, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr,
+    )
+    assert ok_gh is True
+    assert len(msst.extract_peak_frames_1d(on_gh[1], threshold=0.5, min_gap_frames=4)) == len(ghost_spec)
+
+    # Fast 16th-note rolls (60 ms spacing) over ringing 50 ms snare decay tail
+    roll_hits = [1.0 + 0.060 * i for i in range(16)]
+    roll_wav = _make_drum_track([(t, 0.55) for t in roll_hits], 240.0, tau_sec=0.050, burst_sec=0.140)
+    stems_roll = np.zeros((5, 2, n_samples), dtype=np.float32)
+    stems_roll[1, 0] = stems_roll[1, 1] = roll_wav
+    on_roll, _, ok_roll = msst.sanitize_drum_midi_targets(
+        [{"time_sec": t, "piece": "snare", "velocity": 95} for t in roll_hits],
+        stems_roll, n_frames, chunk_sec=chunk_sec, hop_length=hop, sample_rate=sr,
+    )
+    assert ok_roll is True
+    roll_peaks = msst.extract_peak_frames_1d(on_roll[1], threshold=0.5, min_gap_frames=4) * frame_sec
+    assert len(roll_peaks) == len(roll_hits)
+    assert np.allclose(roll_peaks, roll_hits, atol=frame_sec)
+
+
+def test_speaker_pseudo_id_filter_and_rir_unity_convolution():
+    """Verify structured pseudo-speaker ID filtering (zero regex) and unity-energy pre-delay RIR convolution across all 3 sites."""
+    _ensure_retrain_path()
+    import speaker
+
+    # 1. Structured pseudo-speaker ID filter: catches multi-speaker book/bucket IDs and passes real + bare test IDs
+    for bad_id in (
+        "",
+        "   ",
+        "speech_en_dns4en_book_03072",
+        "hsvc-clean:speech_en_dns4en_book_07659",
+        "SPEECH_EN_DNS4EN_BOOK_00001",
+        "speech_uk_lada_spk0",
+        "corpus:spk0",
+        "foo_book_42",
+    ):
+        assert speaker.is_unverified_multi_speaker_id(bad_id) is True, bad_id
+
+    for good_id in (
+        "libri_1234",
+        "lem_alice",
+        "p225",
+        "S0002",
+        "spk0",
+        "spk_0",
+        "foo_book_alpha",
+        "foo_book_",
+    ):
+        assert speaker.is_unverified_multi_speaker_id(good_id) is False, good_id
+
+    # 2. _convolve_rir_unity: trims delayed Dirac impulse (delay=800, amp=0.05) to exact 0-sample lag with unity RMS energy
+    rng = np.random.default_rng(77)
+    sr = speaker.SPEAKER_SR
+    wav = (0.2 * rng.standard_normal(sr * 2)).astype(np.float32)
+    rms_in = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2)))
+
+    delayed_dirac = np.zeros(24000, dtype=np.float32)
+    delayed_dirac[800] = 0.05
+    out_dirac = speaker._convolve_rir_unity(wav, delayed_dirac)
+    assert out_dirac.shape == wav.shape and out_dirac.dtype == np.float32
+    rms_out = float(np.sqrt(np.mean(out_dirac.astype(np.float64) ** 2)))
+    assert abs(rms_out - rms_in) < 1e-4, f"RMS energy drift: in={rms_in:.6f} out={rms_out:.6f}"
+    assert np.allclose(out_dirac, wav, atol=1e-5), "Delayed Dirac RIR must trim to exact 0-sample lag"
+
+    # Cross-correlation confirms exact 0-sample lag (NOT 800-sample pre-delay shift)
+    corr_0 = float(np.dot(out_dirac, wav))
+    corr_800 = float(np.dot(out_dirac[800:], wav[:-800]))
+    assert corr_0 > 0.99 * float(np.dot(wav, wav))
+    assert abs(corr_800) < 0.05 * corr_0
+
+    # Decaying reverberant RIR with 800-sample pre-delay: no +30 dB RMS blowup
+    reverb_rir = np.zeros(24000, dtype=np.float32)
+    tail_len = 8000
+    t_tail = np.arange(tail_len, dtype=np.float32) / float(sr)
+    reverb_rir[800 : 800 + tail_len] = (
+        0.05 * np.exp(-t_tail / 0.05) * (1.0 + 0.25 * rng.standard_normal(tail_len))
+    ).astype(np.float32)
+    reverb_rir[800] = 0.08
+    out_rev = speaker._convolve_rir_unity(wav, reverb_rir)
+    rms_rev = float(np.sqrt(np.mean(out_rev.astype(np.float64) ** 2)))
+    assert 0.85 <= (rms_rev / rms_in) <= 1.15, f"Unexpected reverberant RMS ratio: {rms_rev / rms_in:.4f}"
+
+    # Edge cases: tiny RIR (<= 8 samples), silent RIR (< 1e-6 energy), and near-end peak fallback
+    assert np.array_equal(speaker._convolve_rir_unity(wav, np.ones(8, dtype=np.float32)), wav)
+    assert np.array_equal(speaker._convolve_rir_unity(wav, np.zeros(1024, dtype=np.float32)), wav)
+    late_peak_rir = np.zeros(512, dtype=np.float32)
+    late_peak_rir[510] = 0.05
+    out_late = speaker._convolve_rir_unity(wav, late_peak_rir)
+    assert out_late.shape == wav.shape and np.all(np.isfinite(out_late))
+    assert abs(float(np.sqrt(np.mean(out_late.astype(np.float64) ** 2))) - rms_in) < 0.05
+
+    # 3. Structured AST verification: all 3 RIR sites call _convolve_rir_unity and fftconvolve lives ONLY inside it
+    src = (RETRAIN_DIR / "speaker.py").read_text(encoding="utf-8")
+    tree = ast.parse(src, filename="speaker.py")
+    fft_call_owners: list[str] = []
+    unity_call_owners: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    if sub.func.id == "fftconvolve":
+                        fft_call_owners.append(node.name)
+                    elif sub.func.id == "_convolve_rir_unity":
+                        unity_call_owners.append(node.name)
+    assert fft_call_owners == ["_convolve_rir_unity"], f"Unexpected fftconvolve call sites: {fft_call_owners}"
+    assert sorted(unity_call_owners) == ["__getitem__", "evaluate_speaker_verification", "train_speaker"]
+    assert "np.sqrt(np.mean(rir ** 2))" not in src
+
+
+def test_speaker_eval_pseudo_filter_and_native_cross_threshold(tmp_path: Path):
+    """Verify evaluate_speaker_verification strips pseudo-speaker IDs and falls back to clean-vs-noisy when native cross pairs < 25."""
+    _ensure_retrain_path()
+    import speaker
+
+    sr = speaker.SPEAKER_SR
+    t = np.arange(sr // 2, dtype=np.float32) / float(sr)
+
+    # Delayed Dirac RIR file exercised inside evaluate_speaker_verification
+    rir_arr = np.zeros(24000, dtype=np.float32)
+    rir_arr[800] = 0.05
+    rir_path = _write_pcm16_wav(tmp_path / "delayed_rir.wav", rir_arr, sr=sr)
+
+    # Build 25 real speakers x 2 distinct conditions (50 wavs total -> 25 native cross-condition positive pairs)
+    sig_rng = np.random.default_rng(101)
+    all_real_items: list[dict[str, Any]] = []
+    for idx in range(25):
+        spk = f"libri_{1000 + idx}"
+        f_carrier = 200.0 + idx * 140.0
+        f_mod = 2.0 + idx * 0.65
+        base_noise = sig_rng.standard_normal(t.size).astype(np.float32)
+        env = (0.55 + 0.45 * np.sin(2.0 * np.pi * f_mod * t)).astype(np.float32)
+        for ci, cond in enumerate(("studio_a", "studio_b")):
+            sig = (
+                0.22 * env * (np.sin(2.0 * np.pi * (f_carrier + ci * 12.0) * t + 0.35 * ci) + 0.35 * base_noise)
+            ).astype(np.float32)
+            wp = _write_pcm16_wav(tmp_path / f"{spk}_{cond}.wav", sig, sr=sr)
+            all_real_items.append({"speaker": spk, "audio_path": str(wp), "condition": cond, "lang": "en"})
+
+    # Pseudo-speaker records with NONEXISTENT paths: proves filter runs before any file I/O
+    pseudo_items = [
+        {"speaker": "speech_en_dns4en_book_03072", "audio_path": str(tmp_path / "never_read_1.wav"), "condition": "en"},
+        {"speaker": "hsvc-clean:speech_en_dns4en_book_07659", "audio_path": str(tmp_path / "never_read_2.wav"), "condition": "fr"},
+        {"speaker": "speech_uk_lada_spk0", "audio_path": str(tmp_path / "never_read_3.wav"), "condition": "uk"},
+        {"speaker": "corpus:spk0", "audio_path": str(tmp_path / "never_read_4.wav"), "condition": "de"},
+    ]
+
+    torch.manual_seed(19)
+    fe = speaker.MelFrontend().eval()
+    tiny_net = speaker.ReDimNet(n_mels=speaker.SPEAKER_N_MELS, emb_dim=32, d1d=32).eval()
+    nap_eye = np.eye(32, dtype=np.float32)
+
+    # 1. Pure pseudo-speaker list (or <4 verified remaining) returns empty metrics without touching files
+    assert speaker.evaluate_speaker_verification(tiny_net, fe, pseudo_items, device="cpu") == {}
+    assert speaker.evaluate_speaker_verification(tiny_net, fe, all_real_items[:2] + pseudo_items, device="cpu") == {}
+
+    # 2. 24 native cross-condition positive pairs (< 25) + pseudo-IDs:
+    #    pseudo-IDs excluded (zero FileNotFoundError, bit-identical to clean-only) AND cross_cond_eer falls back to noisy_eer
+    items_24 = all_real_items[:48]  # 24 speakers x 2 conditions = 24 native cross pairs (< 25)
+    ev_24_mixed = speaker.evaluate_speaker_verification(
+        tiny_net, fe, items_24 + pseudo_items, device="cpu", nap_matrix=nap_eye, rir_paths=[str(rir_path)]
+    )
+    ev_24_clean = speaker.evaluate_speaker_verification(
+        tiny_net, fe, items_24, device="cpu", nap_matrix=nap_eye, rir_paths=[str(rir_path)]
+    )
+    assert ev_24_mixed == ev_24_clean
+    assert ev_24_mixed["clean_eer"] != ev_24_mixed["noisy_eer"]
+    assert ev_24_mixed["cross_cond_eer"] == ev_24_mixed["noisy_eer"]
+    assert ev_24_mixed["cross_eer_nap"] == ev_24_mixed["noisy_eer"]
+    assert ev_24_mixed["nap_eer_reduction"] == 0.0
+
+    # 3. 25 native cross-condition positive pairs (>= 25): uses native cross_only=True on clean embeddings
+    ev_25 = speaker.evaluate_speaker_verification(
+        tiny_net, fe, all_real_items, device="cpu", nap_matrix=nap_eye, rir_paths=[str(rir_path)]
+    )
+    assert ev_25["clean_eer"] != ev_25["noisy_eer"]
+    assert ev_25["cross_cond_eer"] == ev_25["clean_eer"]
+    assert ev_25["cross_eer_nap"] == ev_25["clean_eer"]
+
+    # Cross-check exact native EER in the same round-robin speaker order used by evaluate_speaker_verification
+    tiny_net.eval()
+    by_spk: dict[str, list[dict[str, Any]]] = {}
+    for rec in all_real_items:
+        by_spk.setdefault(str(rec["speaker"]), []).append(rec)
+    rr_items = [by_spk[sk][r_i] for r_i in range(2) for sk in sorted(by_spk.keys())]
+    embs_25: list[np.ndarray] = []
+    sids_25: list[str] = []
+    conds_25: list[str] = []
+    with torch.no_grad():
+        for rec in rr_items:
+            wav_np, _ = speaker.read_audio(str(rec["audio_path"]), always_2d=False)
+            wav_t = torch.from_numpy(np.ascontiguousarray(wav_np, dtype=np.float32)).unsqueeze(0)
+            embs_25.append(tiny_net(fe(wav_t)).float().cpu().numpy()[0])
+            sids_25.append(str(rec["speaker"]))
+            conds_25.append(str(rec["condition"]))
+    mat_25 = np.stack(embs_25, axis=0)
+    sids_arr = np.asarray(sids_25)
+    conds_arr = np.asarray(conds_25)
+    iu, ju = np.triu_indices(len(sids_25), k=1)
+    same = (sids_arr[iu] == sids_arr[ju]).astype(np.int64)
+    keep_cross = (same == 0) | (conds_arr[iu] != conds_arr[ju])
+    expected_native_eer, _ = speaker.compute_eer_mindcf((mat_25 @ mat_25.T)[iu, ju][keep_cross], same[keep_cross])
+    assert ev_25["cross_cond_eer"] == pytest.approx(round(expected_native_eer, 5), abs=1e-5)
+    assert ev_25["cross_eer_nap"] == pytest.approx(round(expected_native_eer, 5), abs=1e-5)
+
+
+def test_speaker_train_checkpoint_compat_pseudo_exclusion_and_best_eer_reset(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """End-to-end real train_speaker proof: full-manifest num_classes ckpt compat, pseudo-ID exclusion, and best_eer reset on pre-fix resume."""
+    _ensure_retrain_path()
+    import common
+    import corpora
+    import speaker
+
+    sr = speaker.SPEAKER_SR
+    t = np.arange(sr // 2, dtype=np.float32) / float(sr)
+
+    def _make_spk_clips(prefix: str, spk_specs: list[tuple[str, float]]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for spk, freq in spk_specs:
+            for ci, cond in enumerate(("en", "fr")):
+                sig = (
+                    0.25 * np.sin(2.0 * np.pi * freq * t + 0.3 * ci)
+                    + 0.08 * np.sin(2.0 * np.pi * (2.0 * freq) * t)
+                ).astype(np.float32)
+                wp = _write_pcm16_wav(tmp_path / "wavs" / f"{prefix}_{spk}_{ci}.wav", sig, sr=sr)
+                rows.append({"speaker": spk, "audio_path": str(wp), "condition": cond, "lang": cond})
+        return rows
+
+    train_real = _make_spk_clips("tr", [("libri_101", 180.0), ("libri_102", 440.0)])
+    val_real = _make_spk_clips("va", [("libri_201", 170.0), ("libri_202", 470.0), ("libri_203", 920.0)])
+    test_real = _make_spk_clips("te", [("libri_301", 190.0), ("libri_302", 520.0), ("libri_303", 980.0)])
+    cal_real = _make_spk_clips("ca", [("libri_401", 210.0), ("libri_402", 610.0)])
+
+    # Nonexistent paths on pseudo-speaker rows prove zero sampling, zero eval I/O, and zero NAP I/O
+    train_pseudo = [
+        {"speaker": "speech_en_dns4en_book_03072", "audio_path": str(tmp_path / "missing_tr_1.wav"), "condition": "en"},
+        {"speaker": "speech_uk_lada_spk0", "audio_path": str(tmp_path / "missing_tr_2.wav"), "condition": "uk"},
+    ]
+    val_pseudo = [
+        {"speaker": "hsvc-clean:speech_en_dns4en_book_07659", "audio_path": str(tmp_path / "missing_va_1.wav"), "condition": "en"},
+    ]
+    test_pseudo = [
+        {"speaker": "corpus:spk0", "audio_path": str(tmp_path / "missing_te_1.wav"), "condition": "en"},
+    ]
+    cal_pseudo = [
+        {"speaker": "foo_book_42", "audio_path": str(tmp_path / "missing_ca_1.wav"), "condition": "en"},
+    ]
+
+    rir_paths: list[str] = []
+    for ri, delay in enumerate((600, 900)):
+        r = np.zeros(24000, dtype=np.float32)
+        r[delay] = 0.05
+        rir_paths.append(str(_write_pcm16_wav(tmp_path / f"rir_{ri}.wav", r, sr=sr)))
+
+    manifest = corpora.build_clean_manifest(
+        target="speaker",
+        corpus_ids=("librispeech",),
+        train_items=train_real + train_pseudo,
+        val_items=val_real + val_pseudo,
+        test_items=test_real + test_pseudo,
+        calibration_items=cal_real + cal_pseudo,
+        extra_fields={"rirs": rir_paths},
+    )
+    manifest_path = tmp_path / "speaker_manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    # 1. Pre-seed a pre-fix latest_ckpt.pt (4 raw train speakers -> num_classes=12 -> head weight [36, 192]),
+    #    with poisoned best_eer=0.0 and NO verified_speaker_eval flag, plus a stale pre-fix best_ckpt.pt.
+    out_dir = tmp_path / "speaker_run"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(11)
+    init_model = speaker.ReDimNet()
+    init_ema = common.ModelEMA(init_model, decay=0.999)
+    expected_num_classes = 4 * 3  # 2 real + 2 pseudo speakers x 3x speed perturbation
+    init_head = speaker.AAMSoftmaxHead(speaker.EMBED_DIM, expected_num_classes, sub_centers=3, scale=30.0, margin=0.2)
+    init_optim = torch.optim.AdamW(list(init_model.parameters()) + list(init_head.parameters()), lr=1e-3, weight_decay=1e-4)
+    init_sched = common.build_warmup_cosine_scheduler(init_optim, warmup_steps=1, total_steps=2, min_lr_ratio=0.01)
+
+    common.save_checkpoint_atomic(
+        {
+            "step": 1,
+            "best_eer": 0.0,  # impossible to beat without best_eer reset to 1.0!
+            "model": init_model.state_dict(),
+            "ema": init_ema.state_dict(),
+            "head": init_head.state_dict(),
+            "optim": init_optim.state_dict(),
+            "sched": init_sched.state_dict(),
+        },
+        out_dir / "latest_ckpt.pt",
+    )
+    common.save_checkpoint_atomic(
+        {"step": 1, "best_eer": 0.0, "model": init_model.state_dict(), "val_metrics": {"clean_eer": 0.0}},
+        out_dir / "best_ckpt.pt",
+    )
+
+    # Resume from step=1 -> step=2 with strict=True head compatibility (0 lost steps!)
+    bundle = speaker.train_speaker(
+        manifest_path=manifest_path,
+        out_dir=out_dir,
+        bucket=None,
+        steps=2,
+        batch_size=2,
+        warmup_steps=1,
+        nap_rank=4,
+        min_nap_pairs=2,
+        save_every=1,
+        eval_every=1,
+        enforce_quality_gates=False,
+        device="cpu",
+    )
+    captured = capsys.readouterr().out
+    assert "excluded_pseudo=(train:2,val:1,test:1,cal:1)" in captured
+    assert "Resetting best_eer=1.0" in captured
+    assert bundle["commercial_clean"] is True
+
+    latest_after = common.load_checkpoint_safe(out_dir / "latest_ckpt.pt")
+    assert latest_after is not None
+    assert latest_after["step"] == 2
+    assert latest_after["verified_speaker_eval"] is True
+    assert tuple(latest_after["head"]["weight"].shape) == (expected_num_classes * 3, speaker.EMBED_DIM)
+
+    best_after = common.load_checkpoint_safe(out_dir / "best_ckpt.pt")
+    assert best_after is not None
+    assert best_after["step"] == 2, f"Pre-fix best_ckpt.pt must be overwritten after best_eer reset, got {best_after['step']}"
+    assert best_after["verified_speaker_eval"] is True
+    assert best_after["best_eer"] < 1.0
+
+    # 2. Second resume WITH verified_speaker_eval=True & best_eer=0.0 must NOT reset best_eer or overwrite best_ckpt.pt
+    latest_after["best_eer"] = 0.0
+    common.save_checkpoint_atomic(latest_after, out_dir / "latest_ckpt.pt")
+    best_after["best_eer"] = 0.0
+    common.save_checkpoint_atomic(best_after, out_dir / "best_ckpt.pt")
+
+    speaker.train_speaker(
+        manifest_path=manifest_path,
+        out_dir=out_dir,
+        bucket=None,
+        steps=3,
+        batch_size=2,
+        warmup_steps=1,
+        nap_rank=4,
+        min_nap_pairs=2,
+        save_every=1,
+        eval_every=1,
+        enforce_quality_gates=False,
+        device="cpu",
+    )
+    best_kept = common.load_checkpoint_safe(out_dir / "best_ckpt.pt")
+    assert best_kept is not None
+    assert best_kept["step"] == 2, "Verified best_ckpt.pt with best_eer=0.0 must NOT be overwritten"
+
+    # 3. Fail-closed when all train items are pseudo-speakers
+    bad_manifest = corpora.build_clean_manifest(
+        target="speaker",
+        corpus_ids=("librispeech",),
+        train_items=train_pseudo,
+        val_items=val_real,
+    )
+    bad_path = tmp_path / "all_pseudo_manifest.json"
+    bad_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="verified speaker"):
+        speaker.train_speaker(
+            manifest_path=bad_path,
+            out_dir=tmp_path / "bad_run",
+            bucket=None,
+            steps=1,
+            enforce_quality_gates=False,
+            device="cpu",
+        )
+
+    # 4. Quality promotion gates remain 100% LOCKED untouched
+    assert speaker.SPEAKER_QUALITY_GATES == {
+        "clean_eer": ("le", 0.006),
+        "noisy_eer": ("le", 0.012),
+        "cross_eer_nap": ("le", 0.025),
+        "onnx_min_cos": ("ge", 0.9999),
+    }
+
+
+
+
 
 
 
