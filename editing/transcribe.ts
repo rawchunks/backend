@@ -1323,6 +1323,86 @@ function phaseSafeMonoFromWave(wave: ReturnType<typeof readWave>): Float32Array 
   return mono;
 }
 
+function percentileSorted(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * p));
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+const VOCAL_CHUNK_PAD_FRAMES = 25;
+const VOCAL_SILENCE_RMS = 0.001;
+
+function buildVocalChunkWindows(
+  mono24k: Float32Array,
+  totalFrames: number,
+  spans?: readonly Span[],
+): Array<{ s0: number; e0: number }> {
+  const win = MUSCRIPTOR_WINDOW_FRAMES;
+  if (totalFrames <= 0) return [];
+
+  if (spans && spans.length > 0) {
+    const boundsByChunk = new Map<number, { minF: number; maxF: number }>();
+    for (const sp of spans) {
+      const f0 = Math.max(0, Math.floor(sp.startSec * MUSCRIPTOR_FPS));
+      const f1 = Math.min(totalFrames, Math.ceil(sp.endSec * MUSCRIPTOR_FPS));
+      if (f1 <= f0) continue;
+      const c0 = Math.floor(f0 / win);
+      const c1 = Math.floor(Math.max(f0, f1 - 1) / win);
+      for (let c = c0; c <= c1; c++) {
+        const chunkStart = c * win;
+        const chunkEnd = Math.min(totalFrames, chunkStart + win);
+        const lo = Math.max(chunkStart, f0 - VOCAL_CHUNK_PAD_FRAMES);
+        const hi = Math.min(chunkEnd, f1 + VOCAL_CHUNK_PAD_FRAMES);
+        const cur = boundsByChunk.get(c);
+        if (!cur) {
+          boundsByChunk.set(c, { minF: lo, maxF: hi });
+        } else {
+          if (lo < cur.minF) cur.minF = lo;
+          if (hi > cur.maxF) cur.maxF = hi;
+        }
+      }
+    }
+    return Array.from(boundsByChunk.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, b]) => ({ s0: b.minF, e0: b.maxF }))
+      .filter((w) => w.e0 > w.s0);
+  }
+
+  // Span-free prewarm mode: run only over chunks containing vocal energy (> -60 dBFS),
+  // trimming silent leading/trailing edges inside each 10 s chunk with 0.5 s margin.
+  const out: Array<{ s0: number; e0: number }> = [];
+  const totalChunks = Math.ceil(totalFrames / win);
+  for (let c = 0; c < totalChunks; c++) {
+    const chunkStart = c * win;
+    const chunkEnd = Math.min(totalFrames, chunkStart + win);
+    let firstActive = -1;
+    let lastActive = -1;
+    for (let fr = chunkStart; fr < chunkEnd; fr++) {
+      const sampleStart = fr * MUSCRIPTOR_HOP;
+      const sampleEnd = Math.min(mono24k.length, sampleStart + MUSCRIPTOR_HOP);
+      if (sampleEnd <= sampleStart) continue;
+      let sumSq = 0;
+      for (let s = sampleStart; s < sampleEnd; s++) {
+        const v = mono24k[s];
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / (sampleEnd - sampleStart));
+      if (rms >= VOCAL_SILENCE_RMS) {
+        if (firstActive < 0) firstActive = fr;
+        lastActive = fr + 1;
+      }
+    }
+    if (firstActive >= 0 && lastActive > firstActive) {
+      const s0 = Math.max(chunkStart, firstActive - VOCAL_CHUNK_PAD_FRAMES);
+      const e0 = Math.min(chunkEnd, lastActive + VOCAL_CHUNK_PAD_FRAMES);
+      if (e0 > s0) out.push({ s0, e0 });
+    }
+  }
+  return out;
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
