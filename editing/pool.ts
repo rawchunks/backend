@@ -227,6 +227,31 @@ function acquireGeneralSlot(workerPath: string): Slot | null {
   return null;
 }
 
+function dispatchToSlot(slot: Slot, next: Job): void {
+  clearIdleTimer(slot);
+  slot.busy = true;
+  slot.worker.ref();
+  const id = ++nextJobId;
+  const timer = setTimeout(() => {
+    if (slot.active?.id !== id) return;
+    failActive(
+      slot,
+      Object.assign(new Error(`Audio processing task '${next.task}' timed out`), { statusCode: 504 }),
+    );
+    disposeSlot(slot);
+    schedulePump();
+  }, next.timeoutMs);
+  timer.unref?.();
+  slot.active = { id, job: next, timer };
+  try {
+    slot.worker.postMessage({ id, task: next.task, payload: next.payload });
+  } catch (err) {
+    const wrapped = err instanceof Error ? err : new Error(String(err));
+    failActive(slot, wrapped);
+    disposeSlot(slot);
+  }
+}
+
 function acquireSlot(workerPath: string): Slot | null {
   for (const slot of pool) {
     if (!slot.busy && !slot.disposed && slot.workerPath === workerPath) {
@@ -249,33 +274,19 @@ function schedulePump(): void {
 }
 
 function pump(): void {
-  while (pendingCount() > 0) {
-    const next = peekNextJob()!;
-    const slot = acquireSlot(next.workerPath);
+  while (onnxQueue.length > 0) {
+    const next = onnxQueue[0]!;
+    const slot = acquireOnnxSlot(next.workerPath);
+    if (!slot) break;
+    onnxQueue.shift();
+    dispatchToSlot(slot, next);
+  }
+  while (fastQueue.length + queue.length > 0) {
+    const next = peekNextGeneralJob()!;
+    const slot = acquireGeneralSlot(next.workerPath);
     if (!slot) return;
-    shiftNextJob();
-    clearIdleTimer(slot);
-    slot.busy = true;
-    slot.worker.ref();
-    const id = ++nextJobId;
-    const timer = setTimeout(() => {
-      if (slot.active?.id !== id) return;
-      failActive(
-        slot,
-        Object.assign(new Error(`Audio processing task '${next.task}' timed out`), { statusCode: 504 }),
-      );
-      disposeSlot(slot);
-      schedulePump();
-    }, next.timeoutMs);
-    timer.unref?.();
-    slot.active = { id, job: next, timer };
-    try {
-      slot.worker.postMessage({ id, task: next.task, payload: next.payload });
-    } catch (err) {
-      const wrapped = err instanceof Error ? err : new Error(String(err));
-      failActive(slot, wrapped);
-      disposeSlot(slot);
-    }
+    shiftNextGeneralJob();
+    dispatchToSlot(slot, next);
   }
 }
 
