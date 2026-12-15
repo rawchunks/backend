@@ -83,6 +83,14 @@ function pendingCount(): number {
   return fastQueue.length + queue.length + onnxQueue.length;
 }
 
+function peekNextGeneralJob(): Job | undefined {
+  return fastQueue[0] ?? queue[0];
+}
+
+function shiftNextGeneralJob(): Job | undefined {
+  return fastQueue.length > 0 ? fastQueue.shift() : queue.shift();
+}
+
 function peekNextJob(): Job | undefined {
   return fastQueue[0] ?? queue[0];
 }
@@ -123,7 +131,7 @@ function scheduleIdle(slot: Slot): void {
     if (!slot.busy && !slot.disposed) {
       disposeSlot(slot);
     }
-  }, IDLE_WORKER_TTL_MS);
+  }, slot.onnx ? IDLE_ONNX_TTL_MS : IDLE_WORKER_TTL_MS);
   slot.idleTimer.unref?.();
 }
 
