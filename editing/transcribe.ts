@@ -1576,6 +1576,33 @@ export async function computeVocalPolyphonyGridInline(
   return { frameProbs, totalFrames };
 }
 
+/**
+ * Offload vocal polyphony grid computation to the dedicated warm ONNX worker thread so it can
+ * overlap cleanly with ElevenLabs Cue forced alignment.
+ */
+export async function computeVocalPolyphonyGrid(
+  wavBuffer: Buffer,
+  spans?: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Grid> {
+  if (runtime.session || !isMainThread) {
+    return computeVocalPolyphonyGridInline(wavBuffer, spans, runtime);
+  }
+  return runDspTask<Grid>(
+    'polyphonyGrid',
+    {
+      wav: wavBuffer,
+      ...(spans ? { spans } : {}),
+      options: {
+        ...(runtime.modelPath ? { modelPath: runtime.modelPath } : {}),
+        ...(typeof runtime.nMels === 'number' ? { nMels: runtime.nMels } : {}),
+      },
+    },
+    () => computeVocalPolyphonyGridInline(wavBuffer, spans, runtime),
+    90_000,
+  );
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
