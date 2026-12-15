@@ -8,10 +8,8 @@ const schema = `
 CREATE TABLE IF NOT EXISTS credit_accounts (environment text NOT NULL,owner text NOT NULL,available bigint NOT NULL DEFAULT 0 CHECK(available>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),PRIMARY KEY(environment,owner));
 CREATE TABLE IF NOT EXISTS credit_holds (environment text NOT NULL,id text NOT NULL,session_id text NOT NULL DEFAULT 'pool',owner text,credit_source text NOT NULL DEFAULT 'card',maximum bigint NOT NULL CHECK(maximum>0),charged bigint NOT NULL DEFAULT 0 CHECK(charged>=0),closed boolean NOT NULL DEFAULT false,resource text NOT NULL,creator text,context jsonb,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),CHECK(charged<=maximum));
 CREATE TABLE IF NOT EXISTS credit_postings (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,amount bigint NOT NULL,kind text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
-CREATE TABLE IF NOT EXISTS credit_operations (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,kind text NOT NULL,amount bigint NOT NULL,status text NOT NULL DEFAULT 'pending',order_id text,capture_id text,context jsonb NOT NULL DEFAULT '{}',created_at timestamptz NOT NULL DEFAULT now(),updated_at timestamptz NOT NULL DEFAULT now(),attempts integer NOT NULL DEFAULT 0,last_error text,PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),UNIQUE(environment,order_id));
 CREATE TABLE IF NOT EXISTS credit_lots (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,capture_id text NOT NULL,amount bigint NOT NULL CHECK(amount>0),available bigint NOT NULL DEFAULT 0 CHECK(available>=0),allocated bigint NOT NULL DEFAULT 0 CHECK(allocated>=0),reserved bigint NOT NULL DEFAULT 0 CHECK(reserved>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),refund_pending bigint NOT NULL DEFAULT 0 CHECK(refund_pending>=0),refunded bigint NOT NULL DEFAULT 0 CHECK(refunded>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),reversed bigint NOT NULL DEFAULT 0 CHECK(reversed>=0),disputed boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),CHECK(amount=available+allocated+reserved+spent+refund_pending+refunded+suspended+reversed));
 CREATE TABLE IF NOT EXISTS credit_hold_lots (environment text NOT NULL,hold_id text NOT NULL,lot_id text NOT NULL,remaining bigint NOT NULL CHECK(remaining>=0),PRIMARY KEY(environment,hold_id,lot_id));
-CREATE TABLE IF NOT EXISTS credit_events (environment text NOT NULL,id text NOT NULL,payload jsonb NOT NULL,processed boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
 `;
 
 const fail = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode });
@@ -122,9 +120,6 @@ export class CreditStore {
       );
       await c.query(
         'CREATE INDEX IF NOT EXISTS credit_hold_lots_hold_idx ON credit_hold_lots (environment, hold_id)',
-      );
-      await c.query(
-        "CREATE INDEX IF NOT EXISTS credit_ops_pending_idx ON credit_operations (environment, updated_at, created_at) WHERE kind = 'purchase' AND status = 'pending'",
       );
     });
   }
@@ -570,37 +565,12 @@ export class CreditStore {
     });
     await this.invalidateOwner(owner);
   }
-
-  async completeOperation(owner: string, id: string, captureId: string, contextPatch?: Record<string, unknown>) {
-    await this.tx(async (c) => {
-      await this.account(c, owner);
-      const op = (
-        await c.query('SELECT * FROM credit_operations WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
-          this.environment,
-          id,
-          owner,
-        ])
-      ).rows[0];
-      if (!op) throw fail('Unknown payment operation', 404);
-      if (op.status === 'completed') {
-        if (op.capture_id !== captureId) throw fail('Capture replay mismatch');
-        return;
-      }
-      await c.query(
-        "UPDATE credit_operations SET status='completed',capture_id=$3,context=context||$4::jsonb,updated_at=now() WHERE environment=$1 AND id=$2",
-        [this.environment, id, captureId, JSON.stringify(contextPatch ?? {})],
-      );
-    });
-  }
 }
 
 let store: CreditStore | undefined;
 export function creditStore(): CreditStore {
   const mode = getNetworkMode();
   const environment = mode === 'mainnet' ? 'live' : 'sandbox';
-  if (mode === 'testnet' && process.env.PAYPAL_ENV && process.env.PAYPAL_ENV !== 'sandbox') {
-    throw new Error("PAYPAL_ENV conflicts with NETWORK_MODE='testnet'");
-  }
   if (store && store.environment === environment) return store;
   const url = process.env.USER_DATABASE_URL;
   if (!url) throw new Error('Credits database unavailable');

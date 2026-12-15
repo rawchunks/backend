@@ -3,7 +3,6 @@ import { z } from 'zod';
 import { authenticate, resolveCreditOwner } from './auth.js';
 import { packs } from './packs.js';
 import { creditStore, type CreditStore } from './store.js';
-import { isSwapProvider, swapMeta, swapRouter } from './swap.js';
 import { resolveErrorStatus, sanitizeClientError } from '../broker/errors.js';
 import { valkeyCache } from '../broker/valkey.js';
 
@@ -71,7 +70,6 @@ function body<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {
 function publicMeta(store: CreditStore) {
   return {
     packs,
-    ...swapMeta(),
     environment: store.environment,
   };
 }
@@ -113,8 +111,4 @@ export const creditsRouter: FastifyPluginAsync = async (app) => {
     await recordPromoSubnetClaim(subnet);
     return { userAddress: identity.userAddress, ...bal, ...publicMeta(store) };
   });
-
-  if (isSwapProvider()) {
-    await app.register(swapRouter);
-  }
 };
