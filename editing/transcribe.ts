@@ -465,15 +465,31 @@ function unavailable(message: string): Error {
   return Object.assign(new Error(message), { statusCode: 503 });
 }
 
+const verifiedModelDigests = new Map<string, Digest>();
+
 /** Verify ONNX model SHA-256 against configured digest, sidecar sha256.json, or pinned digest (strictly fail closed). */
 export function verifyModelSha256(modelPath: string, expectedSha256?: string): Digest {
   if (!existsSync(modelPath)) {
     throw unavailable(`ONNX model not found: ${modelPath}`);
   }
-  const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
   const fileName = basename(modelPath);
   const envDigest = process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase();
   const configured = expectedSha256?.trim().toLowerCase() || envDigest || null;
+  const st = statSync(modelPath);
+  const dir = dirname(modelPath);
+  const ext = extname(fileName);
+  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
+  const sidecarPath = join(dir, `${stem}.sha256.json`);
+  const sharedPath = join(dir, 'sha256.json');
+  const manifestPath = configured === null ? (existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null) : null;
+  const manifestStamp = manifestPath ? (() => { const ms = statSync(manifestPath); return `${manifestPath}:${ms.size}:${ms.mtimeMs}`; })() : 'none';
+  const digestCacheKey = `${modelPath}|${st.size}|${st.mtimeMs}|${configured ?? ''}|${manifestStamp}`;
+  const cachedDigest = verifiedModelDigests.get(digestCacheKey);
+  if (cachedDigest) {
+    return cachedDigest;
+  }
+
+  const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
 
   if (configured !== null) {
     if (!isHex64(configured)) {
@@ -483,15 +499,11 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
     if (!ok) {
       throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${configured.slice(0, 12)}, got ${actual.slice(0, 12)}`);
     }
-    return { verified: true, sha256: actual, expected: configured };
+    const result: Digest = { verified: true, sha256: actual, expected: configured };
+    verifiedModelDigests.set(digestCacheKey, result);
+    return result;
   }
 
-  const dir = dirname(modelPath);
-  const ext = extname(fileName);
-  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
-  const sidecarPath = join(dir, `${stem}.sha256.json`);
-  const sharedPath = join(dir, 'sha256.json');
-  const manifestPath = existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null;
   if (!manifestPath) {
     const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(PINNED_MUSCRIPTOR_SHA256, 'hex'));
     if (!ok) {
@@ -499,7 +511,9 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
         `SHA-256 mismatch for ${fileName}: expected ${PINNED_MUSCRIPTOR_SHA256.slice(0, 12)}, got ${actual.slice(0, 12)}`,
       );
     }
-    return { verified: true, sha256: actual, expected: PINNED_MUSCRIPTOR_SHA256 };
+    const result: Digest = { verified: true, sha256: actual, expected: PINNED_MUSCRIPTOR_SHA256 };
+    verifiedModelDigests.set(digestCacheKey, result);
+    return result;
   }
 
   let parsed: unknown;
@@ -522,7 +536,9 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
   if (!ok) {
     throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)}`);
   }
-  return { verified: true, sha256: actual, expected };
+  const result: Digest = { verified: true, sha256: actual, expected };
+  verifiedModelDigests.set(digestCacheKey, result);
+  return result;
 }
 
 function sigmoidClamped(x: number): number {
