@@ -1674,7 +1674,8 @@ async def app(scope, receive, send):
 
     mode = "highlight" if path == "/highlight" else "rhythm"
     try:
-        result = await asyncio.to_thread(_run_payload, mode, audio_bytes, options)
+        async with _get_inference_semaphore():
+            result = await asyncio.to_thread(_run_payload, mode, audio_bytes, options)
         await _send_json(send, 200, result)
     except RuntimeError:
         await _send_json(send, 503, {"error": "Analysis models unavailable"})
