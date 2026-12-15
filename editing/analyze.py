@@ -554,6 +554,7 @@ def _causal_overlap_add_chunks(
     *,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
     hop_frames: int | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> np.ndarray:
     """Bounded 30 s causal sliding-window overlap-add over `[T, 128]` -> `[T, 2]`."""
     mel_np = np.asarray(mel, dtype=np.float32)
@@ -572,12 +573,17 @@ def _causal_overlap_add_chunks(
     if not starts or starts[-1] != tail_start:
         starts.append(tail_start)
 
+    if executor is not None and len(starts) > 1:
+        futures = [executor.submit(run_chunk, mel_np[s0 : min(total_frames, s0 + win)]) for s0 in starts]
+        chunk_outputs = [np.asarray(fut.result(), dtype=np.float32) for fut in futures]
+    else:
+        chunk_outputs = [np.asarray(run_chunk(mel_np[s0 : min(total_frames, s0 + win)]), dtype=np.float32) for s0 in starts]
+
     out = np.zeros((total_frames, 2), dtype=np.float32)
     max_fade = max(1, (win - hop) // 2)
     prev_end = 0
-    for s0 in starts:
+    for s0, chunk_out in zip(starts, chunk_outputs):
         e0 = min(total_frames, s0 + win)
-        chunk_out = np.asarray(run_chunk(mel_np[s0:e0]), dtype=np.float32)
         if prev_end == 0:
             out[s0:e0] = chunk_out
             prev_end = e0
@@ -623,6 +629,7 @@ def infer_beat_onnx_chunked(
     *,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
     hop_frames: int | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> np.ndarray:
     """Run bounded 30 s causal overlap-add ONNXRuntime inference returning framewise probabilities `[T, 2]`."""
     input_name = session.get_inputs()[0].name
@@ -632,6 +639,24 @@ def infer_beat_onnx_chunked(
         logits = _extract_beat_downbeat_logits(session, raw)
         return (1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))).astype(np.float32, copy=False)
 
+    if executor is not None:
+        return _causal_overlap_add_chunks(
+            mel,
+            _run,
+            window_frames=window_frames,
+            hop_frames=hop_frames,
+            executor=executor,
+        )
+    workers = _analyze_parallel_workers()
+    if workers > 1 and int(np.asarray(mel).shape[0]) > max(16, int(window_frames)):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return _causal_overlap_add_chunks(
+                mel,
+                _run,
+                window_frames=window_frames,
+                hop_frames=hop_frames,
+                executor=pool,
+            )
     return _causal_overlap_add_chunks(mel, _run, window_frames=window_frames, hop_frames=hop_frames)
 
 
