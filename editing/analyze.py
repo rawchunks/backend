@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import hashlib
 import hmac
@@ -54,10 +55,6 @@ def _install_numba_cache_guard() -> None:
         flock_fd: int | None = None
 
         def _lock_path() -> str:
-            cache_dir = numba_config.CACHE_DIR or os.environ.get("NUMBA_CACHE_DIR") or ""
-            if cache_dir:
-                os.makedirs(cache_dir, exist_ok=True)
-                return os.path.join(cache_dir, ".compile.lock")
             return os.path.join(tempfile.gettempdir(), "numba-compile.lock")
 
         def _acquire() -> None:
@@ -236,12 +233,21 @@ def _resolve_models_dir(models_dir: Path | str | None = None) -> Path:
 
 
 def _ort_num_threads() -> int:
-    raw = (os.getenv("ORT_NUM_THREADS") or "1").strip()
+    raw = (os.getenv("ORT_NUM_THREADS") or "2").strip()
     try:
         parsed = int(raw)
     except ValueError as exc:
         raise ValueError(f"Invalid ORT_NUM_THREADS value: {raw!r}") from exc
     return max(1, parsed)
+
+
+def _analyze_parallel_workers() -> int:
+    raw = (os.getenv("ANALYZE_PARALLEL_WORKERS") or "2").strip()
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 2
+    return max(1, min(4, parsed))
 
 
 def verify_model_sha256(
@@ -321,6 +327,8 @@ def _create_ort_session(
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = _ort_num_threads()
     opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = True
+    opts.add_session_config_entry("session.memory.enable_memory_arena_shrinkage", "cpu:0")
     return ort.InferenceSession(
         str(model_path),
         sess_options=opts,
