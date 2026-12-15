@@ -1495,6 +1495,87 @@ export function summarizeVocalPolyphony(grid: Grid, spans: readonly Span[]): Pol
   });
 }
 
+/**
+ * Inline ONNX execution computing per-frame 88-key vocal probabilities (`muscriptor-clean.onnx`,
+ * `vocals` FiLM ID 8) across span-bounded or energy-active windows inside the 10 s RoPE horizon.
+ */
+export async function computeVocalPolyphonyGridInline(
+  wavBuffer: Buffer,
+  spans?: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Grid> {
+  const wave = readWave(wavBuffer);
+  const mono = phaseSafeMonoFromWave(wave);
+
+  let session: Session;
+  let tensorFactory = runtime.tensorFactory;
+  if (runtime.session) {
+    session = runtime.session;
+  } else {
+    const modelPath = runtime.modelPath ?? resolveMuscriptorModelPath();
+    if (!modelPath) {
+      throw unavailable('MuScriptor ONNX model is unavailable: muscriptor-clean.onnx not configured');
+    }
+    const loaded = await loadMuscriptorSession(modelPath);
+    session = loaded.session;
+    tensorFactory = tensorFactory ?? loaded.tensorFactory;
+  }
+
+  const mono24k =
+    wave.rate === MUSCRIPTOR_SAMPLE_RATE
+      ? mono
+      : resamplePcm({ left: mono, right: mono, channels: 1, sampleRate: wave.rate }, MUSCRIPTOR_SAMPLE_RATE).left;
+
+  const mel = computeMuscriptorLogMel(mono24k, MUSCRIPTOR_SAMPLE_RATE, runtime.nMels ?? MUSCRIPTOR_N_MELS);
+  const totalFrames = mel.frames;
+  const instId = resolveMuscriptorInstrumentId('vocals');
+  const makeTensor = tensorFactory ?? ((_type, data, dims) => ({ data, dims }));
+
+  const frameProbs = new Float32Array(totalFrames * MUSCRIPTOR_NUM_KEYS);
+  const windows = buildVocalChunkWindows(mono24k, totalFrames, spans);
+
+  const disposeTensor = (tensor: unknown): void => {
+    if (tensor && typeof tensor === 'object' && 'dispose' in tensor) {
+      const fn = (tensor as { dispose?: unknown }).dispose;
+      if (typeof fn === 'function') fn.call(tensor);
+    }
+  };
+
+  for (const { s0, e0 } of windows) {
+    const chunkFrames = e0 - s0;
+    if (chunkFrames <= 0) continue;
+    const chunkMel = mel.data.slice(s0 * mel.bins, e0 * mel.bins);
+    const instArr = new BigInt64Array([BigInt(instId)]);
+    const melTensor = makeTensor('float32', chunkMel, [1, chunkFrames, mel.bins]);
+    const instTensor = makeTensor('int64', instArr, [1]);
+    let outputs: Record<string, Tensor> | null = null;
+    try {
+      outputs = await session.run({ log_mel: melTensor, instrument_id: instTensor });
+      const frTensor = outputs.frame_logits;
+      if (!frTensor) {
+        throw new Error('MuScriptor ONNX outputs missing frame_logits');
+      }
+      const frRaw = frTensor.data as Float32Array;
+      const base = s0 * MUSCRIPTOR_NUM_KEYS;
+      const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
+      if (frRaw.length !== expectedLen) {
+        throw new Error(`Unexpected MuScriptor frame_logits size: expected ${expectedLen}, got ${frRaw.length}`);
+      }
+      for (let i = 0; i < expectedLen; i++) {
+        frameProbs[base + i] = sigmoidClamped(frRaw[i]);
+      }
+    } finally {
+      disposeTensor(melTensor);
+      disposeTensor(instTensor);
+      if (outputs) {
+        for (const out of Object.values(outputs)) disposeTensor(out);
+      }
+    }
+  }
+
+  return { frameProbs, totalFrames };
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
