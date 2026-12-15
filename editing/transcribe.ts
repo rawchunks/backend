@@ -1617,6 +1617,36 @@ export async function analyzeVocalPolyphonyInline(
   return summarizeVocalPolyphony(grid, spans);
 }
 
+/**
+ * Reuse loaded `muscriptor-clean.onnx` (`vocals` FiLM ID 8) with non-overlapping 10 s chunks
+ * over active vocal spans to measure per-span polyphony, mean simultaneous voices, and singing F0.
+ * Offloads ONNX inference to the dedicated single-slot worker in `editing/pool.ts` so the main
+ * Fastify event loop never blocks.
+ */
+export async function analyzeVocalPolyphony(
+  wavBuffer: Buffer,
+  spans: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Polyphony[]> {
+  if (spans.length === 0) return [];
+  if (runtime.session || !isMainThread) {
+    return analyzeVocalPolyphonyInline(wavBuffer, spans, runtime);
+  }
+  return runDspTask<Polyphony[]>(
+    'polyphony',
+    {
+      wav: wavBuffer,
+      spans,
+      options: {
+        ...(runtime.modelPath ? { modelPath: runtime.modelPath } : {}),
+        ...(typeof runtime.nMels === 'number' ? { nMels: runtime.nMels } : {}),
+      },
+    },
+    () => analyzeVocalPolyphonyInline(wavBuffer, spans, runtime),
+    90_000,
+  );
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
