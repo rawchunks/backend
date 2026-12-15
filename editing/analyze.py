@@ -1346,7 +1346,15 @@ def analyze_file(
         else _require_model_session(SKEY_MODEL_FILENAME, env_var="SKEY_MODEL_SHA256")
     )
     y, sr, duration_sec, meter = _load_audio(path, meter)
-    core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+    workers = _analyze_parallel_workers()
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            key_future = pool.submit(predict_key_onnx, y, sr, skey_sess)
+            core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess, executor=pool)
+            key_scale, key_confidence = key_future.result()
+    else:
+        core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+        key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
@@ -1458,8 +1466,6 @@ def analyze_file(
             feat_z = (feat - mean) / std
             synced = librosa.util.sync(feat_z, fixed_beats, aggregate=np.mean)
             _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
-
-    key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
 
     return {
         "bpm": bpm,
