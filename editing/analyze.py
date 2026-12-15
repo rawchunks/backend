@@ -843,10 +843,11 @@ def predict_beats_onnx(
     hint_bpm: float | None = None,
     meter: int = 4,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
+    executor: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """Run clean-room `beat-live.onnx` chunked inference and decode beats, downbeats, BPM, and meter."""
     mel = compute_beat_log_mel(y, sr)
-    probs = infer_beat_onnx_chunked(session, mel, window_frames=window_frames)
+    probs = infer_beat_onnx_chunked(session, mel, window_frames=window_frames, executor=executor)
     beat_times, downbeat_times, beat_strengths, is_downbeat_beat, inferred_meter = decode_beats_and_downbeats(
         probs[:, 0],
         probs[:, 1],
