@@ -2,9 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { authenticate } from './auth.js';
-import { creditStore, type CreditStore, type Source } from './store.js';
-import { isSwapProvider, reconcileSwapOperations } from './swap.js';
-import { getActiveNetworkSet, type NetworkMode } from '../broker/chains.js';
+import { creditStore, type Source } from './store.js';
+import { getActiveNetworkSet } from '../broker/chains.js';
 import { applyExposedHeaders, buildPaymentResponseHeader, clampFinalAmountWei, type Settlement } from '../broker/compose.js';
 import { appendServerTiming } from '../broker/payment.js';
 import type { Config, Options, Resolver } from '../broker/pricing.js';
@@ -603,19 +602,12 @@ export async function recoverCreditServices() {
   }
 }
 
-export function startCreditRecovery(
-  app: FastifyInstance,
-  credits: CreditStore,
-  mode: NetworkMode,
-): () => void {
+export function startCreditRecovery(app: FastifyInstance): () => void {
   let recovering = false;
   const recover = async () => {
     if (recovering) return;
     recovering = true;
     try {
-      if (isSwapProvider()) {
-        await reconcileSwapOperations(app, credits, mode);
-      }
       await recoverCreditServices();
     } catch (err) {
       app.log.error({ err }, 'Credit recovery unavailable');
