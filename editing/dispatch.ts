@@ -55,14 +55,7 @@ import { assertNoRawVoiceOverrides, editSchema, parseOwnedAudioUrl, taskSchema }
 import { presentAudio, presentItem } from './stems.js';
 
 export type QualityTier = 'fast' | 'balanced' | 'master';
-export type SeparatorMode =
-  | 'pro-vocals'
-  | 'hybrid'
-  | 'standard'
-  | '6stem'
-  | 'drum_kit'
-  | 'dereverb'
-  | 'debleed';
+export type SeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
 export type SeparatorModel = WorkerSeparatorModel;
 export type AudioFormat = 'wav' | 'wav32' | 'flac' | 'mp3' | 'opus';
 
@@ -523,9 +516,6 @@ export function resolveCleanRoomSeparatorHealthKey(input: {
   if (
     model === '6stem' ||
     mode === '6stem' ||
-    mode === 'standard' ||
-    mode === 'pro-vocals' ||
-    mode === 'hybrid' ||
     stem === '6stem' ||
     stem === '' ||
     DEMUCS_STEMS.has(stem) ||
