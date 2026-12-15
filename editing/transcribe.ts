@@ -1603,6 +1603,20 @@ export async function computeVocalPolyphonyGrid(
   );
 }
 
+/**
+ * Inline implementation executed inside the dedicated ONNX worker thread (or directly in unit tests
+ * when an injected `runtime.session` is provided).
+ */
+export async function analyzeVocalPolyphonyInline(
+  wavBuffer: Buffer,
+  spans: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Polyphony[]> {
+  if (spans.length === 0) return [];
+  const grid = await computeVocalPolyphonyGridInline(wavBuffer, spans, runtime);
+  return summarizeVocalPolyphony(grid, spans);
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
