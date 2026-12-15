@@ -91,14 +91,6 @@ function shiftNextGeneralJob(): Job | undefined {
   return fastQueue.length > 0 ? fastQueue.shift() : queue.shift();
 }
 
-function peekNextJob(): Job | undefined {
-  return fastQueue[0] ?? queue[0];
-}
-
-function shiftNextJob(): Job | undefined {
-  return fastQueue.length > 0 ? fastQueue.shift() : queue.shift();
-}
-
 export function resolveCompiledWorkerPath(): string | null {
   if (existsSync(localRunnerPath)) return localRunnerPath;
   if (existsSync(distRunnerPath)) return distRunnerPath;
@@ -252,18 +244,6 @@ function dispatchToSlot(slot: Slot, next: Job): void {
   }
 }
 
-function acquireSlot(workerPath: string): Slot | null {
-  for (const slot of pool) {
-    if (!slot.busy && !slot.disposed && slot.workerPath === workerPath) {
-      return slot;
-    }
-  }
-  if (pool.size < MAX_CONCURRENT_WORKERS) {
-    return spawnSlot(workerPath);
-  }
-  return null;
-}
-
 function schedulePump(): void {
   if (pumpScheduled || pendingCount() === 0) return;
   pumpScheduled = true;
@@ -348,7 +328,9 @@ export function runDspTask<T>(
   }
   return new Promise<T>((resolvePromise, rejectPromise) => {
     const job: Job = { task, payload, timeoutMs, workerPath, resolve: resolvePromise, reject: rejectPromise };
-    if (FAST_TASKS.has(task)) {
+    if (ONNX_TASKS.has(task)) {
+      onnxQueue.push(job);
+    } else if (FAST_TASKS.has(task)) {
       fastQueue.push(job);
     } else {
       queue.push(job);
