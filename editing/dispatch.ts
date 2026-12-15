@@ -673,7 +673,6 @@ export async function findCachedSeparatedStems(
   const mode = (options?.separatorMode || '').toLowerCase();
   const model = (options?.separatorModel || '').toLowerCase();
   const wantsSixStem = mode.includes('6-stem') || mode.includes('6stem') || model.includes('6stem');
-  const wantsHybrid = mode === 'hybrid' || model === 'hybrid';
   const wantsDrumKit = mode.includes('drum') || model.includes('drum_kit') || DRUM_PIECE_STEMS.has(requestedStem);
   const wantsDereverb = mode === 'dereverb' || model === 'dereverb' || DEREVERB_STEM_NAMES.has(requestedStem);
   const wantsDebleed = mode === 'debleed' || model === 'debleed' || DEBLEED_STEM_NAMES.has(requestedStem);
@@ -683,9 +682,7 @@ export async function findCachedSeparatedStems(
   if (requestedStem === 'all') {
     const required = wantsSixStem
       ? [...SEPARATED_6_STEMS]
-      : wantsHybrid
-        ? [...SEPARATED_STEMS, 'instrumental']
-        : [...SEPARATED_STEMS];
+      : [...SEPARATED_STEMS];
     if (!required.every((name) => byName.has(name))) return null;
     selected = required.map((name) => byName.get(name)!);
   } else {
