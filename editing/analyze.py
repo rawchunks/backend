@@ -992,6 +992,8 @@ def _extract_features(
     hint_bpm: float | None,
     meter: int,
     beat_session: Any,
+    *,
+    executor: ThreadPoolExecutor | None = None,
 ) -> dict:
     """Extract clean-room ONNX beats/downbeats plus Librosa structural spectral features (no beat fallback)."""
     if beat_session is None:
@@ -1009,7 +1011,7 @@ def _extract_features(
     onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
 
     resolved_meter = _clamp_meter(meter)
-    neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter)
+    neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter, executor=executor)
     bpm = neural["bpm"]
     resolved_meter = neural["meter"]
     beat_times = neural["beat_times"]
