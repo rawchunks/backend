@@ -563,6 +563,7 @@ const muscriptorSessionCache = new Map<string, CachedSession>();
 
 export function resetMuscriptorSessionCache(): void {
   muscriptorSessionCache.clear();
+  verifiedModelDigests.clear();
 }
 
 export function resolveMuscriptorModelPath(): string | null {
@@ -570,6 +571,15 @@ export function resolveMuscriptorModelPath(): string | null {
   if (envPath) return envPath;
   if (existsSync(DEFAULT_MUSCRIPTOR_MODEL_PATH)) return DEFAULT_MUSCRIPTOR_MODEL_PATH;
   return null;
+}
+
+function resolveOrtThreads(): number {
+  const envVal = process.env.ORT_NUM_THREADS?.trim();
+  if (envVal) {
+    const parsed = Number(envVal);
+    if (Number.isInteger(parsed) && parsed >= 1) return parsed;
+  }
+  return Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
 }
 
 function buildModelFingerprint(modelPath: string): string {
@@ -582,7 +592,7 @@ function buildModelFingerprint(modelPath: string): string {
     String(st.mtimeMs),
     String(st.size),
     process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase() ?? '',
-    process.env.ORT_NUM_THREADS?.trim() ?? '1',
+    String(resolveOrtThreads()),
   ];
   for (const cand of [join(dir, `${stem}.sha256.json`), join(dir, 'sha256.json')]) {
     if (existsSync(cand)) {
@@ -607,9 +617,7 @@ async function loadMuscriptorSession(modelPath: string): Promise<CachedSession> 
 
   verifyModelSha256(modelPath);
 
-  const rawThreads = (process.env.ORT_NUM_THREADS ?? '1').trim();
-  const parsedThreads = Number(rawThreads);
-  const threads = Number.isInteger(parsedThreads) && parsedThreads >= 1 ? parsedThreads : 1;
+  const threads = resolveOrtThreads();
 
   const ortModuleName = 'onnxruntime-node';
   let ort: OrtRuntime;
