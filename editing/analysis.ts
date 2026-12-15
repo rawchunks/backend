@@ -290,13 +290,24 @@ async function callRemote<T>(
   }
   const baseUrl = (process.env.ANALYZE_API_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
-  const payload = compactWaveForAnalysis(audioBuffer);
+  const rawPayload = await runDspTask<Uint8Array>(
+    'compactWave',
+    { wav: audioBuffer },
+    () => compactWaveForAnalysis(audioBuffer),
+    15_000,
+  );
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
+  const payload = Buffer.isBuffer(rawPayload)
+    ? rawPayload
+    : Buffer.from(rawPayload.buffer, rawPayload.byteOffset, rawPayload.byteLength);
   const headers: Record<string, string> = {
     'content-type': 'application/octet-stream',
     'x-analyze-options': Buffer.from(JSON.stringify(options), 'utf8').toString('base64'),
   };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  const timeoutSignal = AbortSignal.timeout(60_000);
+  const timeoutSignal = AbortSignal.timeout(120_000);
   const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   let response: Response;
   try {
