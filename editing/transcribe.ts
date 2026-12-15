@@ -1287,6 +1287,42 @@ export async function transcribeAudioBuffer(
   });
 }
 
+function phaseSafeMonoFromWave(wave: ReturnType<typeof readWave>): Float32Array {
+  const n = wave.frames;
+  const mono = new Float32Array(n);
+  if (wave.channels <= 1) {
+    for (let f = 0; f < n; f++) mono[f] = readSample(wave, f, 0);
+    return mono;
+  }
+  const step = Math.max(256, wave.rate);
+  for (let start = 0; start < n; start += step) {
+    const end = Math.min(n, start + step);
+    let ll = 0;
+    let rr = 0;
+    let lr = 0;
+    for (let f = start; f < end; f++) {
+      const l = readSample(wave, f, 0);
+      const r = readSample(wave, f, 1);
+      ll += l * l;
+      rr += r * r;
+      lr += l * r;
+    }
+    const denom = Math.sqrt(ll * rr + 1e-15);
+    const corr = denom > 1e-12 ? lr / denom : 1.0;
+    if (corr >= 0.25) {
+      for (let f = start; f < end; f++) {
+        mono[f] = 0.5 * (readSample(wave, f, 0) + readSample(wave, f, 1));
+      }
+    } else {
+      const ch = ll >= rr ? 0 : 1;
+      for (let f = start; f < end; f++) {
+        mono[f] = readSample(wave, f, ch);
+      }
+    }
+  }
+  return mono;
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
