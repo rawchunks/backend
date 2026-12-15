@@ -1529,6 +1529,17 @@ async def _send_json(send, status: int, body: dict) -> None:
 
 
 MAX_ANALYZE_BYTES = 64 * 1024 * 1024
+_ANALYZE_INFERENCE_LOCK: asyncio.Semaphore | None = None
+_ANALYZE_INFERENCE_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_inference_semaphore() -> asyncio.Semaphore:
+    global _ANALYZE_INFERENCE_LOCK, _ANALYZE_INFERENCE_LOOP
+    loop = asyncio.get_running_loop()
+    if _ANALYZE_INFERENCE_LOCK is None or _ANALYZE_INFERENCE_LOOP is not loop:
+        _ANALYZE_INFERENCE_LOOP = loop
+        _ANALYZE_INFERENCE_LOCK = asyncio.Semaphore(1)
+    return _ANALYZE_INFERENCE_LOCK
 
 
 def _check_auth(headers: dict[bytes, bytes]) -> tuple[bool, int, str]:
