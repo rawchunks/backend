@@ -144,11 +144,12 @@ function failActive(slot: Slot, err: Error): void {
   active.job.reject(err);
 }
 
-function spawnSlot(workerPath: string): Slot {
+function spawnSlot(workerPath: string, onnx: boolean): Slot {
   const worker = new Worker(pathToFileURL(workerPath));
   const slot: Slot = {
     worker,
     workerPath,
+    onnx,
     busy: false,
     disposed: false,
     idleTimer: null,
@@ -194,6 +195,36 @@ function spawnSlot(workerPath: string): Slot {
 
   pool.add(slot);
   return slot;
+}
+
+function acquireOnnxSlot(workerPath: string): Slot | null {
+  let hasOnnx = false;
+  for (const slot of pool) {
+    if (slot.disposed || !slot.onnx) continue;
+    hasOnnx = true;
+    if (!slot.busy && slot.workerPath === workerPath) {
+      return slot;
+    }
+  }
+  if (!hasOnnx) {
+    return spawnSlot(workerPath, true);
+  }
+  return null;
+}
+
+function acquireGeneralSlot(workerPath: string): Slot | null {
+  let generalCount = 0;
+  for (const slot of pool) {
+    if (slot.disposed || slot.onnx) continue;
+    generalCount += 1;
+    if (!slot.busy && slot.workerPath === workerPath) {
+      return slot;
+    }
+  }
+  if (generalCount < MAX_CONCURRENT_WORKERS) {
+    return spawnSlot(workerPath, false);
+  }
+  return null;
 }
 
 function acquireSlot(workerPath: string): Slot | null {
