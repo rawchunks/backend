@@ -392,7 +392,7 @@ export async function analyzeRhythm(
   }
   const normalized = normalizeRhythmOptions(options);
   const key = analysisCacheKey('rhythm', audioBuffer, normalized);
-  const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+  const computeRhythm = async (): Promise<Rhythm> => {
     if (signal?.aborted) {
       throw createAnalysisAbortError();
     }
@@ -412,6 +412,21 @@ export async function analyzeRhythm(
         console.warn('[Analysis] Failed to remove temp librosa dir:', dir, rmErr instanceof Error ? rmErr.message : rmErr);
       });
     }
+  };
+  const useCrossPodLock = !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+  const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if (!useCrossPodLock) {
+      return computeRhythm();
+    }
+    return withJobLock(key, async () => {
+      const peerHit = await cacheGet<Rhythm>(key, ANALYSIS_L1_TTL_MS);
+      if (peerHit) return peerHit;
+      const computed = await computeRhythm();
+      await cacheSet(key, computed, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS).catch((cacheErr) => {
+        console.warn('[Analysis] Failed to cache rhythm by hash:', key, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+      });
+      return computed;
+    });
   });
   if (signal?.aborted) {
     throw createAnalysisAbortError();
