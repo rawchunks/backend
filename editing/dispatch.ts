@@ -1739,8 +1739,12 @@ export async function dispatchEditTask(
       }
     }
     const trackClasses = params.trackClasses?.length ? params.trackClasses : [...COMPLETE_PRESETS[0].trackClasses];
-    const { editStart: _es, editEnd: _ee, ...completeParams } = params;
-    params = { ...completeParams, trackClasses };
+    const hasValidRegion =
+      params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart;
+    const { editStart: _es, editEnd: _ee, ...restCompleteParams } = params;
+    params = hasValidRegion
+      ? { ...restCompleteParams, editStart: params.editStart, editEnd: params.editEnd, trackClasses }
+      : { ...restCompleteParams, trackClasses };
     payload.track_classes = trackClasses;
     if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
   }
@@ -1908,11 +1912,9 @@ export async function dispatchEditTask(
       ? { layerName: params.trackName ?? params.prompt ?? 'instrument' }
       : {}),
     region:
-      params.task === 'complete'
-        ? null
-        : params.editStart !== undefined && params.editEnd !== undefined
-          ? { start: params.editStart, end: params.editEnd }
-          : null,
+      params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart
+        ? { start: params.editStart, end: params.editEnd }
+        : null,
     outputDuration:
       params.task === 'extend'
         ? (extendTotalDuration ?? params.audioDuration!)
