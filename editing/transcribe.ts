@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { sanitizeClientError } from '../broker/errors.js';
@@ -13,6 +15,7 @@ import { decodeWave, readSample, readWave } from './audio.js';
 import { resamplePcm } from './codec.js';
 import { assertSongAudioAllowed } from './dispatch.js';
 import { canonicalUrl } from './lineage.js';
+import { runDspTask } from './pool.js';
 import { audioUrlSchema } from './schema.js';
 
 export interface TranscribedNote {
@@ -93,6 +96,24 @@ export interface Roll {
   offset: Float32Array;
   velocity: Float32Array;
   frames: number;
+}
+
+export interface Span {
+  startSec: number;
+  endSec: number;
+}
+
+export interface Polyphony {
+  polyphonyPct: number;
+  meanVoices: number;
+  f0MedianHz: number | null;
+  f0RangeHz: [number, number] | null;
+  voicedRatio: number;
+}
+
+export interface Grid {
+  frameProbs: Float32Array;
+  totalFrames: number;
 }
 
 export const MUSCRIPTOR_SAMPLE_RATE = 24_000;
