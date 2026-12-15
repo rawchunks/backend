@@ -7,10 +7,14 @@ import { isMainThread, Worker } from 'node:worker_threads';
 const MAX_CONCURRENT_WORKERS = Math.max(4, Math.min(8, availableParallelism()));
 const DEFAULT_TIMEOUT_MS = 10_000;
 const IDLE_WORKER_TTL_MS = 30_000;
+const IDLE_ONNX_TTL_MS = 30 * 60_000;
 const FAST_TASKS = new Set<Task>(['peaks', 'alignLag', 'alignGrid']);
+const ONNX_TASKS = new Set<Task>(['transcribe', 'polyphony', 'polyphonyGrid']);
 
 export type Task =
   | 'transcribe'
+  | 'polyphony'
+  | 'polyphonyGrid'
   | 'acoustic'
   | 'downsample'
   | 'mp3'
@@ -53,6 +57,7 @@ interface Active {
 interface Slot {
   worker: Worker;
   workerPath: string;
+  onnx: boolean;
   busy: boolean;
   disposed: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -66,6 +71,7 @@ const distRunnerPath = resolve(here, '../dist/editing/runner.js');
 const pool = new Set<Slot>();
 const fastQueue: Job[] = [];
 const queue: Job[] = [];
+const onnxQueue: Job[] = [];
 let nextJobId = 0;
 let pumpScheduled = false;
 
@@ -74,7 +80,7 @@ export function isFastDspTask(task: Task): boolean {
 }
 
 function pendingCount(): number {
-  return fastQueue.length + queue.length;
+  return fastQueue.length + queue.length + onnxQueue.length;
 }
 
 function peekNextJob(): Job | undefined {
