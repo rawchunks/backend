@@ -1403,6 +1403,98 @@ function buildVocalChunkWindows(
   return out;
 }
 
+/**
+ * Pure aggregation of a precomputed MuScriptor vocal `Grid` (`frameProbs`) over exact lyric spans.
+ */
+export function summarizeVocalPolyphony(grid: Grid, spans: readonly Span[]): Polyphony[] {
+  if (spans.length === 0) return [];
+  const { frameProbs, totalFrames } = grid;
+  const thr = 0.35;
+  return spans.map((sp) => {
+    const f0 = Math.max(0, Math.round(sp.startSec * MUSCRIPTOR_FPS));
+    const f1 = Math.min(totalFrames, Math.round(sp.endSec * MUSCRIPTOR_FPS));
+    if (f1 <= f0) {
+      return { polyphonyPct: 0, meanVoices: 0, f0MedianHz: null, f0RangeHz: null, voicedRatio: 0 };
+    }
+    const spanFrames = f1 - f0;
+    let voiced = 0;
+    let poly = 0;
+    let voiceSum = 0;
+    const pitchesHz: number[] = [];
+
+    for (let fr = f0; fr < f1; fr++) {
+      const rowOff = fr * MUSCRIPTOR_NUM_KEYS;
+      const peaks: number[] = [];
+      let curStart = -1;
+      let curBest = -1;
+      let curBestProb = -1;
+
+      for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+        const p = frameProbs[rowOff + k];
+        if (p < thr) continue;
+        if (curStart < 0) {
+          curStart = k;
+          curBest = k;
+          curBestProb = p;
+        } else if (k - curStart <= 2) {
+          if (p > curBestProb) {
+            curBest = k;
+            curBestProb = p;
+          }
+          curStart = k;
+        } else {
+          peaks.push(curBest);
+          curStart = k;
+          curBest = k;
+          curBestProb = p;
+        }
+      }
+      if (curBest >= 0) peaks.push(curBest);
+      if (peaks.length === 0) continue;
+
+      voiced += 1;
+      const distinct: number[] = [peaks[0]];
+      for (let i = 1; i < peaks.length; i++) {
+        if (peaks[i] - distinct[distinct.length - 1] >= 2) {
+          distinct.push(peaks[i]);
+        }
+      }
+      voiceSum += distinct.length;
+      if (distinct.length >= 2) poly += 1;
+
+      let dominantKey = distinct[0];
+      let dominantProb = frameProbs[rowOff + dominantKey];
+      for (let i = 1; i < distinct.length; i++) {
+        const pr = frameProbs[rowOff + distinct[i]];
+        if (pr > dominantProb) {
+          dominantProb = pr;
+          dominantKey = distinct[i];
+        }
+      }
+      const midi = MUSCRIPTOR_MIDI_MIN + dominantKey;
+      pitchesHz.push(440 * Math.pow(2, (midi - 69) / 12));
+    }
+
+    pitchesHz.sort((a, b) => a - b);
+    const f0MedianHz = pitchesHz.length > 0 ? Math.round(percentileSorted(pitchesHz, 0.5) * 10) / 10 : null;
+    const f0RangeHz: [number, number] | null =
+      pitchesHz.length >= 2
+        ? [
+            Math.round(percentileSorted(pitchesHz, 0.1) * 10) / 10,
+            Math.round(percentileSorted(pitchesHz, 0.9) * 10) / 10,
+          ]
+        : null;
+
+    return {
+      polyphonyPct: voiced > 0 ? Math.round((1000 * poly) / voiced) / 10 : 0,
+      meanVoices: voiced > 0 ? Math.round((100 * voiceSum) / voiced) / 100 : 0,
+      f0MedianHz,
+      f0RangeHz,
+      voicedRatio: Math.round((1000 * voiced) / spanFrames) / 1000,
+    };
+  });
+}
+
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.post('/transcribe', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
