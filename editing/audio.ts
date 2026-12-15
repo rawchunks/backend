@@ -1,5 +1,5 @@
 import { isMainThread } from 'node:worker_threads';
-import { decodeToWave, extractAudioPeaks } from './codec.js';
+import { decodeToWave, extractAudioPeaks, type Target } from './codec.js';
 import { resolveCompiledWorkerPath } from './pool.js';
 
 export interface Wave {
@@ -195,12 +195,26 @@ export function spliceWave(sourceData: Buffer, generatedData: Buffer, region: { 
   return encodeWave(source, samples);
 }
 
-async function transcode(data: Buffer, target?: Wave): Promise<Buffer> {
+async function transcode(data: Buffer, target?: Target): Promise<Buffer> {
   return decodeToWave(data, target);
 }
 
-export async function decodeWave(data: Buffer): Promise<Buffer> {
-  try { readWave(data); return data; } catch { return transcode(data); }
+export async function decodeWave(data: Buffer, target?: Target): Promise<Buffer> {
+  try {
+    const wave = readWave(data);
+    if (
+      !target ||
+      ((target.format === undefined || wave.format === target.format) &&
+        (target.bits === undefined || wave.bits === target.bits) &&
+        (target.channels === undefined || wave.channels === target.channels) &&
+        (target.rate === undefined || wave.rate === target.rate))
+    ) {
+      return data;
+    }
+  } catch {
+    // Non-WAV input falls through to codec decode below.
+  }
+  return transcode(data, target);
 }
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
