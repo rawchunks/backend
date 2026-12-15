@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { withJobLock } from '../broker/valkey.js';
 import { cached, cacheGet, cacheSet } from '../databases/cache.js';
 import { encodeMono16Wave, readSample, readWave } from './audio.js';
+import { runDspTask } from './pool.js';
 
 export interface Beat {
   index: number;
@@ -187,7 +189,7 @@ class LibrosaWorker {
           cleanup();
           reject(new Error('Librosa analysis timed out'));
         }
-      }, 60_000);
+      }, 120_000);
       timer.unref?.();
       if (signal) {
         onAbort = () => {
