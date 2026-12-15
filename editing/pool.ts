@@ -307,8 +307,12 @@ export function getDspPoolStats(): Stats {
 }
 
 export async function shutdownDspPool(): Promise<void> {
-  while (pendingCount() > 0) {
-    const pending = shiftNextJob()!;
+  while (onnxQueue.length > 0) {
+    const pending = onnxQueue.shift()!;
+    pending.reject(new Error(`Audio processing pool shut down before running '${pending.task}'`));
+  }
+  while (fastQueue.length + queue.length > 0) {
+    const pending = shiftNextGeneralJob()!;
     pending.reject(new Error(`Audio processing pool shut down before running '${pending.task}'`));
   }
   const slots = Array.from(pool);
