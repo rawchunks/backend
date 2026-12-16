@@ -832,6 +832,8 @@ async function proxyWorkerMedia(
       if (rangeHeader) headers.Range = rangeHeader;
       const ifNoneMatch = typeof request.headers['if-none-match'] === 'string' ? request.headers['if-none-match'] : '';
       if (ifNoneMatch) headers['If-None-Match'] = ifNoneMatch;
+      const ifRange = typeof request.headers['if-range'] === 'string' ? request.headers['if-range'] : '';
+      if (ifRange) headers['If-Range'] = ifRange;
       res = await fetch(internalUrl.toString(), {
         method: 'GET',
         headers,
@@ -850,6 +852,10 @@ async function proxyWorkerMedia(
         }
         if (rangeHeader) {
           headers.Range = rangeHeader;
+        }
+        const ifRange = typeof request.headers['if-range'] === 'string' ? request.headers['if-range'] : '';
+        if (ifRange) {
+          headers['If-Range'] = ifRange;
         }
         const candidate = await fetch(url.toString(), {
           method: 'GET',
