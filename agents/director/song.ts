@@ -672,12 +672,13 @@ export function buildSections(
       }
 
       if (item.kind === 'sung' && item.sung) {
-        cur.lyrics.push({
+        const split = splitParentheticalLyric({
           text: item.sung,
           startSec: t,
           endSec: endT,
           words: item.words,
         });
+        cur.lyrics.push(...split);
       }
       cur.lastT = Math.max(cur.lastT, endT);
     }
@@ -730,12 +731,14 @@ export function buildSections(
 
   const fallbackLyrics: Lyric[] = (alignment?.lines ?? [])
     .filter((l: AlignedLine) => !l.isTag && l.text.trim().length > 0 && typeof l.start === 'number' && typeof l.end === 'number')
-    .map((l: AlignedLine) => ({
-      text: l.text,
-      startSec: l.start!,
-      endSec: l.end!,
-      words: l.words?.map((w: AlignedWord) => ({ text: w.text, start: w.start, end: w.end })),
-    }));
+    .flatMap((l: AlignedLine) =>
+      splitParentheticalLyric({
+        text: l.text,
+        startSec: l.start!,
+        endSec: l.end!,
+        words: l.words?.map((w: AlignedWord) => ({ text: w.text, start: w.start, end: w.end })),
+      })
+    );
 
   return {
     sections: sliceSegmentSections({
