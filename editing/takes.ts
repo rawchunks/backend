@@ -435,11 +435,14 @@ export async function switchActiveTake(
     let take = (await listTakesBySong(songId)).find((t) => t.id === takeId);
     if (!take) throw failure('Take not found in this song', 404);
     const isLayerTake = take.task === 'lego' || take.provenance?.target === 'layer';
-    const isFullSongVersion = (take.task === 'remix' || take.task === 'complete') && !take.provenance?.region;
+    const isFullSongVersion =
+      (take.task === 'remix' || take.task === 'complete') &&
+      !take.provenance?.region &&
+      take.editing_start == null;
     if (stemId !== null && stemId !== take.stem_id && !isLayerTake && !isFullSongVersion) {
       throw failure('Take does not belong to the selected stem', 409);
     }
-    if (take.is_active) return { success: true, activeTakeId: takeId, take, versionState: 'merged' };
+    if (take.is_active) return { success: true, activeTakeId: takeId, take: presentItem(take), versionState: 'merged' };
     const stems = await listStemsBySong(songId);
     const takes = await listTakesBySong(songId);
     const commits = await listCommitsBySong(songId);
@@ -450,7 +453,9 @@ export async function switchActiveTake(
     const currentUrl = isLayerTake
       ? (existingLayerStem?.url ?? null)
       : (take.stem_id ? stems.find((stem) => stem.id === take!.stem_id)?.url : song.url);
-    if (action === 'merge' && !take.provenance?.region && !isLayerTake) throw failure('Select a segment to merge');
+    if (action === 'merge' && !take.provenance?.region && !isLayerTake && !isFullSongVersion) {
+      throw failure('Select a segment to merge');
+    }
     const alreadyWorkerSplicedExtend = take.task === 'extend' && Boolean(take.provenance?.workerSpliced) && take.provenance?.sourceUrl === currentUrl;
     if (action === 'merge' && take.provenance?.region && currentUrl && !alreadyWorkerSplicedExtend) {
       const warmHeader = Object.hasOwn(r2, 'warmWavHeaderCache') ? r2.warmWavHeaderCache : undefined;
