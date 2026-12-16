@@ -227,10 +227,19 @@ async function mergeCandidates(
   }))}`;
   const previous = takes.find((take) => take.id === id);
   if (previous && previous.is_active) {
-    return { response: { success: true, take: previous, activeTakeId: id, versionState: 'merged' }, refreshPlan: null };
+    return { response: { success: true, take: presentItem(previous), activeTakeId: id, versionState: 'merged' }, refreshPlan: null };
   }
-  const masterCommits = commits.filter((c) => (c.timeline_snapshot as any)?.action);
-  if ((commits[0]?.id ?? null) !== merge.commitId && (masterCommits[0]?.id ?? null) !== merge.commitId) {
+  const latestCommitId = commits[0]?.id ?? null;
+  const latestMasterIdx = commits.findIndex((c) => Boolean((c.timeline_snapshot as any)?.action));
+  const latestMasterCommitId = latestMasterIdx >= 0 ? commits[latestMasterIdx].id : null;
+  const suppliedIdx = merge.commitId ? commits.findIndex((c) => c.id === merge.commitId) : -1;
+  const noMasterChangeSinceSupplied =
+    suppliedIdx >= 0 && (latestMasterIdx < 0 || suppliedIdx <= latestMasterIdx);
+  if (
+    latestCommitId !== merge.commitId &&
+    latestMasterCommitId !== merge.commitId &&
+    !noMasterChangeSinceSupplied
+  ) {
     throw failure('The master changed. Reload its current version before merging.', 409);
   }
   if ((!merge.takeIds.length && !hasLayerNames) || new Set(merge.takeIds).size !== merge.takeIds.length) {
@@ -241,7 +250,7 @@ async function mergeCandidates(
     throw failure('Selected candidates are not pending master sections', 409);
   }
   const { start, end } = merge.region;
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || start > (song.duration ?? Infinity)) {
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || start > (song.duration ?? Infinity) + 0.05) {
     throw failure('Invalid merge interval');
   }
   const placements = merge.placements ?? merge.takeIds.map((takeId) => ({ takeId, shift: 0 }));
@@ -268,6 +277,58 @@ async function mergeCandidates(
     ]);
     if (regions.length) remaining.push({ id: candidate!.id, provenance: { ...candidate!.provenance!, regions } });
     else consume.push(candidate!.id);
+  }
+  // Consume unchosen pending Master alternative takes at the exact same position & duration
+  // as any fully consumed merged candidate so the merged interval ends in one consistent state.
+  const SAME_INTERVAL_EPS = 0.05;
+  const consumedCandidateSet = new Set(consume);
+  const consumedIntervals = candidates
+    .filter((c): c is NonNullable<typeof c> => Boolean(c && consumedCandidateSet.has(c.id)))
+    .map((c) => {
+      const shift = placements.find((p) => p.takeId === c.id)?.shift ?? 0;
+      const r =
+        c.provenance?.region ??
+        (c.editing_start != null && c.editing_end != null
+          ? { start: c.editing_start, end: c.editing_end }
+          : null);
+      return r && r.end > r.start ? { start: r.start + shift, end: r.end + shift } : null;
+    })
+    .filter((r): r is { start: number; end: number } => Boolean(r));
+  if (consumedIntervals.length > 0) {
+    for (const sibling of takes) {
+      if (
+        !sibling ||
+        consumedCandidateSet.has(sibling.id) ||
+        sibling.is_active ||
+        sibling.provenance?.mergedInto ||
+        sibling.task === 'merge' ||
+        sibling.task === 'text2music' ||
+        sibling.task === 'lego' ||
+        sibling.provenance?.target === 'layer' ||
+        sibling.provenance?.target === 'stem'
+      ) {
+        continue;
+      }
+      if (Array.isArray(sibling.provenance?.regions) && sibling.provenance.regions.length > 1) {
+        continue;
+      }
+      const sr =
+        sibling.provenance?.regions?.[0] ??
+        sibling.provenance?.region ??
+        (sibling.editing_start != null && sibling.editing_end != null
+          ? { start: sibling.editing_start, end: sibling.editing_end }
+          : null);
+      if (!sr || sr.end <= sr.start) continue;
+      const matchesExactInterval = consumedIntervals.some(
+        (ci) =>
+          Math.abs(sr.start - ci.start) <= SAME_INTERVAL_EPS &&
+          Math.abs(sr.end - ci.end) <= SAME_INTERVAL_EPS,
+      );
+      if (matchesExactInterval) {
+        consume.push(sibling.id);
+        consumedCandidateSet.add(sibling.id);
+      }
+    }
   }
   const knownUrls = new Set<string>(
     [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
