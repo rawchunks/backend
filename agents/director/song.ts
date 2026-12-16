@@ -866,6 +866,8 @@ async function hydrateCachedStems(songId: string, cached: Score, ensureIfMissing
 
 /**
  * Fast non-blocking hydration path for `GET /video/wip/:songId`.
+ * Triggers full background context warmup (stems + rhythm + vocals Scribe alignment + vocalCast)
+ * whenever the durable `Score` is incomplete so `Start Concepts` hits cache in <10 ms.
  */
 export async function analyzeSongFast(songId: string): Promise<{ song: Song; score: Score } | null> {
   const song = await getSongById(songId);
@@ -873,7 +875,11 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
 
   const cached = await readCachedScore(songId);
   if (cached) {
-    return { song, score: await hydrateCachedStems(songId, cached, true) };
+    const hydrated = await hydrateCachedStems(songId, cached, true);
+    if (!isCompleteDirectorScore(hydrated, songId)) {
+      precomputeSongAnalysis(songId);
+    }
+    return { song, score: hydrated };
   }
 
   const [takes, stemMap] = await Promise.all([listTakesBySong(songId), loadSongStems(songId)]);
@@ -892,7 +898,7 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
   const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
   const quickScore = assembleScore({ song, settings, rhythm, sections, tags, stemMap });
 
-  if (cachedRhythm) {
+  if (isCompleteDirectorScore(quickScore, songId)) {
     void writeCachedScore(songId, quickScore);
   } else {
     precomputeSongAnalysis(songId);
