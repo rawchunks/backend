@@ -203,26 +203,28 @@ export async function putR2Object(
   let lastError: Error | null = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await withUploadSlot(() =>
-        request(
-          url,
-          {
-            method: 'PUT',
-            headers: {
-              Authorization: `Bearer ${cfToken()}`,
-              'Content-Type': contentType,
-              ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
-              ...(extraHeaders ?? {}),
+      await withUploadSlot(
+        () =>
+          request(
+            url,
+            {
+              method: 'PUT',
+              headers: {
+                Authorization: `Bearer ${cfToken()}`,
+                'Content-Type': contentType,
+                ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
+                ...(extraHeaders ?? {}),
+              },
+              body: data as any,
             },
-            body: data as any,
-          },
-          async res => {
-            const result = await providerResult(res, `Failed to upload object to R2 bucket "${bucket}"`);
-            if (!result.result || result.result.key !== cleanKey) {
-              throw new Error('R2 upload did not acknowledge the requested object');
-            }
-          },
-        ),
+            async res => {
+              const result = await providerResult(res, `Failed to upload object to R2 bucket "${bucket}"`);
+              if (!result.result || result.result.key !== cleanKey) {
+                throw new Error('R2 upload did not acknowledge the requested object');
+              }
+            },
+          ),
+        bucket === 'songs',
       );
       lastError = null;
       break;
