@@ -955,6 +955,7 @@ async function proxyWorkerMedia(
 
 export async function resolveInFlightAudio(
   destination: string,
+  fallbackContentType = 'audio/wav',
 ): Promise<{ buffer: Buffer; contentType: string; etag?: string } | null> {
   if (typeof destination !== 'string' || !destination) return null;
   const local = await readLocalMedia(destination);
@@ -969,38 +970,48 @@ export async function resolveInFlightAudio(
     if (!workerSource && !uploading) return null;
     if (workerSource && workerSource !== destination) {
       const internalUrl = isInternalPodMediaUrl(workerSource);
-      let fetched: { buffer: Buffer; contentType: string };
+      let fetched: { buffer: Buffer; contentType: string } | null = null;
       if (internalUrl) {
         const token = internalMediaToken();
-        if (!token) return null;
-        const res = await fetch(internalUrl.toString(), {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${token}` },
-          redirect: 'manual',
-          signal: AbortSignal.timeout(30_000),
-        });
-        if (!res.ok) return null;
-        fetched = {
-          buffer: await readBoundedBody(res, MAX_OBJECT_BYTES),
-          contentType: res.headers.get('content-type') || 'audio/wav',
-        };
+        if (token) {
+          try {
+            const res = await fetch(internalUrl.toString(), {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${token}` },
+              redirect: 'manual',
+              signal: AbortSignal.timeout(30_000),
+            });
+            if (res.ok) {
+              fetched = {
+                buffer: await readBoundedBody(res, MAX_OBJECT_BYTES),
+                contentType: res.headers.get('content-type') || fallbackContentType,
+              };
+            } else {
+              void res.body?.cancel().catch(() => {});
+            }
+          } catch (peerErr) {
+            console.warn('[r2] Peer internal media fetch failed:', destination, formatError(peerErr));
+          }
+        }
       } else {
-        fetched = await readAudio(workerSource, 'audio/wav');
+        fetched = await readAudio(workerSource, fallbackContentType);
       }
-      const etag = computeMediaEtag(destination, fetched.buffer);
-      if (!process.env.VITEST) {
-        cacheMediaEntry(destination, fetched.buffer, fetched.contentType, 90_000, etag);
+      if (fetched) {
+        const etag = computeMediaEtag(destination, fetched.buffer);
+        if (!process.env.VITEST) {
+          cacheMediaEntry(destination, fetched.buffer, fetched.contentType, 180_000, etag);
+        }
+        return { ...fetched, etag };
       }
-      return { ...fetched, etag };
     }
     const blob = await readValkeyBlob(destination);
     if (blob) {
       const etag = computeMediaEtag(destination, blob.buffer);
-      cacheMediaEntry(destination, blob.buffer, blob.contentType, 90_000, etag);
+      cacheMediaEntry(destination, blob.buffer, blob.contentType, 120_000, etag);
       return { ...blob, etag };
     }
     const uploadingKey = `r2:uploading:${destination}`;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    for (let attempt = 0; attempt < 200; attempt++) {
       const stillUploading = await valkeyWips.exists(uploadingKey);
       if (!stillUploading) break;
       await new Promise((r) => setTimeout(r, 150));
