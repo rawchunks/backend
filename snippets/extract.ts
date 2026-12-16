@@ -129,6 +129,51 @@ export async function renderAudiogramFrame(cardPng: Buffer): Promise<Buffer> {
   return canvas.encode('png');
 }
 
+const defaultMediaRunner: Runner = async (bin, args, timeoutMs) => {
+  await execFileAsync(bin, args, {
+    timeout: timeoutMs,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+};
+
+export async function renderSnippetVideo(
+  input: {
+    cardPng: Buffer;
+    audioMp3: Buffer;
+    durationSec: number;
+  },
+  deps?: {
+    mediaBin?: string | null;
+    exec?: Runner;
+  },
+): Promise<Buffer | null> {
+  const bin = deps && 'mediaBin' in deps ? deps.mediaBin : resolveMediaBin();
+  if (!bin) return null;
+  const run = deps?.exec ?? defaultMediaRunner;
+  const workDir = await mkdtemp(join(tmpdir(), 'rc-snippet-'));
+  try {
+    const framePath = join(workDir, 'frame.png');
+    const videoPath = join(workDir, 'video.mp4');
+    const audioPath = join(workDir, 'audio.mp3');
+    const outputPath = join(workDir, 'snippet.mp4');
+    const framePng = await renderAudiogramFrame(input.cardPng);
+    await Promise.all([
+      writeFile(framePath, framePng),
+      writeFile(audioPath, input.audioMp3),
+    ]);
+    const { still, join: joinSpec } = buildAudiogramSpecs(
+      { framePath, videoPath, audioPath, outputPath },
+      input.durationSec,
+    );
+    await run(bin, ['still-to-mp4', '--spec', JSON.stringify(still)], MEDIA_TIMEOUT_MS);
+    await run(bin, ['join', '--spec', JSON.stringify(joinSpec)], MEDIA_TIMEOUT_MS);
+    const mp4Bytes = await readFile(outputPath);
+    return mp4Bytes.byteLength > 0 ? mp4Bytes : null;
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
+
 export function snippetSourceHash(song: Pick<Song, 'url' | 'image' | 'video' | 'title'>): string {
   const seed = `${song.url || ''}|${song.video || ''}|${song.image || ''}|${song.title || ''}`;
   return createHash('sha256').update(seed).digest('hex').slice(0, 12);
