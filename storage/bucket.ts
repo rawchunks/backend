@@ -132,13 +132,19 @@ export function parseR2Url(source: string): { bucket: R2Bucket; key: string } | 
   return { bucket, key };
 }
 
-const MAX_CONCURRENT_UPLOADS = 6;
+const MAX_CONCURRENT_UPLOADS = 12;
 let activeUploads = 0;
 const uploadWaiters: Array<() => void> = [];
 
-async function withUploadSlot<T>(operation: () => Promise<T>): Promise<T> {
+async function withUploadSlot<T>(operation: () => Promise<T>, priority = false): Promise<T> {
   if (activeUploads >= MAX_CONCURRENT_UPLOADS) {
-    await new Promise<void>(resolve => uploadWaiters.push(resolve));
+    await new Promise<void>((resolve) => {
+      if (priority) {
+        uploadWaiters.unshift(resolve);
+      } else {
+        uploadWaiters.push(resolve);
+      }
+    });
   }
   activeUploads += 1;
   try {
