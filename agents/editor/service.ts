@@ -11,6 +11,7 @@ import { DEVICES, type Event, type Measurement, type Operation, type Plan, type 
 import {
   STUDIO_TOOLS,
   estimateCompensationDb,
+  formatExciterWritableParams,
   formatWclapCatalogSummary,
   listWclapPlugins,
   validateStagedOperations,
@@ -437,7 +438,7 @@ export function buildStudioMessages(params: {
     '- Available operations: `add_device`, `set_device_param`, `set_mixer`, `set_bus_routing`, `set_wclap_device`, `set_wclap_param`, `set_tempo_map`, `set_vca`, `set_aux_bus`, `set_control_room`, `add_automation`, `set_spatial`, `set_master_eq`, `match_lufs`.',
     `- For \`add_device\` and \`set_device_param\`, \`device\` MUST be one of the ${DEVICES.length} exact stock device keys (${DEVICES.map((d) => `\`${d}\``).join(', ')}).`,
     '- Prefer stock `DEVICES` (`eq`, `comp`, `limiter`, `saturator`, `exciter`, `reverb`, `delay`, `filter`), `set_mixer`, `set_master_eq`, and `match_lufs` for routine mixing/mastering (EQ, HPF, sub-bass tightening, bus compression/glue, true-peak limiting, warmth, width); use `set_wclap_device`/`set_wclap_param` ONLY when the request calls for a specialized insert (amp, denoise, deess, sculptor, mtrans, align, phase, tuner, space, vocoder, formant, split, synth).',
-    '- For `device: "exciter"`, `params` accepts ONLY these exact numeric keys: `cutoffHz` (1000..16000), `drive` (0..1), `airMix` (0..1), `sibilanceGuard` (0..1), `shelfDb` (-12..12), `bias` (-1..1), `wet` (0..1). Never invent other keys on `exciter`.',
+    `- For \`device: "exciter"\`, \`params\` accepts ONLY these exact numeric keys: ${formatExciterWritableParams()}. Never invent other keys on \`exciter\`.`,
     `- For \`set_wclap_device\`/\`set_wclap_param\`, use ONLY these ${wclapPlugins.length} plugins and listed writable keys:\n${wclapCatalogBlock}`,
     '- For EQ edits (`set_device_param` with `device: "eq"` or `set_master_eq`), put band objects in the top-level `bands` array (`[{ freqHz, gainDb, q, type }]`), never nested inside `params`. For `set_spatial`, `spread` and `roomSize` are normalized `0.0..1.0`. For `match_lufs`, `targetLufs` and `ceilingDbtp` are negative (e.g. `-14.0` LUFS, `-1.0` dBTP).',
     '- When `[USER_STYLE_PRIOR]` is present, subtly align defaults with the producer’s historical parameter tendencies unless the current prompt requests a contrasting aesthetic.',
