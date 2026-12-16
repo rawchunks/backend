@@ -1,4 +1,4 @@
-import { valkeyWips, valkeyWipsReader } from '../../broker/valkey.js';
+import { valkeyWips, valkeyWipsReader, withJobLock } from '../../broker/valkey.js';
 import { WIP_TTL_SECONDS } from '../../broker/wip.js';
 import { cacheDel, cacheGet, cacheSet } from '../../databases/cache.js';
 import type { Song } from '../../databases/schema/songs.js';
@@ -6,9 +6,11 @@ import type { AlignedLine, AlignedWord, LyricsAlignment, Take as SongTake } from
 import { getSongById } from '../../databases/songs.js';
 import { listStemsBySong } from '../../databases/stems.js';
 import { listTakesBySong } from '../../databases/takes.js';
+import { peekCachedRhythm } from '../../editing/analysis.js';
 import { decodeWave } from '../../editing/audio.js';
 import { sourceSettings } from '../../editing/lineage.js';
 import { service } from '../../editing/service.js';
+import { computeVocalPolyphonyGrid } from '../../editing/transcribe.js';
 import { parseLyrics } from '../../scribe/parse.js';
 import { processSongLyrics } from '../../scribe/service.js';
 import { readStoredAlignment } from '../../scribe/store.js';
@@ -16,6 +18,7 @@ import { readAudio } from '../../storage/r2.js';
 import { round3 } from './media.js';
 import { analyzeRhythm, snapToGrid, type Rhythm } from './rhythm.js';
 import type { Bar, Beat, Cue, Lyric, Score, Structure } from './types.js';
+import { hydrateVocalCast, isParentheticalText, type Preload } from './vocal.js';
 
 interface Pending {
   promise: Promise<{ song: Song; score: Score } | null>;
@@ -25,6 +28,23 @@ interface Pending {
 
 const ANALYSIS_CACHE_TTL_SEC = 24 * 60 * 60;
 const inFlight = new Map<string, Pending>();
+const rhythmInFlight = new Map<string, Promise<Rhythm>>();
+const contextInFlight = new Map<string, Promise<{ song: Song; score: Score } | null>>();
+
+function isCompleteDirectorScore(score: Score | null | undefined, songId: string): boolean {
+  if (!score || score.songId !== songId || !Array.isArray(score.bars) || score.bars.length === 0) {
+    return false;
+  }
+  if (!score.stems || Object.keys(score.stems).length === 0) return false;
+  if (!score.vocalStemUrl) return true;
+  if (!score.vocalCast) return false;
+  if (score.vocalCast.mode === 'instrumental') return true;
+  const hasLyrics = score.sections.some((sec) => Array.isArray(sec.lyrics) && sec.lyrics.length > 0);
+  if (!hasLyrics) return true;
+  return score.sections.some((sec) =>
+    sec.lyrics?.some((line) => Array.isArray(line.words) && line.words.length > 0)
+  );
+}
 
 function cacheKey(songId: string): string {
   return `director:analysis:${songId}`;
