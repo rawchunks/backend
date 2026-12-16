@@ -380,8 +380,7 @@ function readMediaCache(destination: string): { buffer: Buffer; contentType: str
   const entry = mediaCache.get(destination);
   if (!entry) return null;
   if (entry.expiresAt <= Date.now()) {
-    mediaCache.delete(destination);
-    mediaCacheBytes -= entry.buffer.byteLength;
+    deleteMediaCacheEntry(destination);
     return null;
   }
   mediaCache.delete(destination);
