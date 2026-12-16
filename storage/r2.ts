@@ -1,15 +1,12 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { blake3 } from '@noble/hashes/blake3.js';
 import { encodeWave, setInMemoryPeaks } from '../editing/audio.js';
 import { assertPublicUrl, isPrivateHost, readBoundedBody } from './http.js';
 import {
   MAX_OBJECT_BYTES,
-  apiUrl,
   assertUploadInput,
-  cfToken,
   encodedKey,
   getR2Object,
   getR2Url,
@@ -19,7 +16,6 @@ import {
   parseR2Url,
   putR2Object,
   request,
-  useAuthenticatedR2Read,
   type R2Bucket,
   type R2ObjectInfo,
 } from './bucket.js';
@@ -79,13 +75,15 @@ interface InFlightUpload {
 interface CachedMedia {
   buffer: Buffer;
   contentType: string;
+  isAudio: boolean;
   etag?: string;
   expiresAt: number;
 }
 
-const MAX_MEDIA_CACHE_BYTES = 256 * 1024 * 1024;
-const MAX_MEDIA_CACHE_ENTRIES = 128;
-const MAX_MEDIA_CACHE_ITEM_BYTES = 48 * 1024 * 1024;
+const MAX_MEDIA_CACHE_BYTES = 384 * 1024 * 1024;
+const MAX_NON_AUDIO_CACHE_BYTES = 96 * 1024 * 1024;
+const MAX_MEDIA_CACHE_ENTRIES = 160;
+const MAX_MEDIA_CACHE_ITEM_BYTES = 64 * 1024 * 1024;
 const MAX_OPEN_RANGE_BYTES = 8 * 1024 * 1024;
 const MAX_VALKEY_BLOB_BYTES = 8 * 1024 * 1024;
 const SYNC_VALKEY_BLOB_BYTES = 4 * 1024 * 1024;
@@ -96,6 +94,7 @@ const WORKER_PATH_TTL_MS = WORKER_PATH_TTL_SEC * 1000;
 const inFlightUploads = new Map<string, InFlightUpload>();
 const mediaCache = new Map<string, CachedMedia>();
 let mediaCacheBytes = 0;
+let nonAudioCacheBytes = 0;
 const inFlightAudioReads = new Map<string, Promise<{ buffer: Buffer; contentType: string }>>();
 const workerLocalPaths = new Map<string, { path: string; expiresAt: number }>();
 
@@ -295,12 +294,47 @@ export async function peekWorkerLocalPath(url: string): Promise<string | null> {
   return null;
 }
 
-function computeMediaEtag(destination: string, buffer: Buffer): string {
-  const head = buffer.subarray(0, Math.min(4096, buffer.byteLength));
-  const tailStart = Math.max(head.byteLength, buffer.byteLength - 4096);
-  const tail = buffer.subarray(tailStart);
-  const meta = Buffer.from(`${destination}:${buffer.byteLength}:`, 'utf8');
-  return `"${Buffer.from(blake3(Buffer.concat([meta, head, tail]))).toString('hex')}"`;
+function isAudioMedia(contentType: string, destination: string): boolean {
+  if (/^audio\//i.test(contentType)) return true;
+  const clean = destination.split('?', 1)[0].toLowerCase();
+  return (
+    clean.endsWith('.wav') ||
+    clean.endsWith('.flac') ||
+    clean.endsWith('.mp3') ||
+    clean.endsWith('.m4a') ||
+    clean.endsWith('.ogg') ||
+    clean.endsWith('.opus') ||
+    clean.endsWith('.aac')
+  );
+}
+
+function computeMediaEtag(_destination: string, buffer: Buffer): string {
+  return `"${createHash('md5').update(buffer).digest('hex')}"`;
+}
+
+function deleteMediaCacheEntry(key: string): void {
+  const existing = mediaCache.get(key);
+  if (!existing) return;
+  mediaCache.delete(key);
+  mediaCacheBytes -= existing.buffer.byteLength;
+  if (!existing.isAudio) {
+    nonAudioCacheBytes -= existing.buffer.byteLength;
+  }
+}
+
+function evictOneMediaEntry(preferNonAudio: boolean): boolean {
+  if (preferNonAudio) {
+    for (const [key, entry] of mediaCache.entries()) {
+      if (!entry.isAudio) {
+        deleteMediaCacheEntry(key);
+        return true;
+      }
+    }
+  }
+  const oldestKey = mediaCache.keys().next().value;
+  if (oldestKey === undefined) return false;
+  deleteMediaCacheEntry(oldestKey);
+  return true;
 }
 
 function cacheMediaEntry(
@@ -311,24 +345,31 @@ function cacheMediaEntry(
   etag?: string,
 ): void {
   if (process.env.VITEST || !destination || !buffer.byteLength || buffer.byteLength > MAX_MEDIA_CACHE_ITEM_BYTES) return;
-  const existing = mediaCache.get(destination);
-  if (existing) {
-    mediaCacheBytes -= existing.buffer.byteLength;
-    mediaCache.delete(destination);
-  }
+  const isAudio = isAudioMedia(contentType, destination);
+  if (!isAudio && buffer.byteLength > MAX_NON_AUDIO_CACHE_BYTES) return;
+  deleteMediaCacheEntry(destination);
   const now = Date.now();
+  for (const [key, entry] of mediaCache.entries()) {
+    if (entry.expiresAt <= now) {
+      deleteMediaCacheEntry(key);
+    }
+  }
+  if (!isAudio) {
+    while (nonAudioCacheBytes + buffer.byteLength > MAX_NON_AUDIO_CACHE_BYTES && nonAudioCacheBytes > 0) {
+      if (!evictOneMediaEntry(true)) break;
+    }
+  }
   while (
     mediaCache.size >= MAX_MEDIA_CACHE_ENTRIES ||
     (mediaCacheBytes + buffer.byteLength > MAX_MEDIA_CACHE_BYTES && mediaCache.size > 0)
   ) {
-    const oldestKey = mediaCache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldest = mediaCache.get(oldestKey);
-    mediaCache.delete(oldestKey);
-    if (oldest) mediaCacheBytes -= oldest.buffer.byteLength;
+    if (!evictOneMediaEntry(true)) break;
   }
-  mediaCache.set(destination, { buffer, contentType, etag, expiresAt: now + ttlMs });
+  mediaCache.set(destination, { buffer, contentType, isAudio, etag, expiresAt: now + ttlMs });
   mediaCacheBytes += buffer.byteLength;
+  if (!isAudio) {
+    nonAudioCacheBytes += buffer.byteLength;
+  }
   const wavHeader = parseWavRangeHeader(buffer);
   if (wavHeader) {
     setCachedWavHeader(destination, wavHeader);
