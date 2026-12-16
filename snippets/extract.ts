@@ -112,6 +112,23 @@ export function buildAudiogramSpecs(
   return { still, join: joinSpec };
 }
 
+export async function renderAudiogramFrame(cardPng: Buffer): Promise<Buffer> {
+  const img = await loadImage(cardPng);
+  const canvas = createCanvas(VIDEO_WIDTH, VIDEO_HEIGHT);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+  const srcW = Math.max(1, img.width);
+  const srcH = Math.max(1, img.height);
+  const scale = Math.min(1, VIDEO_WIDTH / srcW, VIDEO_HEIGHT / srcH);
+  const drawW = Math.round(srcW * scale);
+  const drawH = Math.round(srcH * scale);
+  const dx = Math.round((VIDEO_WIDTH - drawW) / 2);
+  const dy = Math.round((VIDEO_HEIGHT - drawH) / 2);
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+  return canvas.encode('png');
+}
+
 export function snippetSourceHash(song: Pick<Song, 'url' | 'image' | 'video' | 'title'>): string {
   const seed = `${song.url || ''}|${song.video || ''}|${song.image || ''}|${song.title || ''}`;
   return createHash('sha256').update(seed).digest('hex').slice(0, 12);
