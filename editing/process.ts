@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { setPriority } from 'node:os';
 
 export interface Options {
   timeoutMs?: number;
@@ -6,6 +7,7 @@ export interface Options {
   maxStderrBytes?: number;
   captureStdout?: boolean;
   killGraceMs?: number;
+  priority?: number;
 }
 
 export interface Output {
@@ -32,6 +34,13 @@ export function runProcess(
     const child = spawn(command, args, {
       stdio: ['ignore', captureStdout ? 'pipe' : 'ignore', 'pipe'],
     });
+    if (typeof opts.priority === 'number' && Number.isFinite(opts.priority) && typeof child.pid === 'number') {
+      try {
+        setPriority(child.pid, Math.round(opts.priority));
+      } catch {
+        // Non-fatal: container policy may restrict renice
+      }
+    }
     const outChunks: Buffer[] = [];
     let stderr = '';
     let settled = false;
