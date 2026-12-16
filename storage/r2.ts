@@ -1075,6 +1075,10 @@ async function streamR2Media(
     if (ifNoneMatch) {
       headers['If-None-Match'] = ifNoneMatch;
     }
+    const ifRange = typeof request.headers['if-range'] === 'string' ? request.headers['if-range'] : '';
+    if (ifRange) {
+      headers['If-Range'] = ifRange;
+    }
 
     const res = await fetch(destination, {
       method: 'GET',
