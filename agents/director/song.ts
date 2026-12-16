@@ -909,103 +909,155 @@ export async function analyzeSongFast(songId: string): Promise<{ song: Song; sco
 
 /**
  * Guarantees that all background song preparation (Demucs stem isolation,
- * Scribe vocal-stem word-level timestamp alignment, and full WAV DSP Rhythm)
- * has completed before the Director agent starts planning or rendering.
+ * Scribe vocal-stem word-level timestamp alignment, vocal cast/polyphony analysis,
+ * and full WAV DSP Rhythm) has completed before the Director agent starts planning or rendering.
+ * Coalesces background prewarm (`GET /video/wip/:songId`) and foreground clicks via `contextInFlight`.
  */
 export async function awaitDirectorSongContext(
   songId: string,
   signal?: AbortSignal,
   onSyncState?: (status: 'running' | 'done') => void
 ): Promise<{ song: Song; score: Score } | null> {
-  const [song, cachedScore] = await Promise.all([getSongById(songId), readCachedScore(songId)]);
+  if (signal?.aborted) throw createSongAbortError();
+
+  const [song, cachedScore] = await raceWithAbort(
+    Promise.all([getSongById(songId), readCachedScore(songId)]),
+    signal
+  );
+  if (signal?.aborted) throw createSongAbortError();
   if (!song) return null;
 
-  if (
-    cachedScore &&
-    cachedScore.songId === songId &&
-    cachedScore.bars?.length > 0 &&
-    cachedScore.stems &&
-    Object.keys(cachedScore.stems).length > 0
-  ) {
-    const hasAlignedWords = cachedScore.sections.some((sec) =>
-      sec.lyrics?.some((line) => Array.isArray(line.words) && line.words.length > 0)
-    );
-    const hasVocals = Boolean(cachedScore.vocalStemUrl);
-    if (hasAlignedWords || !hasVocals) {
-      return { song, score: cachedScore };
-    }
+  if (cachedScore && isCompleteDirectorScore(cachedScore, songId)) {
+    return { song, score: cachedScore };
   }
 
-  const [initialStems, cachedRhythm] = await Promise.all([
-    loadSongStems(songId),
-    song.url ? readCachedRhythm(songId, song.url) : Promise.resolve(null),
-  ]);
-  const hasStems = Object.keys(initialStems).length > 0;
-  let notifiedWait = false;
-
-  if (!hasStems || !cachedRhythm) {
-    notifiedWait = true;
+  const existingFlight = contextInFlight.get(songId);
+  if (existingFlight) {
     onSyncState?.('running');
+    const coalesced = await raceWithAbort(existingFlight, signal);
+    onSyncState?.('done');
+    return coalesced;
   }
 
-  const rhythmTask =
-    !cachedRhythm && song.url
-      ? (async () => {
-          const takes0 = await listTakesBySong(songId);
-          const { settings, meter } = extractSongMeta(takes0);
-          const { buffer } = await readAudio(song.url!);
-          if (signal?.aborted) return null;
-          const wav = await decodeWave(buffer);
-          if (signal?.aborted) return null;
-          const computed = await analyzeRhythm(wav, {
-            bpm: settings.bpm ? Number(settings.bpm) : undefined,
-            meter,
-            cacheUrl: song.url!,
-            ...(signal ? { signal } : {}),
-          });
-          if (signal?.aborted) return null;
-          await writeCachedRhythm(songId, song.url!, computed);
-          return computed;
-        })().catch((rhythmErr) => {
-          console.warn('[DirectorSong] Rhythm prewarm failed:', songId, rhythmErr instanceof Error ? rhythmErr.message : rhythmErr);
-          return null;
-        })
-      : Promise.resolve(cachedRhythm);
-
-  const stemsAndLyricsTask = (async () => {
-    if (!hasStems) {
-      await service.awaitSongStems(songId, signal);
+  let notifiedWait = false;
+  const markWaiting = () => {
+    if (!notifiedWait && !signal?.aborted) {
+      notifiedWait = true;
+      onSyncState?.('running');
     }
-    if (signal?.aborted) return;
+  };
 
-    const takes = await listTakesBySong(songId);
-    const existingAlignment = readStoredAlignment(takes);
-    const activeTake = selectActiveTake(takes);
-    const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
-    const alignmentSource = rawParams.lyricsAlignmentSource;
-    const isInstrumental =
-      rawParams.lyricsStatus === 'instrumental' ||
-      activeTake?.lyrics === '[Instrumental]' ||
-      Boolean(rawParams.submitted?.instrumental);
-    if (!isInstrumental && (!existingAlignment || alignmentSource !== 'vocals')) {
-      if (!notifiedWait) {
-        notifiedWait = true;
-        onSyncState?.('running');
+  // Register synchronously before any further awaits so concurrent callers never double-launch.
+  const runContext = (async (): Promise<{ song: Song; score: Score } | null> => {
+    const [initialStems, cachedRhythm] = await Promise.all([
+      loadSongStems(songId),
+      song.url ? readCachedRhythm(songId, song.url) : Promise.resolve(null),
+    ]);
+    const hasStems = Object.keys(initialStems).length > 0;
+    const needsVocalCast = Boolean(initialStems.vocals && !cachedScore?.vocalCast);
+    if (!hasStems || !cachedRhythm || needsVocalCast) {
+      markWaiting();
+    }
+
+    const rhythmTask =
+      !cachedRhythm && song.url
+        ? (async () => {
+            const takes0 = await listTakesBySong(songId);
+            const { settings, meter } = extractSongMeta(takes0);
+            return ensureSongRhythm(songId, song.url!, {
+              bpm: settings.bpm ? Number(settings.bpm) : undefined,
+              meter,
+            });
+          })().catch((rhythmErr) => {
+            console.warn('[DirectorSong] Rhythm prewarm failed:', songId, rhythmErr instanceof Error ? rhythmErr.message : rhythmErr);
+            return null;
+          })
+        : Promise.resolve(cachedRhythm);
+
+    const stemsAndVocalsTask = (async (): Promise<Preload | undefined> => {
+      if (!hasStems) {
+        await service.awaitSongStems(songId);
       }
-      await processSongLyrics(songId).catch((lyricsErr) => {
-        console.warn('[DirectorSong] Lyrics alignment warmup failed:', songId, lyricsErr instanceof Error ? lyricsErr.message : lyricsErr);
-        return null;
-      });
-    }
+
+      const [freshStems, takes] = await Promise.all([
+        hasStems ? Promise.resolve(initialStems) : loadSongStems(songId),
+        listTakesBySong(songId),
+      ]);
+      const existingAlignment = readStoredAlignment(takes);
+      const activeTake = selectActiveTake(takes);
+      const rawParams = (activeTake?.provenance?.parameters ?? {}) as Record<string, any>;
+      const alignmentSource = rawParams.lyricsAlignmentSource;
+      const isInstrumental =
+        rawParams.lyricsStatus === 'instrumental' ||
+        activeTake?.lyrics === '[Instrumental]' ||
+        Boolean(rawParams.submitted?.instrumental);
+      const needsLyricsUpgrade = !isInstrumental && (!existingAlignment || alignmentSource !== 'vocals');
+
+      if (needsLyricsUpgrade) {
+        markWaiting();
+      }
+
+      const vocalsUrl = freshStems.vocals;
+      const lyricsPromise = needsLyricsUpgrade
+        ? processSongLyrics(songId).catch((lyricsErr) => {
+            console.warn('[DirectorSong] Lyrics alignment warmup failed:', songId, lyricsErr instanceof Error ? lyricsErr.message : lyricsErr);
+            return null;
+          })
+        : Promise.resolve(null);
+
+      // Overlap vocals stem fetch + FLAC decode + MuScriptor ONNX grid with Cue forced alignment.
+      const vocalPreloadPromise: Promise<Preload | undefined> =
+        vocalsUrl && !isInstrumental
+          ? (async (): Promise<Preload> => {
+              const { buffer } = await readAudio(vocalsUrl);
+              const wavBuffer = await decodeWave(buffer);
+              const knownSpans: Array<{ startSec: number; endSec: number }> = [];
+              if (!needsLyricsUpgrade && existingAlignment?.lines?.length) {
+                for (const ln of existingAlignment.lines) {
+                  if (typeof ln.start === 'number' && typeof ln.end === 'number' && ln.end > ln.start) {
+                    knownSpans.push({ startSec: ln.start, endSec: ln.end });
+                  }
+                }
+              }
+              const grid = await computeVocalPolyphonyGrid(
+                wavBuffer,
+                knownSpans.length > 0 ? knownSpans : undefined,
+              ).catch((polyErr) => {
+                console.warn('[DirectorSong] Prewarm vocal polyphony failed:', songId, polyErr instanceof Error ? polyErr.message : polyErr);
+                return null;
+              });
+              return { rawBuffer: buffer, grid };
+            })().catch((readErr) => {
+              console.warn('[DirectorSong] Vocal stem prewarm read failed:', songId, readErr instanceof Error ? readErr.message : readErr);
+              return undefined;
+            })
+          : Promise.resolve(undefined);
+
+      const [, preloaded] = await Promise.all([lyricsPromise, vocalPreloadPromise]);
+      return preloaded;
+    })();
+
+    const [, preloadedVocal] = await Promise.all([rhythmTask, stemsAndVocalsTask]);
+    return analyzeSong(songId, {
+      useCache: false,
+      ...(preloadedVocal ? { preload: preloadedVocal } : {}),
+    });
   })();
 
-  await Promise.all([rhythmTask, stemsAndLyricsTask]);
-  if (signal?.aborted) return null;
+  contextInFlight.set(songId, runContext);
+  void runContext
+    .catch((err) => {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.warn('[DirectorSong] In-flight song context warmup failed:', songId, err instanceof Error ? err.message : err);
+      }
+    })
+    .finally(() => {
+      if (contextInFlight.get(songId) === runContext) {
+        contextInFlight.delete(songId);
+      }
+    });
 
-  const analyzed = await analyzeSong(songId, {
-    useCache: !notifiedWait,
-    ...(signal ? { signal } : {}),
-  });
+  const analyzed = await raceWithAbort(runContext, signal);
   if (notifiedWait) {
     onSyncState?.('done');
   }
