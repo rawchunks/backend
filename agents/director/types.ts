@@ -357,6 +357,8 @@ export interface Wip {
   rev: number;
   stage: Stage;
   quality: Quality;
+  style?: string;
+  styles?: string[];
   updatedAt: number;
   concepts?: Board | null;
   sketchPromptPending?: boolean;
