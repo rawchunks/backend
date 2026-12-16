@@ -98,3 +98,120 @@ function collectIndexedLines(score: Score): Entry[] {
   });
   return out;
 }
+
+/**
+ * Pure deterministic fusion of `verify /vocal/analyze` (ReDimNet2-Clean + NAP gender/diarization/stereo)
+ * and `muscriptor-clean` (vocals FiLM pitch + polyphony) onto `Score`.
+ */
+export function fuseVocalEvidence(opts: {
+  score: Score;
+  indexed: readonly Entry[];
+  verify: VocalResult | null;
+  polyphony: readonly Polyphony[] | null;
+}): Cast | null {
+  const { score, indexed, verify, polyphony } = opts;
+  if (!verify && (!polyphony || polyphony.length === 0)) return null;
+
+  if (verify && verify.mode === 'instrumental') {
+    const cast: Cast = { mode: 'instrumental', vocalists: [] };
+    score.vocalCast = cast;
+    return cast;
+  }
+
+  const lineByIdx = new Map<number, VocalResult['lines'][number]>();
+  for (const ln of verify?.lines ?? []) {
+    lineByIdx.set(ln.index, ln);
+  }
+
+  const f0ByVocalist = new Map<string, number[]>();
+  const lineCountByVocalist = new Map<string, number>();
+
+  for (let i = 0; i < indexed.length; i++) {
+    const item = indexed[i];
+    const vLine = lineByIdx.get(item.index);
+    const pLine = polyphony?.[i];
+
+    const polyPct = pLine?.polyphonyPct ?? 0;
+    const f0Hz = pLine?.f0MedianHz ?? null;
+    const cosToLead = vLine?.cosToLead ?? 1.0;
+    const relRmsDb = vLine?.relRmsDb ?? 0.0;
+    const deltaMsDb = vLine?.deltaMsDb ?? 0.0;
+    const rLr = vLine?.rLr ?? 1.0;
+
+    const hasBackingCue = item.isParenthetical || hasAnyCue(item.sectionTags, item.sectionLabel, BACKING_TAGS);
+    const hasHarmonyCue =
+      hasAnyCue(item.sectionTags, item.sectionLabel, HARMONY_TAGS) ||
+      item.sectionLabel.toLowerCase().includes('chorus');
+    const hasEnsembleCue = hasAnyCue(item.sectionTags, item.sectionLabel, ENSEMBLE_TAGS);
+
+    const lyric = item.lyric;
+    if (!vLine && !hasBackingCue && (pLine?.voicedRatio ?? 0) === 0) {
+      continue;
+    }
+
+    let role: Role = 'lead';
+    let ensemble = false;
+
+    if (
+      hasBackingCue ||
+      (relRmsDb <= -4.0 && cosToLead < 0.38) ||
+      (polyPct >= 40 && cosToLead < 0.45)
+    ) {
+      role = 'backing';
+      ensemble = polyPct >= 40;
+    } else if (
+      polyPct >= 30 &&
+      (deltaMsDb >= 3.5 || rLr <= 0.85 || hasHarmonyCue)
+    ) {
+      role = 'chorus';
+      ensemble = cosToLead < 0.55 || hasEnsembleCue;
+    }
+
+    if (vLine) {
+      lyric.vocalistId = vLine.vocalistId;
+      lyric.gender = ensemble && role === 'chorus' ? 'ensemble' : vLine.gender;
+      lineCountByVocalist.set(vLine.vocalistId, (lineCountByVocalist.get(vLine.vocalistId) ?? 0) + 1);
+      if (f0Hz !== null && role !== 'backing') {
+        const list = f0ByVocalist.get(vLine.vocalistId) ?? [];
+        list.push(f0Hz);
+        f0ByVocalist.set(vLine.vocalistId, list);
+      }
+    }
+    lyric.role = role;
+    if (ensemble) lyric.ensemble = true;
+    if (f0Hz !== null) lyric.f0MedianHz = f0Hz;
+    if (pLine) lyric.polyphonyPct = polyPct;
+  }
+
+  if (!verify) return null;
+
+  const vocalists: Vocalist[] = verify.vocalists.map((v) => {
+    const f0Samples = f0ByVocalist.get(v.id) ?? [];
+    const med = medianOf(f0Samples);
+    const range = rangeOf(f0Samples);
+    const register = inferRegister(v.gender, med);
+    return {
+      id: v.id,
+      gender: v.gender,
+      confidence: v.confidence,
+      ...(med !== null ? { f0MedianHz: med } : {}),
+      ...(range !== null ? { f0RangeHz: range } : {}),
+      ...(register ? { register } : {}),
+      lineCount: lineCountByVocalist.get(v.id) ?? v.lineCount,
+      isPrimary: v.isPrimary,
+    };
+  });
+
+  if (vocalists.length === 0) {
+    const cast: Cast = { mode: 'instrumental', vocalists: [] };
+    score.vocalCast = cast;
+    return cast;
+  }
+
+  const cast: Cast = {
+    mode: vocalists.length >= 2 ? 'duet' : 'solo',
+    vocalists,
+  };
+  score.vocalCast = cast;
+  return cast;
+}
