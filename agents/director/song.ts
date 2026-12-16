@@ -245,6 +245,106 @@ function tokenizeWords(text: string): string[] {
   return out;
 }
 
+/**
+ * Pure character-scanner splitter (zero regex) that separates inline `(parenthetical)`
+ * backing echoes (e.g. `Pineapple is the one we love (we love)`) into distinct `Lyric`
+ * entries with exact word-level timestamps when available.
+ */
+export function splitParentheticalLyric(lyric: Lyric): Lyric[] {
+  const raw = lyric.text.trim();
+  if (!raw) return [];
+  if (isParentheticalText(raw) || (!raw.includes('(') && raw.endsWith(')')) || (raw.startsWith('(') && !raw.includes(')'))) {
+    return [{ ...lyric, text: raw, lyricHint: 'backing' }];
+  }
+  if (!raw.includes('(') && !raw.includes(')')) {
+    return [lyric];
+  }
+
+  const segments: Array<{ text: string; isParen: boolean }> = [];
+  let buf = '';
+  let depth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '(') {
+      if (depth === 0) {
+        const clean = buf.trim();
+        if (clean) segments.push({ text: clean, isParen: false });
+        buf = '(';
+      } else {
+        buf += ch;
+      }
+      depth += 1;
+    } else if (ch === ')') {
+      if (depth > 0) {
+        buf += ch;
+        depth -= 1;
+        if (depth === 0) {
+          const clean = buf.trim();
+          if (clean.length > 2) segments.push({ text: clean, isParen: true });
+          buf = '';
+        }
+      } else {
+        buf += ch;
+      }
+    } else {
+      buf += ch;
+    }
+  }
+  const tail = buf.trim();
+  if (tail) segments.push({ text: tail, isParen: depth > 0 });
+
+  if (segments.length <= 1 || !segments.some((s) => s.isParen)) {
+    return [lyric];
+  }
+
+  const words = lyric.words ?? [];
+  const segTokens = segments.map((s) => tokenizeWords(s.text));
+  const totalTokens = segTokens.reduce((sum, toks) => sum + Math.max(1, toks.length), 0);
+  const spanDur = Math.max(0.1, lyric.endSec - lyric.startSec);
+
+  const out: Lyric[] = [];
+  let wordIdx = 0;
+  let tokAccum = 0;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const toks = segTokens[i];
+    const weight = Math.max(1, toks.length);
+    let segWords: Array<{ text: string; start: number; end: number }> | undefined;
+
+    if (words.length > 0 && wordIdx < words.length) {
+      const remainingWords = words.length - wordIdx;
+      const takeCount =
+        i === segments.length - 1
+          ? remainingWords
+          : Math.max(1, Math.min(remainingWords - (segments.length - 1 - i), toks.length || 1));
+      if (takeCount > 0) {
+        segWords = words.slice(wordIdx, wordIdx + takeCount);
+        wordIdx += takeCount;
+      }
+    }
+
+    const startSec =
+      segWords && segWords.length > 0
+        ? round3(segWords[0].start)
+        : round3(lyric.startSec + (spanDur * tokAccum) / totalTokens);
+    const endSec =
+      segWords && segWords.length > 0
+        ? round3(segWords[segWords.length - 1].end)
+        : round3(lyric.startSec + (spanDur * (tokAccum + weight)) / totalTokens);
+    tokAccum += weight;
+
+    out.push({
+      text: seg.text,
+      startSec,
+      endSec: Math.max(startSec, endSec),
+      ...(segWords ? { words: segWords } : {}),
+      ...(seg.isParen ? { lyricHint: 'backing' as const } : {}),
+    });
+  }
+  return out;
+}
+
 function barIndexAt(t: number, bars: Bar[]): number {
   for (const b of bars) {
     if (t >= b.startSec && t < b.endSec) return b.index;
