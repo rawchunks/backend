@@ -1704,8 +1704,8 @@ export async function stageToR2(
     const preflight: Promise<unknown>[] = [
       loadValkey()
         .then(({ valkeyWips }) => {
-          const pipe = valkeyWips.pipeline().set(uploadingKey, '1', 'EX', 120);
-          if (inflightSource) pipe.set(inflightKey, inflightSource, 'EX', 180);
+          const pipe = valkeyWips.pipeline().set(uploadingKey, '1', 'EX', 300);
+          if (inflightSource) pipe.set(inflightKey, inflightSource, 'EX', 300);
           if (workerLocalPath) pipe.set(`r2:worker-path:${destination}`, workerLocalPath, 'EX', WORKER_PATH_TTL_SEC);
           return pipe.exec();
         })
@@ -1794,7 +1794,9 @@ export async function stageToR2(
             Promise.all([
               persisted && inflightSource
                 ? valkeyWips.del(inflightKey, uploadingKey)
-                : valkeyWips.del(uploadingKey),
+                : !persisted && inflightSource
+                  ? valkeyWips.pipeline().set(inflightKey, inflightSource, 'EX', 600).del(uploadingKey).exec()
+                  : valkeyWips.del(uploadingKey),
               persisted && hadValkeyBlob ? valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
             ]),
           )
