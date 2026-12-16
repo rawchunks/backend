@@ -145,6 +145,56 @@ function writeCachedRhythm(songId: string, audioUrl: string, rhythm: Rhythm): Pr
   return writeLayeredCache<Entry>(key, key, { audioUrl, rhythm });
 }
 
+async function ensureSongRhythm(
+  songId: string,
+  audioUrl: string,
+  opts: { bpm?: number; meter?: number; signal?: AbortSignal } = {},
+): Promise<Rhythm> {
+  const { bpm, meter, signal } = opts;
+  if (signal?.aborted) throw createSongAbortError();
+
+  const hit = await raceWithAbort(readCachedRhythm(songId, audioUrl), signal);
+  if (hit) return hit;
+
+  const urlHit = await raceWithAbort(peekCachedRhythm(audioUrl, { bpm, meter }), signal);
+  if (urlHit && isValidLibrosaBars(urlHit.bars)) {
+    await writeCachedRhythm(songId, audioUrl, urlHit);
+    return urlHit;
+  }
+
+  const flightKey = `${songId}|${audioUrl}`;
+  let pending = rhythmInFlight.get(flightKey);
+  if (!pending) {
+    const compute = async (): Promise<Rhythm> => {
+      const recheck = await readCachedRhythm(songId, audioUrl);
+      if (recheck) return recheck;
+      const recheckUrl = await peekCachedRhythm(audioUrl, { bpm, meter });
+      if (recheckUrl && isValidLibrosaBars(recheckUrl.bars)) {
+        await writeCachedRhythm(songId, audioUrl, recheckUrl);
+        return recheckUrl;
+      }
+      const { buffer } = await readAudio(audioUrl);
+      const wav = await decodeWave(buffer);
+      const computed = await analyzeRhythm(wav, {
+        bpm,
+        meter,
+        cacheUrl: audioUrl,
+      });
+      await writeCachedRhythm(songId, audioUrl, computed);
+      return computed;
+    };
+    const useCrossPodLock = !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+    const task = (useCrossPodLock ? withJobLock(durableRhythmKey(songId), compute) : compute()).finally(() => {
+      if (rhythmInFlight.get(flightKey) === task) {
+        rhythmInFlight.delete(flightKey);
+      }
+    });
+    rhythmInFlight.set(flightKey, task);
+    pending = task;
+  }
+  return raceWithAbort(pending, signal);
+}
+
 export async function invalidateAnalysis(songId: string): Promise<void> {
   await cacheDel(cacheKey(songId)).catch((cacheErr) => {
     console.warn('[DirectorSong] Failed to delete in-memory analysis cache:', songId, cacheErr instanceof Error ? cacheErr.message : cacheErr);
@@ -158,8 +208,10 @@ export async function invalidateAnalysis(songId: string): Promise<void> {
 
 export function precomputeSongAnalysis(songId: string): void {
   if (process.env.VITEST || !songId) return;
-  void analyzeSong(songId, { useCache: false }).catch((err) => {
-    console.warn('[DirectorSong] Background song analysis precompute failed:', songId, err instanceof Error ? err.message : err);
+  void awaitDirectorSongContext(songId).catch((err) => {
+    if ((err as { name?: string })?.name !== 'AbortError') {
+      console.warn('[DirectorSong] Background song context precompute failed:', songId, err instanceof Error ? err.message : err);
+    }
   });
 }
 
