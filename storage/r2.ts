@@ -721,6 +721,14 @@ function setMediaCrossOriginHeaders(request: FastifyRequest, reply: FastifyReply
   }
 }
 
+function matchesIfRange(rawIfRange: string, etag: string): boolean {
+  const trimmed = rawIfRange.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) return false;
+  if (trimmed.startsWith('"')) return trimmed === etag;
+  return false;
+}
+
 function serveBuffer(
   request: FastifyRequest,
   reply: FastifyReply,
@@ -747,7 +755,8 @@ function serveBuffer(
     }
   }
   const rawRange = typeof request.headers.range === 'string' ? request.headers.range : '';
-  const parsedRange = rawRange ? parseByteRange(rawRange) : null;
+  const rawIfRange = typeof request.headers['if-range'] === 'string' ? request.headers['if-range'] : '';
+  const parsedRange = rawRange && matchesIfRange(rawIfRange, etag) ? parseByteRange(rawRange) : null;
   if (parsedRange) {
     let start: number;
     let end: number;
