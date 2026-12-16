@@ -46,7 +46,7 @@ export class Service {
     userAddress?: string;
     refresh?: boolean;
     refreshMasterUrl?: string;
-    separatorMode?: 'pro-vocals' | 'hybrid' | 'standard' | '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+    separatorMode?: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
     separatorModel?:
       | 'htdemucs'
       | 'bs_roformer'
