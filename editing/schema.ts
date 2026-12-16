@@ -245,9 +245,6 @@ export const taskSchema = z.enum(['edit', 'lego', 'complete', 'extend', 'remix',
 export const modelSchema = z.enum(['turbo', 'sft', 'base']);
 export const qualityTierSchema = z.enum(['fast', 'balanced', 'master']);
 export const separatorModeSchema = z.enum([
-  'pro-vocals',
-  'hybrid',
-  'standard',
   '6stem',
   'drum_kit',
   'dereverb',
@@ -440,7 +437,19 @@ export const accompanySchema = z.object({
   lyrics: z.string().optional(),
   trackClasses: z.array(z.string()).optional(),
   audioDuration: z.number().finite().min(5).optional(),
+  start: z.number().finite().min(0).optional(),
+  end: z.number().finite().min(0).optional(),
+  editStart: z.number().finite().min(0).optional(),
+  editEnd: z.number().finite().min(0).optional(),
   composition: compositionSchema.optional(),
+}).superRefine((value, ctx) => {
+  const s = value.editStart ?? value.start;
+  const e = value.editEnd ?? value.end;
+  if ((s !== undefined) !== (e !== undefined)) {
+    ctx.addIssue({ code: 'custom', path: [s === undefined ? 'start' : 'end'], message: 'Both start and end are required for a section accompaniment' });
+  } else if (s !== undefined && e !== undefined && e <= s) {
+    ctx.addIssue({ code: 'custom', path: ['end'], message: 'Section end must be greater than start' });
+  }
 });
 
 export const remixSchema = z.object({
