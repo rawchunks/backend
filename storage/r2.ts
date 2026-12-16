@@ -1856,8 +1856,8 @@ async function stageWorkerAudioToR2(
       .then(({ valkeyWips }) => {
         const pipe = valkeyWips
           .pipeline()
-          .set(uploadingKey, '1', 'EX', 180)
-          .set(inflightKey, sourceUrl, 'EX', 180);
+          .set(uploadingKey, '1', 'EX', 300)
+          .set(inflightKey, sourceUrl, 'EX', 300);
         if (localPath) {
           pipe.set(`r2:worker-path:${destination}`, localPath, 'EX', WORKER_PATH_TTL_SEC);
         }
@@ -1941,7 +1941,7 @@ async function stageWorkerAudioToR2(
             Promise.all([
               persisted
                 ? mod.valkeyWips.del(inflightKey, uploadingKey)
-                : mod.valkeyWips.del(uploadingKey),
+                : mod.valkeyWips.pipeline().set(inflightKey, sourceUrl, 'EX', 600).del(uploadingKey).exec(),
               persisted && hadValkeyBlob ? mod.valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
               workerBinKey
                 ? Promise.resolve()
