@@ -25,9 +25,38 @@ export type Edit = 'restyle' | 'retake' | 'day_to_night' | 'clean_plate' | 'refi
 export type Continuity = 'continue' | 'cut';
 export type Track = 'vocals' | 'drums' | 'bass' | 'other' | 'guitar' | 'piano' | 'instrumental' | 'mix' | 'none';
 export type Mode = 'image' | 'refs' | 'text';
-export type Transition = 'cut' | 'flash' | 'whip' | 'punch' | 'dissolve' | 'fade';
+export type Transition =
+  | 'cut'
+  | 'flash'
+  | 'whip'
+  | 'punch'
+  | 'dissolve'
+  | 'fade'
+  | 'blur'
+  | 'iris'
+  | 'radial'
+  | 'zoom';
 export type Accent = 'none' | 'pulse' | 'ramp' | 'strobe';
 export type Status = 'draft' | 'queued' | 'rendering' | 'checking' | 'ready' | 'failed';
+
+export type Gender = 'male' | 'female' | 'ensemble';
+export type Role = 'lead' | 'backing' | 'chorus';
+
+export interface Vocalist {
+  id: string;
+  gender: 'male' | 'female';
+  confidence: number;
+  f0MedianHz?: number | null;
+  f0RangeHz?: [number, number] | null;
+  register?: string;
+  lineCount: number;
+  isPrimary: boolean;
+}
+
+export interface Cast {
+  mode: 'instrumental' | 'solo' | 'duet';
+  vocalists: Vocalist[];
+}
 
 export interface Lyric {
   text: string;
