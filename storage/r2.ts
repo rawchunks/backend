@@ -1251,7 +1251,7 @@ export async function serveMedia(
       try {
         const { valkeyWips } = await loadValkey();
         const uploadingKey = `r2:uploading:${destination}`;
-        for (let attempt = 0; attempt < 100; attempt++) {
+        for (let attempt = 0; attempt < 200; attempt++) {
           const exists = await valkeyWips.exists(uploadingKey);
           if (!exists) {
             stillUploading = false;
@@ -1262,12 +1262,15 @@ export async function serveMedia(
       } catch (err) {
         console.warn('[r2] Wait for peer R2 upload failed:', destination, formatError(err));
       }
-      if (stillUploading) {
-        uploadUncertain = true;
-      }
       const localAfterWait = readMediaCache(destination);
       if (localAfterWait) {
         return serveBuffer(request, reply, destination, localAfterWait, defaultContentType);
+      }
+      if (stillUploading) {
+        setMediaCrossOriginHeaders(request, reply);
+        reply.header('Cache-Control', 'no-store');
+        reply.header('Retry-After', '1');
+        return reply.status(503).send({ error: 'Media is still finalizing, please retry shortly' });
       }
     }
   } else if (localEntry?.uploading) {
