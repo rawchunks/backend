@@ -1,4 +1,5 @@
 import { Type, type FunctionCall, type FunctionDeclaration } from '@google/genai';
+import { SEPARATOR_MODES } from '../../../options/catalog.js';
 import { analyzeMix } from '../../mix/analyze.js';
 import { calculateMaster } from '../../mix/master.js';
 import { round1, type Genre, type TargetId } from '../../mix/schema.js';
@@ -23,6 +24,7 @@ import { transition } from './state.js';
 import type {
   EditAction,
   EditTask,
+  SeparatorMode,
   StageAction,
   Tier,
   ToolName,
@@ -267,7 +269,7 @@ function buildAllDeclarations(): Record<ToolName, FunctionDeclaration> {
                 dimEnabled: { type: Type.BOOLEAN },
                 dimDb: { type: Type.NUMBER },
                 monoCheck: { type: Type.BOOLEAN },
-                refSource: { type: Type.STRING, enum: ['mix', 'refA', 'refB', 'delta'] },
+                refSource: { type: Type.STRING, enum: ['mix', 'ref', 'delta'] },
                 calibrationProfile: {
                   type: Type.STRING,
                   enum: ['flat', 'studio-monitors', 'headphones-open', 'headphones-closed', 'car', 'phone'],
@@ -344,6 +346,7 @@ function buildAllDeclarations(): Record<ToolName, FunctionDeclaration> {
           },
           separatorMode: {
             type: Type.STRING,
+            enum: SEPARATOR_MODES.map((m) => m.id),
             description: 'Optional stem separation mode for extract/isolate tasks.',
           },
         },
@@ -737,19 +740,44 @@ export function executeTool(call: FunctionCall, turn: Turn): ToolExecution {
         ? findSection(turn.context.song.sections, { label: sectionLabel })
         : null;
 
-      let startSec = asFinite(args.startSec) ?? matchedSection?.startSec ?? turn.context.selection?.start ?? turn.context.playheadSec;
-      let endSec = asFinite(args.endSec) ?? matchedSection?.endSec ?? turn.context.selection?.end ?? startSec + 15;
-      startSec = Math.max(0, round1(startSec));
-      const maxDur = turn.context.song.durationSec ?? 300;
-      endSec = round1(Math.max(startSec + 1, Math.min(maxDur, endSec)));
+      const explicitStart = asFinite(args.startSec);
+      const explicitEnd = asFinite(args.endSec);
+      const hasExplicitRegion = explicitStart !== undefined || explicitEnd !== undefined || Boolean(matchedSection);
+
+      let startSec: number | undefined;
+      let endSec: number | undefined;
+      if (rawTask !== 'extract' || hasExplicitRegion) {
+        let resolvedStart =
+          explicitStart ?? matchedSection?.startSec ?? turn.context.selection?.start ?? turn.context.playheadSec;
+        let resolvedEnd =
+          explicitEnd ?? matchedSection?.endSec ?? turn.context.selection?.end ?? resolvedStart + 15;
+        resolvedStart = Math.max(0, round1(resolvedStart));
+        const maxDur = turn.context.song.durationSec ?? 300;
+        resolvedEnd = round1(Math.max(resolvedStart + 1, Math.min(maxDur, resolvedEnd)));
+        startSec = resolvedStart;
+        endSec = resolvedEnd;
+      }
 
       const rawTier = asString(args.qualityTier).toLowerCase();
       const qualityTier: Tier =
         rawTier === 'master' ? 'master' : rawTier === 'fast' ? 'fast' : 'balanced';
-      const separatorMode = asString(args.separatorMode) || undefined;
-      const { estimatedCredits, priceUsd } = estimateEditCost(rawTask, qualityTier, separatorMode);
-
+      const rawSepMode = asString(args.separatorMode).toLowerCase();
+      const parsedSeparatorMode: SeparatorMode | undefined =
+        rawSepMode === '6stem' ||
+        rawSepMode === 'drum_kit' ||
+        rawSepMode === 'dereverb' ||
+        rawSepMode === 'debleed'
+          ? rawSepMode
+          : undefined;
+      const separatorMode: SeparatorMode | undefined =
+        rawTask === 'isolate' ? (parsedSeparatorMode ?? '6stem') : parsedSeparatorMode;
       const trackName = asString(args.trackName) || undefined;
+      const { estimatedCredits, priceUsd } = estimateEditCost(rawTask, qualityTier, separatorMode, {
+        trackName,
+        startSec,
+        endSec,
+      });
+
       const matchedTrack = trackName
         ? turn.context.tracks.find(
             (t) =>
@@ -764,12 +792,13 @@ export function executeTool(call: FunctionCall, turn: Turn): ToolExecution {
         branchId: turn.state.branchId,
         staged: true,
         task: rawTask,
-        startSec,
-        endSec,
+        ...(startSec !== undefined ? { startSec } : {}),
+        ...(endSec !== undefined ? { endSec } : {}),
         prompt: prompt.slice(0, 320),
         ...(trackName ? { trackName } : {}),
         ...(matchedTrack ? { trackId: matchedTrack.id } : {}),
         qualityTier,
+        ...(separatorMode ? { separatorMode } : {}),
         estimatedCredits,
         priceUsd,
         requiresConfirmation: true,
