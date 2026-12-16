@@ -214,17 +214,20 @@ export interface StageAction {
   targetLufs: number;
 }
 
+export type SeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+
 export interface EditAction {
   type: 'prepare_edit';
   branchId: string;
   staged: true;
   task: EditTask;
-  startSec: number;
-  endSec: number;
+  startSec?: number;
+  endSec?: number;
   prompt: string;
   trackName?: string;
   trackId?: string;
   qualityTier: Tier;
+  separatorMode?: SeparatorMode;
   estimatedCredits: number;
   priceUsd: number;
   requiresConfirmation: true;

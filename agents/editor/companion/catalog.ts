@@ -1,4 +1,15 @@
-import { priceEdit, priceIsolate } from '../../../broker/pricing.js';
+import {
+  creditsFromAtomics,
+  priceEdit,
+  priceExtract,
+  priceIsolate,
+  priceVoiceSwap,
+} from '../../../broker/pricing.js';
+import {
+  isSeparableExtractRequest,
+  resolveSeparatorChoice,
+  type SeparatorMode,
+} from '../../../editing/dispatch.js';
 import {
   COMPLETE_PRESETS,
   EDIT_PRESETS,
@@ -164,15 +175,70 @@ function formatPluginDetail(plugin: WclapPluginSpec) {
 }
 
 export function creditsFromAmountWei(amountWei: string): number {
-  return Math.max(1, Math.round(Number(amountWei) / 10_000));
+  return Math.max(1, creditsFromAtomics(amountWei));
 }
 
-export function estimateEditCost(task: EditTask, qualityTier: Tier = 'balanced', separatorMode?: string): {
+export function estimateEditCost(
+  task: EditTask,
+  qualityTier: Tier = 'balanced',
+  separatorMode?: string,
+  options?: { trackName?: string; startSec?: number; endSec?: number; remixMode?: string },
+): {
   estimatedCredits: number;
   priceUsd: number;
 } {
-  if (task === 'extract' || task === 'isolate') {
-    const cfg = priceIsolate({ separatorMode: separatorMode ?? (task === 'isolate' ? '6stem' : 'standard') });
+  if (task === 'isolate') {
+    const cleanMode =
+      separatorMode === '6stem' ||
+      separatorMode === 'drum_kit' ||
+      separatorMode === 'dereverb' ||
+      separatorMode === 'debleed'
+        ? (separatorMode as SeparatorMode)
+        : '6stem';
+    const { workerModel } = resolveSeparatorChoice(cleanMode, undefined, options?.trackName);
+    const cfg = priceIsolate({
+      stemType: options?.trackName,
+      separatorMode: cleanMode,
+      separatorModel: workerModel,
+    });
+    return {
+      estimatedCredits: creditsFromAmountWei(cfg.amountWei),
+      priceUsd: cfg.priceUsd,
+    };
+  }
+  if (task === 'extract') {
+    const cleanMode =
+      separatorMode === '6stem' ||
+      separatorMode === 'drum_kit' ||
+      separatorMode === 'dereverb' ||
+      separatorMode === 'debleed'
+        ? (separatorMode as SeparatorMode)
+        : undefined;
+    const separable = isSeparableExtractRequest({
+      task: 'extract',
+      trackName: options?.trackName,
+      editStart: options?.startSec,
+      editEnd: options?.endSec,
+      separatorMode: cleanMode,
+    });
+    const workerModel = separable
+      ? resolveSeparatorChoice(cleanMode, undefined, options?.trackName || 'all').workerModel
+      : undefined;
+    const cfg = priceExtract({
+      separable,
+      stemType: options?.trackName,
+      separatorMode: cleanMode,
+      separatorModel: workerModel,
+      qualityTier,
+      action: 'edit-extract',
+    });
+    return {
+      estimatedCredits: creditsFromAmountWei(cfg.amountWei),
+      priceUsd: cfg.priceUsd,
+    };
+  }
+  if (task === 'remix' && options?.remixMode === 'voice') {
+    const cfg = priceVoiceSwap();
     return {
       estimatedCredits: creditsFromAmountWei(cfg.amountWei),
       priceUsd: cfg.priceUsd,
