@@ -1306,41 +1306,22 @@ export async function readAudio(
   const promise = (async (): Promise<{ buffer: Buffer; contentType: string }> => {
     const owned = parseR2Url(sourceUrl);
     if (owned && hasValkeyConfig()) {
-      const blob = await readValkeyBlob(sourceUrl);
-      if (blob) {
-        cacheMediaEntry(sourceUrl, blob.buffer, blob.contentType, 120_000);
-        return blob;
+      const inFlight = await resolveInFlightAudio(sourceUrl, fallbackContentType);
+      if (inFlight) {
+        return { buffer: inFlight.buffer, contentType: inFlight.contentType };
       }
       const localAfterWait = await readLocalMedia(sourceUrl);
       if (localAfterWait) return localAfterWait;
-      try {
-        const { valkeyWips } = await loadValkey();
-        const workerSource = await valkeyWips.get(`r2:inflight:${sourceUrl}`);
-        if (workerSource && workerSource !== sourceUrl) {
-          const fetched = await readAudio(workerSource, fallbackContentType);
-          if (!process.env.VITEST) {
-            cacheMediaEntry(sourceUrl, fetched.buffer, fetched.contentType, 180_000);
-          }
-          return fetched;
-        }
-      } catch (err) {
-        console.warn('[r2] In-flight worker source lookup failed:', sourceUrl, formatError(err));
-      }
     }
     let { url, workerOrigin } = sourceLocation(sourceUrl);
-    const useR2Api = Boolean(owned && useAuthenticatedR2Read());
-    if (useR2Api && owned) {
-      url = new URL(apiUrl(owned.bucket, owned.key));
-    }
     let redirectCount = 0;
     const download = async (): Promise<{ buffer: Buffer; contentType: string }> => {
-      if (!useR2Api && !allowedWorkerOrigins().has(url.origin)) {
+      const isOwnedEdge = redirectCount === 0 && Boolean(owned);
+      if (!isOwnedEdge && !allowedWorkerOrigins().has(url.origin)) {
         await assertPublicUrl(url.toString());
       }
       const headers: Record<string, string> = {};
-      if (useR2Api) {
-        headers.Authorization = `Bearer ${cfToken()}`;
-      } else if (process.env.ACESTEP_API_KEY && url.origin === workerOrigin) {
+      if (!isOwnedEdge && process.env.ACESTEP_API_KEY && url.origin === workerOrigin) {
         headers.Authorization = `Bearer ${process.env.ACESTEP_API_KEY}`;
       }
       return request(url.toString(), { headers, redirect: 'manual' }, async (res) => {
