@@ -289,6 +289,8 @@ export interface Section {
   energy: number;
   location?: string;
   notes: string;
+  entryVisual?: string;
+  exitBridge?: string;
   shots: Shot[];
 }
 
@@ -324,8 +326,15 @@ export interface Concept {
   id: string;
   title: string;
   tagline: string;
+  style?: string;
   bible: Omit<Bible, 'assets'>;
-  sectionArcs: Array<{ sectionId: string; arc: string; location?: string }>;
+  sectionArcs: Array<{
+    sectionId: string;
+    arc: string;
+    location?: string;
+    entryVisual?: string;
+    exitBridge?: string;
+  }>;
   assets: Asset[];
   plannedRefs?: Spec[];
   useExistingAssetIds?: string[];
