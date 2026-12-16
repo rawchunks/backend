@@ -384,17 +384,35 @@ export async function extractSnippet(
       },
     });
 
-    // 4. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
+    // 4. Render 1280x720 H.264 + MP3-in-MP4 audiogram via @napi-rs/canvas + zero-GPL Rust media CLI
+    let mp4Bytes: Buffer | null = null;
+    if (cardPng && audioBytes.byteLength > 0) {
+      try {
+        mp4Bytes = await renderSnippetVideo({
+          cardPng,
+          audioMp3: audioBytes,
+          durationSec: bounds.duration,
+        });
+      } catch (err) {
+        console.warn(`[snippet] MP4 audiogram render skipped for ${song.id}:`, err);
+      }
+    }
+
+    // 5. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
     const prefix = `snippets/${song.id}/${source}`;
-    const [audioUrl, jpgUrl] = await Promise.all([
+    const [audioUrl, jpgUrl, videoUrl] = await Promise.all([
       uploadToR2('versions', `${prefix}.mp3`, audioBytes, 'audio/mpeg', IMMUTABLE_CACHE),
       jpgBytes
         ? uploadToR2('versions', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
+        : Promise.resolve(undefined),
+      mp4Bytes
+        ? uploadToR2('versions', `${prefix}.mp4`, mp4Bytes, 'video/mp4', IMMUTABLE_CACHE).catch(() => undefined)
         : Promise.resolve(undefined),
     ]);
 
     const snippet: Snippet = {
       url: audioUrl,
+      ...(videoUrl ? { video: videoUrl } : {}),
       ...(jpgUrl ? { image: jpgUrl } : {}),
       start: bounds.start,
       end: bounds.end,
