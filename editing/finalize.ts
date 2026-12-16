@@ -728,7 +728,7 @@ export async function finalizeEditResult(params: {
         // Worker isolates regional lego cleanly with 15 ms cosine fades; skip destructive 0.88 full-mix RMS inflation.
         return persistRawOrSigned(r2Key, variantRawUrl, variantIndex);
       }
-      if (ctx.provenance?.region && ctx.params.task !== 'complete') {
+      if (ctx.provenance?.region) {
         // When the worker already performed bit-exact untouched-region PCM splice + loudness matching
         // (and no post-repaint voice swap altered the mix), skip redundant double WAV download on Node.
         if (workerBitExactSpliced && workerLoudnessMatched) {
@@ -757,13 +757,16 @@ export async function finalizeEditResult(params: {
           if (variantIndex === 0) ctx.provenance.outputDuration = readWave(matchedGen).duration;
           return uploadEditBuffer(r2Key, matchedGen, variantIndex);
         }
-        const matchedGen = workerLoudnessMatched
-          ? decodedGen
-          : matchLoudness(decodedGen, decodedSource, {
-              genRegion,
-              refRegion,
-              targetRatio: 1.0,
-            });
+        // For non-worker-spliced regional edits (accompany / remix), match loudness specifically on
+        // the spliced region [start, end] so the crossfaded section sits seamlessly in the mix.
+        const matchedGen =
+          workerLoudnessMatched && !['complete', 'remix'].includes(ctx.params.task)
+            ? decodedGen
+            : matchLoudness(decodedGen, decodedSource, {
+                genRegion,
+                refRegion,
+                targetRatio: 1.0,
+              });
         const crossfadeSec =
           typeof ctx.params.editCrossfadeSec === 'number' && ctx.params.editCrossfadeSec >= 0
             ? ctx.params.editCrossfadeSec
