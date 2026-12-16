@@ -215,3 +215,73 @@ export function fuseVocalEvidence(opts: {
   score.vocalCast = cast;
   return cast;
 }
+
+/**
+ * Analyze a song's isolated `vocals` stem in parallel using:
+ *   1. `verify POST /vocal/analyze` (`redimnet2-clean + tidyvoice-nap-clean`)
+ *   2. `muscriptor-clean.onnx` (`vocals` FiLM ID 8)
+ * Populates `score.vocalCast` and per-line vocal metadata cleanly on `score`.
+ */
+export async function hydrateVocalCast(
+  score: Score,
+  signal?: AbortSignal,
+  preload?: Preload,
+): Promise<Score> {
+  if (!score.vocalStemUrl) return score;
+  if (signal?.aborted) return score;
+
+  const indexed = collectIndexedLines(score);
+  const verifyLines: VerifySpan[] = indexed.slice(0, 160).map((item) => ({
+    index: item.index,
+    startSec: item.lyric.startSec,
+    endSec: item.lyric.endSec,
+    isParenthetical: item.isParenthetical,
+  }));
+  const spans: Span[] = indexed.map((item) => ({
+    startSec: item.lyric.startSec,
+    endSec: item.lyric.endSec,
+  }));
+
+  try {
+    const buffer = preload?.rawBuffer ?? (await readAudio(score.vocalStemUrl)).buffer;
+    if (signal?.aborted) return score;
+    const filename = score.vocalStemUrl.toLowerCase().endsWith('.flac') ? 'vocals.flac' : 'vocals.wav';
+
+    const verifyPromise: Promise<VocalResult | null> = isVerifyConfigured()
+      ? analyzeVocalAudio(buffer, verifyLines, filename).catch((err) => {
+          console.warn('[DirectorVocal] verify /vocal/analyze failed:', score.songId, err instanceof Error ? err.message : err);
+          return null;
+        })
+      : Promise.resolve(null);
+
+    const polyPromise: Promise<Polyphony[] | null> =
+      spans.length > 0
+        ? preload?.grid
+          ? Promise.resolve(summarizeVocalPolyphony(preload.grid, spans))
+          : (async () => {
+              const wavBuffer = await decodeWave(buffer);
+              if (signal?.aborted) return null;
+              return analyzeVocalPolyphony(wavBuffer, spans);
+            })().catch((err) => {
+              console.warn('[DirectorVocal] muscriptor-clean vocal polyphony failed:', score.songId, err instanceof Error ? err.message : err);
+              return null;
+            })
+        : Promise.resolve(null);
+
+    const [verifyRes, polyRes] = await Promise.all([verifyPromise, polyPromise]);
+    if (signal?.aborted) return score;
+
+    const cast = fuseVocalEvidence({
+      score,
+      indexed,
+      verify: verifyRes,
+      polyphony: polyRes,
+    });
+    if (cast) {
+      score.vocalCast = cast;
+    }
+  } catch (err) {
+    console.warn('[DirectorVocal] Vocal cast hydration failed:', score.songId, err instanceof Error ? err.message : err);
+  }
+  return score;
+}
