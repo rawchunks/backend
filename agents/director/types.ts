@@ -63,6 +63,13 @@ export interface Lyric {
   startSec: number;
   endSec: number;
   words?: Array<{ text: string; start: number; end: number }>;
+  vocalistId?: string;
+  gender?: Gender;
+  role?: Role;
+  ensemble?: boolean;
+  f0MedianHz?: number;
+  polyphonyPct?: number;
+  lyricHint?: 'backing';
 }
 
 export interface Vocal {
@@ -116,6 +123,7 @@ export interface Score {
   tags: string[];
   vocalStemUrl?: string | null;
   stems?: Record<string, string>;
+  vocalCast?: Cast;
   synthetic?: boolean;
 }
 
