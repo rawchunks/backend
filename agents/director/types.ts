@@ -190,8 +190,6 @@ export interface Take {
   motionPeakSec?: number;
   durationSec?: number;
   meanLuma?: number;
-  startThumbB64?: string;
-  midThumbB64?: string;
   qa?: Review | null;
   createdAt: number;
 }
@@ -200,6 +198,11 @@ export interface Grade {
   brightness: number;
   contrast: number;
   saturation: number;
+  shadows?: [number, number, number];
+  midtones?: [number, number, number];
+  highlights?: [number, number, number];
+  vignette?: boolean;
+  grain?: number;
 }
 
 export interface Cut {
