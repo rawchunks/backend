@@ -254,13 +254,21 @@ export const WORLD_TOOLS = [
         },
         sectionArcs: {
           type: 'array',
-          description: 'Assigned location/lighting chapter and directorial arc for every section ID in the score.',
+          description: 'Assigned location/lighting chapter, visual arc, and match-cut handoffs for every section ID in the score.',
           items: {
             type: 'object',
             properties: {
               sectionId: { type: 'string' },
               location: { type: 'string' },
               arc: { type: 'string' },
+              entryVisual: {
+                type: 'string',
+                description: 'Concrete opening visual beat or graphic match inheriting from the previous section.',
+              },
+              exitBridge: {
+                type: 'string',
+                description: 'Concrete closing visual beat or motion handoff leading into the next section.',
+              },
             },
             required: ['sectionId', 'location', 'arc'],
           },
@@ -337,7 +345,7 @@ export const SET_SECTION_TOOL = {
               enum: ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none'],
             },
             mode: { type: 'string', enum: ['image', 'refs', 'text'] },
-            transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+            transition: { type: 'string', enum: [...ALL_TRANSITIONS] },
             accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
             startFramePrompt: {
               type: 'string',
