@@ -742,6 +742,7 @@ export async function evaluateGateA(opts: {
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   leadInSec?: number;
+  includeGateB?: boolean;
   signal?: AbortSignal;
 }): Promise<Gate> {
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gatea-'));
@@ -751,7 +752,7 @@ export async function evaluateGateA(opts: {
   try {
     await writeFile(mp4Path, opts.mp4Buffer);
     const needsVocalSync = !opts.shot.chainedFromPrev && Boolean(opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl));
-    const includeGateB = opts.quality !== '544p';
+    const includeGateB = Boolean(opts.includeGateB && opts.quality !== '544p');
     const [probeRes, aligned] = await Promise.all([
       probeClipSinglePass(mp4Path, dir, {
         mp4Bytes: opts.mp4Buffer.length,
@@ -788,17 +789,24 @@ export async function evaluateGateA(opts: {
   }
 
   const gateA = singlePass.motion;
-  const failed = gateA.frozen || gateA.durationSec < 1.5;
+  const blank = singlePass.lumaStdDev < BLANK_LUMA_STDDEV_THRESHOLD;
+  const failed = gateA.frozen || blank || gateA.durationSec < 1.5;
   const review: Review = {
     passed: !failed,
-    frozen: gateA.frozen,
+    frozen: gateA.frozen || blank,
     motionMean: gateA.motionMean,
     motionPeakSec: gateA.motionPeakSec,
     durationSec: gateA.durationSec,
     alignedTrimSec: vocalSync?.alignedTrimSec,
     syncOffsetMs: vocalSync?.syncOffsetMs,
     score: failed ? 0.05 : 0.85,
-    notes: failed ? (gateA.frozen ? 'Static or frozen frames detected' : 'Clip shorter than minimum duration') : undefined,
+    notes: failed
+      ? blank
+        ? 'Blank or uniform empty frame detected'
+        : gateA.frozen
+          ? 'Static or frozen frames detected'
+          : 'Clip shorter than minimum duration'
+      : undefined,
     gateBStatus: opts.quality === '544p' ? 'skipped' : undefined,
   };
   return {
