@@ -351,7 +351,7 @@ export function buildDefaultEdl(
 /**
  * Sample start + mid 320x180 JPEG frames, exact duration, and mean luma for each rendered clip.
  */
-export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Promise<Sample[]> {
+export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal, songId?: string): Promise<Sample[]> {
   if (signal?.aborted) throw new CancelledError();
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-ed-'));
   const results: Sample[] = new Array(shots.length);
@@ -366,6 +366,18 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
       visualSet.add(renderedIndices[pos]);
     }
   }
+
+  const activeTakeIds: string[] = [];
+  for (const idx of visualSet) {
+    const sh = shots[idx];
+    if (!sh?.clipUrl) continue;
+    const tk =
+      (sh.activeTakeId ? sh.takes?.find((t) => t.id === sh.activeTakeId) : undefined) ??
+      sh.takes?.find((t) => t.url === sh.clipUrl);
+    if (tk?.id) activeTakeIds.push(tk.id);
+  }
+  const thumbsByTakeId: Map<string, Thumbs> =
+    songId && activeTakeIds.length > 0 ? await getTakeThumbs(songId, activeTakeIds) : new Map();
 
   try {
     await runPool(
@@ -390,7 +402,8 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
           shot.takes?.find((t) => t.url === shot.clipUrl);
         const cachedDur = activeTake?.durationSec ?? shot.qa?.durationSec;
         const cachedLuma = activeTake?.meanLuma;
-        const hasCachedThumbs = Boolean(activeTake?.startThumbB64 && activeTake?.midThumbB64);
+        const takeThumbs = activeTake ? thumbsByTakeId.get(activeTake.id) : undefined;
+        const hasCachedThumbs = Boolean(takeThumbs?.startThumbB64 && takeThumbs?.midThumbB64);
 
         if (
           typeof cachedDur === 'number' &&
@@ -405,8 +418,8 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
             durationSec: round3(cachedDur),
             slotDurSec: round3(slotDurSec),
             meanLuma: round3(cachedLuma),
-            startJpeg: needVisual && activeTake?.startThumbB64 ? Buffer.from(activeTake.startThumbB64, 'base64') : undefined,
-            midJpeg: needVisual && activeTake?.midThumbB64 ? Buffer.from(activeTake.midThumbB64, 'base64') : undefined,
+            startJpeg: needVisual && takeThumbs?.startThumbB64 ? Buffer.from(takeThumbs.startThumbB64, 'base64') : undefined,
+            midJpeg: needVisual && takeThumbs?.midThumbB64 ? Buffer.from(takeThumbs.midThumbB64, 'base64') : undefined,
           };
           return;
         }
