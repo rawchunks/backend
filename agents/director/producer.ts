@@ -13,7 +13,8 @@ import {
   runMedia,
   runPool,
 } from './media.js';
-import { allShots } from './state.js';
+import { getProducerSkill } from './skills.js';
+import { allShots, getTakeThumbs, type Thumbs } from './state.js';
 import {
   FPS,
   type Accent,
@@ -39,8 +40,34 @@ export interface Sample {
   midJpeg?: Buffer;
 }
 
-const VALID_TRANSITIONS = new Set<Transition>(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']);
+const ALL_TRANSITIONS = [
+  'cut',
+  'flash',
+  'whip',
+  'punch',
+  'dissolve',
+  'fade',
+  'blur',
+  'iris',
+  'radial',
+  'zoom',
+] as const;
+
+const VALID_TRANSITIONS = new Set<Transition>(ALL_TRANSITIONS);
 const VALID_ACCENTS = new Set<Accent>(['none', 'pulse', 'ramp', 'strobe']);
+
+function parseRgbTriplet(raw: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3) return undefined;
+  const r = Number(raw[0]);
+  const g = Number(raw[1]);
+  const b = Number(raw[2]);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return undefined;
+  const cr = round3(clamp(r, -0.12, 0.12));
+  const cg = round3(clamp(g, -0.12, 0.12));
+  const cb = round3(clamp(b, -0.12, 0.12));
+  if (Math.abs(cr) < 0.005 && Math.abs(cg) < 0.005 && Math.abs(cb) < 0.005) return undefined;
+  return [cr, cg, cb];
+}
 
 function parseGrade(raw: unknown): Grade | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -51,10 +78,36 @@ function parseGrade(raw: unknown): Grade | undefined {
     typeof g.contrast === 'number' && Number.isFinite(g.contrast) ? round3(clamp(g.contrast, 0.88, 1.15)) : 1;
   const saturation =
     typeof g.saturation === 'number' && Number.isFinite(g.saturation) ? round3(clamp(g.saturation, 0.85, 1.2)) : 1;
-  if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
-    return undefined;
-  }
-  return { brightness, contrast, saturation };
+  const shadows = parseRgbTriplet(g.shadows);
+  const midtones = parseRgbTriplet(g.midtones);
+  const highlights = parseRgbTriplet(g.highlights);
+  const vignette = g.vignette === true ? true : undefined;
+  const grain =
+    typeof g.grain === 'number' && Number.isFinite(g.grain) && g.grain >= 1
+      ? Math.round(clamp(g.grain, 0, 12))
+      : undefined;
+
+  const isNeutral =
+    Math.abs(brightness) < 0.005 &&
+    Math.abs(contrast - 1) < 0.01 &&
+    Math.abs(saturation - 1) < 0.01 &&
+    !shadows &&
+    !midtones &&
+    !highlights &&
+    !vignette &&
+    !grain;
+
+  if (isNeutral) return undefined;
+  return {
+    brightness,
+    contrast,
+    saturation,
+    ...(shadows ? { shadows } : {}),
+    ...(midtones ? { midtones } : {}),
+    ...(highlights ? { highlights } : {}),
+    ...(vignette ? { vignette } : {}),
+    ...(grain ? { grain } : {}),
+  };
 }
 
 /**
