@@ -291,6 +291,11 @@ export function getGenreSkill(genres?: readonly string[] | null): string {
   return id ? readSkillFile(join('genres', `${id}.md`)) : '';
 }
 
+export function getStyleSkill(style?: string | null): string {
+  if (!style || style === DEFAULT_VIDEO_STYLE || !VIDEO_STYLE_IDS.has(style)) return '';
+  return readSkillFile(join('styles', `${style}.md`));
+}
+
 export function getSectionSkills(): string {
   return [loadSkill('flux'), loadSkill('video')].join('\n\n---\n\n');
 }
