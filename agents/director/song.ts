@@ -1129,7 +1129,7 @@ function attachInFlightWaiter(
  */
 export async function analyzeSong(
   songId: string,
-  options: { useCache?: boolean; signal?: AbortSignal } = {}
+  options: { useCache?: boolean; signal?: AbortSignal; preload?: Preload } = {}
 ): Promise<{ song: Song; score: Score } | null> {
   const signal = options.signal;
   if (signal?.aborted) throw createSongAbortError();
@@ -1166,26 +1166,19 @@ export async function analyzeSong(
       throw new Error('Song audio is unavailable');
     }
 
-    let rhythm = await raceWithAbort(readCachedRhythm(songId, audioSource), taskSignal);
-    if (taskSignal.aborted) throw createSongAbortError();
-    if (!rhythm) {
-      const { buffer } = await raceWithAbort(readAudio(audioSource), taskSignal);
-      if (taskSignal.aborted) throw createSongAbortError();
-      const wav = await raceWithAbort(decodeWave(buffer), taskSignal);
-      if (taskSignal.aborted) throw createSongAbortError();
-      rhythm = await analyzeRhythm(wav, {
-        bpm: settings.bpm ? Number(settings.bpm) : undefined,
-        meter,
-        cacheUrl: audioSource,
-        signal: taskSignal,
-      });
-      if (taskSignal.aborted) throw createSongAbortError();
-      await writeCachedRhythm(songId, audioSource, rhythm);
-    }
+    const rhythm = await ensureSongRhythm(songId, audioSource, {
+      bpm: settings.bpm ? Number(settings.bpm) : undefined,
+      meter,
+      signal: taskSignal,
+    });
 
     if (taskSignal.aborted) throw createSongAbortError();
     const { sections, tags } = buildSections(rawLyrics, alignment, rhythm);
     const score = assembleScore({ song, settings, rhythm, sections, tags, stemMap });
+
+    if (score.vocalStemUrl) {
+      await hydrateVocalCast(score, taskSignal, options.preload);
+    }
 
     if (taskSignal.aborted) throw createSongAbortError();
     await writeCachedScore(songId, score);
