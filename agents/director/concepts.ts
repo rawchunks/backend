@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DEFAULT_VIDEO_STYLE, isValidVideoStyle, normalizeVideoStyles } from '../../options/catalog.js';
 import { deleteFromR2 } from '../../storage/bucket.js';
 import { serializeWorldOverview } from './context.js';
 import {
@@ -31,8 +32,8 @@ import {
   sortAssetsCanonical,
 } from './plan.js';
 import {
-  CONCEPT_SINGLE_SYSTEM_INSTRUCTION,
-  CONCEPTS_SYSTEM_INSTRUCTION,
+  buildConceptSingleInstruction,
+  buildConceptsInstruction,
   PROPOSE_CONCEPTS_TOOLS,
   REFINE_CONCEPT_TOOLS,
 } from './prompts.js';
@@ -52,6 +53,140 @@ import {
 } from './types.js';
 
 const MAX_VALIDATION_TURNS = 3;
+
+function skipJsonWhitespace(raw: string, pos: number): number {
+  let i = pos;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) i += 1;
+    else break;
+  }
+  return i;
+}
+
+function readJsonStringToken(raw: string, pos: number): { value: string; next: number } | null {
+  if (pos >= raw.length || raw.charCodeAt(pos) !== 34) return null;
+  let i = pos + 1;
+  let escaped = false;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (escaped) {
+      escaped = false;
+    } else if (c === 92) {
+      escaped = true;
+    } else if (c === 34) {
+      try {
+        const parsed = JSON.parse(raw.slice(pos, i + 1));
+        return typeof parsed === 'string' ? { value: parsed, next: i + 1 } : null;
+      } catch {
+        return null;
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function skipJsonValueToken(raw: string, pos: number): number {
+  const start = skipJsonWhitespace(raw, pos);
+  if (start >= raw.length) return -1;
+  const first = raw.charCodeAt(start);
+  if (first === 34) {
+    const str = readJsonStringToken(raw, start);
+    return str ? str.next : -1;
+  }
+  if (first === 123 || first === 91) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = start; i < raw.length; i++) {
+      const c = raw.charCodeAt(i);
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === 92) escaped = true;
+        else if (c === 34) inString = false;
+        continue;
+      }
+      if (c === 34) {
+        inString = true;
+      } else if (c === 123 || c === 91) {
+        depth += 1;
+      } else if (c === 125 || c === 93) {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+    }
+    return -1;
+  }
+  let i = start;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) {
+      return i > start ? i : -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Pure zero-regex incremental JSON state machine extracting completed element objects from
+ * the top-level `"options": [ { ... }, ... ]` array while `propose_concepts` arguments stream.
+ */
+export function extractCompletedOptions(rawJson: string): any[] {
+  const out: any[] = [];
+  let i = skipJsonWhitespace(rawJson, 0);
+  if (i >= rawJson.length || rawJson.charCodeAt(i) !== 123) return out;
+  i += 1;
+
+  while (i < rawJson.length) {
+    i = skipJsonWhitespace(rawJson, i);
+    if (i >= rawJson.length || rawJson.charCodeAt(i) === 125) break;
+    if (rawJson.charCodeAt(i) === 44) {
+      i += 1;
+      continue;
+    }
+    const key = readJsonStringToken(rawJson, i);
+    if (!key) break;
+    i = skipJsonWhitespace(rawJson, key.next);
+    if (i >= rawJson.length || rawJson.charCodeAt(i) !== 58) break;
+    i = skipJsonWhitespace(rawJson, i + 1);
+    if (i >= rawJson.length) break;
+
+    if (key.value === 'options') {
+      if (rawJson.charCodeAt(i) !== 91) break;
+      i += 1;
+      while (i < rawJson.length) {
+        i = skipJsonWhitespace(rawJson, i);
+        if (i >= rawJson.length || rawJson.charCodeAt(i) === 93) break;
+        if (rawJson.charCodeAt(i) === 44) {
+          i += 1;
+          continue;
+        }
+        const end = skipJsonValueToken(rawJson, i);
+        if (end < 0) break;
+        if (rawJson.charCodeAt(i) === 123) {
+          try {
+            const parsed = JSON.parse(rawJson.slice(i, end));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              out.push(parsed);
+            }
+          } catch {
+            // Incomplete or malformed object; wait for final validated payload
+          }
+        }
+        i = end;
+      }
+      return out;
+    }
+
+    const next = skipJsonValueToken(rawJson, i);
+    if (next < 0) break;
+    i = next;
+  }
+
+  return out;
+}
 
 function pruneObsoleteKeys(candidateKeys: string[], protectedKeys: ReadonlySet<string>): void {
   for (const key of candidateKeys) {
