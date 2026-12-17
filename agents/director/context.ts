@@ -11,6 +11,7 @@ export function serializeWorldOverview(score: Score, existingAssets: Plan['bible
     mood: score.mood,
     production: score.production,
     vocal: score.vocal,
+    ...(score.vocalCast ? { vocalCast: score.vocalCast } : {}),
     keyScale: score.keyScale,
     vocalLanguage: score.vocalLanguage,
     durationSec: score.durationSec,
@@ -34,16 +35,49 @@ export function serializeWorldOverview(score: Score, existingAssets: Plan['bible
       prompt: a.prompt || '',
       userProvided: Boolean(a.userProvided || a.source === 'uploaded'),
     })),
-    sections: score.sections.map((s) => ({
-      id: s.id,
-      label: s.label,
-      startSec: s.startSec,
-      endSec: s.endSec,
-      durationSec: round3(s.endSec - s.startSec),
-      ...(isSynthetic ? {} : { energy: s.energy }),
-      tags: s.tags,
-      lyrics: s.lyrics.map((l) => l.text).join(' / '),
-    })),
+    sections: score.sections.map((s) => {
+      const dur = Math.max(0.5, s.endSec - s.startSec);
+      const secBars = isSynthetic
+        ? []
+        : score.bars.filter((b) => b.endSec > s.startSec + 0.02 && b.startSec < s.endSec - 0.02);
+      const centroidHz =
+        secBars.length > 0
+          ? Math.round(secBars.reduce((sum, b) => sum + b.centroidHz, 0) / secBars.length)
+          : undefined;
+      const hitCount = isSynthetic
+        ? 0
+        : score.hits.filter((h) => h.t >= s.startSec && h.t <= s.endSec && h.strength >= 0.5).length;
+      const hitDensity = isSynthetic ? undefined : Math.round((hitCount / dur) * 100) / 100;
+
+      return {
+        id: s.id,
+        label: s.label,
+        startSec: s.startSec,
+        endSec: s.endSec,
+        durationSec: round3(s.endSec - s.startSec),
+        ...(isSynthetic
+          ? {}
+          : {
+              energy: s.energy,
+              ...(centroidHz !== undefined ? { centroidHz } : {}),
+              ...(hitDensity !== undefined ? { hitDensity } : {}),
+            }),
+        tags: s.tags,
+        lyrics: s.lyrics.map((l) => l.text).join(' / '),
+        ...(s.lyrics.some((l) => l.vocalistId || l.role)
+          ? {
+              vocalLines: s.lyrics.map((l) => ({
+                text: l.text,
+                ...(l.vocalistId ? { vocalistId: l.vocalistId } : {}),
+                ...(l.gender ? { gender: l.gender } : {}),
+                ...(l.role ? { role: l.role } : {}),
+                ...(l.ensemble ? { ensemble: true } : {}),
+                ...(typeof l.f0MedianHz === 'number' ? { f0MedianHz: l.f0MedianHz } : {}),
+              })),
+            }
+          : {}),
+      };
+    }),
   });
 }
 
