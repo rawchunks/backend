@@ -306,14 +306,31 @@ export function reindexPlanShots(plan: Plan, reassignIds = false): void {
 
 export function applySectionArcs(
   sections: Section[],
-  arcs: Array<{ sectionId?: string; arc?: string; location?: string }>
+  arcs: Array<{
+    sectionId?: string;
+    arc?: string;
+    location?: string;
+    entryVisual?: string;
+    exitBridge?: string;
+  }>
 ): void {
-  const byId = new Map<string, { arc: string; location?: string }>();
+  const byId = new Map<
+    string,
+    { arc: string; location?: string; entryVisual?: string; exitBridge?: string }
+  >();
   for (const item of arcs) {
     if (item?.sectionId && item?.arc) {
       byId.set(String(item.sectionId), {
         arc: String(item.arc).trim(),
         location: typeof item.location === 'string' && item.location.trim() ? item.location.trim() : undefined,
+        entryVisual:
+          typeof item.entryVisual === 'string' && item.entryVisual.trim()
+            ? item.entryVisual.trim()
+            : undefined,
+        exitBridge:
+          typeof item.exitBridge === 'string' && item.exitBridge.trim()
+            ? item.exitBridge.trim()
+            : undefined,
       });
     }
   }
@@ -322,6 +339,8 @@ export function applySectionArcs(
     if (entry) {
       sec.notes = entry.arc;
       if (entry.location) sec.location = entry.location;
+      if (entry.entryVisual) sec.entryVisual = entry.entryVisual;
+      if (entry.exitBridge) sec.exitBridge = entry.exitBridge;
     }
   }
 }
@@ -382,7 +401,18 @@ function validMode(v: unknown, fallback: Mode): Mode {
 }
 
 function validTransition(v: unknown, fallback: Transition): Transition {
-  return v === 'cut' || v === 'flash' || v === 'whip' || v === 'punch' || v === 'dissolve' || v === 'fade' ? v : fallback;
+  return v === 'cut' ||
+    v === 'flash' ||
+    v === 'whip' ||
+    v === 'punch' ||
+    v === 'dissolve' ||
+    v === 'fade' ||
+    v === 'blur' ||
+    v === 'iris' ||
+    v === 'radial' ||
+    v === 'zoom'
+    ? v
+    : fallback;
 }
 
 function validAccent(v: unknown, fallback: Accent): Accent {
