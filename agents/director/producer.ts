@@ -511,14 +511,24 @@ You receive the musical score (BPM, sections, structural segments, strongest hit
 
 Your job is to inspect the real footage and commit a tight, rhythmic, visually cohesive 24fps Edit Decision List via \`commit_edl\`:
 - Cover EVERY shot ID in exact order.
-- Never alter creative settings (transition, accent, trimInSec, speedFactor) on shots with approved: true.
-- Never apply trimInSec > 0, speedFactor != 1.0, or incoming crossfade overlap (transitionFrames > 0) to shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
-- Never apply speedFactor != 1.0 or incoming crossfade overlap (transitionFrames > 0) to shots with lipSync: true; keep their alignedTrimSec + syncNudgeMs exact.
-- For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so motion fills the slot smoothly instead of freezing on the final frame.
+- Preserve creative settings (transition, accent, trimInSec, speedFactor) unchanged on shots with approved: true.
+- Keep trimInSec = 0, speedFactor = 1.0, transition = "cut", and transitionFrames = 0 on shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
+- Keep speedFactor = 1.0 and transitionFrames = 0 on shots with lipSync: true; lock their alignedTrimSec + syncNudgeMs exact.
+- For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so smooth sub-frame blending fills the slot cleanly.
 - Use \`trimInSec\` within available slack to land strong visual movement (\`motionPeakSec\`) cleanly onto musical drops/hits (\`primaryHitSec\`).
-- Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
-- Use subtle \`grade\` adjustments (\`brightness\` in [-0.12, 0.12], \`contrast\` in [0.88, 1.15], \`saturation\` in [0.85, 1.20]) ONLY when adjacent shots show jarring exposure or saturation jumps (compare \`meanLuma\` and the sampled frames) so the mounted cut reads as one cohesive film.
-- Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.`;
+- Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`, \`blur\`, \`iris\`, \`radial\`, \`zoom\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
+- Use subtle \`grade\` adjustments (\`brightness\` [-0.12, 0.12], \`contrast\` [0.88, 1.15], \`saturation\` [0.85, 1.20], 3-way RGB \`shadows\`/\`midtones\`/\`highlights\` each [-0.12, 0.12], optional \`vignette\`, optional \`grain\` [0, 12]) to match exposure and color temperature across adjacent cuts so the mounted cut reads as one cohesive film.
+- Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.
+
+${getProducerSkill()}`;
+
+const RGB_TRIPLET_SCHEMA = {
+  type: 'array',
+  items: { type: 'number' },
+  minItems: 3,
+  maxItems: 3,
+  description: '[r, g, b] tint adjustment in [-0.12, 0.12].',
+};
 
 const PRODUCER_TOOLS = [
   {
@@ -541,7 +551,7 @@ const PRODUCER_TOOLS = [
               shotId: { type: 'string' },
               trimInSec: { type: 'number', description: 'In-point offset in seconds inside the rendered clip (>= 0).' },
               speedFactor: { type: 'number', description: 'Playback speed factor in [0.90, 1.12]; 1.0 for normal/lipSync.' },
-              transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+              transition: { type: 'string', enum: [...ALL_TRANSITIONS] },
               transitionFrames: { type: 'integer', description: 'Integer 24fps overlap frames (0 for cut/punch/lipSync/first shot).' },
               accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
               grade: {
@@ -550,6 +560,11 @@ const PRODUCER_TOOLS = [
                   brightness: { type: 'number' },
                   contrast: { type: 'number' },
                   saturation: { type: 'number' },
+                  shadows: RGB_TRIPLET_SCHEMA,
+                  midtones: RGB_TRIPLET_SCHEMA,
+                  highlights: RGB_TRIPLET_SCHEMA,
+                  vignette: { type: 'boolean' },
+                  grain: { type: 'number', description: 'Subtle organic grain strength [0, 12].' },
                 },
               },
               note: { type: 'string', description: 'Optional brief producerial reason.' },
