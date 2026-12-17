@@ -43,13 +43,20 @@ export function findPrimaryHit(startSec: number, endSec: number, hits: Hit[], se
   return best.t;
 }
 
+/** Pre-warmed LTX-2.5 CUDA Graph & DiffVAE compiled frame buckets on the GPU fleet (`LTX_WARMUP_FRAMES`). */
+export const WARM_LTX_FRAMES = [81, 105, 113, 129, 137, 153] as const;
+
 /**
- * Snap a desired render duration to LTX-2.5's exact causal temporal grid (`8k + 1` frames @ 24fps):
- * 73f (3.042s), 97f (4.042s), 121f (5.042s), ..., 361f (15.042s).
+ * Snap a desired render duration to LTX-2.5's pre-warmed CUDA Graph frame buckets
+ * (`81, 105, 113, 129, 137, 153` @ 24fps) to avoid cold torch.compile/CUDA-graph stalls,
+ * falling back to LTX's causal `8k + 1` grid only for explicit long takes above 153f (6.375s).
  */
 export function framesForDuration(sec: number): number {
   const raw = Math.ceil(Math.max(3.0, sec) * FPS);
-  const k = Math.max(9, Math.min(45, Math.ceil((raw - 1) / 8)));
+  for (const bucket of WARM_LTX_FRAMES) {
+    if (raw <= bucket) return bucket;
+  }
+  const k = Math.max(19, Math.min(45, Math.ceil((raw - 1) / 8)));
   return 8 * k + 1;
 }
 
@@ -125,7 +132,18 @@ export interface Raw {
 }
 
 const VALID_MODES = new Set<Mode>(['image', 'refs', 'text']);
-const VALID_TRANSITIONS = new Set<Transition>(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']);
+const VALID_TRANSITIONS = new Set<Transition>([
+  'cut',
+  'flash',
+  'whip',
+  'punch',
+  'dissolve',
+  'fade',
+  'blur',
+  'iris',
+  'radial',
+  'zoom',
+]);
 const VALID_ACCENTS = new Set<Accent>(['none', 'pulse', 'ramp', 'strobe']);
 const VALID_CONTINUITIES = new Set<Continuity>(['continue', 'cut']);
 const VALID_TRACKS = new Set<Track>(['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none']);
