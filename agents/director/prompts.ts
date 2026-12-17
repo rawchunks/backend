@@ -145,6 +145,50 @@ function buildConceptStyleSlotsBlock(styles?: readonly string[] | string | null)
   return lines.join('\n');
 }
 
+export function buildConceptsInstruction(
+  genres?: readonly string[] | null,
+  styles?: readonly string[] | string | null,
+): string {
+  const base = composeInstruction(CONCEPTS_SYSTEM_INSTRUCTION, { story: true, genres });
+  const slotsBlock = buildConceptStyleSlotsBlock(styles);
+  return slotsBlock ? `${base}\n\n---\n\n${slotsBlock}` : base;
+}
+
+export function buildConceptSingleInstruction(
+  genres?: readonly string[] | null,
+  style?: string | null,
+): string {
+  return composeInstruction(CONCEPT_SINGLE_SYSTEM_INSTRUCTION, { story: true, genres, style });
+}
+
+export function buildWorldInstruction(
+  genres?: readonly string[] | null,
+  style?: string | null,
+): string {
+  return composeInstruction(WORLD_SYSTEM_INSTRUCTION, { story: true, genres, style });
+}
+
+export function buildWorldCompletionInstruction(
+  genres?: readonly string[] | null,
+  style?: string | null,
+): string {
+  return composeInstruction(WORLD_COMPLETION_SYSTEM_INSTRUCTION, { genres, style });
+}
+
+export function buildSectionInstruction(
+  genres?: readonly string[] | null,
+  style?: string | null,
+): string {
+  return composeInstruction(SECTION_SYSTEM_INSTRUCTION, { story: true, genres, style });
+}
+
+export function buildRevisionInstruction(
+  genres?: readonly string[] | null,
+  style?: string | null,
+): string {
+  return composeInstruction(REVISION_SYSTEM_INSTRUCTION, { story: true, genres, style });
+}
+
 const BBOX_ARRAY_SCHEMA = {
   type: 'array',
   description:
