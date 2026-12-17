@@ -828,6 +828,8 @@ export async function evaluateClip(opts: {
   mp4Buffer: Buffer;
   shot: Shot;
   quality?: Quality;
+  style?: string;
+  bibleLook?: string;
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   referenceUrls?: string[];
@@ -849,12 +851,10 @@ export async function evaluateClip(opts: {
   try {
     const client = createClient();
     const input: Array<Record<string, unknown>> = [];
-    const criticMp4 = pre.criticMp4 ?? opts.mp4Buffer;
-    const inspectionStills =
-      pre.inspectionStills ?? (await extractInspectionStills(opts.mp4Buffer, gateA.durationSec, opts.signal));
-
+    const needsLazyGateB = pre.inspectionStills === undefined || (pre.criticMp4 === undefined && opts.mp4Buffer.length > 1_800_000);
     const refUrls = (opts.referenceUrls ?? []).slice(0, MAX_ASSETS);
-    const [loadedRefs, audioSlice] = await Promise.all([
+    const [gateBMedia, loadedRefs, audioSlice] = await Promise.all([
+      needsLazyGateB ? extractGateBMedia(opts.mp4Buffer, gateA.durationSec, opts.signal) : Promise.resolve(null),
       Promise.all(
         refUrls.map(async (url) => {
           try {
@@ -874,6 +874,8 @@ export async function evaluateClip(opts: {
           })
         : Promise.resolve(null),
     ]);
+    const criticMp4 = pre.criticMp4 ?? gateBMedia?.criticMp4 ?? opts.mp4Buffer;
+    const inspectionStills = pre.inspectionStills ?? gateBMedia?.inspectionStills ?? [];
 
     for (let i = 0; i < loadedRefs.length; i++) {
       const ref = loadedRefs[i];
@@ -918,35 +920,42 @@ export async function evaluateClip(opts: {
       });
     }
 
+    const styleHeader = [
+      opts.style && opts.style !== 'auto' ? `Visual style: ${opts.style}` : '',
+      opts.bibleLook ? `Visual medium & look: ${opts.bibleLook}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
     input.push({
       type: 'text',
-      text: `\nIntended shot direction: ${opts.shot.prompt}${opts.shot.camera ? ` | Camera: ${opts.shot.camera}` : ''}${opts.shot.motion ? ` | Motion: ${opts.shot.motion}` : ''}\n`,
+      text: `\n${styleHeader ? `${styleHeader}\n` : ''}Intended shot direction: ${opts.shot.prompt}${opts.shot.camera ? ` | Camera: ${opts.shot.camera}` : ''}${opts.shot.motion ? ` | Motion: ${opts.shot.motion}` : ''}\n`,
     });
 
     const questions: Record<string, unknown> = {
       has_motion: {
         type: 'noul',
         instructions:
-          'Does the candidate video exhibit clear, genuine subject or camera motion across the clip rather than remaining frozen or barely shifting?',
+          'Does the candidate video exhibit clear, genuine subject or camera motion across the clip rather than remaining frozen, blank, or barely shifting?',
       },
       follows_direction: {
         type: 'noul',
-        instructions: 'Does the candidate video faithfully depict the intended shot direction, subject, and atmosphere?',
+        instructions: 'Does the candidate video faithfully depict the intended shot direction, subject, and artistic style?',
       },
       artifact_free: {
         type: 'noul',
         instructions:
-          'Is the candidate video free from severe visual collapse, heavy flicker glitches, temporal warping, or garbled unintended text, watermarks, or gibberish signs?',
+          'Evaluating faithfully relative to the intended artistic medium (whether live-action, ink stickmen, cel anime, watercolor, clay, diorama, or woodcut), is the clip free from unintended visual collapse, blank/empty frames, severe glitching, or garbled unintended text/watermarks?',
       },
       anatomy_intact: {
         type: 'noul',
         instructions:
-          'Inspect all visible hands, fingers, wrists, limbs, heads, and faces across the video and high-resolution stills. Are subjects anatomically coherent and cleanly framed without fused or extra fingers, impossible bends, extra limbs, awkwardly cropped or severed limbs/heads at frame edges, or melting faces?',
+          'Evaluating strictly relative to the intended visual style (never demanding photorealistic five-fingered hands or realistic faces on stylized minimalist/ink/stickman/clay/animated characters), are subjects coherent for their medium without unintentional extra/severed limbs, melted faces, or awkward unintended edge cropping?',
       },
       physics_plausible: {
         type: 'noul',
         instructions:
-          'Do body weight, gravity, cloth, object grips, and spatial permanence behave naturally without objects teleporting, merging through solid surfaces, floating impossibly, or limbs passing through bodies?',
+          'Relative to the chosen visual style, do subject movement, grounding, object contacts, and spatial permanence behave coherently without unintentional teleporting, broken geometry, or limbs clipping through solid objects?',
       },
       energy_fit: {
         type: 'score',
@@ -964,7 +973,7 @@ export async function evaluateClip(opts: {
     if (refUrls.length > 0) {
       questions.matches_references = {
         type: 'noul',
-        instructions: 'Do the primary subject identity, palette, and environment stay consistent with the provided reference image(s)?',
+        instructions: 'Do the primary subject identity, palette, and artistic medium stay consistent with the provided reference image(s)?',
       };
     }
 
@@ -972,7 +981,7 @@ export async function evaluateClip(opts: {
       questions.lip_sync = {
         type: 'noul',
         instructions:
-          'When comparing the singing/speaking character mouth movements in the video against the accompanying vocal phrase, do the lip openings, phrasing pauses, and mouth articulation align convincingly with the sung words?',
+          'Relative to the artistic style (including simplified animated or drawn mouths), do the singing character mouth openings, phrasing pauses, and head/jaw rhythm align convincingly with the accompanying vocal phrase?',
       };
     }
 
