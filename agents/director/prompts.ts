@@ -422,7 +422,7 @@ export const STORYBOARD_TOOLS = [
           enum: ['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none'],
         },
         mode: { type: 'string', enum: ['image', 'refs', 'text'] },
-        transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+        transition: { type: 'string', enum: [...ALL_TRANSITIONS] },
         accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
         startFramePrompt: { type: 'string' },
         startFrameBboxes: BBOX_ARRAY_SCHEMA,
@@ -471,11 +471,11 @@ export const STORYBOARD_TOOLS = [
   {
     type: 'function',
     name: 'read_skill',
-    description: 'Load a Director technical contract on demand ("flux" or "video").',
+    description: 'Load a Director craft contract on demand ("flux", "video", or "story").',
     parameters: {
       type: 'object',
       properties: {
-        skill: { type: 'string', enum: ['flux', 'video'] },
+        skill: { type: 'string', enum: ['flux', 'video', 'story'] },
       },
       required: ['skill'],
     },
@@ -499,6 +499,10 @@ const CONCEPT_OPTION_SCHEMA = {
   properties: {
     title: { type: 'string', description: 'Short 2-4 word concept title.' },
     tagline: { type: 'string', description: 'One concise sentence capturing the visual world.' },
+    style: {
+      type: 'string',
+      description: 'Assigned visual style ID for this concept slot (or "auto" when Director-chosen freely).',
+    },
     concept: { type: 'string' },
     look: { type: 'string' },
     palette: { type: 'string' },
@@ -532,6 +536,14 @@ const CONCEPT_OPTION_SCHEMA = {
           sectionId: { type: 'string' },
           location: { type: 'string' },
           arc: { type: 'string' },
+          entryVisual: {
+            type: 'string',
+            description: 'Concrete opening visual beat or match-cut anchor for this section.',
+          },
+          exitBridge: {
+            type: 'string',
+            description: 'Concrete closing visual beat handing off cleanly to the next section.',
+          },
         },
         required: ['sectionId', 'location', 'arc'],
       },
