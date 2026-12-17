@@ -616,25 +616,76 @@ async function probeClipSinglePass(
   };
 }
 
+async function extractGateBMedia(
+  mp4Buffer: Buffer,
+  durationSec: number,
+  signal?: AbortSignal
+): Promise<{ criticMp4?: Buffer; inspectionStills: Array<{ label: string; jpeg: Buffer }> }> {
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gateb-'));
+  const inPath = join(dir, 'in.mp4');
+  const lowPath = join(dir, 'low.mp4');
+  try {
+    await writeFile(inPath, mp4Buffer);
+    const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : (await probeVideoStream(inPath, signal)).durationSec;
+    const clampTs = (t: number) => round3(Math.max(0, Math.min(Math.max(0, dur - 0.08), t)));
+    const needProxy = mp4Buffer.length > 1_800_000;
+    const stillSpecs =
+      Number.isFinite(dur) && dur >= 0.4
+        ? [
+            { ts: clampTs(dur * 0.2), label: 'early (20%)', path: join(dir, 'still_0.jpg') },
+            { ts: clampTs(dur * 0.5), label: 'middle (50%)', path: join(dir, 'still_1.jpg') },
+            { ts: clampTs(dur * 0.8), label: 'late (80%)', path: join(dir, 'still_2.jpg') },
+          ]
+        : [];
+    if (!needProxy && stillSpecs.length === 0) {
+      return { inspectionStills: [] };
+    }
+    const spec: Record<string, unknown> = {
+      stills: stillSpecs.map((st) => ({
+        outPath: st.path,
+        atSec: st.ts,
+        maxWidth: 960,
+        quality: 92,
+      })),
+    };
+    if (needProxy) {
+      spec.proxy = {
+        outPath: lowPath,
+        maxWidth: 640,
+        maxHeight: 360,
+        fps: 12,
+        bitrateKbps: 650,
+      };
+    }
+    await runMedia(['probe-clip', inPath, '--spec', JSON.stringify(spec)], 35_000, signal);
+    const [lowBuf, stillBufs] = await Promise.all([
+      needProxy ? readFile(lowPath).catch(() => null) : Promise.resolve(null),
+      Promise.all(
+        stillSpecs.map(async (st) => {
+          const jpeg = await readFile(st.path).catch(() => null);
+          return jpeg && jpeg.length > 512 ? { label: st.label, jpeg } : null;
+        })
+      ),
+    ]);
+    return {
+      criticMp4: lowBuf && lowBuf.length > 1024 ? lowBuf : undefined,
+      inspectionStills: stillBufs
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .map((x) => ({ label: x.label, jpeg: Buffer.from(x.jpeg) })),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function extractInspectionStills(
   mp4Buffer: Buffer,
   durationSec: number,
   signal?: AbortSignal
 ): Promise<Array<{ label: string; jpeg: Buffer }>> {
   if (!Number.isFinite(durationSec) || durationSec < 0.4) return [];
-  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qastills-'));
-  const inPath = join(dir, 'in.mp4');
-  try {
-    await writeFile(inPath, mp4Buffer);
-    const res = await probeClipSinglePass(inPath, dir, {
-      mp4Bytes: 0,
-      includeGateB: true,
-      signal,
-    });
-    return res.inspectionStills ?? [];
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
+  const res = await extractGateBMedia(mp4Buffer, durationSec, signal);
+  return res.inspectionStills;
 }
 
 export async function extractSongAudioSlice(opts: {
