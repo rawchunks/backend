@@ -138,11 +138,12 @@ export async function runProcess(
   command: string,
   args: string[],
   timeoutMs = 180_000,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  priority?: number
 ): Promise<{ stdout: Buffer; stderr: string }> {
   if (signal?.aborted) throw new CancelledError();
   try {
-    return await execProcess(command, args, { timeoutMs, signal, maxStderrBytes: 1024 });
+    return await execProcess(command, args, { timeoutMs, signal, maxStderrBytes: 1024, priority });
   } catch (err) {
     if (signal?.aborted || (err as { name?: unknown })?.name === 'AbortError') {
       throw new CancelledError();
@@ -177,7 +178,35 @@ export async function runMedia(
   timeoutMs = 180_000,
   signal?: AbortSignal
 ): Promise<{ stdout: Buffer; stderr: string }> {
+  const sub = args[0] ?? '';
+  if (HEAVY_MEDIA_SUBCOMMANDS.has(sub)) {
+    return withLocalMediaSlot(signal, () => runProcess(resolveMediaBin(), args, timeoutMs, signal, 10));
+  }
   return runProcess(resolveMediaBin(), args, timeoutMs, signal);
+}
+
+let cachedFfmpegBin: string | null = null;
+
+export function resolveFfmpegBin(): string {
+  if (cachedFfmpegBin) return cachedFfmpegBin;
+  const candidates = ['/usr/bin/ffmpeg', '/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      cachedFfmpegBin = candidate;
+      return candidate;
+    }
+  }
+  return 'ffmpeg';
+}
+
+export async function runFfmpeg(
+  args: string[],
+  timeoutMs = 240_000,
+  signal?: AbortSignal
+): Promise<{ stdout: Buffer; stderr: string }> {
+  return withLocalMediaSlot(signal, () =>
+    runProcess(resolveFfmpegBin(), ['-hide_banner', '-loglevel', 'error', ...args], timeoutMs, signal, 10),
+  );
 }
 
 /**
