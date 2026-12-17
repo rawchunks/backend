@@ -834,10 +834,12 @@ export async function refineConcept(opts: {
   score: Score;
   conceptId: string;
   instruction: string;
+  style?: string;
+  skipWipSave?: boolean;
   emit: (event: Event) => void;
   signal?: AbortSignal;
-}): Promise<{ wip: Wip; summary: string }> {
-  const { wip, score, conceptId, instruction, emit, signal } = opts;
+}): Promise<{ wip: Wip; summary: string; pruneObsolete?: (committed: Wip) => void }> {
+  const { wip, score, conceptId, instruction, style: requestedStyle, skipWipSave = false, emit, signal } = opts;
   if (signal?.aborted) throw new CancelledError();
   if (!wip.concepts || wip.concepts.options.length === 0) {
     throw new Error('Generate visual concepts before refining one');
@@ -897,10 +899,19 @@ export async function refineConcept(opts: {
     })}\n\nARTIST FOLLOW-UP:\n${userMsgText}\n\nCall update_concept now.`,
   });
 
+  const effectiveStyle =
+    requestedStyle && isValidVideoStyle(requestedStyle)
+      ? requestedStyle
+      : current.style && isValidVideoStyle(current.style)
+        ? current.style
+        : wip.style && isValidVideoStyle(wip.style)
+          ? wip.style
+          : DEFAULT_VIDEO_STYLE;
+
   const res = await streamInteraction(
     {
       model: DIRECTOR_MODEL,
-      system_instruction: CONCEPT_SINGLE_SYSTEM_INSTRUCTION,
+      system_instruction: buildConceptSingleInstruction(score.genres, effectiveStyle),
       tools: REFINE_CONCEPT_TOOLS,
       input: inputBlocks,
       generation_config: {
@@ -924,6 +935,7 @@ export async function refineConcept(opts: {
     ...current,
     title: typeof args.title === 'string' && args.title.trim() ? args.title.trim() : current.title,
     tagline: typeof args.tagline === 'string' && args.tagline.trim() ? args.tagline.trim() : current.tagline,
+    style: effectiveStyle,
     bible: {
       concept: typeof args.concept === 'string' && args.concept.trim() ? args.concept.trim() : current.bible.concept,
       look: typeof args.look === 'string' && args.look.trim() ? args.look.trim() : current.bible.look,
@@ -945,6 +957,12 @@ export async function refineConcept(opts: {
               sectionId: String(a.sectionId),
               arc: String(a.arc).trim(),
               location: typeof a.location === 'string' && a.location.trim() ? a.location.trim() : undefined,
+              ...(typeof a.entryVisual === 'string' && a.entryVisual.trim()
+                ? { entryVisual: a.entryVisual.trim() }
+                : {}),
+              ...(typeof a.exitBridge === 'string' && a.exitBridge.trim()
+                ? { exitBridge: a.exitBridge.trim() }
+                : {}),
             }))
         : current.sectionArcs,
     assets: [...current.assets],
@@ -1011,7 +1029,7 @@ export async function refineConcept(opts: {
           references: isEdit
             ? [{ id: existing!.id, url: existing!.url, label: existing!.label, role: existing!.role, description: existing!.prompt }]
             : undefined,
-          imageSize: '2K',
+          imageSize: '1K',
           folder: 'assets',
           mode: isEdit ? 'edit' : 'compose',
           pinFirst: isEdit,
@@ -1115,6 +1133,25 @@ export async function refineConcept(opts: {
   wip.stage = 'concepts';
   wip.error = null;
 
+  if (skipWipSave) {
+    emit({
+      type: 'step',
+      stepId: 'concept-refine',
+      status: 'done',
+      label: `Refined "${nextConcept.title}"`,
+    });
+    return {
+      wip,
+      summary: cleanSummary,
+      pruneObsolete: (committed: Wip) => {
+        pruneObsoleteKeys(
+          obsoleteKeys,
+          collectProtectedWipKeys(committed, userAssets, committed.concepts?.options ?? wip.concepts!.options)
+        );
+      },
+    };
+  }
+
   const saved = await mutateWip(wip.songId, async (existing) => {
     const latest = existing ?? wip;
     if (!latest.concepts) {
@@ -1132,6 +1169,7 @@ export async function refineConcept(opts: {
         messages: mergeMessagesById(latest.concepts.messages, newMessages),
       };
     }
+    if (wip.style) latest.style = wip.style;
     latest.error = null;
     latest.stage = deriveStage(latest);
     return saveWip(latest);
