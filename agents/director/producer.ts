@@ -611,7 +611,7 @@ export async function planEdl(opts: Options): Promise<{
     label: `Reviewing ${renderedCount} rendered clip${renderedCount === 1 ? '' : 's'}`,
   });
 
-  const samples = await sampleClipFrames(shots, signal);
+  const samples = await sampleClipFrames(shots, signal, wip.songId);
   const clipDurations = new Map<string, number>();
   for (const sm of samples) {
     clipDurations.set(sm.shotId, sm.durationSec);
