@@ -1220,7 +1220,12 @@ export function approveConcept(
   };
   applySectionArcs(plan.sections, chosen.sectionArcs);
 
+  const chosenStyle =
+    chosen.style && isValidVideoStyle(chosen.style) ? chosen.style : DEFAULT_VIDEO_STYLE;
+
   wip.plan = plan;
+  wip.style = chosenStyle;
+  wip.styles = normalizeVideoStyles(null, chosenStyle);
   wip.concepts.selectedId = chosen.id;
   wip.concepts.approvedId = chosen.id;
   wip.concepts.options = [chosen];
