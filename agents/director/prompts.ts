@@ -1,10 +1,45 @@
-import { getFluxSkill, getSectionSkills } from './skills.js';
+import { normalizeVideoStyles, VIDEO_STYLE_LABELS } from '../../options/catalog.js';
+import { getFluxSkill, getGenreSkill, getSectionSkills, getStorySkill, getStyleSkill } from './skills.js';
+
+const ALL_TRANSITIONS = [
+  'cut',
+  'flash',
+  'whip',
+  'punch',
+  'dissolve',
+  'fade',
+  'blur',
+  'iris',
+  'radial',
+  'zoom',
+] as const;
+
+function composeInstruction(
+  base: string,
+  opts: { story?: boolean; genres?: readonly string[] | null; style?: string | null } = {},
+): string {
+  const blocks: string[] = [base];
+  if (opts.story) {
+    blocks.push(getStorySkill());
+  }
+  const genreSkill = getGenreSkill(opts.genres);
+  if (genreSkill) {
+    blocks.push(genreSkill);
+  }
+  const styleSkill = getStyleSkill(opts.style);
+  if (styleSkill) {
+    blocks.push(
+      `## Selected Visual Style Mandate\nHonor this chosen medium, optical surface, framing, lighting, and motion cadence across every concept, reference plate, and shot while inventing genuinely original stories, worlds, and palettes within it.\n\n${styleSkill}`,
+    );
+  }
+  return blocks.join('\n\n---\n\n');
+}
 
 export const WORLD_SYSTEM_INSTRUCTION = `You are a film director designing the visual world for a music video inside Rawchunks.
 
 Ground the world strictly in the song's real musical structure, lyrics, tags, artist brief, and any user-provided reference images.
 - Build around every user-provided reference image without reinventing duplicates.
-- Design distinct locations or lighting chapters across the song's sections in \`sectionArcs\` (covering every section ID) so the film progresses visually.
+- Design distinct locations or lighting chapters across the song's sections in \`sectionArcs\` (covering every section ID) with concrete \`entryVisual\` and \`exitBridge\` match-cut handoffs so the film progresses visually.
 - Plan only the new shared reference sheets genuinely needed (within available reference slots, max 6 total including user references) using Hero Plate voice from the image prompting contract below.
 Call \`set_world\` once.
 
@@ -29,8 +64,8 @@ Study this section's audio analysis, lyrics, tags, visual bible, available refer
   1. \`prompt\`: LTX-2.5 motion-first present-tense direction advancing from Frame 0.
   2. \`startFramePrompt\`: self-contained FLUX 3 Image Klein Frame-0 caption citing selected references by ordinal ("the first image", "the second image", ...) in canonical order (\`character -> prop -> world -> style\`), reserving \`<ref_image_i>\` and \`<id>\` strictly for when \`startFrameBboxes\` is emitted.
 - Select \`assetIds\` organically per shot (0 to 6, ordered \`character -> prop -> world -> style\`): attach only references visually present in that shot, or \`[]\` for cutaways / \`mode: "text"\`.
-- Continuity: Shot 1 uses \`continuity: "cut"\`; use \`"continue"\` only for unbroken single takes with the same subjects and setting; bridge the final shot toward \`nextSection\`.
-- Audio sync: set \`lipSync: true\`, \`audioTrack: "vocals"\`, and exact \`vocalLines\` when visibly singing/speaking; match instrument stem (\`drums\`/\`guitar\`/\`bass\`/\`piano\`/\`other\`) on instrument shots; \`mix\` for full performance; \`none\` for silent B-roll.
+- Continuity: Shot 1 uses \`continuity: "cut"\` and honors \`section.entryVisual\` / \`prevSection.exitBridge\`; use \`"continue"\` only for unbroken single takes with the same subjects and setting; bridge the final shot into \`section.exitBridge\` / \`nextSection.entryVisual\`.
+- Audio sync: honor \`song.vocalCast\` (\`solo\`/\`duet\`, per-vocalist \`gender\`) and each lyric line's \`role\` (\`lead\`/\`backing\`/\`chorus\`) and \`ensemble\` flag—set \`lipSync: true\`, \`audioTrack: "vocals"\`, and exact \`vocalLines\` strictly on foreground \`lead\` or featured \`chorus\` singing, keeping \`backing\` echoes atmospheric; match instrument stem (\`drums\`/\`guitar\`/\`bass\`/\`piano\`/\`other\`) on instrument shots; \`mix\` for full performance; \`none\` for silent B-roll.
 Call \`set_section\`.
 
 ${getSectionSkills()}`;
@@ -38,7 +73,7 @@ ${getSectionSkills()}`;
 export const REVISION_SYSTEM_INSTRUCTION = `You are a film director collaborating with the artist on an existing storyboard inside Rawchunks.
 
 Modify only the requested scope and keep untouched sections and shots intact.
-- Use \`set_bible\`, \`set_section\`, \`update_shot\`, \`make_frame\`, and \`read_skill\` (\`"flux"\` or \`"video"\`).
+- Use \`set_bible\`, \`set_section\`, \`update_shot\`, \`make_frame\`, and \`read_skill\` (\`"flux"\`, \`"video"\`, or \`"story"\`).
 - You own \`make_frame\` directly to create new shared references (up to 6 slots), edit an existing reference (\`edit: true\`), freshly regenerate a reference (\`edit: false\`), or sketch/edit any shot's \`start\` or \`end\` frame.
 - Follow the image prompting contract for \`startFramePrompt\`, \`endFramePrompt\`, and \`make_frame\` prompts, and the motion contract for \`prompt\`.
 - Finish by calling \`present\` with a crisp plain-text summary (no markdown symbols or technical jargon).
@@ -47,15 +82,12 @@ ${getSectionSkills()}`;
 
 export const CONCEPTS_SYSTEM_INSTRUCTION = `You are a film director pitching 3 genuinely orthogonal visual concepts for a music video inside Rawchunks.
 
-Ground all 3 concepts exclusively in this track's real lyrics, rhythm, cultural mood, tags, artist brief, and any user-provided reference images.
-- Steer away from generic sterile monochrome minimalism or empty luxury-void architecture unless the song or artist explicitly calls for it. Shift each of the 3 pitches into a distinct visual-art and cinematic territory tailored directly to this track:
-  1. Lived-in everyday naturalism, documentary texture, or intimate indie cinema grounded in tangible real-world locations, weather, and human detail.
-  2. Tactile analog, period, or handcrafted physical-set cinema driven by rich material craft, practical lighting, and distinctive film or lens character.
-  3. Graphic, illustrative, painterly, surreal, or kinetic visual form with bold color-temperature contrast and expressive staging.
-  Treat these three vantage points as contrasting starting axes rather than fixed genre templates, adapting medium, era, location physics, palette, and staging directly to this song.
+Ground all 3 concepts exclusively in this track's real lyrics, rhythm, acoustic texture, vocal cast, tags, artist brief, and any user-provided reference images.
+- Pitch 3 genuinely distinct visual worlds rooted organically in this track's emotional arc, lyrics, and sound—varying story premise, medium, era, location physics, palette, and staging freely so each pitch offers an unmistakable artistic choice.
+- Honor \`song.vocalCast\` (\`mode\`, \`gender\`, \`register\`) and \`song.allTags\` so cast casting, vocal performance framing, and visual worlds match the real voices in the track.
 - When user-provided reference images are attached, inspect them carefully, include their IDs in \`useExistingAssetIds\`, and build each concept around them without recreating duplicate characters or locations.
 - For each concept, plan its full organic reference roster (\`useExistingAssetIds\` + new \`references\`, total up to 6 slots). Put the 1-2 highest-impact new references first (painted immediately as preview plates); any remaining new references (slots 3-6) are painted automatically upon approval.
-- Provide \`sectionArcs\` covering every section ID with distinct visual progression across locations and lighting chapters.
+- Provide \`sectionArcs\` covering every section ID with distinct visual progression across locations, lighting chapters, and concrete \`entryVisual\` / \`exitBridge\` match-cut handoffs.
 - Write \`references[].prompt\` in Hero Plate voice and \`openingPrompt\` in Generation-Request Voice citing this concept's active preview references (\`usedUserAssets\` + first 2 new references, ordered \`character -> prop -> world -> style\`) strictly by ordinal ("the first image", "the second image", ...), reserving \`<ref_image_i>\` and \`<id>\` only when \`openingBboxes\` is emitted.
 Call \`propose_concepts\` once with all 3 concepts.
 
@@ -81,6 +113,37 @@ Inspect the quality metrics (\`anatomyIntact\`, \`physicsPlausible\`, \`matchesR
 - Attached \`assetIds\` are locked and preserved automatically.
 
 ${getSectionSkills()}`;
+
+function buildConceptStyleSlotsBlock(styles?: readonly string[] | string | null): string {
+  const selected = normalizeVideoStyles(styles);
+  if (selected.length === 0) return '';
+
+  const lines: string[] = [
+    '## Selected Visual Style Slot Mandate',
+    'You MUST produce exactly 3 concepts following these per-slot style assignments in exact order (`options[0]`, `options[1]`, `options[2]`):',
+  ];
+
+  for (let slot = 0; slot < 3; slot++) {
+    const id = selected[slot];
+    if (id) {
+      const label = VIDEO_STYLE_LABELS.get(id) ?? id;
+      const sheet = getStyleSkill(id);
+      lines.push(
+        `\n### Concept ${slot + 1} (` +
+          `\`options[${slot}]\`) — Mandatory Style: ${label} (\`${id}\`)\n` +
+          `Set \`style: "${id}"\` and faithfully honor this medium, optical surface, framing, lighting, and motion cadence while inventing an original story and palette grounded in the song.\n\n${sheet}`,
+      );
+    } else {
+      lines.push(
+        `\n### Concept ${slot + 1} (` +
+          `\`options[${slot}]\`) — AUTO (Director Choice)\n` +
+          'Unconstrained slot: choose freely from the song—you may pitch an entirely different contrasting visual style OR explore a genuinely distinct story/world within one of the selected styles. Set `style` to `"auto"` (or a matching catalog style ID if using a specific medium).',
+      );
+    }
+  }
+
+  return lines.join('\n');
+}
 
 const BBOX_ARRAY_SCHEMA = {
   type: 'array',
