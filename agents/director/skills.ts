@@ -276,6 +276,21 @@ export function getProducerSkill(): string {
   return loadSkill('edit');
 }
 
+export function resolveGenreSkill(genres?: readonly string[] | null): GenreSkill | null {
+  if (!Array.isArray(genres) || genres.length === 0) return null;
+  for (const raw of genres) {
+    if (typeof raw !== 'string') continue;
+    const hit = GENRE_TAG_MAP.get(raw.trim().toLowerCase());
+    if (hit) return hit;
+  }
+  return null;
+}
+
+export function getGenreSkill(genres?: readonly string[] | null): string {
+  const id = resolveGenreSkill(genres);
+  return id ? readSkillFile(join('genres', `${id}.md`)) : '';
+}
+
 export function getSectionSkills(): string {
   return [loadSkill('flux'), loadSkill('video')].join('\n\n---\n\n');
 }
