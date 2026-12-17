@@ -84,6 +84,56 @@ export async function runPool<T>(
   );
 }
 
+const MAX_LOCAL_MEDIA_CONCURRENCY = 2;
+const HEAVY_MEDIA_SUBCOMMANDS = new Set([
+  'probe-clip',
+  'normalize-segment',
+  'join',
+  'carry',
+  'still-to-mp4',
+  'black-mp4',
+]);
+
+let localMediaActive = 0;
+const localMediaQueue: Array<() => void> = [];
+
+async function withLocalMediaSlot<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  if (signal?.aborted) throw new CancelledError();
+  if (localMediaActive >= MAX_LOCAL_MEDIA_CONCURRENCY) {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const idx = localMediaQueue.indexOf(wake);
+        if (idx >= 0) localMediaQueue.splice(idx, 1);
+        reject(new CancelledError());
+      };
+      localMediaQueue.push(wake);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  if (signal?.aborted) {
+    const next = localMediaQueue.shift();
+    if (next) next();
+    throw new CancelledError();
+  }
+  localMediaActive += 1;
+  try {
+    return await fn();
+  } finally {
+    localMediaActive = Math.max(0, localMediaActive - 1);
+    const next = localMediaQueue.shift();
+    if (next) next();
+  }
+}
+
 export async function runProcess(
   command: string,
   args: string[],
