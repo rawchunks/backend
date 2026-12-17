@@ -188,6 +188,118 @@ export function extractCompletedOptions(rawJson: string): any[] {
   return out;
 }
 
+interface Draft {
+  concept: Concept;
+  usedUserAssets: Asset[];
+  previewRefs: Array<{
+    id: string;
+    conceptIdx: number;
+    refIdx: number;
+    label: string;
+    role: Asset['role'];
+    prompt: string;
+  }>;
+  signature: string;
+}
+
+function buildConceptDraft(
+  cand: any,
+  idx: number,
+  userAssets: Asset[],
+  userAssetById: Map<string, Asset>,
+  forcedStyle?: string
+): Draft {
+  const rawUseIds: string[] = Array.isArray(cand?.useExistingAssetIds)
+    ? [
+        ...new Set<string>(
+          cand.useExistingAssetIds
+            .map((id: unknown) => String(id).trim())
+            .filter((id: string) => userAssetById.has(id))
+        ),
+      ]
+    : userAssets.map((a) => a.id);
+  const usedUserAssets = rawUseIds.map((id) => userAssetById.get(id)!).filter(Boolean);
+
+  const remainingTotal = Math.max(0, MAX_ASSETS - usedUserAssets.length);
+  const allNewRefs: Spec[] = (Array.isArray(cand?.references) ? cand.references : [])
+    .filter((r: any) => typeof r?.label === 'string' && r.label.trim() && typeof r?.prompt === 'string' && r.prompt.trim())
+    .slice(0, remainingTotal)
+    .map((r: any) => ({
+      label: String(r.label).trim(),
+      role: normalizeRole(r.role),
+      prompt: String(r.prompt).trim(),
+    }));
+
+  const previewLimit = Math.min(2, remainingTotal);
+  const previewRefs = allNewRefs.slice(0, previewLimit).map((ref, refIdx) => ({
+    id: `cref-${idx}-${refIdx}`,
+    conceptIdx: idx,
+    refIdx,
+    label: ref.label,
+    role: ref.role,
+    prompt: ref.prompt,
+  }));
+  const plannedRefs = allNewRefs.slice(previewLimit);
+
+  const openingPrompt = typeof cand?.openingPrompt === 'string' ? cand.openingPrompt.trim() : '';
+  const openingBboxes =
+    Array.isArray(cand?.openingBboxes) && cand.openingBboxes.length > 0
+      ? (cand.openingBboxes as BBox[])
+      : undefined;
+
+  const rawCandStyle = typeof cand?.style === 'string' ? cand.style.trim() : '';
+  const resolvedStyle = forcedStyle
+    ? forcedStyle
+    : isValidVideoStyle(rawCandStyle)
+      ? rawCandStyle
+      : DEFAULT_VIDEO_STYLE;
+
+  const concept: Concept = {
+    id: `concept-${idx + 1}-${randomUUID().slice(0, 6)}`,
+    title: typeof cand?.title === 'string' ? cand.title.trim() : `Concept ${idx + 1}`,
+    tagline: typeof cand?.tagline === 'string' ? cand.tagline.trim() : '',
+    style: resolvedStyle,
+    bible: {
+      concept: typeof cand?.concept === 'string' ? cand.concept.trim() : '',
+      look: typeof cand?.look === 'string' ? cand.look.trim() : '',
+      palette: typeof cand?.palette === 'string' ? cand.palette.trim() : '',
+      lens: typeof cand?.lens === 'string' ? cand.lens.trim() : '',
+      lighting: typeof cand?.lighting === 'string' ? cand.lighting.trim() : '',
+      motif: typeof cand?.motif === 'string' ? cand.motif.trim() : '',
+    },
+    sectionArcs: (Array.isArray(cand?.sectionArcs) ? cand.sectionArcs : [])
+      .filter((a: any) => a?.sectionId && a?.arc)
+      .map((a: any) => ({
+        sectionId: String(a.sectionId),
+        arc: String(a.arc).trim(),
+        location: typeof a.location === 'string' && a.location.trim() ? a.location.trim() : undefined,
+        ...(typeof a.entryVisual === 'string' && a.entryVisual.trim()
+          ? { entryVisual: a.entryVisual.trim() }
+          : {}),
+        ...(typeof a.exitBridge === 'string' && a.exitBridge.trim()
+          ? { exitBridge: a.exitBridge.trim() }
+          : {}),
+      })),
+    assets: [...usedUserAssets],
+    ...(plannedRefs.length > 0 ? { plannedRefs } : {}),
+    ...(rawUseIds.length > 0 ? { useExistingAssetIds: rawUseIds } : {}),
+    openingPrompt,
+    ...(openingBboxes ? { openingBboxes } : {}),
+    openingFrame: null,
+  };
+
+  const signature = sha16(
+    JSON.stringify({
+      used: rawUseIds,
+      refs: previewRefs.map((r) => [r.label, r.role, r.prompt]),
+      openingPrompt,
+      openingBboxes: openingBboxes ?? null,
+    })
+  );
+
+  return { concept, usedUserAssets, previewRefs, signature };
+}
+
 function pruneObsoleteKeys(candidateKeys: string[], protectedKeys: ReadonlySet<string>): void {
   for (const key of candidateKeys) {
     if (key && !protectedKeys.has(key)) {
