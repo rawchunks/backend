@@ -19,6 +19,7 @@ const PROBE_FPS = 12;
 const FROZEN_STRIDE_MEAN_THRESHOLD = 0.0012;
 const FROZEN_STRIDE_PAIR_EPSILON = 0.001;
 const FROZEN_STRIDE_RATIO_THRESHOLD = 0.94;
+const BLANK_LUMA_STDDEV_THRESHOLD = 0.025;
 const VOCAL_ENV_SR = 16000;
 const VOCAL_ENV_HOP_MS = 10;
 const VOCAL_ENV_HOP_SAMPLES = Math.round((VOCAL_ENV_SR * VOCAL_ENV_HOP_MS) / 1000);
@@ -476,9 +477,38 @@ export function computeMeanLumaFromGray(rawGray: Buffer): number {
   return round3(sum / (PROBE_FRAME_BYTES * 255));
 }
 
+/**
+ * Pure max spatial luma standard deviation (0..0.5) sampled across 20%, 50%, and 80% frames.
+ * Deterministically catches collapsed uniform blank white/black clips (< 0.025) at $0 cost
+ * while cleanly passing high-contrast minimalist art styles (stickmen >= 0.15).
+ */
+export function computeLumaStdDevFromGray(rawGray: Buffer): number {
+  const totalFrames = Math.floor(rawGray.length / PROBE_FRAME_BYTES);
+  if (totalFrames <= 0) return 0.5;
+  let maxStd = 0;
+  for (const frac of [0.2, 0.5, 0.8]) {
+    const idx = Math.min(totalFrames - 1, Math.max(0, Math.floor(totalFrames * frac)));
+    const start = idx * PROBE_FRAME_BYTES;
+    let sum = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      sum += rawGray[start + p];
+    }
+    const mean = sum / (PROBE_FRAME_BYTES * 255);
+    let varSum = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      const diff = rawGray[start + p] / 255 - mean;
+      varSum += diff * diff;
+    }
+    const std = Math.sqrt(varSum / PROBE_FRAME_BYTES);
+    if (std > maxStd) maxStd = std;
+  }
+  return round3(maxStd);
+}
+
 interface Probe {
   motion: Audit;
   meanLuma: number;
+  lumaStdDev: number;
   startThumbB64?: string;
   midThumbB64?: string;
   criticMp4?: Buffer;
@@ -570,6 +600,7 @@ async function probeClipSinglePass(
 
   const motion = evaluateMotionFrames(rawGray, dur, PROBE_FPS);
   const meanLuma = computeMeanLumaFromGray(rawGray);
+  const lumaStdDev = computeLumaStdDevFromGray(rawGray);
   const inspectionStills = stillBufs
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .map((x) => ({ label: x.label, jpeg: Buffer.from(x.jpeg) }));
@@ -577,6 +608,7 @@ async function probeClipSinglePass(
   return {
     motion,
     meanLuma,
+    lumaStdDev,
     startThumbB64: startThumbBuf && startThumbBuf.length > 256 ? startThumbBuf.toString('base64') : undefined,
     midThumbB64: midThumbBuf && midThumbBuf.length > 256 ? midThumbBuf.toString('base64') : undefined,
     criticMp4: lowBuf && lowBuf.length > 1024 ? lowBuf : undefined,
