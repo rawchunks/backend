@@ -128,6 +128,12 @@ export function serializeSingleSectionContext(
     text: l.text,
     startSec: l.startSec,
     endSec: l.endSec,
+    ...(l.vocalistId ? { vocalistId: l.vocalistId } : {}),
+    ...(l.gender ? { gender: l.gender } : {}),
+    ...(l.role ? { role: l.role } : {}),
+    ...(l.ensemble ? { ensemble: true } : {}),
+    ...(typeof l.f0MedianHz === 'number' ? { f0MedianHz: l.f0MedianHz } : {}),
+    ...(typeof l.polyphonyPct === 'number' ? { polyphonyPct: l.polyphonyPct } : {}),
     words: (l.words ?? []).map((w) => ({
       text: w.text,
       startMs: Math.round(w.start * 1000),
@@ -152,6 +158,7 @@ export function serializeSingleSectionContext(
       genres: score.genres,
       mood: score.mood,
       vocal: score.vocal,
+      ...(score.vocalCast ? { vocalCast: score.vocalCast } : {}),
       availableStems,
     },
     bible: {
@@ -173,10 +180,24 @@ export function serializeSingleSectionContext(
     })),
     continuity: {
       prevSection: prevSec
-        ? { id: prevSec.id, label: prevSec.label, endSec: prevSec.endSec, location: prevSec.location || '', arc: prevSec.notes }
+        ? {
+            id: prevSec.id,
+            label: prevSec.label,
+            endSec: prevSec.endSec,
+            location: prevSec.location || '',
+            arc: prevSec.notes,
+            ...(prevSec.exitBridge ? { exitBridge: prevSec.exitBridge } : {}),
+          }
         : null,
       nextSection: nextSec
-        ? { id: nextSec.id, label: nextSec.label, startSec: nextSec.startSec, location: nextSec.location || '', arc: nextSec.notes }
+        ? {
+            id: nextSec.id,
+            label: nextSec.label,
+            startSec: nextSec.startSec,
+            location: nextSec.location || '',
+            arc: nextSec.notes,
+            ...(nextSec.entryVisual ? { entryVisual: nextSec.entryVisual } : {}),
+          }
         : null,
     },
     physicalLimits: {
@@ -197,6 +218,8 @@ export function serializeSingleSectionContext(
       tags: section.tags,
       location: section.location || '',
       arc: section.notes,
+      ...(section.entryVisual ? { entryVisual: section.entryVisual } : {}),
+      ...(section.exitBridge ? { exitBridge: section.exitBridge } : {}),
       cues: (scoreSec?.cues ?? []).map((c) => ({ tag: c.tag, t: c.t, bar: c.bar })),
       bars: barsInSec,
       beats: beatsInSec,
