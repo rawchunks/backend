@@ -4,17 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache } from '../../databases/cache.js';
 import { getSongById, updateSong } from '../../databases/songs.js';
-import { transcodeAudioToMp3 } from '../../editing/codec.js';
 import { deleteFromR2, parseR2Url } from '../../storage/bucket.js';
 import { readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
 import { CancelledError } from './jobs.js';
 import {
+  clamp,
   computeTrimInSec,
   defaultTransitionFrames,
   downloadClipToDisk,
   probeVideoStream,
   round3,
-  runMedia,
+  runFfmpeg,
   runPool,
 } from './media.js';
 import {
@@ -31,42 +31,54 @@ import {
   type Wip,
 } from './types.js';
 
-const NORMALIZE_CONCURRENCY = 4;
+const NORMALIZE_CONCURRENCY = 2;
+const XFADE_CONCURRENCY = 2;
 const XFADE_CHUNK_SIZE = 8;
+const VIDEO_TIMESCALE = 24_000;
 
 const RES_MAX_VIDEO_KBPS: Record<Resolution, number> = {
-  '544p': 2600,
-  '720p': 4800,
-  '1080p': 7800,
-  '4k': 14000,
+  '544p': 1600,
+  '720p': 2800,
+  '1080p': 5200,
+  '4k': 11000,
+};
+
+const RES_CRF: Record<Resolution, number> = {
+  '544p': 24,
+  '720p': 23,
+  '1080p': 22,
+  '4k': 21,
 };
 
 export interface VideoProfile {
   width: number;
   height: number;
   fps: number;
+  crf: number;
   targetBitrateKbps: number;
   maxBitrateKbps: number;
   gopFrames: number;
 }
 
 /**
- * Canonical H.264 stream profile shared by every normalized clip and every xfade run.
- * Dynamic bitrate budget guarantees the assembled master ALWAYS stays cleanly <= 220 MB.
+ * Canonical streaming-grade H.264 profile shared by every normalized clip and every xfade run.
+ * Keeps 3-minute 720p masters lean (~35-55 MiB, cleanly under the 64 MiB media cache cap)
+ * with 1.0s GOP keyframes (`-g 24`) for instant Chrome/Safari HTTP Range seeking.
  */
 export function buildVideoProfile(resolution: Resolution, totalDurationSec: number): VideoProfile {
   const safeDur = Math.max(20, totalDurationSec);
-  const budgetKbps = Math.max(1200, Math.floor((220 * 8 * 1024) / safeDur) - 224);
-  const maxBitrateKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 4800, budgetKbps);
-  const targetBitrateKbps = Math.max(900, Math.round(maxBitrateKbps * 0.85));
+  const budgetKbps = Math.max(1000, Math.floor((180 * 8 * 1024) / safeDur) - 272);
+  const maxBitrateKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 2800, budgetKbps);
+  const targetBitrateKbps = Math.max(800, Math.round(maxBitrateKbps * 0.85));
   const { width, height } = dimensionsForResolution(resolution);
   return {
     width,
     height,
     fps: FPS,
+    crf: RES_CRF[resolution] ?? 23,
     targetBitrateKbps,
     maxBitrateKbps,
-    gopFrames: FPS * 2,
+    gopFrames: FPS,
   };
 }
 
