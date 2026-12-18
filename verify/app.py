@@ -27,9 +27,11 @@ import miniaudio
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.io import wavfile
 from scipy.ndimage import median_filter
 from scipy.signal import resample_poly, stft
+from scipy.spatial.distance import pdist, squareform
 
 log = logging.getLogger("verify")
 
@@ -38,10 +40,14 @@ ENCODER_DEFAULT = "redimnet2-clean"
 ENCODER_VARIANT_DEFAULT = "clean"
 CLEAN_ENCODER_FILENAME = "redimnet2_clean.onnx"
 CLEAN_NAP_FILENAME = "tidyvoice_nap_192.npy"
+GENDER_CENTROIDS_FILENAME = "gender.json"
 EMBED_DIM = 192
 MAX_AUDIO_BYTES = 250 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 MAX_CONCURRENT_INFERENCE = 2
+MAX_VOCAL_LINES = 160
+VOCAL_LINE_MIN_SAMPLES = SR_TARGET // 2
+VOCAL_LINE_MAX_SAMPLES = SR_TARGET * 6
 _ZERO_BLOCK = b"\x00" * (1024 * 1024)
 
 VAD_WINDOW_SAMPLES = 512
@@ -93,6 +99,7 @@ class ModelRegistry:
     commercial_clean: bool = True
     dim: int = EMBED_DIM
     nap_matrix: np.ndarray | None = None
+    gender_centroids: tuple[np.ndarray, np.ndarray] | None = None
 
     def status(self) -> dict[str, bool]:
         return {
@@ -196,6 +203,25 @@ def apply_nap_projection(vectors: np.ndarray, nap_matrix: np.ndarray | None) -> 
     else:
         projected = arr @ proj_mat.T
     return l2_normalize(projected)
+
+
+def load_gender_centroids(path: Path | str | None = None) -> tuple[np.ndarray, np.ndarray] | None:
+    """Load verified 2-vector (male, female) 192-d unit reference centroids for redimnet2-clean + NAP."""
+    p = Path(str(path)) if path is not None else (Path(__file__).resolve().parent / GENDER_CENTROIDS_FILENAME)
+    if not p.is_file():
+        return None
+    parsed = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("gender.json must be a JSON object")
+    male = np.asarray(parsed.get("male"), dtype=np.float32).reshape(-1)
+    female = np.asarray(parsed.get("female"), dtype=np.float32).reshape(-1)
+    if male.shape != (EMBED_DIM,) or female.shape != (EMBED_DIM,):
+        raise ValueError(f"gender.json vectors must have shape ({EMBED_DIM},), got {male.shape} and {female.shape}")
+    if not np.all(np.isfinite(male)) or not np.all(np.isfinite(female)):
+        raise ValueError("gender.json vectors must be finite")
+    if float(np.linalg.norm(male)) <= 1e-6 or float(np.linalg.norm(female)) <= 1e-6:
+        raise ValueError("gender.json vectors must have non-zero norm")
+    return l2_normalize(male), l2_normalize(female)
 
 
 def peak_normalize(audio: np.ndarray, target_peak: float = 0.95) -> np.ndarray:
