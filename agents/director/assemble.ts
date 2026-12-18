@@ -180,15 +180,94 @@ function computeAccentHitsSec(opts: {
   return spaced.slice(0, 6);
 }
 
+function clampTriplet(raw?: [number, number, number]): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3) return undefined;
+  const r = round3(clamp(Number(raw[0]) || 0, -0.12, 0.12));
+  const g = round3(clamp(Number(raw[1]) || 0, -0.12, 0.12));
+  const b = round3(clamp(Number(raw[2]) || 0, -0.12, 0.12));
+  if (Math.abs(r) < 0.005 && Math.abs(g) < 0.005 && Math.abs(b) < 0.005) return undefined;
+  return [r, g, b];
+}
+
 function clampGrade(grade?: Grade): Grade | undefined {
   if (!grade) return undefined;
-  const brightness = Math.max(-0.12, Math.min(0.12, grade.brightness));
-  const contrast = Math.max(0.88, Math.min(1.15, grade.contrast));
-  const saturation = Math.max(0.85, Math.min(1.2, grade.saturation));
-  if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
+  const brightness = round3(clamp(grade.brightness, -0.12, 0.12));
+  const contrast = round3(clamp(grade.contrast, 0.88, 1.15));
+  const saturation = round3(clamp(grade.saturation, 0.85, 1.2));
+  const shadows = clampTriplet(grade.shadows);
+  const midtones = clampTriplet(grade.midtones);
+  const highlights = clampTriplet(grade.highlights);
+  const vignette = grade.vignette === true ? true : undefined;
+  const grain =
+    typeof grade.grain === 'number' && Number.isFinite(grade.grain) && grade.grain >= 1
+      ? Math.round(clamp(grade.grain, 0, 12))
+      : undefined;
+
+  if (
+    Math.abs(brightness) < 0.005 &&
+    Math.abs(contrast - 1) < 0.01 &&
+    Math.abs(saturation - 1) < 0.01 &&
+    !shadows &&
+    !midtones &&
+    !highlights &&
+    !vignette &&
+    !grain
+  ) {
     return undefined;
   }
-  return { brightness: round3(brightness), contrast: round3(contrast), saturation: round3(saturation) };
+  return {
+    brightness,
+    contrast,
+    saturation,
+    ...(shadows ? { shadows } : {}),
+    ...(midtones ? { midtones } : {}),
+    ...(highlights ? { highlights } : {}),
+    ...(vignette ? { vignette } : {}),
+    ...(grain ? { grain } : {}),
+  };
+}
+
+function x264VideoArgs(profile: VideoProfile): string[] {
+  return [
+    '-r',
+    String(profile.fps),
+    '-threads',
+    '2',
+    '-c:v',
+    'libx264',
+    '-profile:v',
+    'high',
+    '-pix_fmt',
+    'yuv420p',
+    '-preset',
+    'superfast',
+    '-crf',
+    String(profile.crf),
+    '-maxrate',
+    `${profile.maxBitrateKbps}k`,
+    '-bufsize',
+    `${profile.maxBitrateKbps * 2}k`,
+    '-g',
+    String(profile.gopFrames),
+    '-keyint_min',
+    String(profile.gopFrames),
+    '-sc_threshold',
+    '0',
+    '-bf',
+    '2',
+    '-flags',
+    '+cgop',
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-video_track_timescale',
+    String(VIDEO_TIMESCALE),
+    '-movflags',
+    '+faststart',
+  ];
 }
 
 /**
