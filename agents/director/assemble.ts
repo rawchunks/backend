@@ -481,6 +481,28 @@ async function blackMp4Ffmpeg(opts: {
 }
 
 /**
+ * Download master song audio natively for direct FFmpeg decode + 256 kbps 48 kHz LGPL AAC mux.
+ */
+async function downloadMasterAudio(
+  songAudioUrl: string,
+  dir: string,
+  signal?: AbortSignal
+): Promise<string | null> {
+  if (!songAudioUrl) return null;
+  if (signal?.aborted) throw new CancelledError();
+  try {
+    const { buffer } = await readAudio(songAudioUrl);
+    if (!buffer.length) return null;
+    if (signal?.aborted) throw new CancelledError();
+    const audioPath = join(dir, 'master.audio');
+    await writeFile(audioPath, buffer);
+    return audioPath;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
  * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
  */
@@ -504,10 +526,170 @@ async function downloadMasterAudioMp3(
   }
 }
 
-interface Segment {
+export interface Segment {
   path: string;
   frames: number;
   inTx: Xfade | null;
+}
+
+function escapeConcatPath(filePath: string): string {
+  return filePath.replaceAll("'", "'\\''");
+}
+
+/**
+ * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic via standalone `ffmpeg` CLI:
+ * - Pure hard-cut runs (`all inTx === null`): lossless `-f concat -safe 0 -c:v copy` (+ native 256k AAC mux);
+ * - Crossfade runs: multi-stage directional horizontal blur (`avgblur`) for authentic `whip` pans + `xfade`.
+ */
+export async function joinSegmentsFfmpeg(opts: {
+  segments: Segment[];
+  outPath: string;
+  dir: string;
+  profile: VideoProfile;
+  audioPath?: string | null;
+  signal?: AbortSignal;
+}): Promise<Segment> {
+  const { segments, outPath, dir, profile, audioPath, signal } = opts;
+  if (segments.length === 0) {
+    throw new Error('Cannot join empty segment list');
+  }
+
+  const hasXfade = segments.some((seg, i) => i > 0 && seg.inTx !== null && seg.inTx.frames >= 2);
+  let totalFrames = segments[0].frames;
+  for (let i = 1; i < segments.length; i++) {
+    const overlap = segments[i].inTx ? segments[i].inTx!.frames : 0;
+    totalFrames += segments[i].frames - overlap;
+  }
+  const totalSec = (totalFrames / profile.fps).toFixed(6);
+
+  if (!hasXfade) {
+    const args: string[] = ['-y'];
+    if (segments.length === 1) {
+      args.push('-i', segments[0].path);
+    } else {
+      const listPath = join(dir, `concat_${randomUUID().slice(0, 8)}.txt`);
+      const body = segments.map((s) => `file '${escapeConcatPath(s.path)}'`).join('\n') + '\n';
+      await writeFile(listPath, body, 'utf8');
+      args.push('-f', 'concat', '-safe', '0', '-i', listPath);
+    }
+
+    if (audioPath) {
+      args.push(
+        '-i',
+        audioPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '256k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-af',
+        `apad,atrim=0:${totalSec}`,
+        '-movflags',
+        '+faststart',
+        outPath,
+      );
+    } else {
+      args.push('-map', '0:v:0', '-c:v', 'copy', '-movflags', '+faststart', outPath);
+    }
+
+    await runFfmpeg(args, 240_000, signal);
+    return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
+  }
+
+  const args: string[] = ['-y'];
+  for (const seg of segments) {
+    args.push('-i', seg.path);
+  }
+  if (audioPath) {
+    args.push('-i', audioPath);
+  }
+
+  const graphParts: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const segDur = seg.frames / profile.fps;
+    const pre: string[] = [`setpts=N/(${profile.fps}*TB)`, `fps=${profile.fps}`, `settb=1/${VIDEO_TIMESCALE}`];
+
+    // Directional horizontal deceleration blur on incoming whip head
+    if (i > 0 && seg.inTx?.isWhip) {
+      const d = seg.inTx.frames / profile.fps;
+      const mid = (d / 2).toFixed(4);
+      pre.push(`avgblur=sizeX=28:sizeY=1:enable='between(t,0,${mid})'`);
+      pre.push(`avgblur=sizeX=12:sizeY=1:enable='between(t,${mid},${d.toFixed(4)})'`);
+    }
+
+    // Directional horizontal acceleration blur on outgoing whip tail
+    const nextTx = i + 1 < segments.length ? segments[i + 1].inTx : null;
+    if (nextTx?.isWhip) {
+      const d = nextTx.frames / profile.fps;
+      const tailStart = Math.max(0, segDur - d);
+      const tailMid = tailStart + d / 2;
+      pre.push(`avgblur=sizeX=12:sizeY=1:enable='between(t,${tailStart.toFixed(4)},${tailMid.toFixed(4)})'`);
+      pre.push(`avgblur=sizeX=28:sizeY=1:enable='between(t,${tailMid.toFixed(4)},${(segDur + 0.05).toFixed(4)})'`);
+    }
+
+    graphParts.push(`[${i}:v]${pre.join(',')}[v${i}]`);
+  }
+
+  let prevLabel = 'v0';
+  let cumFrames = segments[0].frames;
+  for (let i = 1; i < segments.length; i++) {
+    const tx = segments[i].inTx;
+    const isLast = i === segments.length - 1;
+    const outLabel = isLast ? 'vout_raw' : `x${i}`;
+    const cfrLock = isLast ? '' : `,fps=${profile.fps},settb=1/${VIDEO_TIMESCALE}`;
+    if (tx && tx.frames >= 2) {
+      const offsetFrames = Math.max(1, cumFrames - tx.frames);
+      const offsetSec = (offsetFrames / profile.fps).toFixed(6);
+      const durSec = (tx.frames / profile.fps).toFixed(6);
+      graphParts.push(
+        `[${prevLabel}][v${i}]xfade=transition=${tx.name}:duration=${durSec}:offset=${offsetSec}${cfrLock}[${outLabel}]`,
+      );
+      cumFrames = cumFrames + segments[i].frames - tx.frames;
+    } else {
+      graphParts.push(`[${prevLabel}][v${i}]concat=n=2:v=1:a=0${cfrLock}[${outLabel}]`);
+      cumFrames += segments[i].frames;
+    }
+    prevLabel = outLabel;
+  }
+
+  graphParts.push(`[vout_raw]setpts=N/(${profile.fps}*TB),fps=${profile.fps},format=yuv420p[vout]`);
+  args.push('-filter_complex', graphParts.join(';'), '-map', '[vout]');
+
+  if (audioPath) {
+    args.push(
+      '-map',
+      `${segments.length}:a:0`,
+      '-frames:v',
+      String(cumFrames),
+      ...x264VideoArgs(profile),
+      '-c:a',
+      'aac',
+      '-b:a',
+      '256k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-af',
+      `apad,atrim=0:${(cumFrames / profile.fps).toFixed(6)}`,
+      outPath,
+    );
+  } else {
+    args.push('-an', '-frames:v', String(cumFrames), ...x264VideoArgs(profile), outPath);
+  }
+
+  await runFfmpeg(args, 300_000, signal);
+  return { path: outPath, frames: cumFrames, inTx: segments[0].inTx };
 }
 
 /**
