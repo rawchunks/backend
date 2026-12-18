@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeWave, readWave, sliceWave } from '../../../editing/audio.js';
 import { decodePcm, encodeWaveFromPcm, resampleChannel } from '../../../editing/codec.js';
-import { readAudio } from '../../../storage/r2.js';
+import { readAudio, readAudioWaveSlice } from '../../../storage/r2.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
 import { sha16 } from '../media.js';
 import type { Shot } from '../types.js';
@@ -60,7 +60,7 @@ export async function readOrWarmAudioWav(url: string, signal?: AbortSignal): Pro
     pending = (async () => {
       try {
         const { buffer } = await readAudio(url);
-        const decoded = await decodeWave(buffer);
+        const decoded = await decodeWave(buffer, { format: 1, bits: 16 });
         if (!process.env.VITEST && decoded.length > 44) {
           await mkdir(WAV_CACHE_DIR, { recursive: true }).catch(() => {});
           const filePath = join(WAV_CACHE_DIR, `${sha16(url)}.wav`);
@@ -78,6 +78,20 @@ export async function readOrWarmAudioWav(url: string, signal?: AbortSignal): Pro
     inflightWavDecodes.set(url, pending);
   }
   return await withAbort(pending, signal);
+}
+
+function isWaveUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.wav');
+  } catch {
+    return url.toLowerCase().endsWith('.wav');
+  }
+}
+
+export function isAudioWavWarm(url: string): boolean {
+  if (!url || process.env.VITEST) return false;
+  const cached = wavCacheEntries.get(url);
+  return Boolean(cached && cached.expiresAt > Date.now());
 }
 
 export function sliceAudioWindow(wav: Buffer, startSec: number, endSec: number): Buffer | null {
