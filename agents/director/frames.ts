@@ -550,6 +550,7 @@ export async function generateSketchBatch(
           const stagedUrl = await stageToR2('versions', key, jpeg, 'image/jpeg', {
             cacheControl: 'public, max-age=86400',
           });
+          cacheAssetBuffer(stagedUrl, jpeg, 'image/jpeg');
           const frame: Frame = {
             url: stagedUrl,
             key,
