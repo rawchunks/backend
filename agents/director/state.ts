@@ -378,7 +378,10 @@ export function createCoalescedSaver<T>(
 
 export async function deleteWip(songId: string): Promise<boolean> {
   assertId(songId);
-  const removed = await valkeyWips.del(wipKey(songId));
+  const [removed] = await Promise.all([
+    valkeyWips.del(wipKey(songId)),
+    valkeyWips.del(thumbsKey(songId)).catch(() => 0),
+  ]);
   return removed > 0;
 }
 
