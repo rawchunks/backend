@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stageToR2 } from '../../storage/r2.js';
 import { CancelledError, isAbortError, withAbort } from './jobs.js';
-import { readAssetBuffer, roleRank, runMedia } from './media.js';
+import { cacheAssetBuffer, readAssetBuffer, roleRank, runMedia } from './media.js';
 import { getDirectorLimits } from './skills.js';
 import type { Asset, BBox, Frame } from './types.js';
 import { postImage, postNdjsonStream } from './worker.js';
@@ -119,6 +119,7 @@ export async function normalizeAndStoreUpload(
     const id = randomUUID();
     const key = `videos/wip/${songId}/${folder}/${id}.jpg`;
     const url = await stageToR2('versions', key, normalized, 'image/jpeg', { cacheControl: 'public, max-age=86400' });
+    cacheAssetBuffer(url, normalized, 'image/jpeg');
     return { url, key };
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
@@ -311,6 +312,7 @@ export interface Options {
   seed?: number;
   pinFirst?: boolean;
   refCache?: Map<string, Promise<{ buffer: Buffer; mimeType: string }>>;
+  onBuffer?: (buffer: Buffer, mimeType: string) => void;
   signal?: AbortSignal;
 }
 
@@ -377,11 +379,13 @@ export async function generateFrame(opts: Options): Promise<Frame> {
   });
 
   if (opts.signal?.aborted) throw new CancelledError();
+  opts.onBuffer?.(generated.buffer, generated.mimeType);
   const id = randomUUID();
   const key = `videos/wip/${opts.songId}/${folder}/${id}.jpg`;
   const url = await stageToR2('versions', key, generated.buffer, generated.mimeType, {
     cacheControl: 'public, max-age=86400',
   });
+  cacheAssetBuffer(url, generated.buffer, generated.mimeType);
 
   return {
     url,
