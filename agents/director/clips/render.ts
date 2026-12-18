@@ -7,6 +7,7 @@ import { evaluateClip, evaluateGateA, type Gate } from '../critic.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
 import { downloadClipToDisk, probeVideoStream, readAssetBuffer, runMedia, runPool } from '../media.js';
 import { framesForDuration, resolveShotGuides } from '../rhythm.js';
+import { setTakeThumbs } from '../state.js';
 import { FPS, type Asset, type Frame, type Quality, type Review, type Shot, type Take } from '../types.js';
 import {
   callVideoWorker,
@@ -16,7 +17,7 @@ import {
   resolutionRank,
   setVideoDemand,
 } from '../worker.js';
-import { sliceShotAudioB64 } from './audio.js';
+import { resolveShotAudioWav, sliceShotAudioB64 } from './audio.js';
 import {
   buildShotPrompt,
   CARRY_FRAMES,
@@ -120,6 +121,7 @@ export interface Options {
   jobId?: string;
   shot: Shot;
   quality: Quality;
+  style?: string;
   hqDev?: boolean;
   maxAttempts?: number;
   asyncCritic?: boolean;
@@ -130,6 +132,8 @@ export interface Options {
   songAudioUrl?: string | null;
   vocalStemUrl?: string | null;
   masterWavBuffer?: Buffer | null;
+  masterWavPromise?: Promise<Buffer | null>;
+  precomputedAudioB64?: string | null;
   stemsWavMap?: Map<string, Buffer>;
   promptEmbedsB64?: string | null;
   carryVideoB64?: string | null;
@@ -187,11 +191,16 @@ export async function finalizeClipTake(opts: {
     motionPeakSec: opts.review.motionPeakSec,
     durationSec: opts.review.durationSec,
     meanLuma: opts.gateA?.meanLuma,
-    startThumbB64: opts.gateA?.startThumbB64,
-    midThumbB64: opts.gateA?.midThumbB64,
     qa: opts.review,
     createdAt: Date.now(),
   };
+
+  if (opts.gateA?.startThumbB64 || opts.gateA?.midThumbB64) {
+    void setTakeThumbs(opts.songId, takeId, {
+      startThumbB64: opts.gateA.startThumbB64,
+      midThumbB64: opts.gateA.midThumbB64,
+    });
+  }
 
   return {
     clipUrl,
