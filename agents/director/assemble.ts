@@ -418,6 +418,68 @@ export async function normalizeSegmentFfmpeg(opts: {
   await runFfmpeg(args, 180_000, signal);
 }
 
+async function stillToMp4Ffmpeg(opts: {
+  inputPath: string;
+  outputPath: string;
+  frames: number;
+  profile: VideoProfile;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { inputPath, outputPath, frames, profile, signal } = opts;
+  const vf = [
+    `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=increase:flags=bicubic`,
+    `crop=${profile.width}:${profile.height}`,
+    'setsar=1',
+    `setpts=N/(${profile.fps}*TB)`,
+    'format=yuv420p',
+  ].join(',');
+  await runFfmpeg(
+    [
+      '-y',
+      '-loop',
+      '1',
+      '-framerate',
+      String(profile.fps),
+      '-i',
+      inputPath,
+      '-an',
+      '-vf',
+      vf,
+      '-frames:v',
+      String(frames),
+      ...x264VideoArgs(profile),
+      outputPath,
+    ],
+    90_000,
+    signal,
+  );
+}
+
+async function blackMp4Ffmpeg(opts: {
+  outputPath: string;
+  frames: number;
+  profile: VideoProfile;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { outputPath, frames, profile, signal } = opts;
+  await runFfmpeg(
+    [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=black:s=${profile.width}x${profile.height}:r=${profile.fps}`,
+      '-an',
+      '-frames:v',
+      String(frames),
+      ...x264VideoArgs(profile),
+      outputPath,
+    ],
+    60_000,
+    signal,
+  );
+}
+
 /**
  * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
  * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
