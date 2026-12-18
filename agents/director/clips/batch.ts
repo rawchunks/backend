@@ -15,7 +15,7 @@ import {
   qualityToTier,
   setVideoDemand,
 } from '../worker.js';
-import { readOrWarmAudioWav, resolveShotStemKey, sliceShotAudioB64 } from './audio.js';
+import { readOrWarmAudioWav, resolveShotStemKey, sliceColdAudioUrlB64, sliceShotAudioB64 } from './audio.js';
 import {
   CARRY_FRAMES,
   compileShotPrompt,
@@ -56,6 +56,7 @@ export async function renderBatch(opts: {
   shots: Shot[];
   planSections?: Section[];
   quality: Quality;
+  style?: string;
   bibleLook: string;
   assets: Asset[];
   getAssets?: () => Asset[];
@@ -151,108 +152,178 @@ export async function renderBatch(opts: {
     }
 
     const embedsByShotId = new Map<string, string>();
+    const hasProvidedStems = Boolean(opts.stems && Object.keys(opts.stems).length > 0);
     let resolvedStems: Record<string, string> = { ...(opts.stems ?? {}) };
     if (opts.vocalStemUrl && !resolvedStems.vocals) resolvedStems.vocals = opts.vocalStemUrl;
 
-    const audioTask = (async () => {
-      const dbStems = await loadSongStems(opts.songId);
-      resolvedStems = { ...dbStems, ...resolvedStems };
+    const stemsReadyPromise = hasProvidedStems
+      ? Promise.resolve(resolvedStems)
+      : (async () => {
+          const dbStems = await loadSongStems(opts.songId);
+          resolvedStems = { ...dbStems, ...resolvedStems };
+          return resolvedStems;
+        })();
 
-      const neededStemKeys = new Set<string>();
-      let needsMaster = Boolean(opts.songAudioUrl) && opts.quality !== '544p';
-      for (const sh of opts.shots) {
-        const { key, silent } = resolveShotStemKey(sh, (k) => Boolean(resolvedStems[k]));
+    let masterWavPromise: Promise<Buffer | null> | null = null;
+    const ensureMasterWav = (): Promise<Buffer | null> => {
+      if (!opts.songAudioUrl) return Promise.resolve(null);
+      if (!masterWavPromise) {
+        masterWavPromise = readOrWarmAudioWav(opts.songAudioUrl, signal).then((buf) => {
+          masterWavBuffer = buf;
+          return buf;
+        });
+      }
+      return masterWavPromise;
+    };
+
+    const stemWavPromises = new Map<string, Promise<Buffer | null>>();
+    const ensureStemWav = (key: string): Promise<Buffer | null> => {
+      const existing = stemWavPromises.get(key);
+      if (existing) return existing;
+      const req = stemsReadyPromise.then(async (stems) => {
+        const url = stems[key];
+        if (!url) return null;
+        const buf = await readOrWarmAudioWav(url, signal);
+        if (buf) stemsWavMap.set(key, buf);
+        return buf;
+      });
+      stemWavPromises.set(key, req);
+      return req;
+    };
+
+    const ensureShotsAudio = async (shots: Shot[]): Promise<void> => {
+      const stems = await stemsReadyPromise;
+      const tasks: Array<Promise<unknown>> = [];
+      const seenStems = new Set<string>();
+      let needsMaster = false;
+      for (const sh of shots) {
+        const { key, silent } = resolveShotStemKey(sh, (k) => Boolean(stems[k]));
         if (silent) continue;
-        if (key && resolvedStems[key]) neededStemKeys.add(key);
-        else needsMaster = true;
+        if (key && stems[key]) {
+          if (!seenStems.has(key)) {
+            seenStems.add(key);
+            tasks.push(ensureStemWav(key));
+          }
+        } else {
+          needsMaster = true;
+        }
       }
-
-      const wavTasks: Array<Promise<void>> = [];
       if (needsMaster && opts.songAudioUrl) {
-        wavTasks.push(
-          readOrWarmAudioWav(opts.songAudioUrl, signal).then((buf) => {
-            masterWavBuffer = buf;
-          })
-        );
+        tasks.push(ensureMasterWav());
       }
-      for (const key of neededStemKeys) {
-        const url = resolvedStems[key];
-        if (!url) continue;
-        wavTasks.push(
-          readOrWarmAudioWav(url, signal).then((buf) => {
-            if (buf) stemsWavMap.set(key, buf);
-          })
-        );
-      }
-      await Promise.all(wavTasks);
-    })();
+      if (tasks.length > 0) await Promise.all(tasks);
+    };
 
-    const encodeTask = (async () => {
-      if (allTargetShots.length === 0) return;
-      const cached = await getCachedPromptEmbeds(opts.songId);
-      const missingHashes: string[] = [];
-      const missingPrompts: string[] = [];
-      const seenMissing = new Set<string>();
-
-      for (const sh of allTargetShots) {
+    const cachedEmbedsPromise =
+      allTargetShots.length > 0 ? getCachedPromptEmbeds(opts.songId) : Promise.resolve<Record<string, string>>({});
+    let fullEncodePromise: Promise<void> | null = null;
+    const ensureShotsEmbeds = async (shots: Shot[]): Promise<void> => {
+      if (shots.length === 0) return;
+      const cached = await cachedEmbedsPromise;
+      let hasMissing = false;
+      for (const sh of shots) {
         const h = hashByShotId.get(sh.id)!;
+        if (embedsByShotId.has(sh.id)) continue;
         if (cached[h]) {
           embedsByShotId.set(sh.id, cached[h]);
-        } else if (!seenMissing.has(h)) {
-          seenMissing.add(h);
-          missingHashes.push(h);
-          missingPrompts.push(promptByShotId.get(sh.id) || sh.prompt);
+        } else {
+          hasMissing = true;
         }
       }
-
-      if (missingPrompts.length >= 2) {
-        const encoded = await encodePromptsBatch(missingPrompts, signal);
-        if (encoded && encoded.length === missingPrompts.length) {
-          const patch: Record<string, string> = {};
-          missingHashes.forEach((h, i) => {
-            patch[h] = encoded[i];
-          });
+      if (!hasMissing) return;
+      if (!fullEncodePromise) {
+        fullEncodePromise = (async () => {
+          const missingHashes: string[] = [];
+          const missingPrompts: string[] = [];
+          const seenMissing = new Set<string>();
           for (const sh of allTargetShots) {
             const h = hashByShotId.get(sh.id)!;
-            if (!embedsByShotId.has(sh.id) && patch[h]) {
-              embedsByShotId.set(sh.id, patch[h]);
+            if (cached[h]) {
+              embedsByShotId.set(sh.id, cached[h]);
+            } else if (!seenMissing.has(h)) {
+              seenMissing.add(h);
+              missingHashes.push(h);
+              missingPrompts.push(promptByShotId.get(sh.id) || sh.prompt);
             }
           }
-          void mergeCachedPromptEmbeds(opts.songId, patch);
-        }
-      }
-    })();
-
-    const staleShots = allTargetShots.filter((sh) => isStartFrameStaleForRefs(sh));
-    const staleSyncTask =
-      staleShots.length > 0
-        ? runPool(
-            staleShots,
-            4,
-            async (sh) => {
-              await syncStaleStartFrameIfNeeded({
-                songId: opts.songId,
-                shot: sh,
-                bibleLook: opts.bibleLook,
-                assets: getAssets(),
-                signal,
-                onFrameSynced: opts.onFrameSynced,
+          if (missingPrompts.length >= 2) {
+            const encoded = await encodePromptsBatch(missingPrompts, signal);
+            if (encoded && encoded.length === missingPrompts.length) {
+              const patch: Record<string, string> = {};
+              missingHashes.forEach((h, i) => {
+                patch[h] = encoded[i];
               });
-            },
-            signal
-          )
-        : Promise.resolve();
+              for (const sh of allTargetShots) {
+                const h = hashByShotId.get(sh.id)!;
+                if (!embedsByShotId.has(sh.id) && patch[h]) {
+                  embedsByShotId.set(sh.id, patch[h]);
+                }
+              }
+              void mergeCachedPromptEmbeds(opts.songId, patch);
+            }
+          }
+        })();
+      }
+      await fullEncodePromise;
+    };
 
-    const prefetchUrls = new Set<string>();
-    for (const sh of allTargetShots) {
-      if (sh.mode === 'text') continue;
-      if (sh.startFrame?.url && !isStartFrameStaleForRefs(sh)) prefetchUrls.add(sh.startFrame.url);
-      if (sh.endFrame?.url) prefetchUrls.add(sh.endFrame.url);
-      for (const g of resolveShotGuides(sh, initAssets)) prefetchUrls.add(g.asset.url);
+    const staleSyncPromises = new Map<string, Promise<unknown>>();
+    const ensureShotsStaleSynced = async (shots: Shot[]): Promise<void> => {
+      const stale = shots.filter((sh) => isStartFrameStaleForRefs(sh));
+      if (stale.length === 0) return;
+      await runPool(
+        stale,
+        4,
+        async (sh) => {
+          let p = staleSyncPromises.get(sh.id);
+          if (!p) {
+            const req = syncStaleStartFrameIfNeeded({
+              songId: opts.songId,
+              shot: sh,
+              bibleLook: opts.bibleLook,
+              assets: getAssets(),
+              signal,
+              onFrameSynced: opts.onFrameSynced,
+            });
+            staleSyncPromises.set(sh.id, req);
+            p = req;
+          }
+          await p;
+        },
+        signal
+      );
+    };
+
+    // Prioritize Stanza 1's audio + images immediately without blocking it on Stanzas 2..N.
+    const prefetchGroupAssets = (shots: Shot[]): void => {
+      const urls = new Set<string>();
+      for (const sh of shots) {
+        if (sh.mode === 'text') continue;
+        if (sh.startFrame?.url && !isStartFrameStaleForRefs(sh)) urls.add(sh.startFrame.url);
+        if (sh.endFrame?.url) urls.add(sh.endFrame.url);
+        for (const g of resolveShotGuides(sh, initAssets)) urls.add(g.asset.url);
+      }
+      for (const u of urls) {
+        void readCachedAsset(u).catch(() => {});
+      }
+    };
+    const isSingleShotRequest = opts.shots.length === 1;
+    const startRemainingBackgroundWarm = (): void => {
+      for (let idx = 1; idx < renderGroups.length; idx++) {
+        prefetchGroupAssets(renderGroups[idx].shots);
+        void ensureShotsAudio(renderGroups[idx].shots).catch(() => {});
+      }
+      if (opts.songAudioUrl && opts.quality !== '544p') {
+        void ensureMasterWav().catch(() => {});
+      }
+    };
+    if (renderGroups.length > 0) {
+      prefetchGroupAssets(renderGroups[0].shots);
+      if (!isSingleShotRequest) {
+        void ensureShotsAudio(renderGroups[0].shots).catch(() => {});
+        void ensureShotsEmbeds(allTargetShots).catch(() => {});
+      }
     }
-    const prefetchTask = Promise.allSettled(Array.from(prefetchUrls).map((u) => readCachedAsset(u)));
-
-    await Promise.all([audioTask, encodeTask, staleSyncTask, prefetchTask]);
 
     let completed = 0;
     let failed = 0;
@@ -260,88 +331,199 @@ export async function renderBatch(opts: {
     const tier = qualityToTier(opts.quality);
     const repairQueue: Repair[] = [];
     const pendingGateB: Array<Promise<void>> = [];
-    const isSingleShotRequest = opts.shots.length === 1;
-
-    const runSingleShotIsolated = async (sh: Shot, sec: Section | undefined) => {
-      if (signal.aborted) {
-        cancelled = true;
-        return;
-      }
-      await opts.onShotStart?.(sh);
-      try {
-        let carryVideoB64: string | null = null;
-        if (sec && !sh.startFrame?.url && sh.continuity === 'continue' && sh.mode !== 'text') {
-          const pos = sec.shots.findIndex((s) => s.id === sh.id);
-          if (pos > 0 && sec.shots[pos - 1].clipUrl) {
-            carryVideoB64 = await extractCarryVideoB64(sec.shots[pos - 1], CARRY_FRAMES, signal);
-          }
+    const MAX_GATE_B_CONCURRENCY = 3;
+    let gateBActive = 0;
+    const gateBQueue: Array<() => void> = [];
+    const runBoundedGateB = <T>(fn: () => Promise<T>): Promise<T> =>
+      (async () => {
+        if (gateBActive >= MAX_GATE_B_CONCURRENCY) {
+          await new Promise<void>((resolve) => gateBQueue.push(resolve));
         }
+        gateBActive += 1;
+        try {
+          return await fn();
+        } finally {
+          gateBActive = Math.max(0, gateBActive - 1);
+          const next = gateBQueue.shift();
+          if (next) next();
+        }
+      })();
 
-        const result = await renderShot({
-          songId: opts.songId,
-          jobId: opId,
-          shot: sh,
-          quality: opts.quality,
-          asyncCritic: true,
-          bibleLook: opts.bibleLook,
-          assets: getAssets(),
-          getAssets,
-          readAsset: readCachedAsset,
-          songAudioUrl: opts.songAudioUrl,
-          vocalStemUrl: resolvedStems.vocals ?? opts.vocalStemUrl,
-          masterWavBuffer,
-          stemsWavMap,
-          promptEmbedsB64: embedsByShotId.get(sh.id) ?? null,
-          carryVideoB64,
-          endImageUrl: null,
-          bpm: opts.bpm,
-          signal,
-          onFrameSynced: opts.onFrameSynced,
-          onRepairTake: opts.onRepairTake,
-          onReviewReady: async (reviewedShot, takeId, fullReview) => {
-            await opts.onReviewReady?.(reviewedShot, takeId, fullReview);
-            if (!isSingleShotRequest && shouldEscalateBatchRepair(fullReview)) {
-              const prevPos = sec ? sec.shots.findIndex((s) => s.id === sh.id) : -1;
-              repairQueue.push({
-                shot: sh,
-                prevInGroup: prevPos > 0 && sec ? sec.shots[prevPos - 1] : null,
-                isCarried: Boolean(sh.chainedFromPrev),
-                prevScore: reviewQualityScore(fullReview),
-                prevReview: fullReview,
-              });
-            }
-          },
-          onGateBPromise: !isSingleShotRequest ? (p) => pendingGateB.push(p) : undefined,
-        });
+    const runSingleShotIsolated = async (sh: Shot, sec: Section | undefined, onDispatched?: () => void) => {
+      let dispatched = false;
+      const markDispatched = () => {
+        if (!dispatched) {
+          dispatched = true;
+          onDispatched?.();
+        }
+      };
+      try {
         if (signal.aborted) {
           cancelled = true;
           return;
         }
-        sh.chainedFromPrev = Boolean(result.chainedFromPrev);
-        completed += 1;
-        await opts.onShotDone?.(sh, result);
-      } catch (err) {
-        if (isAbortError(err) || signal.aborted) {
-          cancelled = true;
+        let precomputedAudioB64: string | null | undefined;
+        let coldMasterWavPromise: Promise<Buffer | null> | undefined;
+        let carryVideoB64: string | null = null;
+        try {
+          const hasStartFrame = sh.mode !== 'text' && Boolean(sh.startFrame?.url);
+          const needsCarry = Boolean(sec && !hasStartFrame && sh.continuity === 'continue' && sh.mode !== 'text');
+          const prevPos = needsCarry && sec ? sec.shots.findIndex((s) => s.id === sh.id) : -1;
+          const prevShot = prevPos > 0 && sec && sec.shots[prevPos - 1].clipUrl ? sec.shots[prevPos - 1] : null;
+
+          const audioTask = isSingleShotRequest
+            ? (async () => {
+                const stems = await stemsReadyPromise;
+                const { key, silent, isVocal } = resolveShotStemKey(sh, (k) => Boolean(stems[k]));
+                if (silent) {
+                  precomputedAudioB64 = null;
+                  return;
+                }
+                const chosenUrl = (key && stems[key] ? stems[key] : null) || opts.songAudioUrl || null;
+                if (!chosenUrl) {
+                  precomputedAudioB64 = null;
+                  return;
+                }
+                const numFrames = framesForDuration(sh.renderSec);
+                const clipDurationSec = numFrames / FPS;
+                const slotDur = Math.max(0.4, sh.endSec - sh.startSec);
+                const isCarried = Boolean(prevShot);
+                const carrySec = isCarried ? CARRY_FRAMES / FPS : 0;
+                const leadInSec = !isCarried && sh.lipSync && clipDurationSec - slotDur >= 0.45 ? LIP_SYNC_LEAD_SEC : 0;
+                const sliceStart = Math.max(0, sh.startSec - (isCarried ? carrySec : leadInSec));
+                const sliceEnd = sliceStart + carrySec + clipDurationSec + 0.25;
+                const sliced = await sliceColdAudioUrlB64({
+                  shot: sh,
+                  url: chosenUrl,
+                  isVocal,
+                  startSec: sliceStart,
+                  endSec: sliceEnd,
+                  warmFullInBg: Boolean(sh.lipSync || opts.quality !== '544p'),
+                  signal,
+                });
+                precomputedAudioB64 = sliced.audioB64 ?? null;
+                if (sliced.fullWav) {
+                  if (key && stems[key] === chosenUrl) stemsWavMap.set(key, sliced.fullWav);
+                  else masterWavBuffer = sliced.fullWav;
+                } else if (sliced.fullWavPromise) {
+                  coldMasterWavPromise = sliced.fullWavPromise.then((buf) => {
+                    if (buf) {
+                      if (key && stems[key] === chosenUrl) stemsWavMap.set(key, buf);
+                      else masterWavBuffer = buf;
+                    }
+                    return buf;
+                  });
+                }
+              })()
+            : ensureShotsAudio([sh]);
+
+          const [, , , extractedCarry] = await Promise.all([
+            audioTask,
+            ensureShotsEmbeds([sh]),
+            ensureShotsStaleSynced([sh]),
+            prevShot ? extractCarryVideoB64(prevShot, CARRY_FRAMES, signal) : Promise.resolve(null),
+          ]);
+          carryVideoB64 = extractedCarry;
+        } catch (prepErr) {
+          if (isAbortError(prepErr) || signal.aborted) {
+            cancelled = true;
+            return;
+          }
+          failed += 1;
+          await opts.onShotError?.(sh, formatUserError(prepErr));
           return;
         }
-        failed += 1;
-        await opts.onShotError?.(sh, formatUserError(err));
+        // Non-blocking status notification: matches runStanzaGroup so Valkey mutateWip never stalls GPU dispatch.
+        void Promise.resolve(opts.onShotStart?.(sh)).catch(() => {});
+        try {
+          markDispatched();
+
+          const result = await renderShot({
+            songId: opts.songId,
+            jobId: opId,
+            shot: sh,
+            quality: opts.quality,
+            style: opts.style,
+            asyncCritic: true,
+            bibleLook: opts.bibleLook,
+            assets: getAssets(),
+            getAssets,
+            readAsset: readCachedAsset,
+            songAudioUrl: opts.songAudioUrl,
+            vocalStemUrl: resolvedStems.vocals ?? opts.vocalStemUrl,
+            masterWavBuffer,
+            masterWavPromise: coldMasterWavPromise,
+            precomputedAudioB64,
+            stemsWavMap,
+            promptEmbedsB64: embedsByShotId.get(sh.id) ?? null,
+            carryVideoB64,
+            endImageUrl: null,
+            bpm: opts.bpm,
+            signal,
+            onFrameSynced: opts.onFrameSynced,
+            onRepairTake: opts.onRepairTake,
+            onReviewReady: async (reviewedShot, takeId, fullReview) => {
+              await opts.onReviewReady?.(reviewedShot, takeId, fullReview);
+              if (!isSingleShotRequest && shouldEscalateBatchRepair(fullReview)) {
+                const prevPos = sec ? sec.shots.findIndex((s) => s.id === sh.id) : -1;
+                repairQueue.push({
+                  shot: sh,
+                  prevInGroup: prevPos > 0 && sec ? sec.shots[prevPos - 1] : null,
+                  isCarried: Boolean(sh.chainedFromPrev),
+                  prevScore: reviewQualityScore(fullReview),
+                  prevReview: fullReview,
+                });
+              }
+            },
+            onGateBPromise: !isSingleShotRequest ? (p) => pendingGateB.push(p) : undefined,
+          });
+          if (signal.aborted) {
+            cancelled = true;
+            return;
+          }
+          sh.chainedFromPrev = Boolean(result.chainedFromPrev);
+          completed += 1;
+          await opts.onShotDone?.(sh, result);
+        } catch (err) {
+          if (isAbortError(err) || signal.aborted) {
+            cancelled = true;
+            return;
+          }
+          failed += 1;
+          await opts.onShotError?.(sh, formatUserError(err));
+        }
+      } finally {
+        markDispatched();
       }
     };
 
-    const runStanzaGroup = async (rg: Group) => {
+    const runStanzaGroup = async (rg: Group, onDispatched?: () => void) => {
       const group = rg.shots;
-      if (group.length === 0) return;
+      if (group.length === 0) {
+        onDispatched?.();
+        return;
+      }
       const sec = sectionById.get(rg.sectionId);
 
       if (group.length === 1) {
-        await runSingleShotIsolated(group[0], sec);
+        await runSingleShotIsolated(group[0], sec, onDispatched);
         return;
       }
 
+      let dispatched = false;
+      const markDispatched = () => {
+        if (!dispatched) {
+          dispatched = true;
+          onDispatched?.();
+        }
+      };
       const completedInGroup = new Set<string>();
       try {
+        await Promise.all([
+          ensureShotsAudio(group),
+          ensureShotsEmbeds(group),
+          ensureShotsStaleSynced(group),
+        ]);
         const currentAssets = getAssets();
         const shotById = new Map<string, Shot>();
         const leadInByShotId = new Map<string, number>();
@@ -440,6 +622,7 @@ export async function renderBatch(opts: {
           })
         );
 
+        markDispatched();
         await callVideoStanza(
           {
             job_id: `${opts.songId}:${opId}`,
@@ -472,6 +655,7 @@ export async function renderBatch(opts: {
                 songAudioUrl: opts.songAudioUrl,
                 masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
                 leadInSec,
+                includeGateB: opts.quality !== '544p',
                 signal,
               }),
               signal
@@ -503,17 +687,21 @@ export async function renderBatch(opts: {
                   prevReview: review,
                 });
               } else {
-                const gateBPromise = evaluateClip({
-                  mp4Buffer: ev.mp4,
-                  shot: sh,
-                  quality: opts.quality,
-                  songAudioUrl: opts.songAudioUrl,
-                  masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
-                  referenceUrls: refUrlsForQa,
-                  leadInSec,
-                  precomputedGateA: gateA,
-                  signal,
-                })
+                const gateBPromise = runBoundedGateB(() =>
+                  evaluateClip({
+                    mp4Buffer: ev.mp4,
+                    shot: sh,
+                    quality: opts.quality,
+                    style: opts.style,
+                    bibleLook: opts.bibleLook,
+                    songAudioUrl: opts.songAudioUrl,
+                    masterWavBuffer: audioWavByShotId.get(sh.id) ?? masterWavBuffer,
+                    referenceUrls: refUrlsForQa,
+                    leadInSec,
+                    precomputedGateA: gateA,
+                    signal,
+                  }),
+                )
                   .then(async (fullReview) => {
                     if (signal.aborted) return;
                     await opts.onReviewReady?.(sh, finalResult.take.id, fullReview);
@@ -540,6 +728,7 @@ export async function renderBatch(opts: {
           }
         );
       } catch (err) {
+        markDispatched();
         if (isAbortError(err) || signal.aborted) {
           cancelled = true;
           return;
@@ -551,18 +740,40 @@ export async function renderBatch(opts: {
             await opts.onShotError?.(sh, msg);
           }
         }
+      } finally {
+        markDispatched();
       }
     };
 
-    await runPool(renderGroups, Math.min(INITIAL_CONCURRENCY, Math.max(1, renderGroups.length)), runStanzaGroup, signal).catch(
-      (err) => {
+    if (renderGroups.length === 1) {
+      await runStanzaGroup(renderGroups[0]).catch((err) => {
         if (isAbortError(err) || signal.aborted) {
           cancelled = true;
           return;
         }
         throw err;
-      }
-    );
+      });
+    } else if (renderGroups.length > 1) {
+      let releaseRest!: () => void;
+      const firstDispatched = new Promise<void>((resolve) => {
+        releaseRest = resolve;
+      });
+      const firstPromise = runStanzaGroup(renderGroups[0], () => {
+        startRemainingBackgroundWarm();
+        releaseRest();
+      });
+      await firstDispatched;
+      const restGroups = renderGroups.slice(1);
+      const restConcurrency = Math.min(Math.max(1, INITIAL_CONCURRENCY - 1), restGroups.length);
+      const restPromise = runPool(restGroups, restConcurrency, (rg) => runStanzaGroup(rg), signal);
+      await Promise.all([firstPromise, restPromise]).catch((err) => {
+        if (isAbortError(err) || signal.aborted) {
+          cancelled = true;
+          return;
+        }
+        throw err;
+      });
+    }
 
     if (!cancelled && !signal.aborted && pendingGateB.length > 0) {
       await Promise.allSettled(pendingGateB);
@@ -577,6 +788,7 @@ export async function renderBatch(opts: {
         Math.min(INITIAL_CONCURRENCY, boundedRepairs.length),
         async (item) => {
           try {
+            await ensureShotsAudio([item.shot]);
             if (opts.onRepairTake) {
               await opts.onRepairTake(item.shot, item.prevReview).catch(() => false);
             }
@@ -589,6 +801,7 @@ export async function renderBatch(opts: {
               jobId: opId,
               shot: item.shot,
               quality: opts.quality,
+              style: opts.style,
               hqDev: false,
               maxAttempts: 1,
               bibleLook: opts.bibleLook,
