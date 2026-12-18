@@ -313,6 +313,46 @@ export async function downloadClipToDisk(
   await writeFile(outPath, loaded.buffer);
 }
 
+interface Entry {
+  buffer: Buffer;
+  mimeType: string;
+  bytes: number;
+  expiresAt: number;
+}
+
+const ASSET_CACHE_MAX_BYTES = 96 * 1024 * 1024;
+const ASSET_CACHE_MAX_ITEM_BYTES = 16 * 1024 * 1024;
+const ASSET_CACHE_TTL_MS = 15 * 60_000;
+const assetBufferCache = new Map<string, Entry>();
+const assetBufferInFlight = new Map<string, Promise<{ buffer: Buffer; mimeType: string }>>();
+let assetBufferCacheBytes = 0;
+
+function isAssetCacheEnabled(): boolean {
+  return !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+}
+
+function evictAssetCache(now: number): void {
+  for (const [k, entry] of assetBufferCache.entries()) {
+    if (entry.expiresAt <= now) {
+      assetBufferCache.delete(k);
+      assetBufferCacheBytes = Math.max(0, assetBufferCacheBytes - entry.bytes);
+    }
+  }
+  while (assetBufferCacheBytes > ASSET_CACHE_MAX_BYTES && assetBufferCache.size > 0) {
+    const oldestKey = assetBufferCache.keys().next().value;
+    if (!oldestKey) break;
+    const oldest = assetBufferCache.get(oldestKey);
+    assetBufferCache.delete(oldestKey);
+    if (oldest) assetBufferCacheBytes = Math.max(0, assetBufferCacheBytes - oldest.bytes);
+  }
+}
+
+export function clearAssetBufferCache(): void {
+  assetBufferCache.clear();
+  assetBufferInFlight.clear();
+  assetBufferCacheBytes = 0;
+}
+
 export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
   const parsed = parseR2Url(urlOrKey);
   if (parsed) {
