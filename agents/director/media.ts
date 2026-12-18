@@ -353,18 +353,71 @@ export function clearAssetBufferCache(): void {
   assetBufferCacheBytes = 0;
 }
 
-export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
-  const parsed = parseR2Url(urlOrKey);
-  if (parsed) {
-    const res = await readFromR2(parsed.bucket, parsed.key);
-    return { buffer: res.buffer, mimeType: res.contentType || 'image/jpeg' };
+export function cacheAssetBuffer(urlOrKey: string, buffer: Buffer, mimeType = 'image/jpeg'): void {
+  if (!isAssetCacheEnabled() || !urlOrKey || !buffer || buffer.length === 0 || buffer.length > ASSET_CACHE_MAX_ITEM_BYTES) {
+    return;
   }
-  const loaded = await fetchPublicMedia(urlOrKey, {
-    maxBytes: 32 * 1024 * 1024,
-    timeoutMs: 30_000,
-    defaultContentType: 'image/jpeg',
+  const now = Date.now();
+  const prev = assetBufferCache.get(urlOrKey);
+  if (prev) {
+    assetBufferCache.delete(urlOrKey);
+    assetBufferCacheBytes = Math.max(0, assetBufferCacheBytes - prev.bytes);
+  }
+  assetBufferCache.set(urlOrKey, {
+    buffer,
+    mimeType: mimeType || 'image/jpeg',
+    bytes: buffer.length,
+    expiresAt: now + ASSET_CACHE_TTL_MS,
   });
-  return { buffer: loaded.buffer, mimeType: loaded.contentType };
+  assetBufferCacheBytes += buffer.length;
+  evictAssetCache(now);
+}
+
+export async function readAssetBuffer(urlOrKey: string): Promise<{ buffer: Buffer; mimeType: string }> {
+  if (isAssetCacheEnabled()) {
+    const hit = assetBufferCache.get(urlOrKey);
+    if (hit) {
+      if (hit.expiresAt > Date.now()) {
+        assetBufferCache.delete(urlOrKey);
+        hit.expiresAt = Date.now() + ASSET_CACHE_TTL_MS;
+        assetBufferCache.set(urlOrKey, hit);
+        return { buffer: hit.buffer, mimeType: hit.mimeType };
+      }
+      assetBufferCache.delete(urlOrKey);
+      assetBufferCacheBytes = Math.max(0, assetBufferCacheBytes - hit.bytes);
+    }
+    const pending = assetBufferInFlight.get(urlOrKey);
+    if (pending) return pending;
+  }
+
+  const task = (async (): Promise<{ buffer: Buffer; mimeType: string }> => {
+    const parsed = parseR2Url(urlOrKey);
+    const result = parsed
+      ? await readFromR2(parsed.bucket, parsed.key).then((res) => ({
+          buffer: res.buffer,
+          mimeType: res.contentType || 'image/jpeg',
+        }))
+      : await fetchPublicMedia(urlOrKey, {
+          maxBytes: 32 * 1024 * 1024,
+          timeoutMs: 30_000,
+          defaultContentType: 'image/jpeg',
+        }).then((loaded) => ({ buffer: loaded.buffer, mimeType: loaded.contentType }));
+    cacheAssetBuffer(urlOrKey, result.buffer, result.mimeType);
+    return result;
+  })();
+
+  if (!isAssetCacheEnabled()) {
+    return task;
+  }
+
+  assetBufferInFlight.set(urlOrKey, task);
+  try {
+    return await task;
+  } finally {
+    if (assetBufferInFlight.get(urlOrKey) === task) {
+      assetBufferInFlight.delete(urlOrKey);
+    }
+  }
 }
 
 export function defaultTransitionFrames(transition: Transition, slotFrames: number): number {
