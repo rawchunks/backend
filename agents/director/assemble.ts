@@ -89,18 +89,20 @@ function dimensionsForResolution(resolution: Resolution): { width: number; heigh
   return { width: 1280, height: 720 };
 }
 
-interface Xfade {
+export interface Xfade {
   name: string;
   frames: number;
+  isWhip?: boolean;
 }
 
-function xfadeSpec(
+export function xfadeSpec(
   transition: Transition,
   edlFrames: number | undefined,
   prevExactFrames: number,
   currExactFrames: number
 ): Xfade | null {
   let name: string | null = null;
+  let isWhip = false;
   switch (transition) {
     case 'dissolve':
       name = 'fade';
@@ -110,9 +112,22 @@ function xfadeSpec(
       break;
     case 'whip':
       name = 'smoothleft';
+      isWhip = true;
       break;
     case 'flash':
       name = 'fadewhite';
+      break;
+    case 'blur':
+      name = 'hblur';
+      break;
+    case 'iris':
+      name = 'circleopen';
+      break;
+    case 'radial':
+      name = 'radial';
+      break;
+    case 'zoom':
+      name = 'zoomin';
       break;
     case 'cut':
     case 'punch':
@@ -127,7 +142,7 @@ function xfadeSpec(
       : defaultTransitionFrames(transition, minSlotFrames);
   const frames = Math.min(maxAllowed, desired);
   if (frames < 2) return null;
-  return { name, frames };
+  return { name, frames, ...(isWhip ? { isWhip: true } : {}) };
 }
 
 /**
