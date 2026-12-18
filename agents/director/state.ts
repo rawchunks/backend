@@ -291,7 +291,7 @@ export async function saveWip(wip: Wip): Promise<Wip> {
 export function createCoalescedSaver<T>(
   writeFn: () => Promise<T>,
   opts: { delayMs?: number; signal?: AbortSignal } = {}
-): { schedule: () => Promise<T>; flush: () => Promise<T> } {
+): { schedule: () => Promise<T>; flush: () => Promise<T>; isPending: () => boolean } {
   const delayMs = opts.delayMs ?? 150;
   let timer: NodeJS.Timeout | null = null;
   let inFlight: Promise<T> | null = null;
@@ -371,7 +371,9 @@ export function createCoalescedSaver<T>(
     return drain();
   };
 
-  return { schedule, flush };
+  const isPending = (): boolean => dirty || timer !== null || inFlight !== null || waiters.length > 0;
+
+  return { schedule, flush, isPending };
 }
 
 export async function deleteWip(songId: string): Promise<boolean> {
