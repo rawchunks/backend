@@ -51,7 +51,8 @@ export function createClient(): GoogleGenAI {
 export async function streamInteraction(
   payload: Record<string, unknown>,
   onThought?: (text: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onArgumentsDelta?: (callName: string, delta: string, accumulated: string) => void
 ): Promise<Result> {
   if (signal?.aborted) throw new CancelledError();
   const client = createClient();
@@ -116,6 +117,9 @@ export async function streamInteraction(
         } else if (delta.type === 'arguments_delta' && meta) {
           if (typeof delta.arguments === 'string') {
             meta.rawArgs += delta.arguments;
+            if (onArgumentsDelta && meta.name) {
+              onArgumentsDelta(meta.name, delta.arguments, meta.rawArgs);
+            }
           } else if (delta.arguments && typeof delta.arguments === 'object') {
             meta.parsedArgs = delta.arguments;
           }
@@ -193,10 +197,13 @@ export async function runValidatedTool<T>(opts: {
   toolName: string;
   input: unknown;
   thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
+  streamFunctionCallArguments?: boolean;
   maxTurns: number;
   missingCallMessage: unknown;
   validate: (args: Record<string, any>, call: Call) => { ok: true; value: T } | { ok: false; errors: string[] };
   onThought?: (text: string) => void;
+  onArgumentsDelta?: (callName: string, delta: string, accumulated: string) => void;
+  onTurnStart?: (turn: number) => void;
   signal?: AbortSignal;
 }): Promise<{ value: T; interactionId?: string; text: string } | null> {
   const {
@@ -205,10 +212,13 @@ export async function runValidatedTool<T>(opts: {
     tools,
     toolName,
     thinkingLevel = 'low',
+    streamFunctionCallArguments = false,
     maxTurns,
     missingCallMessage,
     validate,
     onThought,
+    onArgumentsDelta,
+    onTurnStart,
     signal,
   } = opts;
 
@@ -217,6 +227,7 @@ export async function runValidatedTool<T>(opts: {
 
   for (let turn = 0; turn < maxTurns; turn++) {
     if (signal?.aborted) throw new CancelledError();
+    onTurnStart?.(turn);
     const payload: Record<string, unknown> = {
       model,
       system_instruction: systemInstruction,
@@ -225,12 +236,13 @@ export async function runValidatedTool<T>(opts: {
       generation_config: {
         thinking_level: thinkingLevel,
         thinking_summaries: 'auto',
+        ...(streamFunctionCallArguments ? { stream_function_call_arguments: true } : {}),
         tool_choice: { allowed_tools: { mode: 'any', tools: [toolName] } },
       },
     };
     if (prevId) payload.previous_interaction_id = prevId;
 
-    const res = await streamInteraction(payload, onThought, signal);
+    const res = await streamInteraction(payload, onThought, signal, onArgumentsDelta);
     if (signal?.aborted) throw new CancelledError();
     if (res.id) prevId = res.id;
 
