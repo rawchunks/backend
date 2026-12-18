@@ -427,6 +427,12 @@ export function defaultTransitionFrames(transition: Transition, slotFrames: numb
       return Math.min(maxFrames, 3);
     case 'whip':
       return Math.min(maxFrames, 4);
+    case 'zoom':
+      return Math.min(maxFrames, 7);
+    case 'blur':
+    case 'iris':
+    case 'radial':
+      return Math.min(maxFrames, 8);
     case 'dissolve':
       return Math.min(maxFrames, 9);
     case 'fade':
