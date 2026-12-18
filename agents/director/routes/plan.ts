@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { z } from 'zod';
+import { DEFAULT_VIDEO_STYLE, normalizeVideoStyles } from '../../../options/catalog.js';
 import { registerDirectorPayment, requireSessionPayment } from '../../../broker/payment.js';
 import { PRICING, type Config } from '../../../broker/pricing.js';
 import { RequestError } from '../../../databases/error.js';
@@ -20,7 +21,7 @@ import {
 } from '../plan.js';
 import { computeRenderSec } from '../rhythm.js';
 import { analyzeSong, analyzeSongFast, awaitDirectorSongContext } from '../song.js';
-import { createIdleWip, findShot, getWip, saveWip, selectTake, upsertJob } from '../state.js';
+import { createIdleWip, deriveStage, findShot, getWip, saveWip, selectTake, upsertJob } from '../state.js';
 import { runDirectorTurn } from '../storyboard.js';
 import { MAX_ASSETS, MAX_CONCEPT_FREE_EDITS, type Wip } from '../types.js';
 import { warmVideoFleet } from '../worker.js';
@@ -42,7 +43,9 @@ function runConceptsStream(
   reply: FastifyReply,
   opts: { isFollowUp: boolean }
 ) {
-  const { songId, instruction, quality } = getDirectorState(request).input as z.infer<typeof conceptsBody>;
+  const { songId, instruction, quality, style, styles } = getDirectorState(request).input as z.infer<typeof conceptsBody>;
+  const hasExplicitStyles = styles !== undefined || style !== undefined;
+  const resolvedStyles = hasExplicitStyles ? normalizeVideoStyles(styles, style) : undefined;
 
   return (async () => {
     if (!(await authorizeSongOrReply(request, reply, songId))) return;
@@ -72,6 +75,10 @@ function runConceptsStream(
         const wip = await mutateWip(songId, async (existing) => {
           const next = existing ?? createIdleWip(songId, quality ?? '720p');
           if (quality) next.quality = quality;
+          if (resolvedStyles !== undefined) {
+            next.styles = resolvedStyles;
+            next.style = resolvedStyles[0] ?? DEFAULT_VIDEO_STYLE;
+          }
           upsertJob(next, jobRec);
           return saveWip(next);
         });
@@ -80,16 +87,28 @@ function runConceptsStream(
         warmVideoFleet(songId, 6);
         emitBoth({ type: 'wip', wip });
 
-        void awaitDirectorSongContext(songId, job.signal).catch((ctxErr) => {
-          request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Background song context warmup failed');
+        const prepared = await awaitDirectorSongContext(songId, job.signal, (status) => {
+          emitBoth({
+            type: 'step',
+            stepId: 'sync-context',
+            status,
+            label:
+              status === 'running'
+                ? 'Syncing stems, rhythm & lyric timestamps'
+                : 'Synced stems, rhythm & lyric timestamps',
+          });
+        }).catch((ctxErr) => {
+          request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Song context warmup failed');
+          return null;
         });
         if (await job.checkCancelled()) throw new CancelledError();
 
         const res = await proposeConcepts({
           wip,
-          score: fastCheck.score,
+          score: prepared?.score ?? fastCheck.score,
           instruction,
           isFollowUp: opts.isFollowUp && Boolean(wip.concepts?.options.length),
+          skipWipSave: true,
           signal: job.signal,
           emit: (ev: Event) => {
             if (ev.type === 'done') return;
@@ -100,12 +119,21 @@ function runConceptsStream(
         await settle(async () => {
           const finalWip = await mutateWip(songId, async (existing) => {
             const latest = existing ?? res.wip;
-            latest.concepts = res.wip.concepts;
+            if (res.wip.concepts) {
+              latest.concepts = {
+                ...res.wip.concepts,
+                messages: mergeMessagesById(latest.concepts?.messages, res.wip.concepts.messages),
+              };
+            }
             latest.quality = res.wip.quality;
+            if (res.wip.style) latest.style = res.wip.style;
+            if (Array.isArray(res.wip.styles)) latest.styles = res.wip.styles;
             latest.error = null;
             upsertJob(latest, { ...jobRec, status: 'done' });
+            latest.stage = deriveStage(latest);
             return saveWip(latest);
           });
+          res.pruneObsolete?.(finalWip);
           emitBoth({ type: 'wip', wip: finalWip });
           return { type: 'done', summary: res.summary, wip: finalWip };
         }, true);
@@ -182,7 +210,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
       ],
     },
     async (request, reply) => {
-      const { songId, conceptId, instruction } = getDirectorState(request).input as z.infer<typeof conceptSingleBody>;
+      const { songId, conceptId, instruction, style } = getDirectorState(request).input as z.infer<typeof conceptSingleBody>;
       if (!(await authorizeSongOrReply(request, reply, songId))) return;
 
       const fastCheck = await analyzeSongFast(songId);
@@ -212,16 +240,29 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
           await registerDirectorPayment(request, songId, jobRec.id);
           emitBoth({ type: 'wip', wip });
 
-          void awaitDirectorSongContext(songId, job.signal).catch((ctxErr) => {
-            request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Background song context warmup failed');
+          const prepared = await awaitDirectorSongContext(songId, job.signal, (status) => {
+            emitBoth({
+              type: 'step',
+              stepId: 'sync-context',
+              status,
+              label:
+                status === 'running'
+                  ? 'Syncing stems, rhythm & lyric timestamps'
+                  : 'Synced stems, rhythm & lyric timestamps',
+            });
+          }).catch((ctxErr) => {
+            request.log.warn({ err: ctxErr, songId }, '[DirectorPlan] Song context warmup failed');
+            return null;
           });
           if (await job.checkCancelled()) throw new CancelledError();
 
           const res = await refineConcept({
             wip,
-            score: fastCheck.score,
+            score: prepared?.score ?? fastCheck.score,
             conceptId,
             instruction,
+            style,
+            skipWipSave: true,
             signal: job.signal,
             emit: (ev: Event) => {
               if (ev.type === 'done') return;
@@ -232,11 +273,32 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
           await settle(async () => {
             const finalWip = await mutateWip(songId, async (existing) => {
               const latest = existing ?? res.wip;
-              latest.concepts = res.wip.concepts;
+              if (res.wip.concepts) {
+                if (!latest.concepts) {
+                  latest.concepts = res.wip.concepts;
+                } else {
+                  const refined = res.wip.concepts.options.find((c) => c.id === conceptId);
+                  const nextOptions = [...latest.concepts.options];
+                  if (refined) {
+                    const matchIdx = nextOptions.findIndex((c) => c.id === refined.id);
+                    if (matchIdx >= 0) nextOptions[matchIdx] = refined;
+                  }
+                  latest.concepts = {
+                    ...latest.concepts,
+                    options: nextOptions,
+                    selectedId: res.wip.concepts.selectedId,
+                    editsUsed: Math.max(latest.concepts.editsUsed ?? 0, res.wip.concepts.editsUsed),
+                    messages: mergeMessagesById(latest.concepts.messages, res.wip.concepts.messages),
+                  };
+                }
+              }
+              if (res.wip.style) latest.style = res.wip.style;
               latest.error = null;
               upsertJob(latest, { ...jobRec, status: 'done' });
+              latest.stage = deriveStage(latest);
               return saveWip(latest);
             });
+            res.pruneObsolete?.(finalWip);
             emitBoth({ type: 'wip', wip: finalWip });
             return { type: 'done', summary: res.summary, wip: finalWip };
           }, true);
@@ -294,7 +356,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
       ],
     },
     async (request, reply) => {
-      const { songId, instruction, sectionId, shotId, quality } = getDirectorState(request).input as z.infer<
+      const { songId, instruction, sectionId, shotId, quality, style } = getDirectorState(request).input as z.infer<
         typeof storyboardBody
       >;
       if (!(await authorizeSongOrReply(request, reply, songId))) return;
@@ -324,6 +386,10 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
           const wip = await mutateWip(songId, async (existing) => {
             const next = existing ?? createIdleWip(songId, quality ?? '720p');
             if (quality) next.quality = quality;
+            if (style) {
+              next.style = style;
+              next.styles = normalizeVideoStyles(null, style);
+            }
             upsertJob(next, jobRec);
             return saveWip(next);
           });
@@ -389,6 +455,7 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
               mergePlanIntoLatest(latest, wip, { sectionId, shotId });
               latest.messages = mergeMessagesById(latest.messages, wip.messages);
               latest.quality = wip.quality;
+              if (wip.style) latest.style = wip.style;
               latest.sketchPromptPending = wip.sketchPromptPending;
               latest.error = null;
               upsertJob(latest, { ...jobRec, status: 'done' });
@@ -428,6 +495,14 @@ export function registerPlanRoutes(fastify: FastifyInstance): void {
       const wip = await mutateWip(songId, async (existing) => {
         const cur = existing ?? createIdleWip(songId);
         if (parsed.data.quality) cur.quality = parsed.data.quality;
+        if (parsed.data.styles !== undefined) {
+          const normalized = normalizeVideoStyles(parsed.data.styles);
+          cur.styles = normalized;
+          cur.style = normalized[0] ?? DEFAULT_VIDEO_STYLE;
+        } else if (parsed.data.style !== undefined) {
+          cur.style = parsed.data.style;
+          cur.styles = normalizeVideoStyles(null, parsed.data.style);
+        }
         if (cur.plan) {
           const b = cur.plan.bible;
           if (parsed.data.concept !== undefined) b.concept = parsed.data.concept.trim();
