@@ -502,30 +502,6 @@ async function downloadMasterAudio(
   }
 }
 
-/**
- * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
- * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
- */
-async function downloadMasterAudioMp3(
-  songAudioUrl: string,
-  dir: string,
-  signal?: AbortSignal
-): Promise<string | null> {
-  if (!songAudioUrl) return null;
-  if (signal?.aborted) throw new CancelledError();
-  try {
-    const { buffer } = await readAudio(songAudioUrl);
-    if (!buffer.length) return null;
-    if (signal?.aborted) throw new CancelledError();
-    const mp3 = await transcodeAudioToMp3(buffer, { sampleRate: 48000, kbps: 192 });
-    const audioPath = join(dir, 'master.mp3');
-    await writeFile(audioPath, mp3);
-    return audioPath;
-  } catch {
-    return null;
-  }
-}
-
 export interface Segment {
   path: string;
   frames: number;
@@ -692,49 +668,6 @@ export async function joinSegmentsFfmpeg(opts: {
   return { path: outPath, frames: cumFrames, inTx: segments[0].inTx };
 }
 
-/**
- * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic via our pure-Rust `media` CLI.
- * Uses lossless H.264 bitstream-copy concat when no crossfade is present, or streaming YUV420p xfade + MP3-in-MP4 mux.
- */
-async function joinSegments(opts: {
-  segments: Segment[];
-  outPath: string;
-  profile: VideoProfile;
-  audioMp3Path?: string | null;
-  signal?: AbortSignal;
-}): Promise<Segment> {
-  const { segments, outPath, profile, audioMp3Path, signal } = opts;
-  if (segments.length === 0) {
-    throw new Error('Cannot join empty segment list');
-  }
-
-  const spec = {
-    segments: segments.map((seg, i) => ({
-      path: seg.path,
-      frames: seg.frames,
-      transition: i > 0 && seg.inTx ? seg.inTx.name : null,
-      transitionFrames: i > 0 && seg.inTx ? seg.inTx.frames : 0,
-    })),
-    outputPath: outPath,
-    width: profile.width,
-    height: profile.height,
-    fps: profile.fps,
-    targetBitrateKbps: profile.targetBitrateKbps,
-    maxBitrateKbps: profile.maxBitrateKbps,
-    gopFrames: profile.gopFrames,
-    audioMp3Path: audioMp3Path ?? null,
-  };
-
-  const { stdout } = await runMedia(['join', '--spec', JSON.stringify(spec)], 300_000, signal);
-  const parsed = JSON.parse(stdout.toString('utf8')) as { frames?: number };
-  const totalFrames =
-    typeof parsed.frames === 'number' && parsed.frames > 0
-      ? parsed.frames
-      : segments.reduce((sum, s) => sum + s.frames, 0);
-
-  return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
-}
-
 export interface Options {
   edl?: Edl | null;
   songAudioUrl?: string | null;
@@ -745,7 +678,7 @@ export interface Options {
 }
 
 /**
- * EDL-Driven Beat-Locked Master Assembler (Cisco OpenH264 + MP3-in-MP4).
+ * EDL-Driven Beat-Locked Master Assembler (Hybrid C1: Rust `probe` + FFmpeg `libx264` High + 256k AAC).
  */
 export async function assemblePreview(
   wip: Wip,
@@ -780,11 +713,10 @@ export async function assemblePreview(
 
   const targetResolution: Resolution = opts.outputResolution ?? wip.quality;
   const profile = buildVideoProfile(targetResolution, totalDurationSec);
-  const { width, height } = profile;
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-asm-'));
 
   try {
-    const audioPromise = songAudioUrl ? downloadMasterAudioMp3(songAudioUrl, dir, signal) : Promise.resolve(null);
+    const audioPromise = songAudioUrl ? downloadMasterAudio(songAudioUrl, dir, signal) : Promise.resolve(null);
     const segments: Segment[] = new Array(allPlanShots.length);
     let normalizedCount = 0;
 
@@ -849,25 +781,20 @@ export async function assemblePreview(
               segments: score.segments ?? [],
             });
 
-            const spec = {
+            await normalizeSegmentFfmpeg({
               inputPath: rawPath,
               outputPath: segPath,
               trimInSec: round3(trimIn),
-              width,
-              height,
-              fps: profile.fps,
               frames: neededFrames,
               speedFactor: effectiveSpeed,
-              targetBitrateKbps: profile.targetBitrateKbps,
-              maxBitrateKbps: profile.maxBitrateKbps,
-              gopFrames: profile.gopFrames,
+              profile,
               punch: effectiveTx === 'punch',
               accent: effectiveAccent,
               accentHitsSec,
-              grade: grade ?? null,
-            };
-
-            await runMedia(['normalize-segment', '--spec', JSON.stringify(spec)], 120_000, signal);
+              grade,
+              needsTpad: clipDurationSec - trimIn < neededSourceSec + 0.15,
+              signal,
+            });
           } finally {
             await rm(rawPath, { force: true }).catch(() => {});
           }
@@ -875,33 +802,23 @@ export async function assemblePreview(
           const stillPath = join(dir, `still_${i}.jpg`);
           await downloadClipToDisk(shot.startFrame.url, shot.startFrame.key, stillPath, signal);
           try {
-            const spec = {
+            await stillToMp4Ffmpeg({
               inputPath: stillPath,
               outputPath: segPath,
-              width,
-              height,
-              fps: profile.fps,
               frames: neededFrames,
-              targetBitrateKbps: profile.targetBitrateKbps,
-              maxBitrateKbps: profile.maxBitrateKbps,
-              gopFrames: profile.gopFrames,
-            };
-            await runMedia(['still-to-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
+              profile,
+              signal,
+            });
           } finally {
             await rm(stillPath, { force: true }).catch(() => {});
           }
         } else {
-          const spec = {
+          await blackMp4Ffmpeg({
             outputPath: segPath,
-            width,
-            height,
-            fps: profile.fps,
             frames: neededFrames,
-            targetBitrateKbps: profile.targetBitrateKbps,
-            maxBitrateKbps: profile.maxBitrateKbps,
-            gopFrames: profile.gopFrames,
-          };
-          await runMedia(['black-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
+            profile,
+            signal,
+          });
         }
 
         segments[i] = { path: segPath, frames: neededFrames, inTx: incomingTxList[i] };
@@ -939,11 +856,12 @@ export async function assemblePreview(
             continue;
           }
           const chunkPath = join(dir, `xfade_${runIdx}_${pass}_${start}.mp4`);
-          const joined = await joinSegments({
+          const joined = await joinSegmentsFfmpeg({
             segments: group,
             outPath: chunkPath,
+            dir,
             profile,
-            audioMp3Path: null,
+            audioPath: null,
             signal,
           });
           next.push(joined);
@@ -960,18 +878,19 @@ export async function assemblePreview(
     const finalSegments: Segment[] = new Array(runs.length);
     await runPool(
       runs,
-      3,
+      XFADE_CONCURRENCY,
       async (run, rIdx) => {
         finalSegments[rIdx] = await reduceXfadeRun(run, rIdx);
       },
       signal
     );
 
-    await joinSegments({
+    await joinSegmentsFfmpeg({
       segments: finalSegments,
       outPath,
+      dir,
       profile,
-      audioMp3Path: masterAudioPath,
+      audioPath: masterAudioPath,
       signal,
     });
 
