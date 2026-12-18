@@ -1,5 +1,6 @@
 import { assertId, valkey, valkeyWips, valkeyWipsReader } from '../../broker/valkey.js';
 import { WIP_TTL_SECONDS } from '../../broker/wip.js';
+import { DEFAULT_VIDEO_STYLE } from '../../options/catalog.js';
 import { CancelledError } from './jobs.js';
 import {
   MAX_TAKES,
@@ -41,6 +42,8 @@ export function createIdleWip(songId: string, quality: Quality = '720p'): Wip {
     rev: 0,
     stage: 'idle',
     quality,
+    style: DEFAULT_VIDEO_STYLE,
+    styles: [],
     updatedAt: Date.now(),
     concepts: null,
     sketchPromptPending: false,
