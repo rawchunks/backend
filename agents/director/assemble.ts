@@ -271,6 +271,154 @@ function x264VideoArgs(profile: VideoProfile): string[] {
 }
 
 /**
+ * Build an FFmpeg video filtergraph for fast streaming segment normalization:
+ * - Conditional clone-tail safety (`tpad`) when source clip is shorter than target slot;
+ * - Smooth sub-frame speed-fit via `fps=48,tblend=all_mode=average,fps=24` when `speedFactor != 1.0`;
+ * - Fast SIMD bicubic aspect-fill scale + crop + quadratic eased `punch` zoom;
+ * - 3-way RGB `colorbalance` + slice-threaded `lutyuv` brightness/contrast/sat;
+ * - WCAG-safe beat-synced `hue` accents (`pulse`, `ramp`, `strobe`);
+ * - Optional optical `vignette` and subtle temporal `noise` grain;
+ * - Exact 0-based monotonic 24fps PTS (`setpts=N/(24*TB)`).
+ */
+export function buildNormalizeFilterGraph(opts: {
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+  speedFactor: number;
+  punch: boolean;
+  accent: Accent;
+  accentHitsSec: number[];
+  grade?: Grade;
+  needsTpad?: boolean;
+}): string {
+  const { width, height, fps, frames, speedFactor, punch, accent, accentHitsSec, grade, needsTpad = true } = opts;
+  const filters: string[] = [];
+
+  if (needsTpad) {
+    filters.push('tpad=stop_mode=clone:stop_duration=4');
+  }
+
+  if (Math.abs(speedFactor - 1.0) > 0.004) {
+    filters.push(`setpts=PTS/${speedFactor.toFixed(4)}`);
+    filters.push(`fps=${fps * 2}`);
+    filters.push('tblend=all_mode=average');
+    filters.push(`fps=${fps}`);
+  } else {
+    filters.push(`fps=${fps}`);
+  }
+
+  filters.push(`setpts=N/(${fps}*TB)`);
+  filters.push(
+    `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=bicubic`,
+  );
+  filters.push(`crop=${width}:${height}`);
+
+  if (punch) {
+    filters.push(
+      `scale=w='trunc((iw*(1+0.065*pow(max(0,1-t/0.35),2)))/2)*2':h='trunc((ih*(1+0.065*pow(max(0,1-t/0.35),2)))/2)*2':eval=frame:flags=bilinear`,
+    );
+    filters.push(`crop=${width}:${height}`);
+  }
+
+  filters.push('setsar=1');
+
+  if (grade) {
+    if (grade.shadows || grade.midtones || grade.highlights) {
+      const s = grade.shadows ?? [0, 0, 0];
+      const m = grade.midtones ?? [0, 0, 0];
+      const h = grade.highlights ?? [0, 0, 0];
+      filters.push(
+        `colorbalance=rs=${s[0]}:gs=${s[1]}:bs=${s[2]}:rm=${m[0]}:gm=${m[1]}:bm=${m[2]}:rh=${h[0]}:gh=${h[1]}:bh=${h[2]}:pl=1`,
+      );
+    }
+
+    const needsLut =
+      Math.abs(grade.brightness) >= 0.005 ||
+      Math.abs(grade.contrast - 1) >= 0.01 ||
+      Math.abs(grade.saturation - 1) >= 0.01;
+    if (needsLut) {
+      const lumaShift = round3(grade.brightness * 255);
+      filters.push(
+        `lutyuv=y='clip((val-128)*${grade.contrast}+128+(${lumaShift}),0,255)':u='clip((val-128)*${grade.saturation}+128,0,255)':v='clip((val-128)*${grade.saturation}+128,0,255)'`,
+      );
+    }
+  }
+
+  const durSec = Math.max(0.25, frames / fps);
+  if (accent === 'ramp') {
+    filters.push(`hue=b='${(0.65 / durSec).toFixed(4)}*t-0.25'`);
+  } else if ((accent === 'pulse' || accent === 'strobe') && accentHitsSec.length > 0) {
+    const amp = accent === 'strobe' ? 1.15 : 0.72;
+    const widthSec = accent === 'strobe' ? 0.055 : 0.085;
+    const terms = accentHitsSec.map((hit) => `exp(-pow((t-${hit.toFixed(3)})/${widthSec},2))`);
+    filters.push(`hue=b='${amp}*(${terms.join('+')})'`);
+  }
+
+  if (grade?.vignette) {
+    filters.push('vignette=angle=PI/5');
+  }
+  if (grade?.grain && grade.grain > 0) {
+    filters.push(`noise=alls=${grade.grain}:allf=t+u`);
+  }
+
+  filters.push('format=yuv420p');
+  return filters.join(',');
+}
+
+/**
+ * Normalize one video clip into an exact-frame, color-graded, BT.709 High-profile H.264 segment.
+ */
+export async function normalizeSegmentFfmpeg(opts: {
+  inputPath: string;
+  outputPath: string;
+  trimInSec: number;
+  frames: number;
+  speedFactor: number;
+  profile: VideoProfile;
+  punch: boolean;
+  accent: Accent;
+  accentHitsSec: number[];
+  grade?: Grade;
+  needsTpad?: boolean;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const {
+    inputPath,
+    outputPath,
+    trimInSec,
+    frames,
+    speedFactor,
+    profile,
+    punch,
+    accent,
+    accentHitsSec,
+    grade,
+    needsTpad,
+    signal,
+  } = opts;
+  const vf = buildNormalizeFilterGraph({
+    width: profile.width,
+    height: profile.height,
+    fps: profile.fps,
+    frames,
+    speedFactor,
+    punch,
+    accent,
+    accentHitsSec,
+    grade,
+    needsTpad,
+  });
+
+  const args: string[] = ['-y'];
+  if (trimInSec > 0.005) {
+    args.push('-ss', round3(trimInSec).toFixed(3));
+  }
+  args.push('-i', inputPath, '-an', '-vf', vf, '-frames:v', String(frames), ...x264VideoArgs(profile), outputPath);
+  await runFfmpeg(args, 180_000, signal);
+}
+
+/**
  * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
  * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
  */
