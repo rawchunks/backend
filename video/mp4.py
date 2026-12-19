@@ -1156,7 +1156,7 @@ def _waveform_to_channels_first(waveform: Any) -> Any:
 
 
 def encode_pcm_to_mp3(waveform: Any, sample_rate: int, kbps: int = 192) -> bytes | None:
-    """Encode float32 PCM audio to patent-free MPEG-1 Layer III MP3 via MIT `dsp==0.3.5`."""
+    """Encode float32 PCM audio to patent-free MPEG-1 Layer III MP3 via MIT `dsp`."""
     dsp = _try_import_dsp()
     if dsp is None or not callable(getattr(dsp, "encode_mp3", None)):
         return None
