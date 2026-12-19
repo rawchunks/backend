@@ -119,11 +119,12 @@ import config
 import media
 import mp4
 import msr
-from upscale import Upscaler
+from upscale import Upscaler, resolve_target_dimensions
 
 logger = logging.getLogger("rawchunks.video.runner")
 
 _LOADED_MEGACACHE_BYTES = 0
+_MEGACACHE_LOADED = False
 
 
 class GenerationCancelledError(RuntimeError):
@@ -175,6 +176,30 @@ def create_cancel_flag_file(path: str) -> CancelFlag:
 
 def get_loaded_megacache_bytes() -> int:
     return _LOADED_MEGACACHE_BYTES
+
+
+def load_megacache() -> bool:
+    """Idempotently load the pre-baked PyTorch sm_120 Mega-Cache (shared by FLUX Klein and LTX-2.5)."""
+    global _LOADED_MEGACACHE_BYTES, _MEGACACHE_LOADED
+    if _MEGACACHE_LOADED:
+        return True
+    mc_path = os.environ.get("LTX_MEGACACHE_PATH", config.MEGACACHE_PATH).strip()
+    if not mc_path:
+        return False
+    p = Path(mc_path)
+    if not p.exists() or not hasattr(torch.compiler, "load_cache_artifacts"):
+        return False
+    t0 = time.monotonic()
+    try:
+        blob = p.read_bytes()
+        torch.compiler.load_cache_artifacts(blob)
+        _LOADED_MEGACACHE_BYTES = len(blob)
+        _MEGACACHE_LOADED = True
+        logger.info("loaded PyTorch Mega-Cache %s (%.2f MB) in %.2fs", p.name, len(blob) / 1e6, time.monotonic() - t0)
+        return True
+    except Exception as exc:
+        logger.warning("PyTorch Mega-Cache load skipped (%s): %s", p, exc)
+        return False
 
 
 def export_megacache(export_path: str | Path | None = None) -> tuple[Path, int] | None:
