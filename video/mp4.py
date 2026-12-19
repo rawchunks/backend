@@ -542,19 +542,28 @@ class OpenH264Encoder:
 
         fmt = ctypes.c_int(VIDEO_FORMAT_I420)
         self._vtbl.SetOption(self._enc, ENCODER_OPTION_DATAFORMAT, ctypes.byref(fmt))
+        self._y_size = self.width * self.height
+        self._uv_size = (self.width // 2) * (self.height // 2)
+        self._frame_bytes = self._y_size + 2 * self._uv_size
+        self._i420_scratch = (ctypes.c_ubyte * self._frame_bytes)()
+        self._i420_scratch_mv = memoryview(self._i420_scratch).cast("B")
         self._closed = False
 
     def encode_i420(self, yuv_frame: bytes | bytearray | memoryview, timestamp_ms: int = 0) -> tuple[list[bytes], bool]:
         if self._closed:
             raise RuntimeError("OpenH264Encoder is closed")
-        y_size = self.width * self.height
-        uv_size = (self.width // 2) * (self.height // 2)
-        expected = y_size + 2 * uv_size
-        raw = bytes(yuv_frame)
-        if len(raw) != expected:
-            raise ValueError(f"Expected {expected} I420 bytes for {self.width}x{self.height}, got {len(raw)}")
+        y_size = self._y_size
+        uv_size = self._uv_size
+        expected = self._frame_bytes
+        mv = memoryview(yuv_frame).cast("B")
+        if len(mv) != expected:
+            raise ValueError(f"Expected {expected} I420 bytes for {self.width}x{self.height}, got {len(mv)}")
 
-        buf = (ctypes.c_ubyte * expected).from_buffer_copy(raw)
+        if not mv.readonly and mv.c_contiguous:
+            buf = (ctypes.c_ubyte * expected).from_buffer(mv)
+        else:
+            self._i420_scratch_mv[:] = mv
+            buf = self._i420_scratch
         base = ctypes.addressof(buf)
         pic = SSourcePicture()
         pic.iColorFormat = VIDEO_FORMAT_I420
