@@ -287,17 +287,20 @@ def ndjson_response(
                 on_cancel()
 
         watcher = asyncio.create_task(watch_disconnect(request, done_ev, _handle_disconnect))
+        stream_completed = False
         try:
             while True:
                 item = await asyncio.to_thread(out_q.get)
                 if item is None:
+                    stream_completed = True
                     break
                 yield item
         finally:
             client_gone_ev.set()
             done_ev.set()
             watcher.cancel()
-            on_cancel()
+            if not stream_completed:
+                on_cancel()
             eng.cancellation_registry.unregister(req_id)
 
     return StreamingResponse(_async_stream(), media_type="application/x-ndjson")
