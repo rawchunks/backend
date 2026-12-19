@@ -1903,9 +1903,14 @@ class SingleGpuRunner:
         kind: str,
         job: dict[str, Any],
         shot_gpu_guard: Callable[[], Any] | None = None,
+        embed_loader: Callable[[str | None, str | None, str | None], bytes] | None = None,
     ) -> Iterator[dict[str, Any]]:
         if kind == "stanza":
-            return self._core.execute_stanza_job(job, shot_gpu_guard=shot_gpu_guard)
+            return self._core.execute_stanza_job(
+                job,
+                shot_gpu_guard=shot_gpu_guard,
+                embed_loader=embed_loader,
+            )
         if kind == "edit":
             return self._core.execute_edit_job(job)
         if kind == "upscale":
