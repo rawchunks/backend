@@ -2,7 +2,12 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+import config
+
+Aspect = Literal["16:9", "9:16", "1:1", "4:5"]
+ImageFormat = Literal["jpeg", "png"]
 
 
 class Job(BaseModel):
@@ -50,6 +55,7 @@ class Picture(BaseModel):
     height: int = Field(768, ge=64, le=4096)
     bboxes: list[dict[str, Any]] | None = None
     mode: Literal["compose", "edit"] = "compose"
+    format: ImageFormat = "jpeg"
     steps: int | None = Field(default=None, ge=4, le=16)
     seed: int | None = None
 
@@ -72,8 +78,23 @@ class EncodeRequest(BaseModel):
 class GenerateRequest(Job, Shot):
     neg_prompt_embeds_b64: str | None = None
     tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    aspect: Aspect | None = None
+    width: int | None = None
+    height: int | None = None
     fps: float = Field(24.0, ge=24.0, le=50.0)
     carry_video_b64: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_dimensions(self) -> "GenerateRequest":
+        if self.width is not None or self.height is not None:
+            config.resolve_dimensions(
+                self.tier,
+                aspect=self.aspect,
+                width=self.width,
+                height=self.height,
+                num_frames=self.num_frames,
+            )
+        return self
 
 
 class StanzaShotSpec(Shot):
