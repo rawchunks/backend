@@ -1543,6 +1543,76 @@ def _score_gender(vec: np.ndarray, male_ref: np.ndarray, female_ref: np.ndarray)
     return gender, margin, conf
 
 
+def _cluster_foreground_vocalists(
+    embs: np.ndarray,
+    is_foreground: np.ndarray,
+    male_ref: np.ndarray,
+    female_ref: np.ndarray,
+) -> tuple[int, np.ndarray, list[np.ndarray]]:
+    """Cluster foreground NAP embeddings into 1 (solo) or 2 (duet) vocalists using average-linkage cosine hierarchy."""
+    fg_idx = np.flatnonzero(is_foreground)
+    if fg_idx.size == 0:
+        cent = l2_normalize(np.mean(embs, axis=0))
+        return 1, np.zeros(embs.shape[0], dtype=np.int32), [cent]
+
+    if fg_idx.size < 6:
+        cent = l2_normalize(np.mean(embs[fg_idx], axis=0))
+        return 1, np.zeros(embs.shape[0], dtype=np.int32), [cent]
+
+    fg_embs = embs[fg_idx]
+    cond_dist = np.clip(pdist(fg_embs, metric="cosine"), 0.0, 2.0)
+    if cond_dist.size > 0 and np.all(np.isfinite(cond_dist)):
+        Z = linkage(cond_dist, method="average")
+        labels = fcluster(Z, t=2, criterion="maxclust") - 1
+        n0 = int(np.sum(labels == 0))
+        n1 = int(np.sum(labels == 1))
+        min_support = max(3, int(round(0.20 * fg_idx.size)))
+        if min(n0, n1) >= min_support:
+            dist_mat = squareform(cond_dist)
+            sil = _cosine_silhouette(dist_mat, labels)
+            c0 = l2_normalize(np.mean(fg_embs[labels == 0], axis=0))
+            c1 = l2_normalize(np.mean(fg_embs[labels == 1], axis=0))
+            inter_cos = float(np.dot(c0, c1))
+            _, d0, _ = _score_gender(c0, male_ref, female_ref)
+            _, d1, _ = _score_gender(c1, male_ref, female_ref)
+            opposite_gender = (d0 * d1 < 0.0) and min(abs(d0), abs(d1)) >= 0.08
+            if (opposite_gender and inter_cos <= 0.48) or (
+                not opposite_gender and sil >= 0.42 and inter_cos <= 0.48
+            ):
+                assign = np.where((embs @ c0) >= (embs @ c1), 0, 1).astype(np.int32)
+                centroids = [c0, c1]
+                if int(np.sum(assign[fg_idx] == 1)) > int(np.sum(assign[fg_idx] == 0)):
+                    assign = 1 - assign
+                    centroids = [c1, c0]
+                return 2, assign, centroids
+
+    # Opposite-gender coherent stanza check: detects a guest/stanza of the opposite gender even
+    # when the dominant singer spans 2 distinct vocal styles (e.g., whispered verse + belted chorus).
+    fg_margins = (fg_embs @ female_ref) - (fg_embs @ male_ref)
+    pos = np.flatnonzero(fg_margins >= 0.08)
+    neg = np.flatnonzero(fg_margins <= -0.08)
+    if pos.size >= 3 and neg.size >= 3:
+        c_pos = l2_normalize(np.mean(fg_embs[pos], axis=0))
+        c_neg = l2_normalize(np.mean(fg_embs[neg], axis=0))
+        _, m_pos, _ = _score_gender(c_pos, male_ref, female_ref)
+        _, m_neg, _ = _score_gender(c_neg, male_ref, female_ref)
+        min_grp = fg_embs[pos] if pos.size <= neg.size else fg_embs[neg]
+        n_m = int(min_grp.shape[0])
+        sim_m = min_grp @ min_grp.T
+        intra_cos = float((np.sum(sim_m) - n_m) / max(1, n_m * (n_m - 1)))
+        inter_cos = float(np.dot(c_pos, c_neg))
+        if m_pos >= 0.12 and m_neg <= -0.12 and intra_cos >= 0.55 and (intra_cos - inter_cos) >= 0.15:
+            assign = np.where((embs @ c_pos) >= (embs @ c_neg), 0, 1).astype(np.int32)
+            centroids = [c_pos, c_neg]
+            if int(np.sum(assign[fg_idx] == 1)) > int(np.sum(assign[fg_idx] == 0)):
+                assign = 1 - assign
+                centroids = [c_neg, c_pos]
+            return 2, assign, centroids
+
+    cent = l2_normalize(np.mean(fg_embs, axis=0))
+    return 1, np.zeros(embs.shape[0], dtype=np.int32), [cent]
+
+
 def create_app(registry: ModelRegistry | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
