@@ -892,6 +892,17 @@ def prefetch_anchor_embeds(embed_ids: Sequence[str]) -> None:
     threading.Thread(target=_worker, name="embed-prefetch", daemon=True).start()
 
 
+def resolve_embed_bytes(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> bytes | None:
+    if embeds_b64:
+        return base64.b64decode(embeds_b64)
+    cached = embed_cache.get_bytes(embed_id)
+    if cached is not None:
+        return cached
+    if prompt:
+        return embed_cache.get_bytes(embed_cache.key_for_prompt(prompt))
+    return None
+
+
 def resolve_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | None:
     if embeds_b64:
         return embeds_b64
@@ -913,8 +924,12 @@ def ensure_prompt_embeds_batch(prompts: Sequence[str]) -> tuple[list[str], int]:
     if missing_map:
         miss_keys = list(missing_map.keys())
         miss_prompts = [missing_map[k] for k in miss_keys]
-        encoded = engine.encode_prompts(miss_prompts)
-        embed_cache.put_keyed(list(zip(miss_keys, encoded, strict=True)))
+        if type(engine).encode_prompts is not Engine.encode_prompts or "encode_prompts" in engine.__dict__:
+            encoded = engine.encode_prompts(miss_prompts)
+            embed_cache.put_keyed(list(zip(miss_keys, encoded, strict=True)))
+        else:
+            encoded_bytes = engine.encode_prompts_bytes(miss_prompts)
+            embed_cache.put_bytes(list(zip(miss_keys, encoded_bytes, strict=True)))
     return embed_ids, len(embed_ids) - len(missing_map)
 
 
