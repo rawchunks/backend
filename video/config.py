@@ -210,6 +210,9 @@ LORA_RELS: dict[str, str] = {
     "refine": "loras/ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
     "clean_plate": "loras/ltx-2.5-22b-ic-lora-clean-plate-1.0.safetensors",
     "day_to_night": "loras/ltx-2.5-22b-ic-lora-day-to-night-0.9.safetensors",
+    "layout": "loras/ltx-2.5-22b-ic-lora-layout-to-render-1.0.safetensors",
+    "alpha": "loras/ltx-2.5-22b-ic-lora-alpha-gen-0.9.safetensors",
+    "ingredients": "loras/ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors",
 }
 
 DEV_TRANSFORMER_PATH = MODELS_DIR / REL_TRANSFORMER_DEV
