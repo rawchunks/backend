@@ -105,10 +105,26 @@ class StanzaShotSpec(Shot):
 
 class StanzaRequest(Job):
     tier: Literal["draft", "standard", "hd", "cinema"] = "standard"
+    aspect: Aspect | None = None
+    width: int | None = None
+    height: int | None = None
     fps: float = Field(24.0, ge=24.0, le=50.0)
     neg_prompt_embeds_b64: str | None = None
     ref_images_b64: dict[str, str] = Field(default_factory=dict)
     shots: list[StanzaShotSpec] = Field(..., min_length=1, max_length=24)
+
+    @model_validator(mode="after")
+    def _validate_dimensions(self) -> "StanzaRequest":
+        if self.width is not None or self.height is not None:
+            max_frames = max(sh.num_frames for sh in self.shots)
+            config.resolve_dimensions(
+                self.tier,
+                aspect=self.aspect,
+                width=self.width,
+                height=self.height,
+                num_frames=max_frames,
+            )
+        return self
 
 
 class EditRequest(Job):
