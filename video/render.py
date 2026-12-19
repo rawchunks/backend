@@ -257,7 +257,14 @@ def _execute_stanza_local_stream(
 ) -> Iterator[bytes]:
     eng.engine._ensure_base_loaded()
     fps = stream.validate_fps(req.fps)
-    width, height = config.TIER_DIMENSIONS[req.tier]
+    max_frames = max(snap_frames_to_grid(sh.num_frames) for sh in req.shots)
+    width, height = _resolve_video_dims(
+        req.tier,
+        aspect=req.aspect,
+        width=req.width,
+        height=req.height,
+        num_frames=max_frames,
+    )
     eng.engine.ensure_job_weights(needs_hq_dev=any(sh.hq_dev for sh in req.shots), needs_conv_vae=(req.tier == "draft"))
 
     with tempfile.TemporaryDirectory(prefix="ltx-stanza-") as td:
@@ -268,6 +275,12 @@ def _execute_stanza_local_stream(
             p = stream.materialize_input(tmp, f"shared_{safe_name}.jpg", None, b64)
             if p is not None:
                 shared_refs[ref_id] = p
+
+        lazy_embed = eng.engine.mgpu is None
+        if lazy_embed and config.WORKER_ROLE != "all":
+            eng.prefetch_anchor_embeds(
+                [sh.prompt_embed_id for sh in req.shots if sh.prompt_embed_id and not sh.prompt_embeds_b64]
+            )
 
         shot_specs: list[dict[str, Any]] = []
         for idx, sh in enumerate(req.shots):
@@ -285,13 +298,20 @@ def _execute_stanza_local_stream(
                 carry_from_prev=sh.carry_from_prev,
                 allow_prev_carry=idx > 0,
                 exact_cut_frame_idx=sh.exact_cut_frame_idx,
+                resolve_embed=not lazy_embed,
             )
             shot_specs.append(spec)
 
+        neg_override = req.neg_prompt_embeds_b64 or (
+            None if eng.engine.has_resident_neg_embeds() else eng.engine.ensure_neg_embeds_b64()
+        )
         job_spec = {
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "fps": fps,
-            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or eng.engine.neg_embeds_b64,
+            "neg_prompt_embeds_b64": neg_override,
             "shared_refs": {k: str(v) for k, v in shared_refs.items()},
             "shots": shot_specs,
         }
@@ -361,21 +381,27 @@ async def generate_stanza(
                     payload["request_id"] = req_id
                     missing_idx: list[int] = []
                     for i, s in enumerate(payload["shots"]):
-                        cached_emb = eng.resolve_embed_b64(
-                            s.get("prompt_embeds_b64"), s.get("prompt_embed_id"), s.get("prompt")
-                        )
-                        if cached_emb:
-                            s["prompt_embeds_b64"] = cached_emb
-                        elif s.get("prompt"):
-                            missing_idx.append(i)
-                        s["prompt_embed_id"] = None
+                        if s.get("prompt_embeds_b64"):
+                            continue
+                        eid = s.get("prompt_embed_id")
+                        if eid and eng.embed_cache.has(eid):
+                            s["prompt_embed_id"] = eid
+                            s["prompt_embeds_b64"] = None
+                            continue
+                        prompt_text = s.get("prompt")
+                        if prompt_text:
+                            cand_eid = eng.embed_cache.key_for_prompt(prompt_text)
+                            if eng.embed_cache.has(cand_eid):
+                                s["prompt_embed_id"] = cand_eid
+                                s["prompt_embeds_b64"] = None
+                            else:
+                                missing_idx.append(i)
                     if missing_idx:
                         miss_prompts = [payload["shots"][i]["prompt"] for i in missing_idx]
                         embed_ids, _hits = eng.ensure_prompt_embeds_batch(miss_prompts)
                         for i, eid in zip(missing_idx, embed_ids, strict=True):
-                            payload["shots"][i]["prompt_embeds_b64"] = eng.embed_cache.get(eid)
-                    if not payload.get("neg_prompt_embeds_b64") and eng.engine.neg_embeds_b64:
-                        payload["neg_prompt_embeds_b64"] = eng.engine.neg_embeds_b64
+                            payload["shots"][i]["prompt_embed_id"] = eid
+                            payload["shots"][i]["prompt_embeds_b64"] = None
                     if cancel_ev.is_set() or client_gone_ev.is_set():
                         enqueue((json.dumps({"type": "cancelled"}) + "\n").encode("utf-8"))
                         return
