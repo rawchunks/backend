@@ -200,6 +200,7 @@ async def sketch_batch_endpoint(
 
     req_id = f"sketch-{uuid.uuid4().hex[:12]}"
     cancel_ev = eng.cancellation_registry.register(req_id, req_id)
+    done_ev = threading.Event()
 
     def _producer(enqueue, client_gone_ev: threading.Event) -> None:
         def _emit_line(obj: dict[str, Any]) -> bool:
@@ -214,7 +215,7 @@ async def sketch_batch_endpoint(
                         return
                     try:
                         item_refs = [decoded_shared[rid] for rid in item.ref_ids]
-                        jpeg_bytes, out_seed, _w, _h, infer_ms = eng.engine.generate_image(
+                        image_bytes, out_seed, _w, _h, infer_ms = eng.engine.generate_image(
                             prompt=item.prompt,
                             width=item.width,
                             height=item.height,
@@ -223,17 +224,10 @@ async def sketch_batch_endpoint(
                             seed=item.seed,
                             mode=item.mode,
                             steps=item.steps,
+                            format=item.format,
                             cancel_event=cancel_ev,
                         )
-                        if not _emit_line(
-                            {
-                                "id": item.id,
-                                "ok": True,
-                                "jpeg_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
-                                "seed": out_seed,
-                                "infer_ms": infer_ms,
-                            }
-                        ):
+                        if not _emit_line(_sketch_ok_event(item.id, item.format, image_bytes, out_seed, infer_ms)):
                             return
                     except HTTPException as exc:
                         if exc.status_code == 499:
@@ -267,6 +261,8 @@ async def sketch_batch_endpoint(
                 nonlocal pending_items
                 with pending_lock:
                     pending_items = max(0, pending_items - 1)
+                    if pending_items == 0:
+                        done_ev.set()
 
             def _remaining_items() -> int:
                 with pending_lock:
@@ -297,6 +293,7 @@ async def sketch_batch_endpoint(
                             "refs": [req.shared_refs[rid] for rid in item.ref_ids],
                             "bboxes": item.bboxes,
                             "mode": item.mode,
+                            "format": item.format,
                             "steps": item.steps,
                             "seed": item.seed,
                         }
@@ -316,13 +313,13 @@ async def sketch_batch_endpoint(
                         seed_hdr = resp.headers.get("x-seed")
                         ms_hdr = resp.headers.get("x-infer-ms")
                         _emit_line(
-                            {
-                                "id": item.id,
-                                "ok": True,
-                                "jpeg_b64": base64.b64encode(resp.content).decode("ascii"),
-                                "seed": int(seed_hdr) if seed_hdr and seed_hdr.lstrip("-").isdigit() else (item.seed or 0),
-                                "infer_ms": int(ms_hdr) if ms_hdr and ms_hdr.isdigit() else 0,
-                            }
+                            _sketch_ok_event(
+                                item.id,
+                                item.format,
+                                resp.content,
+                                int(seed_hdr) if seed_hdr and seed_hdr.lstrip("-").isdigit() else (item.seed or 0),
+                                int(ms_hdr) if ms_hdr and ms_hdr.isdigit() else 0,
+                            )
                         )
                         _mark_done()
 
@@ -349,7 +346,7 @@ async def sketch_batch_endpoint(
                         _emit_line({"id": rem.id, "ok": False, "error": "No Klein-ready burst worker available"})
                         _mark_done()
                     break
-                time.sleep(0.5 if not alive else 1.5)
+                done_ev.wait(timeout=0.5 if not alive else 1.5)
 
             for t in worker_threads.values():
                 t.join(timeout=2.0 if client_gone_ev.is_set() else None)
@@ -362,12 +359,14 @@ async def sketch_batch_endpoint(
                 fleet.burst_scaler.trigger(total_after, fleet.fleet_dispatcher.active_burst_in_flight())
 
     def _cancel() -> None:
+        done_ev.set()
         eng.cancellation_registry.cancel(request_id=req_id, job_id=req_id)
         if not config.KLEIN_ENABLED and config.WORKER_ROLE == "all":
             fleet.fanout_burst_cancel({"job_id": req_id}, authorization)
 
     def _on_disconnect() -> None:
         logger.info("client disconnected -> cancelling sketch-batch req=%s", req_id)
+        done_ev.set()
         _cancel()
 
     return stream.ndjson_response(
