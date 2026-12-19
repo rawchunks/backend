@@ -127,12 +127,33 @@ class StanzaRequest(Job):
         return self
 
 
+def _validate_video_source(video_url: str | None, video_b64: str | None) -> None:
+    if (video_url is not None and not video_url.strip()) or (
+        video_b64 is not None and not video_b64.strip()
+    ):
+        raise ValueError("video_url and video_b64 must be non-empty when provided")
+    if bool(video_url) == bool(video_b64):
+        raise ValueError("Exactly one of video_url or video_b64 must be provided")
+
+
 class EditRequest(Job):
-    edit_kind: Literal["retake", "clean_plate", "day_to_night", "refine"] = "retake"
-    video_url: str
+    edit_kind: Literal[
+        "retake",
+        "clean_plate",
+        "day_to_night",
+        "refine",
+        "layout",
+        "alpha",
+        "ingredients",
+    ] = "retake"
+    video_url: str | None = None
+    video_b64: str | None = None
     prompt: str = Field(..., min_length=1, max_length=4000)
     prompt_embeds_b64: str | None = None
     tier: Literal["draft", "standard", "hd"] = "standard"
+    aspect: Aspect | None = None
+    width: int | None = None
+    height: int | None = None
     seed: int | None = None
     start_time: float | None = None
     end_time: float | None = None
@@ -142,6 +163,23 @@ class EditRequest(Job):
     audio_url: str | None = None
     audio_b64: str | None = None
     conditioning_strength: float = Field(1.0, ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "EditRequest":
+        _validate_video_source(self.video_url, self.video_b64)
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dimensions(self) -> "EditRequest":
+        if self.width is not None or self.height is not None:
+            config.resolve_dimensions(
+                self.tier,
+                aspect=self.aspect,
+                width=self.width,
+                height=self.height,
+                num_frames=49,
+            )
+        return self
 
 
 class ImageRequest(Picture):
