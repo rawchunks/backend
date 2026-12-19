@@ -1439,6 +1439,59 @@ def _run_orthogonal_gates(
         _zero_arrays([audio, wm_audio, active, normalized, ref_embeddings, cohort_embeddings])
 
 
+def phase_safe_mono(audio: np.ndarray, sr: int) -> np.ndarray:
+    """Collapse stereo audio to mono without comb-filter cancellation on wide/phase-inverted vocals."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim == 1:
+        return np.ascontiguousarray(arr, dtype=np.float32)
+    if arr.shape[1] == 1:
+        return np.ascontiguousarray(arr[:, 0], dtype=np.float32)
+    left = arr[:, 0]
+    right = arr[:, 1]
+    n = int(left.shape[0])
+    out = np.empty(n, dtype=np.float32)
+    step = max(256, int(sr))
+    for i in range(0, n, step):
+        l_seg = left[i : i + step]
+        r_seg = right[i : i + step]
+        l_pow = float(np.mean(l_seg.astype(np.float64) ** 2))
+        r_pow = float(np.mean(r_seg.astype(np.float64) ** 2))
+        denom = math.sqrt(l_pow * r_pow + 1e-15)
+        corr = float(np.mean(l_seg.astype(np.float64) * r_seg.astype(np.float64)) / denom) if denom > 1e-12 else 1.0
+        if corr >= 0.25:
+            out[i : i + step] = 0.5 * (l_seg + r_seg)
+        else:
+            out[i : i + step] = l_seg if l_pow >= r_pow else r_seg
+    return out
+
+
+def stereo_span_metrics(audio: np.ndarray, sr: int, start_sec: float, end_sec: float) -> tuple[float, float, float]:
+    """Compute (phase_safe_rms_db, mid_side_db, inter_channel_r_lr) for one time span."""
+    i0 = max(0, int(round(start_sec * sr)))
+    i1 = min(int(audio.shape[0]), int(round(end_sec * sr)))
+    seg = audio[i0:i1]
+    if seg.shape[0] < 64:
+        return -60.0, -60.0, 1.0
+    if seg.ndim == 1 or seg.shape[1] < 2:
+        mono = seg.reshape(-1).astype(np.float64)
+        rms = math.sqrt(float(np.mean(mono * mono)) + 1e-12)
+        return 20.0 * math.log10(max(rms, 1e-7)), -60.0, 1.0
+    left = seg[:, 0].astype(np.float64)
+    right = seg[:, 1].astype(np.float64)
+    mid = 0.5 * (left + right)
+    side = 0.5 * (left - right)
+    rms_m = math.sqrt(float(np.mean(mid * mid)) + 1e-12)
+    rms_s = math.sqrt(float(np.mean(side * side)) + 1e-12)
+    rms_l = math.sqrt(float(np.mean(left * left)) + 1e-12)
+    rms_r = math.sqrt(float(np.mean(right * right)) + 1e-12)
+    rms_eff = max(rms_m, 0.5 * (rms_l + rms_r))
+    rms_db = 20.0 * math.log10(max(rms_eff, 1e-7))
+    ms_db = 20.0 * math.log10(rms_s / rms_m)
+    denom = math.sqrt(float(np.mean(left * left) * np.mean(right * right)) + 1e-15)
+    r_lr = float(np.mean(left * right) / denom) if denom > 1e-12 else 1.0
+    return rms_db, ms_db, max(-1.0, min(1.0, r_lr))
+
+
 def create_app(registry: ModelRegistry | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
