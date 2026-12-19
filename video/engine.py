@@ -814,6 +814,84 @@ class Engine:
 engine = Engine()
 
 
+_embed_fetch_lock = threading.Lock()
+_embed_fetch_events: dict[str, threading.Event] = {}
+
+
+def fetch_anchor_embed_bytes(embed_id: str, *, _allow_retry: bool = True) -> bytes:
+    """Pull a raw zlib-compressed safetensors prompt embedding from Anchor over VPC (zero base64/JSON)."""
+    cached = embed_cache.get_bytes(embed_id)
+    if cached is not None:
+        return cached
+    if not config.ANCHOR_INTERNAL_URL:
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
+
+    wait_ev: threading.Event | None = None
+    with _embed_fetch_lock:
+        cached = embed_cache.get_bytes(embed_id)
+        if cached is not None:
+            return cached
+        existing = _embed_fetch_events.get(embed_id)
+        if existing is not None:
+            wait_ev = existing
+        else:
+            _embed_fetch_events[embed_id] = threading.Event()
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=30.0)
+        cached = embed_cache.get_bytes(embed_id)
+        if cached is not None:
+            return cached
+        if _allow_retry:
+            return fetch_anchor_embed_bytes(embed_id, _allow_retry=False)
+        raise HTTPException(status_code=502, detail=f"Anchor embed pull failed for {embed_id}")
+
+    try:
+        headers = {"Authorization": f"Bearer {config.API_KEY}"} if config.API_KEY else {}
+        resp = httpx.get(f"{config.ANCHOR_INTERNAL_URL}/embed/{embed_id}", headers=headers, timeout=30.0)
+        if resp.status_code != 200 or not resp.content:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Anchor embed pull failed for {embed_id} (HTTP {resp.status_code})",
+            )
+        data = bytes(resp.content)
+        embed_cache.put_bytes([(embed_id, data)])
+        return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Anchor embed pull failed: {exc}") from exc
+    finally:
+        with _embed_fetch_lock:
+            done_ev = _embed_fetch_events.pop(embed_id, None)
+            if done_ev is not None:
+                done_ev.set()
+
+
+def prefetch_anchor_embeds(embed_ids: Sequence[str]) -> None:
+    """Asynchronously pull upcoming stanza shot embeddings from Anchor while Shot 0 renders on GPU."""
+    if config.WORKER_ROLE == "all" or not config.ANCHOR_INTERNAL_URL:
+        return
+    todo: list[str] = []
+    seen: set[str] = set()
+    for eid in embed_ids:
+        if not eid or eid in seen or embed_cache.has(eid):
+            continue
+        seen.add(eid)
+        todo.append(eid)
+    if not todo:
+        return
+
+    def _worker() -> None:
+        for eid in todo:
+            try:
+                fetch_anchor_embed_bytes(eid)
+            except Exception as exc:
+                logger.warning("background embed prefetch failed eid=%s: %s", eid, exc)
+
+    threading.Thread(target=_worker, name="embed-prefetch", daemon=True).start()
+
+
 def resolve_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | None:
     if embeds_b64:
         return embeds_b64
