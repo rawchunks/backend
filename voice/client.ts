@@ -26,6 +26,49 @@ export interface WatermarkResult {
   code: number | null;
 }
 
+export interface Span {
+  index: number;
+  startSec: number;
+  endSec: number;
+  isParenthetical?: boolean;
+}
+
+export interface Cluster {
+  id: string;
+  gender: 'male' | 'female';
+  genderMargin: number;
+  confidence: number;
+  lineCount: number;
+  foregroundLineCount: number;
+  isPrimary: boolean;
+}
+
+export interface Line {
+  index: number;
+  startSec: number;
+  endSec: number;
+  vocalistId: string;
+  gender: 'male' | 'female';
+  lineGender: 'male' | 'female';
+  genderMargin: number;
+  cosToLead: number;
+  rmsDb: number;
+  relRmsDb: number;
+  msDb: number;
+  deltaMsDb: number;
+  rLr: number;
+}
+
+export interface VocalResult {
+  encoder: string;
+  nap_applied: boolean;
+  active_sec: number;
+  total_sec: number;
+  mode: 'instrumental' | 'solo' | 'duet';
+  vocalists: Cluster[];
+  lines: Line[];
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 function verifyBaseUrl(): string {
@@ -184,4 +227,28 @@ export async function detectWatermark(
     bits: data.bits.map((b) => (Number(b) ? 1 : 0)),
     code,
   };
+}
+
+export async function analyzeVocalAudio(
+  buffer: Buffer,
+  lines: Span[] = [],
+  filename = 'vocals.wav',
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<VocalResult> {
+  const form = new FormData();
+  form.append('file', new Blob([new Uint8Array(buffer)], { type: 'application/octet-stream' }), filename);
+  if (lines.length > 0) {
+    form.append('lines', JSON.stringify(lines));
+  }
+  const data = await postForm<VocalResult>('/vocal/analyze', form, timeoutMs);
+  if (
+    typeof data.active_sec !== 'number' ||
+    typeof data.total_sec !== 'number' ||
+    !['instrumental', 'solo', 'duet'].includes(data.mode) ||
+    !Array.isArray(data.vocalists) ||
+    !Array.isArray(data.lines)
+  ) {
+    throw new RequestError('Voice verification service returned an invalid vocal analysis response', 503);
+  }
+  return data;
 }
