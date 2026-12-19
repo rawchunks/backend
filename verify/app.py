@@ -1492,6 +1492,57 @@ def stereo_span_metrics(audio: np.ndarray, sr: int, start_sec: float, end_sec: f
     return rms_db, ms_db, max(-1.0, min(1.0, r_lr))
 
 
+def _pad_vocal_window(
+    seg: np.ndarray,
+    min_len: int = VOCAL_LINE_MIN_SAMPLES,
+    max_len: int = VOCAL_LINE_MAX_SAMPLES,
+) -> np.ndarray:
+    """Peak-normalize one 16 kHz mono vocal span, preserving native duration within [min_len, max_len]."""
+    x = np.asarray(seg, dtype=np.float32).reshape(-1)
+    n = int(x.shape[0])
+    if n == 0:
+        return np.zeros(min_len, dtype=np.float32)
+    peak = float(np.max(np.abs(x)))
+    norm = (x * (0.95 / peak)).astype(np.float32, copy=True) if (math.isfinite(peak) and peak > 1e-6) else x.copy()
+    if n > max_len:
+        mid = (n - max_len) // 2
+        return np.ascontiguousarray(norm[mid : mid + max_len], dtype=np.float32)
+    if n < min_len:
+        reps = min_len // n + 1
+        return np.ascontiguousarray(np.tile(norm, reps)[:min_len], dtype=np.float32)
+    return np.ascontiguousarray(norm, dtype=np.float32)
+
+
+def _cosine_silhouette(dist_mat: np.ndarray, labels: np.ndarray) -> float:
+    """Exact mean cosine silhouette score for binary cluster labels without sklearn."""
+    n = int(labels.shape[0])
+    if n < 3:
+        return 0.0
+    scores: list[float] = []
+    for i in range(n):
+        same = (labels == labels[i])
+        same[i] = False
+        other = (labels != labels[i])
+        if not np.any(same) or not np.any(other):
+            scores.append(0.0)
+            continue
+        a_i = float(np.mean(dist_mat[i, same]))
+        b_i = float(np.mean(dist_mat[i, other]))
+        denom = max(a_i, b_i)
+        scores.append((b_i - a_i) / denom if denom > 1e-12 else 0.0)
+    return float(np.mean(scores)) if scores else 0.0
+
+
+def _score_gender(vec: np.ndarray, male_ref: np.ndarray, female_ref: np.ndarray) -> tuple[str, float, float]:
+    """Return (gender, signed_female_minus_male_margin, confidence_0_to_1)."""
+    cos_m = float(np.dot(vec, male_ref))
+    cos_f = float(np.dot(vec, female_ref))
+    margin = cos_f - cos_m
+    gender = "female" if margin > 0.0 else "male"
+    conf = sigmoid(abs(margin) * 10.0)
+    return gender, margin, conf
+
+
 def create_app(registry: ModelRegistry | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
