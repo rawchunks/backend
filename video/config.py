@@ -151,6 +151,49 @@ def parse_cudagraph_warmup_shapes(raw: str | None = None) -> tuple[tuple[int, in
             parsed.append(pair)
     return tuple(parsed)
 
+
+def video_token_count(width: int, height: int, num_frames: int) -> int:
+    snapped = ((max(1, int(num_frames)) - 1) // VIDEO_TEMPORAL_SCALE) * VIDEO_TEMPORAL_SCALE + 1
+    t_lat = (snapped - 1) // VIDEO_TEMPORAL_SCALE + 1
+    return t_lat * (int(width) // VIDEO_SPATIAL_SCALE) * (int(height) // VIDEO_SPATIAL_SCALE)
+
+
+def resolve_dimensions(
+    tier: str,
+    *,
+    aspect: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    num_frames: int = 121,
+) -> tuple[int, int]:
+    if width is None and height is None:
+        if aspect is None:
+            if tier not in TIER_DIMENSIONS:
+                raise ValueError(f"Unknown tier {tier!r}")
+            return TIER_DIMENSIONS[tier]
+        aspect_table = ASPECT_DIMENSIONS.get(aspect)
+        if aspect_table is None:
+            raise ValueError(f"Unsupported aspect {aspect!r}; expected one of {tuple(ASPECT_DIMENSIONS)}")
+        if tier not in aspect_table:
+            raise ValueError(f"Unknown tier {tier!r}")
+        return aspect_table[tier]
+
+    if width is None or height is None:
+        raise ValueError("width and height must both be specified together")
+    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+        raise ValueError(f"width and height must be integers, got {width!r}x{height!r}")
+    if width < VIDEO_MIN_DIM or height < VIDEO_MIN_DIM:
+        raise ValueError(f"width and height must be >= {VIDEO_MIN_DIM}, got {width}x{height}")
+    if width % VIDEO_DIM_STEP != 0 or height % VIDEO_DIM_STEP != 0:
+        raise ValueError(f"width and height must be multiples of {VIDEO_DIM_STEP}, got {width}x{height}")
+    tokens = video_token_count(width, height, num_frames)
+    if tokens > CUDAGRAPH_MAX_VIDEO_TOKENS:
+        raise ValueError(
+            f"Requested {width}x{height} @ {num_frames}f requires {tokens} video tokens, "
+            f"exceeding CUDAGRAPH_MAX_VIDEO_TOKENS={CUDAGRAPH_MAX_VIDEO_TOKENS}"
+        )
+    return width, height
+
 REL_TRANSFORMER_DEV = "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors"
 REL_TRANSFORMER_DISTILLED = "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors"
 REL_TRANSFORMER_DISTILLED_NVFP4 = "diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors"
