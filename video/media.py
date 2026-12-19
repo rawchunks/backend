@@ -140,7 +140,13 @@ def encode_segments(
                     audio_sample_rate=int(source_audio.sampling_rate) if source_audio is not None else None,
                 )
 
-            writer.write_i420_batch(i420.numpy().tobytes(), int(raw_vid.shape[0]))
+            arr_i420 = i420.numpy()
+            i420_buf: bytes | bytearray | memoryview = (
+                memoryview(arr_i420).cast("B")
+                if isinstance(arr_i420, (bytes, bytearray, memoryview)) or hasattr(arr_i420, "__array_interface__")
+                else arr_i420.tobytes()
+            )
+            writer.write_i420_batch(i420_buf, int(raw_vid.shape[0]))
 
         if writer is None:
             raise RuntimeError("Video decode yielded zero frames")
