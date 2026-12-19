@@ -933,14 +933,50 @@ def ensure_prompt_embeds_batch(prompts: Sequence[str]) -> tuple[list[str], int]:
     return embed_ids, len(embed_ids) - len(missing_map)
 
 
+def resolve_embed_raw(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | bytes | None:
+    if embeds_b64:
+        return embeds_b64
+    cached = embed_cache._get_raw(embed_id)
+    if cached is not None:
+        return cached
+    if prompt:
+        return embed_cache._get_raw(embed_cache.key_for_prompt(prompt))
+    return None
+
+
+def ensure_prompt_embed_raw(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> str | bytes:
+    resolved = resolve_embed_raw(embeds_b64, embed_id, prompt)
+    if resolved is not None:
+        return resolved
+    if config.WORKER_ROLE != "all":
+        if embed_id and config.ANCHOR_INTERNAL_URL:
+            return fetch_anchor_embed_bytes(embed_id)
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
+    if not prompt or not prompt.strip():
+        raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
+    embed_ids, _hits = ensure_prompt_embeds_batch([prompt])
+    cached = embed_cache._get_raw(embed_ids[0])
+    assert cached is not None
+    return cached
+
+
+def ensure_prompt_embed_bytes(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> bytes:
+    raw = ensure_prompt_embed_raw(embeds_b64, embed_id, prompt)
+    if isinstance(raw, bytes):
+        return raw
+    return base64.b64decode(raw)
+
+
 def ensure_prompt_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> str:
     resolved = resolve_embed_b64(embeds_b64, embed_id, prompt)
     if resolved:
         return resolved
+    if config.WORKER_ROLE != "all":
+        if embed_id and config.ANCHOR_INTERNAL_URL:
+            return base64.b64encode(fetch_anchor_embed_bytes(embed_id)).decode("ascii")
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
     if not prompt or not prompt.strip():
         raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
-    if config.WORKER_ROLE != "all":
-        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
     embed_ids, _hits = ensure_prompt_embeds_batch([prompt])
     cached = embed_cache.get(embed_ids[0])
     assert cached is not None
