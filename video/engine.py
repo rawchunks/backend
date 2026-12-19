@@ -422,21 +422,47 @@ class Engine:
             if config.WORKER_ROLE == "all":
                 required_files.append((config.REL_TEXT_ENCODER, config.TEXT_ENCODER_PATH))
 
-            with ThreadPoolExecutor(max_workers=min(7, len(required_files) + 1)) as pool:
+            klein_first = config.KLEIN_ENABLED and config.WORKER_ROLE == "render" and self.gpu_count <= 1
+            pool_workers = min(8, len(required_files) + (2 if klein_first else 1))
+            with ThreadPoolExecutor(max_workers=pool_workers) as pool:
                 futs = [pool.submit(storage.gcs_fetcher.ensure_file, rel, dst) for rel, dst in required_files]
                 mc_fut = (
                     pool.submit(storage.gcs_fetcher.ensure_file, config.MEGACACHE_REL, config.MEGACACHE_LOCAL_PATH)
                     if config.MEGACACHE_REL
                     else None
                 )
-                for fut in as_completed(futs):
-                    fut.result()
+                klein_early_fut = pool.submit(self._fetch_klein_weights) if klein_first else None
+
                 if mc_fut is not None:
                     try:
                         mc_fut.result()
                         os.environ["LTX_MEGACACHE_PATH"] = str(config.MEGACACHE_LOCAL_PATH)
                     except Exception as exc:
                         logger.info("optional sm_120 megacache not fetched (%s): %s", config.MEGACACHE_REL, exc)
+                runner.load_megacache()
+
+                if klein_first and klein_early_fut is not None:
+                    klein_early_fut.result()
+                    klein_device = torch.device("cuda", 0) if self.gpu_count >= 1 else torch.device("cpu")
+                    with self.gpu_scheduler.acquire(config.GPU_PRIO_IMAGE):
+                        klein = Klein(
+                            config.KLEIN_MODELS_DIR,
+                            device=klein_device,
+                            punch_fn=storage.punch_safetensors,
+                            compile_dit=config.KLEIN_COMPILE,
+                        )
+                        klein.load()
+                        klein.warmup()
+                        self.klein = klein
+                        self.klein_ready = True
+                    logger.info(
+                        "FLUX 3 Image Klein READY in %.2fs (pre-LTX warmup; worker=%s)",
+                        time.monotonic() - t0,
+                        config.WORKER_ROLE,
+                    )
+
+                for fut in as_completed(futs):
+                    fut.result()
 
             msr.split_msr_visual_safetensors(config.LORAS["msr"], config.MSR_VISUAL_PATH)
 
@@ -492,11 +518,11 @@ class Engine:
                 self.neg_embeds_b64 = self._fetch_anchor_negative_embed()
 
             # Phase 3: Launch GPU-resident Distilled Blackwell inference fleet (2+ GPUs -> SP, 1 GPU -> SingleGpuRunner)
-            # When KLEIN_ENABLED=true (video-burst), overlap BF16 Klein DirectPath gRPC fetch asynchronously
-            # with LTX-2.5's warmup (~17s fetch completely hidden inside LTX's ~52s warmup -> net cold start ~83s).
+            # On 1-GPU render workers with KLEIN_ENABLED=true, Klein is already live above; pass `gpu_scheduler`
+            # into SingleGpuRunner so P1 FLUX requests cleanly preempt LTX startup warmup between discrete steps.
             klein_fetch_pool: ThreadPoolExecutor | None = None
             klein_fetch_fut: Any = None
-            if config.KLEIN_ENABLED:
+            if config.KLEIN_ENABLED and not self.klein_ready:
                 klein_fetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klein-fetch")
                 klein_fetch_fut = klein_fetch_pool.submit(self._fetch_klein_weights)
 
@@ -527,9 +553,11 @@ class Engine:
                     self.mgpu = MGPUController(runner.LtxSpRunner, num_gpus=self.gpu_count, cpu_threads_per_rank=8)
                     self.mgpu.start(timeout=timedelta(seconds=300), **setup_kwargs)
                 else:
+                    if self.klein_ready:
+                        setup_kwargs["gpu_scheduler"] = self.gpu_scheduler
                     self.single_runner = runner.SingleGpuRunner(**setup_kwargs)
 
-                if config.KLEIN_ENABLED and klein_fetch_fut is not None:
+                if config.KLEIN_ENABLED and not self.klein_ready and klein_fetch_fut is not None:
                     klein_fetch_fut.result()
                     klein_device = torch.device("cuda", 0) if self.gpu_count >= 1 else torch.device("cpu")
                     klein = Klein(
@@ -547,7 +575,11 @@ class Engine:
                     klein_fetch_pool.shutdown(wait=False)
 
             # Export and asynchronously persist updated Mega-Cache back to GCS whenever cache artifact changed
-            mc_exported = runner.export_megacache()
+            if self.klein_ready:
+                with self.gpu_scheduler.acquire(config.GPU_PRIO_VIDEO):
+                    mc_exported = runner.export_megacache()
+            else:
+                mc_exported = runner.export_megacache()
             if (
                 mc_exported is not None
                 and config.MEGACACHE_UPLOAD
@@ -580,22 +612,40 @@ class Engine:
             )
             threading.Thread(target=self._bg_prefetch_secondary, name="ltx-secondary-fetch", daemon=True).start()
 
+    def ensure_neg_embeds_b64(self) -> str | None:
+        if self.neg_embeds_b64:
+            return self.neg_embeds_b64
+        if config.WORKER_ROLE != "all":
+            fetched = self._fetch_anchor_negative_embed()
+            if fetched:
+                self.neg_embeds_b64 = fetched
+                return fetched
+        return None
+
+    def has_resident_neg_embeds(self) -> bool:
+        if self.single_runner is not None:
+            return (
+                getattr(self.single_runner._core, "_neg_v_ctx", None) is not None
+                and getattr(self.single_runner._core, "_neg_a_ctx", None) is not None
+            )
+        return bool(self.neg_embeds_b64)
+
     @torch.inference_mode()
-    def encode_prompts(self, prompts: list[str]) -> list[str]:
+    def encode_prompts_bytes(self, prompts: list[str]) -> list[bytes]:
         self._ensure_base_loaded()
         if self._gpu_text_encoder is None or self._gpu_embeddings_processor is None:
             raise HTTPException(status_code=400, detail="POST /encode is only available on WORKER_ROLE=all")
         if not prompts:
             return []
 
-        def _run_resident() -> list[str]:
-            results: list[str] = []
+        def _run_resident() -> list[bytes]:
+            results: list[bytes] = []
             for start in range(0, len(prompts), config.ENCODE_MICRO_BATCH):
                 batch = prompts[start : start + config.ENCODE_MICRO_BATCH]
                 raw_outputs = self._gpu_text_encoder.encode(batch)
                 for hs, mask in raw_outputs:
                     item = self._gpu_embeddings_processor.process_hidden_states(hs, mask)
-                    results.append(media.encode_embeds_b64(item.video_encoding, item.audio_encoding))
+                    results.append(media.encode_embeds_bytes(item.video_encoding, item.audio_encoding))
                     del item
                 del raw_outputs
             return results
@@ -606,6 +656,10 @@ class Engine:
                 with self.gpu_scheduler.acquire(config.GPU_PRIO_ENCODE):
                     return _run_resident()
             return _run_resident()
+
+    @torch.inference_mode()
+    def encode_prompts(self, prompts: list[str]) -> list[str]:
+        return [base64.b64encode(b).decode("ascii") for b in self.encode_prompts_bytes(prompts)]
 
     def generate_image(
         self,
@@ -618,16 +672,21 @@ class Engine:
         seed: int | None,
         mode: Literal["compose", "edit"] = "compose",
         steps: int | None = None,
+        format: Literal["jpeg", "png"] = "jpeg",
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, int, int, int, int]:
-        """Run native BF16 FLUX 3 Image Klein under P1 cooperative GPU priority."""
-        self._ensure_base_loaded()
-        if not config.KLEIN_ENABLED or self.klein is None or not self.klein_ready:
+        """Run native BF16 FLUX 3 Image Klein under P1 cooperative GPU priority.
+        Does NOT block on `init_lock` / LTX warmup once `klein_ready` is True."""
+        if not config.KLEIN_ENABLED:
+            raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is not enabled on this worker")
+        if self.klein is None or not self.klein_ready:
+            if not self.base_loaded:
+                raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is warming up")
             raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is not enabled on this worker")
         with self.gpu_scheduler.acquire(config.GPU_PRIO_IMAGE, cancel_event=cancel_event):
             t0 = time.monotonic()
             try:
-                jpeg_bytes, out_seed, out_w, out_h = self.klein.generate(
+                image_bytes, out_seed, out_w, out_h = self.klein.generate(
                     prompt=prompt,
                     width=width,
                     height=height,
@@ -636,11 +695,12 @@ class Engine:
                     seed=seed,
                     mode=mode,
                     steps=steps,
+                    format=format,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             infer_ms = int((time.monotonic() - t0) * 1000)
-            return jpeg_bytes, out_seed, out_w, out_h, infer_ms
+            return image_bytes, out_seed, out_w, out_h, infer_ms
 
     def ensure_job_weights(
         self,
@@ -682,7 +742,12 @@ class Engine:
                         cancellation_registry.clear_active_local(request_id)
 
             try:
-                for item in self.single_runner.stream(kind="stanza", job=job, shot_gpu_guard=_per_shot_gpu_guard):
+                for item in self.single_runner.stream(
+                    kind="stanza",
+                    job=job,
+                    shot_gpu_guard=_per_shot_gpu_guard,
+                    embed_loader=ensure_prompt_embed_bytes,
+                ):
                     yield item
             except runner.GenerationCancelledError as exc:
                 logger.info("single-gpu stanza cancelled cleanly: req=%s", request_id)
