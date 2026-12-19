@@ -25,11 +25,32 @@ import fleet
 import media
 import mp4
 import stream
+import upscale
 from schemas import EditRequest, GenerateRequest, Shot, StanzaRequest, UpscaleRequest
 
 logger = logging.getLogger("rawchunks.video.render")
 
 router = APIRouter()
+
+
+def _resolve_video_dims(
+    tier: str,
+    *,
+    aspect: str | None,
+    width: int | None,
+    height: int | None,
+    num_frames: int,
+) -> tuple[int, int]:
+    try:
+        return config.resolve_dimensions(
+            tier,
+            aspect=aspect,
+            width=width,
+            height=height,
+            num_frames=num_frames,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _materialize_shot_spec(
@@ -45,6 +66,7 @@ def _materialize_shot_spec(
     carry_from_prev: bool = False,
     allow_prev_carry: bool = False,
     exact_cut_frame_idx: int | None = None,
+    resolve_embed: bool = True,
 ) -> tuple[dict[str, Any], int, int, bool, int]:
     seed = shot.seed if shot.seed is not None else random.randint(1, 2_147_483_647)
     num_frames = snap_frames_to_grid(shot.num_frames)
@@ -69,7 +91,6 @@ def _materialize_shot_spec(
         if raw_audio is not None
         else None
     )
-    prompt_emb = eng.ensure_prompt_embed_b64(shot.prompt_embeds_b64, shot.prompt_embed_id, shot.prompt)
 
     spec: dict[str, Any] = {
         "shot_id": shot_id,
@@ -79,7 +100,6 @@ def _materialize_shot_spec(
         "num_steps": shot.num_steps,
         "hq_dev": shot.hq_dev,
         "lip_sync": shot.lip_sync,
-        "prompt_embeds_b64": prompt_emb,
         "start_img": str(start_img) if start_img else None,
         "start_strength": shot.start_strength,
         "end_img": str(end_img) if end_img else None,
@@ -92,6 +112,16 @@ def _materialize_shot_spec(
         "use_generated_keyframes": shot.use_generated_keyframes,
         "out_path": str(out_path),
     }
+    if resolve_embed:
+        raw_emb = eng.ensure_prompt_embed_raw(shot.prompt_embeds_b64, shot.prompt_embed_id, shot.prompt)
+        if isinstance(raw_emb, bytes):
+            spec["prompt_embeds_bytes"] = raw_emb
+        else:
+            spec["prompt_embeds_b64"] = raw_emb
+    else:
+        spec["prompt_embeds_b64"] = shot.prompt_embeds_b64
+        spec["prompt_embed_id"] = shot.prompt_embed_id
+        spec["prompt"] = shot.prompt
     if carry_mp4 is not None:
         spec["carry_mp4"] = str(carry_mp4)
     elif carry_video_b64 is not None or not allow_prev_carry:
