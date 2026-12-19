@@ -40,6 +40,30 @@ def _validate_image_dims(width: int, height: int) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _image_media_type(fmt: str) -> str:
+    return "image/png" if fmt == "png" else "image/jpeg"
+
+
+def _sketch_ok_event(item_id: str, fmt: str, raw: bytes, seed: int, infer_ms: int) -> dict[str, Any]:
+    encoded = base64.b64encode(raw).decode("ascii")
+    if fmt == "png":
+        return {
+            "id": item_id,
+            "ok": True,
+            "png_b64": encoded,
+            "format": "png",
+            "seed": seed,
+            "infer_ms": infer_ms,
+        }
+    return {
+        "id": item_id,
+        "ok": True,
+        "jpeg_b64": encoded,
+        "seed": seed,
+        "infer_ms": infer_ms,
+    }
+
+
 @router.post("/image", dependencies=[Depends(stream.require_auth)])
 async def generate_image_endpoint(
     request: Request,
@@ -67,7 +91,7 @@ async def generate_image_endpoint(
     def _run_sync() -> Response:
         if config.KLEIN_ENABLED:
             refs = [stream.decode_b64_image(r, label=f"refs[{i}]") for i, r in enumerate(req.refs)]
-            jpeg_bytes, out_seed, out_w, out_h, infer_ms = eng.engine.generate_image(
+            image_bytes, out_seed, out_w, out_h, infer_ms = eng.engine.generate_image(
                 prompt=req.prompt,
                 width=req.width,
                 height=req.height,
@@ -76,23 +100,25 @@ async def generate_image_endpoint(
                 seed=req.seed,
                 mode=req.mode,
                 steps=req.steps,
+                format=req.format,
                 cancel_event=cancel_ev,
             )
             logger.info(
-                "image[%s] %dx%d mode=%s steps=%s refs=%d bboxes=%d infer=%dms bytes=%d",
+                "image[%s] %dx%d fmt=%s mode=%s steps=%s refs=%d bboxes=%d infer=%dms bytes=%d",
                 config.WORKER_ROLE,
                 out_w,
                 out_h,
+                req.format,
                 req.mode,
                 req.steps or "default",
                 len(refs),
                 len(req.bboxes or ()),
                 infer_ms,
-                len(jpeg_bytes),
+                len(image_bytes),
             )
             return Response(
-                content=jpeg_bytes,
-                media_type="image/jpeg",
+                content=image_bytes,
+                media_type=_image_media_type(req.format),
                 headers={
                     "X-Seed": str(out_seed),
                     "X-Infer-Ms": str(infer_ms),
@@ -126,7 +152,7 @@ async def generate_image_endpoint(
                 raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
             return Response(
                 content=resp.content,
-                media_type="image/jpeg",
+                media_type=_image_media_type(req.format),
                 headers={
                     _IMAGE_HEADER_CANON[k.lower()]: v
                     for k, v in resp.headers.items()
