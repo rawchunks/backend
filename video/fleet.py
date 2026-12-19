@@ -512,7 +512,11 @@ def fanout_burst_cancel(
 ) -> None:
     if config.WORKER_ROLE != "all":
         return
-    ips = [target_ip] if target_ip else fleet_dispatcher.discover_burst_ips()
+    ips = (
+        [target_ip]
+        if target_ip
+        else sorted(set(fleet_dispatcher.discover_burst_ips()) | set(fleet_dispatcher.discover_klein_host_ips()))
+    )
     if not ips:
         return
     headers = forward_headers(authorization or (f"Bearer {config.API_KEY}" if config.API_KEY else None))
