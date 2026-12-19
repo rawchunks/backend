@@ -1646,6 +1646,195 @@ def _parse_vocal_lines_json(raw: str | None) -> list[dict[str, Any]]:
     return out
 
 
+def _run_vocal_analyze(
+    registry: ModelRegistry,
+    source: bytes | bytearray | memoryview | os.PathLike[str] | str,
+    lines: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if (
+        registry.vad is None
+        or registry.encoder is None
+        or registry.nap_matrix is None
+        or not registry.commercial_clean
+    ):
+        raise RuntimeError("Required clean-room verification models and NAP matrix are not loaded")
+
+    centroids = registry.gender_centroids or load_gender_centroids()
+    if centroids is None:
+        raise RuntimeError("Gender reference centroids are not loaded")
+    male_ref, female_ref = centroids
+
+    raw_audio: np.ndarray | None = None
+    mono_native: np.ndarray | None = None
+    wav16: np.ndarray | None = None
+    windows: list[np.ndarray] = []
+    embs_raw: np.ndarray | None = None
+    embs_nap: np.ndarray | None = None
+    try:
+        raw_audio, sr = _read_audio_float32(source)
+        if raw_audio.size == 0 or sr <= 0:
+            raise ValueError("Empty audio stream")
+        total_sec = float(raw_audio.shape[0]) / float(sr)
+        mono_native = phase_safe_mono(raw_audio, sr)
+        wav16 = _resample_to_16k(mono_native, sr)
+        if wav16.size == 0 or not np.all(np.isfinite(wav16)):
+            raise ValueError("Decoded audio contains invalid samples")
+
+        probs = registry.vad.frame_probabilities(wav16, sr=SR_TARGET)
+        segments = extract_speech_segments(probs, int(wav16.shape[0]), sampling_rate=SR_TARGET)
+        active_samples = sum(max(0, e - s) for s, e in segments)
+        active_sec = float(active_samples) / float(SR_TARGET)
+
+        if active_sec < 0.5:
+            return {
+                "encoder": registry.encoder_name,
+                "nap_applied": True,
+                "active_sec": _round3(active_sec),
+                "total_sec": _round3(total_sec),
+                "mode": "instrumental",
+                "vocalists": [],
+                "lines": [],
+            }
+
+        # When caller provides no lyric lines, slice active VAD segments into up to 16 x 3.0s windows.
+        spans = list(lines)
+        if not spans:
+            win_s = 3.0
+            for s_smp, e_smp in segments:
+                t_cur = float(s_smp) / float(SR_TARGET)
+                t_end = float(e_smp) / float(SR_TARGET)
+                while t_cur + 0.6 <= t_end and len(spans) < 16:
+                    spans.append(
+                        {
+                            "index": len(spans),
+                            "startSec": round(t_cur, 3),
+                            "endSec": round(min(t_end, t_cur + win_s), 3),
+                            "isParenthetical": False,
+                        }
+                    )
+                    t_cur += win_s
+                if len(spans) >= 16:
+                    break
+
+        active_span_meta: list[tuple[int, dict[str, Any], tuple[float, float, float]]] = []
+        for pos, sp in enumerate(spans):
+            s_sec = float(sp["startSec"])
+            e_sec = float(sp["endSec"])
+            if e_sec - s_sec < 0.25:
+                continue
+            i0 = max(0, int(round(s_sec * SR_TARGET)))
+            i1 = min(int(wav16.shape[0]), int(round(e_sec * SR_TARGET)))
+            seg16 = wav16[i0:i1]
+            if seg16.size < int(0.1 * SR_TARGET):
+                continue
+            rms16 = float(np.sqrt(np.mean(seg16.astype(np.float64) ** 2)))
+            if rms16 < 0.008:
+                continue
+            windows.append(_pad_vocal_window(seg16))
+            active_span_meta.append((pos, sp, stereo_span_metrics(raw_audio, sr, s_sec, e_sec)))
+
+        if not windows:
+            return {
+                "encoder": registry.encoder_name,
+                "nap_applied": True,
+                "active_sec": _round3(active_sec),
+                "total_sec": _round3(total_sec),
+                "mode": "instrumental",
+                "vocalists": [],
+                "lines": [],
+            }
+
+        embs_raw = registry.encoder.embed(windows)
+        embs_nap = apply_nap_projection(embs_raw, registry.nap_matrix)
+
+        rms_vals = np.array([m[2][0] for m in active_span_meta], dtype=np.float64)
+        ms_vals = np.array([m[2][1] for m in active_span_meta], dtype=np.float64)
+        med_rms = float(np.median(rms_vals))
+        base_ms = float(np.percentile(ms_vals, 25))
+
+        is_fg = np.array(
+            [
+                (not bool(m[1]["isParenthetical"])) and ((m[2][0] - med_rms) > -3.0)
+                for m in active_span_meta
+            ],
+            dtype=bool,
+        )
+
+        k_singers, assign, cluster_centroids = _cluster_foreground_vocalists(
+            embs_nap,
+            is_fg,
+            male_ref,
+            female_ref,
+        )
+
+        # Compute per-vocalist dry solo lead centroid (driest 40% of that singer's foreground lines).
+        lead_centroids: list[np.ndarray] = []
+        for cid in range(k_singers):
+            c_fg = np.flatnonzero((assign == cid) & is_fg)
+            if c_fg.size == 0:
+                c_fg = np.flatnonzero(assign == cid)
+            if c_fg.size == 0:
+                lead_centroids.append(cluster_centroids[cid])
+                continue
+            order = c_fg[np.argsort(ms_vals[c_fg])]
+            keep = order[: max(2, int(math.ceil(order.size * 0.4)))]
+            lead_centroids.append(l2_normalize(np.mean(embs_nap[keep], axis=0)))
+
+        vocalists_out: list[dict[str, Any]] = []
+        for cid in range(k_singers):
+            vid = f"v{cid + 1}"
+            gender, margin, conf = _score_gender(cluster_centroids[cid], male_ref, female_ref)
+            fg_count = int(np.sum((assign == cid) & is_fg))
+            total_count = int(np.sum(assign == cid))
+            vocalists_out.append(
+                {
+                    "id": vid,
+                    "gender": gender,
+                    "genderMargin": _round4(margin),
+                    "confidence": _round4(conf),
+                    "lineCount": total_count,
+                    "foregroundLineCount": fg_count,
+                    "isPrimary": cid == 0,
+                }
+            )
+
+        lines_out: list[dict[str, Any]] = []
+        for i, (_pos, sp, (rms_db, ms_db, r_lr)) in enumerate(active_span_meta):
+            cid = int(assign[i])
+            emb = embs_nap[i]
+            line_gender, line_margin, _ = _score_gender(emb, male_ref, female_ref)
+            cos_lead = float(np.dot(emb, lead_centroids[cid]))
+            lines_out.append(
+                {
+                    "index": int(sp["index"]),
+                    "startSec": _round3(float(sp["startSec"])),
+                    "endSec": _round3(float(sp["endSec"])),
+                    "vocalistId": f"v{cid + 1}",
+                    "gender": vocalists_out[cid]["gender"],
+                    "lineGender": line_gender,
+                    "genderMargin": _round4(line_margin),
+                    "cosToLead": _round4(cos_lead),
+                    "rmsDb": _round3(rms_db),
+                    "relRmsDb": _round3(rms_db - med_rms),
+                    "msDb": _round3(ms_db),
+                    "deltaMsDb": _round3(ms_db - base_ms),
+                    "rLr": _round4(r_lr),
+                }
+            )
+
+        return {
+            "encoder": registry.encoder_name,
+            "nap_applied": True,
+            "active_sec": _round3(active_sec),
+            "total_sec": _round3(total_sec),
+            "mode": "duet" if k_singers >= 2 else "solo",
+            "vocalists": vocalists_out,
+            "lines": lines_out if lines else [],
+        }
+    finally:
+        _zero_arrays([raw_audio, mono_native, wav16, embs_raw, embs_nap, *windows])
+
+
 def create_app(registry: ModelRegistry | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
