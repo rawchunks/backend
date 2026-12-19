@@ -95,15 +95,23 @@ class Upscaler:
         *,
         src_path: Path,
         out_path: Path,
-        target_width: int,
-        target_height: int,
+        target_width: int | None = None,
+        target_height: int | None = None,
+        target: Literal["1080p", "4k"] | None = None,
         fps: float,
         check_cancelled: Callable[[], None],
     ) -> int:
+        if target_width is None or target_height is None:
+            meta = mp4.probe_video(src_path)
+            target_width, target_height = resolve_target_dimensions(
+                int(meta["width"]),
+                int(meta["height"]),
+                target or "1080p",
+            )
         model = self._ensure_model()
         has_audio = media.has_audio_stream(src_path)
         total_frames = 0
-        batch_size = 4 if target_width >= 3840 else 8
+        batch_size = 4 if max(target_width, target_height) >= 3840 else 8
         pending_buf: list[torch.Tensor] = []
 
         try:
