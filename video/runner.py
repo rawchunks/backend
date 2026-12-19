@@ -1862,6 +1862,7 @@ class LtxSpRunner(MGPURunner):
 
     @torch.inference_mode()
     def setup(self, *, vae_queue: Any, **setup_kwargs: Any) -> None:
+        setup_kwargs.pop("gpu_scheduler", None)
         self._core = _LtxWorkerCore(
             device=get_device(),
             transformer_group=self.groups.transformer_group,
