@@ -569,17 +569,25 @@ def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: t
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
-    width, height = (3840, 2160) if req.target == "4k" else (1920, 1080)
 
     with tempfile.TemporaryDirectory(prefix="ltx-up-") as td:
         tmp = Path(td)
-        src_raw, meta, fps = _load_source_video(tmp, req.video_url)
+        src_raw, meta, fps = _load_source_video(tmp, req.video_url, req.video_b64)
+        width, height = upscale.resolve_target_dimensions(int(meta.width), int(meta.height), req.target)
         out_path = tmp / "upscaled.mp4"
         done_ev: dict[str, Any] = {}
 
         for ev in eng.engine.run_stream_job(
             kind="upscale",
-            job={"target": req.target, "fps": fps, "seed": seed, "src_path": str(src_raw), "out_path": str(out_path)},
+            job={
+                "target": req.target,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "seed": seed,
+                "src_path": str(src_raw),
+                "out_path": str(out_path),
+            },
             request_id=request_id,
             job_id=req.job_id,
             song_id=req.song_id,
@@ -591,8 +599,10 @@ def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: t
         mp4 = out_path.read_bytes()
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         total_frames = int(done_ev.get("frames") or meta.frames or 0)
-        logger.info("upscale[sr] target=%s %dx%d frames=%d elapsed=%dms bytes=%d", req.target, width, height, total_frames, elapsed_ms, len(mp4))
-        return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=total_frames, width=width, height=height)
+        out_w = int(done_ev.get("width") or width)
+        out_h = int(done_ev.get("height") or height)
+        logger.info("upscale[sr] target=%s %dx%d frames=%d elapsed=%dms bytes=%d", req.target, out_w, out_h, total_frames, elapsed_ms, len(mp4))
+        return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=total_frames, width=out_w, height=out_h)
 
 
 @router.post("/upscale", dependencies=[Depends(stream.require_auth)])
