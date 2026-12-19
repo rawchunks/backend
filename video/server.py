@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import torch
-from fastapi import Depends, FastAPI, Header, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 
 import config
 import engine as eng
@@ -184,6 +184,14 @@ def metrics_demand() -> dict[str, object]:
 def negative_embed() -> dict[str, object]:
     eng.engine._ensure_base_loaded()
     return {"neg_prompt_embeds_b64": eng.engine.neg_embeds_b64}
+
+
+@app.get("/embed/{embed_id}", dependencies=[Depends(stream.require_auth)])
+def get_embed(embed_id: str) -> Response:
+    data = eng.embed_cache.get_bytes(embed_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Prompt embedding not found")
+    return Response(content=data, media_type="application/octet-stream")
 
 
 @app.post("/encode", dependencies=[Depends(stream.require_auth)])
