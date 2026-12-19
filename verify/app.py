@@ -1613,6 +1613,39 @@ def _cluster_foreground_vocalists(
     return 1, np.zeros(embs.shape[0], dtype=np.int32), [cent]
 
 
+def _parse_vocal_lines_json(raw: str | None) -> list[dict[str, Any]]:
+    if raw is None or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Invalid lines JSON") from exc
+    if not isinstance(parsed, list):
+        raise ValueError("lines must be a JSON array")
+    if len(parsed) > MAX_VOCAL_LINES:
+        raise ValueError(f"lines exceeds maximum count ({MAX_VOCAL_LINES})")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            raise ValueError(f"lines[{idx}] must be an object")
+        try:
+            start_sec = float(item.get("startSec", item.get("start", 0.0)))
+            end_sec = float(item.get("endSec", item.get("end", 0.0)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"lines[{idx}] has non-numeric timestamps") from exc
+        if not math.isfinite(start_sec) or not math.isfinite(end_sec) or start_sec < 0.0 or end_sec < start_sec:
+            raise ValueError(f"lines[{idx}] has invalid timestamps")
+        out.append(
+            {
+                "index": int(item.get("index", idx)),
+                "startSec": start_sec,
+                "endSec": end_sec,
+                "isParenthetical": bool(item.get("isParenthetical", False)),
+            }
+        )
+    return out
+
+
 def create_app(registry: ModelRegistry | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
