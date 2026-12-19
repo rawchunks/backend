@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import os
@@ -145,19 +146,22 @@ class CancellationRegistry:
 
 
 class EmbedCache:
-    """Content-addressed in-RAM embedding store on Anchor (360 GiB host RAM)."""
+    """Content-addressed in-RAM embedding store (raw zlib-compressed safetensors bytes, ~9.5 MiB/shot)."""
 
     def __init__(self, ttl_sec: float = 1800.0, max_items: int = 2048) -> None:
         self._lock = threading.Lock()
         self._ttl = ttl_sec
         self._max = max_items
-        self._items: dict[str, tuple[str, float]] = {}
+        self._items: dict[str, tuple[str | bytes, float]] = {}
 
     @staticmethod
     def key_for_prompt(prompt: str) -> str:
         return f"emb-{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:16]}"
 
-    def put_keyed(self, pairs: Sequence[tuple[str, str]]) -> None:
+    def put_bytes(self, pairs: Sequence[tuple[str, bytes]]) -> None:
+        self.put_keyed(pairs)
+
+    def put_keyed(self, pairs: Sequence[tuple[str, str | bytes]]) -> None:
         now = time.monotonic()
         exp = now + self._ttl
         with self._lock:
@@ -169,9 +173,9 @@ class EmbedCache:
                 self._items.pop(next(iter(self._items)), None)
 
     def has(self, eid: str) -> bool:
-        return self.get(eid) is not None
+        return self._get_raw(eid) is not None
 
-    def get(self, eid: str | None) -> str | None:
+    def _get_raw(self, eid: str | None) -> str | bytes | None:
         if not eid:
             return None
         now = time.monotonic()
@@ -184,6 +188,22 @@ class EmbedCache:
                 self._items.pop(eid, None)
                 return None
             return val
+
+    def get_bytes(self, eid: str | None) -> bytes | None:
+        val = self._get_raw(eid)
+        if val is None:
+            return None
+        if isinstance(val, bytes):
+            return val
+        return base64.b64decode(val)
+
+    def get(self, eid: str | None) -> str | None:
+        val = self._get_raw(eid)
+        if val is None:
+            return None
+        if isinstance(val, str):
+            return val
+        return base64.b64encode(val).decode("ascii")
 
     def _prune_locked(self, now: float) -> None:
         for k in [k for k, (_, exp) in self._items.items() if exp <= now]:
