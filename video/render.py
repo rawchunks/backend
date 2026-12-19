@@ -133,8 +133,12 @@ def _materialize_shot_spec(
     return spec, seed, num_frames, bool(start_img), len(ref_guides)
 
 
-def _load_source_video(tmp: Path, video_url: str) -> tuple[Path, Any, float]:
-    src_raw = stream.materialize_input(tmp, "source.mp4", video_url, None)
+def _load_source_video(
+    tmp: Path,
+    video_url: str | None = None,
+    video_b64: str | None = None,
+) -> tuple[Path, Any, float]:
+    src_raw = stream.materialize_input(tmp, "source.mp4", video_url, video_b64)
     if not src_raw:
         raise HTTPException(status_code=400, detail="Missing source video")
     meta = mp4.get_videostream_metadata(str(src_raw))
@@ -152,7 +156,13 @@ def _execute_generate_local(
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     fps = stream.validate_fps(req.fps)
-    width, height = config.TIER_DIMENSIONS[req.tier]
+    width, height = _resolve_video_dims(
+        req.tier,
+        aspect=req.aspect,
+        width=req.width,
+        height=req.height,
+        num_frames=snap_frames_to_grid(req.num_frames),
+    )
     eng.engine.ensure_job_weights(needs_hq_dev=req.hq_dev, needs_conv_vae=(req.tier == "draft"))
 
     with tempfile.TemporaryDirectory(prefix="ltx-gen-") as td:
@@ -167,10 +177,16 @@ def _execute_generate_local(
             out_path=out_path,
             carry_video_b64=req.carry_video_b64,
         )
+        neg_override = req.neg_prompt_embeds_b64 or (
+            None if eng.engine.has_resident_neg_embeds() else eng.engine.ensure_neg_embeds_b64()
+        )
         job_spec = {
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "fps": fps,
-            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or eng.engine.neg_embeds_b64,
+            "neg_prompt_embeds_b64": neg_override,
             "shots": [shot_spec],
         }
         shot_ev: dict[str, Any] | None = None
@@ -208,12 +224,16 @@ async def generate(
     def _prepare_burst_payload(req_id: str) -> dict[str, Any]:
         payload = req.model_dump()
         payload["request_id"] = req_id
-        payload["prompt_embeds_b64"] = eng.ensure_prompt_embed_b64(
-            payload.get("prompt_embeds_b64"), payload.get("prompt_embed_id"), payload.get("prompt")
-        )
-        payload["prompt_embed_id"] = None
-        if not payload.get("neg_prompt_embeds_b64") and eng.engine.neg_embeds_b64:
-            payload["neg_prompt_embeds_b64"] = eng.engine.neg_embeds_b64
+        if not payload.get("prompt_embeds_b64"):
+            eid = payload.get("prompt_embed_id")
+            if not (eid and eng.embed_cache.has(eid)):
+                prompt_text = payload.get("prompt")
+                if not prompt_text or not str(prompt_text).strip():
+                    raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
+                embed_ids, _hits = eng.ensure_prompt_embeds_batch([str(prompt_text)])
+                eid = embed_ids[0]
+            payload["prompt_embed_id"] = eid
+            payload["prompt_embeds_b64"] = None
         return payload
 
     return await stream.run_dispatched_mp4(
@@ -221,7 +241,7 @@ async def generate(
         req=req,
         req_prefix="req",
         burst_path="/generate",
-        prefer_burst=False,
+        prefer_burst=True,
         read_timeout=540.0,
         authorization=authorization,
         x_internal_direct=x_internal_direct,
