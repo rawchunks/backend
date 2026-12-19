@@ -1061,6 +1061,7 @@ def load_registry(models_dir: Path) -> ModelRegistry:
         commercial_clean=True,
         dim=EMBED_DIM,
         nap_matrix=nap_matrix,
+        gender_centroids=load_gender_centroids(),
     )
 
 
