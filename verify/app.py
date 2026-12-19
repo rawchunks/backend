@@ -2111,6 +2111,40 @@ def create_app(registry: ModelRegistry | None = None) -> FastAPI:
             if tmp_path is not None:
                 await asyncio.to_thread(_secure_unlink, tmp_path)
 
+    @application.post("/vocal/analyze", dependencies=[Depends(_require_auth)])
+    async def vocal_analyze(
+        file: UploadFile = File(...),
+        lines: str | None = Form(None),
+    ):
+        try:
+            parsed_lines = _parse_vocal_lines_json(lines)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        models: ModelRegistry = application.state.models
+        if (
+            models.vad is None
+            or models.encoder is None
+            or models.nap_matrix is None
+            or not models.commercial_clean
+            or (models.gender_centroids is None and load_gender_centroids() is None)
+        ):
+            raise HTTPException(status_code=503, detail="Verification models unavailable")
+
+        tmp_path = await _stream_upload_to_temp(file)
+        try:
+            async with inference_semaphore:
+                return await asyncio.to_thread(
+                    _run_vocal_analyze,
+                    models,
+                    tmp_path,
+                    parsed_lines,
+                )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await asyncio.to_thread(_secure_unlink, tmp_path)
+
     return application
 
 
