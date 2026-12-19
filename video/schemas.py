@@ -199,9 +199,15 @@ class SketchBatchRequest(BaseModel):
 
 
 class UpscaleRequest(Job):
-    video_url: str
+    video_url: str | None = None
+    video_b64: str | None = None
     prompt: str | None = Field(default=None, max_length=3000)
     prompt_embed_id: str | None = None
     prompt_embeds_b64: str | None = None
     target: Literal["1080p", "4k"] = "1080p"
     seed: int | None = None
+
+    @model_validator(mode="after")
+    def _validate_source(self) -> "UpscaleRequest":
+        _validate_video_source(self.video_url, self.video_b64)
+        return self
