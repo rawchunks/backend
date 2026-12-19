@@ -311,6 +311,7 @@ def build_generation_setup(
     default_dit_instruction: str,
     task_instructions: dict[str, str],
     store: Any = None,
+    vocal_language: Optional[str] = None,
 ) -> GenerationSetup:
     """Build GenerationParams and GenerationConfig from request and prepared LLM inputs."""
 
@@ -348,6 +349,8 @@ def build_generation_setup(
     # route compact MusicLayout / MIDI-REPA structural cues via the 2048-token lyric/5Hz-LM channel
     # while keeping midi_events & sections as structured musical provenance.
     effective_lyrics = apply_layout_tokens_to_lyrics(lyrics, music_layout)
+    req_instrumental = getattr(req, "instrumental", None)
+    instrumental_flag = bool(req_instrumental) if req_instrumental is not None else is_instrumental(lyrics)
 
     params = GenerationParams(
         task_type=req.task_type,
@@ -358,8 +361,8 @@ def build_generation_setup(
         caption=caption,
         global_caption=global_caption,
         lyrics=effective_lyrics,
-        instrumental=is_instrumental(lyrics),
-        vocal_language=req.vocal_language,
+        instrumental=instrumental_flag,
+        vocal_language=(vocal_language if vocal_language is not None else req.vocal_language),
         bpm=bpm,
         keyscale=key_scale,
         timesignature=time_signature,
