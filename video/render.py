@@ -457,7 +457,6 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
-    width, height = config.TIER_DIMENSIONS[req.tier]
     eng.engine.ensure_job_weights(
         needs_conv_vae=(req.tier == "draft"),
         lora_key=None if req.edit_kind == "retake" else req.edit_kind,
@@ -465,8 +464,15 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
 
     with tempfile.TemporaryDirectory(prefix="ltx-edit-") as td:
         tmp = Path(td)
-        src_raw, meta, fps = _load_source_video(tmp, req.video_url)
+        src_raw, meta, fps = _load_source_video(tmp, req.video_url, req.video_b64)
         num_frames = snap_frames_to_grid(max(49, min(361, int(meta.frames or 121))))
+        width, height = _resolve_video_dims(
+            req.tier,
+            aspect=req.aspect,
+            width=req.width,
+            height=req.height,
+            num_frames=num_frames,
+        )
         clip_sec = num_frames / fps
         out_path = tmp / "edited.mp4"
         prompt_emb = eng.ensure_prompt_embed_b64(req.prompt_embeds_b64, None, req.prompt)
@@ -474,6 +480,9 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
         job_spec: dict[str, Any] = {
             "edit_kind": req.edit_kind,
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "num_frames": num_frames,
             "fps": fps,
             "seed": seed,
@@ -547,7 +556,7 @@ async def edit_clip(
         req=req,
         req_prefix="edit",
         burst_path="/edit",
-        prefer_burst=False,
+        prefer_burst=True,
         read_timeout=600.0,
         authorization=authorization,
         x_internal_direct=x_internal_direct,
