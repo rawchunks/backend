@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 import torch
 import torch.nn as nn
@@ -12,6 +13,27 @@ from ltx_core.color.yuv import yuv420p_bt709_converter_
 import config
 import media
 import mp4
+
+
+def _round_even(value: float) -> int:
+    return max(2, int(round(value / 2.0)) * 2)
+
+
+def resolve_target_dimensions(
+    src_width: int,
+    src_height: int,
+    target: Literal["1080p", "4k"],
+) -> tuple[int, int]:
+    """Scale source dimensions to target long edge (1920 for 1080p, 3840 for 4k) while
+    preserving aspect ratio and rounding to even YUV420p dimensions."""
+    if src_width <= 0 or src_height <= 0:
+        raise ValueError(f"Invalid source video dimensions: {src_width}x{src_height}")
+    long_edge = 3840 if target == "4k" else 1920
+    if src_width >= src_height:
+        scale = long_edge / float(src_width)
+        return long_edge, _round_even(src_height * scale)
+    scale = long_edge / float(src_height)
+    return _round_even(src_width * scale), long_edge
 
 
 class _SRVGGNetCompact(nn.Module):
