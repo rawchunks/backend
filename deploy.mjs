@@ -405,6 +405,12 @@ function main() {
     ?? 'api';
   const targetName = rawTargetArg === 'cloudrun' ? 'acestep' : rawTargetArg;
 
+  if (targetName === 'wheel') {
+    const result = ensureDspWheel({ version: readDspVersion() });
+    console.log(`dsp==${result.version}: ${result.uploaded ? 'built & uploaded' : 'already in Artifact Registry'} (${result.resource})`);
+    process.exit(0);
+  }
+
   if (cloudRunTargets[targetName]) {
     const target = cloudRunTargets[targetName];
     if (target.gcsRequiredPrefix) {
@@ -413,7 +419,8 @@ function main() {
         throw new Error(`Required GCS model weights prefix is empty or missing: ${target.gcsRequiredPrefix}`);
       }
     }
-    const image = buildAndDigest(target.repository, target.source, target.config ?? null);
+    const dspVersion = target.dsp ? ensureDspWheel({ version: readDspVersion() }).version : null;
+    const image = buildAndDigest(target.repository, target.source, target.config ?? null, { dspVersion });
     if (target.kind === 'service') {
       const updateArgs = buildCloudRunServiceUpdateArgs({
         name: target.name,
@@ -436,7 +443,7 @@ function main() {
   }
 
   const target = k8sTargets[targetName];
-  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, or retrain');
+  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, retrain, or wheel');
   const context = process.env.RAWCHUNKS_CONTEXT ?? target.context ?? run('kubectl', ['config', 'current-context'], true).trim();
   const kubectl = (args, capture = false) => run('kubectl', ['--context', context, ...args], capture);
   const resources = kubectl(['create', '--dry-run=client', '-f', target.manifest, '-o',
@@ -459,7 +466,8 @@ function main() {
   if (targetName === 'api') {
     syncBackendStripeSecrets({ context, namespace: deployments[0][2] });
   }
-  const image = buildAndDigest(repository, target.source, target.config ?? null);
+  const dspVersion = target.dsp ? ensureDspWheel({ version: readDspVersion() }).version : null;
+  const image = buildAndDigest(repository, target.source, target.config ?? null, { dspVersion });
   const path = new URL(target.manifest, import.meta.url);
   const manifest = readFileSync(path, 'utf8');
   let updated = manifest;
