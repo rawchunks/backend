@@ -2,8 +2,10 @@
   "commit": "ca1e85fe9430179831e6bc6be790c332190a3866",
   "files": {
     "acestep/api/llm_generation_inputs.py": "a9cfa4f1d812fb4275fe406f95374e1369de124748114086dab5af502f391a82",
+    "acestep/api/job_blocking_generation.py": "8d4325c466bac67341449948cbc601e8c2b07d33e4ac30844b686b3acc8a3242",
     "acestep/api_server.py": "b580bbff8878362f051d8652a2c12c57473d49edae46dd35c47b8f1bd3df3adc",
     "acestep/inference.py": "f43827def02a1122e2de483961b04f16544e4da9108eed9e42fd529175c15df5",
+    "acestep/llm_inference.py": "afe1baf01d8a594bd06148bf9c79a0f66f84072b5158ae598340b34cc215b9c6",
     "acestep/audio_utils.py": "6d93be392e91d74b44913d8b2130da2b64224d67383326bca9ae3489990d5abf",
     "acestep/api/job_result_payload.py": "0b77bb060f9412ad7cf479a09f1a5b3ae9461072d0169bd774a0222743763a43",
     "acestep/api/jobs/local_cache_updates.py": "dcb2fd1cefc89259b9b601e82632967d6e9a10dcf743a69ad1af3b0d9cf6d171",
