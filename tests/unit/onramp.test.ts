@@ -1882,7 +1882,7 @@ describe('GEMINI.md & Audit Static Invariants', () => {
     expect(indexSrc.includes('onrampStore()')).toBe(true);
     expect(indexSrc.includes('onrampRouter')).toBe(true);
     expect(indexSrc.includes('startOnrampRecovery')).toBe(true);
-    expect(indexSrc.includes('isSwapProvider()')).toBe(true);
+    expect(indexSrc.includes('isSwapProvider')).toBe(false);
     expect(indexSrc.includes("'x-key-budget-limit'")).toBe(true);
     expect(indexSrc.includes("'x-key-budget-used'")).toBe(true);
     expect(indexSrc.includes("'x-key-budget-reserved'")).toBe(true);
