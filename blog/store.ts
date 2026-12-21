@@ -294,6 +294,7 @@ function postFromRow(row: any): Post {
 
 async function selectPosts(opts: {
   publishedOnly?: boolean;
+  category?: Category | null;
   slug?: string | null;
   idOrSlug?: string | null;
   authorAddresses?: string[] | null;
@@ -301,6 +302,7 @@ async function selectPosts(opts: {
   limit?: number | null;
 }): Promise<Post[]> {
   const publishedOnly = Boolean(opts.publishedOnly);
+  const category = opts.category ?? null;
   const slug = opts.slug ?? null;
   const idOrSlug = opts.idOrSlug ?? null;
   const authorAddresses = opts.authorAddresses ?? null;
@@ -322,7 +324,8 @@ async function selectPosts(opts: {
     LEFT JOIN public.wallet_pairs w
       ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
       OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE (${!publishedOnly} OR p.status = 'published')
+    WHERE (${!publishedOnly} OR (p.status = 'published' AND (p.scheduled_at IS NULL OR p.scheduled_at <= NOW())))
+      AND (${category === null} OR p.category = ${category})
       AND (${slug === null} OR p.slug = ${slug})
       AND (${idOrSlug === null} OR p.id = ${idOrSlug} OR p.slug = ${idOrSlug})
       AND (
@@ -377,11 +380,17 @@ export function aggregateAuthors(posts: Post[]): Summary[] {
 
 export async function listPublishedPosts(filters?: {
   tag?: string;
+  category?: string;
   author?: string;
   q?: string;
   sort?: 'latest' | 'oldest' | 'quick';
 }): Promise<{ posts: Post[]; tags: Topic[]; authors: Summary[] }> {
-  const allPublished = await selectPosts({ publishedOnly: true, order: 'published' });
+  const selectedCategory = filters?.category?.trim() ? validateCategory(filters.category) : null;
+  const allPublished = await selectPosts({
+    publishedOnly: true,
+    category: selectedCategory,
+    order: 'published',
+  });
   const tags = aggregateTopics(allPublished);
   const authors = aggregateAuthors(allPublished);
 
