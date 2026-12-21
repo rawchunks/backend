@@ -34,18 +34,20 @@ RUN uv pip install --break-system-packages \
       tqdm==4.70.1
 
 # Install private MIT Rust PyO3 cp310-abi3 `dsp` wheel from Artifact Registry via BuildKit secret (zero tokens in layers).
+ARG DSP_VERSION
 RUN --mount=type=secret,id=ar_token \
+    test -n "${DSP_VERSION}" && \
     AR_TOKEN="$(cat /run/secrets/ar_token)" && \
     uv pip install --break-system-packages --no-deps \
       --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
-      dsp==0.4.0
+      "dsp==${DSP_VERSION}"
 
 WORKDIR /app
 COPY common.py corpora.py msst.py beat.py speaker.py skey.py muscriptor.py /app/
 COPY stage.py livesynth.py /app/
 
 RUN uv pip uninstall --break-system-packages soundfile soxr av || true && \
-    python3 -c "import importlib.util, shutil, numpy, scipy, torch, torchaudio, safetensors, onnx, onnxruntime, mido, mir_eval, webdataset, httpx, pyarrow, dsp, common, corpora, stage, msst, beat, speaker, skey, muscriptor, livesynth; from google.cloud import storage; assert torch.__version__.startswith('2.10.0+cu128'), torch.__version__; assert all(callable(getattr(dsp, fn, None)) for fn in ('encode_wav', 'encode_flac', 'measure_loudness', 'normalize_loudness')); assert all(importlib.util.find_spec(p) is None for p in ('soundfile', 'soxr', 'av', 'librosa')); assert shutil.which('ffmpeg') is None and shutil.which('ffprobe') is None; assert shutil.which('gcc') is not None; print('Verified zero-LGPL Gate 4 clean-retrain image:', torch.__version__)"
+    DSP_VERSION="${DSP_VERSION}" python3 -c "import importlib.metadata as m, importlib.util, os, shutil, numpy, scipy, torch, torchaudio, safetensors, onnx, onnxruntime, mido, mir_eval, webdataset, httpx, pyarrow, dsp, common, corpora, stage, msst, beat, speaker, skey, muscriptor, livesynth; from google.cloud import storage; assert torch.__version__.startswith('2.10.0+cu128'), torch.__version__; assert m.version('dsp') == os.environ['DSP_VERSION'] and dsp.__version__ == os.environ['DSP_VERSION'], f'Wrong dsp: {m.version(\"dsp\")} / {dsp.__version__}'; assert all(callable(getattr(dsp, fn, None)) for fn in ('encode_wav', 'encode_flac', 'measure_loudness', 'normalize_loudness')); assert all(importlib.util.find_spec(p) is None for p in ('soundfile', 'soxr', 'av', 'librosa')); assert shutil.which('ffmpeg') is None and shutil.which('ffprobe') is None; assert shutil.which('gcc') is not None; print('Verified zero-LGPL Gate 4 clean-retrain image:', torch.__version__, 'dsp=', dsp.__version__)"
 
 ENTRYPOINT ["python3"]
 CMD ["/app/msst.py"]

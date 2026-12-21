@@ -36,11 +36,13 @@ RUN uv pip install --break-system-packages \
 RUN uv pip install --break-system-packages pyarrow==26.0.1
 
 # Install private MIT Rust PyO3 cp310-abi3 `dsp` wheel from Artifact Registry via BuildKit secret (zero tokens in layers).
+ARG DSP_VERSION
 RUN --mount=type=secret,id=ar_token \
+    test -n "${DSP_VERSION}" && \
     AR_TOKEN="$(cat /run/secrets/ar_token)" && \
     uv pip install --break-system-packages --no-deps \
       --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
-      dsp==0.4.0
+      "dsp==${DSP_VERSION}"
 
 WORKDIR /app
 COPY audio.py train.py corpus.py pretrain.py refenc.py /app/
@@ -51,6 +53,6 @@ RUN uv pip uninstall --break-system-packages soundfile soxr || true && \
     python3 /tmp/cleanroom.py && \
     rm -f /tmp/cleanroom.py
 
-RUN python3 -c "import importlib.util, shutil, tempfile, numpy as np, torch, torchaudio, hsvc, faiss, scipy, miniaudio, onnxruntime, httpx, pyarrow.parquet, dsp, audio, train; from pathlib import Path; from inworld import voice_isolation; from google.cloud import storage; assert torch.__version__.startswith('2.10.0+cu128'), torch.__version__; assert all(callable(getattr(dsp, fn, None)) for fn in ('encode_wav', 'encode_flac', 'normalize_loudness')); assert callable(train.analyze_wave_activity) and callable(train.format_user_error); assert importlib.util.find_spec('soundfile') is None and importlib.util.find_spec('soxr') is None and shutil.which('ffmpeg') is None; rs = audio.resample_audio((0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(44100, dtype=np.float32) / 44100.0)).astype(np.float32), 44100, 48000); assert abs(float(np.max(np.abs(rs))) - 0.3) < 0.02, float(np.max(np.abs(rs))); t = np.arange(96000, dtype=np.float32) / 48000.0; sig = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32); td = Path(tempfile.mkdtemp()); fp = td / 'rt.flac'; audio.write_flac(fp, sig, 48000, 16); info = audio.read_audio_info(fp); assert info.format == 'FLAC' and info.samplerate == 48000 and info.frames == 96000, info; dec, sr = audio.read_audio(fp); mono = dec.mean(axis=1) if dec.ndim > 1 else dec; assert sr == 48000 and float(np.max(np.abs(mono - sig))) < 1e-3; sl, sr2 = audio.read_audio(fp, start=10000, frames=4800); sl_m = sl.mean(axis=1) if sl.ndim > 1 else sl; assert sr2 == 48000 and len(sl_m) == 4800 and float(np.max(np.abs(sl_m - sig[10000:14800]))) < 1e-3; shutil.rmtree(td); print('Verified lean zero-LGPL voice-train image + unity resample + 48kHz FLAC roundtrip/seek:', torch.__version__)"
+RUN DSP_VERSION="${DSP_VERSION}" python3 -c "import importlib.metadata as m, importlib.util, os, shutil, tempfile, numpy as np, torch, torchaudio, hsvc, faiss, scipy, miniaudio, onnxruntime, httpx, pyarrow.parquet, dsp, audio, train; from pathlib import Path; from inworld import voice_isolation; from google.cloud import storage; assert torch.__version__.startswith('2.10.0+cu128'), torch.__version__; assert m.version('dsp') == os.environ['DSP_VERSION'] and dsp.__version__ == os.environ['DSP_VERSION'], f'Wrong dsp: {m.version(\"dsp\")} / {dsp.__version__}'; assert all(callable(getattr(dsp, fn, None)) for fn in ('encode_wav', 'encode_flac', 'normalize_loudness')); assert callable(train.analyze_wave_activity) and callable(train.format_user_error); assert importlib.util.find_spec('soundfile') is None and importlib.util.find_spec('soxr') is None and shutil.which('ffmpeg') is None; rs = audio.resample_audio((0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(44100, dtype=np.float32) / 44100.0)).astype(np.float32), 44100, 48000); assert abs(float(np.max(np.abs(rs))) - 0.3) < 0.02, float(np.max(np.abs(rs))); t = np.arange(96000, dtype=np.float32) / 48000.0; sig = (0.4 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32); td = Path(tempfile.mkdtemp()); fp = td / 'rt.flac'; audio.write_flac(fp, sig, 48000, 16); info = audio.read_audio_info(fp); assert info.format == 'FLAC' and info.samplerate == 48000 and info.frames == 96000, info; dec, sr = audio.read_audio(fp); mono = dec.mean(axis=1) if dec.ndim > 1 else dec; assert sr == 48000 and float(np.max(np.abs(mono - sig))) < 1e-3; sl, sr2 = audio.read_audio(fp, start=10000, frames=4800); sl_m = sl.mean(axis=1) if sl.ndim > 1 else sl; assert sr2 == 48000 and len(sl_m) == 4800 and float(np.max(np.abs(sl_m - sig[10000:14800]))) < 1e-3; shutil.rmtree(td); print('Verified lean zero-LGPL voice-train image + unity resample + 48kHz FLAC roundtrip/seek:', torch.__version__, 'dsp=', dsp.__version__)"
 
 ENTRYPOINT ["python3", "/app/train.py"]
