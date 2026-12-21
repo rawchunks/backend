@@ -1,0 +1,88 @@
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-wheel
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        test -n "${_DSP_VERSION}" || { echo "FATAL: _DSP_VERSION substitution is required" >&2; exit 1; }
+        mkdir -p /workspace/wheels
+        docker build \
+          -f python/Dockerfile.wheel \
+          --output type=local,dest=/workspace/wheels \
+          .
+        ls -la /workspace/wheels
+
+  - name: python:3.12-slim
+    id: verify-wheel
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        WHEEL="/workspace/wheels/dsp-${_DSP_VERSION}-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        test -f "$${WHEEL}" || { echo "FATAL: Expected wheel $${WHEEL} not found:" >&2; ls -la /workspace/wheels >&2; exit 1; }
+        python3 -c '
+        import email, sys, zipfile
+        wheel, expected = sys.argv[1], sys.argv[2]
+        with zipfile.ZipFile(wheel) as zf:
+            meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+            assert len(meta_names) == 1, meta_names
+            msg = email.message_from_bytes(zf.read(meta_names[0]))
+            ver = msg["Version"]
+            assert msg["Name"] == "dsp", msg["Name"]
+            assert ver == expected, f"Wheel METADATA Version={ver!r} != {expected!r}"
+        print("Verified wheel METADATA:", expected)
+        ' "$${WHEEL}" "${_DSP_VERSION}"
+        pip install --no-cache-dir --quiet numpy
+        pip install --no-cache-dir --no-deps --quiet "$${WHEEL}"
+        python3 -c '
+        import importlib.metadata as m, sys, numpy as np, dsp
+        expected = sys.argv[1]
+        dist_ver = m.version("dsp")
+        assert dist_ver == expected, f"dist-info version {dist_ver!r} != {expected!r}"
+        assert dsp.__version__ == expected, f"dsp.__version__ {dsp.__version__!r} != {expected!r}"
+        for fn in ("encode_wav", "encode_flac", "encode_mp3", "measure_loudness", "normalize_loudness", "remix_vocal_swap", "Engine"):
+            assert callable(getattr(dsp, fn, None)), f"Missing dsp.{fn}"
+        t = np.arange(4800, dtype=np.float32) / np.float32(48000.0)
+        stereo = np.stack([0.25 * np.sin(2.0 * np.pi * 440.0 * t)] * 2, axis=0)
+        assert len(dsp.encode_wav(stereo, 48000, 16)) > 44
+        assert len(dsp.encode_flac(stereo, 48000, 16)) > 42
+        assert len(dsp.encode_mp3(stereo, 48000, 192)) > 100
+        print("Smoke-tested dsp wheel OK:", dsp.__version__)
+        ' "${_DSP_VERSION}"
+
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: fetch-ar-token
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        gcloud auth print-access-token > /workspace/.ar_token
+        chmod 600 /workspace/.ar_token
+
+  - name: python:3.12-slim
+    id: upload-wheel
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        trap 'rm -f /workspace/.ar_token' EXIT
+        WHEEL="/workspace/wheels/dsp-${_DSP_VERSION}-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl"
+        pip install --no-cache-dir --quiet twine
+        TWINE_USERNAME="oauth2accesstoken" \
+        TWINE_PASSWORD="$(cat /workspace/.ar_token)" \
+        twine upload --non-interactive \
+          --repository-url "https://${_AR_LOCATION}-python.pkg.dev/${PROJECT_ID}/${_AR_REPO}/" \
+          "$${WHEEL}"
+
+substitutions:
+  _DSP_VERSION: ""
+  _AR_LOCATION: us-central1
+  _AR_REPO: dsp
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1200s
