@@ -12,8 +12,8 @@ const project = process.env.GOOGLE_CLOUD_PROJECT_ID ?? 'gen-lang-client-00356325
 const region = 'us-central1';
 
 const k8sTargets = {
-  api: { manifest: 'k8s/backend.yaml', source: '.' },
-  analyze: { manifest: 'k8s/analyze.yaml', source: 'editing' },
+  api: { manifest: 'k8s/backend.yaml', source: '.', config: 'cloudbuild.yaml' },
+  analyze: { manifest: 'k8s/analyze.yaml', source: 'editing', config: 'editing/cloudbuild.yaml' },
   verify: { manifest: 'k8s/verify.yaml', source: 'verify' },
   export: { manifest: 'k8s/export.yaml', source: 'export' },
   moq: { manifest: 'k8s/moq.yaml', source: 'moq' },
@@ -22,6 +22,7 @@ const k8sTargets = {
     source: 'video',
     config: 'video/cloudbuild.yaml',
     context: `gke_${project}_${region}_render`,
+    dsp: true,
   },
 };
 
@@ -148,6 +149,7 @@ const cloudRunTargets = {
     manifest: 'deploy/gpu.yaml',
     gcsRequiredPrefix: `gs://${ACESTEP_GCS_BUCKET}/${ACESTEP_LM_MODEL}/`,
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/acestep`,
+    dsp: true,
   },
   train: {
     kind: 'job',
@@ -157,6 +159,7 @@ const cloudRunTargets = {
     taskTimeout: '900s',
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/voice-train`,
     beta: true,
+    dsp: true,
   },
   retrain: {
     kind: 'job',
@@ -166,6 +169,7 @@ const cloudRunTargets = {
     manifest: 'deploy/retrain.yaml',
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/clean-retrain`,
     beta: true,
+    dsp: true,
   },
 };
 
@@ -252,6 +256,29 @@ export function syncBackendStripeSecrets({
   }
   console.log(`Synced ${STRIPE_SECRET_KEYS.length} STRIPE_* keys into ${namespace}/${secretName}`);
   return { syncedKeys: [...STRIPE_SECRET_KEYS], namespace, secretName };
+}
+
+function isExactSemver(raw) {
+  if (typeof raw !== 'string') return false;
+  const parts = raw.trim().split('.');
+  return parts.length === 3 && parts.every((p) => p.length > 0 && [...p].every((c) => c >= '0' && c <= '9'));
+}
+
+export function readDspVersion(
+  lockPath = resolve(root, 'package-lock.json'),
+  pkgPath = resolve(root, 'package.json'),
+) {
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const declared = pkg?.dependencies?.['@rawchunks/dsp'];
+  if (typeof declared !== 'string' || !declared.trim()) {
+    throw new Error(`Missing @rawchunks/dsp dependency in ${pkgPath}`);
+  }
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const version = lock?.packages?.['node_modules/@rawchunks/dsp']?.version;
+  if (!isExactSemver(version)) {
+    throw new Error(`Missing or non-semver @rawchunks/dsp version in ${lockPath}: ${String(version)}`);
+  }
+  return version.trim();
 }
 
 const run = (command, args, capture = false) => execFileSync(command, args, {
