@@ -482,12 +482,16 @@ export async function createPost(input: Draft, authorAddress: string): Promise<P
   }
   const id = `pst-${randomUUID()}`;
   const faqs = cleanFaqs(input.faqs);
+  const category = validateCategory(input.category);
+  const scheduledAt = validateScheduledAt(input.scheduledAt);
+  const video = validateVideo(input.video);
+  const publishedAt = status === 'published' ? (scheduledAt ?? new Date().toISOString()) : null;
 
   await userSql`
     INSERT INTO public.blog_posts (
       id, slug, title, description, tldr, body, cover, cover_alt,
-      tags, featured, track, faqs, canonical, status, author_address,
-      published_at, updated_at, created_at
+      tags, featured, track, faqs, canonical, category, scheduled_at, video,
+      status, author_address, published_at, updated_at, created_at
     ) VALUES (
       ${id},
       ${slug},
@@ -502,9 +506,12 @@ export async function createPost(input: Draft, authorAddress: string): Promise<P
       ${input.track?.trim() || null},
       ${JSON.stringify(faqs)}::jsonb,
       ${input.canonical?.trim() || null},
+      ${category},
+      ${scheduledAt},
+      ${video},
       ${status},
       ${authorAddress},
-      ${status === 'published' ? new Date().toISOString() : null},
+      ${publishedAt},
       NOW(),
       NOW()
     )
