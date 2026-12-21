@@ -8,6 +8,10 @@ import {
   type WalletPair,
 } from '../databases/users.js';
 
+export const CATEGORIES = ['oped', 'research', 'devlog', 'feature', 'community', 'release'] as const;
+export type Category = (typeof CATEGORIES)[number];
+const CATEGORY_SET = new Set<string>(CATEGORIES);
+
 export interface Faq {
   q: string;
   a: string;
@@ -38,6 +42,9 @@ export interface Post {
   track: string | null;
   faqs: Faq[];
   canonical: string | null;
+  category: Category | null;
+  scheduledAt: string | null;
+  video: string | null;
   status: 'draft' | 'published';
   readingMinutes: number;
   authorAddress: string;
@@ -70,6 +77,9 @@ export interface Draft {
   track?: string | null;
   faqs?: Faq[];
   canonical?: string | null;
+  category?: Category | null;
+  scheduledAt?: string | null;
+  video?: string | null;
   status?: 'draft' | 'published';
 }
 
@@ -132,6 +142,52 @@ function cleanFaqs(raw?: unknown): Faq[] {
     if (q && a) out.push({ q, a });
   }
   return out;
+}
+
+export function validateCategory(raw?: string | null): Category | null {
+  if (raw === undefined || raw === null) return null;
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+  if (!CATEGORY_SET.has(clean)) {
+    throw new RequestError(
+      `Invalid article category "${raw}". Expected one of: ${CATEGORIES.join(', ')}`,
+      400,
+    );
+  }
+  return clean as Category;
+}
+
+export function validateScheduledAt(raw?: string | null): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes('T')) {
+    throw new RequestError('scheduledAt must be a valid ISO-8601 timestamp', 400);
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new RequestError('scheduledAt must be a valid ISO-8601 timestamp', 400);
+  }
+  return parsed.toISOString();
+}
+
+export function validateVideo(raw?: string | null): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 2048) {
+    throw new RequestError('video URL must be 2048 characters or fewer', 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new RequestError('video must be a valid http(s) URL', 400);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new RequestError('video must be a valid http(s) URL', 400);
+  }
+  return trimmed;
 }
 
 export function readingMinutes(body = ''): number {
