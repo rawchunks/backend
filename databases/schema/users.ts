@@ -1,4 +1,5 @@
-import { pgTable, text, timestamp, jsonb, primaryKey, index, boolean } from 'drizzle-orm/pg-core';
+import { pgTable, text, timestamp, jsonb, primaryKey, index, boolean, check } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 export const walletPairs = pgTable('wallet_pairs', {
   evm_address: text('evm_address').unique(),
@@ -33,6 +34,9 @@ export const blogPosts = pgTable('blog_posts', {
   track: text('track'),
   faqs: jsonb('faqs').$type<Array<{ q: string; a: string }>>().default([]).notNull(),
   canonical: text('canonical'),
+  category: text('category'),
+  scheduled_at: timestamp('scheduled_at', { withTimezone: true }),
+  video: text('video'),
   status: text('status').default('draft').notNull(),
   author_address: text('author_address').notNull(),
   published_at: timestamp('published_at', { withTimezone: true }),
@@ -40,7 +44,9 @@ export const blogPosts = pgTable('blog_posts', {
   created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (table) => [
   index('blog_posts_status_published_idx').on(table.status, table.published_at.desc()),
+  index('blog_posts_category_scheduled_idx').on(table.category, table.scheduled_at, table.published_at.desc()).where(sql`${table.status} = 'published'`),
   index('blog_posts_author_idx').on(table.author_address),
+  check('blog_posts_category_check', sql`${table.category} is null or ${table.category} in ('oped', 'research', 'devlog', 'feature', 'community', 'release')`),
 ]);
 
 export const follows = pgTable('follows', {
