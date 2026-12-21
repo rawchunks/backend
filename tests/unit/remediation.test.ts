@@ -561,26 +561,28 @@ describe('Backend Pass 2 Remediations', () => {
     expect(cachedExtract).not.toBeNull();
     expect(cachedExtract?.audioUrl).toBe(guitarUrl);
 
-    // DEF-11: Hybrid repeat cache retains all 5 stems including instrumental + Valkey peaks
-    const instUrl = getR2Url('versions', 'stems/s1-inst.flac');
+    // DEF-11: 6-stem repeat cache retains all 6 stems + Valkey peaks
+    const stemGuitarUrl = getR2Url('versions', 'stems/s1-guitar.flac');
+    const pianoUrl = getR2Url('versions', 'stems/s1-piano.flac');
     const bassUrl = getR2Url('versions', 'stems/s1-bass.flac');
     const otherUrl = getR2Url('versions', 'stems/s1-other.flac');
     mocks.getCachedPeaksBatch.mockResolvedValueOnce(
-      new Map([[`${instUrl}|512`, { mins: [-0.2], maxs: [0.2], duration: 30 }]]),
+      new Map([[`${stemGuitarUrl}|512`, { mins: [-0.2], maxs: [0.2], duration: 30 }]]),
     );
-    const hybridCached = await findCachedSeparatedStems('song-drum', 'all', {
-      separatorMode: 'hybrid',
+    const sixStemCached = await findCachedSeparatedStems('song-drum', 'all', {
+      separatorMode: '6stem',
       prefetchedStems: [
         { id: 's-v', name: 'vocals', url: vocalsUrl } as never,
         { id: 's-d', name: 'drums', url: drumsUrl } as never,
         { id: 's-b', name: 'bass', url: bassUrl } as never,
+        { id: 's-g', name: 'guitar', url: stemGuitarUrl } as never,
+        { id: 's-p', name: 'piano', url: pianoUrl } as never,
         { id: 's-o', name: 'other', url: otherUrl } as never,
-        { id: 's-i', name: 'instrumental', url: instUrl } as never,
       ],
     });
-    expect(hybridCached).toHaveLength(5);
-    expect(hybridCached?.map((s) => s.name)).toContain('instrumental');
-    expect((hybridCached?.find((s) => s.name === 'instrumental') as { peaks?: unknown })?.peaks).toBeDefined();
+    expect(sixStemCached).toHaveLength(6);
+    expect(sixStemCached?.map((s) => s.name)).toContain('guitar');
+    expect((sixStemCached?.find((s) => s.name === 'guitar') as { peaks?: unknown })?.peaks).toBeDefined();
 
     // DEF-11: DSP pool derives worker count from availableParallelism() without invented env vars
     expect(getDspPoolStats().maxWorkers).toBe(Math.max(4, Math.min(8, availableParallelism())));

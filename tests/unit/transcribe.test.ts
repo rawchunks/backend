@@ -739,6 +739,8 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription (zero-legacy m
 
       const ok = verifyModelSha256(modelPath);
       expect(ok).toEqual({ verified: true, sha256: digest, expected: digest });
+      // Repeated check hits in-process digest cache cleanly without failing
+      expect(verifyModelSha256(modelPath)).toEqual(ok);
 
       // 4. Tamper 1 byte -> fail closed 503 on verifyModelSha256, transcribeAudioBuffer, and HTTP route
       const tampered = Buffer.from(payload);
@@ -804,9 +806,10 @@ describe('Multi-instrument Audio-to-MIDI + MusicXML transcription (zero-legacy m
     const dockerfile = readFileSync(new URL('../../editing/Dockerfile', import.meta.url), 'utf8');
     expect(dockerfile).toContain('FROM python:3.13-slim@sha256:');
     expect(dockerfile).toContain('onnxruntime==1.32.0');
-    expect(dockerfile).toContain('--workers 2');
+    expect(dockerfile).toContain('--workers 1');
     expect(dockerfile).not.toContain('--workers 4');
-    expect(dockerfile).toContain('ORT_NUM_THREADS=1');
+    expect(dockerfile).toContain('ORT_NUM_THREADS=2');
+    expect(dockerfile).toContain('ANALYZE_PARALLEL_WORKERS=2');
     expect(dockerfile).toContain('ANALYZE_MODELS_DIR=/app/models');
     expect(dockerfile.toLowerCase()).not.toContain('ffmpeg');
     expect(dockerfile.toLowerCase()).not.toContain('libsndfile');
