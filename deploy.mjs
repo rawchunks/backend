@@ -281,6 +281,89 @@ export function readDspVersion(
   return version.trim();
 }
 
+export function ensureDspWheel({
+  version = readDspVersion(),
+  projectId = project,
+  regionName = region,
+  repo = 'dsp',
+  sourceDir = resolve(root, 'node_modules/@rawchunks/dsp'),
+  config = 'deploy/wheel.yaml',
+  exec = execFileSync,
+} = {}) {
+  if (!isExactSemver(version)) {
+    throw new Error(`Invalid dsp wheel version: ${String(version)}`);
+  }
+  const describeArgs = [
+    'artifacts',
+    'versions',
+    'describe',
+    version,
+    '--package=dsp',
+    `--repository=${repo}`,
+    `--location=${regionName}`,
+    '--project',
+    projectId,
+    '--format=value(name)',
+  ];
+  try {
+    const existing = exec('gcloud', describeArgs, {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (existing) {
+      return { version, uploaded: false, resource: existing };
+    }
+  } catch {
+    // Missing in Artifact Registry — build & upload from installed @rawchunks/dsp below.
+  }
+
+  const installedPkgPath = join(sourceDir, 'package.json');
+  if (!existsSync(installedPkgPath)) {
+    throw new Error(`Cannot build missing dsp==${version} wheel: ${installedPkgPath} not found. Run npm ci.`);
+  }
+  const installedPkg = JSON.parse(readFileSync(installedPkgPath, 'utf8'));
+  if (installedPkg?.version !== version) {
+    throw new Error(
+      `Installed node_modules/@rawchunks/dsp (${installedPkg?.version}) does not match package-lock.json (${version}). Run npm ci.`,
+    );
+  }
+  for (const reqFile of ['pyproject.toml', 'python/Dockerfile.wheel', 'crates/python/Cargo.toml', 'crates/python/Cargo.lock', 'dist/assets/hrir.bin']) {
+    if (!existsSync(join(sourceDir, reqFile))) {
+      throw new Error(
+        `Installed @rawchunks/dsp@${version} is missing ${reqFile}; publish @rawchunks/dsp with PyO3 build sources included in package.json "files" to enable automatic wheel builds.`,
+      );
+    }
+  }
+
+  console.log(`Building and uploading missing Python wheel dsp==${version} from ${sourceDir}...`);
+  exec(
+    'gcloud',
+    [
+      'builds',
+      'submit',
+      '--project',
+      projectId,
+      '--config',
+      config,
+      '--substitutions',
+      `_DSP_VERSION=${version},_AR_LOCATION=${regionName},_AR_REPO=${repo}`,
+      sourceDir,
+    ],
+    { cwd: root, encoding: 'utf8', stdio: 'inherit' },
+  );
+
+  const verified = exec('gcloud', describeArgs, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  if (!verified) {
+    throw new Error(`Wheel upload completed but dsp==${version} was not found in Artifact Registry`);
+  }
+  return { version, uploaded: true, resource: verified };
+}
+
 const run = (command, args, capture = false) => execFileSync(command, args, {
   cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
 });
