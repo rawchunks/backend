@@ -65,7 +65,7 @@ import {
 import { NEBIUS_API_URL } from '../../agents/llm.js';
 import { CRAFT_INDEX } from '../../agents/vibe/craft.js';
 import { GENRE_INDEX } from '../../agents/vibe/genres.js';
-import { LYRICS_SYSTEM_PROMPT } from '../../agents/vibe/lyrics.js';
+import { LYRICS_SYSTEM_PROMPT, VERBATIM_LYRICS_SYSTEM_PROMPT } from '../../agents/vibe/lyrics.js';
 import { vibeRouter } from '../../agents/vibe/router.js';
 import {
   SONGWRITER_MODEL,
@@ -189,18 +189,19 @@ describe('Vibe 3-Call Harness DAG', () => {
       // Wave 1: Brief + Creative Blueprint
       if (Array.isArray(body.tools)) {
         const sys = String(body.messages[0]?.content || '');
+        const user = String(body.messages[1]?.content || '');
         expect(sys).toContain(GENRE_INDEX);
         expect(sys).toContain(CRAFT_INDEX);
         expect(sys).toContain('default instrumental=false');
         expect(sys).toContain('inputKind="lyrics" strictly for clear multi-word sung phrases');
+        expect(user).toContain('Bare-Input Tie-Breaker');
         expect(sys.toLowerCase()).not.toContain('rawchunks');
         expect(sys.toLowerCase()).not.toContain('acestep');
         expect(sys.toLowerCase()).not.toContain('nemotron');
-        expect(sys.toLowerCase()).not.toContain('neon');
         expect(sys.toLowerCase()).not.toContain('glitch');
         expect(sys.toLowerCase()).not.toContain('sine wave');
-        expect(body.temperature).toBe(0.55);
-        expect(body.top_p).toBe(0.9);
+        expect(body.temperature).toBe(0.65);
+        expect(body.top_p).toBe(0.92);
         expect(body.min_p).toBeUndefined();
         expect(body.chat_template_kwargs).toEqual({
           enable_thinking: false,
@@ -211,18 +212,12 @@ describe('Vibe 3-Call Harness DAG', () => {
         return makeSseResponse(
           makeToolCallChunks(
             [
-              { id: 'c1', name: 'set_title', args: { title: 'Saltwater Lantern' } },
-              { id: 'c2', name: 'set_prompt', args: { prompt: overlongPrompt } },
-              { id: 'c3', name: 'set_vocal_config', args: { instrumental: false, vocalLanguage: 'en' } },
+              { id: 'c1', name: 'set_vocal_config', args: { vocalLanguage: 'en', instrumental: false } },
               {
-                id: 'c4',
-                name: 'set_global_parameters',
-                args: { bpm: 108, timeSignature: '4', keyScale: 'A minor', audioDuration: 150 },
-              },
-              {
-                id: 'c5',
+                id: 'c2',
                 name: 'set_creative_blueprint',
                 args: {
+                  lyricsMode: 'generate',
                   genre: 'synthpop',
                   blend: 'dreampop',
                   craft: 'imagist',
@@ -232,6 +227,13 @@ describe('Vibe 3-Call Harness DAG', () => {
                   hookLine: 'Hold the harbor light till dawn',
                 },
               },
+              {
+                id: 'c3',
+                name: 'set_global_parameters',
+                args: { bpm: 108, timeSignature: '4', keyScale: 'A minor', audioDuration: 150 },
+              },
+              { id: 'c4', name: 'set_title', args: { title: 'Saltwater Lantern' } },
+              { id: 'c5', name: 'set_prompt', args: { prompt: overlongPrompt } },
             ],
             {
               prompt_tokens: 1120,
@@ -279,12 +281,13 @@ describe('Vibe 3-Call Harness DAG', () => {
       expect(userText).toContain('MUST INCLUDE this instrumental/solo block');
       expect(userText).toContain('1-2 intensity/vocal delivery tags on header lines');
       expect(userText).toContain('Silent Production Context (DO NOT sing, quote, or mention these instruments/mix terms in lyrics):');
+      expect(userText).toContain('Sensory Motifs (weave naturally into rhymed imagery, never paste verbatim):');
       expect(userText).toContain('folded ferry ticket');
       expect(userText).toContain('Hold the harbor light till dawn');
-      expect(body.temperature).toBe(0.9);
-      expect(body.top_p).toBe(0.95);
+      expect(body.temperature).toBe(0.85);
+      expect(body.top_p).toBe(0.92);
       expect(body.frequency_penalty).toBeUndefined();
-      expect(body.presence_penalty).toBe(0.2);
+      expect(body.presence_penalty).toBe(0);
       expect(body.min_p).toBeUndefined();
       expect(body.stream_options).toEqual({ include_usage: true });
 
@@ -549,6 +552,8 @@ describe('Vibe 3-Call Harness DAG', () => {
       if (body.model === VISION_PROMPT_MODEL) {
         const visionSys = String(body.messages[0]?.content || '');
         expect(visionSys).toContain('real playable instruments');
+        expect(visionSys).toContain('vivid color');
+        expect(visionSys.toLowerCase()).not.toContain('glowing color');
         expect(visionSys.toLowerCase()).not.toContain('sine wave');
         expect(visionSys.toLowerCase()).not.toContain('pink noise');
         expect(visionSys.toLowerCase()).not.toContain('neon');
@@ -556,7 +561,7 @@ describe('Vibe 3-Call Harness DAG', () => {
           JSON.stringify({
             objects: ['singer silhouette', 'warm stage spotlight', 'lifted chin'],
             setting: 'dim theater stage before curtain rise',
-            lightingMood: 'soft indigo backlight glowing around a lone voice',
+            lightingMood: 'soft indigo backlight around a lone voice',
             humanStory: 'finding the courage to sing the truth out loud after years of silence',
             sonicCues: ['airy lead vocals', 'warm acoustic piano', 'soft brushed snare'],
           }),
@@ -565,10 +570,11 @@ describe('Vibe 3-Call Harness DAG', () => {
       if (Array.isArray(body.tools)) {
         const briefSys = String(body.messages[0]?.content || '');
         expect(body.temperature).toBe(0.75);
+        expect(body.top_p).toBe(0.92);
         expect(briefSys).toContain('real playable instruments');
         expect(briefSys.toLowerCase()).not.toContain('sine wave');
         expect(briefSys.toLowerCase()).not.toContain('pink noise');
-        expect(briefSys.toLowerCase()).not.toContain('neon');
+        expect(briefSys.toLowerCase()).not.toContain('cold coffee');
         return makeSseResponse(
           makeToolCallChunks([
             { id: 'c1', name: 'set_title', args: { title: 'Open Curtain' } },
@@ -580,11 +586,12 @@ describe('Vibe 3-Call Harness DAG', () => {
               id: 'c5',
               name: 'set_creative_blueprint',
               args: {
+                lyricsMode: 'generate',
                 genre: 'indie',
                 craft: 'confessional',
                 vocalProfile: 'airy lead soprano rising from whisper into open chorus',
                 storySeed: 'Stepping into an empty theater spotlight to finally say what went unsaid',
-                sensoryAnchors: ['velvet curtain', 'dust in the spotlight', 'trembling microphone stand'],
+                sensoryAnchors: ['velvet curtain', 'stage dust', 'brass mic stand'],
                 hookLine: 'Let the room hear my voice tonight',
               },
             },
@@ -711,6 +718,178 @@ describe('Vibe 3-Call Harness DAG', () => {
       (e): e is Extract<Event, { type: 'field' }> => e.type === 'field' && e.field === 'bpm',
     );
     expect(bpmEvents[0]).toEqual({ type: 'field', field: 'bpm', value: 96 });
+  });
+
+  it('routes verbatim lyricsMode with VERBATIM_LYRICS_SYSTEM_PROMPT, scaled maxTokens, and SSE instrumental flicker guard', async () => {
+    const firstGenre = GENRE_CATEGORIES[0].tags[0].id;
+    const firstMood = MOOD_CATEGORIES[0].tags[0].id;
+    const prodSlots = Object.fromEntries(
+      PRODUCTION_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
+    const vocalSlots = Object.fromEntries(
+      VOCAL_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
+    const longLyrics = Array.from(
+      { length: 40 },
+      (_, idx) => `Line ${idx + 1} carrying the harbor wind across the cedar pier tonight`,
+    ).join('\n');
+
+    let capturedLyricsBody: any;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (Array.isArray(body.tools)) {
+        return makeSseResponse(
+          makeToolCallChunks([
+            // Simulate tool #1 mistakenly emitting instrumental=true before tool #2 declares verbatim lyrics
+            { id: 'c1', name: 'set_vocal_config', args: { vocalLanguage: 'en', instrumental: true } },
+            {
+              id: 'c2',
+              name: 'set_creative_blueprint',
+              args: {
+                lyricsMode: 'verbatim',
+                genre: 'folk',
+                craft: 'narrative',
+                vocalProfile: 'warm storytelling baritone',
+                storySeed: '',
+                sensoryAnchors: [],
+                hookLine: '',
+              },
+            },
+            { id: 'c3', name: 'set_global_parameters', args: { bpm: 92, timeSignature: '4', keyScale: 'D major', audioDuration: 180 } },
+            { id: 'c4', name: 'set_title', args: { title: 'Cedar Pier' } },
+            { id: 'c5', name: 'set_prompt', args: { prompt: 'Acoustic guitar fingerpicking and brushed snare under a warm storytelling baritone.' } },
+          ]),
+        );
+      }
+      if (body.response_format?.type === 'json_schema') {
+        expect(body.response_format).toEqual(buildTagResponseSchema(false));
+        return makeJsonResponse(
+          JSON.stringify({ genres: [firstGenre], production: prodSlots, mood: [firstMood], vocal: vocalSlots }),
+        );
+      }
+      capturedLyricsBody = body;
+      return makeSseResponse([{ choices: [{ delta: { content: '[Verse 1]\n[intimate vocal]\nLine 1' } }] }]);
+    });
+
+    const events: Event[] = [];
+    await runVibeAgentStream({
+      userPrompt: longLyrics,
+      emit: (e) => events.push(e),
+    });
+
+    // SSE flicker guard flipped instrumental back to false and re-emitted vocalLanguage
+    const instEvents = events.filter(
+      (e): e is Extract<Event, { type: 'field' }> => e.type === 'field' && e.field === 'instrumental',
+    );
+    expect(instEvents.map((e) => e.value)).toEqual([true, false]);
+    const langEvents = events.filter(
+      (e): e is Extract<Event, { type: 'field' }> => e.type === 'field' && e.field === 'vocalLanguage',
+    );
+    expect(langEvents.map((e) => e.value)).toEqual(['en']);
+
+    expect(capturedLyricsBody.messages[0]?.content).toBe(VERBATIM_LYRICS_SYSTEM_PROMPT);
+    expect(capturedLyricsBody.temperature).toBe(0.1);
+    expect(capturedLyricsBody.top_p).toBe(0.9);
+    expect(capturedLyricsBody.presence_penalty).toBe(0);
+    expect(capturedLyricsBody.max_tokens).toBe(Math.min(2400, Math.ceil(longLyrics.length * 0.6) + 400));
+    expect(capturedLyricsBody.max_tokens).toBeGreaterThan(1200);
+  });
+
+  it('supports partial lyricsMode, customStructure override, conditional cross-language cue, and Stage-0 audio gating with text', async () => {
+    const firstGenre = GENRE_CATEGORIES[0].tags[0].id;
+    const firstMood = MOOD_CATEGORIES[0].tags[0].id;
+    const prodSlots = Object.fromEntries(
+      PRODUCTION_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
+    const vocalSlots = Object.fromEntries(
+      VOCAL_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
+
+    mockAnalyzeAudioVibe.mockResolvedValueOnce({
+      transcript: '',
+      language: 'es',
+      features: {
+        durationSec: 4.5,
+        bpm: 118,
+        keyScale: 'C major',
+        keyConfidence: 0.85,
+        pitchRangeSemitones: 8,
+        contour: 'rising',
+        onsetRatePerSec: 1.9,
+        energyLevel: 'moderate',
+        energyTrend: 'steady',
+      },
+    });
+
+    let briefUserText = '';
+    let lyricsBody: any;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body || '{}'));
+      if (Array.isArray(body.tools)) {
+        briefUserText = String(body.messages[1]?.content || '');
+        return makeSseResponse(
+          makeToolCallChunks([
+            { id: 'c1', name: 'set_vocal_config', args: { vocalLanguage: 'es', instrumental: false } },
+            {
+              id: 'c2',
+              name: 'set_creative_blueprint',
+              args: {
+                lyricsMode: 'partial',
+                customStructure: true,
+                genre: 'folk',
+                craft: 'narrative',
+                vocalProfile: 'warm acoustic tenor',
+                storySeed: 'Hornear pan al alba',
+                sensoryAnchors: ['harina tibia', 'horno abierto', 'corteza dorada'],
+                hookLine: 'Pan de madrugada',
+              },
+            },
+            { id: 'c3', name: 'set_global_parameters', args: { bpm: 94, timeSignature: '4', keyScale: 'G major', audioDuration: 60 } },
+            { id: 'c4', name: 'set_title', args: { title: 'Pan de Madrugada' } },
+            { id: 'c5', name: 'set_prompt', args: { prompt: 'Nylon acoustic guitar fingerpicking and soft cajon pulse framing a warm close-mic tenor.' } },
+          ]),
+        );
+      }
+      if (body.response_format?.type === 'json_schema') {
+        return makeJsonResponse(
+          JSON.stringify({ genres: [firstGenre], production: prodSlots, mood: [firstMood], vocal: vocalSlots }),
+        );
+      }
+      lyricsBody = body;
+      return makeSseResponse([{ choices: [{ delta: { content: '[Verse 1]\n[intimate vocal]\nPan de madrugada' } }] }]);
+    });
+
+    const events: Event[] = [];
+    await runVibeAgentStream({
+      userPrompt: '94 BPM, G major, only 1 verse and 1 chorus, keep this chorus: Pan de madrugada',
+      audio: 'data:audio/wav;base64,UklGRg==',
+      emit: (e) => events.push(e),
+    });
+
+    // Stage 0 must NOT prematurely emit measured BPM (118) or keyScale (C major) when text prompt is present
+    const bpmEvents = events.filter(
+      (e): e is Extract<Event, { type: 'field' }> => e.type === 'field' && e.field === 'bpm',
+    );
+    expect(bpmEvents).toEqual([{ type: 'field', field: 'bpm', value: 94 }]);
+    const keyEvents = events.filter(
+      (e): e is Extract<Event, { type: 'field' }> => e.type === 'field' && e.field === 'keyScale',
+    );
+    expect(keyEvents).toEqual([{ type: 'field', field: 'keyScale', value: 'G major' }]);
+
+    // Bare-Input Tie-Breaker omits key= when measuredKey exists
+    expect(briefUserText).toContain('Bare-Input Tie-Breaker');
+    expect(briefUserText).not.toContain(', key=');
+
+    // Partial mode + customStructure + Spanish syllable-timed cross-language cue
+    const lyricsUser = String(lyricsBody.messages[1]?.content || '');
+    expect(lyricsBody.messages[0]?.content).toBe(LYRICS_SYSTEM_PROMPT);
+    expect(lyricsBody.temperature).toBe(0.72);
+    expect(lyricsBody.presence_penalty).toBe(0);
+    expect(lyricsUser).toContain('[USER-SPECIFIED STRUCTURE OVERRIDES DEFAULT TIMELINE: 60s @ 94 BPM in 4/4');
+    expect(lyricsUser).toContain('USER-PROVIDED VERBATIM LINES & INSTRUCTIONS');
+    expect(lyricsUser).not.toContain('Sensory Motifs');
+    expect(lyricsUser).not.toContain('Central Chorus Hook:');
+    expect(lyricsUser).toContain('syllable-timed cadence');
   });
 });
 
