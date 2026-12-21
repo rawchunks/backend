@@ -368,10 +368,11 @@ const run = (command, args, capture = false) => execFileSync(command, args, {
   cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
 });
 
-const buildAndDigest = (repository, source, config = null) => {
+const buildAndDigest = (repository, source, config = null, { dspVersion = null } = {}) => {
   const tag = `${repository}:build-${Date.now()}-${randomUUID().slice(0, 8)}`;
   if (config) {
-    run('gcloud', ['builds', 'submit', '--project', project, '--config', config, '--substitutions', `_IMAGE_TAG=${tag}`, source]);
+    const substitutions = dspVersion ? `_IMAGE_TAG=${tag},_DSP_VERSION=${dspVersion}` : `_IMAGE_TAG=${tag}`;
+    run('gcloud', ['builds', 'submit', '--project', project, '--config', config, '--substitutions', substitutions, source]);
   } else {
     run('gcloud', ['builds', 'submit', '--project', project, '--tag', tag, source]);
   }
