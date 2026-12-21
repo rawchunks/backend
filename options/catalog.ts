@@ -94,9 +94,6 @@ export const QUALITY_TIERS = [
 ] as const;
 
 export const SEPARATOR_MODES = [
-  { id: 'pro-vocals', label: 'Pro Vocals', desc: 'Clean lead, backing harmony, and instrumental split' },
-  { id: 'hybrid', label: 'Full Band', desc: 'Studio vocals plus isolated drums, bass, and instruments' },
-  { id: 'standard', label: 'Standard', desc: 'Fast 4-track split into vocals, drums, bass, and instruments' },
   { id: '6stem', label: '6-Stem', desc: 'Mixture-consistent vocals, drums, bass, guitar, piano, and other split' },
   { id: 'drum_kit', label: 'Drum Kit', desc: '5-piece kit split (kick, snare, toms, hi-hat, cymbals) with onset map' },
   { id: 'dereverb', label: 'De-Reverb', desc: 'Dry foreground and spatial reverb residual unmixing' },
@@ -678,3 +675,129 @@ export const SCULPT_MODES = [
   { id: 'peak', label: 'Peak Sculpt', axis: 'Y', description: 'Pull up/down to sculpt regional extremes, transient crest, and harmonic drive.' },
   { id: 'design', label: 'Wave Design', axis: 'X', description: 'Pull left/right to warp local tempo progression and RMS sustain texture.' },
 ];
+
+export const DEFAULT_VIDEO_STYLE = 'auto' as const;
+export const MAX_CONCEPT_STYLES = 3;
+
+export const VIDEO_STYLE_CATEGORIES = [
+  {
+    id: 'cinema',
+    label: 'Cinema',
+    desc: 'Live-action film movements and optical craft',
+    tags: [
+      { id: 'naturalism', label: 'Naturalism', desc: 'Handheld observational realism, available daylight, and lived-in human detail' },
+      { id: 'cinema-dessai', label: "Cinema d'Essai", desc: 'European arthouse cinema with poetic long takes, architectural framing, and restrained poise' },
+      { id: 'noir', label: 'Film Noir', desc: 'High-contrast silver-halide monochrome, Venetian-blind shadows, and rain-slicked streets' },
+      { id: 'neo-noir', label: 'Neo-Noir', desc: 'Saturated neon and sodium nocturnal urbanism, anamorphic oval bokeh, and wet asphalt' },
+      { id: 'analog-film', label: '16mm / Super 8', desc: 'Celluloid grain, warm highlight halation, organic gate weave, and nostalgic immediacy' },
+      { id: 'silhouette', label: 'Silhouette', desc: 'Graphic backlit figures against luminous skies, fog, or color fields built on pure gesture' },
+    ],
+  },
+  {
+    id: 'speculative',
+    label: 'Speculative',
+    desc: 'World-building sci-fi, dystopia, surrealism, and editorial craft',
+    tags: [
+      { id: 'sci-fi', label: 'Sci-Fi', desc: 'Hard-surface futuristic architecture, volumetric haze, and wide anamorphic scale' },
+      { id: 'dystopian', label: 'Dystopian', desc: 'Brutalist concrete decay, overcast industrial smog, and monumental weathered scale' },
+      { id: 'surrealist', label: 'Surrealist', desc: 'Dream-logic juxtapositions, physically real impossible spaces, and uncanny poetic stillness' },
+      { id: 'kinetic-action', label: 'Kinetic Action', desc: 'High-velocity tracking, tight foreground parallax, crisp shutter clarity, and percussion cuts' },
+      { id: 'editorial', label: 'Editorial Fashion', desc: 'Studio-sculpted key light, architectural minimalism, sculptural wardrobe, and medium-format polish' },
+      { id: 'period', label: 'Period Drama', desc: 'Candlelit and window-lit historical craft, painterly chiaroscuro interiors, and stately dollies' },
+    ],
+  },
+  {
+    id: 'paint',
+    label: 'Paint & Print',
+    desc: 'Hand-painted, inked, illustrated, and printmaking media',
+    tags: [
+      { id: 'gouache', label: 'Gouache', desc: 'Opaque matte pigment layers, velvety flat midtones, dry-brush edges, and storybook warmth' },
+      { id: 'comics', label: 'Comics', desc: 'Bold India-ink linework, Ben-Day halftone shading, graphic panel angles, and vivid print color' },
+      { id: 'watercolor', label: 'Watercolor & Ink', desc: 'Translucent wet-on-wet pigment blooms, delicate ink contours, and airy paper highlights' },
+      { id: 'oil-impasto', label: 'Oil Impasto', desc: 'Thick palette-knife ridges catching raking light, directional brushwork, and rich shadows' },
+      { id: 'woodcut', label: 'Woodcut & Linocut', desc: 'Carved relief-print gouge hatching, stark black-and-cream contrast, and bold spot inks' },
+      { id: 'collage', label: 'Mixed Collage', desc: 'Hand-cut vintage photography, torn magazine scraps, cardstock shadows, and layered zine parallax' },
+    ],
+  },
+  {
+    id: 'animation',
+    label: 'Anime & 2D',
+    desc: 'Japanese anime traditions and drawn 2D animation',
+    tags: [
+      { id: 'anime', label: 'Modern Anime', desc: 'Crisp character linework, volumetric backlighting, lush painted skies, and fluid sakuga motion' },
+      { id: 'cel-anime', label: '90s Cel Anime', desc: 'Hand-inked retro acetate cels, airbrushed glows, gouache backdrops, and warm 35mm film grain' },
+      { id: 'painterly-anime', label: 'Painterly Anime', desc: 'Lush poster-color landscapes, wind-swept clouds and meadows, and tender humane character acting' },
+      { id: 'cyberpunk-anime', label: 'Cyberpunk Anime', desc: 'Dense mechanical detail, neon megastructures, rain-streaked glass, and high-velocity smears' },
+      { id: 'vintage-cartoon', label: 'Vintage Cartoon', desc: '1930s rubberhose curves, bouncy squash-and-stretch rhythm, and warm vintage Technicolor flicker' },
+      { id: 'flat-2d', label: 'Graphic 2D', desc: 'Lineless mid-century modern color blocking, bold geometric silhouettes, and sleek planar parallax' },
+    ],
+  },
+  {
+    id: 'tactile',
+    label: 'Tactile',
+    desc: 'Physical miniatures, puppets, clay, and handcrafted sets',
+    tags: [
+      { id: 'stop-motion', label: 'Stop-Motion', desc: 'Articulated miniature puppets, tungsten micro-lamps, macro shallow DOF, and tactile physical craft' },
+      { id: 'clay', label: 'Claymation', desc: 'Hand-sculpted plasticine figures with faint thumbprints, tactile squash-and-stretch, and tabletop sets' },
+      { id: 'diorama', label: 'Cardboard Diorama', desc: 'Layered corrugated cardboard, cut-paper theatre flats, kraft folds, and warm desk-lamp shadows' },
+      { id: 'miniature', label: 'Tilt-Shift Miniature', desc: 'Elevated tilt-shift optics turning real cities, harbors, and streets into hyper-detailed scale models' },
+      { id: 'felt-textile', label: 'Felt & Textile', desc: 'Needle-felted wool figures, embroidered stitching, knitted terrain, and fuzzy golden backlight' },
+      { id: 'voxel-pixel', label: 'Pixel & Voxel', desc: 'Crisp isometric voxel dioramas and 16-bit pixel-art worlds with emissive glow and arcade rhythm' },
+    ],
+  },
+  {
+    id: 'performance',
+    label: 'Performance & Web',
+    desc: 'Music-video performance and internet-native visual storytelling',
+    tags: [
+      { id: 'live', label: 'Live Concert', desc: 'Volumetric stage beams through haze, handheld pit and stage cameras, and backlit crowd swells' },
+      { id: 'orchestra', label: 'Orchestra & Hall', desc: 'Concert-hall wood and brass warmth, sweeping crane glides across string bows, and stately multi-cam' },
+      { id: 'studio-session', label: 'Studio Session', desc: 'Intimate live-room performance with condenser microphones, warm acoustics, and close instrument craft' },
+      { id: 'explainer', label: 'Explainer', desc: 'Clean modern visual-essay storytelling with crisp isometric metaphors, editorial color blocks, and snappy reveals' },
+      { id: 'stickmen', label: 'Stickmen', desc: 'Minimalist hand-drawn ink stick figures on textured paper driven by witty pantomime and doodle timing' },
+      { id: 'melting-fantasy', label: 'Melting Fantasy', desc: 'Fluid psychedelic metamorphosis where objects, landscapes, and silhouettes continuously liquefy and morph' },
+    ],
+  },
+] as const satisfies readonly Category[];
+
+export type VideoStyle = (typeof VIDEO_STYLE_CATEGORIES)[number]['tags'][number]['id'];
+
+export const VIDEO_STYLE_IDS = new Set<string>(
+  VIDEO_STYLE_CATEGORIES.flatMap((category) => category.tags.map((tag) => tag.id)),
+);
+
+export const VIDEO_STYLE_LABELS = new Map<string, string>(
+  VIDEO_STYLE_CATEGORIES.flatMap((category) => category.tags.map((tag) => [tag.id, tag.label] as const)),
+);
+
+export function isValidVideoStyle(value: unknown): value is typeof DEFAULT_VIDEO_STYLE | VideoStyle {
+  return typeof value === 'string' && (value === DEFAULT_VIDEO_STYLE || VIDEO_STYLE_IDS.has(value));
+}
+
+/**
+ * Normalize 0..3 user-selected visual styles (deduplicated, excluding `'auto'`, validated against catalog).
+ * Empty array means pure AUTO (Director chooses freely).
+ */
+export function normalizeVideoStyles(
+  styles?: readonly string[] | string | null,
+  fallbackStyle?: string | null,
+): VideoStyle[] {
+  const raw = Array.isArray(styles)
+    ? styles
+    : typeof styles === 'string'
+      ? [styles]
+      : typeof fallbackStyle === 'string'
+        ? [fallbackStyle]
+        : [];
+  const out: VideoStyle[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || clean === DEFAULT_VIDEO_STYLE || !VIDEO_STYLE_IDS.has(clean)) continue;
+    if (!out.includes(clean as VideoStyle)) {
+      out.push(clean as VideoStyle);
+      if (out.length >= MAX_CONCEPT_STYLES) break;
+    }
+  }
+  return out;
+}

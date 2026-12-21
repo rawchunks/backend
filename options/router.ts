@@ -1,12 +1,21 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { client } from '../generation/client.js';
-import { PRICING } from '../broker/pricing.js';
+import {
+  EDIT_TIER_ATOMICS,
+  PRICING,
+  creditsFromAtomics,
+  priceComposer,
+  priceIsolate,
+  priceVoiceCapture,
+  priceVoiceSwap,
+} from '../broker/pricing.js';
 import { THRESHOLDS } from '../checks/parse.js';
 import { isChecksConfigured } from '../checks/provider.js';
 import { VOICE_POLICY } from '../voice/stt.js';
 import {
   COMPLETE_PRESETS,
   DEFAULT_DURATION_SEC,
+  DEFAULT_VIDEO_STYLE,
   DEMUCS_STEMS,
   DURATION_PRESETS,
   EDIT_PRESETS,
@@ -33,6 +42,7 @@ import {
   TEMPO_PRESETS,
   TIME_SIGNATURES,
   TRACK_OPTIONS,
+  VIDEO_STYLE_CATEGORIES,
   VOCAL_CATEGORIES,
   VOCAL_TAGS,
   VOICE_FRY_REPAIR,
@@ -64,7 +74,7 @@ const number = (label: string, min: number, max: number, extra: Record<string, u
   ...extra,
 });
 
-const creditsOf = (amountWei: string) => Math.round(Number(amountWei) / 10_000);
+const creditsOf = (amountWei: string | bigint) => creditsFromAtomics(amountWei);
 
 export function musicOptions(source: Record<string, any>) {
   if (!Array.isArray(source.models) || !Array.isArray(source.languages) || !Array.isArray(source.keys)) {
@@ -109,7 +119,14 @@ export function musicOptions(source: Record<string, any>) {
   const masterCredits = creditsOf(PRICING.generationMaster.amountWei);
   const editCredits = creditsOf(PRICING.edit.amountWei);
   const extractCredits = creditsOf(PRICING.isolate6Stem.amountWei);
-  const voiceTrainCredits = creditsOf(PRICING.voiceTrain.amountWei);
+  const composerCredits = creditsOf(priceComposer().amountWei);
+  const voiceSwapCredits = creditsOf(priceVoiceSwap().amountWei);
+  const voiceCaptureVocal = priceVoiceCapture({ mode: 'instant', isAlreadyVocalStem: true });
+  const voiceCaptureVocalCredits = voiceCaptureVocal ? creditsOf(voiceCaptureVocal.amountWei) : 0;
+  const voiceCaptureIsolate = priceVoiceCapture({ mode: 'instant', isAlreadyVocalStem: false });
+  const voiceCaptureIsolateCredits = voiceCaptureIsolate ? creditsOf(voiceCaptureIsolate.amountWei) : 0;
+  const voiceTrainConfig = priceVoiceCapture({ mode: 'trained' })!;
+  const voiceTrainCredits = creditsOf(voiceTrainConfig.amountWei);
 
   return {
     generation: {
@@ -164,12 +181,24 @@ export function musicOptions(source: Record<string, any>) {
           modes: taskModes[task.id],
         })),
       tiers: {
-        fast: { model: 'turbo', steps: 8, credits: 2 },
-        balanced: { model: 'base', steps: 40, credits: 3 },
-        master: { model: 'sft', steps: 50, credits: 4 },
+        fast: { model: 'turbo', steps: 8, credits: creditsOf(EDIT_TIER_ATOMICS.fast) },
+        balanced: { model: 'base', steps: 40, credits: creditsOf(EDIT_TIER_ATOMICS.balanced) },
+        master: { model: 'sft', steps: 50, credits: creditsOf(EDIT_TIER_ATOMICS.master) },
+      },
+      composer: {
+        credits: composerCredits,
+      },
+      voice: {
+        swapCredits: voiceSwapCredits,
+        captureCredits: voiceCaptureVocalCredits,
+        captureIsolateCredits: voiceCaptureIsolateCredits,
+        trainCredits: voiceTrainCredits,
       },
       qualityTiers: QUALITY_TIERS,
-      separatorModes: SEPARATOR_MODES,
+      separatorModes: SEPARATOR_MODES.map((mode) => ({
+        ...mode,
+        credits: creditsOf(priceIsolate({ separatorMode: mode.id }).amountWei),
+      })),
       takes: { min: 1, max: 2, default: 1 },
       extendDeltas: [...EXTEND_DELTAS],
       editModes: [
@@ -250,11 +279,23 @@ export function musicOptions(source: Record<string, any>) {
       challengeTtlSec: VOICE_POLICY.challengeTtlSec,
       policyVersion: VOICE_POLICY.policyVersion,
       modes: [
-        { id: 'instant', label: 'INSTANT', credits: 0, description: 'Ready immediately from a 10–30s vocal clip.' },
-        { id: 'trained', label: 'TRAINED', credits: voiceTrainCredits, description: 'Full voice profile trained for phrasing, range, and dynamics.' },
+        {
+          id: 'instant',
+          label: 'INSTANT',
+          credits: voiceCaptureVocalCredits,
+          isolateCredits: voiceCaptureIsolateCredits,
+          description: 'Ready immediately from a 10–30s vocal clip.',
+        },
+        {
+          id: 'trained',
+          label: 'TRAINED',
+          credits: voiceTrainCredits,
+          description: 'Full voice profile trained for phrasing, range, and dynamics.',
+        },
       ],
       instant: {
-        credits: 0,
+        credits: voiceCaptureVocalCredits,
+        isolateCredits: voiceCaptureIsolateCredits,
         minSec: 10,
         maxSec: 30,
         maxBytesMb: 25,
@@ -282,6 +323,10 @@ export function musicOptions(source: Record<string, any>) {
       minScanSec: 1.5,
       tileTargetSec: 12,
       thresholds: { ...THRESHOLDS },
+    },
+    video: {
+      defaultStyle: DEFAULT_VIDEO_STYLE,
+      styles: VIDEO_STYLE_CATEGORIES,
     },
   };
 }
