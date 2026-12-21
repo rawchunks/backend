@@ -76,11 +76,13 @@ RUN uv pip install --system --break-system-packages \
     wheel==0.48.0
 
 # Install private MIT Rust PyO3 cp310-abi3 `dsp` wheel from Artifact Registry via BuildKit secret (zero tokens in layers).
+ARG DSP_VERSION
 RUN --mount=type=secret,id=ar_token \
+    test -n "${DSP_VERSION}" && \
     AR_TOKEN="$(cat /run/secrets/ar_token)" && \
     uv pip install --system --break-system-packages --no-deps \
-      --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
-      dsp==0.3.5
+    --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
+    "dsp==${DSP_VERSION}"
 
 # Step 2: Install exact CUDA 13.0 PyTorch + NATTEN + LTX-2.5 packages matching Blackwell driver 580.xx
 RUN uv pip uninstall --system --break-system-packages torch torchvision torchaudio || true && \
@@ -113,9 +115,9 @@ RUN mkdir -p /app/weights && \
     curl -fsSL -o /app/weights/realesr-general-x4v3.pth https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-x4v3.pth && \
     curl -fsSL -o /app/weights/realesr-general-wdn-x4v3.pth https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth && \
     printf '%s\n%s\n' \
-      '8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292  /app/weights/realesr-general-x4v3.pth' \
-      '1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca  /app/weights/realesr-general-wdn-x4v3.pth' \
-      | sha256sum -c -
+    '8dc7edb9ac80ccdc30c3a5dca6616509367f05fbc184ad95b731f05bece96292  /app/weights/realesr-general-x4v3.pth' \
+    '1641f8c4464b9f097c9fdda5589273713f67cf59f3d909e0bd688f0cee269dca  /app/weights/realesr-general-wdn-x4v3.pth' \
+    | sha256sum -c -
 
 ENV TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
     TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
@@ -151,7 +153,7 @@ RUN chmod +x /app/entrypoint.sh && python3 -c "import mp4; print('Sanitized ltx_
 USER 1000:1000
 
 # Build-time smoke check across PyTorch, cuDNN, NATTEN, transformers, ltx-kernels NVFP4, flux3 core, GCS DirectPath gRPC, Cisco OpenH264 2.6.0, MIT dsp, and all 15 zero-GPL video modules
-RUN python3 -c "import importlib.metadata as m, importlib.util, shutil, google_crc32c, dsp, miniaudio, torch, torchvision, torchaudio, natten, accelerate, transformers, ltx_core, ltx_pipelines, ltx_kernels, flux3; from ltx_kernels import nvfp4; from flux3 import dit, text_encoder, autoencoder, pipeline, sampling, bbox, checkpoint; from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient; from google.cloud.storage.asyncio.async_multi_range_downloader import AsyncMultiRangeDownloader; from google.cloud.storage.asyncio.async_appendable_object_writer import AsyncAppendableObjectWriter; import config, schemas, storage, mp4, media, msr, upscale, flux, runner, fleet, engine, stream, render, images, server; assert shutil.which('gcc'), 'Missing gcc'; assert importlib.util.find_spec('av') is None, 'PyAV must not be installed'; assert shutil.which('ff' + 'mpeg') is None and shutil.which('ff' + 'probe') is None, 'GPL multimedia binaries must not be installed'; assert mp4.openh264_version()[:3] == (2, 6, 0), f'Wrong OpenH264: {mp4.openh264_version()}'; assert callable(getattr(dsp, 'encode_mp3', None)), 'Missing dsp.encode_mp3'; assert torch.__version__ == '2.13.0+cu130', f'Wrong torch: {torch.__version__}'; cudnn_v = m.version('nvidia-cudnn-cu13'); assert cudnn_v == '9.24.0.43', f'Wrong cudnn: {cudnn_v}'; natten_v = m.version('natten'); assert natten_v == '0.21.7+torch2130cu130', f'Wrong natten: {natten_v}'; tv = tuple(int(p) for p in transformers.__version__.split('.')[:2]); assert (5, 8) <= tv < (5, 15), f'Wrong transformers: {transformers.__version__}'; print('BUILD SMOKE OK:', torch.__version__, cudnn_v, natten_v, transformers.__version__, 'openh264=', mp4.openh264_version(), flux3.__file__)"
+RUN DSP_VERSION="${DSP_VERSION}" python3 -c "import importlib.metadata as m, importlib.util, os, shutil, google_crc32c, dsp, miniaudio, torch, torchvision, torchaudio, natten, accelerate, transformers, ltx_core, ltx_pipelines, ltx_kernels, flux3; from ltx_kernels import nvfp4; from flux3 import dit, text_encoder, autoencoder, pipeline, sampling, bbox, checkpoint; from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient; from google.cloud.storage.asyncio.async_multi_range_downloader import AsyncMultiRangeDownloader; from google.cloud.storage.asyncio.async_appendable_object_writer import AsyncAppendableObjectWriter; import config, schemas, storage, mp4, media, msr, upscale, flux, runner, fleet, engine, stream, render, images, server; assert shutil.which('gcc'), 'Missing gcc'; assert importlib.util.find_spec('av') is None, 'PyAV must not be installed'; assert shutil.which('ff' + 'mpeg') is None and shutil.which('ff' + 'probe') is None, 'GPL multimedia binaries must not be installed'; assert mp4.openh264_version()[:3] == (2, 6, 0), f'Wrong OpenH264: {mp4.openh264_version()}'; assert m.version('dsp') == os.environ['DSP_VERSION'] and dsp.__version__ == os.environ['DSP_VERSION'], f'Wrong dsp: {m.version(\"dsp\")} / {dsp.__version__}'; assert callable(getattr(dsp, 'encode_mp3', None)), 'Missing dsp.encode_mp3'; assert torch.__version__ == '2.13.0+cu130', f'Wrong torch: {torch.__version__}'; cudnn_v = m.version('nvidia-cudnn-cu13'); assert cudnn_v == '9.24.0.43', f'Wrong cudnn: {cudnn_v}'; natten_v = m.version('natten'); assert natten_v == '0.21.7+torch2130cu130', f'Wrong natten: {natten_v}'; tv = tuple(int(p) for p in transformers.__version__.split('.')[:2]); assert (5, 8) <= tv < (5, 15), f'Wrong transformers: {transformers.__version__}'; print('BUILD SMOKE OK:', torch.__version__, cudnn_v, natten_v, transformers.__version__, 'dsp=', dsp.__version__, 'openh264=', mp4.openh264_version(), flux3.__file__)"
 
 EXPOSE 8080
 ENTRYPOINT ["/app/entrypoint.sh"]
