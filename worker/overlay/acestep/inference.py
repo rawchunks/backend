@@ -387,8 +387,9 @@ def _update_metadata_from_lm(
             except (ValueError, TypeError) as parse_exc:
                 logger.debug("[inference] Ignoring non-numeric LM duration {!r}: {}", audio_duration_value, parse_exc)
 
-    if not vocal_language and metadata.get('vocal_language'):
-        vocal_language = metadata.get('vocal_language')
+    detected_language = metadata.get('language') or metadata.get('vocal_language')
+    if (not vocal_language or vocal_language == 'unknown') and detected_language:
+        vocal_language = detected_language
     if not caption and metadata.get('caption'):
         caption = metadata.get('caption')
     if not lyrics and metadata.get('lyrics'):
@@ -823,7 +824,7 @@ def generate_music(
                     params.cot_timesignature = time_signature
                 if (not params.duration or params.duration <= 0) and audio_duration and float(audio_duration) > 0:
                     params.cot_duration = audio_duration
-                if not params.vocal_language:
+                if not params.vocal_language or params.vocal_language == 'unknown':
                     params.cot_vocal_language = vocal_language
                 if not params.caption:
                     params.cot_caption = caption
@@ -831,10 +832,12 @@ def generate_music(
                     params.cot_lyrics = lyrics
 
             # set cot caption and language if needed
-            if params.use_cot_caption:
-                dit_input_caption = lm_generated_metadata.get("caption", dit_input_caption)
-            if params.use_cot_language:
-                dit_input_vocal_language = lm_generated_metadata.get("vocal_language", dit_input_vocal_language)
+            if params.use_cot_caption and lm_generated_metadata:
+                dit_input_caption = lm_generated_metadata.get("caption") or dit_input_caption
+            if params.use_cot_language and lm_generated_metadata:
+                detected_lang = lm_generated_metadata.get("language") or lm_generated_metadata.get("vocal_language")
+                if detected_lang:
+                    dit_input_vocal_language = detected_lang
 
         # Direct-conditioning tasks: no LM run, so conditioning must come from params (caption + lyrics from GUI).
         if params.task_type in DIRECT_CONDITIONING_TASKS:
