@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import Fastify from 'fastify';
@@ -1041,6 +1041,102 @@ describe('STRIPE_* K8s secret sync in deploy.mjs', () => {
       for (const [key, val] of Object.entries(fixtureValues)) {
         expect(Buffer.from(capturedPatchJson!.data[key], 'base64').toString('utf8')).toBe(val);
       }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('DSP wheel automation in deploy.mjs', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('reads exact @rawchunks/dsp version from package-lock.json and auto-builds missing wheels via Cloud Build', async () => {
+    const deployMod = (await import('../../deploy.mjs' as string)) as {
+      readDspVersion: (lockPath?: string, pkgPath?: string) => string;
+      ensureDspWheel: (opts?: {
+        version?: string;
+        projectId?: string;
+        regionName?: string;
+        repo?: string;
+        sourceDir?: string;
+        config?: string;
+        exec?: (cmd: string, args: string[], opts: any) => string;
+      }) => { version: string; uploaded: boolean; resource: string };
+    };
+
+    const realLock = JSON.parse(readFileSync(resolve(process.cwd(), 'package-lock.json'), 'utf8'));
+    const realVersion = deployMod.readDspVersion();
+    expect(realVersion).toBe(realLock.packages['node_modules/@rawchunks/dsp'].version);
+
+    // 1. Existing wheel in Artifact Registry short-circuits without submitting Cloud Build
+    const existingCalls: string[][] = [];
+    const existingResult = deployMod.ensureDspWheel({
+      version: '0.4.2',
+      projectId: 'proj-test',
+      regionName: 'us-central1',
+      exec: (_cmd, args) => {
+        existingCalls.push(args);
+        return 'projects/proj-test/locations/us-central1/repositories/dsp/packages/dsp/versions/0.4.2\n';
+      },
+    });
+    expect(existingResult.uploaded).toBe(false);
+    expect(existingCalls).toHaveLength(1);
+    expect(existingCalls[0]).toContain('describe');
+
+    // 2. Missing wheel triggers Cloud Build from node_modules/@rawchunks/dsp and re-verifies Artifact Registry
+    const tempDir = mkdtempSync(join(tmpdir(), 'dsp-wheel-test-'));
+    try {
+      mkdirSync(join(tempDir, 'python'), { recursive: true });
+      mkdirSync(join(tempDir, 'crates', 'python'), { recursive: true });
+      mkdirSync(join(tempDir, 'dist', 'assets'), { recursive: true });
+      writeFileSync(join(tempDir, 'package.json'), JSON.stringify({ name: '@rawchunks/dsp', version: '0.4.3' }), 'utf8');
+      writeFileSync(join(tempDir, 'pyproject.toml'), '[project]\nname = "dsp"\ndynamic = ["version"]\n', 'utf8');
+      writeFileSync(join(tempDir, 'python', 'Dockerfile.wheel'), 'FROM scratch\n', 'utf8');
+      writeFileSync(join(tempDir, 'crates', 'python', 'Cargo.toml'), '[package]\nname = "python"\nversion = "0.4.3"\n', 'utf8');
+      writeFileSync(join(tempDir, 'crates', 'python', 'Cargo.lock'), '# lock\n', 'utf8');
+      writeFileSync(join(tempDir, 'dist', 'assets', 'hrir.bin'), 'hrir', 'utf8');
+
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      const calls: string[][] = [];
+      let describeCount = 0;
+      const uploadedResult = deployMod.ensureDspWheel({
+        version: '0.4.3',
+        projectId: 'proj-test',
+        regionName: 'us-central1',
+        sourceDir: tempDir,
+        exec: (_cmd, args) => {
+          calls.push(args);
+          if (args[0] === 'artifacts') {
+            describeCount++;
+            if (describeCount === 1) throw new Error('NOT_FOUND');
+            return 'projects/proj-test/locations/us-central1/repositories/dsp/packages/dsp/versions/0.4.3\n';
+          }
+          return '';
+        },
+      });
+      expect(uploadedResult.uploaded).toBe(true);
+      expect(uploadedResult.version).toBe('0.4.3');
+      expect(calls).toHaveLength(3);
+      expect(calls[1]).toContain('builds');
+      expect(calls[1]).toContain('submit');
+      expect(calls[1]).toContain('deploy/wheel.yaml');
+      expect(calls[1]).toContain('_DSP_VERSION=0.4.3,_AR_LOCATION=us-central1,_AR_REPO=dsp');
+      expect(calls[1]).toContain(tempDir);
+
+      // 3. Version mismatch between installed package and package-lock.json fails closed
+      expect(() =>
+        deployMod.ensureDspWheel({
+          version: '0.4.4',
+          projectId: 'proj-test',
+          regionName: 'us-central1',
+          sourceDir: tempDir,
+          exec: () => {
+            throw new Error('NOT_FOUND');
+          },
+        }),
+      ).toThrow('does not match package-lock.json');
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
