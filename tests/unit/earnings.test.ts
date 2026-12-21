@@ -310,4 +310,65 @@ describe('zero-fabrication creator earnings', () => {
     const rows = await postgres.song.query('SELECT id FROM song_earnings WHERE id = $1', ['x402:cache-inval']);
     expect(rows.rows).toHaveLength(1);
   });
+
+  it('keys license earnings idempotently per (mode, sourceId, licensee) so multiple remixes from one licensee never N-count and self-remixes count 0', async () => {
+    await createSong({
+      id: 'sng-parent-idem',
+      title: 'Reusable License Master',
+      creator,
+      url: 'https://r2.test/master.wav',
+      duration: 120,
+      stream_price: 0.02,
+      license_price: 25,
+      licenses: 5,
+      public: true,
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '42' },
+      tx_hash: { testnet: '0xoriginal-mint-hash' },
+    });
+    // Same licensee creates 3 remixes using their single reusable on-chain license
+    for (let i = 1; i <= 3; i++) {
+      await createSong({
+        id: `sng-remix-multi-${i}`,
+        title: `Remix Take ${i}`,
+        creator: remixer,
+        source: 'sng-parent-idem',
+        is_remix: true,
+        url: `https://r2.test/remix-${i}.wav`,
+        duration: 120,
+        public: false,
+        testnet: 'eip155:84532',
+      });
+    }
+    // Creator also creates a self-remix (must not count as a paid license)
+    await createSong({
+      id: 'sng-self-remix',
+      title: 'Self Remix',
+      creator,
+      source: 'sng-parent-idem',
+      is_remix: true,
+      url: 'https://r2.test/self.wav',
+      duration: 120,
+      public: false,
+      testnet: 'eip155:84532',
+    });
+
+    const earnings = await getCreatorEarnings(creator, { refresh: true });
+    const item = earnings.songs['sng-parent-idem'];
+    expect(item.licensesSold).toBe(1);
+    expect(item.licenseProfitUsd).toBe(20);
+    expect(item.grossUsd).toBe(25);
+    expect(earnings.events).toHaveLength(1);
+    expect(earnings.events[0].id).toBe(`lic:testnet:sng-parent-idem:${remixer}`);
+
+    const dbRows = await postgres.song.query(
+      "SELECT id, tx_hash, payer FROM song_earnings WHERE song_id = 'sng-parent-idem' AND kind = 'license'",
+    );
+    expect(dbRows.rows).toHaveLength(1);
+    expect(dbRows.rows[0]).toMatchObject({
+      id: `lic:testnet:sng-parent-idem:${remixer}`,
+      tx_hash: null,
+      payer: remixer,
+    });
+  });
 });

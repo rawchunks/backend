@@ -1,4 +1,5 @@
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
+import multipart from '@fastify/multipart';
 import Fastify from 'fastify';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { privateKeyToAccount } from 'viem/accounts';
@@ -35,7 +36,10 @@ import {
   listAdminPosts,
   listPublishedPosts,
   updatePost,
+  validateCategory,
+  validateScheduledAt,
   validateSlug,
+  validateVideo,
 } from '../../blog/store.js';
 
 const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
@@ -89,6 +93,9 @@ function makePostRow(overrides: Record<string, unknown> = {}) {
     track: null,
     faqs: [],
     canonical: null,
+    category: 'devlog',
+    scheduled_at: null,
+    video: null,
     status: 'published',
     author_address: evmAddr,
     author_evm: evmAddr,
@@ -131,11 +138,29 @@ describe('blog slug and tag helpers', () => {
     expect(cleanTags(['#Stems', 'stems', ' Live Coding ', 'API'])).toEqual(['Stems', 'Live Coding', 'API']);
     expect(cleanTags(Array.from({ length: 12 }, (_, i) => `tag-${i}`))).toHaveLength(8);
   });
+
+  it('validates blog category enum, ISO scheduledAt, and video URLs strictly without regex', () => {
+    expect(validateCategory('devlog')).toBe('devlog');
+    expect(validateCategory(' OpEd ')).toBe('oped');
+    expect(validateCategory(null)).toBeNull();
+    expect(() => validateCategory('press-release')).toThrow('Invalid article category');
+
+    expect(validateScheduledAt('2026-12-20T14:30:00Z')).toBe('2026-12-20T14:30:00.000Z');
+    expect(validateScheduledAt('')).toBeNull();
+    expect(() => validateScheduledAt('2026-12-20')).toThrow('ISO-8601');
+    expect(() => validateScheduledAt('not-a-date')).toThrow('ISO-8601');
+
+    expect(validateVideo('https://pub.example.com/blog/demo.mp4')).toBe('https://pub.example.com/blog/demo.mp4');
+    expect(validateVideo(null)).toBeNull();
+    expect(() => validateVideo('javascript:alert(1)')).toThrow('valid http(s) URL');
+    expect(() => validateVideo(`https://example.com/${'a'.repeat(2050)}`)).toThrow('2048');
+  });
 });
 
 describe('cross-subdomain auth & blog RBAC', () => {
   async function buildApp() {
     const app = Fastify();
+    await app.register(multipart, { limits: { fileSize: 250 * 1024 * 1024 } });
     await app.register(authRouter, { prefix: '/api/auth' });
     await app.register(blogRouter, { prefix: '/api/blog' });
     return app;
@@ -385,6 +410,108 @@ describe('cross-subdomain auth & blog RBAC', () => {
       admins: [adminEoa],
     });
   });
+
+  it('uploads editorial image, audio, and video assets to R2 blog/ with per-kind size caps and MIME allowlist', async () => {
+    const app = await buildApp();
+    const challengeRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/challenge',
+      payload: { address: evmAddr },
+    });
+    const { message, challengeToken } = challengeRes.json();
+    const signature = await evmAccount.signMessage({ message });
+    state.userSql.mockResolvedValueOnce([makePairRow()]);
+    const sessionRes = await app.inject({
+      method: 'POST',
+      url: '/api/auth/session',
+      payload: { address: evmAddr, message, signature, challengeToken },
+    });
+    const token = sessionRes.json().token as string;
+
+    const buildMultipart = (filename: string, contentType: string, payload: Buffer) => {
+      const boundary = '----RawChunksBlogBoundary';
+      const head = Buffer.from(
+        `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+        'utf8',
+      );
+      const tail = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+      return {
+        boundary,
+        body: Buffer.concat([head, payload, tail]),
+      };
+    };
+
+    const cases: Array<[string, string, string, string]> = [
+      ['hero.png', 'image/png', 'image', 'png'],
+      ['stem.wav', 'audio/wav', 'audio', 'wav'],
+      ['hook.mp3', 'audio/mpeg', 'audio', 'mp3'],
+      ['voice.m4a', 'audio/mp4', 'audio', 'm4a'],
+      ['clip.ogg', 'audio/ogg', 'audio', 'ogg'],
+      ['demo.mp4', 'video/mp4', 'video', 'mp4'],
+      ['loop.webm', 'video/webm', 'video', 'webm'],
+    ];
+
+    for (const [filename, mime, kind, ext] of cases) {
+      state.userSql.mockResolvedValueOnce([makePairRow()]);
+      state.uploadToR2.mockResolvedValueOnce(`https://cdn.rawchunks.space/blog/test.${ext}`);
+      const mp = buildMultipart(filename, mime, Buffer.from(`bytes-${filename}`));
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/blog/admin/media',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': `multipart/form-data; boundary=${mp.boundary}`,
+        },
+        payload: mp.body,
+      });
+      expect(res.statusCode).toBe(201);
+      const json = res.json();
+      expect(json.url).toBe(`https://cdn.rawchunks.space/blog/test.${ext}`);
+      expect(json.kind).toBe(kind);
+      expect(json.mime).toBe(mime);
+      if (kind === 'image') expect(json.imageUrl).toBe(json.url);
+      else expect(json.imageUrl).toBeUndefined();
+      const [bucket, key, , contentType] = state.uploadToR2.mock.calls.at(-1)!;
+      expect(bucket).toBe('songs');
+      expect(key.startsWith('blog/')).toBe(true);
+      expect(key.endsWith(`.${ext}`)).toBe(true);
+      expect(contentType).toBe(mime);
+    }
+
+    // Reject unsupported MIME type
+    state.userSql.mockResolvedValueOnce([makePairRow()]);
+    const badMime = buildMultipart('script.exe', 'application/octet-stream', Buffer.from('MZ'));
+    const badMimeRes = await app.inject({
+      method: 'POST',
+      url: '/api/blog/admin/media',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': `multipart/form-data; boundary=${badMime.boundary}`,
+      },
+      payload: badMime.body,
+    });
+    expect(badMimeRes.statusCode).toBe(400);
+
+    // Reject >10 MB image while audio/video allow up to 50 MB
+    state.userSql.mockResolvedValueOnce([makePairRow()]);
+    const bigImg = buildMultipart('huge.png', 'image/png', Buffer.alloc(10 * 1024 * 1024 + 16));
+    const bigImgRes = await app.inject({
+      method: 'POST',
+      url: '/api/blog/admin/media',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': `multipart/form-data; boundary=${bigImg.boundary}`,
+      },
+      payload: bigImg.body,
+    });
+    expect(bigImgRes.statusCode).toBe(413);
+
+    // Reject invalid category on GET /posts
+    const badCatRes = await app.inject({ method: 'GET', url: '/api/blog/posts?category=invalid' });
+    expect(badCatRes.statusCode).toBe(400);
+
+    await app.close();
+  });
 });
 
 describe('blog store SQL queries on real PostgreSQL (PGlite)', () => {
@@ -423,6 +550,9 @@ describe('blog store SQL queries on real PostgreSQL (PGlite)', () => {
         track TEXT,
         faqs JSONB DEFAULT '[]'::jsonb NOT NULL,
         canonical TEXT,
+        category TEXT CHECK (category IS NULL OR category IN ('oped', 'research', 'devlog', 'feature', 'community', 'release')),
+        scheduled_at TIMESTAMPTZ,
+        video TEXT,
         status TEXT DEFAULT 'draft' NOT NULL CHECK (status IN ('draft', 'published')),
         author_address TEXT NOT NULL,
         published_at TIMESTAMPTZ,
@@ -498,5 +628,76 @@ describe('blog store SQL queries on real PostgreSQL (PGlite)', () => {
 
     expect(await deletePost(draft.id, actor)).toBe(true);
     expect(await getAdminPost(draft.id)).toBeNull();
+  });
+
+  it('enforces category filtering, video URLs, and scheduled_at publication visibility in PostgreSQL', async () => {
+    await db.query(
+      `INSERT INTO public.wallet_pairs (id, evm_address, nickname, is_admin, is_writer) VALUES ($1, $2, $3, true, true)`,
+      ['pair-sched', evmAddr, 'jabyl'],
+    );
+    const actor = { evmAddress: evmAddr, svmAddress: '', isAdmin: true, isWriter: true };
+
+    const pastIso = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const futureIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    const liveDevlog = await createPost(
+      {
+        title: 'Zero GPL Media Pipeline',
+        description: 'Pure Rust OpenH264 muxing.',
+        tags: ['Engineering'],
+        category: 'devlog',
+        scheduledAt: pastIso,
+        video: 'https://cdn.rawchunks.space/blog/demo.mp4',
+        status: 'published',
+      },
+      evmAddr,
+    );
+    const liveOped = await createPost(
+      {
+        title: 'Own Your Stems',
+        description: 'Why musicians need stem-level ownership.',
+        tags: ['Culture'],
+        category: 'oped',
+        status: 'published',
+      },
+      evmAddr,
+    );
+    const futureRelease = await createPost(
+      {
+        title: 'Scheduled Release Drop',
+        description: 'Goes live tomorrow.',
+        tags: ['Release'],
+        category: 'release',
+        scheduledAt: futureIso,
+        status: 'published',
+      },
+      evmAddr,
+    );
+
+    expect(liveDevlog.category).toBe('devlog');
+    expect(liveDevlog.video).toBe('https://cdn.rawchunks.space/blog/demo.mp4');
+    expect(liveDevlog.scheduledAt).toBe(pastIso);
+
+    // Public endpoints return live posts only — future scheduled post is hidden
+    const allPublic = await listPublishedPosts();
+    expect(allPublic.posts.map((p) => p.id).sort()).toEqual([liveDevlog.id, liveOped.id].sort());
+    expect(await getPublishedPost(futureRelease.slug)).toBeNull();
+    expect(await getPublishedPost(liveDevlog.slug)).not.toBeNull();
+
+    const archive = await getAuthorArchive('jabyl');
+    expect(archive?.posts.map((p) => p.id).sort()).toEqual([liveDevlog.id, liveOped.id].sort());
+
+    // Category filter returns only matching category
+    const devlogs = await listPublishedPosts({ category: 'devlog' });
+    expect(devlogs.posts.map((p) => p.id)).toEqual([liveDevlog.id]);
+
+    // Admin endpoints still see future scheduled posts
+    expect((await listAdminPosts()).map((p) => p.id)).toContain(futureRelease.id);
+    expect((await getAdminPost(futureRelease.id))?.scheduledAt).toBe(futureIso);
+
+    // Moving scheduledAt into the past makes it immediately public
+    const nowLive = await updatePost(futureRelease.id, { scheduledAt: pastIso }, actor);
+    expect(nowLive.scheduledAt).toBe(pastIso);
+    expect((await getPublishedPost(futureRelease.slug))?.id).toBe(futureRelease.id);
   });
 });

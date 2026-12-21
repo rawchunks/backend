@@ -895,8 +895,165 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
       const mtransOp = stagedAction.operations[0];
       const exciterOp = stagedAction.operations[1];
       expect(mtransOp.op === 'set_wclap_device' && mtransOp.params).toEqual({ '1': 1200, '10': 1 });
-      expect(exciterOp.op === 'add_device' && exciterOp.params).toEqual({ cutoffHz: 1000, drive: 1 });
+      expect(exciterOp.op === 'add_device' && exciterOp.params).toEqual({ cutoffHz: 2500, drive: 1 });
     }
+  });
+
+  it('aligns prepare_edit separatorMode/region handling, estimateEditCost pricing parity, EXCITER_PARAM_BOUNDS, and set_vca/set_control_room schemas', async () => {
+    const input = liveSessionSchema.parse({
+      songId: 'song-comp-1',
+      prompt: 'Extract vocals and isolate drums',
+      tracks: [{ id: 'vox', name: 'Vocals', role: 'vocals' }],
+    });
+    const context = await loadContext(input);
+    const graph = resolveGraph(input, context);
+    const state = createState(input);
+    transition(state, 'ready');
+
+    // 1. prepare_edit(isolate) emits separatorMode and matches priceIsolate
+    const isoDrum = executeTool(
+      {
+        id: 'pe-iso-drum',
+        name: 'prepare_edit',
+        args: { task: 'isolate', separatorMode: 'drum_kit', prompt: 'Split the drum kit into 5 pieces' },
+      },
+      { input, state, context, graph },
+    );
+    expect(isoDrum.response.error).toBeUndefined();
+    expect(state.actions.at(-1)).toMatchObject({
+      type: 'prepare_edit',
+      task: 'isolate',
+      separatorMode: 'drum_kit',
+      estimatedCredits: 3,
+      priceUsd: 0.03,
+    });
+
+    const isoDereverb = executeTool(
+      {
+        id: 'pe-iso-dereverb',
+        name: 'prepare_edit',
+        args: { task: 'isolate', separatorMode: 'dereverb', prompt: 'Remove room reverb from vocal' },
+      },
+      { input, state, context, graph },
+    );
+    expect(isoDereverb.response.error).toBeUndefined();
+    expect(state.actions.at(-1)).toMatchObject({
+      type: 'prepare_edit',
+      task: 'isolate',
+      separatorMode: 'dereverb',
+      estimatedCredits: 2,
+      priceUsd: 0.02,
+    });
+
+    // 2. prepare_edit(extract) full-song does NOT inject startSec/endSec -> Path A separable (3 CR)
+    const fullExtract = executeTool(
+      {
+        id: 'pe-ext-full',
+        name: 'prepare_edit',
+        args: { task: 'extract', trackName: 'vocals', qualityTier: 'master', prompt: 'Extract full lead vocal stem' },
+      },
+      { input, state, context, graph },
+    );
+    expect(fullExtract.response.error).toBeUndefined();
+    const fullAction = state.actions.at(-1);
+    expect(fullAction).toMatchObject({
+      type: 'prepare_edit',
+      task: 'extract',
+      trackName: 'vocals',
+      estimatedCredits: 3,
+      priceUsd: 0.03,
+    });
+    expect(fullAction?.type === 'prepare_edit' && fullAction.startSec).toBeUndefined();
+    expect(fullAction?.type === 'prepare_edit' && fullAction.endSec).toBeUndefined();
+
+    // 3. prepare_edit(extract) with explicit sectionLabel DOES emit startSec/endSec -> Path B generative (master = 4 CR)
+    const subExtract = executeTool(
+      {
+        id: 'pe-ext-sub',
+        name: 'prepare_edit',
+        args: {
+          task: 'extract',
+          trackName: 'vocals',
+          sectionLabel: 'Chorus 1',
+          qualityTier: 'master',
+          prompt: 'Extract chorus lead vocal',
+        },
+      },
+      { input, state, context, graph },
+    );
+    expect(subExtract.response.error).toBeUndefined();
+    expect(state.actions.at(-1)).toMatchObject({
+      type: 'prepare_edit',
+      task: 'extract',
+      startSec: 40,
+      endSec: 72,
+      estimatedCredits: 4,
+      priceUsd: 0.04,
+    });
+
+    // 4. estimateEditCost matches pricing.ts for non-Demucs generative extract and voice swap
+    expect(estimateEditCost('extract', 'master', undefined, { trackName: 'guitar' })).toEqual({
+      estimatedCredits: 4,
+      priceUsd: 0.04,
+    });
+    expect(estimateEditCost('extract', 'fast', undefined, { trackName: 'guitar' })).toEqual({
+      estimatedCredits: 3,
+      priceUsd: 0.03,
+    });
+    expect(estimateEditCost('remix', 'master', undefined, { remixMode: 'voice' })).toEqual({
+      estimatedCredits: 3,
+      priceUsd: 0.03,
+    });
+
+    // 5. EXCITER_PARAM_BOUNDS clamps exact Rust bounds (cutoffHz [2500..14000], shelfDb [-3..6], bias [0..0.35])
+    const exciterClamp = executeTool(
+      {
+        id: 'pe-exciter-bounds',
+        name: 'stage_graph',
+        args: {
+          title: 'EXCITER BOUNDS',
+          operations: [
+            {
+              op: 'add_device',
+              trackId: 'vox',
+              device: 'exciter',
+              params: { cutoffHz: 20000, shelfDb: 10, bias: -0.5 },
+            },
+            {
+              op: 'add_device',
+              trackId: 'vox',
+              device: 'exciter',
+              params: { cutoffHz: 1200, shelfDb: -9, bias: 0.9 },
+            },
+          ],
+        },
+      },
+      { input, state, context, graph },
+    );
+    expect(exciterClamp.response.error).toBeUndefined();
+    const excAction = state.actions.at(-1);
+    expect(excAction?.type).toBe('stage_graph');
+    if (excAction?.type === 'stage_graph') {
+      expect(excAction.operations[0].op === 'add_device' && excAction.operations[0].params).toEqual({
+        cutoffHz: 14000,
+        shelfDb: 6,
+        bias: 0,
+      });
+      expect(excAction.operations[1].op === 'add_device' && excAction.operations[1].params).toEqual({
+        cutoffHz: 2500,
+        shelfDb: -3,
+        bias: 0.35,
+      });
+    }
+
+    // 6. set_vca.gainDb max 6 dB and set_control_room.refSource enum ('mix' | 'ref' | 'delta')
+    expect(operationSchema.safeParse({ op: 'set_vca', vcaId: 'vca-1', gainDb: 6 }).success).toBe(true);
+    expect(operationSchema.safeParse({ op: 'set_vca', vcaId: 'vca-1', gainDb: 6.1 }).success).toBe(false);
+    expect(operationSchema.safeParse({ op: 'set_control_room', refSource: 'mix' }).success).toBe(true);
+    expect(operationSchema.safeParse({ op: 'set_control_room', refSource: 'ref' }).success).toBe(true);
+    expect(operationSchema.safeParse({ op: 'set_control_room', refSource: 'delta' }).success).toBe(true);
+    expect(operationSchema.safeParse({ op: 'set_control_room', refSource: 'refA' }).success).toBe(false);
+    expect(operationSchema.safeParse({ op: 'set_control_room', refSource: 'refB' }).success).toBe(false);
   });
 
   it('P1-040-10: uses manual activityStart/activityEnd with disabled automatic VAD for audio turns, preserves text sendClientContent, and fails cleanly on WS drop', async () => {
