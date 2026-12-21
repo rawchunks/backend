@@ -152,6 +152,17 @@ function collectTransferList(value: unknown): ArrayBuffer[] {
       return [inner.buffer];
     }
   }
+  if (value && typeof value === 'object' && 'frameProbs' in value) {
+    const inner = (value as { frameProbs?: unknown }).frameProbs;
+    if (
+      inner instanceof Float32Array &&
+      inner.byteOffset === 0 &&
+      inner.byteLength === inner.buffer.byteLength &&
+      inner.buffer instanceof ArrayBuffer
+    ) {
+      return [inner.buffer];
+    }
+  }
   return [];
 }
 
@@ -159,6 +170,14 @@ async function executeTask(task: Task, payload: any): Promise<unknown> {
   if (task === 'transcribe') {
     const { transcribeAudioBuffer } = await import('./transcribe.js');
     return transcribeAudioBuffer(toBuffer(payload.wav), payload.options);
+  }
+  if (task === 'polyphony') {
+    const { analyzeVocalPolyphonyInline } = await import('./transcribe.js');
+    return analyzeVocalPolyphonyInline(toBuffer(payload.wav), payload.spans, payload.options);
+  }
+  if (task === 'polyphonyGrid') {
+    const { computeVocalPolyphonyGridInline } = await import('./transcribe.js');
+    return computeVocalPolyphonyGridInline(toBuffer(payload.wav), payload.spans, payload.options);
   }
   if (task === 'acoustic') {
     return extractAcousticFeatures(toBuffer(payload.wav), payload.mimeType);

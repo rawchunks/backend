@@ -40,6 +40,30 @@ def _validate_image_dims(width: int, height: int) -> None:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _image_media_type(fmt: str) -> str:
+    return "image/png" if fmt == "png" else "image/jpeg"
+
+
+def _sketch_ok_event(item_id: str, fmt: str, raw: bytes, seed: int, infer_ms: int) -> dict[str, Any]:
+    encoded = base64.b64encode(raw).decode("ascii")
+    if fmt == "png":
+        return {
+            "id": item_id,
+            "ok": True,
+            "png_b64": encoded,
+            "format": "png",
+            "seed": seed,
+            "infer_ms": infer_ms,
+        }
+    return {
+        "id": item_id,
+        "ok": True,
+        "jpeg_b64": encoded,
+        "seed": seed,
+        "infer_ms": infer_ms,
+    }
+
+
 @router.post("/image", dependencies=[Depends(stream.require_auth)])
 async def generate_image_endpoint(
     request: Request,
@@ -67,7 +91,7 @@ async def generate_image_endpoint(
     def _run_sync() -> Response:
         if config.KLEIN_ENABLED:
             refs = [stream.decode_b64_image(r, label=f"refs[{i}]") for i, r in enumerate(req.refs)]
-            jpeg_bytes, out_seed, out_w, out_h, infer_ms = eng.engine.generate_image(
+            image_bytes, out_seed, out_w, out_h, infer_ms = eng.engine.generate_image(
                 prompt=req.prompt,
                 width=req.width,
                 height=req.height,
@@ -76,23 +100,25 @@ async def generate_image_endpoint(
                 seed=req.seed,
                 mode=req.mode,
                 steps=req.steps,
+                format=req.format,
                 cancel_event=cancel_ev,
             )
             logger.info(
-                "image[%s] %dx%d mode=%s steps=%s refs=%d bboxes=%d infer=%dms bytes=%d",
+                "image[%s] %dx%d fmt=%s mode=%s steps=%s refs=%d bboxes=%d infer=%dms bytes=%d",
                 config.WORKER_ROLE,
                 out_w,
                 out_h,
+                req.format,
                 req.mode,
                 req.steps or "default",
                 len(refs),
                 len(req.bboxes or ()),
                 infer_ms,
-                len(jpeg_bytes),
+                len(image_bytes),
             )
             return Response(
-                content=jpeg_bytes,
-                media_type="image/jpeg",
+                content=image_bytes,
+                media_type=_image_media_type(req.format),
                 headers={
                     "X-Seed": str(out_seed),
                     "X-Infer-Ms": str(infer_ms),
@@ -126,7 +152,7 @@ async def generate_image_endpoint(
                 raise HTTPException(status_code=resp.status_code, detail=resp.text[:300])
             return Response(
                 content=resp.content,
-                media_type="image/jpeg",
+                media_type=_image_media_type(req.format),
                 headers={
                     _IMAGE_HEADER_CANON[k.lower()]: v
                     for k, v in resp.headers.items()
@@ -174,6 +200,7 @@ async def sketch_batch_endpoint(
 
     req_id = f"sketch-{uuid.uuid4().hex[:12]}"
     cancel_ev = eng.cancellation_registry.register(req_id, req_id)
+    done_ev = threading.Event()
 
     def _producer(enqueue, client_gone_ev: threading.Event) -> None:
         def _emit_line(obj: dict[str, Any]) -> bool:
@@ -188,7 +215,7 @@ async def sketch_batch_endpoint(
                         return
                     try:
                         item_refs = [decoded_shared[rid] for rid in item.ref_ids]
-                        jpeg_bytes, out_seed, _w, _h, infer_ms = eng.engine.generate_image(
+                        image_bytes, out_seed, _w, _h, infer_ms = eng.engine.generate_image(
                             prompt=item.prompt,
                             width=item.width,
                             height=item.height,
@@ -197,17 +224,10 @@ async def sketch_batch_endpoint(
                             seed=item.seed,
                             mode=item.mode,
                             steps=item.steps,
+                            format=item.format,
                             cancel_event=cancel_ev,
                         )
-                        if not _emit_line(
-                            {
-                                "id": item.id,
-                                "ok": True,
-                                "jpeg_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
-                                "seed": out_seed,
-                                "infer_ms": infer_ms,
-                            }
-                        ):
+                        if not _emit_line(_sketch_ok_event(item.id, item.format, image_bytes, out_seed, infer_ms)):
                             return
                     except HTTPException as exc:
                         if exc.status_code == 499:
@@ -241,6 +261,8 @@ async def sketch_batch_endpoint(
                 nonlocal pending_items
                 with pending_lock:
                     pending_items = max(0, pending_items - 1)
+                    if pending_items == 0:
+                        done_ev.set()
 
             def _remaining_items() -> int:
                 with pending_lock:
@@ -271,6 +293,7 @@ async def sketch_batch_endpoint(
                             "refs": [req.shared_refs[rid] for rid in item.ref_ids],
                             "bboxes": item.bboxes,
                             "mode": item.mode,
+                            "format": item.format,
                             "steps": item.steps,
                             "seed": item.seed,
                         }
@@ -290,13 +313,13 @@ async def sketch_batch_endpoint(
                         seed_hdr = resp.headers.get("x-seed")
                         ms_hdr = resp.headers.get("x-infer-ms")
                         _emit_line(
-                            {
-                                "id": item.id,
-                                "ok": True,
-                                "jpeg_b64": base64.b64encode(resp.content).decode("ascii"),
-                                "seed": int(seed_hdr) if seed_hdr and seed_hdr.lstrip("-").isdigit() else (item.seed or 0),
-                                "infer_ms": int(ms_hdr) if ms_hdr and ms_hdr.isdigit() else 0,
-                            }
+                            _sketch_ok_event(
+                                item.id,
+                                item.format,
+                                resp.content,
+                                int(seed_hdr) if seed_hdr and seed_hdr.lstrip("-").isdigit() else (item.seed or 0),
+                                int(ms_hdr) if ms_hdr and ms_hdr.isdigit() else 0,
+                            )
                         )
                         _mark_done()
 
@@ -323,7 +346,7 @@ async def sketch_batch_endpoint(
                         _emit_line({"id": rem.id, "ok": False, "error": "No Klein-ready burst worker available"})
                         _mark_done()
                     break
-                time.sleep(0.5 if not alive else 1.5)
+                done_ev.wait(timeout=0.5 if not alive else 1.5)
 
             for t in worker_threads.values():
                 t.join(timeout=2.0 if client_gone_ev.is_set() else None)
@@ -336,12 +359,14 @@ async def sketch_batch_endpoint(
                 fleet.burst_scaler.trigger(total_after, fleet.fleet_dispatcher.active_burst_in_flight())
 
     def _cancel() -> None:
+        done_ev.set()
         eng.cancellation_registry.cancel(request_id=req_id, job_id=req_id)
         if not config.KLEIN_ENABLED and config.WORKER_ROLE == "all":
             fleet.fanout_burst_cancel({"job_id": req_id}, authorization)
 
     def _on_disconnect() -> None:
         logger.info("client disconnected -> cancelling sketch-batch req=%s", req_id)
+        done_ev.set()
         _cancel()
 
     return stream.ndjson_response(

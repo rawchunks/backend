@@ -13,6 +13,7 @@ import {
 } from '../databases/users.js';
 import { uploadToR2 } from '../storage/r2.js';
 import {
+  CATEGORIES,
   createPost,
   deletePost,
   getAdminPost,
@@ -24,13 +25,29 @@ import {
 } from './store.js';
 
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMAGE_MIME: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/jpg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-  'image/avif': 'avif',
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+
+interface MediaRule {
+  ext: string;
+  kind: 'image' | 'audio' | 'video';
+  mime: string;
+  maxBytes: number;
+}
+
+const ALLOWED_MEDIA_MIME: Record<string, MediaRule> = {
+  'image/png': { ext: 'png', kind: 'image', mime: 'image/png', maxBytes: MAX_IMAGE_BYTES },
+  'image/jpeg': { ext: 'jpg', kind: 'image', mime: 'image/jpeg', maxBytes: MAX_IMAGE_BYTES },
+  'image/jpg': { ext: 'jpg', kind: 'image', mime: 'image/jpeg', maxBytes: MAX_IMAGE_BYTES },
+  'image/webp': { ext: 'webp', kind: 'image', mime: 'image/webp', maxBytes: MAX_IMAGE_BYTES },
+  'image/gif': { ext: 'gif', kind: 'image', mime: 'image/gif', maxBytes: MAX_IMAGE_BYTES },
+  'image/avif': { ext: 'avif', kind: 'image', mime: 'image/avif', maxBytes: MAX_IMAGE_BYTES },
+  'audio/wav': { ext: 'wav', kind: 'audio', mime: 'audio/wav', maxBytes: MAX_MEDIA_BYTES },
+  'audio/x-wav': { ext: 'wav', kind: 'audio', mime: 'audio/wav', maxBytes: MAX_MEDIA_BYTES },
+  'audio/mpeg': { ext: 'mp3', kind: 'audio', mime: 'audio/mpeg', maxBytes: MAX_MEDIA_BYTES },
+  'audio/mp4': { ext: 'm4a', kind: 'audio', mime: 'audio/mp4', maxBytes: MAX_MEDIA_BYTES },
+  'audio/ogg': { ext: 'ogg', kind: 'audio', mime: 'audio/ogg', maxBytes: MAX_MEDIA_BYTES },
+  'video/mp4': { ext: 'mp4', kind: 'video', mime: 'video/mp4', maxBytes: MAX_MEDIA_BYTES },
+  'video/webm': { ext: 'webm', kind: 'video', mime: 'video/webm', maxBytes: MAX_MEDIA_BYTES },
 };
 
 const faqSchema = z.object({
@@ -51,6 +68,9 @@ const createPostSchema = z.object({
   track: z.string().max(120).nullable().optional(),
   faqs: z.array(faqSchema).max(16).optional(),
   canonical: z.string().url().max(512).nullable().or(z.literal('')).optional(),
+  category: z.enum(CATEGORIES).nullable().optional(),
+  scheduledAt: z.iso.datetime({ offset: true }).nullable().or(z.literal('')).optional(),
+  video: z.string().url().max(2048).nullable().or(z.literal('')).optional(),
   status: z.enum(['draft', 'published']).optional(),
 });
 
@@ -100,12 +120,19 @@ function fail(request: FastifyRequest, reply: FastifyReply, error: unknown, fall
 export const blogRouter: FastifyPluginAsync = async (app) => {
   app.get('/posts', async (request, reply) => {
     try {
-      const q = request.query as { tag?: string; author?: string; q?: string; sort?: string };
+      const q = request.query as {
+        tag?: string;
+        category?: string;
+        author?: string;
+        q?: string;
+        sort?: string;
+      };
       const sort = q.sort === 'oldest' || q.sort === 'quick' ? q.sort : 'latest';
       reply.header('Cache-Control', 'public, max-age=15, stale-while-revalidate=60');
       return reply.send(
         await listPublishedPosts({
           tag: q.tag,
+          category: q.category,
           author: q.author,
           q: q.q,
           sort,
@@ -192,7 +219,12 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
       const session = await requireBlogRole(request, 'writer');
       const body = createPostSchema.parse(request.body || {});
       const created = await createPost(
-        { ...body, canonical: body.canonical || null },
+        {
+          ...body,
+          canonical: body.canonical || null,
+          scheduledAt: body.scheduledAt || null,
+          video: body.video || null,
+        },
         session.address,
       );
       return reply.status(201).send(created);
@@ -208,7 +240,12 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
       const body = patchPostSchema.parse(request.body || {});
       const updated = await updatePost(
         id,
-        { ...body, ...(body.canonical === '' ? { canonical: null } : {}) },
+        {
+          ...body,
+          ...(body.canonical === '' ? { canonical: null } : {}),
+          ...(body.scheduledAt === '' ? { scheduledAt: null } : {}),
+          ...(body.video === '' ? { video: null } : {}),
+        },
         session.pair,
       );
       return reply.send(updated);
@@ -233,34 +270,46 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
     try {
       await requireBlogRole(request, 'writer');
       if (!request.isMultipart()) {
-        return reply.status(400).send({ error: 'Multipart image upload required' });
+        return reply.status(400).send({ error: 'Multipart media upload required' });
       }
       let file: { bytes: Buffer; mime: string } | undefined;
-      for await (const part of request.files({ limits: { files: 1, fileSize: MAX_IMAGE_BYTES } })) {
-        file = { bytes: await part.toBuffer(), mime: part.mimetype.toLowerCase() };
+      for await (const part of request.files({ limits: { files: 1, fileSize: MAX_MEDIA_BYTES } })) {
+        const mime = part.mimetype.split(';')[0].trim().toLowerCase();
+        file = { bytes: await part.toBuffer(), mime };
       }
       if (!file || !file.bytes.length) {
-        return reply.status(400).send({ error: 'Upload an image file' });
+        return reply.status(400).send({ error: 'Upload a media file' });
       }
-      const ext = ALLOWED_IMAGE_MIME[file.mime];
-      if (!ext) {
-        return reply
-          .status(400)
-          .send({ error: 'Unsupported image format (use PNG, JPEG, WebP, GIF, or AVIF)' });
+      const rule = ALLOWED_MEDIA_MIME[file.mime];
+      if (!rule) {
+        return reply.status(400).send({
+          error:
+            'Unsupported media format (use PNG, JPEG, WebP, GIF, AVIF, WAV, MP3, M4A, OGG, MP4, or WebM)',
+        });
+      }
+      if (file.bytes.length > rule.maxBytes) {
+        const limitMb = Math.round(rule.maxBytes / (1024 * 1024));
+        const label = rule.kind === 'image' ? 'Image' : 'Media file';
+        return reply.status(413).send({ error: `${label} must be ${limitMb} MB or smaller` });
       }
       const url = await uploadToR2(
         'songs',
-        `blog/${randomUUID()}.${ext}`,
+        `blog/${randomUUID()}.${rule.ext}`,
         file.bytes,
-        file.mime,
+        rule.mime,
         'public, max-age=31536000, immutable',
       );
-      return reply.status(201).send({ url, imageUrl: url });
+      return reply.status(201).send({
+        url,
+        kind: rule.kind,
+        mime: rule.mime,
+        ...(rule.kind === 'image' ? { imageUrl: url } : {}),
+      });
     } catch (error: any) {
       if (error?.code === 'FST_REQ_FILE_TOO_LARGE') {
-        return reply.status(413).send({ error: 'Image must be 10 MB or smaller' });
+        return reply.status(413).send({ error: 'Media file must be 50 MB or smaller' });
       }
-      return fail(request, reply, error, 'Failed to upload image');
+      return fail(request, reply, error, 'Failed to upload media');
     }
   });
 

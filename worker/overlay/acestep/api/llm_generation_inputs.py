@@ -27,6 +27,7 @@ class PreparedLlmInputs:
     original_lyrics: str
     format_has_duration: bool
     global_caption: str = ""
+    vocal_language: str = "unknown"
 
 
 def prepare_llm_generation_inputs(
@@ -118,23 +119,26 @@ def prepare_llm_generation_inputs(
     key_scale = req.key_scale
     time_signature = req.time_signature
     audio_duration = req.audio_duration
+    vocal_language = (getattr(req, "vocal_language", None) or "unknown").strip() or "unknown"
 
     original_prompt = req.prompt or ""
     original_lyrics = req.lyrics or ""
 
     if sample_mode or has_sample_query:
         sample_query = req.sample_query if has_sample_query else "NO USER INPUT"
-        parsed_language, parsed_instrumental = parse_description_hints(sample_query)
+        _, parsed_instrumental = parse_description_hints(sample_query)
+        req_instrumental = getattr(req, "instrumental", None)
+        sample_instrumental = bool(req_instrumental) if req_instrumental is not None else parsed_instrumental
 
-        if req.vocal_language and req.vocal_language not in ("unknown", ""):
-            sample_language = req.vocal_language
+        if vocal_language not in ("unknown", ""):
+            sample_language = vocal_language
         else:
-            sample_language = parsed_language
+            sample_language = None
 
         sample_result = create_sample_fn(
             llm_handler=llm_handler,
             query=sample_query,
-            instrumental=parsed_instrumental,
+            instrumental=sample_instrumental,
             vocal_language=sample_language,
             temperature=req.lm_temperature,
             top_k=lm_top_k if lm_top_k > 0 else None,
@@ -152,6 +156,10 @@ def prepare_llm_generation_inputs(
         time_signature = time_signature or sample_result.timesignature
         if audio_duration is None or float(audio_duration) <= 0:
             audio_duration = sample_result.duration
+        if vocal_language in ("unknown", ""):
+            sample_lang = (getattr(sample_result, "language", None) or "").strip()
+            if sample_lang and sample_lang.lower() != "unknown":
+                vocal_language = sample_lang
         if not thinking:
             use_cot_caption = False
             use_cot_language = False
@@ -171,8 +179,8 @@ def prepare_llm_generation_inputs(
             user_metadata_for_format["keyscale"] = key_scale
         if time_signature:
             user_metadata_for_format["timesignature"] = time_signature
-        if req.vocal_language and req.vocal_language != "unknown":
-            user_metadata_for_format["language"] = req.vocal_language
+        if vocal_language and vocal_language != "unknown":
+            user_metadata_for_format["language"] = vocal_language
 
         format_result = format_sample_fn(
             llm_handler=llm_handler,
@@ -196,6 +204,10 @@ def prepare_llm_generation_inputs(
                 key_scale = format_result.keyscale
             if format_result.timesignature:
                 time_signature = format_result.timesignature
+            if vocal_language in ("unknown", ""):
+                fmt_lang = (getattr(format_result, "language", None) or "").strip()
+                if fmt_lang and fmt_lang.lower() != "unknown":
+                    vocal_language = fmt_lang
 
     return PreparedLlmInputs(
         lm_top_k=lm_top_k,
@@ -215,4 +227,5 @@ def prepare_llm_generation_inputs(
         original_lyrics=original_lyrics,
         format_has_duration=format_has_duration,
         global_caption=getattr(req, "global_caption", "") or "",
+        vocal_language=vocal_language,
     )

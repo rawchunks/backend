@@ -4,17 +4,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache } from '../../databases/cache.js';
 import { getSongById, updateSong } from '../../databases/songs.js';
-import { transcodeAudioToMp3 } from '../../editing/codec.js';
 import { deleteFromR2, parseR2Url } from '../../storage/bucket.js';
 import { readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
 import { CancelledError } from './jobs.js';
 import {
+  clamp,
   computeTrimInSec,
   defaultTransitionFrames,
   downloadClipToDisk,
   probeVideoStream,
   round3,
-  runMedia,
+  runFfmpeg,
   runPool,
 } from './media.js';
 import {
@@ -31,42 +31,54 @@ import {
   type Wip,
 } from './types.js';
 
-const NORMALIZE_CONCURRENCY = 4;
+const NORMALIZE_CONCURRENCY = 2;
+const XFADE_CONCURRENCY = 2;
 const XFADE_CHUNK_SIZE = 8;
+const VIDEO_TIMESCALE = 24_000;
 
 const RES_MAX_VIDEO_KBPS: Record<Resolution, number> = {
-  '544p': 2600,
-  '720p': 4800,
-  '1080p': 7800,
-  '4k': 14000,
+  '544p': 1600,
+  '720p': 2800,
+  '1080p': 5200,
+  '4k': 11000,
+};
+
+const RES_CRF: Record<Resolution, number> = {
+  '544p': 24,
+  '720p': 23,
+  '1080p': 22,
+  '4k': 21,
 };
 
 export interface VideoProfile {
   width: number;
   height: number;
   fps: number;
+  crf: number;
   targetBitrateKbps: number;
   maxBitrateKbps: number;
   gopFrames: number;
 }
 
 /**
- * Canonical H.264 stream profile shared by every normalized clip and every xfade run.
- * Dynamic bitrate budget guarantees the assembled master ALWAYS stays cleanly <= 220 MB.
+ * Canonical streaming-grade H.264 profile shared by every normalized clip and every xfade run.
+ * Keeps 3-minute 720p masters lean (~35-55 MiB, cleanly under the 64 MiB media cache cap)
+ * with 1.0s GOP keyframes (`-g 24`) for instant Chrome/Safari HTTP Range seeking.
  */
 export function buildVideoProfile(resolution: Resolution, totalDurationSec: number): VideoProfile {
   const safeDur = Math.max(20, totalDurationSec);
-  const budgetKbps = Math.max(1200, Math.floor((220 * 8 * 1024) / safeDur) - 224);
-  const maxBitrateKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 4800, budgetKbps);
-  const targetBitrateKbps = Math.max(900, Math.round(maxBitrateKbps * 0.85));
+  const budgetKbps = Math.max(1000, Math.floor((180 * 8 * 1024) / safeDur) - 272);
+  const maxBitrateKbps = Math.min(RES_MAX_VIDEO_KBPS[resolution] ?? 2800, budgetKbps);
+  const targetBitrateKbps = Math.max(800, Math.round(maxBitrateKbps * 0.85));
   const { width, height } = dimensionsForResolution(resolution);
   return {
     width,
     height,
     fps: FPS,
+    crf: RES_CRF[resolution] ?? 23,
     targetBitrateKbps,
     maxBitrateKbps,
-    gopFrames: FPS * 2,
+    gopFrames: FPS,
   };
 }
 
@@ -77,18 +89,20 @@ function dimensionsForResolution(resolution: Resolution): { width: number; heigh
   return { width: 1280, height: 720 };
 }
 
-interface Xfade {
+export interface Xfade {
   name: string;
   frames: number;
+  isWhip?: boolean;
 }
 
-function xfadeSpec(
+export function xfadeSpec(
   transition: Transition,
   edlFrames: number | undefined,
   prevExactFrames: number,
   currExactFrames: number
 ): Xfade | null {
   let name: string | null = null;
+  let isWhip = false;
   switch (transition) {
     case 'dissolve':
       name = 'fade';
@@ -98,9 +112,22 @@ function xfadeSpec(
       break;
     case 'whip':
       name = 'smoothleft';
+      isWhip = true;
       break;
     case 'flash':
       name = 'fadewhite';
+      break;
+    case 'blur':
+      name = 'hblur';
+      break;
+    case 'iris':
+      name = 'circleopen';
+      break;
+    case 'radial':
+      name = 'radial';
+      break;
+    case 'zoom':
+      name = 'zoomin';
       break;
     case 'cut':
     case 'punch':
@@ -115,7 +142,7 @@ function xfadeSpec(
       : defaultTransitionFrames(transition, minSlotFrames);
   const frames = Math.min(maxAllowed, desired);
   if (frames < 2) return null;
-  return { name, frames };
+  return { name, frames, ...(isWhip ? { isWhip: true } : {}) };
 }
 
 /**
@@ -153,22 +180,310 @@ function computeAccentHitsSec(opts: {
   return spaced.slice(0, 6);
 }
 
+function clampTriplet(raw?: [number, number, number]): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3) return undefined;
+  const r = round3(clamp(Number(raw[0]) || 0, -0.12, 0.12));
+  const g = round3(clamp(Number(raw[1]) || 0, -0.12, 0.12));
+  const b = round3(clamp(Number(raw[2]) || 0, -0.12, 0.12));
+  if (Math.abs(r) < 0.005 && Math.abs(g) < 0.005 && Math.abs(b) < 0.005) return undefined;
+  return [r, g, b];
+}
+
 function clampGrade(grade?: Grade): Grade | undefined {
   if (!grade) return undefined;
-  const brightness = Math.max(-0.12, Math.min(0.12, grade.brightness));
-  const contrast = Math.max(0.88, Math.min(1.15, grade.contrast));
-  const saturation = Math.max(0.85, Math.min(1.2, grade.saturation));
-  if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
+  const brightness = round3(clamp(grade.brightness, -0.12, 0.12));
+  const contrast = round3(clamp(grade.contrast, 0.88, 1.15));
+  const saturation = round3(clamp(grade.saturation, 0.85, 1.2));
+  const shadows = clampTriplet(grade.shadows);
+  const midtones = clampTriplet(grade.midtones);
+  const highlights = clampTriplet(grade.highlights);
+  const vignette = grade.vignette === true ? true : undefined;
+  const grain =
+    typeof grade.grain === 'number' && Number.isFinite(grade.grain) && grade.grain >= 1
+      ? Math.round(clamp(grade.grain, 0, 12))
+      : undefined;
+
+  if (
+    Math.abs(brightness) < 0.005 &&
+    Math.abs(contrast - 1) < 0.01 &&
+    Math.abs(saturation - 1) < 0.01 &&
+    !shadows &&
+    !midtones &&
+    !highlights &&
+    !vignette &&
+    !grain
+  ) {
     return undefined;
   }
-  return { brightness: round3(brightness), contrast: round3(contrast), saturation: round3(saturation) };
+  return {
+    brightness,
+    contrast,
+    saturation,
+    ...(shadows ? { shadows } : {}),
+    ...(midtones ? { midtones } : {}),
+    ...(highlights ? { highlights } : {}),
+    ...(vignette ? { vignette } : {}),
+    ...(grain ? { grain } : {}),
+  };
+}
+
+function x264VideoArgs(profile: VideoProfile): string[] {
+  return [
+    '-r',
+    String(profile.fps),
+    '-threads',
+    '2',
+    '-c:v',
+    'libx264',
+    '-profile:v',
+    'high',
+    '-pix_fmt',
+    'yuv420p',
+    '-preset',
+    'superfast',
+    '-crf',
+    String(profile.crf),
+    '-maxrate',
+    `${profile.maxBitrateKbps}k`,
+    '-bufsize',
+    `${profile.maxBitrateKbps * 2}k`,
+    '-g',
+    String(profile.gopFrames),
+    '-keyint_min',
+    String(profile.gopFrames),
+    '-sc_threshold',
+    '0',
+    '-bf',
+    '2',
+    '-flags',
+    '+cgop',
+    '-colorspace',
+    'bt709',
+    '-color_primaries',
+    'bt709',
+    '-color_trc',
+    'bt709',
+    '-video_track_timescale',
+    String(VIDEO_TIMESCALE),
+    '-movflags',
+    '+faststart',
+  ];
 }
 
 /**
- * Download master song audio and transcode to patent-free 48 kHz 192 kbps MPEG-1 Layer III MP3
- * via `@rawchunks/dsp/encode` for universal Safari/iOS/Chrome MP3-in-MP4 (`mp4a` `0x6B`) playback.
+ * Build an FFmpeg video filtergraph for fast streaming segment normalization:
+ * - Conditional clone-tail safety (`tpad`) when source clip is shorter than target slot;
+ * - Smooth sub-frame speed-fit via `fps=48,tblend=all_mode=average,fps=24` when `speedFactor != 1.0`;
+ * - Fast SIMD bicubic aspect-fill scale + crop + quadratic eased `punch` zoom;
+ * - 3-way RGB `colorbalance` + slice-threaded `lutyuv` brightness/contrast/sat;
+ * - WCAG-safe beat-synced `hue` accents (`pulse`, `ramp`, `strobe`);
+ * - Optional optical `vignette` and subtle temporal `noise` grain;
+ * - Exact 0-based monotonic 24fps PTS (`setpts=N/(24*TB)`).
  */
-async function downloadMasterAudioMp3(
+export function buildNormalizeFilterGraph(opts: {
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+  speedFactor: number;
+  punch: boolean;
+  accent: Accent;
+  accentHitsSec: number[];
+  grade?: Grade;
+  needsTpad?: boolean;
+}): string {
+  const { width, height, fps, frames, speedFactor, punch, accent, accentHitsSec, grade, needsTpad = true } = opts;
+  const filters: string[] = [];
+
+  if (needsTpad) {
+    filters.push('tpad=stop_mode=clone:stop_duration=4');
+  }
+
+  if (Math.abs(speedFactor - 1.0) > 0.004) {
+    filters.push(`setpts=PTS/${speedFactor.toFixed(4)}`);
+    filters.push(`fps=${fps * 2}`);
+    filters.push('tblend=all_mode=average');
+    filters.push(`fps=${fps}`);
+  } else {
+    filters.push(`fps=${fps}`);
+  }
+
+  filters.push(`setpts=N/(${fps}*TB)`);
+  filters.push(
+    `scale=${width}:${height}:force_original_aspect_ratio=increase:flags=bicubic`,
+  );
+  filters.push(`crop=${width}:${height}`);
+
+  if (punch) {
+    filters.push(
+      `scale=w='trunc((iw*(1+0.065*pow(max(0,1-t/0.35),2)))/2)*2':h='trunc((ih*(1+0.065*pow(max(0,1-t/0.35),2)))/2)*2':eval=frame:flags=bilinear`,
+    );
+    filters.push(`crop=${width}:${height}`);
+  }
+
+  filters.push('setsar=1');
+
+  if (grade) {
+    if (grade.shadows || grade.midtones || grade.highlights) {
+      const s = grade.shadows ?? [0, 0, 0];
+      const m = grade.midtones ?? [0, 0, 0];
+      const h = grade.highlights ?? [0, 0, 0];
+      filters.push(
+        `colorbalance=rs=${s[0]}:gs=${s[1]}:bs=${s[2]}:rm=${m[0]}:gm=${m[1]}:bm=${m[2]}:rh=${h[0]}:gh=${h[1]}:bh=${h[2]}:pl=1`,
+      );
+    }
+
+    const needsLut =
+      Math.abs(grade.brightness) >= 0.005 ||
+      Math.abs(grade.contrast - 1) >= 0.01 ||
+      Math.abs(grade.saturation - 1) >= 0.01;
+    if (needsLut) {
+      const lumaShift = round3(grade.brightness * 255);
+      filters.push(
+        `lutyuv=y='clip((val-128)*${grade.contrast}+128+(${lumaShift}),0,255)':u='clip((val-128)*${grade.saturation}+128,0,255)':v='clip((val-128)*${grade.saturation}+128,0,255)'`,
+      );
+    }
+  }
+
+  const durSec = Math.max(0.25, frames / fps);
+  if (accent === 'ramp') {
+    filters.push(`hue=b='${(0.65 / durSec).toFixed(4)}*t-0.25'`);
+  } else if ((accent === 'pulse' || accent === 'strobe') && accentHitsSec.length > 0) {
+    const amp = accent === 'strobe' ? 1.15 : 0.72;
+    const widthSec = accent === 'strobe' ? 0.055 : 0.085;
+    const terms = accentHitsSec.map((hit) => `exp(-pow((t-${hit.toFixed(3)})/${widthSec},2))`);
+    filters.push(`hue=b='${amp}*(${terms.join('+')})'`);
+  }
+
+  if (grade?.vignette) {
+    filters.push('vignette=angle=PI/5');
+  }
+  if (grade?.grain && grade.grain > 0) {
+    filters.push(`noise=alls=${grade.grain}:allf=t+u`);
+  }
+
+  filters.push('format=yuv420p');
+  return filters.join(',');
+}
+
+/**
+ * Normalize one video clip into an exact-frame, color-graded, BT.709 High-profile H.264 segment.
+ */
+export async function normalizeSegmentFfmpeg(opts: {
+  inputPath: string;
+  outputPath: string;
+  trimInSec: number;
+  frames: number;
+  speedFactor: number;
+  profile: VideoProfile;
+  punch: boolean;
+  accent: Accent;
+  accentHitsSec: number[];
+  grade?: Grade;
+  needsTpad?: boolean;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const {
+    inputPath,
+    outputPath,
+    trimInSec,
+    frames,
+    speedFactor,
+    profile,
+    punch,
+    accent,
+    accentHitsSec,
+    grade,
+    needsTpad,
+    signal,
+  } = opts;
+  const vf = buildNormalizeFilterGraph({
+    width: profile.width,
+    height: profile.height,
+    fps: profile.fps,
+    frames,
+    speedFactor,
+    punch,
+    accent,
+    accentHitsSec,
+    grade,
+    needsTpad,
+  });
+
+  const args: string[] = ['-y'];
+  if (trimInSec > 0.005) {
+    args.push('-ss', round3(trimInSec).toFixed(3));
+  }
+  args.push('-i', inputPath, '-an', '-vf', vf, '-frames:v', String(frames), ...x264VideoArgs(profile), outputPath);
+  await runFfmpeg(args, 180_000, signal);
+}
+
+async function stillToMp4Ffmpeg(opts: {
+  inputPath: string;
+  outputPath: string;
+  frames: number;
+  profile: VideoProfile;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { inputPath, outputPath, frames, profile, signal } = opts;
+  const vf = [
+    `scale=${profile.width}:${profile.height}:force_original_aspect_ratio=increase:flags=bicubic`,
+    `crop=${profile.width}:${profile.height}`,
+    'setsar=1',
+    `setpts=N/(${profile.fps}*TB)`,
+    'format=yuv420p',
+  ].join(',');
+  await runFfmpeg(
+    [
+      '-y',
+      '-loop',
+      '1',
+      '-framerate',
+      String(profile.fps),
+      '-i',
+      inputPath,
+      '-an',
+      '-vf',
+      vf,
+      '-frames:v',
+      String(frames),
+      ...x264VideoArgs(profile),
+      outputPath,
+    ],
+    90_000,
+    signal,
+  );
+}
+
+async function blackMp4Ffmpeg(opts: {
+  outputPath: string;
+  frames: number;
+  profile: VideoProfile;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { outputPath, frames, profile, signal } = opts;
+  await runFfmpeg(
+    [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      `color=c=black:s=${profile.width}x${profile.height}:r=${profile.fps}`,
+      '-an',
+      '-frames:v',
+      String(frames),
+      ...x264VideoArgs(profile),
+      outputPath,
+    ],
+    60_000,
+    signal,
+  );
+}
+
+/**
+ * Download master song audio natively for direct FFmpeg decode + 256 kbps 48 kHz LGPL AAC mux.
+ */
+async function downloadMasterAudio(
   songAudioUrl: string,
   dir: string,
   signal?: AbortSignal
@@ -179,62 +494,178 @@ async function downloadMasterAudioMp3(
     const { buffer } = await readAudio(songAudioUrl);
     if (!buffer.length) return null;
     if (signal?.aborted) throw new CancelledError();
-    const mp3 = await transcodeAudioToMp3(buffer, { sampleRate: 48000, kbps: 192 });
-    const audioPath = join(dir, 'master.mp3');
-    await writeFile(audioPath, mp3);
+    const audioPath = join(dir, 'master.audio');
+    await writeFile(audioPath, buffer);
     return audioPath;
   } catch {
     return null;
   }
 }
 
-interface Segment {
+export interface Segment {
   path: string;
   frames: number;
   inTx: Xfade | null;
 }
 
+function escapeConcatPath(filePath: string): string {
+  return filePath.replaceAll("'", "'\\''");
+}
+
 /**
- * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic via our pure-Rust `media` CLI.
- * Uses lossless H.264 bitstream-copy concat when no crossfade is present, or streaming YUV420p xfade + MP3-in-MP4 mux.
+ * Join <= XFADE_CHUNK_SIZE segments with exact integer 24fps frame arithmetic via standalone `ffmpeg` CLI:
+ * - Pure hard-cut runs (`all inTx === null`): lossless `-f concat -safe 0 -c:v copy` (+ native 256k AAC mux);
+ * - Crossfade runs: multi-stage directional horizontal blur (`avgblur`) for authentic `whip` pans + `xfade`.
  */
-async function joinSegments(opts: {
+export async function joinSegmentsFfmpeg(opts: {
   segments: Segment[];
   outPath: string;
+  dir: string;
   profile: VideoProfile;
-  audioMp3Path?: string | null;
+  audioPath?: string | null;
   signal?: AbortSignal;
 }): Promise<Segment> {
-  const { segments, outPath, profile, audioMp3Path, signal } = opts;
+  const { segments, outPath, dir, profile, audioPath, signal } = opts;
   if (segments.length === 0) {
     throw new Error('Cannot join empty segment list');
   }
 
-  const spec = {
-    segments: segments.map((seg, i) => ({
-      path: seg.path,
-      frames: seg.frames,
-      transition: i > 0 && seg.inTx ? seg.inTx.name : null,
-      transitionFrames: i > 0 && seg.inTx ? seg.inTx.frames : 0,
-    })),
-    outputPath: outPath,
-    width: profile.width,
-    height: profile.height,
-    fps: profile.fps,
-    targetBitrateKbps: profile.targetBitrateKbps,
-    maxBitrateKbps: profile.maxBitrateKbps,
-    gopFrames: profile.gopFrames,
-    audioMp3Path: audioMp3Path ?? null,
-  };
+  const hasXfade = segments.some((seg, i) => i > 0 && seg.inTx !== null && seg.inTx.frames >= 2);
+  let totalFrames = segments[0].frames;
+  for (let i = 1; i < segments.length; i++) {
+    const overlap = segments[i].inTx ? segments[i].inTx!.frames : 0;
+    totalFrames += segments[i].frames - overlap;
+  }
+  const totalSec = (totalFrames / profile.fps).toFixed(6);
 
-  const { stdout } = await runMedia(['join', '--spec', JSON.stringify(spec)], 300_000, signal);
-  const parsed = JSON.parse(stdout.toString('utf8')) as { frames?: number };
-  const totalFrames =
-    typeof parsed.frames === 'number' && parsed.frames > 0
-      ? parsed.frames
-      : segments.reduce((sum, s) => sum + s.frames, 0);
+  if (!hasXfade) {
+    const args: string[] = ['-y'];
+    if (segments.length === 1) {
+      args.push('-i', segments[0].path);
+    } else {
+      const listPath = join(dir, `concat_${randomUUID().slice(0, 8)}.txt`);
+      const body = segments.map((s) => `file '${escapeConcatPath(s.path)}'`).join('\n') + '\n';
+      await writeFile(listPath, body, 'utf8');
+      args.push('-f', 'concat', '-safe', '0', '-i', listPath);
+    }
 
-  return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
+    if (audioPath) {
+      args.push(
+        '-i',
+        audioPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '1:a:0',
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '256k',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-af',
+        `apad,atrim=0:${totalSec}`,
+        '-movflags',
+        '+faststart',
+        outPath,
+      );
+    } else {
+      args.push('-map', '0:v:0', '-c:v', 'copy', '-movflags', '+faststart', outPath);
+    }
+
+    await runFfmpeg(args, 240_000, signal);
+    return { path: outPath, frames: totalFrames, inTx: segments[0].inTx };
+  }
+
+  const args: string[] = ['-y'];
+  for (const seg of segments) {
+    args.push('-i', seg.path);
+  }
+  if (audioPath) {
+    args.push('-i', audioPath);
+  }
+
+  const graphParts: string[] = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    const segDur = seg.frames / profile.fps;
+    const pre: string[] = [`setpts=N/(${profile.fps}*TB)`, `fps=${profile.fps}`, `settb=1/${VIDEO_TIMESCALE}`];
+
+    // Directional horizontal deceleration blur on incoming whip head
+    if (i > 0 && seg.inTx?.isWhip) {
+      const d = seg.inTx.frames / profile.fps;
+      const mid = (d / 2).toFixed(4);
+      pre.push(`avgblur=sizeX=28:sizeY=1:enable='between(t,0,${mid})'`);
+      pre.push(`avgblur=sizeX=12:sizeY=1:enable='between(t,${mid},${d.toFixed(4)})'`);
+    }
+
+    // Directional horizontal acceleration blur on outgoing whip tail
+    const nextTx = i + 1 < segments.length ? segments[i + 1].inTx : null;
+    if (nextTx?.isWhip) {
+      const d = nextTx.frames / profile.fps;
+      const tailStart = Math.max(0, segDur - d);
+      const tailMid = tailStart + d / 2;
+      pre.push(`avgblur=sizeX=12:sizeY=1:enable='between(t,${tailStart.toFixed(4)},${tailMid.toFixed(4)})'`);
+      pre.push(`avgblur=sizeX=28:sizeY=1:enable='between(t,${tailMid.toFixed(4)},${(segDur + 0.05).toFixed(4)})'`);
+    }
+
+    graphParts.push(`[${i}:v]${pre.join(',')}[v${i}]`);
+  }
+
+  let prevLabel = 'v0';
+  let cumFrames = segments[0].frames;
+  for (let i = 1; i < segments.length; i++) {
+    const tx = segments[i].inTx;
+    const isLast = i === segments.length - 1;
+    const outLabel = isLast ? 'vout_raw' : `x${i}`;
+    const cfrLock = isLast ? '' : `,fps=${profile.fps},settb=1/${VIDEO_TIMESCALE}`;
+    if (tx && tx.frames >= 2) {
+      const offsetFrames = Math.max(1, cumFrames - tx.frames);
+      const offsetSec = (offsetFrames / profile.fps).toFixed(6);
+      const durSec = (tx.frames / profile.fps).toFixed(6);
+      graphParts.push(
+        `[${prevLabel}][v${i}]xfade=transition=${tx.name}:duration=${durSec}:offset=${offsetSec}${cfrLock}[${outLabel}]`,
+      );
+      cumFrames = cumFrames + segments[i].frames - tx.frames;
+    } else {
+      graphParts.push(`[${prevLabel}][v${i}]concat=n=2:v=1:a=0${cfrLock}[${outLabel}]`);
+      cumFrames += segments[i].frames;
+    }
+    prevLabel = outLabel;
+  }
+
+  graphParts.push(`[vout_raw]setpts=N/(${profile.fps}*TB),fps=${profile.fps},format=yuv420p[vout]`);
+  args.push('-filter_complex', graphParts.join(';'), '-map', '[vout]');
+
+  if (audioPath) {
+    args.push(
+      '-map',
+      `${segments.length}:a:0`,
+      '-frames:v',
+      String(cumFrames),
+      ...x264VideoArgs(profile),
+      '-c:a',
+      'aac',
+      '-b:a',
+      '256k',
+      '-ar',
+      '48000',
+      '-ac',
+      '2',
+      '-af',
+      `apad,atrim=0:${(cumFrames / profile.fps).toFixed(6)}`,
+      outPath,
+    );
+  } else {
+    args.push('-an', '-frames:v', String(cumFrames), ...x264VideoArgs(profile), outPath);
+  }
+
+  await runFfmpeg(args, 300_000, signal);
+  return { path: outPath, frames: cumFrames, inTx: segments[0].inTx };
 }
 
 export interface Options {
@@ -247,7 +678,7 @@ export interface Options {
 }
 
 /**
- * EDL-Driven Beat-Locked Master Assembler (Cisco OpenH264 + MP3-in-MP4).
+ * EDL-Driven Beat-Locked Master Assembler (Hybrid C1: Rust `probe` + FFmpeg `libx264` High + 256k AAC).
  */
 export async function assemblePreview(
   wip: Wip,
@@ -282,11 +713,10 @@ export async function assemblePreview(
 
   const targetResolution: Resolution = opts.outputResolution ?? wip.quality;
   const profile = buildVideoProfile(targetResolution, totalDurationSec);
-  const { width, height } = profile;
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-asm-'));
 
   try {
-    const audioPromise = songAudioUrl ? downloadMasterAudioMp3(songAudioUrl, dir, signal) : Promise.resolve(null);
+    const audioPromise = songAudioUrl ? downloadMasterAudio(songAudioUrl, dir, signal) : Promise.resolve(null);
     const segments: Segment[] = new Array(allPlanShots.length);
     let normalizedCount = 0;
 
@@ -351,25 +781,20 @@ export async function assemblePreview(
               segments: score.segments ?? [],
             });
 
-            const spec = {
+            await normalizeSegmentFfmpeg({
               inputPath: rawPath,
               outputPath: segPath,
               trimInSec: round3(trimIn),
-              width,
-              height,
-              fps: profile.fps,
               frames: neededFrames,
               speedFactor: effectiveSpeed,
-              targetBitrateKbps: profile.targetBitrateKbps,
-              maxBitrateKbps: profile.maxBitrateKbps,
-              gopFrames: profile.gopFrames,
+              profile,
               punch: effectiveTx === 'punch',
               accent: effectiveAccent,
               accentHitsSec,
-              grade: grade ?? null,
-            };
-
-            await runMedia(['normalize-segment', '--spec', JSON.stringify(spec)], 120_000, signal);
+              grade,
+              needsTpad: clipDurationSec - trimIn < neededSourceSec + 0.15,
+              signal,
+            });
           } finally {
             await rm(rawPath, { force: true }).catch(() => {});
           }
@@ -377,33 +802,23 @@ export async function assemblePreview(
           const stillPath = join(dir, `still_${i}.jpg`);
           await downloadClipToDisk(shot.startFrame.url, shot.startFrame.key, stillPath, signal);
           try {
-            const spec = {
+            await stillToMp4Ffmpeg({
               inputPath: stillPath,
               outputPath: segPath,
-              width,
-              height,
-              fps: profile.fps,
               frames: neededFrames,
-              targetBitrateKbps: profile.targetBitrateKbps,
-              maxBitrateKbps: profile.maxBitrateKbps,
-              gopFrames: profile.gopFrames,
-            };
-            await runMedia(['still-to-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
+              profile,
+              signal,
+            });
           } finally {
             await rm(stillPath, { force: true }).catch(() => {});
           }
         } else {
-          const spec = {
+          await blackMp4Ffmpeg({
             outputPath: segPath,
-            width,
-            height,
-            fps: profile.fps,
             frames: neededFrames,
-            targetBitrateKbps: profile.targetBitrateKbps,
-            maxBitrateKbps: profile.maxBitrateKbps,
-            gopFrames: profile.gopFrames,
-          };
-          await runMedia(['black-mp4', '--spec', JSON.stringify(spec)], 60_000, signal);
+            profile,
+            signal,
+          });
         }
 
         segments[i] = { path: segPath, frames: neededFrames, inTx: incomingTxList[i] };
@@ -441,11 +856,12 @@ export async function assemblePreview(
             continue;
           }
           const chunkPath = join(dir, `xfade_${runIdx}_${pass}_${start}.mp4`);
-          const joined = await joinSegments({
+          const joined = await joinSegmentsFfmpeg({
             segments: group,
             outPath: chunkPath,
+            dir,
             profile,
-            audioMp3Path: null,
+            audioPath: null,
             signal,
           });
           next.push(joined);
@@ -462,18 +878,19 @@ export async function assemblePreview(
     const finalSegments: Segment[] = new Array(runs.length);
     await runPool(
       runs,
-      3,
+      XFADE_CONCURRENCY,
       async (run, rIdx) => {
         finalSegments[rIdx] = await reduceXfadeRun(run, rIdx);
       },
       signal
     );
 
-    await joinSegments({
+    await joinSegmentsFfmpeg({
       segments: finalSegments,
       outPath,
+      dir,
       profile,
-      audioMp3Path: masterAudioPath,
+      audioPath: masterAudioPath,
       signal,
     });
 

@@ -139,7 +139,7 @@ export function assertValidConsentMessage(
     domainField.includes('terms') ||
     domainField.includes('consent');
   if (!hasDomain || !hasPurpose) {
-    throw new RequestError('Consent message must bind to RawChunks consent terms', 400);
+    throw new RequestError('Consent message must bind to Rawchunks consent terms', 400);
   }
 
   const signerRaw = fields.get('signer address') ?? fields.get('address') ?? '';

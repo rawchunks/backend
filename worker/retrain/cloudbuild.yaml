@@ -17,9 +17,11 @@ steps:
       - -ceu
       - |
         trap 'rm -f /workspace/.ar_token' EXIT
+        test -n "${_DSP_VERSION}" || { echo "FATAL: _DSP_VERSION substitution is required" >&2; exit 1; }
         docker pull "${_IMAGE_TAG}" || true
         docker build \
           --cache-from "${_IMAGE_TAG}" \
+          --build-arg "DSP_VERSION=${_DSP_VERSION}" \
           --secret id=ar_token,src=/workspace/.ar_token \
           -t "${_IMAGE_TAG}" \
           .
@@ -27,6 +29,7 @@ steps:
 
 substitutions:
   _IMAGE_TAG: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/clean-retrain:latest
+  _DSP_VERSION: ""
 
 options:
   machineType: E2_HIGHCPU_8

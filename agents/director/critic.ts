@@ -19,6 +19,7 @@ const PROBE_FPS = 12;
 const FROZEN_STRIDE_MEAN_THRESHOLD = 0.0012;
 const FROZEN_STRIDE_PAIR_EPSILON = 0.001;
 const FROZEN_STRIDE_RATIO_THRESHOLD = 0.94;
+const BLANK_LUMA_STDDEV_THRESHOLD = 0.025;
 const VOCAL_ENV_SR = 16000;
 const VOCAL_ENV_HOP_MS = 10;
 const VOCAL_ENV_HOP_SAMPLES = Math.round((VOCAL_ENV_SR * VOCAL_ENV_HOP_MS) / 1000);
@@ -476,9 +477,38 @@ export function computeMeanLumaFromGray(rawGray: Buffer): number {
   return round3(sum / (PROBE_FRAME_BYTES * 255));
 }
 
+/**
+ * Pure max spatial luma standard deviation (0..0.5) sampled across 20%, 50%, and 80% frames.
+ * Deterministically catches collapsed uniform blank white/black clips (< 0.025) at $0 cost
+ * while cleanly passing high-contrast minimalist art styles (stickmen >= 0.15).
+ */
+export function computeLumaStdDevFromGray(rawGray: Buffer): number {
+  const totalFrames = Math.floor(rawGray.length / PROBE_FRAME_BYTES);
+  if (totalFrames <= 0) return 0.5;
+  let maxStd = 0;
+  for (const frac of [0.2, 0.5, 0.8]) {
+    const idx = Math.min(totalFrames - 1, Math.max(0, Math.floor(totalFrames * frac)));
+    const start = idx * PROBE_FRAME_BYTES;
+    let sum = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      sum += rawGray[start + p];
+    }
+    const mean = sum / (PROBE_FRAME_BYTES * 255);
+    let varSum = 0;
+    for (let p = 0; p < PROBE_FRAME_BYTES; p++) {
+      const diff = rawGray[start + p] / 255 - mean;
+      varSum += diff * diff;
+    }
+    const std = Math.sqrt(varSum / PROBE_FRAME_BYTES);
+    if (std > maxStd) maxStd = std;
+  }
+  return round3(maxStd);
+}
+
 interface Probe {
   motion: Audit;
   meanLuma: number;
+  lumaStdDev: number;
   startThumbB64?: string;
   midThumbB64?: string;
   criticMp4?: Buffer;
@@ -570,6 +600,7 @@ async function probeClipSinglePass(
 
   const motion = evaluateMotionFrames(rawGray, dur, PROBE_FPS);
   const meanLuma = computeMeanLumaFromGray(rawGray);
+  const lumaStdDev = computeLumaStdDevFromGray(rawGray);
   const inspectionStills = stillBufs
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .map((x) => ({ label: x.label, jpeg: Buffer.from(x.jpeg) }));
@@ -577,11 +608,74 @@ async function probeClipSinglePass(
   return {
     motion,
     meanLuma,
+    lumaStdDev,
     startThumbB64: startThumbBuf && startThumbBuf.length > 256 ? startThumbBuf.toString('base64') : undefined,
     midThumbB64: midThumbBuf && midThumbBuf.length > 256 ? midThumbBuf.toString('base64') : undefined,
     criticMp4: lowBuf && lowBuf.length > 1024 ? lowBuf : undefined,
     inspectionStills: opts.includeGateB ? inspectionStills : undefined,
   };
+}
+
+async function extractGateBMedia(
+  mp4Buffer: Buffer,
+  durationSec: number,
+  signal?: AbortSignal
+): Promise<{ criticMp4?: Buffer; inspectionStills: Array<{ label: string; jpeg: Buffer }> }> {
+  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gateb-'));
+  const inPath = join(dir, 'in.mp4');
+  const lowPath = join(dir, 'low.mp4');
+  try {
+    await writeFile(inPath, mp4Buffer);
+    const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : (await probeVideoStream(inPath, signal)).durationSec;
+    const clampTs = (t: number) => round3(Math.max(0, Math.min(Math.max(0, dur - 0.08), t)));
+    const needProxy = mp4Buffer.length > 1_800_000;
+    const stillSpecs =
+      Number.isFinite(dur) && dur >= 0.4
+        ? [
+            { ts: clampTs(dur * 0.2), label: 'early (20%)', path: join(dir, 'still_0.jpg') },
+            { ts: clampTs(dur * 0.5), label: 'middle (50%)', path: join(dir, 'still_1.jpg') },
+            { ts: clampTs(dur * 0.8), label: 'late (80%)', path: join(dir, 'still_2.jpg') },
+          ]
+        : [];
+    if (!needProxy && stillSpecs.length === 0) {
+      return { inspectionStills: [] };
+    }
+    const spec: Record<string, unknown> = {
+      stills: stillSpecs.map((st) => ({
+        outPath: st.path,
+        atSec: st.ts,
+        maxWidth: 960,
+        quality: 92,
+      })),
+    };
+    if (needProxy) {
+      spec.proxy = {
+        outPath: lowPath,
+        maxWidth: 640,
+        maxHeight: 360,
+        fps: 12,
+        bitrateKbps: 650,
+      };
+    }
+    await runMedia(['probe-clip', inPath, '--spec', JSON.stringify(spec)], 35_000, signal);
+    const [lowBuf, stillBufs] = await Promise.all([
+      needProxy ? readFile(lowPath).catch(() => null) : Promise.resolve(null),
+      Promise.all(
+        stillSpecs.map(async (st) => {
+          const jpeg = await readFile(st.path).catch(() => null);
+          return jpeg && jpeg.length > 512 ? { label: st.label, jpeg } : null;
+        })
+      ),
+    ]);
+    return {
+      criticMp4: lowBuf && lowBuf.length > 1024 ? lowBuf : undefined,
+      inspectionStills: stillBufs
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .map((x) => ({ label: x.label, jpeg: Buffer.from(x.jpeg) })),
+    };
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function extractInspectionStills(
@@ -590,19 +684,8 @@ export async function extractInspectionStills(
   signal?: AbortSignal
 ): Promise<Array<{ label: string; jpeg: Buffer }>> {
   if (!Number.isFinite(durationSec) || durationSec < 0.4) return [];
-  const dir = await mkdtemp(join(tmpdir(), 'rawchunks-qastills-'));
-  const inPath = join(dir, 'in.mp4');
-  try {
-    await writeFile(inPath, mp4Buffer);
-    const res = await probeClipSinglePass(inPath, dir, {
-      mp4Bytes: 0,
-      includeGateB: true,
-      signal,
-    });
-    return res.inspectionStills ?? [];
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => {});
-  }
+  const res = await extractGateBMedia(mp4Buffer, durationSec, signal);
+  return res.inspectionStills;
 }
 
 export async function extractSongAudioSlice(opts: {
@@ -659,6 +742,7 @@ export async function evaluateGateA(opts: {
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   leadInSec?: number;
+  includeGateB?: boolean;
   signal?: AbortSignal;
 }): Promise<Gate> {
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-gatea-'));
@@ -668,7 +752,7 @@ export async function evaluateGateA(opts: {
   try {
     await writeFile(mp4Path, opts.mp4Buffer);
     const needsVocalSync = !opts.shot.chainedFromPrev && Boolean(opts.shot.lipSync && (opts.masterWavBuffer || opts.songAudioUrl));
-    const includeGateB = opts.quality !== '544p';
+    const includeGateB = Boolean(opts.includeGateB && opts.quality !== '544p');
     const [probeRes, aligned] = await Promise.all([
       probeClipSinglePass(mp4Path, dir, {
         mp4Bytes: opts.mp4Buffer.length,
@@ -705,17 +789,24 @@ export async function evaluateGateA(opts: {
   }
 
   const gateA = singlePass.motion;
-  const failed = gateA.frozen || gateA.durationSec < 1.5;
+  const blank = singlePass.lumaStdDev < BLANK_LUMA_STDDEV_THRESHOLD;
+  const failed = gateA.frozen || blank || gateA.durationSec < 1.5;
   const review: Review = {
     passed: !failed,
-    frozen: gateA.frozen,
+    frozen: gateA.frozen || blank,
     motionMean: gateA.motionMean,
     motionPeakSec: gateA.motionPeakSec,
     durationSec: gateA.durationSec,
     alignedTrimSec: vocalSync?.alignedTrimSec,
     syncOffsetMs: vocalSync?.syncOffsetMs,
     score: failed ? 0.05 : 0.85,
-    notes: failed ? (gateA.frozen ? 'Static or frozen frames detected' : 'Clip shorter than minimum duration') : undefined,
+    notes: failed
+      ? blank
+        ? 'Blank or uniform empty frame detected'
+        : gateA.frozen
+          ? 'Static or frozen frames detected'
+          : 'Clip shorter than minimum duration'
+      : undefined,
     gateBStatus: opts.quality === '544p' ? 'skipped' : undefined,
   };
   return {
@@ -737,6 +828,8 @@ export async function evaluateClip(opts: {
   mp4Buffer: Buffer;
   shot: Shot;
   quality?: Quality;
+  style?: string;
+  bibleLook?: string;
   songAudioUrl?: string | null;
   masterWavBuffer?: Buffer | null;
   referenceUrls?: string[];
@@ -758,12 +851,10 @@ export async function evaluateClip(opts: {
   try {
     const client = createClient();
     const input: Array<Record<string, unknown>> = [];
-    const criticMp4 = pre.criticMp4 ?? opts.mp4Buffer;
-    const inspectionStills =
-      pre.inspectionStills ?? (await extractInspectionStills(opts.mp4Buffer, gateA.durationSec, opts.signal));
-
+    const needsLazyGateB = pre.inspectionStills === undefined || (pre.criticMp4 === undefined && opts.mp4Buffer.length > 1_800_000);
     const refUrls = (opts.referenceUrls ?? []).slice(0, MAX_ASSETS);
-    const [loadedRefs, audioSlice] = await Promise.all([
+    const [gateBMedia, loadedRefs, audioSlice] = await Promise.all([
+      needsLazyGateB ? extractGateBMedia(opts.mp4Buffer, gateA.durationSec, opts.signal) : Promise.resolve(null),
       Promise.all(
         refUrls.map(async (url) => {
           try {
@@ -783,6 +874,8 @@ export async function evaluateClip(opts: {
           })
         : Promise.resolve(null),
     ]);
+    const criticMp4 = pre.criticMp4 ?? gateBMedia?.criticMp4 ?? opts.mp4Buffer;
+    const inspectionStills = pre.inspectionStills ?? gateBMedia?.inspectionStills ?? [];
 
     for (let i = 0; i < loadedRefs.length; i++) {
       const ref = loadedRefs[i];
@@ -827,35 +920,42 @@ export async function evaluateClip(opts: {
       });
     }
 
+    const styleHeader = [
+      opts.style && opts.style !== 'auto' ? `Visual style: ${opts.style}` : '',
+      opts.bibleLook ? `Visual medium & look: ${opts.bibleLook}` : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+
     input.push({
       type: 'text',
-      text: `\nIntended shot direction: ${opts.shot.prompt}${opts.shot.camera ? ` | Camera: ${opts.shot.camera}` : ''}${opts.shot.motion ? ` | Motion: ${opts.shot.motion}` : ''}\n`,
+      text: `\n${styleHeader ? `${styleHeader}\n` : ''}Intended shot direction: ${opts.shot.prompt}${opts.shot.camera ? ` | Camera: ${opts.shot.camera}` : ''}${opts.shot.motion ? ` | Motion: ${opts.shot.motion}` : ''}\n`,
     });
 
     const questions: Record<string, unknown> = {
       has_motion: {
         type: 'noul',
         instructions:
-          'Does the candidate video exhibit clear, genuine subject or camera motion across the clip rather than remaining frozen or barely shifting?',
+          'Does the candidate video exhibit clear, genuine subject or camera motion across the clip rather than remaining frozen, blank, or barely shifting?',
       },
       follows_direction: {
         type: 'noul',
-        instructions: 'Does the candidate video faithfully depict the intended shot direction, subject, and atmosphere?',
+        instructions: 'Does the candidate video faithfully depict the intended shot direction, subject, and artistic style?',
       },
       artifact_free: {
         type: 'noul',
         instructions:
-          'Is the candidate video free from severe visual collapse, heavy flicker glitches, temporal warping, or garbled unintended text, watermarks, or gibberish signs?',
+          'Evaluating faithfully relative to the intended artistic medium (whether live-action, ink stickmen, cel anime, watercolor, clay, diorama, or woodcut), is the clip free from unintended visual collapse, blank/empty frames, severe glitching, or garbled unintended text/watermarks?',
       },
       anatomy_intact: {
         type: 'noul',
         instructions:
-          'Inspect all visible hands, fingers, wrists, limbs, heads, and faces across the video and high-resolution stills. Are subjects anatomically coherent and cleanly framed without fused or extra fingers, impossible bends, extra limbs, awkwardly cropped or severed limbs/heads at frame edges, or melting faces?',
+          'Evaluating strictly relative to the intended visual style (never demanding photorealistic five-fingered hands or realistic faces on stylized minimalist/ink/stickman/clay/animated characters), are subjects coherent for their medium without unintentional extra/severed limbs, melted faces, or awkward unintended edge cropping?',
       },
       physics_plausible: {
         type: 'noul',
         instructions:
-          'Do body weight, gravity, cloth, object grips, and spatial permanence behave naturally without objects teleporting, merging through solid surfaces, floating impossibly, or limbs passing through bodies?',
+          'Relative to the chosen visual style, do subject movement, grounding, object contacts, and spatial permanence behave coherently without unintentional teleporting, broken geometry, or limbs clipping through solid objects?',
       },
       energy_fit: {
         type: 'score',
@@ -873,7 +973,7 @@ export async function evaluateClip(opts: {
     if (refUrls.length > 0) {
       questions.matches_references = {
         type: 'noul',
-        instructions: 'Do the primary subject identity, palette, and environment stay consistent with the provided reference image(s)?',
+        instructions: 'Do the primary subject identity, palette, and artistic medium stay consistent with the provided reference image(s)?',
       };
     }
 
@@ -881,7 +981,7 @@ export async function evaluateClip(opts: {
       questions.lip_sync = {
         type: 'noul',
         instructions:
-          'When comparing the singing/speaking character mouth movements in the video against the accompanying vocal phrase, do the lip openings, phrasing pauses, and mouth articulation align convincingly with the sung words?',
+          'Relative to the artistic style (including simplified animated or drawn mouths), do the singing character mouth openings, phrasing pauses, and head/jaw rhythm align convincingly with the accompanying vocal phrase?',
       };
     }
 

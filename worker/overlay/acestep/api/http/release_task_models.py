@@ -52,6 +52,7 @@ class GenerateMusicRequest(BaseModel):
     prompt: str = Field(default="", description="Text prompt describing the music (local/per-track description for lego SFT)")
     global_caption: str = Field(default="", description="Global song description for SFT-stems lego tasks (full song context)")
     lyrics: str = Field(default="", description="Lyric text")
+    instrumental: Optional[bool] = Field(default=None, description="Explicit instrumental override (True=instrumental, False=vocal, None=auto)")
 
     # New API semantics:
     # - thinking=True: use 5Hz LM to generate audio codes (lm-dit behavior)
@@ -76,7 +77,7 @@ class GenerateMusicRequest(BaseModel):
     bpm: Optional[int] = None
     key_scale: str = ""
     time_signature: str = ""
-    vocal_language: str = "en"
+    vocal_language: str = "unknown"
     inference_steps: int = 8
     guidance_scale: float = 7.0
     use_random_seed: bool = True

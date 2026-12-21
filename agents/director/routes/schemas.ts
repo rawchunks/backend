@@ -3,9 +3,24 @@ import { z } from 'zod';
 import { extractSessionToken, verifyComposeToken } from '../../../broker/compose.js';
 import { RequestError } from '../../../databases/error.js';
 import { readSong, readUser } from '../../../databases/guard.js';
+import { isValidVideoStyle, MAX_CONCEPT_STYLES } from '../../../options/catalog.js';
 import { MAX_ASSETS, type Shot, type Wip } from '../types.js';
 
 export const qualitySchema = z.enum(['544p', '720p', '1080p']);
+export const styleSchema = z.string().refine(isValidVideoStyle, 'Invalid visual style');
+export const stylesSchema = z.array(styleSchema).max(MAX_CONCEPT_STYLES);
+export const transitionSchema = z.enum([
+  'cut',
+  'flash',
+  'whip',
+  'punch',
+  'dissolve',
+  'fade',
+  'blur',
+  'iris',
+  'radial',
+  'zoom',
+]);
 export const editKindSchema = z.enum(['restyle', 'retake', 'day_to_night', 'clean_plate', 'refine']);
 export const upscaleSchema = z.enum(['none', '1080p', '4k']);
 export const upscaleTargetSchema = z.enum(['1080p', '4k']);
@@ -15,12 +30,15 @@ export const conceptsBody = z.object({
   songId: z.string().min(1),
   instruction: z.string().max(1500).optional(),
   quality: qualitySchema.optional(),
+  style: styleSchema.optional(),
+  styles: stylesSchema.optional(),
 });
 
 export const conceptSingleBody = z.object({
   songId: z.string().min(1),
   conceptId: z.string().min(1).max(64),
   instruction: z.string().min(1).max(1500),
+  style: styleSchema.optional(),
 });
 
 export const conceptApproveBody = z.object({
@@ -34,6 +52,7 @@ export const storyboardBody = z.object({
   sectionId: z.string().max(64).optional(),
   shotId: z.string().max(64).optional(),
   quality: qualitySchema.optional(),
+  style: styleSchema.optional(),
 });
 
 export const songIdBody = z.object({
@@ -56,7 +75,7 @@ export const shotPatchBody = z.object({
   continuity: z.enum(['continue', 'cut']).optional(),
   audioTrack: z.enum(['vocals', 'drums', 'bass', 'other', 'guitar', 'piano', 'instrumental', 'mix', 'none']).optional(),
   mode: z.enum(['image', 'refs', 'text']).optional(),
-  transition: z.enum(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']).optional(),
+  transition: transitionSchema.optional(),
   accent: z.enum(['none', 'pulse', 'ramp', 'strobe']).optional(),
   startFramePrompt: z.string().max(4000).optional(),
   endFramePrompt: z.string().max(4000).optional(),
@@ -87,6 +106,8 @@ export const biblePatchBody = z.object({
   lighting: z.string().max(500).optional(),
   motif: z.string().max(500).optional(),
   quality: qualitySchema.optional(),
+  style: styleSchema.optional(),
+  styles: stylesSchema.optional(),
 });
 
 const bboxCoordsSchema = z.tuple([

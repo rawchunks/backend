@@ -1,6 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { basename, dirname, extname, join } from 'node:path';
+import { isMainThread } from 'node:worker_threads';
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { sanitizeClientError } from '../broker/errors.js';
@@ -13,6 +15,7 @@ import { decodeWave, readSample, readWave } from './audio.js';
 import { resamplePcm } from './codec.js';
 import { assertSongAudioAllowed } from './dispatch.js';
 import { canonicalUrl } from './lineage.js';
+import { runDspTask } from './pool.js';
 import { audioUrlSchema } from './schema.js';
 
 export interface TranscribedNote {
@@ -93,6 +96,24 @@ export interface Roll {
   offset: Float32Array;
   velocity: Float32Array;
   frames: number;
+}
+
+export interface Span {
+  startSec: number;
+  endSec: number;
+}
+
+export interface Polyphony {
+  polyphonyPct: number;
+  meanVoices: number;
+  f0MedianHz: number | null;
+  f0RangeHz: [number, number] | null;
+  voicedRatio: number;
+}
+
+export interface Grid {
+  frameProbs: Float32Array;
+  totalFrames: number;
 }
 
 export const MUSCRIPTOR_SAMPLE_RATE = 24_000;
@@ -444,15 +465,31 @@ function unavailable(message: string): Error {
   return Object.assign(new Error(message), { statusCode: 503 });
 }
 
+const verifiedModelDigests = new Map<string, Digest>();
+
 /** Verify ONNX model SHA-256 against configured digest, sidecar sha256.json, or pinned digest (strictly fail closed). */
 export function verifyModelSha256(modelPath: string, expectedSha256?: string): Digest {
   if (!existsSync(modelPath)) {
     throw unavailable(`ONNX model not found: ${modelPath}`);
   }
-  const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
   const fileName = basename(modelPath);
   const envDigest = process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase();
   const configured = expectedSha256?.trim().toLowerCase() || envDigest || null;
+  const st = statSync(modelPath);
+  const dir = dirname(modelPath);
+  const ext = extname(fileName);
+  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
+  const sidecarPath = join(dir, `${stem}.sha256.json`);
+  const sharedPath = join(dir, 'sha256.json');
+  const manifestPath = configured === null ? (existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null) : null;
+  const manifestStamp = manifestPath ? (() => { const ms = statSync(manifestPath); return `${manifestPath}:${ms.size}:${ms.mtimeMs}`; })() : 'none';
+  const digestCacheKey = `${modelPath}|${st.size}|${st.mtimeMs}|${configured ?? ''}|${manifestStamp}`;
+  const cachedDigest = verifiedModelDigests.get(digestCacheKey);
+  if (cachedDigest) {
+    return cachedDigest;
+  }
+
+  const actual = createHash('sha256').update(readFileSync(modelPath)).digest('hex');
 
   if (configured !== null) {
     if (!isHex64(configured)) {
@@ -462,15 +499,11 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
     if (!ok) {
       throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${configured.slice(0, 12)}, got ${actual.slice(0, 12)}`);
     }
-    return { verified: true, sha256: actual, expected: configured };
+    const result: Digest = { verified: true, sha256: actual, expected: configured };
+    verifiedModelDigests.set(digestCacheKey, result);
+    return result;
   }
 
-  const dir = dirname(modelPath);
-  const ext = extname(fileName);
-  const stem = ext ? fileName.slice(0, fileName.length - ext.length) : fileName;
-  const sidecarPath = join(dir, `${stem}.sha256.json`);
-  const sharedPath = join(dir, 'sha256.json');
-  const manifestPath = existsSync(sidecarPath) ? sidecarPath : existsSync(sharedPath) ? sharedPath : null;
   if (!manifestPath) {
     const ok = timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(PINNED_MUSCRIPTOR_SHA256, 'hex'));
     if (!ok) {
@@ -478,7 +511,9 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
         `SHA-256 mismatch for ${fileName}: expected ${PINNED_MUSCRIPTOR_SHA256.slice(0, 12)}, got ${actual.slice(0, 12)}`,
       );
     }
-    return { verified: true, sha256: actual, expected: PINNED_MUSCRIPTOR_SHA256 };
+    const result: Digest = { verified: true, sha256: actual, expected: PINNED_MUSCRIPTOR_SHA256 };
+    verifiedModelDigests.set(digestCacheKey, result);
+    return result;
   }
 
   let parsed: unknown;
@@ -501,7 +536,9 @@ export function verifyModelSha256(modelPath: string, expectedSha256?: string): D
   if (!ok) {
     throw unavailable(`SHA-256 mismatch for ${fileName}: expected ${expected.slice(0, 12)}, got ${actual.slice(0, 12)}`);
   }
-  return { verified: true, sha256: actual, expected };
+  const result: Digest = { verified: true, sha256: actual, expected };
+  verifiedModelDigests.set(digestCacheKey, result);
+  return result;
 }
 
 function sigmoidClamped(x: number): number {
@@ -526,6 +563,7 @@ const muscriptorSessionCache = new Map<string, CachedSession>();
 
 export function resetMuscriptorSessionCache(): void {
   muscriptorSessionCache.clear();
+  verifiedModelDigests.clear();
 }
 
 export function resolveMuscriptorModelPath(): string | null {
@@ -533,6 +571,15 @@ export function resolveMuscriptorModelPath(): string | null {
   if (envPath) return envPath;
   if (existsSync(DEFAULT_MUSCRIPTOR_MODEL_PATH)) return DEFAULT_MUSCRIPTOR_MODEL_PATH;
   return null;
+}
+
+function resolveOrtThreads(): number {
+  const envVal = process.env.ORT_NUM_THREADS?.trim();
+  if (envVal) {
+    const parsed = Number(envVal);
+    if (Number.isInteger(parsed) && parsed >= 1) return parsed;
+  }
+  return Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
 }
 
 function buildModelFingerprint(modelPath: string): string {
@@ -545,7 +592,7 @@ function buildModelFingerprint(modelPath: string): string {
     String(st.mtimeMs),
     String(st.size),
     process.env.MUSCRIPTOR_MODEL_SHA256?.trim().toLowerCase() ?? '',
-    process.env.ORT_NUM_THREADS?.trim() ?? '1',
+    String(resolveOrtThreads()),
   ];
   for (const cand of [join(dir, `${stem}.sha256.json`), join(dir, 'sha256.json')]) {
     if (existsSync(cand)) {
@@ -570,9 +617,7 @@ async function loadMuscriptorSession(modelPath: string): Promise<CachedSession> 
 
   verifyModelSha256(modelPath);
 
-  const rawThreads = (process.env.ORT_NUM_THREADS ?? '1').trim();
-  const parsedThreads = Number(rawThreads);
-  const threads = Number.isInteger(parsedThreads) && parsedThreads >= 1 ? parsedThreads : 1;
+  const threads = resolveOrtThreads();
 
   const ortModuleName = 'onnxruntime-node';
   let ort: OrtRuntime;
@@ -1240,6 +1285,366 @@ export async function transcribeAudioBuffer(
     chords,
     formats,
   });
+}
+
+function phaseSafeMonoFromWave(wave: ReturnType<typeof readWave>): Float32Array {
+  const n = wave.frames;
+  const mono = new Float32Array(n);
+  if (wave.channels <= 1) {
+    for (let f = 0; f < n; f++) mono[f] = readSample(wave, f, 0);
+    return mono;
+  }
+  const step = Math.max(256, wave.rate);
+  for (let start = 0; start < n; start += step) {
+    const end = Math.min(n, start + step);
+    let ll = 0;
+    let rr = 0;
+    let lr = 0;
+    for (let f = start; f < end; f++) {
+      const l = readSample(wave, f, 0);
+      const r = readSample(wave, f, 1);
+      ll += l * l;
+      rr += r * r;
+      lr += l * r;
+    }
+    const denom = Math.sqrt(ll * rr + 1e-15);
+    const corr = denom > 1e-12 ? lr / denom : 1.0;
+    if (corr >= 0.25) {
+      for (let f = start; f < end; f++) {
+        mono[f] = 0.5 * (readSample(wave, f, 0) + readSample(wave, f, 1));
+      }
+    } else {
+      const ch = ll >= rr ? 0 : 1;
+      for (let f = start; f < end; f++) {
+        mono[f] = readSample(wave, f, ch);
+      }
+    }
+  }
+  return mono;
+}
+
+function percentileSorted(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0;
+  const idx = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * p));
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+}
+
+const VOCAL_CHUNK_PAD_FRAMES = 25;
+const VOCAL_SILENCE_RMS = 0.001;
+
+function buildVocalChunkWindows(
+  mono24k: Float32Array,
+  totalFrames: number,
+  spans?: readonly Span[],
+): Array<{ s0: number; e0: number }> {
+  const win = MUSCRIPTOR_WINDOW_FRAMES;
+  if (totalFrames <= 0) return [];
+
+  if (spans && spans.length > 0) {
+    const boundsByChunk = new Map<number, { minF: number; maxF: number }>();
+    for (const sp of spans) {
+      const f0 = Math.max(0, Math.floor(sp.startSec * MUSCRIPTOR_FPS));
+      const f1 = Math.min(totalFrames, Math.ceil(sp.endSec * MUSCRIPTOR_FPS));
+      if (f1 <= f0) continue;
+      const c0 = Math.floor(f0 / win);
+      const c1 = Math.floor(Math.max(f0, f1 - 1) / win);
+      for (let c = c0; c <= c1; c++) {
+        const chunkStart = c * win;
+        const chunkEnd = Math.min(totalFrames, chunkStart + win);
+        const lo = Math.max(chunkStart, f0 - VOCAL_CHUNK_PAD_FRAMES);
+        const hi = Math.min(chunkEnd, f1 + VOCAL_CHUNK_PAD_FRAMES);
+        const cur = boundsByChunk.get(c);
+        if (!cur) {
+          boundsByChunk.set(c, { minF: lo, maxF: hi });
+        } else {
+          if (lo < cur.minF) cur.minF = lo;
+          if (hi > cur.maxF) cur.maxF = hi;
+        }
+      }
+    }
+    return Array.from(boundsByChunk.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, b]) => ({ s0: b.minF, e0: b.maxF }))
+      .filter((w) => w.e0 > w.s0);
+  }
+
+  // Span-free prewarm mode: run only over chunks containing vocal energy (> -60 dBFS),
+  // trimming silent leading/trailing edges inside each 10 s chunk with 0.5 s margin.
+  const out: Array<{ s0: number; e0: number }> = [];
+  const totalChunks = Math.ceil(totalFrames / win);
+  for (let c = 0; c < totalChunks; c++) {
+    const chunkStart = c * win;
+    const chunkEnd = Math.min(totalFrames, chunkStart + win);
+    let firstActive = -1;
+    let lastActive = -1;
+    for (let fr = chunkStart; fr < chunkEnd; fr++) {
+      const sampleStart = fr * MUSCRIPTOR_HOP;
+      const sampleEnd = Math.min(mono24k.length, sampleStart + MUSCRIPTOR_HOP);
+      if (sampleEnd <= sampleStart) continue;
+      let sumSq = 0;
+      for (let s = sampleStart; s < sampleEnd; s++) {
+        const v = mono24k[s];
+        sumSq += v * v;
+      }
+      const rms = Math.sqrt(sumSq / (sampleEnd - sampleStart));
+      if (rms >= VOCAL_SILENCE_RMS) {
+        if (firstActive < 0) firstActive = fr;
+        lastActive = fr + 1;
+      }
+    }
+    if (firstActive >= 0 && lastActive > firstActive) {
+      const s0 = Math.max(chunkStart, firstActive - VOCAL_CHUNK_PAD_FRAMES);
+      const e0 = Math.min(chunkEnd, lastActive + VOCAL_CHUNK_PAD_FRAMES);
+      if (e0 > s0) out.push({ s0, e0 });
+    }
+  }
+  return out;
+}
+
+/**
+ * Pure aggregation of a precomputed MuScriptor vocal `Grid` (`frameProbs`) over exact lyric spans.
+ */
+export function summarizeVocalPolyphony(grid: Grid, spans: readonly Span[]): Polyphony[] {
+  if (spans.length === 0) return [];
+  const { frameProbs, totalFrames } = grid;
+  const thr = 0.35;
+  return spans.map((sp) => {
+    const f0 = Math.max(0, Math.round(sp.startSec * MUSCRIPTOR_FPS));
+    const f1 = Math.min(totalFrames, Math.round(sp.endSec * MUSCRIPTOR_FPS));
+    if (f1 <= f0) {
+      return { polyphonyPct: 0, meanVoices: 0, f0MedianHz: null, f0RangeHz: null, voicedRatio: 0 };
+    }
+    const spanFrames = f1 - f0;
+    let voiced = 0;
+    let poly = 0;
+    let voiceSum = 0;
+    const pitchesHz: number[] = [];
+
+    for (let fr = f0; fr < f1; fr++) {
+      const rowOff = fr * MUSCRIPTOR_NUM_KEYS;
+      const peaks: number[] = [];
+      let curStart = -1;
+      let curBest = -1;
+      let curBestProb = -1;
+
+      for (let k = 0; k < MUSCRIPTOR_NUM_KEYS; k++) {
+        const p = frameProbs[rowOff + k];
+        if (p < thr) continue;
+        if (curStart < 0) {
+          curStart = k;
+          curBest = k;
+          curBestProb = p;
+        } else if (k - curStart <= 2) {
+          if (p > curBestProb) {
+            curBest = k;
+            curBestProb = p;
+          }
+          curStart = k;
+        } else {
+          peaks.push(curBest);
+          curStart = k;
+          curBest = k;
+          curBestProb = p;
+        }
+      }
+      if (curBest >= 0) peaks.push(curBest);
+      if (peaks.length === 0) continue;
+
+      voiced += 1;
+      const distinct: number[] = [peaks[0]];
+      for (let i = 1; i < peaks.length; i++) {
+        if (peaks[i] - distinct[distinct.length - 1] >= 2) {
+          distinct.push(peaks[i]);
+        }
+      }
+      voiceSum += distinct.length;
+      if (distinct.length >= 2) poly += 1;
+
+      let dominantKey = distinct[0];
+      let dominantProb = frameProbs[rowOff + dominantKey];
+      for (let i = 1; i < distinct.length; i++) {
+        const pr = frameProbs[rowOff + distinct[i]];
+        if (pr > dominantProb) {
+          dominantProb = pr;
+          dominantKey = distinct[i];
+        }
+      }
+      const midi = MUSCRIPTOR_MIDI_MIN + dominantKey;
+      pitchesHz.push(440 * Math.pow(2, (midi - 69) / 12));
+    }
+
+    pitchesHz.sort((a, b) => a - b);
+    const f0MedianHz = pitchesHz.length > 0 ? Math.round(percentileSorted(pitchesHz, 0.5) * 10) / 10 : null;
+    const f0RangeHz: [number, number] | null =
+      pitchesHz.length >= 2
+        ? [
+            Math.round(percentileSorted(pitchesHz, 0.1) * 10) / 10,
+            Math.round(percentileSorted(pitchesHz, 0.9) * 10) / 10,
+          ]
+        : null;
+
+    return {
+      polyphonyPct: voiced > 0 ? Math.round((1000 * poly) / voiced) / 10 : 0,
+      meanVoices: voiced > 0 ? Math.round((100 * voiceSum) / voiced) / 100 : 0,
+      f0MedianHz,
+      f0RangeHz,
+      voicedRatio: Math.round((1000 * voiced) / spanFrames) / 1000,
+    };
+  });
+}
+
+/**
+ * Inline ONNX execution computing per-frame 88-key vocal probabilities (`muscriptor-clean.onnx`,
+ * `vocals` FiLM ID 8) across span-bounded or energy-active windows inside the 10 s RoPE horizon.
+ */
+export async function computeVocalPolyphonyGridInline(
+  wavBuffer: Buffer,
+  spans?: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Grid> {
+  const wave = readWave(wavBuffer);
+  const mono = phaseSafeMonoFromWave(wave);
+
+  let session: Session;
+  let tensorFactory = runtime.tensorFactory;
+  if (runtime.session) {
+    session = runtime.session;
+  } else {
+    const modelPath = runtime.modelPath ?? resolveMuscriptorModelPath();
+    if (!modelPath) {
+      throw unavailable('MuScriptor ONNX model is unavailable: muscriptor-clean.onnx not configured');
+    }
+    const loaded = await loadMuscriptorSession(modelPath);
+    session = loaded.session;
+    tensorFactory = tensorFactory ?? loaded.tensorFactory;
+  }
+
+  const mono24k =
+    wave.rate === MUSCRIPTOR_SAMPLE_RATE
+      ? mono
+      : resamplePcm({ left: mono, right: mono, channels: 1, sampleRate: wave.rate }, MUSCRIPTOR_SAMPLE_RATE).left;
+
+  const mel = computeMuscriptorLogMel(mono24k, MUSCRIPTOR_SAMPLE_RATE, runtime.nMels ?? MUSCRIPTOR_N_MELS);
+  const totalFrames = mel.frames;
+  const instId = resolveMuscriptorInstrumentId('vocals');
+  const makeTensor = tensorFactory ?? ((_type, data, dims) => ({ data, dims }));
+
+  const frameProbs = new Float32Array(totalFrames * MUSCRIPTOR_NUM_KEYS);
+  const windows = buildVocalChunkWindows(mono24k, totalFrames, spans);
+
+  const disposeTensor = (tensor: unknown): void => {
+    if (tensor && typeof tensor === 'object' && 'dispose' in tensor) {
+      const fn = (tensor as { dispose?: unknown }).dispose;
+      if (typeof fn === 'function') fn.call(tensor);
+    }
+  };
+
+  for (const { s0, e0 } of windows) {
+    const chunkFrames = e0 - s0;
+    if (chunkFrames <= 0) continue;
+    const chunkMel = mel.data.slice(s0 * mel.bins, e0 * mel.bins);
+    const instArr = new BigInt64Array([BigInt(instId)]);
+    const melTensor = makeTensor('float32', chunkMel, [1, chunkFrames, mel.bins]);
+    const instTensor = makeTensor('int64', instArr, [1]);
+    let outputs: Record<string, Tensor> | null = null;
+    try {
+      outputs = await session.run({ log_mel: melTensor, instrument_id: instTensor });
+      const frTensor = outputs.frame_logits;
+      if (!frTensor) {
+        throw new Error('MuScriptor ONNX outputs missing frame_logits');
+      }
+      const frRaw = frTensor.data as Float32Array;
+      const base = s0 * MUSCRIPTOR_NUM_KEYS;
+      const expectedLen = chunkFrames * MUSCRIPTOR_NUM_KEYS;
+      if (frRaw.length !== expectedLen) {
+        throw new Error(`Unexpected MuScriptor frame_logits size: expected ${expectedLen}, got ${frRaw.length}`);
+      }
+      for (let i = 0; i < expectedLen; i++) {
+        frameProbs[base + i] = sigmoidClamped(frRaw[i]);
+      }
+    } finally {
+      disposeTensor(melTensor);
+      disposeTensor(instTensor);
+      if (outputs) {
+        for (const out of Object.values(outputs)) disposeTensor(out);
+      }
+    }
+  }
+
+  return { frameProbs, totalFrames };
+}
+
+/**
+ * Offload vocal polyphony grid computation to the dedicated warm ONNX worker thread so it can
+ * overlap cleanly with ElevenLabs Cue forced alignment.
+ */
+export async function computeVocalPolyphonyGrid(
+  wavBuffer: Buffer,
+  spans?: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Grid> {
+  if (runtime.session || !isMainThread) {
+    return computeVocalPolyphonyGridInline(wavBuffer, spans, runtime);
+  }
+  return runDspTask<Grid>(
+    'polyphonyGrid',
+    {
+      wav: wavBuffer,
+      ...(spans ? { spans } : {}),
+      options: {
+        ...(runtime.modelPath ? { modelPath: runtime.modelPath } : {}),
+        ...(typeof runtime.nMels === 'number' ? { nMels: runtime.nMels } : {}),
+      },
+    },
+    () => computeVocalPolyphonyGridInline(wavBuffer, spans, runtime),
+    90_000,
+  );
+}
+
+/**
+ * Inline implementation executed inside the dedicated ONNX worker thread (or directly in unit tests
+ * when an injected `runtime.session` is provided).
+ */
+export async function analyzeVocalPolyphonyInline(
+  wavBuffer: Buffer,
+  spans: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Polyphony[]> {
+  if (spans.length === 0) return [];
+  const grid = await computeVocalPolyphonyGridInline(wavBuffer, spans, runtime);
+  return summarizeVocalPolyphony(grid, spans);
+}
+
+/**
+ * Reuse loaded `muscriptor-clean.onnx` (`vocals` FiLM ID 8) with non-overlapping 10 s chunks
+ * over active vocal spans to measure per-span polyphony, mean simultaneous voices, and singing F0.
+ * Offloads ONNX inference to the dedicated single-slot worker in `editing/pool.ts` so the main
+ * Fastify event loop never blocks.
+ */
+export async function analyzeVocalPolyphony(
+  wavBuffer: Buffer,
+  spans: readonly Span[],
+  runtime: Runtime = {},
+): Promise<Polyphony[]> {
+  if (spans.length === 0) return [];
+  if (runtime.session || !isMainThread) {
+    return analyzeVocalPolyphonyInline(wavBuffer, spans, runtime);
+  }
+  return runDspTask<Polyphony[]>(
+    'polyphony',
+    {
+      wav: wavBuffer,
+      spans,
+      options: {
+        ...(runtime.modelPath ? { modelPath: runtime.modelPath } : {}),
+        ...(typeof runtime.nMels === 'number' ? { nMels: runtime.nMels } : {}),
+      },
+    },
+    () => analyzeVocalPolyphonyInline(wavBuffer, spans, runtime),
+    90_000,
+  );
 }
 
 export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {

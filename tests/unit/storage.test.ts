@@ -1067,4 +1067,26 @@ describe('R2 transport and persistence behavior (mock fetch)', () => {
       vi.doUnmock('../../broker/valkey.js');
     }
   });
+
+  it('reads owned public R2 audio directly from R2 edge instead of api.cloudflare.com even when CF API credentials exist', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('CF_ACCOUNT_ID', '0123456789abcdef0123456789abcdef');
+    vi.stubEnv('CF_GLOBAL_TOKEN', 'test-cloudflare-key');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', '');
+    vi.stubEnv('VALKEY_REQUESTS_SERVICE_URI', '');
+    vi.stubEnv('VALKEY_REQUESTS_HOST', '');
+    vi.resetModules();
+    const bucket = await import('../../storage/bucket.js');
+    const r2 = await import('../../storage/r2.js');
+    const sourceUrl = bucket.getR2Url('songs', 'generated/direct-edge-test.wav');
+    fetchMock.mockResolvedValueOnce(
+      response(Buffer.from('RIFF-edge-wav'), { headers: { 'content-type': 'audio/wav' } }),
+    );
+    const out = await r2.readAudio(sourceUrl);
+    expect(out.buffer.toString()).toBe('RIFF-edge-wav');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe(sourceUrl);
+    expect(String(fetchMock.mock.calls[0][0])).not.toContain('api.cloudflare.com');
+    expect(fetchMock.mock.calls[0][1]?.headers?.Authorization).toBeUndefined();
+  });
 });

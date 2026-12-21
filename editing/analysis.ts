@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { withJobLock } from '../broker/valkey.js';
 import { cached, cacheGet, cacheSet } from '../databases/cache.js';
 import { encodeMono16Wave, readSample, readWave } from './audio.js';
+import { runDspTask } from './pool.js';
 
 export interface Beat {
   index: number;
@@ -187,7 +189,7 @@ class LibrosaWorker {
           cleanup();
           reject(new Error('Librosa analysis timed out'));
         }
-      }, 60_000);
+      }, 120_000);
       timer.unref?.();
       if (signal) {
         onAbort = () => {
@@ -288,13 +290,24 @@ async function callRemote<T>(
   }
   const baseUrl = (process.env.ANALYZE_API_URL || '').trim().replace(/\/+$/, '');
   const apiKey = (process.env.ACESTEP_API_KEY || '').trim();
-  const payload = compactWaveForAnalysis(audioBuffer);
+  const rawPayload = await runDspTask<Uint8Array>(
+    'compactWave',
+    { wav: audioBuffer },
+    () => compactWaveForAnalysis(audioBuffer),
+    15_000,
+  );
+  if (signal?.aborted) {
+    throw createAnalysisAbortError();
+  }
+  const payload = Buffer.isBuffer(rawPayload)
+    ? rawPayload
+    : Buffer.from(rawPayload.buffer, rawPayload.byteOffset, rawPayload.byteLength);
   const headers: Record<string, string> = {
     'content-type': 'application/octet-stream',
     'x-analyze-options': Buffer.from(JSON.stringify(options), 'utf8').toString('base64'),
   };
   if (apiKey) headers.authorization = `Bearer ${apiKey}`;
-  const timeoutSignal = AbortSignal.timeout(60_000);
+  const timeoutSignal = AbortSignal.timeout(120_000);
   const fetchSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   let response: Response;
   try {
@@ -379,7 +392,7 @@ export async function analyzeRhythm(
   }
   const normalized = normalizeRhythmOptions(options);
   const key = analysisCacheKey('rhythm', audioBuffer, normalized);
-  const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+  const computeRhythm = async (): Promise<Rhythm> => {
     if (signal?.aborted) {
       throw createAnalysisAbortError();
     }
@@ -399,6 +412,21 @@ export async function analyzeRhythm(
         console.warn('[Analysis] Failed to remove temp librosa dir:', dir, rmErr instanceof Error ? rmErr.message : rmErr);
       });
     }
+  };
+  const useCrossPodLock = !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+  const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
+    if (!useCrossPodLock) {
+      return computeRhythm();
+    }
+    return withJobLock(key, async () => {
+      const peerHit = await cacheGet<Rhythm>(key, ANALYSIS_L1_TTL_MS);
+      if (peerHit) return peerHit;
+      const computed = await computeRhythm();
+      await cacheSet(key, computed, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS).catch((cacheErr) => {
+        console.warn('[Analysis] Failed to cache rhythm by hash:', key, cacheErr instanceof Error ? cacheErr.message : cacheErr);
+      });
+      return computed;
+    });
   });
   if (signal?.aborted) {
     throw createAnalysisAbortError();

@@ -120,7 +120,7 @@ const PROFILE_LIST: readonly Profile[] = [
       chorus: [5, 8],
       bridge: [5, 7],
       linesPerBar: 0.5,
-      pocket: 'Sleek conversational pulse locked to the snare backbeat; glide into glowing sustained chorus tails.',
+      pocket: 'Sleek conversational pulse locked to the snare backbeat; glide into warm sustained chorus tails.',
     },
     timeline: {
       short: ['[Intro]', '[Verse 1]', '[Chorus]', '[Outro]'],

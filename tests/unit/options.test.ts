@@ -57,10 +57,10 @@ describe('musicOptions model ordering and editing parameters', () => {
       challengeTtlSec: 60,
       policyVersion: expect.any(String),
       modes: [
-        { id: 'instant', label: 'INSTANT', credits: 0, description: expect.any(String) },
+        { id: 'instant', label: 'INSTANT', credits: 0, isolateCredits: 2, description: expect.any(String) },
         { id: 'trained', label: 'TRAINED', credits: 5, description: expect.any(String) },
       ],
-      instant: { credits: 0, minSec: 10, maxSec: 30, maxBytesMb: 25 },
+      instant: { credits: 0, isolateCredits: 2, minSec: 10, maxSec: 30, maxBytesMb: 25 },
       train: { credits: 5, minSec: 60, recommendedSec: 300, maxSec: 900, maxClips: 10, maxBytesMb: 50 },
       parameters: {
         resemblance: { label: 'Resemblance', min: 0, max: 1, step: 0.05, default: 0.7 },
@@ -85,15 +85,19 @@ describe('musicOptions model ordering and editing parameters', () => {
       balanced: { model: 'base', steps: 40, credits: 3 },
       master: { model: 'sft', steps: 50, credits: 4 },
     });
+    expect(opts.editing.composer).toEqual({ credits: 5 });
+    expect(opts.editing.voice).toEqual({
+      swapCredits: 3,
+      captureCredits: 0,
+      captureIsolateCredits: 2,
+      trainCredits: 5,
+    });
     expect(opts.editing.qualityTiers.map(q => q.id)).toEqual(['fast', 'balanced', 'master']);
-    expect(opts.editing.separatorModes.map(s => s.id)).toEqual([
-      'pro-vocals',
-      'hybrid',
-      'standard',
-      '6stem',
-      'drum_kit',
-      'dereverb',
-      'debleed',
+    expect(opts.editing.separatorModes.map(s => ({ id: s.id, credits: s.credits }))).toEqual([
+      { id: '6stem', credits: 3 },
+      { id: 'drum_kit', credits: 3 },
+      { id: 'dereverb', credits: 2 },
+      { id: 'debleed', credits: 2 },
     ]);
     expect(opts.editing.takes).toEqual({ min: 1, max: 2, default: 1 });
     expect(opts.editing.extendDeltas).toEqual([15, 30, 45, 60, 120]);

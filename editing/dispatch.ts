@@ -55,14 +55,7 @@ import { assertNoRawVoiceOverrides, editSchema, parseOwnedAudioUrl, taskSchema }
 import { presentAudio, presentItem } from './stems.js';
 
 export type QualityTier = 'fast' | 'balanced' | 'master';
-export type SeparatorMode =
-  | 'pro-vocals'
-  | 'hybrid'
-  | 'standard'
-  | '6stem'
-  | 'drum_kit'
-  | 'dereverb'
-  | 'debleed';
+export type SeparatorMode = '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
 export type SeparatorModel = WorkerSeparatorModel;
 export type AudioFormat = 'wav' | 'wav32' | 'flac' | 'mp3' | 'opus';
 
@@ -523,9 +516,6 @@ export function resolveCleanRoomSeparatorHealthKey(input: {
   if (
     model === '6stem' ||
     mode === '6stem' ||
-    mode === 'standard' ||
-    mode === 'pro-vocals' ||
-    mode === 'hybrid' ||
     stem === '6stem' ||
     stem === '' ||
     DEMUCS_STEMS.has(stem) ||
@@ -683,7 +673,6 @@ export async function findCachedSeparatedStems(
   const mode = (options?.separatorMode || '').toLowerCase();
   const model = (options?.separatorModel || '').toLowerCase();
   const wantsSixStem = mode.includes('6-stem') || mode.includes('6stem') || model.includes('6stem');
-  const wantsHybrid = mode === 'hybrid' || model === 'hybrid';
   const wantsDrumKit = mode.includes('drum') || model.includes('drum_kit') || DRUM_PIECE_STEMS.has(requestedStem);
   const wantsDereverb = mode === 'dereverb' || model === 'dereverb' || DEREVERB_STEM_NAMES.has(requestedStem);
   const wantsDebleed = mode === 'debleed' || model === 'debleed' || DEBLEED_STEM_NAMES.has(requestedStem);
@@ -693,9 +682,7 @@ export async function findCachedSeparatedStems(
   if (requestedStem === 'all') {
     const required = wantsSixStem
       ? [...SEPARATED_6_STEMS]
-      : wantsHybrid
-        ? [...SEPARATED_STEMS, 'instrumental']
-        : [...SEPARATED_STEMS];
+      : [...SEPARATED_STEMS];
     if (!required.every((name) => byName.has(name))) return null;
     selected = required.map((name) => byName.get(name)!);
   } else {
@@ -1752,8 +1739,12 @@ export async function dispatchEditTask(
       }
     }
     const trackClasses = params.trackClasses?.length ? params.trackClasses : [...COMPLETE_PRESETS[0].trackClasses];
-    const { editStart: _es, editEnd: _ee, ...completeParams } = params;
-    params = { ...completeParams, trackClasses };
+    const hasValidRegion =
+      params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart;
+    const { editStart: _es, editEnd: _ee, ...restCompleteParams } = params;
+    params = hasValidRegion
+      ? { ...restCompleteParams, editStart: params.editStart, editEnd: params.editEnd, trackClasses }
+      : { ...restCompleteParams, trackClasses };
     payload.track_classes = trackClasses;
     if (params.audioDuration !== undefined) payload.audio_duration = params.audioDuration;
   }
@@ -1921,11 +1912,9 @@ export async function dispatchEditTask(
       ? { layerName: params.trackName ?? params.prompt ?? 'instrument' }
       : {}),
     region:
-      params.task === 'complete'
-        ? null
-        : params.editStart !== undefined && params.editEnd !== undefined
-          ? { start: params.editStart, end: params.editEnd }
-          : null,
+      params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart
+        ? { start: params.editStart, end: params.editEnd }
+        : null,
     outputDuration:
       params.task === 'extend'
         ? (extendTotalDuration ?? params.audioDuration!)

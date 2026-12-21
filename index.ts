@@ -46,7 +46,6 @@ import { optionsRouter } from './options/router.js';
 import { creditsRouter } from './credits/router.js';
 import { creditStore } from './credits/store.js';
 import { installCreditBilling, startCreditRecovery } from './credits/billing.js';
-import { isSwapProvider } from './credits/swap.js';
 import { startOnrampRecovery } from './onramp/bridge.js';
 import { onrampRouter } from './onramp/router.js';
 import { onrampStore } from './onramp/store.js';
@@ -223,7 +222,13 @@ async function main() {
       const rawUrl = req.url || '';
       const qIdx = rawUrl.indexOf('?');
       const path = qIdx === -1 ? rawUrl : rawUrl.slice(0, qIdx);
-      return req.method === 'OPTIONS' || path === '/' || path === '/health' || path === '/api/webhooks/stripe';
+      return (
+        req.method === 'OPTIONS' ||
+        path === '/' ||
+        path === '/health' ||
+        path === '/internal/media' ||
+        path === '/api/webhooks/stripe'
+      );
     },
     keyGenerator: (req) => (req as any).verifiedSession?.sub || req.ip,
   });
@@ -286,19 +291,10 @@ async function main() {
 
   // Register Namespaced Service Routes
   await app.register(optionsRouter, { prefix: '/api' });
-  const swapProvider = isSwapProvider();
   let creditsInstance: ReturnType<typeof creditStore> | undefined;
   if (process.env.CREDITS_ENABLED === 'true') {
     if (!process.env.THIRDWEB_CLIENT_ID || !process.env.CREDITS_IDENTITY_FACTORY_ADDRESS) {
       throw new Error('Credit ownership verification is not configured');
-    }
-    if (swapProvider) {
-      if (mode === 'testnet' && (!process.env.PAYPAL_CLIENT_ID || !process.env.PAYPAL_CLIENT_SECRET || !process.env.COINFLOW_SANDBOX_API_KEY)) {
-        throw new Error('Testnet credit payment configuration is incomplete');
-      }
-      if (mode === 'mainnet' && !process.env.THIRDWEB_WEBHOOK_SECRET) {
-        throw new Error('Mainnet Thirdweb webhook secret is not configured');
-      }
     }
     creditsInstance = creditStore();
     await creditsInstance.migrate();
@@ -308,16 +304,13 @@ async function main() {
     });
   }
 
-  let onrampInstance: ReturnType<typeof onrampStore> | undefined;
-  if (!swapProvider) {
-    assertStripeConfig(mode);
-    onrampInstance = onrampStore();
-    await onrampInstance.migrate();
-    await app.register(onrampRouter, { prefix: '/api' });
-    app.addHook('onClose', async () => {
-      await onrampInstance?.close();
-    });
-  }
+  assertStripeConfig(mode);
+  const onrampInstance = onrampStore();
+  await onrampInstance.migrate();
+  await app.register(onrampRouter, { prefix: '/api' });
+  app.addHook('onClose', async () => {
+    await onrampInstance.close();
+  });
 
   await app.register(databaseRouter, { prefix: '/api' });
   await app.register(showcaseRouter, { prefix: '/api' });
@@ -368,9 +361,9 @@ async function main() {
     scribeQueue.start();
     snippetQueue.start();
     if (creditsInstance && !stopCreditRecovery) {
-      stopCreditRecovery = startCreditRecovery(app, creditsInstance, mode);
+      stopCreditRecovery = startCreditRecovery(app);
     }
-    if (onrampInstance && !stopOnrampRecovery) {
+    if (!stopOnrampRecovery) {
       stopOnrampRecovery = startOnrampRecovery(app, onrampInstance);
     }
     if (!paymentRecoveryTimer) {

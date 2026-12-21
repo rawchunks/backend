@@ -22,6 +22,7 @@ const serviceMocks = vi.hoisted(() => ({
   getSongById: vi.fn(),
   finalizeSong: vi.fn(),
   persistAudioToR2: vi.fn(),
+  stageToR2: vi.fn(),
   readAudio: vi.fn(),
   uploadToR2: vi.fn(),
   isInFlightAudio: vi.fn(() => false),
@@ -64,6 +65,7 @@ vi.mock('../../databases/albums.js', () => ({
 vi.mock('../../storage/r2.js', () => ({
   isInFlightAudio: serviceMocks.isInFlightAudio,
   persistAudioToR2: serviceMocks.persistAudioToR2,
+  stageToR2: serviceMocks.stageToR2,
   readAudio: serviceMocks.readAudio,
   uploadToR2: serviceMocks.uploadToR2,
 }));
@@ -331,10 +333,11 @@ describe('generation Service finalize fast-shot & 88%->92%->96%->100% progress',
     expect(ready.progress).toBe(100);
   });
 
-  it('serves ready WAV fast-shot (<1.5s) while background C2PA runs sequentially and logs errors explicitly', async () => {
+  it('signs C2PA before immutable stageToR2 without post-ready R2 overwrite and logs signing errors explicitly', async () => {
     const { Service, flushPostFinalize } = await import('../../generation/service.js');
     const api = new Service();
     const wav = makeStereoWav(2, 48_000);
+    const signedWav = Buffer.concat([wav, Buffer.from('C2PA-MANIFEST-PADDING')]);
 
     contexts.set('task-fast-2', {
       kind: 'generate',
@@ -362,26 +365,21 @@ describe('generation Service finalize fast-shot & 88%->92%->96%->100% progress',
         },
       },
     });
-    serviceMocks.persistAudioToR2
+    serviceMocks.stageToR2
       .mockResolvedValueOnce('https://r2.test/songs/1.wav')
       .mockResolvedValueOnce('https://r2.test/songs/2.wav');
 
     serviceMocks.isProvenanceConfigured.mockReturnValue(true);
     serviceMocks.readAudio.mockResolvedValue({ buffer: wav, contentType: 'audio/wav' });
 
-    let activeSigners = 0;
-    let maxConcurrentSigners = 0;
     let signCalls = 0;
-    serviceMocks.signAudioProvenance.mockImplementation(async (buf: Buffer) => {
+    serviceMocks.signAudioProvenance.mockImplementation(async (_buf: Buffer, _ct: string, meta: { songId?: string }) => {
       signCalls += 1;
-      activeSigners += 1;
-      maxConcurrentSigners = Math.max(maxConcurrentSigners, activeSigners);
-      await new Promise((r) => setTimeout(r, 80));
-      activeSigners -= 1;
-      if (signCalls === 2) {
+      await new Promise((r) => setTimeout(r, 40));
+      if (meta?.songId === 'song-b') {
         throw new Error('TSA timestamp unavailable');
       }
-      return { buffer: buf, signed: true, manifestBytes: 256 };
+      return { buffer: signedWav, signed: true, manifestBytes: 256 };
     });
 
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -396,20 +394,24 @@ describe('generation Service finalize fast-shot & 88%->92%->96%->100% progress',
     expect(res.audioUrls).toEqual(['https://r2.test/songs/1.wav', 'https://r2.test/songs/2.wav']);
     expect(milestones).toEqual([88, 92, 96]);
     expect(finalizeMs).toBeLessThan(1500);
-    // Background C2PA must not have blocked critical path return
-    expect(serviceMocks.uploadToR2).not.toHaveBeenCalled();
-
-    await flushPostFinalize();
     expect(signCalls).toBe(2);
-    expect(maxConcurrentSigners).toBe(1);
-    // Uses staged R2 URLs so storage/r2 local cache hits instead of re-fetching Cloud Run
-    expect(serviceMocks.readAudio).toHaveBeenNthCalledWith(1, 'https://r2.test/songs/1.wav', 'audio/wav');
-    expect(serviceMocks.readAudio).toHaveBeenNthCalledWith(2, 'https://r2.test/songs/2.wav', 'audio/wav');
-    expect(serviceMocks.uploadToR2).toHaveBeenCalledTimes(1);
+    expect(serviceMocks.readAudio).toHaveBeenCalledWith('https://worker.test/v1/audio?path=/tmp/1.wav', 'audio/wav');
+    expect(serviceMocks.readAudio).toHaveBeenCalledWith('https://worker.test/v1/audio?path=/tmp/2.wav', 'audio/wav');
+    // Track 1 stages the C2PA-signed bytes directly; Track 2 falls back to original bytes once and never overwrites later.
+    expect(serviceMocks.stageToR2).toHaveBeenCalledTimes(2);
+    const call1 = serviceMocks.stageToR2.mock.calls.find((c: any[]) => String(c[1]).endsWith('/1.wav'));
+    const call2 = serviceMocks.stageToR2.mock.calls.find((c: any[]) => String(c[1]).endsWith('/2.wav'));
+    expect(call1?.[2]).toEqual(signedWav);
+    expect(call2?.[2]).toEqual(wav);
+    expect(serviceMocks.persistAudioToR2).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('[Provenance] Background C2PA signing failed'),
+      expect.stringContaining('[Provenance] Pre-stage C2PA signing failed'),
       'TSA timestamp unavailable',
     );
+
+    await flushPostFinalize();
+    // Critical invariant: ZERO post-ready in-place R2 overwrites that would mutate Content-Length/ETag mid-playback!
+    expect(serviceMocks.uploadToR2).not.toHaveBeenCalled();
   });
 });
 

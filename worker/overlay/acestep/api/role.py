@@ -236,14 +236,47 @@ def register_role_middleware(app):
                 store = getattr(request.app.state, "job_store", None)
                 if name and store is not None:
                     try:
-                        raw = await asyncio.to_thread(fetch_cached_audio_bytes, store, target)
-                        if raw:
-                            temp_dir = getattr(request.app.state, "temp_audio_dir", None)
-                            if temp_dir and len(raw) <= 1024 * 1024:
-                                local_path = Path(temp_dir) / name
-                                local_path.parent.mkdir(parents=True, exist_ok=True)
-                                local_path.write_bytes(raw)
+                        temp_dir = getattr(request.app.state, "temp_audio_dir", None)
 
+                        def _fetch_and_stage() -> tuple[bytes | None, str]:
+                            raw_bytes = fetch_cached_audio_bytes(store, target)
+                            if not raw_bytes:
+                                return None, ""
+                            etag_val = f'"{hashlib.md5(raw_bytes).hexdigest()}"'
+                            if temp_dir and len(raw_bytes) <= 64 * 1024 * 1024:
+                                local_dir = Path(temp_dir)
+                                local_dir.mkdir(parents=True, exist_ok=True)
+                                local_path = local_dir / name
+                                if not local_path.is_file():
+                                    tmp_path = local_dir / f".{name}.{os.getpid()}.{uuid4().hex[:8]}.tmp"
+                                    try:
+                                        tmp_path.write_bytes(raw_bytes)
+                                        os.replace(tmp_path, local_path)
+                                    except OSError:
+                                        try:
+                                            tmp_path.unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+                                    try:
+                                        cached_files = [
+                                            p
+                                            for p in local_dir.iterdir()
+                                            if p.is_file() and not p.name.startswith(".") and not p.name.endswith(".tmp")
+                                        ]
+                                        if len(cached_files) > 24:
+                                            cached_files.sort(key=lambda p: p.stat().st_mtime)
+                                            for stale in cached_files[: len(cached_files) - 24]:
+                                                if stale.name != name:
+                                                    try:
+                                                        stale.unlink(missing_ok=True)
+                                                    except OSError:
+                                                        pass
+                                    except OSError:
+                                        pass
+                            return raw_bytes, etag_val
+
+                        raw, etag = await asyncio.to_thread(_fetch_and_stage)
+                        if raw:
                             def _iter_raw(buf: bytes, chunk: int = 262144):
                                 for off in range(0, len(buf), chunk):
                                     yield buf[off : off + chunk]
@@ -251,7 +284,9 @@ def register_role_middleware(app):
                             total = len(raw)
                             media_type = _infer_audio_media_type(name)
                             range_header = request.headers.get("range", "")
-                            if range_header:
+                            if_range = request.headers.get("if-range", "").strip()
+                            if_range_ok = not if_range or (if_range.startswith('"') and if_range == etag)
+                            if range_header and if_range_ok:
                                 kind, start, end = _parse_byte_range(range_header, total)
                                 if kind == "unsatisfiable":
                                     return Response(
@@ -259,6 +294,7 @@ def register_role_middleware(app):
                                         headers={
                                             "Content-Range": f"bytes */{total}",
                                             "Accept-Ranges": "bytes",
+                                            "ETag": etag,
                                         },
                                     )
                                 if kind == "ok":
@@ -271,6 +307,7 @@ def register_role_middleware(app):
                                             "Accept-Ranges": "bytes",
                                             "Content-Range": f"bytes {start}-{end}/{total}",
                                             "Content-Length": str(len(sliced)),
+                                            "ETag": etag,
                                         },
                                     )
 
@@ -281,6 +318,7 @@ def register_role_middleware(app):
                                 headers={
                                     "Accept-Ranges": "bytes",
                                     "Content-Length": str(total),
+                                    "ETag": etag,
                                 },
                             )
                     except Exception as exc:

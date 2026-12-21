@@ -17,10 +17,15 @@ export interface Options {
   overlap?: boolean;
 }
 
+export const ATOMICS_PER_CREDIT = 10_000n;
 export const SKETCH_ATOMICS = 5000n;
 export const VIDEO_MINUTE_ATOMICS = 500_000n;
 export const CREATOR_SHARE_BPS = 8000n;
 export const BPS_DENOMINATOR = 10000n;
+
+export function creditsFromAtomics(amountWei: string | bigint): number {
+  return Math.round(Number(BigInt(amountWei)) / Number(ATOMICS_PER_CREDIT));
+}
 
 export const PRICING = {
   vibe: { amountWei: '50000', priceUsd: 0.05, action: 'vibe' },
@@ -40,12 +45,13 @@ export const PRICING = {
   edit: { amountWei: '20000', priceUsd: 0.02, action: 'edit' },
   isolate2Stem: { amountWei: '20000', priceUsd: 0.02, action: 'isolate-2stem' },
   isolate6Stem: { amountWei: '30000', priceUsd: 0.03, action: 'isolate-6stem' },
+  voiceSwap: { amountWei: '30000', priceUsd: 0.03, action: 'edit-voice-swap' },
   voiceTrain: { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' },
 } as const satisfies Record<string, Config>;
 
 export type Tier = 'fast' | 'balanced' | 'master';
 
-const EDIT_TIER_ATOMICS: Record<Tier, bigint> = {
+export const EDIT_TIER_ATOMICS: Record<Tier, bigint> = {
   fast: 20_000n,
   balanced: 30_000n,
   master: 40_000n,
@@ -108,6 +114,63 @@ export function priceIsolate(params: {
     return PRICING.isolate6Stem;
   }
   return PRICING.isolate2Stem;
+}
+
+export function priceExtract(params: {
+  separable: boolean;
+  stemType?: string | null;
+  separatorMode?: string | null;
+  separatorModel?: string | null;
+  qualityTier?: string | null;
+  modelQuality?: string | null;
+  modelVariant?: string | null;
+  batchSize?: number | null;
+  variations?: number | null;
+  action?: string;
+}): Config {
+  if (params.separable) {
+    return priceIsolate({
+      stemType: params.stemType,
+      separatorMode: params.separatorMode,
+      separatorModel: params.separatorModel,
+    });
+  }
+  const requestedExtractTier: Tier =
+    typeof params.qualityTier === 'string'
+      ? params.qualityTier === 'master'
+        ? 'master'
+        : 'balanced'
+      : params.modelQuality === 'sft' || params.modelVariant === 'sft'
+        ? 'master'
+        : 'balanced';
+  return priceEdit({
+    qualityTier: requestedExtractTier,
+    batchSize: params.batchSize,
+    variations: params.variations,
+    action: params.action ?? 'edit-extract',
+  });
+}
+
+export function priceVoiceSwap(action = PRICING.voiceSwap.action): Config {
+  return {
+    amountWei: PRICING.voiceSwap.amountWei,
+    priceUsd: PRICING.voiceSwap.priceUsd,
+    action,
+  };
+}
+
+export function priceVoiceCapture(params: {
+  mode: 'instant' | 'trained';
+  isAlreadyVocalStem?: boolean;
+}): Config | null {
+  if (params.mode === 'trained') {
+    return PRICING.voiceTrain;
+  }
+  return params.isAlreadyVocalStem ? null : PRICING.isolate2Stem;
+}
+
+export function priceComposer(): Config {
+  return PRICING.composer;
 }
 
 export function computeCreatorShare(gross: bigint, prevGross?: bigint): bigint {

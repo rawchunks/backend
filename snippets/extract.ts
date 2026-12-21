@@ -1,4 +1,11 @@
+import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { withJobLock } from '../broker/valkey.js';
 import { shortAddress } from '../databases/address.js';
@@ -18,6 +25,154 @@ const TARGET_SECONDS = 18.0;
 const IMMUTABLE_CACHE = 'public, max-age=31536000, immutable';
 const CHORUS_MARKERS = ['chorus', 'hook', 'drop', 'refrain'];
 const MAX_COVER_BYTES = 15 * 1024 * 1024;
+const VIDEO_WIDTH = 1280;
+const VIDEO_HEIGHT = 720;
+const VIDEO_FPS = 24;
+const VIDEO_TARGET_KBPS = 900;
+const VIDEO_MAX_KBPS = 1400;
+const VIDEO_GOP_FRAMES = 48;
+const MEDIA_TIMEOUT_MS = 60_000;
+
+const execFileAsync = promisify(execFile);
+
+export interface Still {
+  inputPath: string;
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  frames: number;
+  targetBitrateKbps: number;
+  maxBitrateKbps: number;
+  gopFrames: number;
+}
+
+export interface Join {
+  segments: Array<{ path: string }>;
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  targetBitrateKbps: number;
+  maxBitrateKbps: number;
+  gopFrames: number;
+  audioMp3Path: string;
+}
+
+export type Runner = (bin: string, args: string[], timeoutMs: number) => Promise<void>;
+
+export function resolveMediaBin(): string | null {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    '/usr/local/bin/media',
+    join(here, '../media/target/release/media'),
+    join(here, '../../media/target/release/media'),
+    join(process.cwd(), 'media/target/release/media'),
+    join(process.cwd(), 'backend/media/target/release/media'),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function buildAudiogramSpecs(
+  paths: {
+    framePath: string;
+    videoPath: string;
+    audioPath: string;
+    outputPath: string;
+  },
+  durationSec: number,
+): { still: Still; join: Join } {
+  const safeDuration = Number.isFinite(durationSec) && durationSec > 0 ? Math.max(0.5, durationSec) : TARGET_SECONDS;
+  const frames = Math.max(1, Math.round(safeDuration * VIDEO_FPS));
+  const still: Still = {
+    inputPath: paths.framePath,
+    outputPath: paths.videoPath,
+    width: VIDEO_WIDTH,
+    height: VIDEO_HEIGHT,
+    fps: VIDEO_FPS,
+    frames,
+    targetBitrateKbps: VIDEO_TARGET_KBPS,
+    maxBitrateKbps: VIDEO_MAX_KBPS,
+    gopFrames: VIDEO_GOP_FRAMES,
+  };
+  const joinSpec: Join = {
+    segments: [{ path: paths.videoPath }],
+    outputPath: paths.outputPath,
+    width: VIDEO_WIDTH,
+    height: VIDEO_HEIGHT,
+    fps: VIDEO_FPS,
+    targetBitrateKbps: VIDEO_TARGET_KBPS,
+    maxBitrateKbps: VIDEO_MAX_KBPS,
+    gopFrames: VIDEO_GOP_FRAMES,
+    audioMp3Path: paths.audioPath,
+  };
+  return { still, join: joinSpec };
+}
+
+export async function renderAudiogramFrame(cardPng: Buffer): Promise<Buffer> {
+  const img = await loadImage(cardPng);
+  const canvas = createCanvas(VIDEO_WIDTH, VIDEO_HEIGHT);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, VIDEO_WIDTH, VIDEO_HEIGHT);
+  const srcW = Math.max(1, img.width);
+  const srcH = Math.max(1, img.height);
+  const scale = Math.min(1, VIDEO_WIDTH / srcW, VIDEO_HEIGHT / srcH);
+  const drawW = Math.round(srcW * scale);
+  const drawH = Math.round(srcH * scale);
+  const dx = Math.round((VIDEO_WIDTH - drawW) / 2);
+  const dy = Math.round((VIDEO_HEIGHT - drawH) / 2);
+  ctx.drawImage(img, dx, dy, drawW, drawH);
+  return canvas.encode('png');
+}
+
+const defaultMediaRunner: Runner = async (bin, args, timeoutMs) => {
+  await execFileAsync(bin, args, {
+    timeout: timeoutMs,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+};
+
+export async function renderSnippetVideo(
+  input: {
+    cardPng: Buffer;
+    audioMp3: Buffer;
+    durationSec: number;
+  },
+  deps?: {
+    mediaBin?: string | null;
+    exec?: Runner;
+  },
+): Promise<Buffer | null> {
+  const bin = deps && 'mediaBin' in deps ? deps.mediaBin : resolveMediaBin();
+  if (!bin) return null;
+  const run = deps?.exec ?? defaultMediaRunner;
+  const workDir = await mkdtemp(join(tmpdir(), 'rc-snippet-'));
+  try {
+    const framePath = join(workDir, 'frame.png');
+    const videoPath = join(workDir, 'video.mp4');
+    const audioPath = join(workDir, 'audio.mp3');
+    const outputPath = join(workDir, 'snippet.mp4');
+    const framePng = await renderAudiogramFrame(input.cardPng);
+    await Promise.all([
+      writeFile(framePath, framePng),
+      writeFile(audioPath, input.audioMp3),
+    ]);
+    const { still, join: joinSpec } = buildAudiogramSpecs(
+      { framePath, videoPath, audioPath, outputPath },
+      input.durationSec,
+    );
+    await run(bin, ['still-to-mp4', '--spec', JSON.stringify(still)], MEDIA_TIMEOUT_MS);
+    await run(bin, ['join', '--spec', JSON.stringify(joinSpec)], MEDIA_TIMEOUT_MS);
+    const mp4Bytes = await readFile(outputPath);
+    return mp4Bytes.byteLength > 0 ? mp4Bytes : null;
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+}
 
 export function snippetSourceHash(song: Pick<Song, 'url' | 'image' | 'video' | 'title'>): string {
   const seed = `${song.url || ''}|${song.video || ''}|${song.image || ''}|${song.title || ''}`;
@@ -229,17 +384,35 @@ export async function extractSnippet(
       },
     });
 
-    // 4. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
+    // 4. Render 1280x720 H.264 + MP3-in-MP4 audiogram via @napi-rs/canvas + zero-GPL Rust media CLI
+    let mp4Bytes: Buffer | null = null;
+    if (cardPng && audioBytes.byteLength > 0) {
+      try {
+        mp4Bytes = await renderSnippetVideo({
+          cardPng,
+          audioMp3: audioBytes,
+          durationSec: bounds.duration,
+        });
+      } catch (err) {
+        console.warn(`[snippet] MP4 audiogram render skipped for ${song.id}:`, err);
+      }
+    }
+
+    // 5. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
     const prefix = `snippets/${song.id}/${source}`;
-    const [audioUrl, jpgUrl] = await Promise.all([
+    const [audioUrl, jpgUrl, videoUrl] = await Promise.all([
       uploadToR2('versions', `${prefix}.mp3`, audioBytes, 'audio/mpeg', IMMUTABLE_CACHE),
       jpgBytes
         ? uploadToR2('versions', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
+        : Promise.resolve(undefined),
+      mp4Bytes
+        ? uploadToR2('versions', `${prefix}.mp4`, mp4Bytes, 'video/mp4', IMMUTABLE_CACHE).catch(() => undefined)
         : Promise.resolve(undefined),
     ]);
 
     const snippet: Snippet = {
       url: audioUrl,
+      ...(videoUrl ? { video: videoUrl } : {}),
       ...(jpgUrl ? { image: jpgUrl } : {}),
       start: bounds.start,
       end: bounds.end,

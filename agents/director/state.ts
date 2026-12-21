@@ -1,5 +1,6 @@
 import { assertId, valkey, valkeyWips, valkeyWipsReader } from '../../broker/valkey.js';
 import { WIP_TTL_SECONDS } from '../../broker/wip.js';
+import { DEFAULT_VIDEO_STYLE } from '../../options/catalog.js';
 import { CancelledError } from './jobs.js';
 import {
   MAX_TAKES,
@@ -41,6 +42,8 @@ export function createIdleWip(songId: string, quality: Quality = '720p'): Wip {
     rev: 0,
     stage: 'idle',
     quality,
+    style: DEFAULT_VIDEO_STYLE,
+    styles: [],
     updatedAt: Date.now(),
     concepts: null,
     sketchPromptPending: false,
@@ -160,6 +163,67 @@ function embedsKey(songId: string): string {
   return `video:embeds:${songId}`;
 }
 
+function thumbsKey(songId: string): string {
+  return `video:thumbs:${songId}`;
+}
+
+export interface Thumbs {
+  startThumbB64?: string;
+  midThumbB64?: string;
+}
+
+export async function setTakeThumbs(songId: string, takeId: string, thumbs: Thumbs): Promise<void> {
+  assertId(songId);
+  if (!takeId || (!thumbs.startThumbB64 && !thumbs.midThumbB64)) return;
+  if (typeof valkeyWips.hset !== 'function') return;
+  try {
+    const k = thumbsKey(songId);
+    const payload = JSON.stringify({
+      ...(thumbs.startThumbB64 ? { s: thumbs.startThumbB64 } : {}),
+      ...(thumbs.midThumbB64 ? { m: thumbs.midThumbB64 } : {}),
+    });
+    await valkeyWips.hset(k, takeId, payload);
+    if (typeof valkeyWips.expire === 'function') {
+      await valkeyWips.expire(k, WIP_TTL_SECONDS);
+    }
+  } catch (err) {
+    console.warn('[DirectorState] Failed to write take thumbnails:', songId, takeId, err instanceof Error ? err.message : String(err));
+  }
+}
+
+export async function getTakeThumbs(songId: string, takeIds: string[]): Promise<Map<string, Thumbs>> {
+  assertId(songId);
+  const out = new Map<string, Thumbs>();
+  const uniqueIds = Array.from(new Set(takeIds.filter((id) => typeof id === 'string' && id.length > 0)));
+  if (uniqueIds.length === 0) return out;
+  const reader = typeof valkeyWipsReader.hmget === 'function' ? valkeyWipsReader : valkeyWips;
+  if (typeof reader.hmget !== 'function') return out;
+  try {
+    const k = thumbsKey(songId);
+    const rawValues = await reader.hmget(k, ...uniqueIds).catch(() =>
+      typeof valkeyWips.hmget === 'function' ? valkeyWips.hmget(k, ...uniqueIds) : []
+    );
+    if (!Array.isArray(rawValues)) return out;
+    for (let i = 0; i < uniqueIds.length; i++) {
+      const raw = rawValues[i];
+      if (typeof raw !== 'string' || !raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as { s?: unknown; m?: unknown };
+        const startThumbB64 = typeof parsed?.s === 'string' && parsed.s.length > 0 ? parsed.s : undefined;
+        const midThumbB64 = typeof parsed?.m === 'string' && parsed.m.length > 0 ? parsed.m : undefined;
+        if (startThumbB64 || midThumbB64) {
+          out.set(uniqueIds[i], { startThumbB64, midThumbB64 });
+        }
+      } catch (parseErr) {
+        console.warn('[DirectorState] Invalid take thumbnail JSON:', songId, uniqueIds[i], parseErr instanceof Error ? parseErr.message : String(parseErr));
+      }
+    }
+  } catch (err) {
+    console.warn('[DirectorState] Failed to read take thumbnails:', songId, err instanceof Error ? err.message : String(err));
+  }
+  return out;
+}
+
 export const EMBED_CACHE_TTL_SECONDS = 1500;
 
 export async function getCachedPromptEmbeds(songId: string): Promise<Record<string, string>> {
@@ -227,7 +291,7 @@ export async function saveWip(wip: Wip): Promise<Wip> {
 export function createCoalescedSaver<T>(
   writeFn: () => Promise<T>,
   opts: { delayMs?: number; signal?: AbortSignal } = {}
-): { schedule: () => Promise<T>; flush: () => Promise<T> } {
+): { schedule: () => Promise<T>; flush: () => Promise<T>; isPending: () => boolean } {
   const delayMs = opts.delayMs ?? 150;
   let timer: NodeJS.Timeout | null = null;
   let inFlight: Promise<T> | null = null;
@@ -307,12 +371,17 @@ export function createCoalescedSaver<T>(
     return drain();
   };
 
-  return { schedule, flush };
+  const isPending = (): boolean => dirty || timer !== null || inFlight !== null || waiters.length > 0;
+
+  return { schedule, flush, isPending };
 }
 
 export async function deleteWip(songId: string): Promise<boolean> {
   assertId(songId);
-  const removed = await valkeyWips.del(wipKey(songId));
+  const [removed] = await Promise.all([
+    valkeyWips.del(wipKey(songId)),
+    valkeyWips.del(thumbsKey(songId)).catch(() => 0),
+  ]);
   return removed > 0;
 }
 

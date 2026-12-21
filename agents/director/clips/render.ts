@@ -7,6 +7,7 @@ import { evaluateClip, evaluateGateA, type Gate } from '../critic.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
 import { downloadClipToDisk, probeVideoStream, readAssetBuffer, runMedia, runPool } from '../media.js';
 import { framesForDuration, resolveShotGuides } from '../rhythm.js';
+import { setTakeThumbs } from '../state.js';
 import { FPS, type Asset, type Frame, type Quality, type Review, type Shot, type Take } from '../types.js';
 import {
   callVideoWorker,
@@ -16,7 +17,7 @@ import {
   resolutionRank,
   setVideoDemand,
 } from '../worker.js';
-import { sliceShotAudioB64 } from './audio.js';
+import { resolveShotAudioWav, sliceShotAudioB64 } from './audio.js';
 import {
   buildShotPrompt,
   CARRY_FRAMES,
@@ -120,6 +121,7 @@ export interface Options {
   jobId?: string;
   shot: Shot;
   quality: Quality;
+  style?: string;
   hqDev?: boolean;
   maxAttempts?: number;
   asyncCritic?: boolean;
@@ -130,6 +132,8 @@ export interface Options {
   songAudioUrl?: string | null;
   vocalStemUrl?: string | null;
   masterWavBuffer?: Buffer | null;
+  masterWavPromise?: Promise<Buffer | null>;
+  precomputedAudioB64?: string | null;
   stemsWavMap?: Map<string, Buffer>;
   promptEmbedsB64?: string | null;
   carryVideoB64?: string | null;
@@ -187,11 +191,16 @@ export async function finalizeClipTake(opts: {
     motionPeakSec: opts.review.motionPeakSec,
     durationSec: opts.review.durationSec,
     meanLuma: opts.gateA?.meanLuma,
-    startThumbB64: opts.gateA?.startThumbB64,
-    midThumbB64: opts.gateA?.midThumbB64,
     qa: opts.review,
     createdAt: Date.now(),
   };
+
+  if (opts.gateA?.startThumbB64 || opts.gateA?.midThumbB64) {
+    void setTakeThumbs(opts.songId, takeId, {
+      startThumbB64: opts.gateA.startThumbB64,
+      midThumbB64: opts.gateA.midThumbB64,
+    });
+  }
 
   return {
     clipUrl,
@@ -213,10 +222,13 @@ export async function renderShot(opts: Options): Promise<Result> {
     songId,
     shot,
     quality,
+    style,
     asyncCritic = false,
     bibleLook,
     songAudioUrl,
     masterWavBuffer = null,
+    masterWavPromise,
+    precomputedAudioB64,
     stemsWavMap = new Map<string, Buffer>(),
     promptEmbedsB64,
     carryVideoB64,
@@ -325,14 +337,19 @@ export async function renderShot(opts: Options): Promise<Result> {
           };
         })
       ),
-      sliceShotAudioB64({
-        shot,
-        stemsWav: stemsWavMap,
-        masterWav: masterWavBuffer,
-        startSec: sliceStart,
-        endSec: sliceEnd,
-        signal,
-      }),
+      precomputedAudioB64 !== undefined && attempt === 0
+        ? Promise.resolve({
+            wav: resolveShotAudioWav(shot, stemsWavMap, masterWavBuffer).wav,
+            audioB64: precomputedAudioB64 ?? undefined,
+          })
+        : sliceShotAudioB64({
+            shot,
+            stemsWav: stemsWavMap,
+            masterWav: masterWavBuffer,
+            startSec: sliceStart,
+            endSec: sliceEnd,
+            signal,
+          }),
     ]);
 
     if (loadedGuides.length > 0) body.ref_guides = loadedGuides;
@@ -360,6 +377,7 @@ export async function renderShot(opts: Options): Promise<Result> {
       onVideoReady?.();
     }
 
+    const resolvedMasterWav = audioSlice.wav ?? masterWavBuffer ?? (masterWavPromise ? await masterWavPromise.catch(() => null) : null);
     const evalShot: Shot = isCarried ? { ...shot, chainedFromPrev: true } : shot;
     const gateA = await withAbort(
       evaluateGateA({
@@ -367,8 +385,9 @@ export async function renderShot(opts: Options): Promise<Result> {
         shot: evalShot,
         quality,
         songAudioUrl,
-        masterWavBuffer: audioSlice.wav ?? masterWavBuffer,
+        masterWavBuffer: resolvedMasterWav,
         leadInSec: isCarried ? 0 : leadInSec,
+        includeGateB: quality !== '544p',
         signal,
       }),
       signal
@@ -384,7 +403,7 @@ export async function renderShot(opts: Options): Promise<Result> {
           score,
           chained: isCarried,
           evalShot,
-          audioSourceWav: audioSlice.wav,
+          audioSourceWav: resolvedMasterWav,
           refUrlsForQa,
           leadInSec: isCarried ? 0 : leadInSec,
           gateA,
@@ -402,8 +421,10 @@ export async function renderShot(opts: Options): Promise<Result> {
         mp4Buffer: rendered.mp4,
         shot: evalShot,
         quality,
+        style,
+        bibleLook,
         songAudioUrl,
-        masterWavBuffer: audioSlice.wav ?? masterWavBuffer,
+        masterWavBuffer: resolvedMasterWav,
         referenceUrls: refUrlsForQa,
         leadInSec: isCarried ? 0 : leadInSec,
         precomputedGateA: gateA,
@@ -421,7 +442,7 @@ export async function renderShot(opts: Options): Promise<Result> {
         score,
         chained: isCarried,
         evalShot,
-        audioSourceWav: audioSlice.wav,
+        audioSourceWav: resolvedMasterWav,
         refUrlsForQa,
         leadInSec: isCarried ? 0 : leadInSec,
         gateA,
@@ -459,6 +480,8 @@ export async function renderShot(opts: Options): Promise<Result> {
       mp4Buffer: captured.mp4,
       shot: captured.evalShot,
       quality,
+      style,
+      bibleLook,
       songAudioUrl,
       masterWavBuffer: captured.audioSourceWav ?? masterWavBuffer,
       referenceUrls: captured.refUrlsForQa,

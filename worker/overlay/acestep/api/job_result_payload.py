@@ -122,7 +122,7 @@ def build_generation_success_response(
         "generation_info": generation_info,
         "status_message": result.status_message,
         "seed_value": seed_value,
-        "prompt": params.caption or "",
+        "prompt": params.caption or getattr(params, "cot_caption", "") or "",
         "lyrics": params.lyrics or "",
         "metas": metas_out,
         "bpm": metas_out.get("bpm") if isinstance(metas_out.get("bpm"), int) else None,

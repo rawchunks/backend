@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import hashlib
 import hmac
@@ -54,10 +55,6 @@ def _install_numba_cache_guard() -> None:
         flock_fd: int | None = None
 
         def _lock_path() -> str:
-            cache_dir = numba_config.CACHE_DIR or os.environ.get("NUMBA_CACHE_DIR") or ""
-            if cache_dir:
-                os.makedirs(cache_dir, exist_ok=True)
-                return os.path.join(cache_dir, ".compile.lock")
             return os.path.join(tempfile.gettempdir(), "numba-compile.lock")
 
         def _acquire() -> None:
@@ -236,12 +233,21 @@ def _resolve_models_dir(models_dir: Path | str | None = None) -> Path:
 
 
 def _ort_num_threads() -> int:
-    raw = (os.getenv("ORT_NUM_THREADS") or "1").strip()
+    raw = (os.getenv("ORT_NUM_THREADS") or "2").strip()
     try:
         parsed = int(raw)
     except ValueError as exc:
         raise ValueError(f"Invalid ORT_NUM_THREADS value: {raw!r}") from exc
     return max(1, parsed)
+
+
+def _analyze_parallel_workers() -> int:
+    raw = (os.getenv("ANALYZE_PARALLEL_WORKERS") or "2").strip()
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return 2
+    return max(1, min(4, parsed))
 
 
 def verify_model_sha256(
@@ -321,6 +327,8 @@ def _create_ort_session(
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = _ort_num_threads()
     opts.inter_op_num_threads = 1
+    opts.enable_cpu_mem_arena = True
+    opts.add_session_config_entry("session.memory.enable_memory_arena_shrinkage", "cpu:0")
     return ort.InferenceSession(
         str(model_path),
         sess_options=opts,
@@ -546,6 +554,7 @@ def _causal_overlap_add_chunks(
     *,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
     hop_frames: int | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> np.ndarray:
     """Bounded 30 s causal sliding-window overlap-add over `[T, 128]` -> `[T, 2]`."""
     mel_np = np.asarray(mel, dtype=np.float32)
@@ -564,12 +573,17 @@ def _causal_overlap_add_chunks(
     if not starts or starts[-1] != tail_start:
         starts.append(tail_start)
 
+    if executor is not None and len(starts) > 1:
+        futures = [executor.submit(run_chunk, mel_np[s0 : min(total_frames, s0 + win)]) for s0 in starts]
+        chunk_outputs = [np.asarray(fut.result(), dtype=np.float32) for fut in futures]
+    else:
+        chunk_outputs = [np.asarray(run_chunk(mel_np[s0 : min(total_frames, s0 + win)]), dtype=np.float32) for s0 in starts]
+
     out = np.zeros((total_frames, 2), dtype=np.float32)
     max_fade = max(1, (win - hop) // 2)
     prev_end = 0
-    for s0 in starts:
+    for s0, chunk_out in zip(starts, chunk_outputs):
         e0 = min(total_frames, s0 + win)
-        chunk_out = np.asarray(run_chunk(mel_np[s0:e0]), dtype=np.float32)
         if prev_end == 0:
             out[s0:e0] = chunk_out
             prev_end = e0
@@ -615,6 +629,7 @@ def infer_beat_onnx_chunked(
     *,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
     hop_frames: int | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> np.ndarray:
     """Run bounded 30 s causal overlap-add ONNXRuntime inference returning framewise probabilities `[T, 2]`."""
     input_name = session.get_inputs()[0].name
@@ -624,6 +639,24 @@ def infer_beat_onnx_chunked(
         logits = _extract_beat_downbeat_logits(session, raw)
         return (1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))).astype(np.float32, copy=False)
 
+    if executor is not None:
+        return _causal_overlap_add_chunks(
+            mel,
+            _run,
+            window_frames=window_frames,
+            hop_frames=hop_frames,
+            executor=executor,
+        )
+    workers = _analyze_parallel_workers()
+    if workers > 1 and int(np.asarray(mel).shape[0]) > max(16, int(window_frames)):
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return _causal_overlap_add_chunks(
+                mel,
+                _run,
+                window_frames=window_frames,
+                hop_frames=hop_frames,
+                executor=pool,
+            )
     return _causal_overlap_add_chunks(mel, _run, window_frames=window_frames, hop_frames=hop_frames)
 
 
@@ -810,10 +843,11 @@ def predict_beats_onnx(
     hint_bpm: float | None = None,
     meter: int = 4,
     window_frames: int = BEAT_MAX_CONTEXT_FRAMES,
+    executor: ThreadPoolExecutor | None = None,
 ) -> dict[str, Any]:
     """Run clean-room `beat-live.onnx` chunked inference and decode beats, downbeats, BPM, and meter."""
     mel = compute_beat_log_mel(y, sr)
-    probs = infer_beat_onnx_chunked(session, mel, window_frames=window_frames)
+    probs = infer_beat_onnx_chunked(session, mel, window_frames=window_frames, executor=executor)
     beat_times, downbeat_times, beat_strengths, is_downbeat_beat, inferred_meter = decode_beats_and_downbeats(
         probs[:, 0],
         probs[:, 1],
@@ -958,6 +992,8 @@ def _extract_features(
     hint_bpm: float | None,
     meter: int,
     beat_session: Any,
+    *,
+    executor: ThreadPoolExecutor | None = None,
 ) -> dict:
     """Extract clean-room ONNX beats/downbeats plus Librosa structural spectral features (no beat fallback)."""
     if beat_session is None:
@@ -975,7 +1011,7 @@ def _extract_features(
     onset_norm = np.clip(onset_env / p98_onset, 0.0, 1.0)
 
     resolved_meter = _clamp_meter(meter)
-    neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter)
+    neural = predict_beats_onnx(y, sr, beat_session, hint_bpm=hint_bpm, meter=resolved_meter, executor=executor)
     bpm = neural["bpm"]
     resolved_meter = neural["meter"]
     beat_times = neural["beat_times"]
@@ -1310,7 +1346,15 @@ def analyze_file(
         else _require_model_session(SKEY_MODEL_FILENAME, env_var="SKEY_MODEL_SHA256")
     )
     y, sr, duration_sec, meter = _load_audio(path, meter)
-    core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+    workers = _analyze_parallel_workers()
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            key_future = pool.submit(predict_key_onnx, y, sr, skey_sess)
+            core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess, executor=pool)
+            key_scale, key_confidence = key_future.result()
+    else:
+        core = _extract_features(y, sr, hint_bpm, meter=meter, beat_session=beat_sess)
+        key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
     S = core["S"]
     M_db = core["M_db"]
     n_frames = core["n_frames"]
@@ -1423,8 +1467,6 @@ def analyze_file(
             synced = librosa.util.sync(feat_z, fixed_beats, aggregate=np.mean)
             _append_agglomerative_segments(segments, synced, fixed_beats, n_frames, sr, duration_sec)
 
-    key_scale, key_confidence = predict_key_onnx(y, sr, skey_sess)
-
     return {
         "bpm": bpm,
         "pulseBpm": pulse_bpm,
@@ -1487,6 +1529,17 @@ async def _send_json(send, status: int, body: dict) -> None:
 
 
 MAX_ANALYZE_BYTES = 64 * 1024 * 1024
+_ANALYZE_INFERENCE_LOCK: asyncio.Semaphore | None = None
+_ANALYZE_INFERENCE_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_inference_semaphore() -> asyncio.Semaphore:
+    global _ANALYZE_INFERENCE_LOCK, _ANALYZE_INFERENCE_LOOP
+    loop = asyncio.get_running_loop()
+    if _ANALYZE_INFERENCE_LOCK is None or _ANALYZE_INFERENCE_LOOP is not loop:
+        _ANALYZE_INFERENCE_LOOP = loop
+        _ANALYZE_INFERENCE_LOCK = asyncio.Semaphore(1)
+    return _ANALYZE_INFERENCE_LOCK
 
 
 def _check_auth(headers: dict[bytes, bytes]) -> tuple[bool, int, str]:
@@ -1621,7 +1674,8 @@ async def app(scope, receive, send):
 
     mode = "highlight" if path == "/highlight" else "rhythm"
     try:
-        result = await asyncio.to_thread(_run_payload, mode, audio_bytes, options)
+        async with _get_inference_semaphore():
+            result = await asyncio.to_thread(_run_payload, mode, audio_bytes, options)
         await _send_json(send, 200, result)
     except RuntimeError:
         await _send_json(send, 503, {"error": "Analysis models unavailable"})

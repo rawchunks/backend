@@ -28,25 +28,35 @@ def release_cuda_cache() -> None:
         torch.cuda.empty_cache()
 
 
-def encode_embeds_b64(video_encoding: torch.Tensor, audio_encoding: torch.Tensor) -> str:
+def encode_embeds_bytes(video_encoding: torch.Tensor, audio_encoding: torch.Tensor) -> bytes:
     raw = safetensors_save(
         {
             "video_encoding": video_encoding.detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
             "audio_encoding": audio_encoding.detach().to(device="cpu", dtype=torch.bfloat16).contiguous(),
         }
     )
-    return base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
+    return zlib.compress(raw, level=1)
 
 
-def decode_embeds_b64(
-    payload_b64: str, device: torch.device, dtype: torch.dtype
+def decode_embeds_bytes(
+    raw_zbytes: bytes, device: torch.device, dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    raw = zlib.decompress(base64.b64decode(payload_b64))
+    raw = zlib.decompress(raw_zbytes)
     tensors = safetensors_load(raw)
     return (
         tensors["video_encoding"].to(device=device, dtype=dtype),
         tensors["audio_encoding"].to(device=device, dtype=dtype),
     )
+
+
+def encode_embeds_b64(video_encoding: torch.Tensor, audio_encoding: torch.Tensor) -> str:
+    return base64.b64encode(encode_embeds_bytes(video_encoding, audio_encoding)).decode("ascii")
+
+
+def decode_embeds_b64(
+    payload_b64: str, device: torch.device, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return decode_embeds_bytes(base64.b64decode(payload_b64), device, dtype)
 
 
 def has_audio_stream(src_path: Path) -> bool:
@@ -130,7 +140,13 @@ def encode_segments(
                     audio_sample_rate=int(source_audio.sampling_rate) if source_audio is not None else None,
                 )
 
-            writer.write_i420_batch(i420.numpy().tobytes(), int(raw_vid.shape[0]))
+            arr_i420 = i420.numpy()
+            i420_buf: bytes | bytearray | memoryview = (
+                memoryview(arr_i420).cast("B")
+                if isinstance(arr_i420, (bytes, bytearray, memoryview)) or hasattr(arr_i420, "__array_interface__")
+                else arr_i420.tobytes()
+            )
+            writer.write_i420_batch(i420_buf, int(raw_vid.shape[0]))
 
         if writer is None:
             raise RuntimeError("Video decode yielded zero frames")

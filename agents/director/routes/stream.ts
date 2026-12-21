@@ -418,6 +418,10 @@ export async function runStreamJob(opts: {
         return;
       }
 
+      request.log.error(
+        { err, songId, jobId: jobRec.id, jobType: jobRec.type },
+        '[DirectorStream] Job failed'
+      );
       const message = formatUserError(err, opts.errorFallback);
       await settleAndEmit(
         request,

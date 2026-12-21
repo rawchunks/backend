@@ -669,7 +669,8 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     for required in (
         "nvidia/cuda:12.8.0-runtime-ubuntu24.04@sha256:",
         "torch==2.10.0+cu128",
-        "dsp==0.4.0",
+        "ARG DSP_VERSION",
+        '"dsp==${DSP_VERSION}"',
         "--mount=type=secret,id=ar_token",
         'TORCH_CUDA_ARCH_LIST="12.0"',
         'ACESTEP_ATTENTION_BACKEND="flash_attn_2"',
@@ -684,6 +685,7 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     # 3. worker/retrain/cloudbuild.yaml uses BuildKit ar_token secret
     cb_yaml = (RETRAIN_DIR / "cloudbuild.yaml").read_text(encoding="utf-8")
     assert "gcr.io/google.com/cloudsdktool/cloud-sdk:slim" in cb_yaml
+    assert '--build-arg "DSP_VERSION=${_DSP_VERSION}"' in cb_yaml
     assert "--secret id=ar_token,src=/workspace/.ar_token" in cb_yaml
     assert "rawchunks/clean-retrain:latest" in cb_yaml
 

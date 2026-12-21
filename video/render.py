@@ -25,11 +25,32 @@ import fleet
 import media
 import mp4
 import stream
+import upscale
 from schemas import EditRequest, GenerateRequest, Shot, StanzaRequest, UpscaleRequest
 
 logger = logging.getLogger("rawchunks.video.render")
 
 router = APIRouter()
+
+
+def _resolve_video_dims(
+    tier: str,
+    *,
+    aspect: str | None,
+    width: int | None,
+    height: int | None,
+    num_frames: int,
+) -> tuple[int, int]:
+    try:
+        return config.resolve_dimensions(
+            tier,
+            aspect=aspect,
+            width=width,
+            height=height,
+            num_frames=num_frames,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _materialize_shot_spec(
@@ -45,6 +66,7 @@ def _materialize_shot_spec(
     carry_from_prev: bool = False,
     allow_prev_carry: bool = False,
     exact_cut_frame_idx: int | None = None,
+    resolve_embed: bool = True,
 ) -> tuple[dict[str, Any], int, int, bool, int]:
     seed = shot.seed if shot.seed is not None else random.randint(1, 2_147_483_647)
     num_frames = snap_frames_to_grid(shot.num_frames)
@@ -69,7 +91,6 @@ def _materialize_shot_spec(
         if raw_audio is not None
         else None
     )
-    prompt_emb = eng.ensure_prompt_embed_b64(shot.prompt_embeds_b64, shot.prompt_embed_id, shot.prompt)
 
     spec: dict[str, Any] = {
         "shot_id": shot_id,
@@ -79,7 +100,6 @@ def _materialize_shot_spec(
         "num_steps": shot.num_steps,
         "hq_dev": shot.hq_dev,
         "lip_sync": shot.lip_sync,
-        "prompt_embeds_b64": prompt_emb,
         "start_img": str(start_img) if start_img else None,
         "start_strength": shot.start_strength,
         "end_img": str(end_img) if end_img else None,
@@ -92,6 +112,16 @@ def _materialize_shot_spec(
         "use_generated_keyframes": shot.use_generated_keyframes,
         "out_path": str(out_path),
     }
+    if resolve_embed:
+        raw_emb = eng.ensure_prompt_embed_raw(shot.prompt_embeds_b64, shot.prompt_embed_id, shot.prompt)
+        if isinstance(raw_emb, bytes):
+            spec["prompt_embeds_bytes"] = raw_emb
+        else:
+            spec["prompt_embeds_b64"] = raw_emb
+    else:
+        spec["prompt_embeds_b64"] = shot.prompt_embeds_b64
+        spec["prompt_embed_id"] = shot.prompt_embed_id
+        spec["prompt"] = shot.prompt
     if carry_mp4 is not None:
         spec["carry_mp4"] = str(carry_mp4)
     elif carry_video_b64 is not None or not allow_prev_carry:
@@ -103,8 +133,12 @@ def _materialize_shot_spec(
     return spec, seed, num_frames, bool(start_img), len(ref_guides)
 
 
-def _load_source_video(tmp: Path, video_url: str) -> tuple[Path, Any, float]:
-    src_raw = stream.materialize_input(tmp, "source.mp4", video_url, None)
+def _load_source_video(
+    tmp: Path,
+    video_url: str | None = None,
+    video_b64: str | None = None,
+) -> tuple[Path, Any, float]:
+    src_raw = stream.materialize_input(tmp, "source.mp4", video_url, video_b64)
     if not src_raw:
         raise HTTPException(status_code=400, detail="Missing source video")
     meta = mp4.get_videostream_metadata(str(src_raw))
@@ -122,7 +156,13 @@ def _execute_generate_local(
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     fps = stream.validate_fps(req.fps)
-    width, height = config.TIER_DIMENSIONS[req.tier]
+    width, height = _resolve_video_dims(
+        req.tier,
+        aspect=req.aspect,
+        width=req.width,
+        height=req.height,
+        num_frames=snap_frames_to_grid(req.num_frames),
+    )
     eng.engine.ensure_job_weights(needs_hq_dev=req.hq_dev, needs_conv_vae=(req.tier == "draft"))
 
     with tempfile.TemporaryDirectory(prefix="ltx-gen-") as td:
@@ -137,10 +177,16 @@ def _execute_generate_local(
             out_path=out_path,
             carry_video_b64=req.carry_video_b64,
         )
+        neg_override = req.neg_prompt_embeds_b64 or (
+            None if eng.engine.has_resident_neg_embeds() else eng.engine.ensure_neg_embeds_b64()
+        )
         job_spec = {
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "fps": fps,
-            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or eng.engine.neg_embeds_b64,
+            "neg_prompt_embeds_b64": neg_override,
             "shots": [shot_spec],
         }
         shot_ev: dict[str, Any] | None = None
@@ -178,12 +224,16 @@ async def generate(
     def _prepare_burst_payload(req_id: str) -> dict[str, Any]:
         payload = req.model_dump()
         payload["request_id"] = req_id
-        payload["prompt_embeds_b64"] = eng.ensure_prompt_embed_b64(
-            payload.get("prompt_embeds_b64"), payload.get("prompt_embed_id"), payload.get("prompt")
-        )
-        payload["prompt_embed_id"] = None
-        if not payload.get("neg_prompt_embeds_b64") and eng.engine.neg_embeds_b64:
-            payload["neg_prompt_embeds_b64"] = eng.engine.neg_embeds_b64
+        if not payload.get("prompt_embeds_b64"):
+            eid = payload.get("prompt_embed_id")
+            if not (eid and eng.embed_cache.has(eid)):
+                prompt_text = payload.get("prompt")
+                if not prompt_text or not str(prompt_text).strip():
+                    raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
+                embed_ids, _hits = eng.ensure_prompt_embeds_batch([str(prompt_text)])
+                eid = embed_ids[0]
+            payload["prompt_embed_id"] = eid
+            payload["prompt_embeds_b64"] = None
         return payload
 
     return await stream.run_dispatched_mp4(
@@ -191,7 +241,7 @@ async def generate(
         req=req,
         req_prefix="req",
         burst_path="/generate",
-        prefer_burst=False,
+        prefer_burst=True,
         read_timeout=540.0,
         authorization=authorization,
         x_internal_direct=x_internal_direct,
@@ -207,7 +257,14 @@ def _execute_stanza_local_stream(
 ) -> Iterator[bytes]:
     eng.engine._ensure_base_loaded()
     fps = stream.validate_fps(req.fps)
-    width, height = config.TIER_DIMENSIONS[req.tier]
+    max_frames = max(snap_frames_to_grid(sh.num_frames) for sh in req.shots)
+    width, height = _resolve_video_dims(
+        req.tier,
+        aspect=req.aspect,
+        width=req.width,
+        height=req.height,
+        num_frames=max_frames,
+    )
     eng.engine.ensure_job_weights(needs_hq_dev=any(sh.hq_dev for sh in req.shots), needs_conv_vae=(req.tier == "draft"))
 
     with tempfile.TemporaryDirectory(prefix="ltx-stanza-") as td:
@@ -218,6 +275,12 @@ def _execute_stanza_local_stream(
             p = stream.materialize_input(tmp, f"shared_{safe_name}.jpg", None, b64)
             if p is not None:
                 shared_refs[ref_id] = p
+
+        lazy_embed = eng.engine.mgpu is None
+        if lazy_embed and config.WORKER_ROLE != "all":
+            eng.prefetch_anchor_embeds(
+                [sh.prompt_embed_id for sh in req.shots if sh.prompt_embed_id and not sh.prompt_embeds_b64]
+            )
 
         shot_specs: list[dict[str, Any]] = []
         for idx, sh in enumerate(req.shots):
@@ -235,13 +298,20 @@ def _execute_stanza_local_stream(
                 carry_from_prev=sh.carry_from_prev,
                 allow_prev_carry=idx > 0,
                 exact_cut_frame_idx=sh.exact_cut_frame_idx,
+                resolve_embed=not lazy_embed,
             )
             shot_specs.append(spec)
 
+        neg_override = req.neg_prompt_embeds_b64 or (
+            None if eng.engine.has_resident_neg_embeds() else eng.engine.ensure_neg_embeds_b64()
+        )
         job_spec = {
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "fps": fps,
-            "neg_prompt_embeds_b64": req.neg_prompt_embeds_b64 or eng.engine.neg_embeds_b64,
+            "neg_prompt_embeds_b64": neg_override,
             "shared_refs": {k: str(v) for k, v in shared_refs.items()},
             "shots": shot_specs,
         }
@@ -311,21 +381,27 @@ async def generate_stanza(
                     payload["request_id"] = req_id
                     missing_idx: list[int] = []
                     for i, s in enumerate(payload["shots"]):
-                        cached_emb = eng.resolve_embed_b64(
-                            s.get("prompt_embeds_b64"), s.get("prompt_embed_id"), s.get("prompt")
-                        )
-                        if cached_emb:
-                            s["prompt_embeds_b64"] = cached_emb
-                        elif s.get("prompt"):
-                            missing_idx.append(i)
-                        s["prompt_embed_id"] = None
+                        if s.get("prompt_embeds_b64"):
+                            continue
+                        eid = s.get("prompt_embed_id")
+                        if eid and eng.embed_cache.has(eid):
+                            s["prompt_embed_id"] = eid
+                            s["prompt_embeds_b64"] = None
+                            continue
+                        prompt_text = s.get("prompt")
+                        if prompt_text:
+                            cand_eid = eng.embed_cache.key_for_prompt(prompt_text)
+                            if eng.embed_cache.has(cand_eid):
+                                s["prompt_embed_id"] = cand_eid
+                                s["prompt_embeds_b64"] = None
+                            else:
+                                missing_idx.append(i)
                     if missing_idx:
                         miss_prompts = [payload["shots"][i]["prompt"] for i in missing_idx]
                         embed_ids, _hits = eng.ensure_prompt_embeds_batch(miss_prompts)
                         for i, eid in zip(missing_idx, embed_ids, strict=True):
-                            payload["shots"][i]["prompt_embeds_b64"] = eng.embed_cache.get(eid)
-                    if not payload.get("neg_prompt_embeds_b64") and eng.engine.neg_embeds_b64:
-                        payload["neg_prompt_embeds_b64"] = eng.engine.neg_embeds_b64
+                            payload["shots"][i]["prompt_embed_id"] = eid
+                            payload["shots"][i]["prompt_embeds_b64"] = None
                     if cancel_ev.is_set() or client_gone_ev.is_set():
                         enqueue((json.dumps({"type": "cancelled"}) + "\n").encode("utf-8"))
                         return
@@ -381,7 +457,6 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
-    width, height = config.TIER_DIMENSIONS[req.tier]
     eng.engine.ensure_job_weights(
         needs_conv_vae=(req.tier == "draft"),
         lora_key=None if req.edit_kind == "retake" else req.edit_kind,
@@ -389,8 +464,15 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
 
     with tempfile.TemporaryDirectory(prefix="ltx-edit-") as td:
         tmp = Path(td)
-        src_raw, meta, fps = _load_source_video(tmp, req.video_url)
+        src_raw, meta, fps = _load_source_video(tmp, req.video_url, req.video_b64)
         num_frames = snap_frames_to_grid(max(49, min(361, int(meta.frames or 121))))
+        width, height = _resolve_video_dims(
+            req.tier,
+            aspect=req.aspect,
+            width=req.width,
+            height=req.height,
+            num_frames=num_frames,
+        )
         clip_sec = num_frames / fps
         out_path = tmp / "edited.mp4"
         prompt_emb = eng.ensure_prompt_embed_b64(req.prompt_embeds_b64, None, req.prompt)
@@ -398,6 +480,9 @@ def _execute_edit_local(req: EditRequest, request_id: str, cancel_event: threadi
         job_spec: dict[str, Any] = {
             "edit_kind": req.edit_kind,
             "tier": req.tier,
+            "aspect": req.aspect,
+            "width": width,
+            "height": height,
             "num_frames": num_frames,
             "fps": fps,
             "seed": seed,
@@ -471,7 +556,7 @@ async def edit_clip(
         req=req,
         req_prefix="edit",
         burst_path="/edit",
-        prefer_burst=False,
+        prefer_burst=True,
         read_timeout=600.0,
         authorization=authorization,
         x_internal_direct=x_internal_direct,
@@ -484,17 +569,25 @@ def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: t
     eng.engine._ensure_base_loaded()
     t0 = time.monotonic()
     seed = req.seed if req.seed is not None else random.randint(1, 2_147_483_647)
-    width, height = (3840, 2160) if req.target == "4k" else (1920, 1080)
 
     with tempfile.TemporaryDirectory(prefix="ltx-up-") as td:
         tmp = Path(td)
-        src_raw, meta, fps = _load_source_video(tmp, req.video_url)
+        src_raw, meta, fps = _load_source_video(tmp, req.video_url, req.video_b64)
+        width, height = upscale.resolve_target_dimensions(int(meta.width), int(meta.height), req.target)
         out_path = tmp / "upscaled.mp4"
         done_ev: dict[str, Any] = {}
 
         for ev in eng.engine.run_stream_job(
             kind="upscale",
-            job={"target": req.target, "fps": fps, "seed": seed, "src_path": str(src_raw), "out_path": str(out_path)},
+            job={
+                "target": req.target,
+                "width": width,
+                "height": height,
+                "fps": fps,
+                "seed": seed,
+                "src_path": str(src_raw),
+                "out_path": str(out_path),
+            },
             request_id=request_id,
             job_id=req.job_id,
             song_id=req.song_id,
@@ -506,8 +599,10 @@ def _execute_upscale_local(req: UpscaleRequest, request_id: str, cancel_event: t
         mp4 = out_path.read_bytes()
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         total_frames = int(done_ev.get("frames") or meta.frames or 0)
-        logger.info("upscale[sr] target=%s %dx%d frames=%d elapsed=%dms bytes=%d", req.target, width, height, total_frames, elapsed_ms, len(mp4))
-        return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=total_frames, width=width, height=height)
+        out_w = int(done_ev.get("width") or width)
+        out_h = int(done_ev.get("height") or height)
+        logger.info("upscale[sr] target=%s %dx%d frames=%d elapsed=%dms bytes=%d", req.target, out_w, out_h, total_frames, elapsed_ms, len(mp4))
+        return stream.mp4_response(mp4, render_ms=elapsed_ms, seed=seed, frames=total_frames, width=out_w, height=out_h)
 
 
 @router.post("/upscale", dependencies=[Depends(stream.require_auth)])

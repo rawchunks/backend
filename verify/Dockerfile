@@ -33,7 +33,7 @@ RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/wh
     && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu -r /app/requirements.txt
 
 COPY --from=exporter /app/models /app/models
-COPY app.py export.py /app/
+COPY app.py export.py gender.json /app/
 
 RUN python -c 'import hmac, pathlib, miniaudio, app, export; \
     models_dir = pathlib.Path("/app/models"); \
@@ -42,6 +42,7 @@ RUN python -c 'import hmac, pathlib, miniaudio, app, export; \
     expected = {"vad", "encoder", "spoof", "watermark", "nap"}; \
     assert set(manifest["models"]) == expected; \
     assert all(hmac.compare_digest(export.sha256_file(models_dir / v["file"]), v["sha256"]) and hmac.compare_digest(v["sha256"], export.PINNED_MODEL_SHA256[k]) for k, v in manifest["models"].items()); \
+    assert app.load_gender_centroids() is not None; \
     print("verify runtime self-check OK:", {k: v["sha256"][:12] for k, v in manifest["models"].items()}, "variant=", manifest.get("variant"), "commercial_clean=", manifest.get("commercial_clean"))'
 
 RUN useradd --uid 1000 --create-home appuser \

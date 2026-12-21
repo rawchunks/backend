@@ -288,7 +288,7 @@ describe('editing Service: real separation and snapshots', () => {
   });
   it('defaults all general separation modes to clean-room 6stem, routes specialist MSST modes cleanly, rejects all retired legacy models with 503 before DB/worker access, and blocks cross-song R2 URLs (L7)', async () => {
     const { resolveSeparatorChoice } = await import('../../editing/dispatch.js');
-    for (const mode of ['6stem', 'standard', 'pro-vocals', 'hybrid', undefined] as const) {
+    for (const mode of ['6stem', undefined] as const) {
       for (const stem of ['all', 'vocals', 'lead', 'instrumental', 'drums', 'bass', 'other', undefined]) {
         expect(resolveSeparatorChoice(mode, undefined, stem)).toEqual({
           workerModel: '6stem',
@@ -691,6 +691,88 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     expect(res.stemRefreshTasks).toBeUndefined();
     expect(m.separate).not.toHaveBeenCalled();
   });
+  it.each(['remix', 'complete'] as const)('commits full-song %s take on Master with action=merge and consumes sibling full-song takes', async (taskKind) => {
+    const remixUrl = `https://r2.test/versions/edits/${taskKind}-1.wav`;
+    m.listStemsBySong.mockResolvedValue([
+      { id: 'stm-master-song-1', name: 'Master', url: 'original.wav' },
+    ]);
+    m.listTakesBySong.mockResolvedValue([
+      { id: 'take-orig', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'text2music', is_active: true, url: 'original.wav', provenance: { target: 'master', outputDuration: 60 } },
+      { id: `${taskKind}-1`, song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 2, task: taskKind, model: 'acestep-v15-xl-sft', is_active: false, url: remixUrl, provenance: { target: 'master', outputDuration: 60 } },
+      { id: `${taskKind}-2`, song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 3, task: taskKind, model: 'acestep-v15-xl-sft', is_active: false, url: 'other.wav', provenance: { target: 'master', outputDuration: 60 } },
+    ]);
+    m.listCommitsBySong.mockResolvedValue([]);
+    const res: any = await api.switchActiveTake('song-1', 'stm-master-song-1', `${taskKind}-1`, '0xABCDEF0123', 'merge');
+    expect(res).toMatchObject({ success: true, activeTakeId: `${taskKind}-1`, versionState: 'merged' });
+    expect(m.activateTake).toHaveBeenCalledWith(
+      'song-1',
+      'stm-master-song-1',
+      `${taskKind}-1`,
+      expect.objectContaining({
+        master: true,
+        consume: [`${taskKind}-2`],
+        url: remixUrl,
+        provenance: expect.objectContaining({ mergedInto: 'stm-master-song-1' }),
+      }),
+    );
+  });
+  it('consumes unchosen same-interval Master alternative takes on merge while preserving takes at other intervals', async () => {
+    m.getSongById.mockResolvedValue({ ...parent, duration: 120 });
+    m.listStemsBySong.mockResolvedValue([{ id: 'stm-master-song-1', name: 'Master Track', url: 'original.wav' }]);
+    const tk1 = { id: 'tk-1', song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 2, task: 'edit', model: 'acestep-v15-xl-base', is_active: false, url: 'tk1.wav', editing_start: 78, editing_end: 94, provenance: { target: 'master', region: { start: 78, end: 94 }, audioOffset: 78, outputDuration: 120 } };
+    const tk2 = { id: 'tk-2', song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 3, task: 'edit', model: 'acestep-v15-xl-base', is_active: false, url: 'tk2.wav', editing_start: 78, editing_end: 94, provenance: { target: 'master', region: { start: 78, end: 94 }, audioOffset: 78, outputDuration: 120 } };
+    const tkOther = { id: 'tk-other', song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 4, task: 'edit', model: 'acestep-v15-xl-base', is_active: false, url: 'other.wav', editing_start: 10, editing_end: 20, provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 120 } };
+    m.listTakesBySong.mockResolvedValue([tk1, tk2, tkOther]);
+    m.listCommitsBySong.mockResolvedValue([
+      { id: 'commit-snap-2', timeline_snapshot: { tracks: [] } },
+      { id: 'commit-sep-1', timeline_snapshot: { stemsCount: 6 } },
+      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    ]);
+    const sliceUrl = 'https://r2.test/versions/sources/song-1/slice-78-94.wav';
+    m.readAudio.mockImplementation(async (url: string) => ({
+      buffer: url === sliceUrl ? fixtureWave(16) : fixtureWave(120),
+      contentType: 'audio/wav',
+    }));
+
+    // (a) Merging TK#1 alone (even when client passes non-master commit-sep-1) discards TK#2 at [78, 94] and preserves tk-other at [10, 20]
+    const res = await api.switchActiveTake('song-1', null, 'tk-1', '0xABCDEF0123', 'merge', {
+      takeIds: ['tk-1'],
+      placements: [{ takeId: 'tk-1', shift: 0 }],
+      region: { start: 78, end: 94 },
+      audioOffset: 0,
+      original: false,
+      commitId: 'commit-sep-1',
+      srcAudioUrl: sliceUrl,
+    });
+    expect(res).toMatchObject({ success: true, versionState: 'merged' });
+    expect(m.activateTake).toHaveBeenCalledWith(
+      'song-1',
+      'stm-master-song-1',
+      expect.stringMatching(/^take-merge-/),
+      expect.objectContaining({
+        consume: ['tk-1', 'tk-2'],
+        remaining: [],
+        master: true,
+      }),
+    );
+
+    // Real concurrent master change (commit-master-2 arrived after commit-master-1) MUST still reject 409
+    m.listCommitsBySong.mockResolvedValue([
+      { id: 'commit-master-2', timeline_snapshot: { action: 'merge', activeTakeId: 'take-merge-x' } },
+      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    ]);
+    await expect(
+      api.switchActiveTake('song-1', null, 'tk-1', '0xABCDEF0123', 'merge', {
+        takeIds: ['tk-1'],
+        placements: [{ takeId: 'tk-1', shift: 0 }],
+        region: { start: 78, end: 94 },
+        audioOffset: 0,
+        original: false,
+        commitId: 'commit-master-1',
+        srcAudioUrl: sliceUrl,
+      }),
+    ).rejects.toThrow('The master changed. Reload its current version before merging.');
+  });
   it('returns existing history without initializing a master track', async () => {
     m.listStemsBySong.mockResolvedValue([{ id: 's' }]); m.listTakesBySong.mockResolvedValue([{ id: 't' }]); m.listCommitsBySong.mockResolvedValue([{ id: 'c' }]);
     expect(await api.getTimelineHistory('song-1')).toEqual({ stems: [{ id: 's' }], takes: [{ id: 't' }], commits: [{ id: 'c' }] });
@@ -1077,7 +1159,7 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     expect(m.separate).not.toHaveBeenCalled();
   });
 
-  it('forces full-track complete semantics (region null, 0.05s float clamp, no composeEdit splice on finalize)', async () => {
+  it('scopes complete (ACCOMPANY) to [editStart, editEnd] when provided (bit-exact outside splice) and keeps full-track semantics when omitted', async () => {
     contexts.delete('task-1');
     await api.dispatchEditTask({
       ...base,
@@ -1093,9 +1175,9 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     expect(dispatched.repainting_start).toBeUndefined();
     expect(dispatched.repainting_end).toBeUndefined();
     const ctx = contexts.get('task-1');
-    expect(ctx.provenance.region).toBeNull();
-    expect(ctx.params.editStart).toBeUndefined();
-    expect(ctx.params.editEnd).toBeUndefined();
+    expect(ctx.provenance.region).toEqual({ start: 10, end: 20 });
+    expect(ctx.params.editStart).toBe(10);
+    expect(ctx.params.editEnd).toBe(20);
 
     // Still rejects genuinely shorter audioDuration beyond 0.05s tolerance
     await expect(
@@ -1107,12 +1189,13 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
       }),
     ).rejects.toThrow('Completion duration cannot shorten the source duration');
 
-    // Finalize always takes full-track matchLoudness + stageToR2 path, preserving all 60s of generated output
+    // Finalize runs regional matchLoudness + composeEdit splice strictly on [10, 20]:
+    // outside [10, 20] stays bit-exact baseWave (+4000), inside [10, 20] carries generated polarity (-4000).
     const baseWave = fixtureWave(60);
     const genWave = fixtureWave(60);
     for (let i = 0; i < 60 * 8; i++) {
       baseWave.writeInt16LE(4000, 44 + i * 2);
-      genWave.writeInt16LE(12000, 44 + i * 2);
+      genWave.writeInt16LE(-12000, 44 + i * 2);
     }
     m.readAudio.mockImplementation(async (url: string) => ({
       buffer: url === 'generated-complete.wav' ? genWave : baseWave,
@@ -1121,17 +1204,39 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     m.queryResult.mockResolvedValueOnce({
       results: { 'task-1': { status: 'ready', audio_urls: ['generated-complete.wav'] } },
     });
-    // Even if a stale context somehow carried a region, finalize must skip composeEdit for complete
-    ctx.provenance.region = { start: 10, end: 20 };
     const finalized = await api.finalizeEditResult({ ...base, task: 'complete', taskId: 'task-1' });
     expect(finalized.status).toBe('ready');
     const stagedCall = m.persistAudioToR2.mock.calls.find((c) => typeof c[1] === 'string' && c[1].startsWith('edits/'))!;
     const stagedBuf: Buffer = stagedCall[2];
     expect(Buffer.isBuffer(stagedBuf)).toBe(true);
-    // Frame 0 (outside 10..20) would have been replaced by baseWave (4000) if composeEdit had run;
-    // full-track matchLoudness matches RMS (~4000) across the full 60s generated signal without splicing.
     expect(stagedBuf.readUInt32LE(40) / 16).toBe(60);
-    expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ editing_start: null, editing_end: null }));
+    // Frame 0 (t = 0s, outside [10, 20]): bit-exact untouched baseWave (+4000)
+    expect(stagedBuf.readInt16LE(44)).toBe(4000);
+    // Frame at t = 15s (center of [10, 20]): spliced & loudness-matched generated signal (~ -4000)
+    const midSampleOffset = 44 + Math.floor(15 * 8) * 2;
+    expect(stagedBuf.readInt16LE(midSampleOffset)).toBeLessThan(-3000);
+    // Frame at t = 40s (outside [10, 20]): bit-exact untouched baseWave (+4000)
+    const tailSampleOffset = 44 + Math.floor(40 * 8) * 2;
+    expect(stagedBuf.readInt16LE(tailSampleOffset)).toBe(4000);
+    expect(m.createTake).toHaveBeenCalledWith(
+      expect.objectContaining({ editing_start: 10, editing_end: 20, is_active: false }),
+    );
+
+    // Without bounds, complete stays full-track with region: null
+    contexts.delete('task-full');
+    m.releaseTask.mockImplementationOnce(async (_payload, options) => ({
+      task_id: options.idempotencyKey,
+      status: 'pending',
+    }));
+    const fullRes = await api.dispatchEditTask({
+      ...base,
+      task: 'complete',
+      prompt: 'full band arrangement',
+      modelQuality: 'base',
+    });
+    expect(contexts.get(fullRes.taskId).provenance.region).toBeNull();
+    expect(contexts.get(fullRes.taskId).params.editStart).toBeUndefined();
+    expect(contexts.get(fullRes.taskId).params.editEnd).toBeUndefined();
   });
 
   it('composes verified server-side overlayTakeIds and mutedRanges without client upload and rejects unknown takeIds', async () => {

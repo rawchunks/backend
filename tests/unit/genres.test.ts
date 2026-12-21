@@ -110,6 +110,8 @@ describe('Genre Library (backend/agents/vibe/genres.ts)', () => {
 
   it('performs strict lookup in getGenre and renders compact index, genre cards, and fusion affinities', () => {
     expect(getGenre('synthpop')?.id).toBe('synthpop');
+    expect(getGenre('synthpop')?.cadence.pocket).toContain('warm sustained');
+    expect(getGenre('synthpop')?.cadence.pocket.toLowerCase()).not.toContain('glowing');
     expect(getGenre('  DNB  ')?.id).toBe('dnb');
     expect(getGenre('unknown-genre')).toBeUndefined();
     expect(getGenre('')).toBeUndefined();
@@ -302,6 +304,7 @@ describe('Authoritative Parameters & Zero-Fallback Normalizers (backend/agents/v
   it('exposes authoritative 30-300 BPM, 5-300s duration, and all 51 ISO language codes', () => {
     expect(PARAMETERS_LIBRARY.bpm.min).toBe(30);
     expect(PARAMETERS_LIBRARY.bpm.max).toBe(300);
+    expect(PARAMETERS_LIBRARY.keyScale.format).toBe('<Root> <major|minor>');
     expect(PARAMETERS_LIBRARY.audioDuration.min).toBe(5);
     expect(PARAMETERS_LIBRARY.audioDuration.max).toBe(300);
     expect(SUPPORTED_LANGUAGES).toHaveLength(51);

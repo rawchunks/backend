@@ -74,7 +74,16 @@ import {
 import { signOAuthState, verifyOAuthState } from '../../oauth/session.js';
 import { assertPublicUrl } from '../../storage/http.js';
 import { verifyComposeToken } from '../../broker/compose.js';
-import { PRICING, priceEdit, priceGeneration, priceIsolate } from '../../broker/pricing.js';
+import {
+  PRICING,
+  priceComposer,
+  priceEdit,
+  priceExtract,
+  priceGeneration,
+  priceIsolate,
+  priceVoiceCapture,
+  priceVoiceSwap,
+} from '../../broker/pricing.js';
 import {
   ensurePaymentPrepared,
   installPaymentLifecycle,
@@ -653,10 +662,19 @@ describe('Phase 0 P0/P1 Security (S1-S8), Billing Parity & Zero-LGPL Gate 1', ()
     expect(priceEdit({ qualityTier: 'master', batchSize: 1 }).amountWei).toBe('40000');
     expect(priceEdit({ qualityTier: 'master', batchSize: 2 }).amountWei).toBe('80000');
     expect(priceEdit({ qualityTier: 'master', batchSize: 99 }).amountWei).toBe('80000');
-    expect(priceIsolate({ separatorMode: 'pro-vocals' }).amountWei).toBe('20000');
-    expect(priceIsolate({ separatorMode: 'hybrid' }).amountWei).toBe('20000');
-    expect(priceIsolate({ separatorMode: '6-stem' }).amountWei).toBe('30000');
+    expect(priceIsolate({ separatorMode: 'dereverb' }).amountWei).toBe('20000');
+    expect(priceIsolate({ separatorMode: 'debleed' }).amountWei).toBe('20000');
+    expect(priceIsolate({ separatorMode: '6stem' }).amountWei).toBe('30000');
     expect(priceIsolate({ stemType: 'drum_kit' }).amountWei).toBe('30000');
+    expect(priceExtract({ separable: true, separatorModel: '6stem', qualityTier: 'master', batchSize: 2 }).amountWei).toBe('30000');
+    expect(priceExtract({ separable: true, separatorModel: 'dereverb', qualityTier: 'master', batchSize: 2 }).amountWei).toBe('20000');
+    expect(priceExtract({ separable: false, qualityTier: 'fast', batchSize: 1 }).amountWei).toBe('30000');
+    expect(priceExtract({ separable: false, qualityTier: 'master', batchSize: 2 }).amountWei).toBe('80000');
+    expect(priceVoiceSwap().amountWei).toBe('30000');
+    expect(priceVoiceCapture({ mode: 'instant', isAlreadyVocalStem: true })).toBeNull();
+    expect(priceVoiceCapture({ mode: 'instant', isAlreadyVocalStem: false })?.amountWei).toBe('20000');
+    expect(priceVoiceCapture({ mode: 'trained' })?.amountWei).toBe('50000');
+    expect(priceComposer().amountWei).toBe('50000');
     expect(PRICING.assistant).toMatchObject({ amountWei: '10000', action: 'editor-assistant' });
     expect(PRICING.companion).toMatchObject({ amountWei: '20000', action: 'editor-companion' });
     for (const removedKey of [

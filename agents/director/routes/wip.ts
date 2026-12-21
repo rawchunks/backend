@@ -275,7 +275,10 @@ export function registerWipRoutes(fastify: FastifyInstance): void {
    * GET /video/media/*
    * Immediate L1/L2 in-flight media serving for freshly staged WIP objects.
    */
-  fastify.get('/media/*', async (request, reply) => {
+  fastify.get(
+    '/media/*',
+    { config: { rateLimit: { max: 1200, timeWindow: '1 minute' } } },
+    async (request, reply) => {
     let rawKey = (request.params as Record<string, string>)['*'] || '';
     while (rawKey.startsWith('/')) rawKey = rawKey.slice(1);
     let key: string;

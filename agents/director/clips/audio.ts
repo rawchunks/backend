@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { decodeWave, readWave, sliceWave } from '../../../editing/audio.js';
 import { decodePcm, encodeWaveFromPcm, resampleChannel } from '../../../editing/codec.js';
-import { readAudio } from '../../../storage/r2.js';
+import { readAudio, readAudioWaveSlice } from '../../../storage/r2.js';
 import { CancelledError, isAbortError, withAbort } from '../jobs.js';
 import { sha16 } from '../media.js';
 import type { Shot } from '../types.js';
@@ -60,7 +60,7 @@ export async function readOrWarmAudioWav(url: string, signal?: AbortSignal): Pro
     pending = (async () => {
       try {
         const { buffer } = await readAudio(url);
-        const decoded = await decodeWave(buffer);
+        const decoded = await decodeWave(buffer, { format: 1, bits: 16 });
         if (!process.env.VITEST && decoded.length > 44) {
           await mkdir(WAV_CACHE_DIR, { recursive: true }).catch(() => {});
           const filePath = join(WAV_CACHE_DIR, `${sha16(url)}.wav`);
@@ -78,6 +78,62 @@ export async function readOrWarmAudioWav(url: string, signal?: AbortSignal): Pro
     inflightWavDecodes.set(url, pending);
   }
   return await withAbort(pending, signal);
+}
+
+function isWaveUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.wav');
+  } catch {
+    return url.toLowerCase().endsWith('.wav');
+  }
+}
+
+export function isAudioWavWarm(url: string): boolean {
+  if (!url || process.env.VITEST) return false;
+  const cached = wavCacheEntries.get(url);
+  return Boolean(cached && cached.expiresAt > Date.now());
+}
+
+/**
+ * Fast cold-path audio slicer for single-shot renders/edits:
+ * - Uses 0ms tmpfs cache when full WAV is already warm on this pod.
+ * - Uses ~80ms HTTP Range slicing (`readAudioWaveSlice`) for cold `.wav` masters while warming the
+ *   full WAV asynchronously in the background for post-LTX Gate A/B checks.
+ * - Falls back to `readOrWarmAudioWav` for compressed stems (`.flac`/`.mp3`/etc.).
+ */
+export async function sliceColdAudioUrlB64(opts: {
+  shot: Shot;
+  url: string;
+  isVocal: boolean;
+  startSec: number;
+  endSec: number;
+  warmFullInBg?: boolean;
+  signal?: AbortSignal;
+}): Promise<{ audioB64?: string; fullWav: Buffer | null; fullWavPromise?: Promise<Buffer | null> }> {
+  const { shot, url, isVocal, startSec, endSec, warmFullInBg = true, signal } = opts;
+  if (!url) return { fullWav: null };
+  if (signal?.aborted) throw new CancelledError('Render cancelled');
+
+  if (!isAudioWavWarm(url) && isWaveUrl(url)) {
+    const ranged = await withAbort(readAudioWaveSlice(url, { start: startSec, end: endSec }), signal).catch(() => null);
+    if (ranged && ranged.buffer.length > 44) {
+      const normalized = await decodeWave(ranged.buffer, { format: 1, bits: 16 }).catch(() => ranged.buffer);
+      const prepped = isVocal && shot.lipSync ? await prepareVocalAudioForA2V(normalized, signal) : normalized;
+      const fullWavPromise = warmFullInBg ? readOrWarmAudioWav(url, signal).catch(() => null) : undefined;
+      return {
+        audioB64: prepped.toString('base64'),
+        fullWav: null,
+        fullWavPromise,
+      };
+    }
+  }
+
+  const fullWav = await readOrWarmAudioWav(url, signal);
+  if (!fullWav) return { fullWav: null };
+  const rawSlice = sliceAudioWindow(fullWav, startSec, endSec);
+  if (!rawSlice) return { fullWav };
+  const prepped = isVocal && shot.lipSync ? await prepareVocalAudioForA2V(rawSlice, signal) : rawSlice;
+  return { audioB64: prepped.toString('base64'), fullWav };
 }
 
 export function sliceAudioWindow(wav: Buffer, startSec: number, endSec: number): Buffer | null {

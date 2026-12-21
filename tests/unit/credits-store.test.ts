@@ -76,20 +76,6 @@ describe('Welcome Promo Credits Store (Studio-only)', () => {
     await expect(store.reserve(owner, 'promo', 'stream-attempt', 30000n, 'stream:song-a', other)).rejects.toMatchObject({ statusCode: 402 });
   });
 
-  it('records completed card top-up operations idempotently without minting Postgres credits', async () => {
-    await db.query("INSERT INTO credit_accounts(environment,owner) VALUES('sandbox',$1) ON CONFLICT DO NOTHING", [owner]);
-    await db.query("INSERT INTO credit_operations(environment,id,owner,kind,amount) VALUES('sandbox','buy-1',$1,'purchase','10000000')", [owner]);
-    await Promise.all([
-      store.completeOperation(owner, 'buy-1', 'capture-1', { txHash: '0xabc' }),
-      store.completeOperation(owner, 'buy-1', 'capture-1', { txHash: '0xabc' }),
-    ]);
-    const op = (await db.query("SELECT * FROM credit_operations WHERE id='buy-1'")).rows[0] as any;
-    expect(op.status).toBe('completed');
-    expect(op.capture_id).toBe('capture-1');
-    expect((await store.balance(owner)).availableAtomics).toBe('0');
-    await expect(store.completeOperation(other, 'buy-1', 'capture-1')).rejects.toMatchObject({ statusCode: 404 });
-  });
-
   it('isolates sandbox promo balances from live', async () => {
     await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
     expect((await new CreditStore(store.pool, 'live').balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('0');

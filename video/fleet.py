@@ -140,6 +140,8 @@ class FleetDispatcher:
         self._klein_probe_lock = threading.Lock()
         self._burst_ips_cache: tuple[list[str], float] = ([], 0.0)
         self._burst_ips_lock = threading.Lock()
+        self._klein_ips_cache: tuple[list[str], float] = ([], 0.0)
+        self._klein_ips_lock = threading.Lock()
         self._pod_missing_since: dict[str, float] = {}
         self._anchor_busy = 0
         self._waiting = 0
@@ -163,6 +165,26 @@ class FleetDispatcher:
             self._burst_ips_cache = (ips, time.monotonic())
         return list(ips)
 
+    def discover_klein_host_ips(self, *, max_age: float = 1.0) -> list[str]:
+        host = config.KLEIN_BURST_HEADLESS_HOST or config.BURST_HEADLESS_HOST
+        if not host:
+            return []
+        if host == config.BURST_HEADLESS_HOST:
+            return self.discover_burst_ips(max_age=max_age)
+        now = time.monotonic()
+        with self._klein_ips_lock:
+            cached_ips, ts = self._klein_ips_cache
+            if max_age > 0 and (now - ts) < max_age:
+                return list(cached_ips)
+        try:
+            infos = socket.getaddrinfo(host, config.BURST_PORT, socket.AF_INET, socket.SOCK_STREAM)
+            ips = sorted({info[4][0] for info in infos})
+        except Exception:
+            ips = []
+        with self._klein_ips_lock:
+            self._klein_ips_cache = (ips, time.monotonic())
+        return list(ips)
+
     def invalidate_klein_probe(self, ip: str) -> None:
         with self._klein_probe_lock:
             self._klein_probe_cache.pop(ip, None)
@@ -182,7 +204,8 @@ class FleetDispatcher:
             with httpx.Client(timeout=httpx.Timeout(connect=1.0, read=1.5, write=1.0, pool=1.0)) as cli:
                 resp = cli.get(f"http://{ip}:{config.BURST_PORT}/health")
                 if resp.status_code == 200:
-                    ready_flag = bool(resp.json().get("klein_ready"))
+                    body = resp.json()
+                    ready_flag = bool(body.get("klein_ready")) and not bool(body.get("draining"))
         except Exception:
             ready_flag = False
         with self._klein_probe_lock:
@@ -190,7 +213,7 @@ class FleetDispatcher:
         return ready_flag
 
     def discover_klein_burst_ips(self, *, force: bool = False) -> list[str]:
-        ips = self.discover_burst_ips()
+        ips = self.discover_klein_host_ips()
         if not ips:
             with self._klein_probe_lock:
                 self._klein_probe_cache.clear()
@@ -222,7 +245,7 @@ class FleetDispatcher:
         return ready_ips
 
     def cached_klein_burst_ready(self) -> int:
-        live = set(self.discover_burst_ips())
+        live = set(self.discover_klein_host_ips())
         with self._klein_probe_lock:
             return sum(1 for ip, (flag, _ts) in self._klein_probe_cache.items() if ip in live and flag)
 
@@ -489,7 +512,11 @@ def fanout_burst_cancel(
 ) -> None:
     if config.WORKER_ROLE != "all":
         return
-    ips = [target_ip] if target_ip else fleet_dispatcher.discover_burst_ips()
+    ips = (
+        [target_ip]
+        if target_ip
+        else sorted(set(fleet_dispatcher.discover_burst_ips()) | set(fleet_dispatcher.discover_klein_host_ips()))
+    )
     if not ips:
         return
     headers = forward_headers(authorization or (f"Bearer {config.API_KEY}" if config.API_KEY else None))

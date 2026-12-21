@@ -20,6 +20,7 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteract
     ca-certificates \
     curl \
     bzip2 \
+    ffmpeg \
     && arch="$(dpkg --print-architecture)" \
     && if [ "$arch" = "arm64" ]; then \
          CISCO_URL="http://ciscobinary.openh264.org/libopenh264-2.6.0-linux-arm64.8.so.bz2"; \

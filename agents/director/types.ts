@@ -25,15 +25,51 @@ export type Edit = 'restyle' | 'retake' | 'day_to_night' | 'clean_plate' | 'refi
 export type Continuity = 'continue' | 'cut';
 export type Track = 'vocals' | 'drums' | 'bass' | 'other' | 'guitar' | 'piano' | 'instrumental' | 'mix' | 'none';
 export type Mode = 'image' | 'refs' | 'text';
-export type Transition = 'cut' | 'flash' | 'whip' | 'punch' | 'dissolve' | 'fade';
+export type Transition =
+  | 'cut'
+  | 'flash'
+  | 'whip'
+  | 'punch'
+  | 'dissolve'
+  | 'fade'
+  | 'blur'
+  | 'iris'
+  | 'radial'
+  | 'zoom';
 export type Accent = 'none' | 'pulse' | 'ramp' | 'strobe';
 export type Status = 'draft' | 'queued' | 'rendering' | 'checking' | 'ready' | 'failed';
+
+export type Gender = 'male' | 'female' | 'ensemble';
+export type Role = 'lead' | 'backing' | 'chorus';
+
+export interface Vocalist {
+  id: string;
+  gender: 'male' | 'female';
+  confidence: number;
+  f0MedianHz?: number | null;
+  f0RangeHz?: [number, number] | null;
+  register?: string;
+  lineCount: number;
+  isPrimary: boolean;
+}
+
+export interface Cast {
+  mode: 'instrumental' | 'solo' | 'duet';
+  vocalists: Vocalist[];
+}
 
 export interface Lyric {
   text: string;
   startSec: number;
   endSec: number;
   words?: Array<{ text: string; start: number; end: number }>;
+  vocalistId?: string;
+  gender?: Gender;
+  role?: Role;
+  ensemble?: boolean;
+  f0MedianHz?: number;
+  polyphonyPct?: number;
+  lyricHint?: 'backing';
 }
 
 export interface Vocal {
@@ -87,6 +123,7 @@ export interface Score {
   tags: string[];
   vocalStemUrl?: string | null;
   stems?: Record<string, string>;
+  vocalCast?: Cast;
   synthetic?: boolean;
 }
 
@@ -153,8 +190,6 @@ export interface Take {
   motionPeakSec?: number;
   durationSec?: number;
   meanLuma?: number;
-  startThumbB64?: string;
-  midThumbB64?: string;
   qa?: Review | null;
   createdAt: number;
 }
@@ -163,6 +198,11 @@ export interface Grade {
   brightness: number;
   contrast: number;
   saturation: number;
+  shadows?: [number, number, number];
+  midtones?: [number, number, number];
+  highlights?: [number, number, number];
+  vignette?: boolean;
+  grain?: number;
 }
 
 export interface Cut {
@@ -249,6 +289,8 @@ export interface Section {
   energy: number;
   location?: string;
   notes: string;
+  entryVisual?: string;
+  exitBridge?: string;
   shots: Shot[];
 }
 
@@ -284,8 +326,15 @@ export interface Concept {
   id: string;
   title: string;
   tagline: string;
+  style?: string;
   bible: Omit<Bible, 'assets'>;
-  sectionArcs: Array<{ sectionId: string; arc: string; location?: string }>;
+  sectionArcs: Array<{
+    sectionId: string;
+    arc: string;
+    location?: string;
+    entryVisual?: string;
+    exitBridge?: string;
+  }>;
   assets: Asset[];
   plannedRefs?: Spec[];
   useExistingAssetIds?: string[];
@@ -308,6 +357,8 @@ export interface Wip {
   rev: number;
   stage: Stage;
   quality: Quality;
+  style?: string;
+  styles?: string[];
   updatedAt: number;
   concepts?: Board | null;
   sketchPromptPending?: boolean;

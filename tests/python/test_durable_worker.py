@@ -2670,3 +2670,266 @@ def test_roformer_bf16_autocast_default_batch16(monkeypatch, tmp_path):
     )
     assert out == ("ok", fake_batch)
     assert autocast_calls == [("cuda", "bf16")]
+
+
+def test_release_task_defaults_vocal_language_unknown_and_accepts_instrumental():
+    from acestep.api.http.release_task_models import GenerateMusicRequest
+    from acestep.api.http.release_task_request_builder import build_generate_music_request
+
+    class DictParser:
+        def __init__(self, data):
+            self._data = data
+
+        def get(self, key, default=None):
+            return self._data.get(key, default)
+
+        def str(self, key, default=""):
+            val = self._data.get(key)
+            return default if val is None else str(val)
+
+        def bool(self, key, default=False):
+            val = self._data.get(key)
+            return default if val is None else bool(val)
+
+        def int(self, key, default=None):
+            val = self._data.get(key)
+            return default if val is None else int(val)
+
+        def float(self, key, default=None):
+            val = self._data.get(key)
+            return default if val is None else float(val)
+
+    req_auto = build_generate_music_request(
+        DictParser({"prompt": "Italian ballad with guitar solo", "instrumental": False}),
+        GenerateMusicRequest,
+        "instruction",
+        0.85,
+        2.0,
+        0.9,
+    )
+    assert req_auto.vocal_language == "unknown"
+    assert req_auto.instrumental is False
+
+    req_unset = build_generate_music_request(
+        DictParser({"prompt": "Ambient pad"}),
+        GenerateMusicRequest,
+        "instruction",
+        0.85,
+        2.0,
+        0.9,
+    )
+    assert req_unset.instrumental is None
+    assert req_unset.vocal_language == "unknown"
+
+
+def test_sample_mode_auto_language_and_explicit_instrumental_false():
+    from acestep.api.llm_generation_inputs import prepare_llm_generation_inputs
+
+    req = types.SimpleNamespace(
+        lm_top_k=None,
+        lm_top_p=None,
+        thinking=True,
+        sample_mode=True,
+        sample_query="Make it dark blues ballad with guitar solo",
+        use_format=False,
+        use_cot_caption=False,
+        use_cot_language=False,
+        full_analysis_only=False,
+        task_type="text2music",
+        prompt="Blues. Make it dark blues ballad with guitar solo",
+        lyrics="",
+        instrumental=False,
+        bpm=None,
+        key_scale="",
+        time_signature="",
+        audio_duration=None,
+        vocal_language="unknown",
+        lm_temperature=0.85,
+    )
+    sample = Mock(
+        return_value=types.SimpleNamespace(
+            success=True,
+            caption="Dark blues ballad",
+            lyrics="[Verse 1]\nRain on the highway",
+            bpm=92,
+            keyscale="E minor",
+            timesignature="4",
+            duration=180,
+            language="en",
+        )
+    )
+    # Simulate upstream parse_description_hints wrongly detecting "it" -> Italian and " solo" -> instrumental=True
+    prepared = prepare_llm_generation_inputs(
+        app_state=types.SimpleNamespace(),
+        llm_handler=None,
+        req=req,
+        selected_handler_device="cuda",
+        parse_description_hints=lambda _: ("it", True),
+        create_sample_fn=sample,
+        format_sample_fn=Mock(),
+        ensure_llm_ready_fn=Mock(),
+    )
+    assert sample.call_args.kwargs["vocal_language"] is None
+    assert sample.call_args.kwargs["instrumental"] is False
+    assert prepared.vocal_language == "en"
+    assert prepared.caption == req.prompt
+    assert prepared.lyrics == "[Verse 1]\nRain on the highway"
+
+
+def test_inference_cot_language_reads_language_key_and_payload_surfaces_cot_caption(monkeypatch):
+    from acestep.api.job_result_payload import build_generation_success_response
+
+    fake_loguru = types.ModuleType("loguru")
+    fake_loguru.logger = types.SimpleNamespace(debug=lambda *a, **k: None, info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    monkeypatch.setitem(sys.modules, "loguru", fake_loguru)
+    for mod_name in ("torch", "numpy", "acestep.audio_utils", "acestep.llm_inference", "acestep.gpu_config"):
+        if mod_name not in sys.modules:
+            monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    sys.modules["torch"].Tensor = object
+    au = sys.modules["acestep.audio_utils"]
+    au.AudioSaver = object
+    au.apply_fade = lambda *a, **k: None
+    au.generate_uuid_from_params = lambda *a, **k: "uuid"
+    au.normalize_audio = lambda *a, **k: None
+    au.get_lora_weights_hash = lambda *a, **k: ""
+    sys.modules["acestep.llm_inference"].LLMHandler = object
+    sys.modules["acestep.gpu_config"].get_global_gpu_config = lambda: None
+    c = sys.modules["acestep.constants"]
+    c.DEFAULT_DIT_INSTRUCTION = "instruction"
+    c.TASK_INSTRUCTIONS = {}
+    c.BPM_MIN = 30
+    c.BPM_MAX = 300
+    c.DURATION_MAX = 600
+    c.TASK_TYPES = ["text2music"]
+    c.VALID_TIME_SIGNATURES = [2, 3, 4, 6]
+
+    from acestep.inference import _update_metadata_from_lm
+    from acestep.api.job_generation_setup import build_generation_setup
+
+    bpm, key, ts, dur, lang, cap, lyr = _update_metadata_from_lm(
+        metadata={"bpm": 108, "keyscale": "G major", "timesignature": "4", "duration": 90, "language": "es", "caption": "Warm Latin acoustic folk"},
+        bpm=None,
+        key_scale="",
+        time_signature="",
+        audio_duration=None,
+        vocal_language="unknown",
+        caption="",
+        lyrics="[Verse 1]\nCanta la luna",
+    )
+    assert (bpm, key, ts, dur, lang, cap) == (108, "G major", "4", 90.0, "es", "Warm Latin acoustic folk")
+
+    setup_req = types.SimpleNamespace(
+        timesteps=None, dcw_enabled=None, task_type="text2music", instruction="instruction",
+        reference_audio_path=None, src_audio_path=None, vocal_language="unknown",
+        inference_steps=8, seed=-1, guidance_scale=1.0, use_adg=False,
+        dcw_mode="double", dcw_scaler=0.02, dcw_high_scaler=0.06, dcw_wavelet="haar",
+        cfg_interval_start=0.0, cfg_interval_end=1.0, shift=3.0, infer_method="ode",
+        repainting_start=0.0, repainting_end=None, audio_cover_strength=1.0, cover_noise_strength=0.0,
+        lm_temperature=0.85, lm_cfg_scale=2.0, lm_negative_prompt="NO USER INPUT",
+        batch_size=2, allow_lm_batch=True, use_random_seed=True, audio_format="wav",
+        constrained_decoding_debug=False,
+    )
+    setup = build_generation_setup(
+        req=setup_req,
+        caption="Warm Italian ballad",
+        lyrics="[Verse 1]\nSotto il cielo",
+        bpm=96,
+        key_scale="D minor",
+        time_signature="4",
+        audio_duration=120,
+        thinking=True,
+        sample_mode=True,
+        format_has_duration=False,
+        use_cot_caption=False,
+        use_cot_language=False,
+        lm_top_k=0,
+        lm_top_p=0.9,
+        parse_timesteps=lambda _: None,
+        is_instrumental=lambda _: False,
+        default_dit_instruction="instruction",
+        task_instructions={"text2music": "instruction"},
+        vocal_language="it",
+    )
+    assert setup.params.vocal_language == "it"
+    assert setup.params.use_cot_metas is False
+
+    # Explicit req.instrumental overrides is_instrumental(lyrics) in both directions
+    setup_req_vocal = types.SimpleNamespace(**{**vars(setup_req), "instrumental": False})
+    setup_vocal = build_generation_setup(
+        req=setup_req_vocal,
+        caption="Vocal rock ballad",
+        lyrics="",
+        bpm=96,
+        key_scale="D minor",
+        time_signature="4",
+        audio_duration=120,
+        thinking=True,
+        sample_mode=False,
+        format_has_duration=False,
+        use_cot_caption=False,
+        use_cot_language=False,
+        lm_top_k=0,
+        lm_top_p=0.9,
+        parse_timesteps=lambda _: None,
+        is_instrumental=lambda lyr: not bool(lyr.strip()),
+        default_dit_instruction="instruction",
+        task_instructions={"text2music": "instruction"},
+        vocal_language="en",
+    )
+    assert setup_vocal.params.instrumental is False
+
+    setup_req_inst = types.SimpleNamespace(**{**vars(setup_req), "instrumental": True})
+    setup_inst = build_generation_setup(
+        req=setup_req_inst,
+        caption="Ambient instrumental",
+        lyrics="[Verse 1]\nLeftover text",
+        bpm=96,
+        key_scale="D minor",
+        time_signature="4",
+        audio_duration=120,
+        thinking=True,
+        sample_mode=False,
+        format_has_duration=False,
+        use_cot_caption=False,
+        use_cot_language=False,
+        lm_top_k=0,
+        lm_top_p=0.9,
+        parse_timesteps=lambda _: None,
+        is_instrumental=lambda lyr: not bool(lyr.strip()),
+        default_dit_instruction="instruction",
+        task_instructions={"text2music": "instruction"},
+        vocal_language="unknown",
+    )
+    assert setup_inst.params.instrumental is True
+
+    payload = build_generation_success_response(
+        result=types.SimpleNamespace(audios=[{"path": "/tmp/a.wav", "params": {"seed": 42}}], extra_outputs={"lm_metadata": {"caption": "Warm Latin acoustic folk"}}, status_message="ok"),
+        params=types.SimpleNamespace(caption="", cot_caption="Warm Latin acoustic folk", lyrics="[Verse 1]\nCanta la luna", cot_lyrics="", cot_bpm=108, cot_duration=90, cot_keyscale="G major", cot_timesignature="4"),
+        bpm=108,
+        audio_duration=90,
+        key_scale="G major",
+        time_signature="4",
+        original_prompt="",
+        original_lyrics="[Verse 1]\nCanta la luna",
+        inference_steps=8,
+        path_to_audio_url=lambda p: p,
+        build_generation_info=lambda **_: "info",
+        lm_model_name="4B",
+        dit_model_name="xl-turbo",
+    )
+    assert payload["prompt"] == "Warm Latin acoustic folk"
+
+
+def test_llm_inference_runs_phase1_when_all_metas_pinned_but_cot_caption_or_language_requested():
+    # Verify AST + runtime gate in overlay/acestep/llm_inference.py without needing GPU deps
+    src = (OVERLAY / "acestep/llm_inference.py").read_text(encoding="utf-8")
+    assert "if (not has_all_metas and use_cot_metas) or use_cot_caption or use_cot_language:" in src
+    assert "metadata = {k: v for k, v in (user_metadata or {}).items() if v is not None}" in src
+
+    # Verify job_blocking_generation forwards prepared_inputs.vocal_language to build_generation_setup
+    blocking_src = (OVERLAY / "acestep/api/job_blocking_generation.py").read_text(encoding="utf-8")
+    assert "vocal_language=prepared_inputs.vocal_language" in blocking_src
+
+    # Verify api_server guards use_cot_metas override on not sample_mode
+    api_src = (OVERLAY / "acestep/api_server.py").read_text(encoding="utf-8")
+    assert 'if getattr(req, "use_cot_metas", None) is not None and not getattr(req, "sample_mode", False):' in api_src

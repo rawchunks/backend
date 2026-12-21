@@ -250,7 +250,7 @@ def create_app() -> FastAPI:
                 config: Any,
                 **kwargs: Any,
             ) -> Any:
-                if getattr(req, "use_cot_metas", None) is not None:
+                if getattr(req, "use_cot_metas", None) is not None and not getattr(req, "sample_mode", False):
                     params.use_cot_metas = bool(req.use_cot_metas)
                 elif (
                     not getattr(params, "thinking", False)

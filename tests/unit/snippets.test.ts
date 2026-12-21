@@ -1,8 +1,15 @@
+import { readFile, writeFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { analyzeHighlight } from '../../editing/analysis.js';
 import { renderSnippetCardPng } from '../../snippets/card.js';
-import { clampSnippetBounds, snippetSourceHash } from '../../snippets/extract.js';
+import {
+  buildAudiogramSpecs,
+  clampSnippetBounds,
+  renderAudiogramFrame,
+  renderSnippetVideo,
+  snippetSourceHash,
+} from '../../snippets/extract.js';
 import type { Card } from '../../snippets/service.js';
 
 const { resolvePublicCardMock } = vi.hoisted(() => ({
@@ -188,6 +195,88 @@ describe('smart snippet highlight extractor, security caps, and OG card renderer
     expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
     expect(png.readUInt32BE(16)).toBe(1200);
     expect(png.readUInt32BE(20)).toBe(630);
+  });
+
+  it('frames a 1280x720 audiogram PNG and builds valid Rust media still-to-mp4 + join specs', async () => {
+    const cardPng = await renderSnippetCardPng({
+      title: SAMPLE_CARD.title,
+      creator: SAMPLE_CARD.creatorLabel,
+      cover: null,
+      peaks: SAMPLE_CARD.snippet.peaks,
+      durationSec: SAMPLE_CARD.snippet.duration,
+      url: SAMPLE_CARD.songUrl,
+      tags: SAMPLE_CARD.tags,
+    });
+
+    const framePng = await renderAudiogramFrame(cardPng);
+    expect(framePng.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+    expect(framePng.readUInt32BE(16)).toBe(1280);
+    expect(framePng.readUInt32BE(20)).toBe(720);
+
+    const { still, join } = buildAudiogramSpecs(
+      {
+        framePath: '/tmp/frame.png',
+        videoPath: '/tmp/video.mp4',
+        audioPath: '/tmp/audio.mp3',
+        outputPath: '/tmp/snippet.mp4',
+      },
+      18,
+    );
+    expect(still).toEqual({
+      inputPath: '/tmp/frame.png',
+      outputPath: '/tmp/video.mp4',
+      width: 1280,
+      height: 720,
+      fps: 24,
+      frames: 432,
+      targetBitrateKbps: 900,
+      maxBitrateKbps: 1400,
+      gopFrames: 48,
+    });
+    expect(join).toEqual({
+      segments: [{ path: '/tmp/video.mp4' }],
+      outputPath: '/tmp/snippet.mp4',
+      width: 1280,
+      height: 720,
+      fps: 24,
+      targetBitrateKbps: 900,
+      maxBitrateKbps: 1400,
+      gopFrames: 48,
+      audioMp3Path: '/tmp/audio.mp3',
+    });
+
+    const calls: Array<{ bin: string; cmd: string; spec: Record<string, unknown> }> = [];
+    const mp4 = await renderSnippetVideo(
+      { cardPng, audioMp3: Buffer.from('ID3fake-mp3-audio'), durationSec: 18 },
+      {
+        mediaBin: '/usr/local/bin/media',
+        exec: async (bin, args) => {
+          const cmd = args[0];
+          const spec = JSON.parse(args[2]) as Record<string, unknown>;
+          calls.push({ bin, cmd, spec });
+          if (cmd === 'still-to-mp4') {
+            const frameBytes = await readFile(String(spec.inputPath));
+            expect(frameBytes.readUInt32BE(16)).toBe(1280);
+            expect(frameBytes.readUInt32BE(20)).toBe(720);
+            await writeFile(String(spec.outputPath), Buffer.from('ftyp-still-mp4'));
+          } else if (cmd === 'join') {
+            const audioBytes = await readFile(String(spec.audioMp3Path));
+            expect(audioBytes.toString('utf8')).toBe('ID3fake-mp3-audio');
+            await writeFile(String(spec.outputPath), Buffer.from('ftyp-muxed-snippet-mp4'));
+          }
+        },
+      },
+    );
+    expect(calls.map((c) => c.cmd)).toEqual(['still-to-mp4', 'join']);
+    expect(calls[0].bin).toBe('/usr/local/bin/media');
+    expect(calls[0].spec.frames).toBe(432);
+    expect(mp4?.toString('utf8')).toBe('ftyp-muxed-snippet-mp4');
+
+    const skipped = await renderSnippetVideo(
+      { cardPng, audioMp3: Buffer.from('mp3'), durationSec: 18 },
+      { mediaBin: null },
+    );
+    expect(skipped).toBeNull();
   });
 });
 

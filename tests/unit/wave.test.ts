@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -322,7 +322,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     mocks.valkeyDel.mockResolvedValue(1);
     mocks.valkeyPublish.mockResolvedValue(1);
     mocks.withJobLock.mockImplementation(async (_key: string, fn: (lease: { save: (id: string, ctx: unknown, opts?: unknown) => Promise<void> } & (() => Promise<void>)) => Promise<unknown>) => {
-      const lease = Object.assign(async () => {}, {
+      const lease = Object.assign(async () => { }, {
         save: async (id: string, ctx: unknown, opts?: unknown) => {
           await mocks.setTaskContext(id, ctx, opts);
         },
@@ -754,7 +754,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
                 });
               });
             },
-            sendRealtimeInput: () => {},
+            sendRealtimeInput: () => { },
             sendToolResponse,
             close,
           };
@@ -872,8 +872,9 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
       { id: 'sft', label: 'MASTER', credits: 10, description: expect.any(String) },
     ]);
     const sepIds = opts.editing.separatorModes.map((m) => m.id);
-    for (const expectedMode of ['pro-vocals', 'hybrid', 'standard', '6stem', 'drum_kit', 'dereverb', 'debleed']) {
-      expect(sepIds).toContain(expectedMode);
+    expect(sepIds).toEqual(['6stem', 'drum_kit', 'dereverb', 'debleed']);
+    for (const retiredMode of ['pro-vocals', 'hybrid', 'standard']) {
+      expect(sepIds).not.toContain(retiredMode);
     }
   });
 
@@ -977,13 +978,6 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     expect(dispatchSrc).not.toContain('dispatchLatentAnalysis');
     expect(dispatchSrc).toContain('assertSongAudioAllowed');
 
-    // Fix #13: PayPal webhook method & routes removed
-    const paypalSrc = read('credits/paypal.ts');
-    const swapSrc = read('credits/swap.ts');
-    expect(paypalSrc).not.toContain('PAYPAL_WEBHOOK_ID');
-    expect(paypalSrc).not.toContain('async webhook(');
-    expect(swapSrc).not.toContain('/paypal/webhook');
-
     // Fix #14: zero dead non-.env fallback names in production modules & manifests
     const prodSources = [
       'broker/chains.ts',
@@ -991,7 +985,6 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
       'broker/compose.ts',
       'broker/rooms.ts',
       'credits/billing.ts',
-      'credits/paypal.ts',
       'credits/store.ts',
       'databases/chain.ts',
       'databases/social.ts',
@@ -1035,6 +1028,8 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     expect(k8sBackend).toContain('key: CREDITS_IDENTITY_RPC_URL');
     expect(k8sBackend).toContain('key: STRIPE_SECRET_KEY');
     expect(k8sBackend).not.toContain('PAYPAL_');
+    expect(k8sBackend).not.toContain('COINFLOW_SANDBOX_API_KEY');
+    expect(k8sBackend).not.toContain('BASISTHEORY_TEST_API_KEY');
     expect(k8sBackend).not.toContain('optional: true');
 
     // #339: video/config.py & k8s/video.yaml use ACESTEP_API_KEY and leave flux-3-image-klein untouched

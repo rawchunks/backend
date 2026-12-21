@@ -580,18 +580,22 @@ export async function getCreatorEarnings(
             `,
             mode === 'mainnet'
               ? songSql`
-                  SELECT source, COUNT(DISTINCT creator)::int AS cnt
-                  FROM songs
-                  WHERE source = ANY(${allSongIds})
-                    AND (mainnet IS NULL OR mainnet = ANY(${activeNetworks}))
-                  GROUP BY source
+                  SELECT r.source, COUNT(DISTINCT LOWER(r.creator))::int AS cnt
+                  FROM songs r
+                  JOIN songs p ON p.id = r.source
+                  WHERE r.source = ANY(${allSongIds})
+                    AND LOWER(r.creator) <> LOWER(p.creator)
+                    AND (r.mainnet IS NULL OR r.mainnet = ANY(${activeNetworks}))
+                  GROUP BY r.source
                 `
               : songSql`
-                  SELECT source, COUNT(DISTINCT creator)::int AS cnt
-                  FROM songs
-                  WHERE source = ANY(${allSongIds})
-                    AND (testnet IS NULL OR testnet = ANY(${activeNetworks}))
-                  GROUP BY source
+                  SELECT r.source, COUNT(DISTINCT LOWER(r.creator))::int AS cnt
+                  FROM songs r
+                  JOIN songs p ON p.id = r.source
+                  WHERE r.source = ANY(${allSongIds})
+                    AND LOWER(r.creator) <> LOWER(p.creator)
+                    AND (r.testnet IS NULL OR r.testnet = ANY(${activeNetworks}))
+                  GROUP BY r.source
                 `,
           ])
         : [[], []];

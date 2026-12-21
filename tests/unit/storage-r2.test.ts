@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { response } from '../support/voice-storage-broker.js';
@@ -481,5 +482,134 @@ describe('Phase 1 & 2 media streaming, CORS direct stream, Range 8MB, and peak p
       vi.doUnmock('../../databases/albums.js');
       vi.doUnmock('../../storage/r2.js');
     }
+  });
+
+  it('computes R2-compatible MD5 ETag, honors RFC 9110 If-Range, and returns 503 Retry-After instead of 302 when peer upload never settles', async () => {
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://mock.valkey:6379');
+
+    const makePipe = () => {
+      const pipe: any = { set: () => pipe, del: () => pipe, exec: async () => [] };
+      return pipe;
+    };
+
+    const wipsMget = vi.fn(async () => [null, '1']);
+    const wipsExists = vi.fn(async () => 1);
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        pipeline: makePipe,
+        mget: wipsMget,
+        del: vi.fn(async () => 1),
+        exists: wipsExists,
+      },
+      valkeyCache: {
+        pipeline: makePipe,
+        set: vi.fn(async () => 'OK'),
+        del: vi.fn(async () => 1),
+        getBuffer: vi.fn(async () => null),
+        get: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+      },
+    }));
+    vi.doMock('../../editing/codec.js', async (orig) => ({
+      ...(await orig<any>()),
+      extractAudioPeaks: vi.fn(async () => ({ mins: [-0.2], maxs: [0.2], duration: 1 })),
+    }));
+
+    vi.resetModules();
+    const bucket = await import('../../storage/bucket.js');
+    const r2 = await import('../../storage/r2.js');
+
+    let finishPut!: (res: Response) => void;
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => { finishPut = resolve; }));
+
+    const wav = createMinimalWav(8192);
+    const expectedMd5Etag = `"${createHash('md5').update(wav).digest('hex')}"`;
+    const identity = '6'.repeat(64);
+    const destination = await r2.stageToR2('songs', `generated/${identity}/1.wav`, wav, 'audio/wav');
+
+    const server = Fastify({ logger: false });
+    server.get('/audio/*', (req, reply) => r2.serveMedia(req, reply, destination, 'audio/wav'));
+
+    // Matching If-Range -> 206 with exact R2 MD5 ETag
+    const okRange = await server.inject({
+      method: 'GET',
+      url: `/audio/${identity}/1.wav`,
+      headers: { range: 'bytes=0-1023', 'if-range': expectedMd5Etag },
+    });
+    expect(okRange.statusCode).toBe(206);
+    expect(okRange.headers.etag).toBe(expectedMd5Etag);
+    expect(okRange.headers['content-range']).toBe(`bytes 0-1023/${wav.byteLength}`);
+
+    // Mismatched If-Range -> 200 full body per RFC 9110 §13.1.5
+    const staleRange = await server.inject({
+      method: 'GET',
+      url: `/audio/${identity}/1.wav`,
+      headers: { range: 'bytes=0-1023', 'if-range': '"00000000000000000000000000000000"' },
+    });
+    expect(staleRange.statusCode).toBe(200);
+    expect(staleRange.headers.etag).toBe(expectedMd5Etag);
+    expect(staleRange.rawPayload.byteLength).toBe(wav.byteLength);
+
+    finishPut(response({ success: true, result: { key: `generated/${identity}/1.wav` } }));
+    await r2.waitForInFlightAudio(destination);
+
+    // Peer upload still active after wait timeout -> 503 Retry-After: 1 (NEVER 302 to 404 R2!)
+    vi.useFakeTimers();
+    const uncachedDest = bucket.getR2Url('songs', `generated/${'7'.repeat(64)}/1.wav`);
+    const server2 = Fastify({ logger: false });
+    server2.get('/audio/*', (req, reply) => r2.serveMedia(req, reply, uncachedDest, 'audio/wav'));
+
+    const pendingReq = server2.inject({ method: 'GET', url: `/audio/${'7'.repeat(64)}/1.wav` });
+    await vi.advanceTimersByTimeAsync(35_000);
+    const busyRes = await pendingReq;
+    vi.useRealTimers();
+
+    expect(busyRes.statusCode).toBe(503);
+    expect(busyRes.headers['retry-after']).toBe('1');
+    expect(busyRes.headers['cache-control']).toBe('no-store');
+    expect(busyRes.headers.location).toBeUndefined();
+
+    await Promise.all([server.close(), server2.close()]);
+  });
+
+  it('readAudio fetches cross-pod internal /internal/media URLs with bearer token instead of failing with unsupported source URL', async () => {
+    vi.stubEnv('VALKEY_WIPS_SERVICE_URI', 'redis://valkey.internal:6379');
+    vi.stubEnv('ACESTEP_API_KEY', 'test-acestep-secret');
+
+    const wav = createMinimalWav(4096);
+    const identity = '5'.repeat(64);
+    vi.resetModules();
+    const bucket = await import('../../storage/bucket.js');
+    const destination = bucket.getR2Url('songs', `generated/${identity}/1.wav`);
+    const peerUrl = `http://10.56.0.20:3005/internal/media?u=${encodeURIComponent(destination)}`;
+
+    vi.doMock('../../broker/valkey.js', () => ({
+      valkeyWips: {
+        mget: vi.fn(async () => [peerUrl, '1']),
+        get: vi.fn(async () => null),
+        getBuffer: vi.fn(async () => null),
+        exists: vi.fn(async () => 0),
+      },
+    }));
+
+    vi.resetModules();
+    const r2 = await import('../../storage/r2.js');
+
+    fetchMock.mockImplementation(async (input: any, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.url;
+      expect(url).toBe(peerUrl);
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toMatch(/^Bearer [0-9a-f]{64}$/);
+      return new Response(new Uint8Array(wav), {
+        status: 200,
+        headers: { 'content-type': 'audio/wav' },
+      });
+    });
+
+    const result = await r2.readAudio(destination, 'audio/wav');
+    expect(result.contentType).toBe('audio/wav');
+    expect(Buffer.compare(result.buffer, wav)).toBe(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

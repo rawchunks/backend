@@ -7,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
   verifyOnChainRemixLicense: vi.fn(),
+  recordSongEarning: vi.fn(async () => undefined),
 }));
 vi.mock('../../databases/users.js', async importOriginal => ({ ...await importOriginal<any>(), ...mocks }));
 vi.mock('../../databases/guard.js', async importOriginal => ({ ...await importOriginal<any>(), readTake: scope.readTake }));
@@ -14,7 +15,7 @@ vi.mock('../../databases/songs.js', async importOriginal => ({ ...await importOr
 vi.mock('../../databases/market.js', async importOriginal => ({ ...await importOriginal<any>(), listAllSongs: mocks.listAllSongs }));
 vi.mock('../../databases/albums.js', async importOriginal => ({ ...await importOriginal<any>(), getAlbumIdsBySongIds: mocks.getAlbumIdsBySongIds }));
 vi.mock('../../databases/chain.js', async importOriginal => ({ ...await importOriginal<any>(), verifyOnChainRemixLicense: mocks.verifyOnChainRemixLicense }));
-vi.mock('../../databases/earnings/ledger.js', async importOriginal => ({ ...await importOriginal<any>(), recordSongEarning: vi.fn(async () => undefined) }));
+vi.mock('../../databases/earnings/ledger.js', async importOriginal => ({ ...await importOriginal<any>(), recordSongEarning: mocks.recordSongEarning }));
 vi.mock('../../databases/stems.js', () => mocks);
 vi.mock('../../databases/takes.js', () => mocks);
 import { databaseRouter } from '../../databases/router.js';
@@ -39,6 +40,7 @@ beforeEach(async () => {
   mocks.listAllSongs.mockResolvedValue([]); mocks.listSongsByCreator.mockResolvedValue([]);
   mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
   mocks.verifyOnChainRemixLicense.mockResolvedValue(true);
+  mocks.recordSongEarning.mockResolvedValue(undefined);
   app = Fastify({ logger: false }); await app.register(databaseRouter, { prefix: '/api' }); await app.ready();
 });
 afterEach(async () => app.close());
@@ -58,6 +60,34 @@ describe('userAddress header and resource scope', () => {
     expect(response.json()).toMatchObject({ source: 'source', creator: evm, public: false, url: 'audio.wav', licenses: 0, license_price: 0, network: 'eip155:84532' });
     expect(response.json().chain_song_id).toBeUndefined();
     expect(response.json().tx_hash).toBeUndefined();
+  });
+  it('keys license earnings idempotently per (mode, sourceId, licensee) across repeated remix calls without copying parent mint txHash', async () => {
+    const source = { id: 'source', public: true, creator: svm, title: 'Song', url: 'audio.wav', chain_song_id: { testnet: '1' }, tx_hash: { testnet: '0xparent-mint-tx' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02, tags: [], duration: 60 };
+    mocks.getSongById.mockResolvedValue(source);
+    let seq = 0;
+    mocks.createSong.mockImplementation(async song => ({ ...song, id: `remix-draft-${++seq}`, public: false }));
+
+    const first = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) });
+    const second = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) });
+    expect(first.statusCode).toBe(201);
+    expect(second.statusCode).toBe(201);
+    expect(first.json().id).not.toBe(second.json().id);
+    expect(mocks.recordSongEarning).toHaveBeenCalledTimes(2);
+    for (const [entry] of mocks.recordSongEarning.mock.calls) {
+      expect(entry).toMatchObject({
+        id: `lic:testnet:source:${evm}`,
+        songId: 'source',
+        kind: 'license',
+        txHash: null,
+        payer: evm,
+      });
+    }
+  });
+  it('binds consent validation error message to Rawchunks casing', async () => {
+    const { assertValidConsentMessage } = await import('../../databases/routes/users.js');
+    expect(() => assertValidConsentMessage(`Other App\nSigner Address: ${evm}`, evm)).toThrow(
+      'Consent message must bind to Rawchunks consent terms',
+    );
   });
   it('rejects unlicensed non-owner remix creation with 403', async () => {
     const source = { id: 'source', public: true, creator: svm, title: 'Song', url: 'audio.wav', chain_song_id: { testnet: '1' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02, tags: [], duration: 60 };

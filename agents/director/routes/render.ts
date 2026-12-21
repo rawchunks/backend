@@ -11,7 +11,6 @@ import {
 import { PRICING, priceVideoDuration, type Config } from '../../../broker/pricing.js';
 import { valkey, withJobLock } from '../../../broker/valkey.js';
 import { RequestError } from '../../../databases/error.js';
-import { readSong } from '../../../databases/guard.js';
 import { deleteFromR2 } from '../../../storage/bucket.js';
 import { assemblePreview, commitPreviewToSong } from '../assemble.js';
 import { renderBatch } from '../clips/batch.js';
@@ -242,7 +241,6 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
       const state = getDirectorState(request);
       const input = state.input as z.infer<typeof renderBody>;
       const { songId } = input;
-      if (!(await authorizeSongOrReply(request, reply, songId))) return;
 
       if (state.shotRenderLocked) {
         const cur = state.wip ?? (await getWip(songId, { consistent: true }));
@@ -327,12 +325,21 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
         onCancelWip: resetUnfinishedTargetShots,
         onErrorWip: resetUnfinishedTargetShots,
         run: async ({ job, emitBoth, settle }) => {
-          if (await job.checkCancelled()) throw new CancelledError();
-          const [analyzed, cur] = await Promise.all([
-            awaitDirectorSongContext(songId, job.signal),
-            getWip(songId, { consistent: true }),
+          const [initialCancelled, fastAnalyzed, cur] = await Promise.all([
+            job.checkCancelled(),
+            analyzeSong(songId, { useCache: true }),
+            state.wip ? Promise.resolve(state.wip) : getWip(songId, { consistent: true }),
           ]);
-          if (await job.checkCancelled()) throw new CancelledError();
+          if (initialCancelled) throw new CancelledError();
+          const hasFullScore = Boolean(
+            fastAnalyzed &&
+              !fastAnalyzed.score.synthetic &&
+              Array.isArray(fastAnalyzed.score.bars) &&
+              fastAnalyzed.score.bars.length > 0 &&
+              fastAnalyzed.score.stems &&
+              Object.keys(fastAnalyzed.score.stems).length > 0
+          );
+          const analyzed = hasFullScore ? fastAnalyzed : (await awaitDirectorSongContext(songId, job.signal)) ?? fastAnalyzed;
           if (!analyzed) {
             await settle({ type: 'error', message: 'Song not found', wip: cur ?? undefined }, false, {
               reason: 'Song not found',
@@ -423,18 +430,28 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
             return renderSaver.flush();
           };
 
-          const startedWip = await flushPersist();
           await registerDirectorPayment(request, songId, jobRec.id);
-          emitBoth({ type: 'wip', wip: startedWip });
+          const startPersist = flushPersist()
+            .then((startedWip) => {
+              if (!job.signal.aborted) emitBoth({ type: 'wip', wip: startedWip });
+              return startedWip;
+            })
+            .catch((err) => {
+              request.log.warn({ err, songId }, '[DirectorRender] Failed to persist initial queued state');
+              return null;
+            });
 
           const emitEvent = (ev: Event) => emitBoth(ev as unknown as Record<string, unknown>);
 
-          const summary = await renderBatch({
+          let summary: Awaited<ReturnType<typeof renderBatch>>;
+          try {
+            summary = await renderBatch({
             songId,
             jobId: jobRec.id,
             shots: targets,
             planSections: cur.plan.sections,
             quality,
+            style: cur.style,
             bibleLook: `${cur.plan.bible.look} ${cur.plan.bible.palette}`.trim(),
             assets: cur.plan.bible.assets,
             getAssets: () => cur.plan!.bible.assets,
@@ -452,11 +469,14 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               jobRec.detail = isSingleShot
                 ? 'Rendering'
                 : `${secLabel ? `${secLabel} · ` : ''}${completedCount} / ${targets.length} ready · ${shotTag}`;
-              const snap = await persist().catch((persistErr) => {
-                request.log.warn({ err: persistErr, songId, shotId: shot.id }, '[DirectorRender] Failed to persist shot rendering state');
-                return null;
-              });
-              emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering', ...(snap ? { wip: snap } : {}) });
+              emitBoth({ type: 'shot', shotId: shot.id, status: 'rendering' });
+              void persist()
+                .then((snap) => {
+                  if (!job.signal.aborted) emitBoth({ type: 'wip', wip: snap });
+                })
+                .catch((persistErr) => {
+                  request.log.warn({ err: persistErr, songId, shotId: shot.id }, '[DirectorRender] Failed to persist shot rendering state');
+                });
             },
             onShotDone: async (shot, res) => {
               if (job.signal.aborted) return;
@@ -521,8 +541,10 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               }),
             onReviewReady: (shot, takeId, review) =>
               recordReviewResult({ songId, jobId: jobRec.id, shotId: shot.id, takeId, review, localShot: shot }),
-          });
-
+            });
+          } finally {
+            await startPersist;
+          }
           const wasCancelled = summary.cancelled || (await job.checkCancelled());
           if (wasCancelled) {
             const partialWei = deliveredRenderWei();
@@ -547,12 +569,15 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
 
           const allFailed = summary.failed > 0 && summary.completed === 0;
           const finalWei = deliveredRenderWei();
+          const prevAssemblyStale = cur.assemblyStale;
           if (cur.previewUrl && summary.completed > 0) {
             cur.assemblyStale = true;
           }
-          // Persist rendered clip/take results while jobRec.status is still 'running', then settle atomically
+          // Persist any unflushed clip/take state while jobRec.status is still 'running', then settle atomically
           // before flipping jobRec.status to 'done'/'error' so recoverPayments never double-settles or aborts.
-          await flushPersist();
+          if (renderSaver.isPending() || cur.assemblyStale !== prevAssemblyStale || summary.completed === 0) {
+            await flushPersist();
+          }
           await settle(
             async () => {
               jobRec.status = allFailed ? 'error' : 'done';
@@ -601,29 +626,34 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
     },
     async (request, reply) => {
       try {
-        const input = getDirectorState(request).input as z.infer<typeof editClipBody>;
+        const state = getDirectorState(request);
+        const input = state.input as z.infer<typeof editClipBody>;
         const { songId, shotId } = input;
-        await readSong(request, songId);
 
-        const analyzed = await analyzeSong(songId, { useCache: true });
+        const [analyzed] = await Promise.all([
+          analyzeSong(songId, { useCache: true }),
+          ensurePaymentPrepared(request, reply),
+        ]);
         if (!analyzed) return reply.code(404).send({ error: 'Song not found' });
 
-        await ensurePaymentPrepared(request, reply);
         const jobRec = createJobRecord('edit', `Editing ${shotId.toUpperCase()}`, 'Rendering', [shotId]);
 
         const wip = await withJobLock(`video:shot:${songId}:${shotId}`, async () => {
-          const cur = await getWip(songId, { consistent: true });
+          const cur = state.wip ?? (await getWip(songId, { consistent: true }));
           if (!cur?.plan) throw new Error('No active storyboard');
           const hit = findShot(cur.plan, shotId);
           if (!hit) throw new Error('Shot not found');
 
           jobRec.label = `Editing Shot ${String(hit.shot.index + 1).padStart(2, '0')}`;
-          await mutateWip(songId, async (latest) => {
+          const startPersist = mutateWip(songId, async (latest) => {
             if (!latest?.plan) return null;
             const h = findShot(latest.plan, shotId);
             if (h) h.shot.status = 'rendering';
             upsertJob(latest, jobRec);
             return saveWip(latest);
+          }).catch((wipErr) => {
+            request.log.warn({ err: wipErr, songId, shotId }, '[DirectorRender] Failed to persist initial edit rendering state');
+            return null;
           });
 
           try {
@@ -642,6 +672,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               shot: hit.shot,
               instruction: input.instruction,
               quality,
+              style: cur.style,
               bibleLook: `${cur.plan.bible.look} ${cur.plan.bible.palette}`.trim(),
               assets: cur.plan.bible.assets,
               editKind: (input.editKind as Edit | undefined) ?? 'restyle',
@@ -660,6 +691,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
                 recordReviewResult({ songId, jobId: jobRec.id, shotId: editedShot.id, takeId, review }),
             });
 
+            await startPersist;
             return mutateWip(songId, async (latest) => {
               const targetWip = latest ?? cur;
               const targetHit = findShot(targetWip.plan, shotId);
@@ -681,6 +713,7 @@ export function registerRenderRoutes(fastify: FastifyInstance): void {
               return saveWip(targetWip);
             });
           } catch (err) {
+            await startPersist;
             const message = formatUserError(err, 'Clip edit failed');
             await mutateWip(songId, async (latest) => {
               if (!latest?.plan) return null;

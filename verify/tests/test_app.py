@@ -1634,3 +1634,242 @@ def test_k8s_verify_manifest_and_dockerfile_hardening_contracts() -> None:
     app_src = (VERIFY_DIR / "app.py").read_text(encoding="utf-8")
     for forbidden_app in ("b6-vox2-lm", "b3-vox2-lm", "redimnet2.onnx"):
         assert forbidden_app not in app_src, f"Legacy token {forbidden_app!r} found in verify/app.py"
+
+
+class _PerWindowStubEncoder:
+    def __init__(self, vectors: list[np.ndarray]) -> None:
+        self._vectors = [verify_app.l2_normalize(v) for v in vectors]
+
+    def embed(self, windows: list[np.ndarray]) -> np.ndarray:
+        rows = [self._vectors[i % len(self._vectors)] for i in range(len(windows))]
+        return np.stack(rows, axis=0).astype(np.float32)
+
+
+def test_gender_centroids_file_is_valid_unit_pair() -> None:
+    centroids = verify_app.load_gender_centroids()
+    assert centroids is not None
+    male_ref, female_ref = centroids
+    assert male_ref.shape == (verify_app.EMBED_DIM,)
+    assert female_ref.shape == (verify_app.EMBED_DIM,)
+    assert abs(float(np.linalg.norm(male_ref)) - 1.0) < 1e-4
+    assert abs(float(np.linalg.norm(female_ref)) - 1.0) < 1e-4
+    assert float(np.dot(male_ref, female_ref)) < 0.85
+
+
+def test_phase_safe_mono_preserves_phase_inverted_stereo_energy() -> None:
+    sr = 16000
+    sig = _dry_vocal_signal(2.0, sr=sr, f0=310.0)
+    inverted = np.stack([sig, -sig], axis=1)
+    collapsed = verify_app.phase_safe_mono(inverted, sr)
+    orig_rms = float(np.sqrt(np.mean(sig ** 2)))
+    safe_rms = float(np.sqrt(np.mean(collapsed ** 2)))
+    assert safe_rms >= orig_rms * 0.95
+
+
+def test_vocal_analyze_solo_male_and_backing_exclusion(monkeypatch: pytest.MonkeyPatch) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    # 6 foreground male lines + 2 recessed parenthetical backing lines pointing far from lead
+    ortho_backing = verify_app.l2_normalize(_unit_vec(99) - float(np.dot(_unit_vec(99), male_ref)) * male_ref)
+    vecs = [male_ref] * 6 + [ortho_backing, ortho_backing]
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(),
+        encoder=_PerWindowStubEncoder(vecs),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        sr = 16000
+        lead = _dry_vocal_signal(1.5, sr=sr, f0=220.0)
+        back_l = _dry_vocal_signal(1.5, sr=sr, f0=330.0) * 0.3
+        back_r = -back_l
+        chunks = [np.stack([lead, lead], axis=1) for _ in range(6)] + [
+            np.stack([back_l, back_r], axis=1) for _ in range(2)
+        ]
+        stereo = np.concatenate(chunks, axis=0)
+        lines = [
+            {"index": i, "startSec": i * 1.5, "endSec": (i + 1) * 1.5, "isParenthetical": i >= 6}
+            for i in range(8)
+        ]
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(stereo, sr=sr, channels=2), "audio/wav")},
+            data={"lines": json.dumps(lines)},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "solo"
+    assert len(body["vocalists"]) == 1
+    assert body["vocalists"][0]["id"] == "v1"
+    assert body["vocalists"][0]["gender"] == "male"
+    assert len(body["lines"]) == 8
+    assert body["lines"][0]["cosToLead"] > 0.9
+    assert body["lines"][6]["cosToLead"] < 0.2
+    assert body["lines"][6]["relRmsDb"] < -3.0
+
+
+def test_vocal_analyze_detects_male_female_duet(monkeypatch: pytest.MonkeyPatch) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    # Orthogonalize cleanly so inter_cos <= 0.48
+    f_clean = verify_app.l2_normalize(female_ref - 0.35 * male_ref)
+    m_clean = verify_app.l2_normalize(male_ref - 0.35 * female_ref)
+    vecs = [m_clean] * 4 + [f_clean] * 4
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(),
+        encoder=_PerWindowStubEncoder(vecs),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        sr = 16000
+        wav = _dry_vocal_signal(12.0, sr=sr, f0=240.0)
+        lines = [{"index": i, "startSec": i * 1.5, "endSec": (i + 1) * 1.5} for i in range(8)]
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(wav, sr=sr, channels=1), "audio/wav")},
+            data={"lines": json.dumps(lines)},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "duet"
+    assert len(body["vocalists"]) == 2
+    assert sorted(v["gender"] for v in body["vocalists"]) == ["female", "male"]
+    genders = [ln["gender"] for ln in body["lines"]]
+    assert genders[:4] == ["male"] * 4
+    assert genders[4:] == ["female"] * 4
+
+
+def test_vocal_analyze_instrumental_returns_zero_vocalists(monkeypatch: pytest.MonkeyPatch) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(0.02),
+        encoder=_PerWindowStubEncoder([male_ref]),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        wav = np.zeros(16000 * 4, dtype=np.float32)
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(wav, sr=16000, channels=1), "audio/wav")},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "instrumental"
+    assert body["vocalists"] == []
+    assert body["lines"] == []
+
+
+def test_vocal_analyze_rejects_invalid_lines_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(),
+        encoder=_PerWindowStubEncoder([male_ref]),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        wav = _dry_vocal_signal(2.0, sr=16000)
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(wav, sr=16000, channels=1), "audio/wav")},
+            data={"lines": "not-json"},
+        )
+    assert resp.status_code == 400
+
+
+def test_vocal_analyze_detects_single_female_stanza_inside_two_style_male_song(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    # Orthogonal style axis: male whispered verse vs male belted chorus share high-pitch chorus axis with female stanza
+    style_u = verify_app.l2_normalize(
+        _unit_vec(77)
+        - float(np.dot(_unit_vec(77), male_ref)) * male_ref
+        - float(np.dot(_unit_vec(77), female_ref)) * female_ref
+    )
+    m_verse = verify_app.l2_normalize(male_ref - 0.30 * female_ref - 0.25 * style_u)
+    m_belt = verify_app.l2_normalize(0.75 * (male_ref - 0.25 * female_ref) + 0.65 * style_u)
+    f_stanza = verify_app.l2_normalize(0.75 * (female_ref - 0.25 * male_ref) + 0.65 * style_u)
+    # 9 male verse + 3 female stanza + 3 male belted chorus -> k=2 hierarchical merges chorus styles,
+    # opposite-gender coherent stanza check cleanly separates v1 (male) and v2 (female).
+    vecs = [m_verse] * 9 + [f_stanza] * 3 + [m_belt] * 3
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(),
+        encoder=_PerWindowStubEncoder(vecs),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        sr = 16000
+        wav = _dry_vocal_signal(22.5, sr=sr, f0=220.0)
+        lines = [{"index": i, "startSec": i * 1.5, "endSec": (i + 1) * 1.5} for i in range(15)]
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(wav, sr=sr, channels=1), "audio/wav")},
+            data={"lines": json.dumps(lines)},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "duet"
+    assert len(body["vocalists"]) == 2
+    assert body["vocalists"][0]["gender"] == "male"
+    assert body["vocalists"][0]["isPrimary"] is True
+    assert body["vocalists"][1]["gender"] == "female"
+    genders = [ln["gender"] for ln in body["lines"]]
+    assert genders[:9] == ["male"] * 9
+    assert genders[9:12] == ["female"] * 3
+    assert genders[12:] == ["male"] * 3
+
+
+def test_vocal_analyze_ignores_two_noisy_opposite_gender_outlier_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    headers = _enable_auth(monkeypatch)
+    male_ref, female_ref = verify_app.load_gender_centroids()
+    m_lead = verify_app.l2_normalize(male_ref - 0.30 * female_ref)
+    f_noise_a = verify_app.l2_normalize(female_ref + 0.5 * _unit_vec(11))
+    f_noise_b = verify_app.l2_normalize(female_ref + 0.5 * _unit_vec(22))
+    vecs = [m_lead] * 10 + [f_noise_a, f_noise_b]
+    registry = verify_app.ModelRegistry(
+        vad=_StubVad(),
+        encoder=_PerWindowStubEncoder(vecs),
+        spoof=_StubSpoof(0.9),
+        watermark=_StubWatermark(0.05),
+        nap_matrix=np.eye(verify_app.EMBED_DIM, dtype=np.float32),
+        gender_centroids=(male_ref, female_ref),
+    )
+    with TestClient(verify_app.create_app(registry)) as client:
+        sr = 16000
+        wav = _dry_vocal_signal(18.0, sr=sr, f0=220.0)
+        lines = [{"index": i, "startSec": i * 1.5, "endSec": (i + 1) * 1.5} for i in range(12)]
+        resp = client.post(
+            "/vocal/analyze",
+            headers=headers,
+            files={"file": ("vocals.wav", _wav_bytes(wav, sr=sr, channels=1), "audio/wav")},
+            data={"lines": json.dumps(lines)},
+        )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "solo"
+    assert len(body["vocalists"]) == 1
+    assert body["vocalists"][0]["gender"] == "male"

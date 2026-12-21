@@ -115,7 +115,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:03e1d583050f69819a434e9a354726056cc816997cf34dad629e503ce045785c
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:e3830fc7d3c8c0e9762bcfe5f76102ae0ac1af5763cca3c8beb9b5fdfbf90035
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsNonRoot: true
@@ -147,6 +147,8 @@ spec:
               value: "1"
             - name: LTX_WARMUP_FRAMES
               value: "49,81,105,113,129,137,153"
+            - name: LTX_WARMUP_ASPECTS
+              value: "16:9,9:16"
             - name: LTX_EXPORT_MEGACACHE_PATH
               value: "/tmp/ltx-2.5-cache/ltx_sm120_megacache.bin"
             - name: GCS_BUCKET
@@ -159,6 +161,8 @@ spec:
               value: "/tmp/ltx-2.5"
             - name: BURST_HEADLESS_HOST
               value: "video-burst-headless.video.svc.cluster.local"
+            - name: KLEIN_BURST_HEADLESS_HOST
+              value: "video-burst-klein-headless.video.svc.cluster.local"
             - name: BURST_PORT
               value: "8080"
             - name: BURST_DEPLOYMENT
@@ -166,7 +170,7 @@ spec:
             - name: BURST_NAMESPACE
               value: "video"
             - name: BURST_COOLDOWN_SEC
-              value: "180"
+              value: "420"
             - name: MIN_BURST_REPLICAS
               value: "1"
             - name: MAX_BURST_REPLICAS
@@ -239,6 +243,7 @@ metadata:
     networking.gke.io/load-balancer-type: "Internal"
 spec:
   type: LoadBalancer
+  externalTrafficPolicy: Local
   selector:
     app: video-anchor
   ports:
@@ -289,17 +294,6 @@ spec:
       serviceAccountName: video-worker
       nodeSelector:
         role: burst
-      affinity:
-        nodeAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              preference:
-                matchExpressions:
-                  - key: topology.kubernetes.io/zone
-                    operator: In
-                    values:
-                      - us-central1-c
-                      - us-central1-f
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
@@ -325,7 +319,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: video
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:03e1d583050f69819a434e9a354726056cc816997cf34dad629e503ce045785c
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/video@sha256:e3830fc7d3c8c0e9762bcfe5f76102ae0ac1af5763cca3c8beb9b5fdfbf90035
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsNonRoot: true
@@ -355,6 +349,8 @@ spec:
               value: "1"
             - name: LTX_WARMUP_FRAMES
               value: "49,81,105,113,129,137,153"
+            - name: LTX_WARMUP_ASPECTS
+              value: "16:9,9:16"
             - name: LTX_EXPORT_MEGACACHE_PATH
               value: "/tmp/ltx-2.5-cache/ltx_sm120_klein_megacache.bin"
             - name: ANCHOR_INTERNAL_URL
@@ -438,6 +434,24 @@ metadata:
 spec:
   clusterIP: None
   publishNotReadyAddresses: false
+  selector:
+    app: video-burst
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: video-burst-klein-headless
+  namespace: video
+  labels:
+    app: video-burst
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
   selector:
     app: video-burst
   ports:

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { composeEdit, spliceWave, readWave, sliceWave, padWave, insertGapWave, mixWaves, extractWavBipolarPeaks, matchLoudness } from '../../editing/audio.js';
+import { composeEdit, decodeWave, spliceWave, readWave, sliceWave, padWave, insertGapWave, mixWaves, extractWavBipolarPeaks, matchLoudness } from '../../editing/audio.js';
+import { encodeFlacFromPcmInline } from '../../editing/codec.js';
 
 function wave(samples: number[], rate = 8, channels = 1): Buffer {
   const data = Buffer.alloc(44 + samples.length * 2);
@@ -196,5 +197,39 @@ describe('deterministic sample composition for reviewable edits', () => {
       innerPeak = Math.max(innerPeak, Math.abs(matched.samples.readFloatLE(i * 4)));
     }
     expect(innerPeak).toBeCloseTo(0.5, 2);
+  });
+
+  it('decodes FLAC via WASM libflac into exact 16-bit PCM WAV when requested', async () => {
+    const sr = 48000;
+    const frames = 2400;
+    const left = new Float32Array(frames);
+    const right = new Float32Array(frames);
+    for (let i = 0; i < frames; i++) {
+      left[i] = Math.sin((2 * Math.PI * 440 * i) / sr) * 0.5;
+      right[i] = Math.cos((2 * Math.PI * 880 * i) / sr) * 0.25;
+    }
+    const flacBytes = await encodeFlacFromPcmInline({ left, right, channels: 2, sampleRate: sr }, 16);
+    expect(flacBytes.subarray(0, 4).toString('ascii')).toBe('fLaC');
+
+    const decoded = await decodeWave(flacBytes, { format: 1, bits: 16 });
+    const parsed = readWave(decoded);
+    expect(parsed.format).toBe(1);
+    expect(parsed.bits).toBe(16);
+    expect(parsed.channels).toBe(2);
+    expect(parsed.rate).toBe(sr);
+    expect(parsed.frames).toBe(frames);
+    expect(parsed.samples.readInt16LE(100 * 4) / 32768).toBeCloseTo(left[100], 3);
+    expect(parsed.samples.readInt16LE(100 * 4 + 2) / 32768).toBeCloseTo(right[100], 3);
+
+    // 24-bit FLAC WASM decode path too
+    const flac24 = await encodeFlacFromPcmInline({ left, right, channels: 2, sampleRate: sr }, 24);
+    const decoded24 = await decodeWave(flac24, { format: 1, bits: 16 });
+    const parsed24 = readWave(decoded24);
+    expect(parsed24.format).toBe(1);
+    expect(parsed24.bits).toBe(16);
+    expect(parsed24.samples.readInt16LE(100 * 4) / 32768).toBeCloseTo(left[100], 3);
+
+    // Already-matching 16-bit WAV returns immediately without re-encoding
+    expect(await decodeWave(decoded, { format: 1, bits: 16 })).toBe(decoded);
   });
 });

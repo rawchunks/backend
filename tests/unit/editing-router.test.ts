@@ -529,12 +529,12 @@ describe('editing Fastify status and track-management routes', () => {
       userAddress: '0x1234567890',
       task: 'complete',
       prompt: 'lush acoustic backing',
+      editStart: 5,
+      editEnd: 15,
       composition,
     });
     expect(dispatched.start).toBeUndefined();
     expect(dispatched.end).toBeUndefined();
-    expect(dispatched.editStart).toBeUndefined();
-    expect(dispatched.editEnd).toBeUndefined();
   });
 
   it('forwards composition on /edit, /extend, /remix and rejects invalid mutedRanges', async () => {
@@ -717,14 +717,14 @@ describe('editing Fastify status and track-management routes', () => {
       audioFormat: 'wav32',
     }));
 
-    const isoHybrid = await app.inject({
+    const isoSixStem = await app.inject({
       method: 'POST',
       url: '/api/edit/isolate',
-      payload: { ...base, stemType: 'all', separatorMode: 'hybrid', audioFormat: 'wav32' },
+      payload: { ...base, stemType: 'all', separatorMode: '6stem', audioFormat: 'wav32' },
     });
-    expect(isoHybrid.statusCode).toBe(200);
+    expect(isoSixStem.statusCode).toBe(200);
     expect(m.separateStems).toHaveBeenLastCalledWith(expect.objectContaining({
-      separatorMode: 'hybrid',
+      separatorMode: '6stem',
       audioFormat: 'wav32',
     }));
 
@@ -1086,5 +1086,106 @@ describe('editing Fastify status and track-management routes', () => {
     expect(events.indexOf('prep:stems')).toBeLessThan(events.indexOf('payment:ensure'));
     expect(events.indexOf('prep:takes')).toBeLessThan(events.indexOf('payment:ensure'));
     expect(events.indexOf('prep:rhythm')).toBeLessThan(events.indexOf('payment:ensure'));
+  });
+
+  it('maps start/end bounds onto /accompany and rejects malformed section bounds with 400', async () => {
+    m.dispatchEditTask.mockClear();
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/accompany',
+      payload: { ...base, prompt: 'lush strings', start: 8, end: 18 },
+    });
+    expect(okRes.statusCode).toBe(202);
+    expect(m.dispatchEditTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        task: 'complete',
+        editStart: 8,
+        editEnd: 18,
+      }),
+    );
+
+    m.dispatchEditTask.mockClear();
+    const badOrder = await app.inject({
+      method: 'POST',
+      url: '/api/edit/accompany',
+      payload: { ...base, prompt: 'lush strings', start: 18, end: 8 },
+    });
+    expect(badOrder.statusCode).toBe(400);
+    expect(m.dispatchEditTask).not.toHaveBeenCalled();
+
+    const halfBound = await app.inject({
+      method: 'POST',
+      url: '/api/edit/accompany',
+      payload: { ...base, prompt: 'lush strings', start: 8 },
+    });
+    expect(halfBound.statusCode).toBe(400);
+    expect(m.dispatchEditTask).not.toHaveBeenCalled();
+  });
+
+  it('bills separable /extract via priceIsolate (ignoring stale tier/batchSize), generative /extract via priceEdit, and voice-swap /remix at flat single-take rate', async () => {
+    // 1. Separable full-song Demucs extract with stale master tier + batchSize=2 bills 3 CR (30000), never 8 CR
+    paymentMock.requireSessionPayment.mockClear();
+    const sepVocals = await app.inject({
+      method: 'POST',
+      url: '/api/edit/extract',
+      payload: { ...base, trackName: 'vocals', qualityTier: 'master', batchSize: 2 },
+    });
+    expect(sepVocals.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '30000', action: 'isolate-6stem' }),
+      expect.anything(),
+    );
+
+    // 2. Separable dereverb extract with stale batchSize=2 bills 2 CR (20000)
+    paymentMock.requireSessionPayment.mockClear();
+    const sepDereverb = await app.inject({
+      method: 'POST',
+      url: '/api/edit/extract',
+      payload: { ...base, trackName: 'dry', separatorMode: 'dereverb', qualityTier: 'master', batchSize: 2 },
+    });
+    expect(sepDereverb.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '20000', action: 'isolate-2stem' }),
+      expect.anything(),
+    );
+
+    // 3. Generative sub-region extract on vocals bills priceEdit (master x 2 = 80000)
+    paymentMock.requireSessionPayment.mockClear();
+    const genSubRegion = await app.inject({
+      method: 'POST',
+      url: '/api/edit/extract',
+      payload: { ...base, trackName: 'vocals', editStart: 10, editEnd: 30, qualityTier: 'master', batchSize: 2 },
+    });
+    expect(genSubRegion.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '80000', action: 'edit-extract' }),
+      expect.anything(),
+    );
+
+    // 4. Generative non-Demucs stem extract (guitar, balanced x 1 = 30000; master x 1 = 40000)
+    paymentMock.requireSessionPayment.mockClear();
+    const genGuitar = await app.inject({
+      method: 'POST',
+      url: '/api/edit/extract',
+      payload: { ...base, trackName: 'guitar', qualityTier: 'fast', batchSize: 1 },
+    });
+    expect(genGuitar.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '30000', action: 'edit-extract' }),
+      expect.anything(),
+    );
+
+    // 5. Voice Swap remix bills flat 3 CR (30000) ignoring stale master tier & batchSize=2
+    paymentMock.requireSessionPayment.mockClear();
+    const voiceSwapRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/remix',
+      payload: { ...base, remixMode: 'voice', voiceId: 'v-trained-1', voiceMode: 'trained', qualityTier: 'master', batchSize: 2 },
+    });
+    expect(voiceSwapRes.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '30000', action: 'edit-voice-swap' }),
+      expect.anything(),
+    );
   });
 });

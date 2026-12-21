@@ -11,6 +11,7 @@ export function serializeWorldOverview(score: Score, existingAssets: Plan['bible
     mood: score.mood,
     production: score.production,
     vocal: score.vocal,
+    ...(score.vocalCast ? { vocalCast: score.vocalCast } : {}),
     keyScale: score.keyScale,
     vocalLanguage: score.vocalLanguage,
     durationSec: score.durationSec,
@@ -34,16 +35,49 @@ export function serializeWorldOverview(score: Score, existingAssets: Plan['bible
       prompt: a.prompt || '',
       userProvided: Boolean(a.userProvided || a.source === 'uploaded'),
     })),
-    sections: score.sections.map((s) => ({
-      id: s.id,
-      label: s.label,
-      startSec: s.startSec,
-      endSec: s.endSec,
-      durationSec: round3(s.endSec - s.startSec),
-      ...(isSynthetic ? {} : { energy: s.energy }),
-      tags: s.tags,
-      lyrics: s.lyrics.map((l) => l.text).join(' / '),
-    })),
+    sections: score.sections.map((s) => {
+      const dur = Math.max(0.5, s.endSec - s.startSec);
+      const secBars = isSynthetic
+        ? []
+        : score.bars.filter((b) => b.endSec > s.startSec + 0.02 && b.startSec < s.endSec - 0.02);
+      const centroidHz =
+        secBars.length > 0
+          ? Math.round(secBars.reduce((sum, b) => sum + b.centroidHz, 0) / secBars.length)
+          : undefined;
+      const hitCount = isSynthetic
+        ? 0
+        : score.hits.filter((h) => h.t >= s.startSec && h.t <= s.endSec && h.strength >= 0.5).length;
+      const hitDensity = isSynthetic ? undefined : Math.round((hitCount / dur) * 100) / 100;
+
+      return {
+        id: s.id,
+        label: s.label,
+        startSec: s.startSec,
+        endSec: s.endSec,
+        durationSec: round3(s.endSec - s.startSec),
+        ...(isSynthetic
+          ? {}
+          : {
+              energy: s.energy,
+              ...(centroidHz !== undefined ? { centroidHz } : {}),
+              ...(hitDensity !== undefined ? { hitDensity } : {}),
+            }),
+        tags: s.tags,
+        lyrics: s.lyrics.map((l) => l.text).join(' / '),
+        ...(s.lyrics.some((l) => l.vocalistId || l.role)
+          ? {
+              vocalLines: s.lyrics.map((l) => ({
+                text: l.text,
+                ...(l.vocalistId ? { vocalistId: l.vocalistId } : {}),
+                ...(l.gender ? { gender: l.gender } : {}),
+                ...(l.role ? { role: l.role } : {}),
+                ...(l.ensemble ? { ensemble: true } : {}),
+                ...(typeof l.f0MedianHz === 'number' ? { f0MedianHz: l.f0MedianHz } : {}),
+              })),
+            }
+          : {}),
+      };
+    }),
   });
 }
 
@@ -94,6 +128,12 @@ export function serializeSingleSectionContext(
     text: l.text,
     startSec: l.startSec,
     endSec: l.endSec,
+    ...(l.vocalistId ? { vocalistId: l.vocalistId } : {}),
+    ...(l.gender ? { gender: l.gender } : {}),
+    ...(l.role ? { role: l.role } : {}),
+    ...(l.ensemble ? { ensemble: true } : {}),
+    ...(typeof l.f0MedianHz === 'number' ? { f0MedianHz: l.f0MedianHz } : {}),
+    ...(typeof l.polyphonyPct === 'number' ? { polyphonyPct: l.polyphonyPct } : {}),
     words: (l.words ?? []).map((w) => ({
       text: w.text,
       startMs: Math.round(w.start * 1000),
@@ -118,6 +158,7 @@ export function serializeSingleSectionContext(
       genres: score.genres,
       mood: score.mood,
       vocal: score.vocal,
+      ...(score.vocalCast ? { vocalCast: score.vocalCast } : {}),
       availableStems,
     },
     bible: {
@@ -139,10 +180,24 @@ export function serializeSingleSectionContext(
     })),
     continuity: {
       prevSection: prevSec
-        ? { id: prevSec.id, label: prevSec.label, endSec: prevSec.endSec, location: prevSec.location || '', arc: prevSec.notes }
+        ? {
+            id: prevSec.id,
+            label: prevSec.label,
+            endSec: prevSec.endSec,
+            location: prevSec.location || '',
+            arc: prevSec.notes,
+            ...(prevSec.exitBridge ? { exitBridge: prevSec.exitBridge } : {}),
+          }
         : null,
       nextSection: nextSec
-        ? { id: nextSec.id, label: nextSec.label, startSec: nextSec.startSec, location: nextSec.location || '', arc: nextSec.notes }
+        ? {
+            id: nextSec.id,
+            label: nextSec.label,
+            startSec: nextSec.startSec,
+            location: nextSec.location || '',
+            arc: nextSec.notes,
+            ...(nextSec.entryVisual ? { entryVisual: nextSec.entryVisual } : {}),
+          }
         : null,
     },
     physicalLimits: {
@@ -163,6 +218,8 @@ export function serializeSingleSectionContext(
       tags: section.tags,
       location: section.location || '',
       arc: section.notes,
+      ...(section.entryVisual ? { entryVisual: section.entryVisual } : {}),
+      ...(section.exitBridge ? { exitBridge: section.exitBridge } : {}),
       cues: (scoreSec?.cues ?? []).map((c) => ({ tag: c.tag, t: c.t, bar: c.bar })),
       bars: barsInSec,
       beats: beatsInSec,
@@ -219,6 +276,12 @@ export function serializeScoreContext(
             text: l.text,
             startSec: l.startSec,
             endSec: l.endSec,
+            ...(l.vocalistId ? { vocalistId: l.vocalistId } : {}),
+            ...(l.gender ? { gender: l.gender } : {}),
+            ...(l.role ? { role: l.role } : {}),
+            ...(l.ensemble ? { ensemble: true } : {}),
+            ...(typeof l.f0MedianHz === 'number' ? { f0MedianHz: l.f0MedianHz } : {}),
+            ...(typeof l.polyphonyPct === 'number' ? { polyphonyPct: l.polyphonyPct } : {}),
             words: (l.words ?? []).map((w) => ({
               text: w.text,
               startMs: Math.round(w.start * 1000),
@@ -261,6 +324,9 @@ export function serializeScoreContext(
       ...(isSynthetic ? {} : { bpm: score.bpm, meter: `${score.meter}/4` }),
       genres: score.genres,
       mood: score.mood,
+      vocal: score.vocal,
+      vocalLanguage: score.vocalLanguage,
+      ...(score.vocalCast ? { vocalCast: score.vocalCast } : {}),
       durationSec: score.durationSec,
     },
     referenceSlots: `${plan.bible.assets.length}/${MAX_ASSETS} used (${Math.max(0, MAX_ASSETS - plan.bible.assets.length)} available)`,

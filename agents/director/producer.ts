@@ -13,7 +13,8 @@ import {
   runMedia,
   runPool,
 } from './media.js';
-import { allShots } from './state.js';
+import { getProducerSkill } from './skills.js';
+import { allShots, getTakeThumbs, type Thumbs } from './state.js';
 import {
   FPS,
   type Accent,
@@ -39,8 +40,34 @@ export interface Sample {
   midJpeg?: Buffer;
 }
 
-const VALID_TRANSITIONS = new Set<Transition>(['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade']);
+const ALL_TRANSITIONS = [
+  'cut',
+  'flash',
+  'whip',
+  'punch',
+  'dissolve',
+  'fade',
+  'blur',
+  'iris',
+  'radial',
+  'zoom',
+] as const;
+
+const VALID_TRANSITIONS = new Set<Transition>(ALL_TRANSITIONS);
 const VALID_ACCENTS = new Set<Accent>(['none', 'pulse', 'ramp', 'strobe']);
+
+function parseRgbTriplet(raw: unknown): [number, number, number] | undefined {
+  if (!Array.isArray(raw) || raw.length !== 3) return undefined;
+  const r = Number(raw[0]);
+  const g = Number(raw[1]);
+  const b = Number(raw[2]);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return undefined;
+  const cr = round3(clamp(r, -0.12, 0.12));
+  const cg = round3(clamp(g, -0.12, 0.12));
+  const cb = round3(clamp(b, -0.12, 0.12));
+  if (Math.abs(cr) < 0.005 && Math.abs(cg) < 0.005 && Math.abs(cb) < 0.005) return undefined;
+  return [cr, cg, cb];
+}
 
 function parseGrade(raw: unknown): Grade | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -51,10 +78,36 @@ function parseGrade(raw: unknown): Grade | undefined {
     typeof g.contrast === 'number' && Number.isFinite(g.contrast) ? round3(clamp(g.contrast, 0.88, 1.15)) : 1;
   const saturation =
     typeof g.saturation === 'number' && Number.isFinite(g.saturation) ? round3(clamp(g.saturation, 0.85, 1.2)) : 1;
-  if (Math.abs(brightness) < 0.005 && Math.abs(contrast - 1) < 0.01 && Math.abs(saturation - 1) < 0.01) {
-    return undefined;
-  }
-  return { brightness, contrast, saturation };
+  const shadows = parseRgbTriplet(g.shadows);
+  const midtones = parseRgbTriplet(g.midtones);
+  const highlights = parseRgbTriplet(g.highlights);
+  const vignette = g.vignette === true ? true : undefined;
+  const grain =
+    typeof g.grain === 'number' && Number.isFinite(g.grain) && g.grain >= 1
+      ? Math.round(clamp(g.grain, 0, 12))
+      : undefined;
+
+  const isNeutral =
+    Math.abs(brightness) < 0.005 &&
+    Math.abs(contrast - 1) < 0.01 &&
+    Math.abs(saturation - 1) < 0.01 &&
+    !shadows &&
+    !midtones &&
+    !highlights &&
+    !vignette &&
+    !grain;
+
+  if (isNeutral) return undefined;
+  return {
+    brightness,
+    contrast,
+    saturation,
+    ...(shadows ? { shadows } : {}),
+    ...(midtones ? { midtones } : {}),
+    ...(highlights ? { highlights } : {}),
+    ...(vignette ? { vignette } : {}),
+    ...(grain ? { grain } : {}),
+  };
 }
 
 /**
@@ -298,7 +351,7 @@ export function buildDefaultEdl(
 /**
  * Sample start + mid 320x180 JPEG frames, exact duration, and mean luma for each rendered clip.
  */
-export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Promise<Sample[]> {
+export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal, songId?: string): Promise<Sample[]> {
   if (signal?.aborted) throw new CancelledError();
   const dir = await mkdtemp(join(tmpdir(), 'rawchunks-ed-'));
   const results: Sample[] = new Array(shots.length);
@@ -313,6 +366,18 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
       visualSet.add(renderedIndices[pos]);
     }
   }
+
+  const activeTakeIds: string[] = [];
+  for (const idx of visualSet) {
+    const sh = shots[idx];
+    if (!sh?.clipUrl) continue;
+    const tk =
+      (sh.activeTakeId ? sh.takes?.find((t) => t.id === sh.activeTakeId) : undefined) ??
+      sh.takes?.find((t) => t.url === sh.clipUrl);
+    if (tk?.id) activeTakeIds.push(tk.id);
+  }
+  const thumbsByTakeId: Map<string, Thumbs> =
+    songId && activeTakeIds.length > 0 ? await getTakeThumbs(songId, activeTakeIds) : new Map();
 
   try {
     await runPool(
@@ -337,7 +402,8 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
           shot.takes?.find((t) => t.url === shot.clipUrl);
         const cachedDur = activeTake?.durationSec ?? shot.qa?.durationSec;
         const cachedLuma = activeTake?.meanLuma;
-        const hasCachedThumbs = Boolean(activeTake?.startThumbB64 && activeTake?.midThumbB64);
+        const takeThumbs = activeTake ? thumbsByTakeId.get(activeTake.id) : undefined;
+        const hasCachedThumbs = Boolean(takeThumbs?.startThumbB64 && takeThumbs?.midThumbB64);
 
         if (
           typeof cachedDur === 'number' &&
@@ -352,8 +418,8 @@ export async function sampleClipFrames(shots: Shot[], signal?: AbortSignal): Pro
             durationSec: round3(cachedDur),
             slotDurSec: round3(slotDurSec),
             meanLuma: round3(cachedLuma),
-            startJpeg: needVisual && activeTake?.startThumbB64 ? Buffer.from(activeTake.startThumbB64, 'base64') : undefined,
-            midJpeg: needVisual && activeTake?.midThumbB64 ? Buffer.from(activeTake.midThumbB64, 'base64') : undefined,
+            startJpeg: needVisual && takeThumbs?.startThumbB64 ? Buffer.from(takeThumbs.startThumbB64, 'base64') : undefined,
+            midJpeg: needVisual && takeThumbs?.midThumbB64 ? Buffer.from(takeThumbs.midThumbB64, 'base64') : undefined,
           };
           return;
         }
@@ -445,14 +511,24 @@ You receive the musical score (BPM, sections, structural segments, strongest hit
 
 Your job is to inspect the real footage and commit a tight, rhythmic, visually cohesive 24fps Edit Decision List via \`commit_edl\`:
 - Cover EVERY shot ID in exact order.
-- Never alter creative settings (transition, accent, trimInSec, speedFactor) on shots with approved: true.
-- Never apply trimInSec > 0, speedFactor != 1.0, or incoming crossfade overlap (transitionFrames > 0) to shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
-- Never apply speedFactor != 1.0 or incoming crossfade overlap (transitionFrames > 0) to shots with lipSync: true; keep their alignedTrimSec + syncNudgeMs exact.
-- For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so motion fills the slot smoothly instead of freezing on the final frame.
+- Preserve creative settings (transition, accent, trimInSec, speedFactor) unchanged on shots with approved: true.
+- Keep trimInSec = 0, speedFactor = 1.0, transition = "cut", and transitionFrames = 0 on shots with chainedFromPrev: true — frame 0 is pixel-continuous from the preceding shot.
+- Keep speedFactor = 1.0 and transitionFrames = 0 on shots with lipSync: true; lock their alignedTrimSec + syncNudgeMs exact.
+- For non-lip-sync shots that are slightly shorter than their slot (within ~10%), use a gentle speedFactor in [0.90, 0.99] so smooth sub-frame blending fills the slot cleanly.
 - Use \`trimInSec\` within available slack to land strong visual movement (\`motionPeakSec\`) cleanly onto musical drops/hits (\`primaryHitSec\`).
-- Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
-- Use subtle \`grade\` adjustments (\`brightness\` in [-0.12, 0.12], \`contrast\` in [0.88, 1.15], \`saturation\` in [0.85, 1.20]) ONLY when adjacent shots show jarring exposure or saturation jumps (compare \`meanLuma\` and the sampled frames) so the mounted cut reads as one cohesive film.
-- Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.`;
+- Pick transitions (\`cut\`, \`punch\`, \`flash\`, \`whip\`, \`dissolve\`, \`fade\`, \`blur\`, \`iris\`, \`radial\`, \`zoom\`) and exact integer 24fps \`transitionFrames\` (0 for cut/punch/shot-0, 2-12 for crossfades) plus accents (\`none\`, \`pulse\`, \`ramp\`, \`strobe\`) that fit the song's energy curve.
+- Use subtle \`grade\` adjustments (\`brightness\` [-0.12, 0.12], \`contrast\` [0.88, 1.15], \`saturation\` [0.85, 1.20], 3-way RGB \`shadows\`/\`midtones\`/\`highlights\` each [-0.12, 0.12], optional \`vignette\`, optional \`grain\` [0, 12]) to match exposure and color temperature across adjacent cuts so the mounted cut reads as one cohesive film.
+- Keep your summary crisp, plain language, 1-2 sentences, with no technical jargon or markdown formatting.
+
+${getProducerSkill()}`;
+
+const RGB_TRIPLET_SCHEMA = {
+  type: 'array',
+  items: { type: 'number' },
+  minItems: 3,
+  maxItems: 3,
+  description: '[r, g, b] tint adjustment in [-0.12, 0.12].',
+};
 
 const PRODUCER_TOOLS = [
   {
@@ -475,7 +551,7 @@ const PRODUCER_TOOLS = [
               shotId: { type: 'string' },
               trimInSec: { type: 'number', description: 'In-point offset in seconds inside the rendered clip (>= 0).' },
               speedFactor: { type: 'number', description: 'Playback speed factor in [0.90, 1.12]; 1.0 for normal/lipSync.' },
-              transition: { type: 'string', enum: ['cut', 'flash', 'whip', 'punch', 'dissolve', 'fade'] },
+              transition: { type: 'string', enum: [...ALL_TRANSITIONS] },
               transitionFrames: { type: 'integer', description: 'Integer 24fps overlap frames (0 for cut/punch/lipSync/first shot).' },
               accent: { type: 'string', enum: ['none', 'pulse', 'ramp', 'strobe'] },
               grade: {
@@ -484,6 +560,11 @@ const PRODUCER_TOOLS = [
                   brightness: { type: 'number' },
                   contrast: { type: 'number' },
                   saturation: { type: 'number' },
+                  shadows: RGB_TRIPLET_SCHEMA,
+                  midtones: RGB_TRIPLET_SCHEMA,
+                  highlights: RGB_TRIPLET_SCHEMA,
+                  vignette: { type: 'boolean' },
+                  grain: { type: 'number', description: 'Subtle organic grain strength [0, 12].' },
                 },
               },
               note: { type: 'string', description: 'Optional brief producerial reason.' },
@@ -530,7 +611,7 @@ export async function planEdl(opts: Options): Promise<{
     label: `Reviewing ${renderedCount} rendered clip${renderedCount === 1 ? '' : 's'}`,
   });
 
-  const samples = await sampleClipFrames(shots, signal);
+  const samples = await sampleClipFrames(shots, signal, wip.songId);
   const clipDurations = new Map<string, number>();
   for (const sm of samples) {
     clipDurations.set(sm.shotId, sm.durationSec);

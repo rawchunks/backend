@@ -372,12 +372,16 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
     },
   );
 
-  fastify.get('/audio/:identity/:file', async (request, reply) => {
-    const { identity, file } = request.params as { identity: string; file: string };
-    if (!/^[0-9a-f]{64}$/i.test(identity) || !/^\d+\.wav$/i.test(file)) {
-      return reply.status(400).send({ error: 'Invalid generated audio identifier' });
-    }
-    const destination = getR2Url('songs', `generated/${identity}/${file}`);
-    return serveMedia(request, reply, destination, 'audio/wav');
-  });
+  fastify.get(
+    '/audio/:identity/:file',
+    { config: { rateLimit: { max: 1200, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const { identity, file } = request.params as { identity: string; file: string };
+      if (!/^[0-9a-f]{64}$/i.test(identity) || !/^\d+\.wav$/i.test(file)) {
+        return reply.status(400).send({ error: 'Invalid generated audio identifier' });
+      }
+      const destination = getR2Url('songs', `generated/${identity}/${file}`);
+      return serveMedia(request, reply, destination, 'audio/wav');
+    },
+  );
 };

@@ -15,10 +15,11 @@ import { RequestError } from '../../../databases/error.js';
 import { readSong } from '../../../databases/guard.js';
 import { deleteFromR2 } from '../../../storage/bucket.js';
 import { expandManualCaption } from '../caption.js';
+import { prewarmRenderAssets } from '../clips/prompt.js';
 import { formatUserError } from '../errors.js';
 import { generateAsset, generateFrame, normalizeAndStoreUpload, selectKleinRefs } from '../frames.js';
 import { CancelledError } from '../jobs.js';
-import { sha16 } from '../media.js';
+import { readAssetBuffer, sha16 } from '../media.js';
 import { createEmptyPlan, mutateWip, normalizeRole, selectSketchTargets, syncReplacedAsset, type Scope } from '../plan.js';
 import { computeRenderSec } from '../rhythm.js';
 import { analyzeSong } from '../song.js';
@@ -26,7 +27,7 @@ import { allShots, createCoalescedSaver, createIdleWip, findShot, getWip, saveWi
 import { sketchShotsBatch } from '../storyboard.js';
 import { MAX_ASSETS, type Asset, type BBox, type Shot, type Wip } from '../types.js';
 import { desiredBurstForPlan, warmVideoFleet } from '../worker.js';
-import { authorizeSongOrReply, frameBody, getDirectorState, prepareDirectorRoute, sketchBody } from './schemas.js';
+import { frameBody, getDirectorState, prepareDirectorRoute, sketchBody } from './schemas.js';
 import { createJobRecord, openNdjsonStream, presentWipAsync, runStreamJob } from './stream.js';
 
 export function registerMediaRoutes(fastify: FastifyInstance): void {
@@ -66,13 +67,13 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
     },
     async (request, reply) => {
       try {
+        const state = getDirectorState(request);
         const { songId, target, shotId, assetId, label, role, prompt, edit, imageSize, bboxes } =
-          getDirectorState(request).input as z.infer<typeof frameBody>;
-        await readSong(request, songId);
+          state.input as z.infer<typeof frameBody>;
         const cleanPrompt = prompt.trim();
 
         if (target === 'asset') {
-          const snapshot = (await getWip(songId, { consistent: true })) ?? createIdleWip(songId);
+          const snapshot = state.wip ?? (await getWip(songId, { consistent: true })) ?? createIdleWip(songId);
           if (!snapshot.plan) {
             const analyzed = await analyzeSong(songId, { useCache: true });
             if (!analyzed) throw new Error('Song not found');
@@ -172,7 +173,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
 
         if (!shotId) throw new Error('shotId is required for shot keyframes');
 
-        const snapshot = await getWip(songId, { consistent: true });
+        const snapshot = state.wip ?? (await getWip(songId, { consistent: true }));
         if (!snapshot?.plan) throw new Error('No active storyboard');
         const hit = findShot(snapshot.plan, shotId);
         if (!hit) throw new Error('Shot not found');
@@ -427,7 +428,6 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
       const state = getDirectorState(request);
       const parsed = state.input as z.infer<typeof sketchBody>;
       const { songId } = parsed;
-      if (!(await authorizeSongOrReply(request, reply, songId))) return;
 
       const preTargets = state.sketchTargets ?? [];
       if (parsed.mode === 'none' || preTargets.length === 0) {
@@ -459,7 +459,7 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
         deliveredWei: () => deliveredSketchWei(sketchedSoFar),
         run: async ({ job, emitBoth, settle }) => {
           if (await job.checkCancelled()) throw new CancelledError();
-          const cur = await getWip(songId, { consistent: true });
+          const cur = state.wip ?? (await getWip(songId, { consistent: true }));
           if (!cur?.plan) {
             await settle({ type: 'error', message: 'Create a storyboard before sketching', wip: cur ?? undefined }, false, {
               reason: 'Missing storyboard',
@@ -481,71 +481,106 @@ export function registerMediaRoutes(fastify: FastifyInstance): void {
           jobRec.label = `Sketching ${targets.length} frame${targets.length === 1 ? '' : 's'}`;
           jobRec.targetIds = targets.map((t) => t.id);
 
-          const startedWip = await mutateWip(songId, async (existing) => {
+          warmVideoFleet(songId, desiredBurstForPlan(cur.plan));
+          for (const asset of cur.plan.bible.assets) {
+            if (asset.url) void readAssetBuffer(asset.url).catch(() => {});
+          }
+          cur.sketchPromptPending = false;
+          upsertJob(cur, jobRec);
+
+          let lastSavedWip: Wip = cur;
+          const startPersist = mutateWip(songId, async (existing) => {
             const latest = existing ?? cur;
             latest.sketchPromptPending = false;
             upsertJob(latest, jobRec);
             return saveWip(latest);
-          });
-          await registerDirectorPayment(request, songId, jobRec.id);
-          cur.rev = startedWip.rev;
-          cur.sketchPromptPending = false;
-          cur.jobs = startedWip.jobs;
-          cur.stage = startedWip.stage;
-          emitBoth({ type: 'wip', wip: startedWip });
-          warmVideoFleet(songId, desiredBurstForPlan(cur.plan));
+          })
+            .then((startedWip) => {
+              lastSavedWip = startedWip;
+              cur.rev = startedWip.rev;
+              cur.sketchPromptPending = false;
+              cur.jobs = startedWip.jobs;
+              cur.stage = startedWip.stage;
+              if (!job.signal.aborted) emitBoth({ type: 'wip', wip: startedWip });
+              return startedWip;
+            })
+            .catch((err) => {
+              request.log.warn({ err, songId }, '[DirectorSketch] Failed to persist initial sketch state');
+              return cur;
+            });
 
-          emitBoth({
-            type: 'step',
-            stepId: `sketch-${jobRec.id}`,
-            status: 'running',
-            label: jobRec.label,
-            detail: `0 / ${targets.length}`,
-          });
+          let res: Awaited<ReturnType<typeof sketchShotsBatch>>;
+          try {
+            await registerDirectorPayment(request, songId, jobRec.id);
+            void analyzeSong(songId, { useCache: true })
+              .then((analyzed) => {
+                if (!analyzed || !cur.plan) return;
+                prewarmRenderAssets({
+                  songId,
+                  plan: cur.plan,
+                  songAudioUrl: analyzed.song.url,
+                  vocalStemUrl: analyzed.score.vocalStemUrl,
+                  stems: analyzed.score.stems,
+                  bpm: analyzed.score.bpm,
+                });
+              })
+              .catch(() => {});
 
-          let lastSavedWip: Wip = startedWip;
-          const pendingSketched = new Map<string, Shot>();
-          const sketchSaver = createCoalescedSaver<Wip>(
-            async () => {
-              const batch = new Map(pendingSketched);
-              pendingSketched.clear();
-              if (batch.size === 0) return lastSavedWip;
-              const saved = await mutateWip(songId, async (existing) => {
-                const latest = existing ?? cur;
-                for (const shot of batch.values()) {
-                  const hit = findShot(latest.plan, shot.id);
-                  if (hit && shot.startFrame) {
-                    hit.shot.startFrame = shot.startFrame;
-                    hit.shot.startFramePrompt = shot.startFramePrompt;
+            emitBoth({
+              type: 'step',
+              stepId: `sketch-${jobRec.id}`,
+              status: 'running',
+              label: jobRec.label,
+              detail: `0 / ${targets.length}`,
+            });
+
+            const pendingSketched = new Map<string, Shot>();
+            const sketchSaver = createCoalescedSaver<Wip>(
+              async () => {
+                const batch = new Map(pendingSketched);
+                pendingSketched.clear();
+                if (batch.size === 0) return lastSavedWip;
+                await startPersist;
+                const saved = await mutateWip(songId, async (existing) => {
+                  const latest = existing ?? cur;
+                  for (const shot of batch.values()) {
+                    const hit = findShot(latest.plan, shot.id);
+                    if (hit && shot.startFrame) {
+                      hit.shot.startFrame = shot.startFrame;
+                      hit.shot.startFramePrompt = shot.startFramePrompt;
+                    }
                   }
-                }
-                upsertJob(latest, { ...jobRec, detail: `${sketchedSoFar} / ${targets.length}` });
-                return saveWip(latest);
-              });
-              lastSavedWip = saved;
-              cur.rev = saved.rev;
-              cur.jobs = saved.jobs;
-              cur.stage = saved.stage;
-              return saved;
-            },
-            { delayMs: 150, signal: job.signal }
-          );
+                  upsertJob(latest, { ...jobRec, detail: `${sketchedSoFar} / ${targets.length}` });
+                  return saveWip(latest);
+                });
+                lastSavedWip = saved;
+                cur.rev = saved.rev;
+                cur.jobs = saved.jobs;
+                cur.stage = saved.stage;
+                return saved;
+              },
+              { delayMs: 150, signal: job.signal }
+            );
 
-          const res = await sketchShotsBatch({
-            wip: cur,
-            shots: targets,
-            persist: async () => {},
-            onShotSketched: async (shot) => {
-              sketchedSoFar += 1;
-              pendingSketched.set(shot.id, shot);
-              void updateDirectorPayment(songId, jobRec.id, deliveredSketchWei(sketchedSoFar));
-              return sketchSaver.schedule();
-            },
-            signal: job.signal,
-            emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
-          });
+            res = await sketchShotsBatch({
+              wip: cur,
+              shots: targets,
+              persist: async () => {},
+              onShotSketched: async (shot) => {
+                sketchedSoFar += 1;
+                pendingSketched.set(shot.id, shot);
+                void updateDirectorPayment(songId, jobRec.id, deliveredSketchWei(sketchedSoFar));
+                return sketchSaver.schedule();
+              },
+              signal: job.signal,
+              emit: (ev) => emitBoth(ev as unknown as Record<string, unknown>),
+            });
 
-          await sketchSaver.flush();
+            await startPersist;
+            await sketchSaver.flush();
+          } finally {
+            await startPersist;
+          }
 
           const actualSketched = Math.max(res.sketched, sketchedSoFar);
           const finalWei = deliveredSketchWei(actualSketched);

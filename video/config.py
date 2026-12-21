@@ -21,6 +21,7 @@ ENCODE_MICRO_BATCH = max(1, min(16, int(os.environ.get("LTX_ENCODE_MICRO_BATCH",
 
 ANCHOR_INTERNAL_URL = os.environ.get("ANCHOR_INTERNAL_URL", "http://video-anchor-internal:8080").strip().rstrip("/")
 BURST_HEADLESS_HOST = os.environ.get("BURST_HEADLESS_HOST", "").strip()
+KLEIN_BURST_HEADLESS_HOST = os.environ.get("KLEIN_BURST_HEADLESS_HOST", "").strip() or BURST_HEADLESS_HOST
 BURST_PORT = int(os.environ.get("BURST_PORT", "8080"))
 BURST_DEPLOYMENT = os.environ.get("BURST_DEPLOYMENT", "").strip()
 BURST_NAMESPACE = os.environ.get("BURST_NAMESPACE", "video").strip()
@@ -71,12 +72,23 @@ SR_WEIGHTS_MAIN = Path(os.environ.get("SR_WEIGHTS_MAIN", "/app/weights/realesr-g
 SR_WEIGHTS_WDN = Path(os.environ.get("SR_WEIGHTS_WDN", "/app/weights/realesr-general-wdn-x4v3.pth"))
 
 WARMUP_FRAMES_RAW = os.environ.get("LTX_WARMUP_FRAMES", "49,81,105,113,129,137,153").strip()
+WARMUP_ASPECTS_RAW = os.environ.get("LTX_WARMUP_ASPECTS", "16:9").strip()
 WARMUP_REFS = max(1, min(4, int(os.environ.get("LTX_WARMUP_REFS", "2"))))
+CUDAGRAPH_WARMUP_SHAPES_RAW = os.environ.get("LTX_CUDAGRAPH_WARMUP_SHAPES", "137:1,129:2,113:2").strip()
 SP_MAX_TOKENS = 131072
 CUDAGRAPH_MAX_VIDEO_TOKENS = max(16384, int(os.environ.get("LTX_CUDAGRAPH_MAX_VIDEO_TOKENS", "49152")))
 CUDAGRAPH_MAX_AUDIO_TOKENS = max(512, int(os.environ.get("LTX_CUDAGRAPH_MAX_AUDIO_TOKENS", "1024")))
 CUDAGRAPH_TRIM_FREE_BYTES = max(0, int(os.environ.get("LTX_CUDAGRAPH_TRIM_FREE_BYTES", str(52_000_000_000))))
+CUDAGRAPH_PRECAPTURE_MIN_FREE_BYTES = max(
+    CUDAGRAPH_TRIM_FREE_BYTES,
+    int(os.environ.get("LTX_CUDAGRAPH_PRECAPTURE_MIN_FREE_BYTES", str(53_350_000_000))),
+)
 DRIVER_RANK = 0
+
+VIDEO_DIM_STEP = 64
+VIDEO_MIN_DIM = 64
+VIDEO_SPATIAL_SCALE = 32
+VIDEO_TEMPORAL_SCALE = 8
 
 TIER_DIMENSIONS: dict[str, tuple[int, int]] = {
     "draft": (1024, 576),
@@ -84,6 +96,103 @@ TIER_DIMENSIONS: dict[str, tuple[int, int]] = {
     "hd": (1920, 1088),
     "cinema": (1920, 1088),
 }
+
+ASPECT_DIMENSIONS: dict[str, dict[str, tuple[int, int]]] = {
+    "16:9": TIER_DIMENSIONS,
+    "9:16": {
+        "draft": (576, 1024),
+        "standard": (704, 1280),
+        "hd": (1088, 1920),
+        "cinema": (1088, 1920),
+    },
+    "1:1": {
+        "draft": (768, 768),
+        "standard": (896, 896),
+        "hd": (1024, 1024),
+        "cinema": (1024, 1024),
+    },
+    "4:5": {
+        "draft": (640, 832),
+        "standard": (768, 960),
+        "hd": (896, 1152),
+        "cinema": (896, 1152),
+    },
+}
+
+
+def parse_warmup_aspects(raw: str | None = None) -> tuple[str, ...]:
+    source = WARMUP_ASPECTS_RAW if raw is None else raw.strip()
+    parsed: list[str] = []
+    for tok in source.split(","):
+        aspect = tok.strip()
+        if aspect in ASPECT_DIMENSIONS and aspect not in parsed:
+            parsed.append(aspect)
+    return tuple(parsed) if parsed else ("16:9",)
+
+
+def parse_cudagraph_warmup_shapes(raw: str | None = None) -> tuple[tuple[int, int], ...]:
+    source = CUDAGRAPH_WARMUP_SHAPES_RAW if raw is None else raw.strip()
+    if not source:
+        return ()
+    parsed: list[tuple[int, int]] = []
+    for tok in source.split(","):
+        item = tok.strip()
+        if ":" not in item:
+            continue
+        f_str, r_str = item.split(":", 1)
+        f_str = f_str.strip()
+        r_str = r_str.strip()
+        if not (f_str.isdigit() and r_str.isdigit()):
+            continue
+        wf = ((max(49, min(361, int(f_str))) - 1) // VIDEO_TEMPORAL_SCALE) * VIDEO_TEMPORAL_SCALE + 1
+        n_refs = max(0, min(4, int(r_str)))
+        pair = (wf, n_refs)
+        if pair not in parsed:
+            parsed.append(pair)
+    return tuple(parsed)
+
+
+def video_token_count(width: int, height: int, num_frames: int) -> int:
+    snapped = ((max(1, int(num_frames)) - 1) // VIDEO_TEMPORAL_SCALE) * VIDEO_TEMPORAL_SCALE + 1
+    t_lat = (snapped - 1) // VIDEO_TEMPORAL_SCALE + 1
+    return t_lat * (int(width) // VIDEO_SPATIAL_SCALE) * (int(height) // VIDEO_SPATIAL_SCALE)
+
+
+def resolve_dimensions(
+    tier: str,
+    *,
+    aspect: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    num_frames: int = 121,
+) -> tuple[int, int]:
+    if width is None and height is None:
+        if aspect is None:
+            if tier not in TIER_DIMENSIONS:
+                raise ValueError(f"Unknown tier {tier!r}")
+            return TIER_DIMENSIONS[tier]
+        aspect_table = ASPECT_DIMENSIONS.get(aspect)
+        if aspect_table is None:
+            raise ValueError(f"Unsupported aspect {aspect!r}; expected one of {tuple(ASPECT_DIMENSIONS)}")
+        if tier not in aspect_table:
+            raise ValueError(f"Unknown tier {tier!r}")
+        return aspect_table[tier]
+
+    if width is None or height is None:
+        raise ValueError("width and height must both be specified together")
+    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+        raise ValueError(f"width and height must be integers, got {width!r}x{height!r}")
+    if width < VIDEO_MIN_DIM or height < VIDEO_MIN_DIM:
+        raise ValueError(f"width and height must be >= {VIDEO_MIN_DIM}, got {width}x{height}")
+    if width % VIDEO_DIM_STEP != 0 or height % VIDEO_DIM_STEP != 0:
+        raise ValueError(f"width and height must be multiples of {VIDEO_DIM_STEP}, got {width}x{height}")
+    tokens = video_token_count(width, height, num_frames)
+    if tokens > CUDAGRAPH_MAX_VIDEO_TOKENS:
+        raise ValueError(
+            f"Requested {width}x{height} @ {num_frames}f requires {tokens} video tokens, "
+            f"exceeding CUDAGRAPH_MAX_VIDEO_TOKENS={CUDAGRAPH_MAX_VIDEO_TOKENS}"
+        )
+    return width, height
 
 REL_TRANSFORMER_DEV = "diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors"
 REL_TRANSFORMER_DISTILLED = "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors"
@@ -101,6 +210,9 @@ LORA_RELS: dict[str, str] = {
     "refine": "loras/ltx-2.5-22b-ic-lora-refine-details-1.0.safetensors",
     "clean_plate": "loras/ltx-2.5-22b-ic-lora-clean-plate-1.0.safetensors",
     "day_to_night": "loras/ltx-2.5-22b-ic-lora-day-to-night-0.9.safetensors",
+    "layout": "loras/ltx-2.5-22b-ic-lora-layout-to-render-1.0.safetensors",
+    "alpha": "loras/ltx-2.5-22b-ic-lora-alpha-gen-0.9.safetensors",
+    "ingredients": "loras/ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors",
 }
 
 DEV_TRANSFORMER_PATH = MODELS_DIR / REL_TRANSFORMER_DEV

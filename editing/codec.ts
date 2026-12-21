@@ -54,7 +54,18 @@ async function getLibFlac(): Promise<any> {
   if (cachedLibFlac?.isReady?.()) return cachedLibFlac;
   if (!libFlacReadyPromise) {
     libFlacReadyPromise = new Promise((resolve) => {
-      const flac = require('libflacjs/dist/libflac.js');
+      // Node 22+ exposes globalThis.fetch, which causes Emscripten's libflac.min.wasm.js
+      // to call fetch('/abs/path/libflac.min.wasm.wasm') instead of fs.readFileSync.
+      // Temporarily hiding globalThis.fetch during synchronous require() selects the
+      // native Node fs WASM loader (~3.8x faster than asm.js libflac.js).
+      const prevFetch = globalThis.fetch;
+      let flac: any;
+      try {
+        (globalThis as Record<string, unknown>).fetch = undefined;
+        flac = require('libflacjs/dist/libflac.min.wasm.js');
+      } finally {
+        globalThis.fetch = prevFetch;
+      }
       cachedLibFlac = flac;
       if (flac.isReady()) {
         resolve(flac);
@@ -226,23 +237,76 @@ async function decodeFlacToPcm(data: Buffer): Promise<Pcm> {
         channels = frameInfo.channels;
         bits = frameInfo.bitsPerSample;
         const n = frameInfo.blocksize;
-        const ch0 = Buffer.from(buffers[0].buffer, buffers[0].byteOffset, buffers[0].byteLength);
-        const ch1 = channels >= 2 ? Buffer.from(buffers[1].buffer, buffers[1].byteOffset, buffers[1].byteLength) : null;
+        const b0 = buffers[0];
+        const b1 = channels >= 2 ? buffers[1] : null;
         const l = new Float32Array(n);
         const r = new Float32Array(n);
-        const bytesPerSample = Math.max(1, Math.floor(ch0.length / Math.max(1, n)));
-        const scale = bits === 8 ? 128 : bits === 16 ? 32768 : bits === 24 ? 8388608 : 2147483648;
-        const readVal = (buf: Buffer, idx: number): number => {
-          const off = idx * bytesPerSample;
-          if (bytesPerSample === 1) return buf.readInt8(off) / scale;
-          if (bytesPerSample === 2) return buf.readInt16LE(off) / scale;
-          if (bytesPerSample === 3) return buf.readIntLE(off, 3) / scale;
-          return buf.readInt32LE(off) / scale;
-        };
-        for (let i = 0; i < n; i++) {
-          const lv = readVal(ch0, i);
-          l[i] = lv;
-          r[i] = ch1 ? readVal(ch1, i) : lv;
+        const bytesPerSample = Math.max(1, Math.floor(b0.byteLength / Math.max(1, n)));
+        const invScale =
+          bits === 8 ? 1 / 128 : bits === 16 ? 1 / 32768 : bits === 24 ? 1 / 8388608 : 1 / 2147483648;
+
+        if (bytesPerSample === 2 && (b0.byteOffset & 1) === 0 && (!b1 || (b1.byteOffset & 1) === 0)) {
+          const v0 = new Int16Array(b0.buffer, b0.byteOffset, n);
+          if (b1) {
+            const v1 = new Int16Array(b1.buffer, b1.byteOffset, n);
+            for (let i = 0; i < n; i++) {
+              l[i] = v0[i] * invScale;
+              r[i] = v1[i] * invScale;
+            }
+          } else {
+            for (let i = 0; i < n; i++) {
+              const lv = v0[i] * invScale;
+              l[i] = lv;
+              r[i] = lv;
+            }
+          }
+        } else if (bytesPerSample === 3) {
+          if (b1) {
+            for (let i = 0, off = 0; i < n; i++, off += 3) {
+              l[i] = (((b0[off] | (b0[off + 1] << 8) | (b0[off + 2] << 16)) << 8) >> 8) * invScale;
+              r[i] = (((b1[off] | (b1[off + 1] << 8) | (b1[off + 2] << 16)) << 8) >> 8) * invScale;
+            }
+          } else {
+            for (let i = 0, off = 0; i < n; i++, off += 3) {
+              const lv = (((b0[off] | (b0[off + 1] << 8) | (b0[off + 2] << 16)) << 8) >> 8) * invScale;
+              l[i] = lv;
+              r[i] = lv;
+            }
+          }
+        } else if (bytesPerSample === 4 && (b0.byteOffset & 3) === 0 && (!b1 || (b1.byteOffset & 3) === 0)) {
+          const v0 = new Int32Array(b0.buffer, b0.byteOffset, n);
+          if (b1) {
+            const v1 = new Int32Array(b1.buffer, b1.byteOffset, n);
+            for (let i = 0; i < n; i++) {
+              l[i] = v0[i] * invScale;
+              r[i] = v1[i] * invScale;
+            }
+          } else {
+            for (let i = 0; i < n; i++) {
+              const lv = v0[i] * invScale;
+              l[i] = lv;
+              r[i] = lv;
+            }
+          }
+        } else {
+          const ch0 = Buffer.from(b0.buffer, b0.byteOffset, b0.byteLength);
+          const ch1 = b1 ? Buffer.from(b1.buffer, b1.byteOffset, b1.byteLength) : null;
+          for (let i = 0, off = 0; i < n; i++, off += bytesPerSample) {
+            const lv =
+              (bytesPerSample === 1
+                ? ch0.readInt8(off)
+                : bytesPerSample === 2
+                  ? ch0.readInt16LE(off)
+                  : ch0.readInt32LE(off)) * invScale;
+            l[i] = lv;
+            r[i] = ch1
+              ? (bytesPerSample === 1
+                  ? ch1.readInt8(off)
+                  : bytesPerSample === 2
+                    ? ch1.readInt16LE(off)
+                    : ch1.readInt32LE(off)) * invScale
+              : lv;
+          }
         }
         leftChunks.push(l);
         rightChunks.push(r);

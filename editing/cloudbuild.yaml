@@ -1,0 +1,42 @@
+steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: stage-analyze-models
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        mkdir -p models
+        gcloud storage cp \
+          "gs://rawchunks-acestep-us-central1/cleanroom/beat-this-live/latest/beat-live.onnx" \
+          models/beat-live.onnx
+        gcloud storage cp \
+          "gs://rawchunks-acestep-us-central1/cleanroom/beat-this-live/latest/sha256.json" \
+          models/beat-live.sha256.json
+        gcloud storage cp \
+          "gs://rawchunks-acestep-us-central1/cleanroom/skey/latest/skey-clean.onnx" \
+          models/skey-clean.onnx
+        gcloud storage cp \
+          "gs://rawchunks-acestep-us-central1/cleanroom/skey/latest/sha256.json" \
+          models/skey-clean.sha256.json
+        echo "a39bdba8993172b3c8acf3d78397e873824bff41a24f4e4faebb50aa122fa609  models/beat-live.onnx" | sha256sum -c -
+        echo "6c3ee76581bc5f592f401fa86632f961c285274a18778e811069816f78daa826  models/skey-clean.onnx" | sha256sum -c -
+
+  - name: gcr.io/cloud-builders/docker
+    id: build-analyze
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        docker build -t "${_IMAGE_TAG}" .
+        docker push "${_IMAGE_TAG}"
+
+substitutions:
+  _IMAGE_TAG: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze:latest
+
+options:
+  machineType: E2_HIGHCPU_8
+  diskSizeGb: 60
+  logging: CLOUD_LOGGING_ONLY
+timeout: 900s

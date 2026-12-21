@@ -204,8 +204,9 @@ export async function syncLicensedRemixEarnings(allSongIds: string[]): Promise<v
       if (!network || !activeSet.has(network)) continue;
       const gross = BigInt(Math.round(Number(r.license_price) * 1_000_000));
       if (gross <= 0n) continue;
+      const licensee = normalizeAddress(r.payer);
       await recordSongEarning({
-        id: `lic:${mode}:${r.remix_id}`,
+        id: `lic:${mode}:${r.song_id}:${licensee}`,
         songId: r.song_id,
         creator: r.parent_creator,
         network,
@@ -213,8 +214,8 @@ export async function syncLicensedRemixEarnings(allSongIds: string[]): Promise<v
         grossAtomics: gross,
         creatorAtomics: computeCreatorShare(gross),
         streamedMs: 0n,
-        txHash: r.remix_tx_hash?.[mode] ?? null,
-        payer: r.payer,
+        txHash: null,
+        payer: licensee,
         createdAt: r.created_at,
       });
     }

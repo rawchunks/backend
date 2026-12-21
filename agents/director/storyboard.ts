@@ -39,15 +39,15 @@ import {
   syncReplacedAsset,
 } from './plan.js';
 import {
+  buildRevisionInstruction,
+  buildSectionInstruction,
+  buildWorldCompletionInstruction,
+  buildWorldInstruction,
   COMPLETE_WORLD_REFS_TOOLS,
-  REVISION_SYSTEM_INSTRUCTION,
-  SECTION_SYSTEM_INSTRUCTION,
   SET_SECTION_TOOL,
   STORYBOARD_TOOLS,
   TAKE_REPAIR_INSTRUCTION,
   TAKE_REPAIR_TOOLS,
-  WORLD_COMPLETION_SYSTEM_INSTRUCTION,
-  WORLD_SYSTEM_INSTRUCTION,
   WORLD_TOOLS,
 } from './prompts.js';
 import {
@@ -507,7 +507,7 @@ async function executeTool(
 
   if (name === 'read_skill') {
     const rawSkill = String(args.skill || '').trim() as Skill;
-    const allowed: Skill[] = ['flux', 'video'];
+    const allowed: Skill[] = ['flux', 'video', 'story'];
     if (!allowed.includes(rawSkill)) {
       return { isError: true, result: { ok: false, error: `Unknown skill "${rawSkill}". Available: ${allowed.join(', ')}` } };
     }
@@ -708,6 +708,12 @@ async function runFreshParallelPlan(opts: {
         });
 
         const completionInput = JSON.stringify({
+          song: {
+            title: activeScore.title,
+            vocal: activeScore.vocal,
+            vocalLanguage: activeScore.vocalLanguage,
+            ...(activeScore.vocalCast ? { vocalCast: activeScore.vocalCast } : {}),
+          },
           bible: {
             concept: plan.bible.concept,
             look: plan.bible.look,
@@ -736,7 +742,7 @@ async function runFreshParallelPlan(opts: {
           const compRes = await streamInteraction(
             {
               model: DIRECTOR_MODEL,
-              system_instruction: WORLD_COMPLETION_SYSTEM_INSTRUCTION,
+              system_instruction: buildWorldCompletionInstruction(activeScore.genres, wip.style),
               tools: COMPLETE_WORLD_REFS_TOOLS,
               input: `${completionInput}\n\nCall complete_world_refs with 0 to ${remainingSlots} genuinely needed missing references.`,
               generation_config: {
@@ -801,7 +807,7 @@ async function runFreshParallelPlan(opts: {
     const maxNewRefs = Math.max(0, MAX_ASSETS - plan.bible.assets.length);
     const expectedSectionIds = activeScore.sections.map((s) => s.id);
     const worldRes = await runValidatedTool<Record<string, any>>({
-      systemInstruction: WORLD_SYSTEM_INSTRUCTION,
+      systemInstruction: buildWorldInstruction(activeScore.genres, wip.style),
       tools: WORLD_TOOLS,
       toolName: 'set_world',
       input: worldInput,
@@ -990,6 +996,8 @@ async function runFreshParallelPlan(opts: {
           energy: s.energy,
           location: prev?.location,
           notes: prev?.notes ?? '',
+          ...(prev?.entryVisual ? { entryVisual: prev.entryVisual } : {}),
+          ...(prev?.exitBridge ? { exitBridge: prev.exitBridge } : {}),
           shots: [],
         };
       });
@@ -1006,6 +1014,7 @@ async function runFreshParallelPlan(opts: {
   });
 
   let sectionsDone = 0;
+  const sectionInstruction = buildSectionInstruction(activeScore.genres, wip.style);
 
   const sectionsPromise = runPool(
     plan.sections,
@@ -1020,7 +1029,7 @@ async function runFreshParallelPlan(opts: {
 
       let lastErrors: string[] = [];
       const secOut = await runValidatedTool<{ shots: Shot[]; notes: string }>({
-        systemInstruction: SECTION_SYSTEM_INSTRUCTION,
+        systemInstruction: sectionInstruction,
         tools: [SET_SECTION_TOOL],
         toolName: 'set_section',
         input: initialInput,
@@ -1204,6 +1213,7 @@ export async function runDirectorTurn(opts: Options): Promise<Wip> {
         mergePlanIntoLatest(latest, wip, { sectionId, shotId });
         latest.messages = mergeMessagesById(latest.messages, wip.messages);
         latest.quality = wip.quality;
+        if (wip.style) latest.style = wip.style;
         latest.sketchPromptPending = wip.sketchPromptPending;
         latest.error = wip.error ?? null;
         latest.stage = deriveStage(latest);
@@ -1265,12 +1275,13 @@ export async function runDirectorTurn(opts: Options): Promise<Wip> {
       .join('\n\n');
 
     let nextInput: unknown = textPrompt;
+    const revisionInstruction = buildRevisionInstruction(score.genres, wip.style);
 
     for (let turn = 0; turn < MAX_REACT_TURNS; turn++) {
       if (signal?.aborted) throw new CancelledError();
       const reqPayload: Record<string, unknown> = {
         model: DIRECTOR_MODEL,
-        system_instruction: REVISION_SYSTEM_INSTRUCTION,
+        system_instruction: revisionInstruction,
         tools: STORYBOARD_TOOLS,
         input: nextInput,
         generation_config: {

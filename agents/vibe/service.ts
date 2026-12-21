@@ -1,11 +1,12 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomInt } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { cacheGet, cached } from '../../databases/cache.js';
 import { assertPublicUrl } from '../../storage/http.js';
 import { completeChat, streamText, streamToolTurn, type Usage } from '../llm.js';
 import { analyzeAudioVibe, type AudioVibe } from './audio.js';
-import { CRAFT_INDEX, getCraft, renderCraftCard, type Craft } from './craft.js';
+import { CRAFT_IDS, CRAFT_INDEX, getCraft, renderCraftCard, type Craft } from './craft.js';
 import {
+  GENRE_IDS,
   GENRE_INDEX,
   computeBudget,
   getGenre,
@@ -15,9 +16,10 @@ import {
   type Genre,
   type Profile,
 } from './genres.js';
-import { LYRICS_SYSTEM_PROMPT } from './lyrics.js';
+import { LYRICS_SYSTEM_PROMPT, VERBATIM_LYRICS_SYSTEM_PROMPT, type Mode } from './lyrics.js';
 import {
   PARAMETERS_LIBRARY,
+  ROOT_NOTES,
   getParametersLibraryContext,
   normalizeBpm,
   normalizeDuration,
@@ -27,6 +29,7 @@ import {
   type Language,
   type Meter,
 } from './parameters.js';
+import { getBriefSkill } from './skills.js';
 import {
   TAG_CATALOG_PROMPT,
   buildTagResponseSchema,
@@ -38,7 +41,7 @@ import { BRIEF_TOOLS, parseToolArgs } from './tools.js';
 export const SONGWRITER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
 export const VISION_PROMPT_MODEL = 'nvidia/Nemotron-3.5-Super-VL';
 export const VISION_SYSTEM_PROMPT =
-  'Translate this image into a concrete human emotional story, setting, physical details, natural lighting mood, and real playable musical instruments or vocal feel for songwriting. Return strictly valid JSON. Even when artwork shows stylized lines or glowing color, describe real playable instruments, vocal timbres, and human emotion rather than audio-engineering test measurements or technical terminology. Be vivid, grounded, and concise.';
+  'Translate this image into a concrete human emotional story, setting, physical details, natural lighting mood, and real playable musical instruments or vocal feel for songwriting. Return strictly valid JSON. Even when artwork shows stylized lines or vivid color, describe real playable instruments, vocal timbres, and human emotion rather than audio-engineering test measurements or technical terminology. Be vivid, grounded, and concise.';
 
 const VISION_CACHE_L2_TTL_SEC = 3600;
 const VISION_CACHE_L1_TTL_MS = 60_000;
@@ -82,13 +85,7 @@ const VISION_RESPONSE_SCHEMA: Record<string, unknown> = Object.freeze({
 });
 
 const BRIEF_SYSTEM_PROMPT: string = [
-  'You are the Studio Songwriter and Producer Agent.',
-  'Call `set_title`, `set_prompt`, `set_vocal_config`, `set_global_parameters`, and `set_creative_blueprint` in parallel in this turn.',
-  'Rules:',
-  `- set_prompt: write 130-190 chars (max ${MAX_PROMPT_CHARS}) as 1-2 complete, self-contained musical phrases describing real playable instruments, vocal feel, groove pocket, and arrangement arc in vivid musical language (never technical audio-test measurements, and do not repeat genre, mood, or vocal tag names).`,
-  `- set_global_parameters: choose BPM, meter, key, and duration matching the chosen genre priors. If measured audio includes bpm, honor it unless the user text explicitly asks for a different tempo. If measured audio includes keyScale with keyConfidence >= ${KEY_CONFIDENCE_THRESHOLD}, honor it unless the user text overrides.`,
-  '- set_vocal_config: set instrumental=true ONLY when the user explicitly requests an instrumental or beat with no vocals. When user text is empty (image-only or hum-only), default instrumental=false unless an instrumental track was explicitly requested. Choose the exact authoritative ISO language code matching user text or sung/spoken transcript.',
-  '- set_creative_blueprint: choose 1 exact genre ID (plus optional blend ID for fusions) and 1 exact craft ID. Ground storySeed and all 3 sensoryAnchors in tactile everyday human life (rooms, weather, streets, food, objects, gestures) drawn from the full breadth of organic, band, vocal, acoustic, and electronic traditions. When audio is attached, reserve inputKind="lyrics" strictly for clear multi-word sung phrases (2+ words); treat isolated single-word or boilerplate transcription artifacts (e.g. "you", "yeah", "thank you") on melodic clips as inputKind="hum", and spoken creative direction as inputKind="speech_brief". For hum-only inputs with no user text, match the genre and mood organically to the measured key, tempo, and contour across all 7 genre pillars (for example, bright major-key upbeat hums fit pop, funk, soul, indie, folk, bossa, or rock rather than dark nocturnal tropes), and invent a grounded everyday human story matching the scene or melodic arc.',
+  getBriefSkill(),
   '',
   GENRE_INDEX,
   '',
@@ -96,6 +93,41 @@ const BRIEF_SYSTEM_PROMPT: string = [
   '',
   getParametersLibraryContext(),
 ].join('\n');
+
+const SYLLABLE_TIMED_LANGUAGES = new Set([
+  'bn', 'ca', 'es', 'fr', 'hi', 'id', 'it', 'ms', 'pa', 'pt', 'ro', 'sw', 'ta', 'te', 'tl', 'tr',
+]);
+const TONAL_OR_MORA_LANGUAGES = new Set(['ja', 'ko', 'th', 'vi', 'yue', 'zh']);
+
+function buildCrossLanguageCue(vocalLanguage: string): string {
+  const cadence = SYLLABLE_TIMED_LANGUAGES.has(vocalLanguage)
+    ? 'honor syllable-timed cadence and crisp vowel-matched rhymes native to this language'
+    : TONAL_OR_MORA_LANGUAGES.has(vocalLanguage)
+      ? 'honor natural tonal/mora phrasing and phonetic rhymes native to this language'
+      : 'honor natural stress-timed phrasing and phonetic rhymes native to this language';
+  return `Write all sung lyrics natively in ISO language "${vocalLanguage}" (never translated English idioms); ${cadence}, and keep [Bracketed] structural and delivery tags in English.`;
+}
+
+function sampleDefaultPalette(includeKey: boolean): string {
+  const genreId = GENRE_IDS[randomInt(GENRE_IDS.length)];
+  const profile = getGenre(genreId)!;
+  const craftId = CRAFT_IDS[randomInt(CRAFT_IDS.length)];
+  const mood = profile.mood[randomInt(profile.mood.length)];
+  let keySegment = '';
+  if (includeKey) {
+    const root = ROOT_NOTES[randomInt(ROOT_NOTES.length)];
+    const scale =
+      profile.keyBias === 'major'
+        ? 'major'
+        : profile.keyBias === 'minor'
+          ? 'minor'
+          : randomInt(2) === 0
+            ? 'major'
+            : 'minor';
+    keySegment = `, key=${root} ${scale}`;
+  }
+  return `Bare-Input Tie-Breaker (use ONLY when User Prompt is empty or a bare greeting with zero topic, story, emotion, genre, style, or lyrics; ignore completely for any story, lyrics, or single-word genre or mood): genre=${genreId}, craft=${craftId}, mood=${mood}${keySegment}`;
+}
 
 export interface Scene {
   readonly objects: string[];
@@ -106,6 +138,8 @@ export interface Scene {
 }
 
 export interface Blueprint {
+  readonly lyricsMode: Mode;
+  readonly customStructure?: boolean;
   readonly genre: Genre;
   readonly blend?: Genre;
   readonly craft: Craft;
@@ -366,9 +400,19 @@ function formatBudgetSchedule(
   bpm: number,
   meter: Meter,
   durationSec: number,
+  customStructure = false,
 ): string {
   const meterLabel =
     PARAMETERS_LIBRARY.timeSignature.values.find((t) => t.id === meter)?.label ?? `${meter}/4`;
+  if (customStructure) {
+    const verseSyl = budget.sections.find((s) => s.tag.startsWith('[Verse'))?.syllables ?? [6, 9];
+    const chorusSyl = budget.sections.find((s) => s.tag === '[Chorus]')?.syllables ?? [5, 8];
+    return [
+      `[USER-SPECIFIED STRUCTURE OVERRIDES DEFAULT TIMELINE: ${durationSec}s @ ${bpm} BPM in ${meterLabel} = ${budget.totalBars} total bars]`,
+      '- Emit ONLY the exact sections and counts requested by the user (omit unrequested [Verse 2], [Pre-Chorus], [Bridge], or mid-song [Instrumental]/[Breakdown] blocks).',
+      `- Pacing Reference: Verse ~${verseSyl[0]}-${verseSyl[1]} syllables/line, Chorus ~${chorusSyl[0]}-${chorusSyl[1]} syllables/line; stack 2-3 [Bracket] header tags directly above the first sung line of every section.`,
+    ].join('\n');
+  }
   return [
     `[STRUCTURAL BUDGET: ${durationSec}s @ ${bpm} BPM in ${meterLabel} = ${budget.totalBars} total bars (${budget.sungBars} sung bars)]`,
     ...budget.sections.map((section) => {
@@ -385,6 +429,8 @@ function formatBudgetSchedule(
 
 export async function streamSongLyrics(params: {
   userPrompt: string;
+  lyricsMode?: Mode;
+  customStructure?: boolean;
   sonicPrompt?: string;
   title?: string;
   vocalLanguage?: string;
@@ -404,10 +450,43 @@ export async function streamSongLyrics(params: {
   onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
 }): Promise<string> {
+  const mode: Mode = params.lyricsMode ?? 'generate';
+  const rawPrompt = params.userPrompt.trim();
   const profile: Profile | undefined = params.genre ? getGenre(params.genre) : undefined;
   const blendProfile: Profile | undefined = params.blend ? getGenre(params.blend) : undefined;
-  const voice = params.craft ? getCraft(params.craft) : undefined;
 
+  if (mode === 'verbatim') {
+    const verbatimMaxTokens = Math.max(1200, Math.min(2400, Math.ceil(rawPrompt.length * 0.6) + 400));
+    const verbatimUser = [
+      'User-Provided Verbatim Lyrics (preserve every sung line 100% word-for-word, in exact order; strip non-lyric instructions; stack 2-3 total [Bracket] tags directly above each section):',
+      rawPrompt,
+      '',
+      params.title ? `Song Title: ${params.title}` : '',
+      params.vocalProfile ? `Vocal Direction: ${params.vocalProfile}` : '',
+      profile ? `Genre Delivery Reference: ${profile.id} (Idiomatic cues: ${profile.cues.join(', ')})` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    return streamText({
+      model: SONGWRITER_MODEL,
+      messages: [
+        { role: 'system', content: VERBATIM_LYRICS_SYSTEM_PROMPT },
+        { role: 'user', content: verbatimUser },
+      ],
+      temperature: 0.1,
+      topP: 0.9,
+      presencePenalty: 0,
+      maxTokens: verbatimMaxTokens,
+      timeoutMs: LYRICS_TIMEOUT_MS,
+      onDelta: params.onDelta,
+      onUsage: params.onUsage,
+      signal: params.signal,
+      errorPrefix: 'Lyrics stream',
+    });
+  }
+
+  const voice = params.craft ? getCraft(params.craft) : undefined;
   const blocks: string[] = [];
 
   if (profile) {
@@ -418,7 +497,15 @@ export async function streamSongLyrics(params: {
   }
   if (profile && params.bpm && params.timeSignature && params.audioDuration) {
     const budget = computeBudget(params.bpm, params.timeSignature, params.audioDuration, profile);
-    blocks.push(formatBudgetSchedule(budget, params.bpm, params.timeSignature, params.audioDuration));
+    blocks.push(
+      formatBudgetSchedule(
+        budget,
+        params.bpm,
+        params.timeSignature,
+        params.audioDuration,
+        Boolean(params.customStructure),
+      ),
+    );
   }
 
   const meterLabel = params.timeSignature
@@ -436,7 +523,11 @@ export async function streamSongLyrics(params: {
     .join(' | ');
 
   const details = [
-    params.userPrompt.trim() ? `User Vibe Prompt: ${params.userPrompt.trim()}` : '',
+    rawPrompt
+      ? mode === 'partial'
+        ? `USER-PROVIDED VERBATIM LINES & INSTRUCTIONS (keep every lyric line supplied by the user 100% word-for-word in its designated section—never alter, paraphrase, or omit any user line; compose only the remaining sections requested in matching language, meter, tone, and audible end-rhymes):\n${rawPrompt}`
+        : `User Vibe Prompt: ${rawPrompt}`
+      : '',
     params.title ? `Song Title: ${params.title}` : '',
     params.sonicPrompt
       ? `Silent Production Context (DO NOT sing, quote, or mention these instruments/mix terms in lyrics): ${params.sonicPrompt}`
@@ -444,15 +535,15 @@ export async function streamSongLyrics(params: {
     params.vocalProfile ? `Vocal Direction: ${params.vocalProfile}` : '',
     musicalContext ? `Musical Context: ${musicalContext}` : '',
     params.storySeed ? `Story Premise: ${params.storySeed}` : '',
-    params.sensoryAnchors && params.sensoryAnchors.length > 0
-      ? `Concrete Sensory Anchors: ${params.sensoryAnchors.join(' | ')}`
+    mode === 'generate' && params.sensoryAnchors && params.sensoryAnchors.length > 0
+      ? `Sensory Motifs (weave naturally into rhymed imagery, never paste verbatim): ${params.sensoryAnchors.join(' | ')}`
       : '',
-    params.hookLine ? `Central Chorus Hook: ${params.hookLine}` : '',
+    mode === 'generate' && params.hookLine ? `Central Chorus Hook: ${params.hookLine}` : '',
     params.sungLines
       ? `Sung Lines From User Clip (incorporate verbatim and build around them): "${params.sungLines}"`
       : '',
     params.vocalLanguage && params.vocalLanguage !== 'en'
-      ? `Write all sung lyrics in ISO language "${params.vocalLanguage}" (keep [Bracketed] structural and delivery tags in English).`
+      ? buildCrossLanguageCue(params.vocalLanguage)
       : '',
   ]
     .filter(Boolean)
@@ -468,9 +559,9 @@ export async function streamSongLyrics(params: {
       { role: 'system', content: LYRICS_SYSTEM_PROMPT },
       { role: 'user', content: blocks.join('\n\n') },
     ],
-    temperature: 0.9,
-    topP: 0.95,
-    presencePenalty: 0.2,
+    temperature: mode === 'partial' ? 0.72 : 0.85,
+    topP: 0.92,
+    presencePenalty: 0,
     maxTokens: 1200,
     timeoutMs: LYRICS_TIMEOUT_MS,
     onDelta: params.onDelta,
@@ -484,6 +575,7 @@ function buildBriefUserMessage(params: {
   rawUserPrompt: string;
   scene: Scene | null;
   audio: AudioVibe | null;
+  defaultPalette: string;
 }): string {
   const sections: string[] = [];
 
@@ -502,6 +594,7 @@ function buildBriefUserMessage(params: {
       })}`,
     );
   }
+  sections.push(params.defaultPalette);
 
   return sections.join('\n\n');
 }
@@ -509,6 +602,11 @@ function buildBriefUserMessage(params: {
 function parseInputKind(raw: unknown): Blueprint['inputKind'] {
   if (raw === 'lyrics' || raw === 'hum' || raw === 'speech_brief') return raw;
   return undefined;
+}
+
+function parseLyricsMode(raw: unknown): Mode {
+  if (raw === 'verbatim' || raw === 'partial' || raw === 'generate') return raw;
+  return 'generate';
 }
 
 export async function runVibeAgentStream(params: {
@@ -605,11 +703,13 @@ export async function runVibeAgentStream(params: {
     coreFieldsEmitted: 0,
   };
 
-  if (measuredBpm !== undefined) {
-    emit({ type: 'field', field: 'bpm', value: measuredBpm });
-  }
-  if (measuredKey !== undefined) {
-    emit({ type: 'field', field: 'keyScale', value: measuredKey });
+  if (!rawUserPrompt) {
+    if (measuredBpm !== undefined) {
+      emit({ type: 'field', field: 'bpm', value: measuredBpm });
+    }
+    if (measuredKey !== undefined) {
+      emit({ type: 'field', field: 'keyScale', value: measuredKey });
+    }
   }
 
   emit({ type: 'status', step: 'Shaping sound and structure...' });
@@ -618,8 +718,10 @@ export async function runVibeAgentStream(params: {
     rawUserPrompt,
     scene: visualScene,
     audio: audioAnalysis,
+    defaultPalette: sampleDefaultPalette(measuredKey === undefined),
   });
 
+  let detectedVocalLanguage: Language | undefined = audioLanguage;
   const briefT0 = performance.now();
   let briefUsage: Usage | undefined;
 
@@ -631,8 +733,8 @@ export async function runVibeAgentStream(params: {
     ],
     tools: BRIEF_TOOLS,
     toolChoice: 'required',
-    temperature: rawUserPrompt ? 0.55 : 0.75,
-    topP: 0.9,
+    temperature: rawUserPrompt ? 0.65 : 0.75,
+    topP: 0.92,
     forceNonemptyContent: true,
     maxTokens: 900,
     timeoutMs: BRIEF_TIMEOUT_MS,
@@ -668,8 +770,10 @@ export async function runVibeAgentStream(params: {
         }
         case 'set_vocal_config': {
           const canRequestInstrumental = Boolean(rawUserPrompt || audioAnalysis?.transcript.trim());
-          const isInst = canRequestInstrumental && Boolean(args.instrumental);
+          const allowsInstrumental = !state.blueprint || state.blueprint.lyricsMode === 'generate';
+          const isInst = canRequestInstrumental && allowsInstrumental && Boolean(args.instrumental);
           const lang = normalizeLanguage(args.vocalLanguage) ?? audioLanguage;
+          if (lang) detectedVocalLanguage = lang;
           state.instrumental = isInst;
           state.coreFieldsEmitted += 1;
           emit({ type: 'field', field: 'instrumental', value: isInst });
@@ -716,6 +820,8 @@ export async function runVibeAgentStream(params: {
           const blendProfile = getGenre(args.blend);
           const validBlend =
             blendProfile && blendProfile.id !== genreProfile.id ? blendProfile.id : undefined;
+          const lyricsMode = parseLyricsMode(args.lyricsMode);
+          const customStructure = Boolean(args.customStructure);
           const vocalProfile =
             typeof args.vocalProfile === 'string' ? normalizeWhitespace(args.vocalProfile) : '';
           const storySeed =
@@ -725,7 +831,18 @@ export async function runVibeAgentStream(params: {
             typeof args.hookLine === 'string' ? normalizeWhitespace(args.hookLine) : '';
           const inputKind = parseInputKind(args.inputKind);
 
+          if (lyricsMode !== 'generate' && state.instrumental) {
+            state.instrumental = false;
+            emit({ type: 'field', field: 'instrumental', value: false });
+            if (detectedVocalLanguage) {
+              state.vocalLanguage = detectedVocalLanguage;
+              emit({ type: 'field', field: 'vocalLanguage', value: detectedVocalLanguage });
+            }
+          }
+
           state.blueprint = {
+            lyricsMode,
+            ...(customStructure ? { customStructure: true } : {}),
             genre: genreProfile.id,
             ...(validBlend ? { blend: validBlend } : {}),
             craft: craftVoice.id,
@@ -830,6 +947,8 @@ export async function runVibeAgentStream(params: {
     let usage: Usage | undefined;
     await streamSongLyrics({
       userPrompt: lyricsPrompt,
+      lyricsMode: state.blueprint?.lyricsMode,
+      customStructure: state.blueprint?.customStructure,
       sonicPrompt: state.prompt || undefined,
       title: state.title || undefined,
       vocalLanguage: state.vocalLanguage,

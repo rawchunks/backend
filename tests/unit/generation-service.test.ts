@@ -9,9 +9,10 @@ vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {})
 vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
-  releaseTask: vi.fn(), queryResult: vi.fn(), voiceSwap: vi.fn(), voiceInstant: vi.fn(), isVoiceOneshotReady: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
+  releaseTask: vi.fn(), queryResult: vi.fn(), voiceSwap: vi.fn(), voiceInstant: vi.fn(), isVoiceOneshotReady: vi.fn(), createSong: vi.fn(), deleteSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(),
   addSongToAlbum: vi.fn(), getAlbumById: vi.fn(),
   resolveVoice: vi.fn(), ensureCleanInstantSample: vi.fn(), persistAudioToR2: vi.fn(),
+  classifyPromptIntake: vi.fn(),
 }));
 vi.mock('../../generation/client.js', async () => ({
   ...(await vi.importActual<any>('../../generation/client.js')),
@@ -23,7 +24,7 @@ vi.mock('../../generation/client.js', async () => ({
     isVoiceOneshotReady: mocks.isVoiceOneshotReady,
   },
 }));
-vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
+vi.mock('../../databases/songs.js', () => ({ createSong: mocks.createSong, deleteSong: mocks.deleteSong, finalizeSong: mocks.finalizeSong, getSongById: mocks.getSongById, countUntitledSongsByCreator: mocks.countUntitledSongsByCreator }));
 vi.mock('../../databases/albums.js', () => ({ addSongToAlbum: mocks.addSongToAlbum, getAlbumById: mocks.getAlbumById }));
 vi.mock('../../voice/service.js', async () => {
   const actual = await vi.importActual<typeof import('../../voice/service.js')>('../../voice/service.js');
@@ -34,7 +35,8 @@ vi.mock('../../voice/service.js', async () => {
   };
 });
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: mocks.persistAudioToR2, serveMedia: vi.fn() }));
-import { Service, service } from '../../generation/service.js';
+vi.mock('../../generation/intake.js', () => ({ classifyPromptIntake: mocks.classifyPromptIntake }));
+import { Service, buildConditioningPrompt, service } from '../../generation/service.js';
 import { generationRouter } from '../../generation/router.js';
 
 const base = { creatorAddress: '0xABCDEF012345', prompt: 'a soulful song', lyrics: '  [Verse]\nHello  ' };
@@ -49,6 +51,7 @@ beforeEach(() => {
   mocks.releaseTask.mockResolvedValue({ task_id: 'task-1', status: 'pending' });
   mocks.queryResult.mockResolvedValue({ results: {} });
   mocks.createSong.mockImplementation(async (input) => input);
+  mocks.deleteSong.mockResolvedValue(true);
   mocks.countUntitledSongsByCreator.mockResolvedValue(0);
   mocks.getSongById.mockImplementation(async (id) => id === 'song-1' ? parent : null);
   mocks.finalizeSong.mockResolvedValue(undefined);
@@ -60,6 +63,11 @@ beforeEach(() => {
   mocks.voiceInstant.mockResolvedValue({ task_id: 'inst-1', status: 'ready', audio_url: 'https://worker.test/instant.wav', vocal_url: 'https://worker.test/instant-vocal.wav' });
   mocks.isVoiceOneshotReady.mockResolvedValue(false);
   mocks.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
+  mocks.classifyPromptIntake.mockImplementation(async (prompt: string) => ({
+    kind: 'style_only',
+    caption: prompt,
+    lyrics: '',
+  }));
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -651,5 +659,225 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     expect(frames.map((f) => f.progress)).toEqual([88, 90, 93, 96, 100]);
     expect(frames.at(-1)).toMatchObject({ status: 'ready', progress: 100 });
     await app.close();
+  });
+});
+
+describe('generation Service: CONTROL intake routing, conditioning tags and CoT flags', () => {
+  it('front-loads conditioning tags with clean punctuation and word-boundary deduplication', () => {
+    expect(buildConditioningPrompt('Yo, yo!', ['Grunge'])).toBe('Grunge. Yo, yo!');
+    expect(buildConditioningPrompt('Pulsing 134 BPM techno-trance core.', ['Trap', 'Crisp', 'Dark']))
+      .toBe('Trap, Crisp, Dark. Pulsing 134 BPM techno-trance core.');
+    expect(buildConditioningPrompt('Draw a popular swarm of trapped bedrock sounds, soulful and cleansed', [
+      'Raw', 'Pop', 'Warm', 'Trap', 'Rock', 'Soul', 'Clean',
+    ])).toBe('Raw, Pop, Warm, Trap, Rock, Soul, Clean. Draw a popular swarm of trapped bedrock sounds, soulful and cleansed');
+    expect(buildConditioningPrompt('80s Synth-Pop groove with raw guitars and warm tape', ['Pop', 'Raw', 'Warm']))
+      .toBe('Pop. 80s Synth-Pop groove with raw guitars and warm tape');
+    expect(buildConditioningPrompt(', - !', ['House', 'Dark'])).toBe('House, Dark');
+  });
+
+  it('routes Case A lyrics_only pasted into PROMPT directly to sample_mode=false with CoT caption when tags are empty', async () => {
+    contexts.delete('task-1');
+    const pasted = '[Verse 1]\nExcess is Salvation\nWhat is Salvation?';
+    mocks.classifyPromptIntake.mockResolvedValueOnce({
+      kind: 'lyrics_only',
+      caption: '',
+      lyrics: pasted,
+      vocalLanguage: 'en',
+    });
+
+    const result = await api.initiateGeneration({ creatorAddress: base.creatorAddress, prompt: pasted });
+    expect(mocks.classifyPromptIntake).toHaveBeenCalledTimes(1);
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: '',
+      lyrics: pasted,
+      sample_mode: false,
+      sample_query: undefined,
+      vocal_language: 'en',
+      use_cot_caption: true,
+      use_cot_language: false,
+      use_cot_metas: true,
+    });
+    expect(result.lyrics).toBe(pasted);
+  });
+
+  it('routes Case A mixed style+lyrics in PROMPT to sample_mode=false with front-loaded tags and verbatim lyrics', async () => {
+    contexts.delete('task-1');
+    mocks.classifyPromptIntake.mockResolvedValueOnce({
+      kind: 'mixed',
+      caption: 'Deep techno/trance, dystopian narrating voice',
+      lyrics: 'Excess is Salvation\nThere are days\nWhen there is no day',
+      vocalLanguage: 'en',
+    });
+
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Deep techno/trance: "Excess is Salvation\nThere are days\nWhen there is no day"',
+      genres: ['House', 'Dubstep'],
+      mood: ['Dark'],
+      bpm: 134,
+      keyScale: 'F# minor',
+      timeSignature: '4',
+      audioDuration: 240,
+    });
+
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: 'House, Dubstep, Dark. Deep techno/trance, dystopian narrating voice',
+      lyrics: 'Excess is Salvation\nThere are days\nWhen there is no day',
+      sample_mode: false,
+      vocal_language: 'en',
+      use_cot_caption: false,
+      use_cot_language: false,
+      use_cot_metas: false,
+    });
+  });
+
+  it('fires classifyPromptIntake without awaiting in prepareOverlap and collects it once during initiateGeneration', async () => {
+    contexts.delete('task-1');
+    let resolveIntake!: (val: any) => void;
+    mocks.classifyPromptIntake.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveIntake = resolve; }),
+    );
+
+    const params = { creatorAddress: base.creatorAddress, prompt: 'Warm blues ballad with guitar solo' };
+    // prepareOverlap must resolve immediately even while classifyPromptIntake is still pending
+    await api.prepareOverlap(params);
+    expect(mocks.classifyPromptIntake).toHaveBeenCalledTimes(1);
+
+    const initPromise = api.initiateGeneration(params);
+    // createSong runs concurrently while intake is still pending
+    await vi.waitFor(() => expect(mocks.createSong).toHaveBeenCalledTimes(2));
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
+
+    resolveIntake({ kind: 'style_only', caption: params.prompt, lyrics: '' });
+    await initPromise;
+
+    expect(mocks.classifyPromptIntake).toHaveBeenCalledTimes(1);
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: params.prompt,
+      sample_mode: true,
+      sample_query: params.prompt,
+      vocal_language: 'unknown',
+      use_cot_metas: false,
+      use_cot_caption: false,
+      use_cot_language: false,
+    });
+  });
+
+  it('aborts in-flight prepareOverlap intake cleanly when album validation fails before payment', async () => {
+    let observedSignal: AbortSignal | undefined;
+    mocks.classifyPromptIntake.mockImplementationOnce((_prompt: string, signal?: AbortSignal) => {
+      observedSignal = signal;
+      return new Promise(() => {});
+    });
+    mocks.getAlbumById.mockResolvedValueOnce(null);
+
+    const params = { creatorAddress: `0x${'a'.repeat(40)}`, prompt: 'Dark techno groove', albumId: 'alb-missing' };
+    await expect(api.prepareOverlap(params)).rejects.toMatchObject({ statusCode: 404 });
+    expect(observedSignal?.aborted).toBe(true);
+  });
+
+  it('rolls back newly created pending songs when classifyPromptIntake rejects during overlap', async () => {
+    mocks.classifyPromptIntake.mockRejectedValueOnce(Object.assign(new Error('Prompt intake failed'), { statusCode: 502 }));
+
+    await expect(api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Deep techno with spoken lyrics',
+    })).rejects.toMatchObject({ statusCode: 502 });
+
+    expect(mocks.createSong).toHaveBeenCalledTimes(2);
+    const createdIds = mocks.createSong.mock.calls.map((c: any) => c[0].id);
+    expect(mocks.deleteSong).toHaveBeenCalledTimes(2);
+    expect(mocks.deleteSong.mock.calls.map((c: any) => c[0])).toEqual(createdIds);
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
+  });
+
+  it('routes Case B LYRICS-only with empty PROMPT and all 4 metas pinned without calling intake LLM', async () => {
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      lyrics: '[Verse 1]\nCanta la luna sobre el mar',
+      bpm: 112,
+      keyScale: 'A minor',
+      timeSignature: '4',
+      audioDuration: 150,
+    });
+
+    expect(mocks.classifyPromptIntake).not.toHaveBeenCalled();
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: '',
+      lyrics: '[Verse 1]\nCanta la luna sobre el mar',
+      sample_mode: false,
+      vocal_language: 'unknown',
+      use_cot_caption: true,
+      use_cot_language: true,
+      use_cot_metas: true,
+    });
+  });
+
+  it('preserves user conditioning tags on Case B LYRICS-only by keeping use_cot_caption=false', async () => {
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      lyrics: '[Verse 1]\nShadows in the canyon',
+      genres: ['Metal'],
+      mood: ['Dark'],
+    });
+
+    expect(mocks.classifyPromptIntake).not.toHaveBeenCalled();
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: 'Metal, Dark',
+      sample_mode: false,
+      vocal_language: 'unknown',
+      use_cot_caption: false,
+      use_cot_language: true,
+      use_cot_metas: true,
+    });
+  });
+
+  it('enables use_cot_metas when bpm, keyScale and audioDuration are set but timeSignature is omitted', async () => {
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      ...base,
+      bpm: 120,
+      keyScale: 'C major',
+      audioDuration: 90,
+      vocalLanguage: 'en',
+    });
+
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      use_cot_metas: true,
+      use_cot_caption: false,
+      use_cot_language: false,
+      vocal_language: 'en',
+    });
+  });
+
+  it('rejects instrumental combined with voiceId before any side effect and skips intake for instrumental/tags-only', async () => {
+    await expect(api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Ambient pad',
+      instrumental: true,
+      voiceId: 'voice-1',
+      voiceMode: 'instant',
+    })).rejects.toThrow('Voice cannot be used on instrumental songs');
+    expect(mocks.resolveVoice).not.toHaveBeenCalled();
+    expect(mocks.releaseTask).not.toHaveBeenCalled();
+
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      genres: ['Grunge'],
+    });
+    expect(mocks.classifyPromptIntake).not.toHaveBeenCalled();
+    expect(mocks.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: 'Grunge',
+      sample_mode: true,
+      sample_query: 'Grunge',
+      vocal_language: 'unknown',
+      use_cot_metas: false,
+    });
   });
 });

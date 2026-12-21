@@ -12,8 +12,8 @@ const project = process.env.GOOGLE_CLOUD_PROJECT_ID ?? 'gen-lang-client-00356325
 const region = 'us-central1';
 
 const k8sTargets = {
-  api: { manifest: 'k8s/backend.yaml', source: '.' },
-  analyze: { manifest: 'k8s/analyze.yaml', source: 'editing' },
+  api: { manifest: 'k8s/backend.yaml', source: '.', config: 'cloudbuild.yaml' },
+  analyze: { manifest: 'k8s/analyze.yaml', source: 'editing', config: 'editing/cloudbuild.yaml' },
   verify: { manifest: 'k8s/verify.yaml', source: 'verify' },
   export: { manifest: 'k8s/export.yaml', source: 'export' },
   moq: { manifest: 'k8s/moq.yaml', source: 'moq' },
@@ -22,6 +22,7 @@ const k8sTargets = {
     source: 'video',
     config: 'video/cloudbuild.yaml',
     context: `gke_${project}_${region}_render`,
+    dsp: true,
   },
 };
 
@@ -148,6 +149,7 @@ const cloudRunTargets = {
     manifest: 'deploy/gpu.yaml',
     gcsRequiredPrefix: `gs://${ACESTEP_GCS_BUCKET}/${ACESTEP_LM_MODEL}/`,
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/acestep`,
+    dsp: true,
   },
   train: {
     kind: 'job',
@@ -157,6 +159,7 @@ const cloudRunTargets = {
     taskTimeout: '900s',
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/voice-train`,
     beta: true,
+    dsp: true,
   },
   retrain: {
     kind: 'job',
@@ -166,6 +169,7 @@ const cloudRunTargets = {
     manifest: 'deploy/retrain.yaml',
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/clean-retrain`,
     beta: true,
+    dsp: true,
   },
 };
 
@@ -254,14 +258,121 @@ export function syncBackendStripeSecrets({
   return { syncedKeys: [...STRIPE_SECRET_KEYS], namespace, secretName };
 }
 
+function isExactSemver(raw) {
+  if (typeof raw !== 'string') return false;
+  const parts = raw.trim().split('.');
+  return parts.length === 3 && parts.every((p) => p.length > 0 && [...p].every((c) => c >= '0' && c <= '9'));
+}
+
+export function readDspVersion(
+  lockPath = resolve(root, 'package-lock.json'),
+  pkgPath = resolve(root, 'package.json'),
+) {
+  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const declared = pkg?.dependencies?.['@rawchunks/dsp'];
+  if (typeof declared !== 'string' || !declared.trim()) {
+    throw new Error(`Missing @rawchunks/dsp dependency in ${pkgPath}`);
+  }
+  const lock = JSON.parse(readFileSync(lockPath, 'utf8'));
+  const version = lock?.packages?.['node_modules/@rawchunks/dsp']?.version;
+  if (!isExactSemver(version)) {
+    throw new Error(`Missing or non-semver @rawchunks/dsp version in ${lockPath}: ${String(version)}`);
+  }
+  return version.trim();
+}
+
+export function ensureDspWheel({
+  version = readDspVersion(),
+  projectId = project,
+  regionName = region,
+  repo = 'dsp',
+  sourceDir = resolve(root, 'node_modules/@rawchunks/dsp'),
+  config = 'deploy/wheel.yaml',
+  exec = execFileSync,
+} = {}) {
+  if (!isExactSemver(version)) {
+    throw new Error(`Invalid dsp wheel version: ${String(version)}`);
+  }
+  const describeArgs = [
+    'artifacts',
+    'versions',
+    'describe',
+    version,
+    '--package=dsp',
+    `--repository=${repo}`,
+    `--location=${regionName}`,
+    '--project',
+    projectId,
+    '--format=value(name)',
+  ];
+  try {
+    const existing = exec('gcloud', describeArgs, {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (existing) {
+      return { version, uploaded: false, resource: existing };
+    }
+  } catch {
+    // Missing in Artifact Registry — build & upload from installed @rawchunks/dsp below.
+  }
+
+  const installedPkgPath = join(sourceDir, 'package.json');
+  if (!existsSync(installedPkgPath)) {
+    throw new Error(`Cannot build missing dsp==${version} wheel: ${installedPkgPath} not found. Run npm ci.`);
+  }
+  const installedPkg = JSON.parse(readFileSync(installedPkgPath, 'utf8'));
+  if (installedPkg?.version !== version) {
+    throw new Error(
+      `Installed node_modules/@rawchunks/dsp (${installedPkg?.version}) does not match package-lock.json (${version}). Run npm ci.`,
+    );
+  }
+  for (const reqFile of ['pyproject.toml', 'python/Dockerfile.wheel', 'crates/python/Cargo.toml', 'crates/python/Cargo.lock', 'dist/assets/hrir.bin']) {
+    if (!existsSync(join(sourceDir, reqFile))) {
+      throw new Error(
+        `Installed @rawchunks/dsp@${version} is missing ${reqFile}; publish @rawchunks/dsp with PyO3 build sources included in package.json "files" to enable automatic wheel builds.`,
+      );
+    }
+  }
+
+  console.log(`Building and uploading missing Python wheel dsp==${version} from ${sourceDir}...`);
+  exec(
+    'gcloud',
+    [
+      'builds',
+      'submit',
+      '--project',
+      projectId,
+      '--config',
+      config,
+      '--substitutions',
+      `_DSP_VERSION=${version},_AR_LOCATION=${regionName},_AR_REPO=${repo}`,
+      sourceDir,
+    ],
+    { cwd: root, encoding: 'utf8', stdio: 'inherit' },
+  );
+
+  const verified = exec('gcloud', describeArgs, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  if (!verified) {
+    throw new Error(`Wheel upload completed but dsp==${version} was not found in Artifact Registry`);
+  }
+  return { version, uploaded: true, resource: verified };
+}
+
 const run = (command, args, capture = false) => execFileSync(command, args, {
   cwd: root, encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'inherit'] : 'inherit',
 });
 
-const buildAndDigest = (repository, source, config = null) => {
+const buildAndDigest = (repository, source, config = null, { dspVersion = null } = {}) => {
   const tag = `${repository}:build-${Date.now()}-${randomUUID().slice(0, 8)}`;
   if (config) {
-    run('gcloud', ['builds', 'submit', '--project', project, '--config', config, '--substitutions', `_IMAGE_TAG=${tag}`, source]);
+    const substitutions = dspVersion ? `_IMAGE_TAG=${tag},_DSP_VERSION=${dspVersion}` : `_IMAGE_TAG=${tag}`;
+    run('gcloud', ['builds', 'submit', '--project', project, '--config', config, '--substitutions', substitutions, source]);
   } else {
     run('gcloud', ['builds', 'submit', '--project', project, '--tag', tag, source]);
   }
@@ -294,6 +405,12 @@ function main() {
     ?? 'api';
   const targetName = rawTargetArg === 'cloudrun' ? 'acestep' : rawTargetArg;
 
+  if (targetName === 'wheel') {
+    const result = ensureDspWheel({ version: readDspVersion() });
+    console.log(`dsp==${result.version}: ${result.uploaded ? 'built & uploaded' : 'already in Artifact Registry'} (${result.resource})`);
+    process.exit(0);
+  }
+
   if (cloudRunTargets[targetName]) {
     const target = cloudRunTargets[targetName];
     if (target.gcsRequiredPrefix) {
@@ -302,7 +419,8 @@ function main() {
         throw new Error(`Required GCS model weights prefix is empty or missing: ${target.gcsRequiredPrefix}`);
       }
     }
-    const image = buildAndDigest(target.repository, target.source, target.config ?? null);
+    const dspVersion = target.dsp ? ensureDspWheel({ version: readDspVersion() }).version : null;
+    const image = buildAndDigest(target.repository, target.source, target.config ?? null, { dspVersion });
     if (target.kind === 'service') {
       const updateArgs = buildCloudRunServiceUpdateArgs({
         name: target.name,
@@ -325,7 +443,7 @@ function main() {
   }
 
   const target = k8sTargets[targetName];
-  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, or retrain');
+  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, retrain, or wheel');
   const context = process.env.RAWCHUNKS_CONTEXT ?? target.context ?? run('kubectl', ['config', 'current-context'], true).trim();
   const kubectl = (args, capture = false) => run('kubectl', ['--context', context, ...args], capture);
   const resources = kubectl(['create', '--dry-run=client', '-f', target.manifest, '-o',
@@ -348,7 +466,8 @@ function main() {
   if (targetName === 'api') {
     syncBackendStripeSecrets({ context, namespace: deployments[0][2] });
   }
-  const image = buildAndDigest(repository, target.source, target.config ?? null);
+  const dspVersion = target.dsp ? ensureDspWheel({ version: readDspVersion() }).version : null;
+  const image = buildAndDigest(repository, target.source, target.config ?? null, { dspVersion });
   const path = new URL(target.manifest, import.meta.url);
   const manifest = readFileSync(path, 'utf8');
   let updated = manifest;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import os
@@ -145,19 +146,22 @@ class CancellationRegistry:
 
 
 class EmbedCache:
-    """Content-addressed in-RAM embedding store on Anchor (360 GiB host RAM)."""
+    """Content-addressed in-RAM embedding store (raw zlib-compressed safetensors bytes, ~9.5 MiB/shot)."""
 
     def __init__(self, ttl_sec: float = 1800.0, max_items: int = 2048) -> None:
         self._lock = threading.Lock()
         self._ttl = ttl_sec
         self._max = max_items
-        self._items: dict[str, tuple[str, float]] = {}
+        self._items: dict[str, tuple[str | bytes, float]] = {}
 
     @staticmethod
     def key_for_prompt(prompt: str) -> str:
         return f"emb-{hashlib.sha256(prompt.encode('utf-8')).hexdigest()[:16]}"
 
-    def put_keyed(self, pairs: Sequence[tuple[str, str]]) -> None:
+    def put_bytes(self, pairs: Sequence[tuple[str, bytes]]) -> None:
+        self.put_keyed(pairs)
+
+    def put_keyed(self, pairs: Sequence[tuple[str, str | bytes]]) -> None:
         now = time.monotonic()
         exp = now + self._ttl
         with self._lock:
@@ -169,9 +173,9 @@ class EmbedCache:
                 self._items.pop(next(iter(self._items)), None)
 
     def has(self, eid: str) -> bool:
-        return self.get(eid) is not None
+        return self._get_raw(eid) is not None
 
-    def get(self, eid: str | None) -> str | None:
+    def _get_raw(self, eid: str | None) -> str | bytes | None:
         if not eid:
             return None
         now = time.monotonic()
@@ -184,6 +188,22 @@ class EmbedCache:
                 self._items.pop(eid, None)
                 return None
             return val
+
+    def get_bytes(self, eid: str | None) -> bytes | None:
+        val = self._get_raw(eid)
+        if val is None:
+            return None
+        if isinstance(val, bytes):
+            return val
+        return base64.b64decode(val)
+
+    def get(self, eid: str | None) -> str | None:
+        val = self._get_raw(eid)
+        if val is None:
+            return None
+        if isinstance(val, str):
+            return val
+        return base64.b64encode(val).decode("ascii")
 
     def _prune_locked(self, now: float) -> None:
         for k in [k for k, (_, exp) in self._items.items() if exp <= now]:
@@ -402,21 +422,47 @@ class Engine:
             if config.WORKER_ROLE == "all":
                 required_files.append((config.REL_TEXT_ENCODER, config.TEXT_ENCODER_PATH))
 
-            with ThreadPoolExecutor(max_workers=min(7, len(required_files) + 1)) as pool:
+            klein_first = config.KLEIN_ENABLED and config.WORKER_ROLE == "render" and self.gpu_count <= 1
+            pool_workers = min(8, len(required_files) + (2 if klein_first else 1))
+            with ThreadPoolExecutor(max_workers=pool_workers) as pool:
                 futs = [pool.submit(storage.gcs_fetcher.ensure_file, rel, dst) for rel, dst in required_files]
                 mc_fut = (
                     pool.submit(storage.gcs_fetcher.ensure_file, config.MEGACACHE_REL, config.MEGACACHE_LOCAL_PATH)
                     if config.MEGACACHE_REL
                     else None
                 )
-                for fut in as_completed(futs):
-                    fut.result()
+                klein_early_fut = pool.submit(self._fetch_klein_weights) if klein_first else None
+
                 if mc_fut is not None:
                     try:
                         mc_fut.result()
                         os.environ["LTX_MEGACACHE_PATH"] = str(config.MEGACACHE_LOCAL_PATH)
                     except Exception as exc:
                         logger.info("optional sm_120 megacache not fetched (%s): %s", config.MEGACACHE_REL, exc)
+                runner.load_megacache()
+
+                if klein_first and klein_early_fut is not None:
+                    klein_early_fut.result()
+                    klein_device = torch.device("cuda", 0) if self.gpu_count >= 1 else torch.device("cpu")
+                    with self.gpu_scheduler.acquire(config.GPU_PRIO_IMAGE):
+                        klein = Klein(
+                            config.KLEIN_MODELS_DIR,
+                            device=klein_device,
+                            punch_fn=storage.punch_safetensors,
+                            compile_dit=config.KLEIN_COMPILE,
+                        )
+                        klein.load()
+                        klein.warmup()
+                        self.klein = klein
+                        self.klein_ready = True
+                    logger.info(
+                        "FLUX 3 Image Klein READY in %.2fs (pre-LTX warmup; worker=%s)",
+                        time.monotonic() - t0,
+                        config.WORKER_ROLE,
+                    )
+
+                for fut in as_completed(futs):
+                    fut.result()
 
             msr.split_msr_visual_safetensors(config.LORAS["msr"], config.MSR_VISUAL_PATH)
 
@@ -472,11 +518,11 @@ class Engine:
                 self.neg_embeds_b64 = self._fetch_anchor_negative_embed()
 
             # Phase 3: Launch GPU-resident Distilled Blackwell inference fleet (2+ GPUs -> SP, 1 GPU -> SingleGpuRunner)
-            # When KLEIN_ENABLED=true (video-burst), overlap BF16 Klein DirectPath gRPC fetch asynchronously
-            # with LTX-2.5's warmup (~17s fetch completely hidden inside LTX's ~52s warmup -> net cold start ~83s).
+            # On 1-GPU render workers with KLEIN_ENABLED=true, Klein is already live above; pass `gpu_scheduler`
+            # into SingleGpuRunner so P1 FLUX requests cleanly preempt LTX startup warmup between discrete steps.
             klein_fetch_pool: ThreadPoolExecutor | None = None
             klein_fetch_fut: Any = None
-            if config.KLEIN_ENABLED:
+            if config.KLEIN_ENABLED and not self.klein_ready:
                 klein_fetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="klein-fetch")
                 klein_fetch_fut = klein_fetch_pool.submit(self._fetch_klein_weights)
 
@@ -507,9 +553,11 @@ class Engine:
                     self.mgpu = MGPUController(runner.LtxSpRunner, num_gpus=self.gpu_count, cpu_threads_per_rank=8)
                     self.mgpu.start(timeout=timedelta(seconds=300), **setup_kwargs)
                 else:
+                    if self.klein_ready:
+                        setup_kwargs["gpu_scheduler"] = self.gpu_scheduler
                     self.single_runner = runner.SingleGpuRunner(**setup_kwargs)
 
-                if config.KLEIN_ENABLED and klein_fetch_fut is not None:
+                if config.KLEIN_ENABLED and not self.klein_ready and klein_fetch_fut is not None:
                     klein_fetch_fut.result()
                     klein_device = torch.device("cuda", 0) if self.gpu_count >= 1 else torch.device("cpu")
                     klein = Klein(
@@ -527,7 +575,11 @@ class Engine:
                     klein_fetch_pool.shutdown(wait=False)
 
             # Export and asynchronously persist updated Mega-Cache back to GCS whenever cache artifact changed
-            mc_exported = runner.export_megacache()
+            if self.klein_ready:
+                with self.gpu_scheduler.acquire(config.GPU_PRIO_VIDEO):
+                    mc_exported = runner.export_megacache()
+            else:
+                mc_exported = runner.export_megacache()
             if (
                 mc_exported is not None
                 and config.MEGACACHE_UPLOAD
@@ -560,22 +612,40 @@ class Engine:
             )
             threading.Thread(target=self._bg_prefetch_secondary, name="ltx-secondary-fetch", daemon=True).start()
 
+    def ensure_neg_embeds_b64(self) -> str | None:
+        if self.neg_embeds_b64:
+            return self.neg_embeds_b64
+        if config.WORKER_ROLE != "all":
+            fetched = self._fetch_anchor_negative_embed()
+            if fetched:
+                self.neg_embeds_b64 = fetched
+                return fetched
+        return None
+
+    def has_resident_neg_embeds(self) -> bool:
+        if self.single_runner is not None:
+            return (
+                getattr(self.single_runner._core, "_neg_v_ctx", None) is not None
+                and getattr(self.single_runner._core, "_neg_a_ctx", None) is not None
+            )
+        return bool(self.neg_embeds_b64)
+
     @torch.inference_mode()
-    def encode_prompts(self, prompts: list[str]) -> list[str]:
+    def encode_prompts_bytes(self, prompts: list[str]) -> list[bytes]:
         self._ensure_base_loaded()
         if self._gpu_text_encoder is None or self._gpu_embeddings_processor is None:
             raise HTTPException(status_code=400, detail="POST /encode is only available on WORKER_ROLE=all")
         if not prompts:
             return []
 
-        def _run_resident() -> list[str]:
-            results: list[str] = []
+        def _run_resident() -> list[bytes]:
+            results: list[bytes] = []
             for start in range(0, len(prompts), config.ENCODE_MICRO_BATCH):
                 batch = prompts[start : start + config.ENCODE_MICRO_BATCH]
                 raw_outputs = self._gpu_text_encoder.encode(batch)
                 for hs, mask in raw_outputs:
                     item = self._gpu_embeddings_processor.process_hidden_states(hs, mask)
-                    results.append(media.encode_embeds_b64(item.video_encoding, item.audio_encoding))
+                    results.append(media.encode_embeds_bytes(item.video_encoding, item.audio_encoding))
                     del item
                 del raw_outputs
             return results
@@ -586,6 +656,10 @@ class Engine:
                 with self.gpu_scheduler.acquire(config.GPU_PRIO_ENCODE):
                     return _run_resident()
             return _run_resident()
+
+    @torch.inference_mode()
+    def encode_prompts(self, prompts: list[str]) -> list[str]:
+        return [base64.b64encode(b).decode("ascii") for b in self.encode_prompts_bytes(prompts)]
 
     def generate_image(
         self,
@@ -598,16 +672,21 @@ class Engine:
         seed: int | None,
         mode: Literal["compose", "edit"] = "compose",
         steps: int | None = None,
+        format: Literal["jpeg", "png"] = "jpeg",
         cancel_event: threading.Event | None = None,
     ) -> tuple[bytes, int, int, int, int]:
-        """Run native BF16 FLUX 3 Image Klein under P1 cooperative GPU priority."""
-        self._ensure_base_loaded()
-        if not config.KLEIN_ENABLED or self.klein is None or not self.klein_ready:
+        """Run native BF16 FLUX 3 Image Klein under P1 cooperative GPU priority.
+        Does NOT block on `init_lock` / LTX warmup once `klein_ready` is True."""
+        if not config.KLEIN_ENABLED:
+            raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is not enabled on this worker")
+        if self.klein is None or not self.klein_ready:
+            if not self.base_loaded:
+                raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is warming up")
             raise HTTPException(status_code=503, detail="FLUX 3 Image Klein is not enabled on this worker")
         with self.gpu_scheduler.acquire(config.GPU_PRIO_IMAGE, cancel_event=cancel_event):
             t0 = time.monotonic()
             try:
-                jpeg_bytes, out_seed, out_w, out_h = self.klein.generate(
+                image_bytes, out_seed, out_w, out_h = self.klein.generate(
                     prompt=prompt,
                     width=width,
                     height=height,
@@ -616,11 +695,12 @@ class Engine:
                     seed=seed,
                     mode=mode,
                     steps=steps,
+                    format=format,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             infer_ms = int((time.monotonic() - t0) * 1000)
-            return jpeg_bytes, out_seed, out_w, out_h, infer_ms
+            return image_bytes, out_seed, out_w, out_h, infer_ms
 
     def ensure_job_weights(
         self,
@@ -662,7 +742,12 @@ class Engine:
                         cancellation_registry.clear_active_local(request_id)
 
             try:
-                for item in self.single_runner.stream(kind="stanza", job=job, shot_gpu_guard=_per_shot_gpu_guard):
+                for item in self.single_runner.stream(
+                    kind="stanza",
+                    job=job,
+                    shot_gpu_guard=_per_shot_gpu_guard,
+                    embed_loader=ensure_prompt_embed_bytes,
+                ):
                     yield item
             except runner.GenerationCancelledError as exc:
                 logger.info("single-gpu stanza cancelled cleanly: req=%s", request_id)
@@ -729,6 +814,95 @@ class Engine:
 engine = Engine()
 
 
+_embed_fetch_lock = threading.Lock()
+_embed_fetch_events: dict[str, threading.Event] = {}
+
+
+def fetch_anchor_embed_bytes(embed_id: str, *, _allow_retry: bool = True) -> bytes:
+    """Pull a raw zlib-compressed safetensors prompt embedding from Anchor over VPC (zero base64/JSON)."""
+    cached = embed_cache.get_bytes(embed_id)
+    if cached is not None:
+        return cached
+    if not config.ANCHOR_INTERNAL_URL:
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
+
+    wait_ev: threading.Event | None = None
+    with _embed_fetch_lock:
+        cached = embed_cache.get_bytes(embed_id)
+        if cached is not None:
+            return cached
+        existing = _embed_fetch_events.get(embed_id)
+        if existing is not None:
+            wait_ev = existing
+        else:
+            _embed_fetch_events[embed_id] = threading.Event()
+
+    if wait_ev is not None:
+        wait_ev.wait(timeout=30.0)
+        cached = embed_cache.get_bytes(embed_id)
+        if cached is not None:
+            return cached
+        if _allow_retry:
+            return fetch_anchor_embed_bytes(embed_id, _allow_retry=False)
+        raise HTTPException(status_code=502, detail=f"Anchor embed pull failed for {embed_id}")
+
+    try:
+        headers = {"Authorization": f"Bearer {config.API_KEY}"} if config.API_KEY else {}
+        resp = httpx.get(f"{config.ANCHOR_INTERNAL_URL}/embed/{embed_id}", headers=headers, timeout=30.0)
+        if resp.status_code != 200 or not resp.content:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Anchor embed pull failed for {embed_id} (HTTP {resp.status_code})",
+            )
+        data = bytes(resp.content)
+        embed_cache.put_bytes([(embed_id, data)])
+        return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Anchor embed pull failed: {exc}") from exc
+    finally:
+        with _embed_fetch_lock:
+            done_ev = _embed_fetch_events.pop(embed_id, None)
+            if done_ev is not None:
+                done_ev.set()
+
+
+def prefetch_anchor_embeds(embed_ids: Sequence[str]) -> None:
+    """Asynchronously pull upcoming stanza shot embeddings from Anchor while Shot 0 renders on GPU."""
+    if config.WORKER_ROLE == "all" or not config.ANCHOR_INTERNAL_URL:
+        return
+    todo: list[str] = []
+    seen: set[str] = set()
+    for eid in embed_ids:
+        if not eid or eid in seen or embed_cache.has(eid):
+            continue
+        seen.add(eid)
+        todo.append(eid)
+    if not todo:
+        return
+
+    def _worker() -> None:
+        for eid in todo:
+            try:
+                fetch_anchor_embed_bytes(eid)
+            except Exception as exc:
+                logger.warning("background embed prefetch failed eid=%s: %s", eid, exc)
+
+    threading.Thread(target=_worker, name="embed-prefetch", daemon=True).start()
+
+
+def resolve_embed_bytes(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> bytes | None:
+    if embeds_b64:
+        return base64.b64decode(embeds_b64)
+    cached = embed_cache.get_bytes(embed_id)
+    if cached is not None:
+        return cached
+    if prompt:
+        return embed_cache.get_bytes(embed_cache.key_for_prompt(prompt))
+    return None
+
+
 def resolve_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | None:
     if embeds_b64:
         return embeds_b64
@@ -750,19 +924,59 @@ def ensure_prompt_embeds_batch(prompts: Sequence[str]) -> tuple[list[str], int]:
     if missing_map:
         miss_keys = list(missing_map.keys())
         miss_prompts = [missing_map[k] for k in miss_keys]
-        encoded = engine.encode_prompts(miss_prompts)
-        embed_cache.put_keyed(list(zip(miss_keys, encoded, strict=True)))
+        if type(engine).encode_prompts is not Engine.encode_prompts or "encode_prompts" in engine.__dict__:
+            encoded = engine.encode_prompts(miss_prompts)
+            embed_cache.put_keyed(list(zip(miss_keys, encoded, strict=True)))
+        else:
+            encoded_bytes = engine.encode_prompts_bytes(miss_prompts)
+            embed_cache.put_bytes(list(zip(miss_keys, encoded_bytes, strict=True)))
     return embed_ids, len(embed_ids) - len(missing_map)
+
+
+def resolve_embed_raw(embeds_b64: str | None, embed_id: str | None, prompt: str | None = None) -> str | bytes | None:
+    if embeds_b64:
+        return embeds_b64
+    cached = embed_cache._get_raw(embed_id)
+    if cached is not None:
+        return cached
+    if prompt:
+        return embed_cache._get_raw(embed_cache.key_for_prompt(prompt))
+    return None
+
+
+def ensure_prompt_embed_raw(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> str | bytes:
+    resolved = resolve_embed_raw(embeds_b64, embed_id, prompt)
+    if resolved is not None:
+        return resolved
+    if config.WORKER_ROLE != "all":
+        if embed_id and config.ANCHOR_INTERNAL_URL:
+            return fetch_anchor_embed_bytes(embed_id)
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
+    if not prompt or not prompt.strip():
+        raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
+    embed_ids, _hits = ensure_prompt_embeds_batch([prompt])
+    cached = embed_cache._get_raw(embed_ids[0])
+    assert cached is not None
+    return cached
+
+
+def ensure_prompt_embed_bytes(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> bytes:
+    raw = ensure_prompt_embed_raw(embeds_b64, embed_id, prompt)
+    if isinstance(raw, bytes):
+        return raw
+    return base64.b64decode(raw)
 
 
 def ensure_prompt_embed_b64(embeds_b64: str | None, embed_id: str | None, prompt: str | None) -> str:
     resolved = resolve_embed_b64(embeds_b64, embed_id, prompt)
     if resolved:
         return resolved
+    if config.WORKER_ROLE != "all":
+        if embed_id and config.ANCHOR_INTERNAL_URL:
+            return base64.b64encode(fetch_anchor_embed_bytes(embed_id)).decode("ascii")
+        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
     if not prompt or not prompt.strip():
         raise HTTPException(status_code=400, detail="Either prompt or prompt_embeds_b64 is required")
-    if config.WORKER_ROLE != "all":
-        raise HTTPException(status_code=400, detail="Render-only burst worker requires precomputed prompt_embeds_b64")
     embed_ids, _hits = ensure_prompt_embeds_batch([prompt])
     cached = embed_cache.get(embed_ids[0])
     assert cached is not None

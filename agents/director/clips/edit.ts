@@ -10,8 +10,8 @@ import { downloadClipToDisk, readAssetBuffer, runMedia, sha16 } from '../media.j
 import { framesForDuration, resolveShotGuides } from '../rhythm.js';
 import { loadSongStems } from '../song.js';
 import { FPS, type Asset, type BBox, type Edit, type Quality, type Review, type Shot } from '../types.js';
-import { callVideoWorker, qualityToTier } from '../worker.js';
-import { readOrWarmAudioWav, resolveShotStemKey, sliceShotAudioB64 } from './audio.js';
+import { callVideoWorker, encodePromptsBatch, qualityToTier } from '../worker.js';
+import { resolveShotStemKey, sliceColdAudioUrlB64 } from './audio.js';
 import { buildShotPrompt, LIP_SYNC_LEAD_SEC, resolveStartStrength } from './prompt.js';
 import { finalizeClipTake, type Result } from './render.js';
 
@@ -52,6 +52,7 @@ export async function editShotClip(opts: {
   shot: Shot;
   instruction: string;
   quality: Quality;
+  style?: string;
   bibleLook?: string;
   assets?: Asset[];
   editKind?: Edit;
@@ -74,6 +75,7 @@ export async function editShotClip(opts: {
     shot,
     instruction,
     quality,
+    style,
     bibleLook = '',
     assets = [],
     editKind = 'restyle',
@@ -118,44 +120,96 @@ export async function editShotClip(opts: {
   ).slice(0, 2600);
 
   const audioPrepTask = (async () => {
-    const stemsWav = new Map<string, Buffer>();
-    let masterWav: Buffer | null = null;
-    const dbStems = await loadSongStems(songId);
-    const stemUrls: Record<string, string> = { ...dbStems, ...(stems ?? {}) };
+    const hasProvidedStems = Boolean(stems && Object.keys(stems).length > 0);
+    let stemUrls: Record<string, string> = { ...(stems ?? {}) };
+    if (!hasProvidedStems) {
+      const dbStems = await loadSongStems(songId);
+      stemUrls = { ...dbStems, ...stemUrls };
+    }
     if (vocalStemUrl && !stemUrls.vocals) stemUrls.vocals = vocalStemUrl;
 
-    const { key: stemKey, silent } = resolveShotStemKey(shot, (k) => Boolean(stemUrls[k]));
+    const { key: stemKey, silent, isVocal } = resolveShotStemKey(shot, (k) => Boolean(stemUrls[k]));
     const chosenUrl = silent ? null : ((stemKey ? stemUrls[stemKey] : null) || songAudioUrl || null);
-
-    if (chosenUrl) {
-      const decoded = await readOrWarmAudioWav(chosenUrl, signal);
-      if (decoded) {
-        if (stemKey && stemUrls[stemKey] === chosenUrl) stemsWav.set(stemKey, decoded);
-        else masterWav = decoded;
-      }
+    if (!chosenUrl) {
+      return {
+        resolvedWav: null as Buffer | null,
+        masterWav: null as Buffer | null,
+        fullWavPromise: undefined as Promise<Buffer | null> | undefined,
+        audioB64: undefined as string | undefined,
+      };
     }
 
     const sliceStart = Math.max(0, shot.startSec - leadInSec);
-    const { wav: resolvedWav, audioB64 } = await sliceShotAudioB64({
+    const sliceEnd = sliceStart + clipDurationSec + 0.25;
+    const sliced = await sliceColdAudioUrlB64({
       shot,
-      stemsWav,
-      masterWav,
+      url: chosenUrl,
+      isVocal,
       startSec: sliceStart,
-      endSec: sliceStart + clipDurationSec + 0.25,
+      endSec: sliceEnd,
+      warmFullInBg: Boolean(shot.lipSync || quality !== '544p'),
       signal,
     });
-    return { resolvedWav, masterWav, audioB64 };
+    const isStem = Boolean(stemKey && stemUrls[stemKey] === chosenUrl);
+    return {
+      resolvedWav: sliced.fullWav,
+      masterWav: isStem ? null : sliced.fullWav,
+      fullWavPromise: sliced.fullWavPromise,
+      audioB64: sliced.audioB64,
+    };
   })();
   audioPrepTask.catch(() => {});
 
   let rendered: { mp4: Buffer; seed?: number };
   let resolvedWav: Buffer | null = null;
   let masterWav: Buffer | null = null;
+  let fullWavPromise: Promise<Buffer | null> | undefined;
 
   if (editKind === 'restyle') {
-    const clipFrameBuf = shot.clipUrl
-      ? await extractClipFrameBuffer(shot.clipUrl, shot.clipKey, shot.trimInSec ?? 0, signal)
-      : null;
+    const donorRefs: Reference[] =
+      shot.mode === 'text'
+        ? []
+        : assets
+            .filter((x) => shot.assetIds.includes(x.id))
+            .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }));
+    const effectiveEndUrl = shot.endFrame?.url || endImageUrl || null;
+
+    // Shared in-memory buffer cache so donorRefs, MSR editGuides, and endFrame preload concurrently
+    // with clip frame extraction and FLUX generation (zero redundant R2 fetches).
+    const refCache = new Map<string, Promise<{ buffer: Buffer; mimeType: string }>>();
+    const readCached = (url: string): Promise<{ buffer: Buffer; mimeType: string }> => {
+      const existing = refCache.get(url);
+      if (existing) return existing;
+      const req = readAssetBuffer(url).catch((err) => {
+        refCache.delete(url);
+        throw err;
+      });
+      refCache.set(url, req);
+      return req;
+    };
+
+    const clipFrameTask = shot.clipUrl
+      ? extractClipFrameBuffer(shot.clipUrl, shot.clipKey, shot.trimInSec ?? 0, signal)
+      : Promise.resolve(null);
+    const guidesTask = Promise.all(
+      editGuides.map(async (g) => {
+        const buf = await readCached(g.asset.url);
+        return {
+          image_b64: buf.buffer.toString('base64'),
+          role: g.asset.role,
+          strength: g.strength,
+        };
+      })
+    );
+    guidesTask.catch(() => {});
+    const endTask = effectiveEndUrl ? readCached(effectiveEndUrl) : Promise.resolve(null);
+    endTask.catch(() => {});
+    for (const ref of donorRefs) {
+      if (ref.url) void readCached(ref.url).catch(() => {});
+    }
+    const promptEmbedTask = encodePromptsBatch([editPrompt], signal).catch(() => null);
+
+    const clipFrameBuf = await clipFrameTask;
 
     const baseRef: Reference | null = clipFrameBuf
       ? { id: 'base-frame', buffer: clipFrameBuf, mimeType: 'image/jpeg', label: 'Current rendered shot frame to edit' }
@@ -163,12 +217,6 @@ export async function editShotClip(opts: {
         ? { id: 'base-frame', url: shot.startFrame.url, label: 'Current shot frame to edit' }
         : null;
 
-    const donorRefs: Reference[] =
-      shot.mode === 'text'
-        ? []
-        : assets
-            .filter((x) => shot.assetIds.includes(x.id))
-            .map((a) => ({ id: a.id, url: a.url, label: a.label, role: a.role, description: a.prompt }));
     const isEdit = Boolean(baseRef);
     const cappedRefs = selectKleinRefs(baseRef ? [baseRef, ...donorRefs] : donorRefs, { pinFirst: isEdit });
 
@@ -189,6 +237,7 @@ export async function editShotClip(opts: {
     });
 
     const effectiveBboxes = bboxes && bboxes.length > 0 ? bboxes : expanded.bboxes;
+    let generatedFrameBuf: Buffer | null = null;
     const updatedFrame = await generateFrame({
       songId,
       prompt: expanded.prompt,
@@ -198,36 +247,38 @@ export async function editShotClip(opts: {
       mode: isEdit ? 'edit' : 'compose',
       pinFirst: isEdit,
       bboxes: effectiveBboxes,
+      refCache,
+      onBuffer: (buf) => {
+        generatedFrameBuf = buf;
+      },
       signal,
     });
     updatedFrame.assetIds = shot.mode === 'text' ? [] : [...shot.assetIds].sort();
     updatedFrame.promptHash = sha16(cleanInstr || instruction);
     shot.startFrame = updatedFrame;
 
-    const effectiveEndUrl = shot.endFrame?.url || endImageUrl || null;
-    const [audioPrep, frameBuf, endBuf, loadedGuides] = await Promise.all([
+    const [audioPrep, frameBuf, endBuf, loadedGuides, encodedEmbeds] = await Promise.all([
       audioPrepTask,
-      readAssetBuffer(updatedFrame.url),
-      effectiveEndUrl ? readAssetBuffer(effectiveEndUrl) : Promise.resolve(null),
-      Promise.all(
-        editGuides.map(async (g) => {
-          const buf = await readAssetBuffer(g.asset.url);
-          return {
-            image_b64: buf.buffer.toString('base64'),
-            role: g.asset.role,
-            strength: g.strength,
-          };
-        })
-      ),
+      generatedFrameBuf ? Promise.resolve({ buffer: generatedFrameBuf }) : readCached(updatedFrame.url),
+      endTask,
+      guidesTask,
+      promptEmbedTask,
     ]);
     resolvedWav = audioPrep.resolvedWav;
     masterWav = audioPrep.masterWav;
+    fullWavPromise = audioPrep.fullWavPromise;
 
+    const promptEmbed = encodedEmbeds && encodedEmbeds.length === 1 ? encodedEmbeds[0] : null;
     const body: Record<string, unknown> = {
       request_id: `${songId}:edit:${shot.id}-${randomUUID().slice(0, 6)}`,
       job_id: songId,
       song_id: songId,
       prompt: editPrompt,
+      ...(promptEmbed
+        ? promptEmbed.startsWith('emb-')
+          ? { prompt_embed_id: promptEmbed }
+          : { prompt_embeds_b64: promptEmbed }
+        : {}),
       tier,
       num_frames: numFrames,
       fps: FPS,
@@ -254,6 +305,7 @@ export async function editShotClip(opts: {
     const audioPrep = await audioPrepTask;
     resolvedWav = audioPrep.resolvedWav;
     masterWav = audioPrep.masterWav;
+    fullWavPromise = audioPrep.fullWavPromise;
     const body: Record<string, unknown> = {
       edit_kind: editKind,
       video_url: shot.clipUrl,
@@ -271,6 +323,7 @@ export async function editShotClip(opts: {
   }
 
   if (signal?.aborted) throw new CancelledError('Render cancelled');
+  const fullAudioWav = resolvedWav ?? masterWav ?? (fullWavPromise ? await fullWavPromise.catch(() => null) : null);
   const evalShot: Shot = { ...shot, chainedFromPrev: false };
   const gateA = await withAbort(
     evaluateGateA({
@@ -278,8 +331,9 @@ export async function editShotClip(opts: {
       shot: evalShot,
       quality,
       songAudioUrl,
-      masterWavBuffer: resolvedWav ?? masterWav,
+      masterWavBuffer: fullAudioWav,
       leadInSec,
+      includeGateB: quality !== '544p',
       signal,
     }),
     signal
@@ -302,8 +356,10 @@ export async function editShotClip(opts: {
       mp4Buffer: rendered.mp4,
       shot: evalShot,
       quality,
+      style,
+      bibleLook,
       songAudioUrl,
-      masterWavBuffer: resolvedWav ?? masterWav,
+      masterWavBuffer: fullAudioWav,
       referenceUrls,
       leadInSec,
       precomputedGateA: gateA,

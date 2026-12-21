@@ -107,13 +107,16 @@ describe('actual migration SQL emitted to isolated transports', () => {
     await runMigrations();
     const userDdl = mocks.userSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
     const songDdl = mocks.songSql.mock.calls.map(([chunks]) => chunks.join('')).join('\n');
-    expect(mocks.userSql).toHaveBeenCalledTimes(13); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(8);
+    expect(mocks.userSql).toHaveBeenCalledTimes(16); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(8);
     expect(userDdl).toContain('pg_advisory_lock');
     expect(userDdl).toContain('pg_advisory_unlock');
     expect(songDdl).toContain('pg_advisory_lock');
     expect(songDdl).toContain('pg_advisory_unlock');
     expect(userDdl).toContain('CREATE TABLE IF NOT EXISTS public.wallet_pairs');
     expect(userDdl).toContain('DROP TABLE IF EXISTS public.users');
+    expect(userDdl).toContain('ADD COLUMN IF NOT EXISTS category TEXT');
+    expect(userDdl).toContain('blog_posts_category_check');
+    expect(userDdl).toContain('blog_posts_category_scheduled_idx');
     for (const table of ['albums', 'songs', 'album_songs', 'stems', 'takes', 'commits', 'voices', 'checks', 'scans', 'verifications', 'attestations', 'revocations', 'artists', 'voiceprints', 'cohort']) expect(songDdl).toContain(`CREATE TABLE IF NOT EXISTS ${table}`);
     expect(songDdl).toContain('CREATE EXTENSION IF NOT EXISTS vector');
     expect(songDdl).toContain('voiceprints_embedding_hnsw_idx');
@@ -146,6 +149,6 @@ describe('actual migration SQL emitted to isolated transports', () => {
   it('propagates song migration failures and stops later table creation', async () => {
     mocks.songSql.mockRejectedValueOnce(new Error('song migration failed'));
     await expect(runMigrations()).rejects.toThrow('song migration failed');
-    expect(mocks.userSql).toHaveBeenCalledTimes(13); expect(mocks.songSql).toHaveBeenCalledTimes(1);
+    expect(mocks.userSql).toHaveBeenCalledTimes(16); expect(mocks.songSql).toHaveBeenCalledTimes(1);
   });
 });

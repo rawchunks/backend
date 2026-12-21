@@ -8,6 +8,10 @@ import {
   type WalletPair,
 } from '../databases/users.js';
 
+export const CATEGORIES = ['oped', 'research', 'devlog', 'feature', 'community', 'release'] as const;
+export type Category = (typeof CATEGORIES)[number];
+const CATEGORY_SET = new Set<string>(CATEGORIES);
+
 export interface Faq {
   q: string;
   a: string;
@@ -38,6 +42,9 @@ export interface Post {
   track: string | null;
   faqs: Faq[];
   canonical: string | null;
+  category: Category | null;
+  scheduledAt: string | null;
+  video: string | null;
   status: 'draft' | 'published';
   readingMinutes: number;
   authorAddress: string;
@@ -70,6 +77,9 @@ export interface Draft {
   track?: string | null;
   faqs?: Faq[];
   canonical?: string | null;
+  category?: Category | null;
+  scheduledAt?: string | null;
+  video?: string | null;
   status?: 'draft' | 'published';
 }
 
@@ -132,6 +142,52 @@ function cleanFaqs(raw?: unknown): Faq[] {
     if (q && a) out.push({ q, a });
   }
   return out;
+}
+
+export function validateCategory(raw?: string | null): Category | null {
+  if (raw === undefined || raw === null) return null;
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+  if (!CATEGORY_SET.has(clean)) {
+    throw new RequestError(
+      `Invalid article category "${raw}". Expected one of: ${CATEGORIES.join(', ')}`,
+      400,
+    );
+  }
+  return clean as Category;
+}
+
+export function validateScheduledAt(raw?: string | null): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!trimmed.includes('T')) {
+    throw new RequestError('scheduledAt must be a valid ISO-8601 timestamp', 400);
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new RequestError('scheduledAt must be a valid ISO-8601 timestamp', 400);
+  }
+  return parsed.toISOString();
+}
+
+export function validateVideo(raw?: string | null): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 2048) {
+    throw new RequestError('video URL must be 2048 characters or fewer', 400);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new RequestError('video must be a valid http(s) URL', 400);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new RequestError('video must be a valid http(s) URL', 400);
+  }
+  return trimmed;
 }
 
 export function readingMinutes(body = ''): number {
@@ -223,6 +279,9 @@ function postFromRow(row: any): Post {
     track: row.track ?? null,
     faqs: cleanFaqs(row.faqs),
     canonical: row.canonical ?? null,
+    category: typeof row.category === 'string' && CATEGORY_SET.has(row.category) ? (row.category as Category) : null,
+    scheduledAt: row.scheduled_at ? new Date(row.scheduled_at).toISOString() : null,
+    video: typeof row.video === 'string' && row.video.trim() ? row.video.trim() : null,
     status: row.status === 'published' ? 'published' : 'draft',
     readingMinutes: readingMinutes(body),
     authorAddress: String(row.author_address),
@@ -235,6 +294,7 @@ function postFromRow(row: any): Post {
 
 async function selectPosts(opts: {
   publishedOnly?: boolean;
+  category?: Category | null;
   slug?: string | null;
   idOrSlug?: string | null;
   authorAddresses?: string[] | null;
@@ -242,6 +302,7 @@ async function selectPosts(opts: {
   limit?: number | null;
 }): Promise<Post[]> {
   const publishedOnly = Boolean(opts.publishedOnly);
+  const category = opts.category ?? null;
   const slug = opts.slug ?? null;
   const idOrSlug = opts.idOrSlug ?? null;
   const authorAddresses = opts.authorAddresses ?? null;
@@ -263,7 +324,8 @@ async function selectPosts(opts: {
     LEFT JOIN public.wallet_pairs w
       ON (w.evm_address IS NOT NULL AND LOWER(w.evm_address) = LOWER(p.author_address))
       OR (w.svm_address IS NOT NULL AND w.svm_address = p.author_address)
-    WHERE (${!publishedOnly} OR p.status = 'published')
+    WHERE (${!publishedOnly} OR (p.status = 'published' AND (p.scheduled_at IS NULL OR p.scheduled_at <= NOW())))
+      AND (${category === null} OR p.category = ${category})
       AND (${slug === null} OR p.slug = ${slug})
       AND (${idOrSlug === null} OR p.id = ${idOrSlug} OR p.slug = ${idOrSlug})
       AND (
@@ -318,11 +380,17 @@ export function aggregateAuthors(posts: Post[]): Summary[] {
 
 export async function listPublishedPosts(filters?: {
   tag?: string;
+  category?: string;
   author?: string;
   q?: string;
   sort?: 'latest' | 'oldest' | 'quick';
 }): Promise<{ posts: Post[]; tags: Topic[]; authors: Summary[] }> {
-  const allPublished = await selectPosts({ publishedOnly: true, order: 'published' });
+  const selectedCategory = filters?.category?.trim() ? validateCategory(filters.category) : null;
+  const allPublished = await selectPosts({
+    publishedOnly: true,
+    category: selectedCategory,
+    order: 'published',
+  });
   const tags = aggregateTopics(allPublished);
   const authors = aggregateAuthors(allPublished);
 
@@ -414,12 +482,16 @@ export async function createPost(input: Draft, authorAddress: string): Promise<P
   }
   const id = `pst-${randomUUID()}`;
   const faqs = cleanFaqs(input.faqs);
+  const category = validateCategory(input.category);
+  const scheduledAt = validateScheduledAt(input.scheduledAt);
+  const video = validateVideo(input.video);
+  const publishedAt = status === 'published' ? (scheduledAt ?? new Date().toISOString()) : null;
 
   await userSql`
     INSERT INTO public.blog_posts (
       id, slug, title, description, tldr, body, cover, cover_alt,
-      tags, featured, track, faqs, canonical, status, author_address,
-      published_at, updated_at, created_at
+      tags, featured, track, faqs, canonical, category, scheduled_at, video,
+      status, author_address, published_at, updated_at, created_at
     ) VALUES (
       ${id},
       ${slug},
@@ -434,9 +506,12 @@ export async function createPost(input: Draft, authorAddress: string): Promise<P
       ${input.track?.trim() || null},
       ${JSON.stringify(faqs)}::jsonb,
       ${input.canonical?.trim() || null},
+      ${category},
+      ${scheduledAt},
+      ${video},
       ${status},
       ${authorAddress},
-      ${status === 'published' ? new Date().toISOString() : null},
+      ${publishedAt},
       NOW(),
       NOW()
     )
@@ -469,6 +544,9 @@ export async function updatePost(
   const nextTrack = input.track !== undefined ? (input.track?.trim() || null) : existing.track;
   const nextFaqs = input.faqs !== undefined ? cleanFaqs(input.faqs) : existing.faqs;
   const nextCanonical = input.canonical !== undefined ? (input.canonical?.trim() || null) : existing.canonical;
+  const nextCategory = input.category !== undefined ? validateCategory(input.category) : existing.category;
+  const nextScheduledAt = input.scheduledAt !== undefined ? validateScheduledAt(input.scheduledAt) : existing.scheduledAt;
+  const nextVideo = input.video !== undefined ? validateVideo(input.video) : existing.video;
   const nextStatus = input.status !== undefined ? (input.status === 'published' ? 'published' : 'draft') : existing.status;
 
   if (nextStatus === 'published' && nextTags.length === 0) {
@@ -477,7 +555,9 @@ export async function updatePost(
 
   const nextPublishedAt =
     nextStatus === 'published'
-      ? (existing.publishedAt || new Date().toISOString())
+      ? input.scheduledAt !== undefined
+        ? (nextScheduledAt ?? existing.publishedAt ?? new Date().toISOString())
+        : (existing.publishedAt ?? nextScheduledAt ?? new Date().toISOString())
       : existing.publishedAt;
 
   await userSql`
@@ -495,6 +575,9 @@ export async function updatePost(
       track = ${nextTrack},
       faqs = ${JSON.stringify(nextFaqs)}::jsonb,
       canonical = ${nextCanonical},
+      category = ${nextCategory},
+      scheduled_at = ${nextScheduledAt},
+      video = ${nextVideo},
       status = ${nextStatus},
       published_at = ${nextPublishedAt},
       updated_at = NOW()

@@ -34,6 +34,17 @@ MAX_DIM = 4096
 DIM_STEP = 16
 
 
+def encode_pil_image(pil_img: Any, *, format: Literal["jpeg", "png"] = "jpeg") -> bytes:
+    if format not in ("jpeg", "png"):
+        raise ValueError(f"format must be 'jpeg' or 'png', got {format!r}")
+    buf = io.BytesIO()
+    if format == "png":
+        pil_img.save(buf, format="PNG")
+    else:
+        pil_img.save(buf, format="JPEG", quality=JPEG_QUALITY, subsampling=0)
+    return buf.getvalue()
+
+
 def validate_dimensions(
     width: int,
     height: int,
@@ -509,15 +520,18 @@ class Klein:
         seed: int | None = None,
         mode: Literal["compose", "edit"] = "compose",
         steps: int | None = None,
+        format: Literal["jpeg", "png"] = "jpeg",
     ) -> tuple[bytes, int, int, int]:
         """Generate an image using native BF16 FLUX 3 Image Klein (4-16 step flow map, shift=16.0, no CFG).
-        Returns `(jpeg_bytes, seed, width, height)`."""
+        Returns `(image_bytes, seed, width, height)`."""
         if not self.ready:
             raise RuntimeError("FLUX 3 Image Klein model is not loaded")
         if not prompt or not prompt.strip():
             raise ValueError("prompt must be a non-empty string")
         if mode not in ("compose", "edit"):
             raise ValueError(f"mode must be 'compose' or 'edit', got {mode!r}")
+        if format not in ("jpeg", "png"):
+            raise ValueError(f"format must be 'jpeg' or 'png', got {format!r}")
         if steps is None:
             resolved_steps = KLEIN_STEPS
         else:
@@ -556,6 +570,4 @@ class Klein:
         if width * height > LARGE_IMAGE_PIXEL_THRESHOLD and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        buf = io.BytesIO()
-        pil_img.save(buf, format="JPEG", quality=JPEG_QUALITY, subsampling=0)
-        return buf.getvalue(), resolved_seed, pil_img.width, pil_img.height
+        return encode_pil_image(pil_img, format=format), resolved_seed, pil_img.width, pil_img.height

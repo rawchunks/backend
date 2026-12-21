@@ -104,7 +104,13 @@ describe('Deployment configuration', () => {
     ]) {
       expect(secretRefs).toContain(requiredKey);
     }
-    for (const excludedKey of ['TESTER_PRIVATE_KEY', 'GHCR_TOKEN', 'HF_TOKEN', 'PAYPAL_CLIENT_ID', 'PAYPAL_CLIENT_SECRET', 'PAYPAL_MERCHANT_EMAIL']) {
+    for (const excludedKey of [
+      'TESTER_PRIVATE_KEY',
+      'GHCR_TOKEN',
+      'HF_TOKEN',
+      'COINFLOW_SANDBOX_API_KEY',
+      'BASISTHEORY_TEST_API_KEY',
+    ]) {
       expect(secretRefs).not.toContain(excludedKey);
     }
     const c2paVol = api.spec.template.spec.volumes.find((v: any) => v.name === 'c2pa-signing');

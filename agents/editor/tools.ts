@@ -108,12 +108,12 @@ export function formatWclapCatalogSummary(plugins: readonly WclapPluginSpec[] = 
 }
 
 export const EXCITER_PARAM_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
-  cutoffHz: [1000, 16000],
+  cutoffHz: [2500, 14000],
   drive: [0, 1],
   airMix: [0, 1],
   sibilanceGuard: [0, 1],
-  shelfDb: [-12, 12],
-  bias: [-1, 1],
+  shelfDb: [-3, 6],
+  bias: [0, 0.35],
   wet: [0, 1],
 };
 
@@ -245,7 +245,7 @@ export const STUDIO_TOOLS = [
                 dimEnabled: { type: 'boolean' },
                 dimDb: { type: 'number' },
                 monoCheck: { type: 'boolean' },
-                refSource: { type: 'string', enum: ['mix', 'refA', 'refB', 'delta'] },
+                refSource: { type: 'string', enum: ['mix', 'ref', 'delta'] },
                 calibrationProfile: {
                   type: 'string',
                   enum: ['flat', 'studio-monitors', 'headphones-open', 'headphones-closed', 'car', 'phone'],
@@ -255,7 +255,7 @@ export const STUDIO_TOOLS = [
                 params: {
                   type: 'object',
                   description:
-                    'Flat key-value device parameters (numbers, strings, or booleans only; NEVER put EQ bands here). For device="exciter", ONLY these exact keys are valid: cutoffHz (1000..16000), drive (0..1), airMix (0..1), sibilanceGuard (0..1), shelfDb (-12..12), bias (-1..1), wet (0..1). For set_wclap_device / set_wclap_param, ONLY the exact writable parameter names listed in the studio plugin catalog are valid.',
+                    `Flat key-value device parameters (numbers, strings, or booleans only; NEVER put EQ bands here). For device="exciter", ONLY these exact keys are valid: ${formatExciterWritableParams()}. For set_wclap_device / set_wclap_param, ONLY the exact writable parameter names listed in the studio plugin catalog are valid.`,
                 },
                 bands: {
                   type: 'array',

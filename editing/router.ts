@@ -16,7 +16,13 @@ import {
   schedulePostCloseSettlement,
   settleTaskPayment,
 } from '../broker/payment.js';
-import { PRICING, priceEdit, priceIsolate } from '../broker/pricing.js';
+import {
+  priceEdit,
+  priceExtract,
+  priceIsolate,
+  priceVoiceCapture,
+  priceVoiceSwap,
+} from '../broker/pricing.js';
 import { stateStreams, streamTask } from '../broker/stream.js';
 import { getTaskContext, subscribeTask, valkeyCache } from '../broker/valkey.js';
 import {
@@ -67,8 +73,11 @@ import {
   findCachedSeparatedStems,
   isSeparableExtractRequest,
   primeEditDispatchPrep,
+  resolveSeparatorChoice,
   validateIsolateRequest,
   validatePaidEditParams,
+  type SeparatorMode,
+  type SeparatorModel,
 } from './dispatch.js';
 import { exportEditingRoutes } from './export.js';
 import { canonicalUrl } from './lineage.js';
@@ -763,20 +772,54 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         if (!action) return null;
         const isExtract = action === 'edit-extract' || (action === 'edit-apply' && body?.task === 'extract');
         if (isExtract) {
-          const requestedExtractTier =
-            typeof body?.qualityTier === 'string'
-              ? body.qualityTier === 'master'
-                ? 'master'
-                : 'balanced'
-              : body?.modelQuality === 'sft' || body?.modelVariant === 'sft'
-                ? 'master'
-                : 'balanced';
-          return priceEdit({
-            qualityTier: requestedExtractTier,
+          const requestedTrack =
+            typeof body?.trackName === 'string'
+              ? body.trackName
+              : typeof body?.stemType === 'string'
+                ? body.stemType
+                : undefined;
+          const editStart =
+            typeof body?.editStart === 'number' ? body.editStart : typeof body?.start === 'number' ? body.start : undefined;
+          const editEnd =
+            typeof body?.editEnd === 'number' ? body.editEnd : typeof body?.end === 'number' ? body.end : undefined;
+          const rawSeparatorMode = typeof body?.separatorMode === 'string' ? body.separatorMode : undefined;
+          const rawSeparatorModel = typeof body?.separatorModel === 'string' ? body.separatorModel : undefined;
+          const separable = isSeparableExtractRequest({
+            task: 'extract',
+            trackName: requestedTrack,
+            editStart,
+            editEnd,
+            separatorMode: rawSeparatorMode,
+            separatorModel: rawSeparatorModel,
+          });
+          if (separable) {
+            const { workerModel } = resolveSeparatorChoice(
+              rawSeparatorMode as SeparatorMode | undefined,
+              rawSeparatorModel as SeparatorModel | undefined,
+              requestedTrack || 'all',
+            );
+            return priceExtract({
+              separable: true,
+              stemType: requestedTrack,
+              separatorMode: rawSeparatorMode,
+              separatorModel: workerModel,
+            });
+          }
+          return priceExtract({
+            separable: false,
+            qualityTier: typeof body?.qualityTier === 'string' ? body.qualityTier : undefined,
+            modelQuality: typeof body?.modelQuality === 'string' ? body.modelQuality : undefined,
+            modelVariant: typeof body?.modelVariant === 'string' ? body.modelVariant : undefined,
             batchSize: typeof body?.batchSize === 'number' ? body.batchSize : undefined,
             variations: typeof body?.variations === 'number' ? body.variations : undefined,
             action: 'edit-extract',
           });
+        }
+        const isVoiceSwapRemix =
+          (action === 'edit-remix' || (action === 'edit-apply' && body?.task === 'remix')) &&
+          body?.remixMode === 'voice';
+        if (isVoiceSwapRemix) {
+          return priceVoiceSwap();
         }
         return priceEdit({
           qualityTier: typeof body?.qualityTier === 'string' ? body.qualityTier : undefined,
@@ -1523,12 +1566,9 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
             };
 
             if (eligible) {
-              if (parsed.mode === 'trained') {
-                const pay = requireSessionPayment(PRICING.voiceTrain, { overlap: true });
-                await pay(request, reply);
-                if (reply.sent) return;
-              } else if (!isAlreadyVocalStem) {
-                const pay = requireSessionPayment(PRICING.isolate2Stem, { overlap: true });
+              const voicePrice = priceVoiceCapture({ mode: parsed.mode, isAlreadyVocalStem });
+              if (voicePrice) {
+                const pay = requireSessionPayment(voicePrice, { overlap: true });
                 await pay(request, reply);
                 if (reply.sent) return;
               }
@@ -1974,9 +2014,11 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     editEnd: rest.editEnd ?? end,
   }));
 
-  registerEditRoute('/accompany', 'complete', accompanySchema, 'Accompany failed to initiate', (rest) => ({
+  registerEditRoute('/accompany', 'complete', accompanySchema, 'Accompany failed to initiate', ({ start, end, ...rest }) => ({
     ...rest,
     task: 'complete',
+    editStart: rest.editStart ?? start,
+    editEnd: rest.editEnd ?? end,
   }));
 
   registerEditRoute('/remix', 'remix', remixSchema, 'Remix failed to initiate', ({ start, end, ...rest }) => ({
@@ -2040,11 +2082,12 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
             });
           }
           if (!guardedReq.paymentPreparedInGuard) {
+            const { workerModel } = resolveSeparatorChoice(p.separatorMode, p.separatorModel, p.stemType || 'all');
             const pay = requireSessionPayment(
               priceIsolate({
                 stemType: p.stemType,
                 separatorMode: p.separatorMode,
-                separatorModel: p.separatorModel,
+                separatorModel: workerModel,
               }),
               { overlap: true },
             );
@@ -2397,7 +2440,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.get('/audio/*', async (request, reply) => {
+  fastify.get(
+    '/audio/*',
+    { config: { rateLimit: { max: 1200, timeWindow: '1 minute' } } },
+    async (request, reply) => {
     try {
       const userAddress = guard.readUser(request);
       let rawKey = (request.params as Record<string, string>)['*'] || '';
