@@ -1,9 +1,9 @@
 import { broker, contexts, resetContexts, generationContext, editContext } from '../support/task-context.js';
 vi.mock('../../broker/valkey.js', () => broker);
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(), resolveVoice: vi.fn(), persistAudioToR2: vi.fn() }));
+const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), createSong: vi.fn(), deleteSong: vi.fn(), finalizeSong: vi.fn(), getSongById: vi.fn(), countUntitledSongsByCreator: vi.fn(), resolveVoice: vi.fn(), persistAudioToR2: vi.fn(), classifyPromptIntake: vi.fn() }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult } }));
-vi.mock('../../databases/songs.js', () => ({ createSong: m.createSong, finalizeSong: m.finalizeSong, getSongById: m.getSongById, countUntitledSongsByCreator: m.countUntitledSongsByCreator }));
+vi.mock('../../databases/songs.js', () => ({ createSong: m.createSong, deleteSong: m.deleteSong, finalizeSong: m.finalizeSong, getSongById: m.getSongById, countUntitledSongsByCreator: m.countUntitledSongsByCreator }));
 vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {}) }));
 vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 vi.mock('../../voice/service.js', async () => {
@@ -16,6 +16,7 @@ vi.mock('../../voice/service.js', async () => {
   };
 });
 vi.mock('../../storage/r2.js', () => ({ persistAudioToR2: m.persistAudioToR2, isInFlightAudio: () => false }));
+vi.mock('../../generation/intake.js', () => ({ classifyPromptIntake: m.classifyPromptIntake }));
 import { Service } from '../../generation/service.js';
 import { LYRICS_CANVAS_TAGS } from '../../agents/vibe/lyrics.js';
 let api: Service;
@@ -24,11 +25,12 @@ const task = (extras = {}) => ({ results: { 'task-1': { task_id: 'task-1', statu
 beforeEach(() => {
   vi.resetAllMocks(); resetContexts(); generationContext(); api = new Service(); vi.spyOn(Date, 'now').mockReturnValue(1728000000000);
   m.releaseTask.mockResolvedValue({ task_id: 'task-1', status: 'pending' });
-  m.queryResult.mockResolvedValue(task()); m.createSong.mockImplementation(async input => input);
+  m.queryResult.mockResolvedValue(task()); m.createSong.mockImplementation(async input => input); m.deleteSong.mockResolvedValue(true);
   m.countUntitledSongsByCreator.mockResolvedValue(0);
   m.getSongById.mockImplementation(async id => ({ id, title: 'Song', duration: 45, creator: 'creator', tags: [] }));
   m.finalizeSong.mockResolvedValue(undefined);
   m.resolveVoice.mockResolvedValue(null); m.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
+  m.classifyPromptIntake.mockImplementation(async (prompt: string) => ({ kind: 'style_only', caption: prompt, lyrics: '' }));
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -207,5 +209,69 @@ describe('generation dispatch and voice integrity', () => {
   });
   it('rejects an empty prompt through the public service boundary', async () => {
     await expect(api.initiateGeneration({ ...base, prompt: '   ' })).rejects.toThrow();
+  });
+  it('routes CONTROL mixed PROMPT verbatim lyrics with front-loaded tags through finalization', async () => {
+    contexts.delete('task-1');
+    m.classifyPromptIntake.mockResolvedValueOnce({
+      kind: 'mixed',
+      caption: 'Deep techno with narrating baritone voice',
+      lyrics: 'Excess is Salvation\nWhat is Salvation?',
+      vocalLanguage: 'en',
+    });
+    const initial = await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Deep techno: "Excess is Salvation\nWhat is Salvation?"',
+      genres: ['Industrial'],
+      mood: ['Dark'],
+    });
+    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: 'Industrial, Dark. Deep techno with narrating baritone voice',
+      lyrics: 'Excess is Salvation\nWhat is Salvation?',
+      sample_mode: false,
+      use_cot_caption: false,
+      vocal_language: 'en',
+    });
+    await api.checkStatusAndFinalize(initial.taskId, initial.songId);
+    expect(m.finalizeSong.mock.calls[0][3][0]).toMatchObject({
+      prompt: 'Industrial, Dark. Deep techno with narrating baritone voice',
+      lyrics: 'Excess is Salvation\nWhat is Salvation?',
+    });
+  });
+  it('routes CONTROL LYRICS-only with all 4 metas pinned and AUTO language into Phase 1 CoT and persists resolved caption', async () => {
+    contexts.delete('task-1');
+    const initial = await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      lyrics: '[Verse 1]\nSous la pluie de novembre',
+      bpm: 96,
+      keyScale: 'D minor',
+      timeSignature: '4',
+      audioDuration: 120,
+    });
+    expect(m.classifyPromptIntake).not.toHaveBeenCalled();
+    expect(m.releaseTask.mock.calls[0][0]).toMatchObject({
+      prompt: '',
+      lyrics: '[Verse 1]\nSous la pluie de novembre',
+      sample_mode: false,
+      vocal_language: 'unknown',
+      use_cot_caption: true,
+      use_cot_language: true,
+      use_cot_metas: true,
+    });
+    m.queryResult.mockResolvedValueOnce(task({
+      metas: [{ bpm: 96, duration: 120, keyscale: 'D minor', caption: 'Chanson ballad with warm piano and intimate French baritone' }],
+    }));
+    await api.checkStatusAndFinalize(initial.taskId, initial.songId);
+    expect(m.finalizeSong.mock.calls[0][3][0].prompt).toBe('Chanson ballad with warm piano and intimate French baritone');
+  });
+  it('fails closed when instrumental is combined with voiceId at the public service boundary', async () => {
+    await expect(api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Ambient pad',
+      instrumental: true,
+      voiceId: 'voice-1',
+      voiceMode: 'trained',
+    })).rejects.toThrow();
+    expect(m.releaseTask).not.toHaveBeenCalled();
   });
 });
