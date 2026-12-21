@@ -88,6 +88,8 @@ export async function recordSongEarning(input: Entry): Promise<void> {
   if (gross <= 0n && creatorShare <= 0n) return;
 
   const createdAtIso = toIsoTimestamp(input.createdAt);
+  const txHash = typeof input.txHash === 'string' && input.txHash.trim() ? input.txHash.trim() : null;
+  const payer = typeof input.payer === 'string' && input.payer.trim() ? normalizeAddress(input.payer) : null;
 
   await songSql`
     INSERT INTO song_earnings (
@@ -101,8 +103,8 @@ export async function recordSongEarning(input: Entry): Promise<void> {
       ${gross.toString()}::bigint,
       ${creatorShare.toString()}::bigint,
       ${streamedMs.toString()}::bigint,
-      ${input.txHash ?? null},
-      ${input.payer ?? null},
+      ${txHash},
+      ${payer},
       COALESCE(${createdAtIso}::timestamptz, NOW())
     )
     ON CONFLICT (id) DO UPDATE SET
