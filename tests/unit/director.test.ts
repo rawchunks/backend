@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { buildVideoProfile } from '../../agents/director/assemble.js';
-import { expandManualCaption, shouldSkipManualCaptionExpansion } from '../../agents/director/caption.js';
+import { expandManualCaption } from '../../agents/director/caption.js';
 import { prepareVocalAudioForA2V, resolveShotAudioWav } from '../../agents/director/clips/audio.js';
 import { buildShotPrompt, compileShotPrompt, isStartFrameStaleForRefs } from '../../agents/director/clips/prompt.js';
 import { reviewQualityScore, shouldEscalateShotRetry } from '../../agents/director/clips/render.js';
@@ -1764,73 +1764,38 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
       else process.env.VIDEO_API_URL = prevVideoUrl;
     }
 
-    // 2. expandManualCaption fast-skip rules (0s LLM overhead on full/untouched L3 compose prompts)
-    const words = (n: number) => Array.from({ length: n }, (_, i) => `word${i}`).join(' ');
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: 'Short human note',
-        mode: 'compose',
-        refCount: 2,
-        existingPrompt: 'Short human note',
-      })
-    ).toBe(true);
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: words(75),
-        mode: 'compose',
-        refCount: 1,
-      })
-    ).toBe(true);
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: words(74),
-        mode: 'compose',
-        refCount: 1,
-      })
-    ).toBe(false);
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: words(120),
-        mode: 'compose',
-        refCount: 0,
-      })
-    ).toBe(true);
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: words(119),
-        mode: 'compose',
-        refCount: 0,
-      })
-    ).toBe(false);
-    // Surgical edits ALWAYS expand (unless rawL3: true)
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: words(150),
-        mode: 'edit',
-        refCount: 2,
-        existingPrompt: words(150),
-      })
-    ).toBe(false);
-    expect(
-      shouldSkipManualCaptionExpansion({
-        instruction: 'Short prompt',
-        mode: 'edit',
-        refCount: 1,
-        rawL3: true,
-      })
-    ).toBe(true);
-
-    // Calling expandManualCaption directly on a full L3 compose caption never touches GoogleGenAI even if API key is set
+    // 2. Deterministic 0ms expandManualCaption contract (never touches Gemini LLM even if API key is set)
     const prevKey = process.env.GOOGLE_GENERATIVE_AI_API_KEY;
     process.env.GOOGLE_GENERATIVE_AI_API_KEY = 'test-key-must-not-be-called';
     try {
-      const fullPrompt = words(80);
-      const res = await expandManualCaption({
-        instruction: fullPrompt,
+      const composeShort = await expandManualCaption({
+        instruction: 'Short human note',
         mode: 'compose',
         references: [{ id: 'a1', url: 'https://r2.test/a1.jpg', label: 'Hero' }],
       });
-      expect(res.prompt).toBe(fullPrompt);
+      expect(composeShort.prompt).toBe('Short human note');
+
+      const editWrapped = await expandManualCaption({
+        instruction: 'change his jacket to red leather',
+        mode: 'edit',
+        baseImage: { url: 'https://r2.test/base.jpg' },
+      });
+      expect(editWrapped.prompt).toBe('In the first image, change his jacket to red leather.');
+
+      const editAlreadyCited = await expandManualCaption({
+        instruction: 'In the first image, add neon rain reflections on the street.',
+        mode: 'edit',
+        baseImage: { url: 'https://r2.test/base.jpg' },
+      });
+      expect(editAlreadyCited.prompt).toBe('In the first image, add neon rain reflections on the street.');
+
+      const editRaw = await expandManualCaption({
+        instruction: 'Keep raw caption',
+        mode: 'edit',
+        baseImage: { url: 'https://r2.test/base.jpg' },
+        rawL3: true,
+      });
+      expect(editRaw.prompt).toBe('Keep raw caption');
     } finally {
       if (prevKey === undefined) delete process.env.GOOGLE_GENERATIVE_AI_API_KEY;
       else process.env.GOOGLE_GENERATIVE_AI_API_KEY = prevKey;
@@ -2320,5 +2285,59 @@ describe('3-Phase Decoupled Studio: Motion QA, Instrumental Partitioning, Take H
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
+  });
+});
+
+describe('Incremental Concepts JSON Stream Extractor (zero regex)', () => {
+  it('extracts completed concept options incrementally across escaped quotes, nested braces, and arbitrary key order', async () => {
+    const { extractCompletedOptions } = await import('../../agents/director/concepts.js');
+    const payload = JSON.stringify({
+      summary: 'Three worlds with "escaped \\"quotes\\" and {braces} [brackets]".',
+      options: [
+        {
+          title: 'Rooftop Night Shift',
+          openingPrompt: 'Medium shot of woman holding "chip" under {neon} rain.',
+          references: [
+            { label: 'Lead', role: 'character', prompt: 'Hero plate 1' },
+            { label: 'Roof', role: 'world', prompt: 'Hero plate 2' },
+          ],
+          sectionArcs: [{ sectionId: 'sec-01', location: 'Roof', arc: 'Opens in rain' }],
+        },
+        {
+          title: '16mm Neon Diorama',
+          openingPrompt: 'Miniature city with "lit windows".',
+          references: [{ label: 'Model', role: 'world', prompt: 'Hero plate 3' }],
+          sectionArcs: [{ sectionId: 'sec-01', location: 'Set', arc: 'Tilts down' }],
+        },
+        {
+          title: 'Liquid Light & Ink',
+          openingPrompt: 'Ink wash skyline.',
+          references: [],
+          sectionArcs: [{ sectionId: 'sec-01', location: 'Sky', arc: 'Swells' }],
+        },
+      ],
+    });
+
+    let lastCount = 0;
+    const seenAt: number[] = [];
+    for (let pos = 1; pos <= payload.length; pos += 17) {
+      const slice = payload.slice(0, pos);
+      const got = extractCompletedOptions(slice);
+      expect(got.length).toBeGreaterThanOrEqual(lastCount);
+      while (got.length > lastCount) {
+        seenAt.push(pos);
+        lastCount += 1;
+      }
+    }
+    const final = extractCompletedOptions(payload);
+    expect(final).toHaveLength(3);
+    expect(final.map((o) => o.title)).toEqual(['Rooftop Night Shift', '16mm Neon Diorama', 'Liquid Light & Ink']);
+    expect(seenAt.length).toBeGreaterThanOrEqual(2);
+    expect(seenAt[0]).toBeLessThan(payload.length);
+    if (seenAt.length >= 2) {
+      expect(seenAt[0]).toBeLessThan(seenAt[1]);
+    }
+    expect(extractCompletedOptions('')).toEqual([]);
+    expect(extractCompletedOptions('{"options":[{"title":"part')).toEqual([]);
   });
 });
