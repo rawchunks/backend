@@ -544,6 +544,9 @@ export async function updatePost(
   const nextTrack = input.track !== undefined ? (input.track?.trim() || null) : existing.track;
   const nextFaqs = input.faqs !== undefined ? cleanFaqs(input.faqs) : existing.faqs;
   const nextCanonical = input.canonical !== undefined ? (input.canonical?.trim() || null) : existing.canonical;
+  const nextCategory = input.category !== undefined ? validateCategory(input.category) : existing.category;
+  const nextScheduledAt = input.scheduledAt !== undefined ? validateScheduledAt(input.scheduledAt) : existing.scheduledAt;
+  const nextVideo = input.video !== undefined ? validateVideo(input.video) : existing.video;
   const nextStatus = input.status !== undefined ? (input.status === 'published' ? 'published' : 'draft') : existing.status;
 
   if (nextStatus === 'published' && nextTags.length === 0) {
@@ -552,7 +555,9 @@ export async function updatePost(
 
   const nextPublishedAt =
     nextStatus === 'published'
-      ? (existing.publishedAt || new Date().toISOString())
+      ? input.scheduledAt !== undefined
+        ? (nextScheduledAt ?? existing.publishedAt ?? new Date().toISOString())
+        : (existing.publishedAt ?? nextScheduledAt ?? new Date().toISOString())
       : existing.publishedAt;
 
   await userSql`
@@ -570,6 +575,9 @@ export async function updatePost(
       track = ${nextTrack},
       faqs = ${JSON.stringify(nextFaqs)}::jsonb,
       canonical = ${nextCanonical},
+      category = ${nextCategory},
+      scheduled_at = ${nextScheduledAt},
+      video = ${nextVideo},
       status = ${nextStatus},
       published_at = ${nextPublishedAt},
       updated_at = NOW()
