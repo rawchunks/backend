@@ -83,6 +83,9 @@ async function migrateUsers(): Promise<void> {
       track TEXT,
       faqs JSONB DEFAULT '[]'::jsonb NOT NULL,
       canonical TEXT,
+      category TEXT,
+      scheduled_at TIMESTAMPTZ,
+      video TEXT,
       status TEXT DEFAULT 'draft' NOT NULL CHECK (status IN ('draft', 'published')),
       author_address TEXT NOT NULL,
       published_at TIMESTAMPTZ,
@@ -90,7 +93,26 @@ async function migrateUsers(): Promise<void> {
       created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
     );
   `;
+  await userSql`
+    ALTER TABLE public.blog_posts
+      ADD COLUMN IF NOT EXISTS category TEXT,
+      ADD COLUMN IF NOT EXISTS scheduled_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS video TEXT;
+  `;
+  await userSql`
+    DO $$ BEGIN
+      IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'blog_posts_category_check' AND conrelid = 'public.blog_posts'::regclass
+      ) THEN
+        ALTER TABLE public.blog_posts
+          ADD CONSTRAINT blog_posts_category_check
+          CHECK (category IS NULL OR category IN ('oped', 'research', 'devlog', 'feature', 'community', 'release'));
+      END IF;
+    END $$;
+  `;
   await userSql`CREATE INDEX IF NOT EXISTS blog_posts_status_published_idx ON public.blog_posts (status, published_at DESC NULLS LAST);`;
+  await userSql`CREATE INDEX IF NOT EXISTS blog_posts_category_scheduled_idx ON public.blog_posts (category, scheduled_at, published_at DESC NULLS LAST) WHERE status = 'published';`;
   await userSql`CREATE INDEX IF NOT EXISTS blog_posts_author_idx ON public.blog_posts (author_address);`;
   console.log('✓ User database schema verified (wallet_pairs, follows, blog_posts).');
 }
@@ -241,6 +263,25 @@ async function migrateCatalog(): Promise<void> {
       AND a.tx_hash = b.tx_hash
       AND a.id LIKE 'x402:%'
       AND b.id LIKE 'crd:%';
+  `;
+
+  // Deduplicate historical per-remix-draft license rows keeping 1 row per (song_id, network, licensee)
+  await songSql`
+    DELETE FROM song_earnings a
+    USING song_earnings b
+    WHERE a.kind = 'license'
+      AND b.kind = 'license'
+      AND a.id LIKE 'lic:%'
+      AND b.id LIKE 'lic:%'
+      AND a.song_id = b.song_id
+      AND a.network = b.network
+      AND a.payer IS NOT NULL
+      AND b.payer IS NOT NULL
+      AND LOWER(a.payer) = LOWER(b.payer)
+      AND (
+        a.created_at > b.created_at
+        OR (a.created_at = b.created_at AND a.id > b.id)
+      );
   `;
 
   // Backfill exact streamed_ms on stream earnings from gross_atomics and song stream_price (atomics per 60,000 ms)
