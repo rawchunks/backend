@@ -698,16 +698,23 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         () => true,
         () => false,
       );
+      let licensedAddress = normalizeAddress(creator);
       if (!isSourceOwner) {
         const callerAddresses = await resolveIdentityAddresses(creator).catch(() => [creator]);
+        const candidates = Array.from(new Set([creator, ...callerAddresses]));
         const licensed = await verifyOnChainRemixLicense(
           sourceNetwork,
           sourceChainSongId,
-          Array.from(new Set([creator, ...callerAddresses])),
+          candidates,
         );
         if (!licensed) {
           throw new RequestError('A purchased on-chain license is required to remix this song', 403);
         }
+        const normalizedCandidates = candidates.map(normalizeAddress);
+        licensedAddress =
+          (sourceNetwork.startsWith('solana:')
+            ? normalizedCandidates.find((a) => !a.startsWith('0x'))
+            : normalizedCandidates.find((a) => a.startsWith('0x'))) ?? normalizeAddress(creator);
       }
       const ensureOnly = Boolean((request.body as { ensureOnly?: boolean } | null | undefined)?.ensureOnly);
       if (ensureOnly) {
@@ -727,7 +734,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       if (!isSourceOwner && (source.license_price ?? 0) > 0 && sourceNetwork) {
         const gross = BigInt(Math.round(Number(source.license_price) * 1_000_000));
         void recordSongEarning({
-          id: `lic:${mode}:${song.id}`,
+          id: `lic:${mode}:${source.id}:${licensedAddress}`,
           songId: source.id,
           creator: source.creator,
           network: sourceNetwork,
@@ -735,8 +742,8 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           grossAtomics: gross,
           creatorAtomics: computeCreatorShare(gross),
           streamedMs: 0n,
-          txHash: source.tx_hash?.[mode] || null,
-          payer: creator,
+          txHash: null,
+          payer: licensedAddress,
         }).catch(() => {});
       }
       return reply.status(201).send(await projectOne(song, { includePrivateAlbums: true }));
