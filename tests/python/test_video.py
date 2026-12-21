@@ -441,7 +441,7 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
         if state.get(mod, 0) == 0:
             _dfs(mod)
 
-    # Dockerfile copies & smoke-imports every module, installs official Cisco OpenH264 2.6.0 + MIT dsp==0.3.5, zero GPL
+    # Dockerfile copies & smoke-imports every module, installs official Cisco OpenH264 2.6.0 + MIT dsp==${DSP_VERSION}, zero GPL
     dockerfile = (VIDEO_DIR / "Dockerfile").read_text()
     for mod in VIDEO_MODULES:
         assert f"COPY {mod}.py /app/{mod}.py" in dockerfile
@@ -453,7 +453,8 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
         "2f0cde7c6a6abcf5cae76942894ea42897fa677bce4ed6c91a24dd1b041d5f04",
         "/usr/local/lib/libopenh264.so.8",
         "ldconfig",
-        "dsp==0.3.5",
+        "ARG DSP_VERSION",
+        '"dsp==${DSP_VERSION}"',
         "--mount=type=secret,id=ar_token",
         "miniaudio==1.73",
     ):
@@ -462,6 +463,7 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
     assert "ffprobe" not in dockerfile
     assert "\n    av \\\n" not in dockerfile
     cb_yaml = (VIDEO_DIR / "cloudbuild.yaml").read_text()
+    assert '--build-arg "DSP_VERSION=${_DSP_VERSION}"' in cb_yaml
     assert "--secret id=ar_token,src=/workspace/.ar_token" in cb_yaml
 
 
@@ -1120,7 +1122,9 @@ def test_routes_encode_generate_image_and_sketch_batch_contracts(video_mods, mon
     assert "x-ignored-header" not in g.headers
     assert captured_posts[0][0] == "http://10.0.2.9:8080/generate"
     assert captured_posts[0][2]["X-Internal-Direct"] == "1"
-    assert captured_posts[0][1]["prompt_embeds_b64"] == "b64-sunset"
+    assert captured_posts[0][1]["prompt_embed_id"] == en.embed_cache.key_for_prompt("sunset")
+    assert captured_posts[0][1]["prompt_embeds_b64"] is None
+    assert captured_posts[0][1]["neg_prompt_embeds_b64"] is None
 
     bad_img = client.post("/image", json={"prompt": "test", "width": 1000, "height": 1024}, headers=auth)
     assert bad_img.status_code == 422
@@ -1773,3 +1777,567 @@ def test_video_endpoints_enforce_401_auth_strictly_before_422_validation(video_m
         json={"invalid": True},
     )
     assert auth_bad.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 8. Multi-Aspect LTX-2.5 Dimensions, Aspect-Preserving Upscaler, IC-LoRAs & FLUX PNG
+# ---------------------------------------------------------------------------
+
+
+def test_multi_aspect_dimensions_warmup_aspects_and_ic_loras(video_mods):
+    cfg = video_mods.config
+    sc = video_mods.schemas
+
+    # Omitted aspect/width/height MUST resolve to exact existing 16:9 TIER_DIMENSIONS
+    assert cfg.resolve_dimensions("draft") == (1024, 576)
+    assert cfg.resolve_dimensions("standard") == (1280, 704)
+    assert cfg.resolve_dimensions("hd") == (1920, 1088)
+    assert cfg.resolve_dimensions("cinema") == (1920, 1088)
+
+    # All 4 aspect presets resolve cleanly and are multiples of 64
+    assert cfg.resolve_dimensions("draft", aspect="9:16") == (576, 1024)
+    assert cfg.resolve_dimensions("standard", aspect="9:16") == (704, 1280)
+    assert cfg.resolve_dimensions("hd", aspect="9:16") == (1088, 1920)
+    assert cfg.resolve_dimensions("draft", aspect="1:1") == (768, 768)
+    assert cfg.resolve_dimensions("standard", aspect="1:1") == (896, 896)
+    assert cfg.resolve_dimensions("hd", aspect="1:1") == (1024, 1024)
+    assert cfg.resolve_dimensions("draft", aspect="4:5") == (640, 832)
+    assert cfg.resolve_dimensions("standard", aspect="4:5") == (768, 960)
+    assert cfg.resolve_dimensions("hd", aspect="4:5") == (896, 1152)
+
+    for aspect_map in cfg.ASPECT_DIMENSIONS.values():
+        for w, h in aspect_map.values():
+            assert w % 64 == 0 and h % 64 == 0
+
+    # Explicit width/height validation: multiple-of-64, paired, and within CUDAGRAPH_MAX_VIDEO_TOKENS
+    assert cfg.resolve_dimensions("standard", width=704, height=1280, num_frames=121) == (704, 1280)
+    with pytest.raises(ValueError, match="both be specified"):
+        cfg.resolve_dimensions("standard", width=704)
+    with pytest.raises(ValueError, match="multiples of 64"):
+        cfg.resolve_dimensions("standard", width=720, height=1280)
+    with pytest.raises(ValueError, match="CUDAGRAPH_MAX_VIDEO_TOKENS"):
+        cfg.resolve_dimensions("hd", width=2560, height=1408, num_frames=121)
+
+    # Schemas accept aspect & explicit dims and reject invalid values
+    g_vert = sc.GenerateRequest(prompt="vertical studio jam", tier="standard", aspect="9:16", num_frames=121)
+    assert g_vert.aspect == "9:16"
+    g_custom = sc.GenerateRequest(prompt="square loop", width=896, height=896, num_frames=81)
+    assert (g_custom.width, g_custom.height) == (896, 896)
+    with pytest.raises(pydantic.ValidationError):
+        sc.GenerateRequest(prompt="bad aspect", aspect="21:9")
+    with pytest.raises(pydantic.ValidationError):
+        sc.GenerateRequest(prompt="not mult 64", width=1000, height=1024)
+    with pytest.raises(pydantic.ValidationError):
+        sc.GenerateRequest(prompt="too many tokens", width=2560, height=1408, num_frames=121)
+    with pytest.raises(pydantic.ValidationError):
+        sc.StanzaRequest(
+            width=720,
+            height=1280,
+            shots=[sc.StanzaShotSpec(shot_id="s1", prompt="hi", num_frames=81)],
+        )
+    with pytest.raises(pydantic.ValidationError):
+        sc.EditRequest(
+            edit_kind="layout",
+            video_url="https://cdn.example.com/clay.mp4",
+            prompt="render",
+            width=704,
+        )
+
+    # LTX_WARMUP_ASPECTS defaults to 16:9 and parses multi-aspect cleanly
+    assert cfg.parse_warmup_aspects() == ("16:9",)
+    assert cfg.parse_warmup_aspects("16:9, 9:16, bad, 9:16, 1:1") == ("16:9", "9:16", "1:1")
+    assert cfg.parse_warmup_aspects("invalid") == ("16:9",)
+
+    # IC-LoRAs registered cleanly without altering existing keys
+    for key in ("distilled", "msr", "refine", "clean_plate", "day_to_night", "layout", "alpha", "ingredients"):
+        assert key in cfg.LORA_RELS and key in cfg.LORAS
+    assert cfg.LORA_RELS["layout"] == "loras/ltx-2.5-22b-ic-lora-layout-to-render-1.0.safetensors"
+    assert cfg.LORA_RELS["alpha"] == "loras/ltx-2.5-22b-ic-lora-alpha-gen-0.9.safetensors"
+    assert cfg.LORA_RELS["ingredients"] == "loras/ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors"
+    for kind in ("layout", "alpha", "ingredients"):
+        ed = sc.EditRequest(edit_kind=kind, video_url="https://cdn.example.com/in.mp4", prompt="test", aspect="9:16")
+        assert ed.edit_kind == kind and ed.aspect == "9:16"
+
+
+def test_upscaler_preserves_aspect_ratio_across_1080p_and_4k(video_mods):
+    up = video_mods.upscale
+
+    # 16:9 inputs MUST still produce exact 1920x1080 and 3840x2160
+    for src_w, src_h in ((1280, 720), (1920, 1080), (1024, 576)):
+        assert up.resolve_target_dimensions(src_w, src_h, "1080p") == (1920, 1080)
+        assert up.resolve_target_dimensions(src_w, src_h, "4k") == (3840, 2160)
+
+    # 9:16 vertical inputs preserve portrait orientation with long_edge on height
+    assert up.resolve_target_dimensions(576, 1024, "1080p") == (1080, 1920)
+    assert up.resolve_target_dimensions(576, 1024, "4k") == (2160, 3840)
+    assert up.resolve_target_dimensions(704, 1280, "1080p") == (1056, 1920)
+    assert up.resolve_target_dimensions(704, 1280, "4k") == (2112, 3840)
+
+    # 1:1 square and 4:5 portrait preserve exact aspect ratio and even dimensions
+    assert up.resolve_target_dimensions(896, 896, "1080p") == (1920, 1920)
+    assert up.resolve_target_dimensions(896, 896, "4k") == (3840, 3840)
+    assert up.resolve_target_dimensions(768, 960, "1080p") == (1536, 1920)
+    assert up.resolve_target_dimensions(768, 960, "4k") == (3072, 3840)
+
+    for src_w, src_h in ((640, 832), (896, 1152), (1280, 704)):
+        for target in ("1080p", "4k"):
+            w, h = up.resolve_target_dimensions(src_w, src_h, target)
+            assert w % 2 == 0 and h % 2 == 0
+            assert max(w, h) == (3840 if target == "4k" else 1920)
+
+    with pytest.raises(ValueError, match="Invalid source video dimensions"):
+        up.resolve_target_dimensions(0, 720, "1080p")
+
+
+def test_flux_png_format_and_multi_aspect_route_dispatch(video_mods, monkeypatch: pytest.MonkeyPatch):
+    s = video_mods.server
+    cfg = video_mods.config
+    fl = video_mods.fleet
+    en = video_mods.engine
+    im = video_mods.images
+    f = video_mods.flux
+    client = TestClient(s.app)
+    auth = {"Authorization": "Bearer test-secret-key"}
+
+    # encode_pil_image dispatches PNG vs JPEG cleanly
+    saved_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _DummyPil:
+        def save(self, buf: Any, **kwargs: Any) -> None:
+            saved_calls.append((kwargs["format"], kwargs))
+            buf.write(b"\x89PNG\r\n\x1a\n" if kwargs["format"] == "PNG" else b"\xff\xd8\xff\xe0")
+
+    png_out = f.encode_pil_image(_DummyPil(), format="png")
+    jpg_out = f.encode_pil_image(_DummyPil(), format="jpeg")
+    assert png_out.startswith(b"\x89PNG")
+    assert jpg_out.startswith(b"\xff\xd8\xff")
+    assert saved_calls[0][0] == "PNG"
+    assert saved_calls[1][0] == "JPEG"
+    with pytest.raises(ValueError, match="format must be"):
+        f.encode_pil_image(_DummyPil(), format="webp")  # type: ignore[arg-type]
+
+    # Local Klein /image & /sketch-batch with format="png" vs default "jpeg"
+    monkeypatch.setattr(cfg, "KLEIN_ENABLED", True)
+    seen_formats: list[str] = []
+
+    def _fake_gen_img(*, prompt: str, format: str = "jpeg", **_kw: Any):
+        seen_formats.append(format)
+        raw = b"\x89PNG\r\n\x1a\npayload" if format == "png" else b"\xff\xd8\xffpayload"
+        return (raw, 321, 1024, 1024, 150)
+
+    monkeypatch.setattr(en.engine, "generate_image", _fake_gen_img)
+
+    r_png = client.post(
+        "/image",
+        json={"prompt": "crisp UI plate", "width": 1024, "height": 1024, "format": "png"},
+        headers=auth,
+    )
+    assert r_png.status_code == 200
+    assert r_png.headers["content-type"] == "image/png"
+    assert r_png.content.startswith(b"\x89PNG")
+
+    r_jpg = client.post(
+        "/image",
+        json={"prompt": "film still", "width": 1024, "height": 1024},
+        headers=auth,
+    )
+    assert r_jpg.status_code == 200
+    assert r_jpg.headers["content-type"] == "image/jpeg"
+    assert r_jpg.content.startswith(b"\xff\xd8\xff")
+
+    sb = client.post(
+        "/sketch-batch",
+        json={
+            "shared_refs": {},
+            "items": [
+                {"id": "j1", "prompt": "photo"},
+                {"id": "p1", "prompt": "vector ui", "format": "png"},
+            ],
+        },
+        headers=auth,
+    )
+    assert sb.status_code == 200
+    rows = [json.loads(line) for line in sb.text.strip().splitlines()]
+    assert rows[0] == {
+        "id": "j1",
+        "ok": True,
+        "jpeg_b64": base64.b64encode(b"\xff\xd8\xffpayload").decode("ascii"),
+        "seed": 321,
+        "infer_ms": 150,
+    }
+    assert rows[1] == {
+        "id": "p1",
+        "ok": True,
+        "png_b64": base64.b64encode(b"\x89PNG\r\n\x1a\npayload").decode("ascii"),
+        "format": "png",
+        "seed": 321,
+        "infer_ms": 150,
+    }
+    assert seen_formats == ["png", "jpeg", "jpeg", "png"]
+
+    # Local /generate resolves aspect="9:16" into job_spec width/height & X-Resolution header
+    monkeypatch.setattr(cfg, "KLEIN_ENABLED", False)
+    monkeypatch.setattr(fl.fleet_dispatcher, "acquire", lambda **_kw: ("anchor", None))
+    monkeypatch.setattr(fl.fleet_dispatcher, "release", lambda *_a, **_kw: None)
+    en.engine.base_loaded = True
+    en.engine.neg_embeds_b64 = "neg-emb"
+    monkeypatch.setattr(en.engine, "ensure_job_weights", lambda **_kw: None)
+    monkeypatch.setattr(en.engine, "encode_prompts", lambda prompts: [f"emb-{p}" for p in prompts])
+
+    recorded_jobs: list[dict[str, Any]] = []
+
+    def _fake_stream(*, kind: str, job: dict[str, Any], **_kw: Any):
+        recorded_jobs.append({"kind": kind, **job})
+        sh = job["shots"][0]
+        Path(sh["out_path"]).write_bytes(b"vertical-mp4")
+        yield {"type": "shot", "shot_id": sh["shot_id"], "render_ms": 200}
+
+    monkeypatch.setattr(en.engine, "run_stream_job", _fake_stream)
+    g_resp = client.post(
+        "/generate",
+        json={"prompt": "vertical reel", "tier": "standard", "aspect": "9:16", "num_frames": 81, "seed": 11},
+        headers=auth,
+    )
+    assert g_resp.status_code == 200
+    assert g_resp.headers["x-resolution"] == "704x1280"
+    assert recorded_jobs[0]["width"] == 704 and recorded_jobs[0]["height"] == 1280
+
+    # Proxy /image forwards format="png" and preserves image/png content-type
+    monkeypatch.setattr(fl.fleet_dispatcher, "acquire_klein_burst", lambda **_kw: "10.0.2.8")
+    monkeypatch.setattr(fl.fleet_dispatcher, "release_klein_burst", lambda _ip: None)
+    proxied_payloads: list[dict[str, Any]] = []
+
+    class _FakePngClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def post(self, _url: str, json: dict[str, Any], headers: dict[str, str]):
+            proxied_payloads.append(json)
+            return httpx.Response(
+                200,
+                content=b"\x89PNG\r\n\x1a\nburst",
+                headers={"content-type": "image/png", "x-seed": "55", "x-infer-ms": "210", "x-width": "1024", "x-height": "1024"},
+            )
+
+    monkeypatch.setattr(im.httpx, "Client", _FakePngClient)
+    p_resp = client.post(
+        "/image",
+        json={"prompt": "brand badge", "width": 1024, "height": 1024, "format": "png"},
+        headers=auth,
+    )
+    assert p_resp.status_code == 200
+    assert p_resp.headers["content-type"] == "image/png"
+    assert proxied_payloads[0]["format"] == "png"
+
+
+def test_warmup_context_shapes_and_cudagraph_shape_parser(video_mods):
+    cfg = video_mods.config
+    runner_src = (VIDEO_DIR / "runner.py").read_text(encoding="utf-8")
+
+    # Regression guard: LTX-2.5 Gemma4 connector shapes MUST be (1, 1024, 4096) / (1, 1024, 2048),
+    # never the legacy LTX-2.0 3840 dimension that invalidated startup compilation + Mega-Cache.
+    assert "(1, 1024, 3840)" not in runner_src
+    assert "(1, 1024, 4096)" in runner_src
+    assert "(1, 1024, 2048)" in runner_src
+    assert "AudioLatentShape.from_duration(batch=1, duration=wf / fps).frames" in runner_src
+    assert "AudioLatentShape.from_duration(batch=1, duration=dit_wf / fps).frames + 1" not in runner_src
+
+    assert cfg.parse_cudagraph_warmup_shapes("137:1, 129:2, 113:2, 137:1, bad") == (
+        (137, 1),
+        (129, 2),
+        (113, 2),
+    )
+    assert cfg.parse_cudagraph_warmup_shapes("") == ()
+    assert cfg.CUDAGRAPH_PRECAPTURE_MIN_FREE_BYTES >= 53_000_000_000
+
+
+def test_klein_first_unblocked_from_init_lock_two_tier_discovery_and_burst_first_routing(
+    video_mods, monkeypatch: pytest.MonkeyPatch
+):
+    cfg = video_mods.config
+    en = video_mods.engine
+    fl = video_mods.fleet
+    rd = video_mods.render
+
+    # 1. generate_image() MUST NOT block on init_lock / LTX warmup once klein_ready is True
+    monkeypatch.setattr(cfg, "KLEIN_ENABLED", True)
+
+    class _FakeKlein:
+        def generate(self, **kw: Any):
+            return (b"\xff\xd8\xffklein-fast", 42, kw["width"], kw["height"])
+
+    worker = en.Engine()
+    worker.base_loaded = False
+    worker.klein = _FakeKlein()
+    worker.klein_ready = True
+    # Simulate LTX startup warmup holding init_lock on the background preload thread
+    assert worker.init_lock.acquire(blocking=False)
+    try:
+        raw, seed, w, h, infer_ms = worker.generate_image(
+            prompt="cinematic still",
+            width=1360,
+            height=768,
+            refs=(),
+            bboxes=None,
+            seed=42,
+        )
+        assert raw == b"\xff\xd8\xffklein-fast"
+        assert (seed, w, h) == (42, 1360, 768)
+        assert infer_ms >= 0
+
+        # Before klein_ready flips True, generate_image fails fast with 503 instead of deadlocking
+        worker.klein_ready = False
+        with pytest.raises(HTTPException) as exc:
+            worker.generate_image(
+                prompt="too early",
+                width=1360,
+                height=768,
+                refs=(),
+                bboxes=None,
+                seed=42,
+            )
+        assert exc.value.status_code == 503
+    finally:
+        worker.init_lock.release()
+
+    # 2. Two-tier Klein burst discovery resolves KLEIN_BURST_HEADLESS_HOST and excludes draining pods
+    monkeypatch.setattr(cfg, "BURST_HEADLESS_HOST", "video-burst-headless.video.svc.cluster.local")
+    monkeypatch.setattr(cfg, "KLEIN_BURST_HEADLESS_HOST", "video-burst-klein-headless.video.svc.cluster.local")
+    disp = fl.FleetDispatcher()
+
+    def _fake_getaddrinfo(host: str, *_args: Any, **_kw: Any):
+        if host == "video-burst-klein-headless.video.svc.cluster.local":
+            return [
+                (0, 0, 0, "", ("10.0.5.1", 8080)),
+                (0, 0, 0, "", ("10.0.5.2", 8080)),
+                (0, 0, 0, "", ("10.0.5.3", 8080)),
+            ]
+        return [(0, 0, 0, "", ("10.0.5.1", 8080))]
+
+    class _FakeProbeClient:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def get(self, url: str):
+            if "10.0.5.1" in url:
+                return httpx.Response(200, json={"klein_ready": True, "draining": False})
+            if "10.0.5.2" in url:
+                return httpx.Response(200, json={"klein_ready": True, "draining": True})
+            return httpx.Response(200, json={"klein_ready": False, "draining": False})
+
+    monkeypatch.setattr(fl.socket, "getaddrinfo", _fake_getaddrinfo)
+    monkeypatch.setattr(fl.httpx, "Client", _FakeProbeClient)
+
+    assert disp.discover_burst_ips(max_age=0) == ["10.0.5.1"]
+    assert disp.discover_klein_burst_ips(force=True) == ["10.0.5.1"]
+    assert disp.cached_klein_burst_ready() == 1
+
+    # Cancel fan-out must reach Klein-only pods listed in video-burst-klein-headless before LTX /ready=200
+    cancel_urls: list[str] = []
+    cancel_done = threading.Event()
+
+    class _FakeCancelClient:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def post(self, url: str, **_kw: Any):
+            cancel_urls.append(url)
+            if len(cancel_urls) >= 3:
+                cancel_done.set()
+            return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(fl, "fleet_dispatcher", disp)
+    monkeypatch.setattr(fl.httpx, "Client", _FakeCancelClient)
+    fl.fanout_burst_cancel({"job_id": "sketch-cancel-1"}, "Bearer test-secret-key")
+    assert cancel_done.wait(timeout=3.0)
+    assert sorted(cancel_urls) == [
+        "http://10.0.5.1:8080/cancel",
+        "http://10.0.5.2:8080/cancel",
+        "http://10.0.5.3:8080/cancel",
+    ]
+
+    # 3. Single-shot /generate & /edit MUST route burst-first (prefer_burst=True)
+    render_src = (VIDEO_DIR / "render.py").read_text(encoding="utf-8")
+    assert "prefer_burst=False" not in render_src
+    assert render_src.count("prefer_burst=True") >= 4
+
+    # 4. k8s/video.yaml keeps MIN_BURST_REPLICAS=1 (1C), cooldown=420, two-tier Klein headless service, balanced 3-zone spread
+    yaml_src = (VIDEO_DIR.parent / "k8s" / "video.yaml").read_text(encoding="utf-8")
+    assert "video-burst-klein-headless" in yaml_src
+    assert "publishNotReadyAddresses: true" in yaml_src
+    assert 'value: "420"' in yaml_src
+    assert 'name: MIN_BURST_REPLICAS\n              value: "1"' in yaml_src
+    assert "us-central1-c" not in yaml_src
+
+
+def test_binary_embed_pull_stanza_forward_and_zero_neg_redecode(video_mods, monkeypatch: pytest.MonkeyPatch):
+    s = video_mods.server
+    cfg = video_mods.config
+    fl = video_mods.fleet
+    en = video_mods.engine
+    rd = video_mods.render
+    client = TestClient(s.app)
+    auth = {"Authorization": "Bearer test-secret-key"}
+
+    raw_zbytes = b"\x78\x01binary-embed-safetensors-payload"
+    eid1 = en.embed_cache.key_for_prompt("opening skyline")
+    eid2 = en.embed_cache.key_for_prompt("chorus rooftop")
+    en.embed_cache.put_bytes([(eid1, raw_zbytes), (eid2, b"\x78\x01second-embed")])
+
+    # 1. GET /embed/{eid} requires auth, returns raw application/octet-stream, 404 on unknown id
+    assert client.get(f"/embed/{eid1}").status_code == 401
+    ok_resp = client.get(f"/embed/{eid1}", headers=auth)
+    assert ok_resp.status_code == 200
+    assert ok_resp.headers["content-type"].startswith("application/octet-stream")
+    assert ok_resp.content == raw_zbytes
+    assert client.get("/embed/emb-doesnotexist0000", headers=auth).status_code == 404
+
+    # 2. Anchor -> Burst /generate-stanza forwards ONLY 20-byte prompt_embed_id (never 12.9 MiB b64 or neg_prompt_embeds_b64)
+    en.engine.neg_embeds_b64 = "giant-13mb-neg-embed"
+    monkeypatch.setattr(fl.fleet_dispatcher, "acquire", lambda **_kw: ("burst", "10.0.4.9"))
+    monkeypatch.setattr(fl.fleet_dispatcher, "release", lambda *_a, **_kw: None)
+    forwarded: list[dict[str, Any]] = []
+
+    class _FakeStreamResp:
+        status_code = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def iter_bytes(self):
+            yield (json.dumps({"type": "done", "count": 2}) + "\n").encode("utf-8")
+
+    class _FakeStanzaClient:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def stream(self, _method: str, _url: str, json: dict[str, Any], headers: dict[str, str]):
+            forwarded.append(json)
+            return _FakeStreamResp()
+
+    monkeypatch.setattr(rd.httpx, "Client", _FakeStanzaClient)
+    st_resp = client.post(
+        "/generate-stanza",
+        json={
+            "job_id": "song-x:st-1",
+            "tier": "standard",
+            "fps": 24.0,
+            "shots": [
+                {"shot_id": "s1", "prompt": "opening skyline", "prompt_embed_id": eid1, "num_frames": 81},
+                {"shot_id": "s2", "prompt": "chorus rooftop", "prompt_embed_id": eid2, "num_frames": 81},
+            ],
+        },
+        headers=auth,
+    )
+    assert st_resp.status_code == 200
+    assert len(forwarded) == 1
+    fwd = forwarded[0]
+    assert fwd.get("neg_prompt_embeds_b64") is None
+    assert [sh["prompt_embed_id"] for sh in fwd["shots"]] == [eid1, eid2]
+    assert all(sh["prompt_embeds_b64"] is None for sh in fwd["shots"])
+
+    # 3. Burst fetch_anchor_embed_bytes pulls raw binary over VPC once and caches locally
+    en.embed_cache._items.clear()
+    monkeypatch.setattr(cfg, "WORKER_ROLE", "render")
+    monkeypatch.setattr(cfg, "ANCHOR_INTERNAL_URL", "http://video-anchor-internal:8080")
+    pull_urls: list[str] = []
+
+    def _fake_httpx_get(url: str, headers: dict[str, str], timeout: float):
+        pull_urls.append(url)
+        return httpx.Response(200, content=raw_zbytes)
+
+    monkeypatch.setattr(en.httpx, "get", _fake_httpx_get)
+    got1 = en.ensure_prompt_embed_bytes(None, eid1, "opening skyline")
+    got2 = en.ensure_prompt_embed_bytes(None, eid1, "opening skyline")
+    assert got1 == raw_zbytes and got2 == raw_zbytes
+    assert pull_urls == [f"http://video-anchor-internal:8080/embed/{eid1}"]
+
+
+def test_sketch_batch_anchor_burst_exits_immediately_without_sleep_tail(video_mods, monkeypatch):
+    import time as _time
+
+    cfg = video_mods.config
+    en = video_mods.engine
+    fl = video_mods.fleet
+    im = video_mods.images
+    sv = video_mods.server
+
+    monkeypatch.setattr(cfg, "API_KEY", "test-secret")
+    monkeypatch.setattr(cfg, "WORKER_ROLE", "all")
+    monkeypatch.setattr(cfg, "KLEIN_ENABLED", False)
+    monkeypatch.setattr(cfg, "BURST_HEADLESS_HOST", "video-burst-headless")
+    monkeypatch.setattr(fl.fleet_dispatcher, "discover_klein_burst_ips", lambda: ["10.0.2.9"])
+    monkeypatch.setattr(fl.burst_scaler, "trigger", lambda *_a, **_kw: None)
+
+    class _FastBurstClient:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a: Any):
+            return False
+
+        def post(self, _url: str, json: dict[str, Any], headers: dict[str, str]):
+            return httpx.Response(
+                200,
+                content=b"\xff\xd8\xfffast",
+                headers={"content-type": "image/jpeg", "x-seed": "7", "x-infer-ms": "120"},
+            )
+
+    monkeypatch.setattr(im.httpx, "Client", _FastBurstClient)
+    en.engine.base_loaded = True
+
+    client = TestClient(sv.app)
+    auth = {"Authorization": "Bearer test-secret"}
+    t0 = _time.monotonic()
+    resp = client.post(
+        "/sketch-batch",
+        json={
+            "shared_refs": {},
+            "items": [
+                {"id": "c0-r0", "prompt": "plate 1", "width": 1360, "height": 768},
+                {"id": "c0-r1", "prompt": "plate 2", "width": 1360, "height": 768},
+            ],
+        },
+        headers=auth,
+    )
+    elapsed = _time.monotonic() - t0
+    assert resp.status_code == 200
+    rows = [json.loads(line) for line in resp.text.strip().splitlines()]
+    assert len(rows) == 2
+    assert all(r["ok"] for r in rows)
+    # Previously blocked in unconditional `time.sleep(1.5)` after final item completed.
+    assert elapsed < 0.6, f"/sketch-batch took {elapsed:.2f}s (sleep tail regression)"
+
+
+
+

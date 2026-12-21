@@ -822,7 +822,9 @@ def test_dockerfile_and_manifest_contracts():
     assert "audioseal==0.2.1" in dockerfile
     assert "omegaconf==2.4.0" in dockerfile
     assert "einops==0.8.2" in dockerfile
-    assert "dsp==0.4.0" in dockerfile
+    assert "ARG DSP_VERSION" in dockerfile
+    assert '"dsp==${DSP_VERSION}"' in dockerfile
+    assert "dsp==0." not in dockerfile
     assert "assert torch.__version__.startswith('2.10.0+cu128')" in dockerfile
     assert "audioseal" in dockerfile and "from audioseal import AudioSeal" in dockerfile
     assert "importlib.util.find_spec('soundfile') is None" in dockerfile

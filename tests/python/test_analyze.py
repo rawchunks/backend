@@ -1400,9 +1400,11 @@ class TestCleanRoomOnnxAndHardening(unittest.TestCase):
         dockerfile = EDITING_DOCKERFILE_PATH.read_text(encoding="utf-8")
         self.assertIn("FROM python:3.13-slim@sha256:", dockerfile)
         self.assertIn("onnxruntime==1.32.0", dockerfile)
-        self.assertIn("--workers 2", dockerfile)
+        self.assertIn("--workers 1", dockerfile)
+        self.assertNotIn("--workers 2", dockerfile)
         self.assertNotIn("--workers 4", dockerfile)
-        self.assertIn("ORT_NUM_THREADS=1", dockerfile)
+        self.assertIn("ORT_NUM_THREADS=2", dockerfile)
+        self.assertIn("ANALYZE_PARALLEL_WORKERS=2", dockerfile)
         self.assertIn("ANALYZE_MODELS_DIR=/app/models", dockerfile)
         self.assertIn('sf = lazy.load(\\"soundfile\\")', dockerfile)
         self.assertIn('soxr = lazy.load(\\"soxr\\")', dockerfile)
@@ -1418,6 +1420,34 @@ class TestCleanRoomOnnxAndHardening(unittest.TestCase):
         self.assertIn("minReplicas: 2", k8s_text)
         self.assertIn("maxReplicas: 6", k8s_text)
         self.assertIn("averageUtilization: 70", k8s_text)
+
+    @unittest.skipUnless(HAS_NUMPY_SCIPY and HAS_ONNX_RUNTIME, "requires numpy/scipy and onnxruntime")
+    def test_parallel_beat_chunking_bit_exact_and_cpu_arena_enabled(self):
+        with tempfile.TemporaryDirectory(prefix="analyze-par-") as tmp:
+            mdir = Path(tmp)
+            model_path = mdir / "beat-live.onnx"
+            _write_synthetic_beat_onnx(model_path, dual_output=False)
+            seen_arena: list[bool] = []
+            orig_sess = onnxruntime.InferenceSession
+
+            def _capture_sess(path_str, *args, **kwargs):
+                opts = kwargs.get("sess_options")
+                if opts is not None:
+                    seen_arena.append(bool(opts.enable_cpu_mem_arena))
+                return orig_sess(path_str, *args, **kwargs)
+
+            with patch.object(onnxruntime, "InferenceSession", side_effect=_capture_sess):
+                sess = analyze._create_ort_session(model_path)
+            self.assertEqual(seen_arena, [True])
+
+            rng = np.random.default_rng(7)
+            mel = rng.standard_normal((2400, 128), dtype=np.float32)
+            with patch.dict(os.environ, {"ANALYZE_PARALLEL_WORKERS": "1"}, clear=False):
+                seq = analyze.infer_beat_onnx_chunked(sess, mel, window_frames=1000, hop_frames=500)
+            with patch.dict(os.environ, {"ANALYZE_PARALLEL_WORKERS": "2"}, clear=False):
+                par = analyze.infer_beat_onnx_chunked(sess, mel, window_frames=1000, hop_frames=500)
+            self.assertEqual(seq.shape, par.shape)
+            self.assertEqual(float(np.max(np.abs(seq - par))), 0.0)
 
 
 if __name__ == "__main__":

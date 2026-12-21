@@ -655,7 +655,7 @@ def test_all_dockerfiles_zero_gpl_pinned_digests_and_exact_versions():
     assert "git clone --depth 1" not in video_df
     assert "ffmpeg" not in video_df and "ffprobe" not in video_df
     assert "\n    av " not in video_df and "\n    av\n" not in video_df
-    for req_pin in ("transformers==5.14.1", "numpy==2.5.5", "scipy==1.18.1", "miniaudio==1.73", "dsp==0.3.5"):
+    for req_pin in ("transformers==5.14.1", "numpy==2.5.5", "scipy==1.18.1", "miniaudio==1.73", "ARG DSP_VERSION", '"dsp==${DSP_VERSION}"'):
         assert req_pin in video_df, f"Missing exact pin {req_pin} in video/Dockerfile"
     # No >= or < range specifiers in pip install blocks of video/Dockerfile
     pip_section = video_df.split("# Step 1:")[1].split("# Install private MIT Rust")[0]
@@ -666,7 +666,7 @@ def test_all_dockerfiles_zero_gpl_pinned_digests_and_exact_versions():
     assert "ffmpeg" not in media_src and "ffprobe" not in media_src
     assert "import av" not in media_src and "from av " not in media_src
 
-    # 3. onnxruntime==1.32.0 across worker, train, retrain, verify; dsp==0.4.0 across worker, train, retrain; dsp==0.3.5 in video
+    # 3. onnxruntime==1.32.0 across worker, train, retrain, verify; dsp==${DSP_VERSION} (driven by backend/package-lock.json) across worker, train, retrain, video
     for rel in (
         "worker/Dockerfile",
         "worker/train/Dockerfile",
@@ -685,16 +685,29 @@ def test_all_dockerfiles_zero_gpl_pinned_digests_and_exact_versions():
             if rel.endswith("requirements.txt") or "==" in stripped or ">=" in stripped:
                 assert ">=" not in stripped and "<=" not in stripped, f"Unpinned range spec in {rel}: {stripped}"
 
-    for rel in (
-        "worker/Dockerfile",
-        "worker/train/Dockerfile",
-        "worker/retrain/Dockerfile",
+    lock_data = json.loads((BACKEND_ROOT / "package-lock.json").read_text(encoding="utf-8"))
+    pkg_data = json.loads((BACKEND_ROOT / "package.json").read_text(encoding="utf-8"))
+    dsp_ver = lock_data["packages"]["node_modules/@rawchunks/dsp"]["version"]
+    assert isinstance(dsp_ver, str) and len(dsp_ver.split(".")) == 3 and all(p.isdigit() for p in dsp_ver.split(".")), dsp_ver
+    assert isinstance(pkg_data["dependencies"].get("@rawchunks/dsp"), str) and pkg_data["dependencies"]["@rawchunks/dsp"]
+    for rel, cb_rel in (
+        ("worker/Dockerfile", "worker/cloudbuild.yaml"),
+        ("worker/train/Dockerfile", "worker/train/cloudbuild.yaml"),
+        ("worker/retrain/Dockerfile", "worker/retrain/cloudbuild.yaml"),
+        ("video/Dockerfile", "video/cloudbuild.yaml"),
     ):
         text = (BACKEND_ROOT / rel).read_text(encoding="utf-8")
-        assert "dsp==0.4.0" in text, f"Expected dsp==0.4.0 in {rel}"
-        assert "dsp==0.1.0" not in text, f"Stale dsp==0.1.0 in {rel}"
-    video_dsp_text = (BACKEND_ROOT / "video/Dockerfile").read_text(encoding="utf-8")
-    assert "dsp==0.3.5" in video_dsp_text and "dsp==0.1.0" not in video_dsp_text
+        assert "ARG DSP_VERSION" in text, f"Expected ARG DSP_VERSION in {rel}"
+        assert 'test -n "${DSP_VERSION}"' in text, f"Expected non-empty guard for DSP_VERSION in {rel}"
+        assert '"dsp==${DSP_VERSION}"' in text, f'Expected "dsp==${{DSP_VERSION}}" in {rel}'
+        assert "dsp==0." not in text, f"Hardcoded dsp==0.* pin found in {rel}"
+        cb_text = (BACKEND_ROOT / cb_rel).read_text(encoding="utf-8")
+        assert '--build-arg "DSP_VERSION=${_DSP_VERSION}"' in cb_text, f"Missing DSP_VERSION build-arg in {cb_rel}"
+        assert 'test -n "${_DSP_VERSION}"' in cb_text, f"Missing _DSP_VERSION guard in {cb_rel}"
+    wheel_cb = (BACKEND_ROOT / "deploy/wheel.yaml").read_text(encoding="utf-8")
+    assert "python/Dockerfile.wheel" in wheel_cb and "twine upload" in wheel_cb
+    deploy_text = (BACKEND_ROOT / "deploy.mjs").read_text(encoding="utf-8")
+    assert "readDspVersion" in deploy_text and "ensureDspWheel" in deploy_text and "_DSP_VERSION=" in deploy_text
 
     # 4. Every owned Python/GPU/Verify/Video Dockerfile pins its FROM base image with @sha256: and installs zero GPL/LGPL audio packages
     for rel in (
