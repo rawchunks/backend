@@ -573,3 +573,158 @@ export async function uploadVerificationDocument(input: {
   }
 }
 
+interface FxQuoteResponse {
+  id?: string;
+  rates?: Record<
+    string,
+    {
+      exchange_rate?: number;
+      rate_details?: {
+        base_rate?: number;
+      };
+    }
+  >;
+}
+
+export async function createTransfer(input: {
+  mode: Mode;
+  stripeAccountId: string;
+  amountCents: number;
+  payoutId: string;
+  owner: string;
+  stripe?: Stripe;
+}): Promise<TransferResult> {
+  if (!Number.isSafeInteger(input.amountCents) || input.amountCents <= 0) {
+    throw new Failure('Invalid payout amount.', 400, 'invalid_amount', false);
+  }
+  const stripe = input.stripe ?? getStripeClient(input.mode);
+
+  try {
+    const balance = await stripe.balance.retrieve();
+    const availableByCurrency = new Map<string, number>();
+    for (const bucket of balance.available ?? []) {
+      const code = bucket.currency.toLowerCase();
+      availableByCurrency.set(code, (availableByCurrency.get(code) ?? 0) + bucket.amount);
+    }
+
+    const usdAvailable = availableByCurrency.get('usd') ?? 0;
+    if (usdAvailable >= input.amountCents) {
+      const transfer = await stripe.transfers.create(
+        {
+          amount: input.amountCents,
+          currency: 'usd',
+          destination: input.stripeAccountId,
+          transfer_group: input.payoutId,
+          metadata: {
+            environment: input.mode,
+            payoutId: input.payoutId,
+            owner: input.owner,
+            usdCents: String(input.amountCents),
+          },
+        },
+        { idempotencyKey: `payout:${input.payoutId}` },
+      );
+      return {
+        id: transfer.id,
+        amount: transfer.amount,
+        currency: transfer.currency.toLowerCase(),
+        usdCents: input.amountCents,
+        fxRate: null,
+      };
+    }
+
+    const eurAvailable = availableByCurrency.get('eur') ?? 0;
+    let settlementCurrency: string | null = eurAvailable > 0 ? 'eur' : null;
+    if (!settlementCurrency) {
+      let bestAmount = 0;
+      for (const [currency, amt] of availableByCurrency.entries()) {
+        if (currency !== 'usd' && amt > bestAmount) {
+          bestAmount = amt;
+          settlementCurrency = currency;
+        }
+      }
+    }
+
+    if (!settlementCurrency) {
+      throw new Failure(
+        'Payouts are temporarily delayed while settlement funds clear. Please try again shortly.',
+        503,
+        'payout_funds_unavailable',
+        true,
+      );
+    }
+
+    const quote = (await stripe.rawRequest(
+      'POST',
+      '/v1/fx_quotes',
+      {
+        to_currency: settlementCurrency,
+        from_currencies: ['usd'],
+        lock_duration: 'none',
+        usage: { type: 'payment' },
+      },
+      { apiVersion: '2026-12-16.preview' },
+    )) as FxQuoteResponse;
+
+    const baseRate = quote?.rates?.usd?.rate_details?.base_rate;
+    if (typeof baseRate !== 'number' || !Number.isFinite(baseRate) || baseRate <= 0) {
+      throw new Failure(
+        'Unable to obtain currency conversion rate for payout. Please try again shortly.',
+        503,
+        'fx_rate_unavailable',
+        true,
+      );
+    }
+
+    const converted = Math.max(1, Math.round(input.amountCents * baseRate));
+    const settlementAvailable = availableByCurrency.get(settlementCurrency) ?? 0;
+    if (settlementAvailable < converted) {
+      throw new Failure(
+        'Payouts are temporarily delayed while settlement funds clear. Please try again shortly.',
+        503,
+        'payout_funds_unavailable',
+        true,
+      );
+    }
+
+    const transfer = await stripe.transfers.create(
+      {
+        amount: converted,
+        currency: settlementCurrency,
+        destination: input.stripeAccountId,
+        transfer_group: input.payoutId,
+        metadata: {
+          environment: input.mode,
+          payoutId: input.payoutId,
+          owner: input.owner,
+          usdCents: String(input.amountCents),
+          fxRate: String(baseRate),
+        },
+      },
+      { idempotencyKey: `payout:${input.payoutId}` },
+    );
+
+    return {
+      id: transfer.id,
+      amount: transfer.amount,
+      currency: transfer.currency.toLowerCase(),
+      usdCents: input.amountCents,
+      fxRate: baseRate,
+    };
+  } catch (err) {
+    throw mapStripeError(err, 'Unable to complete payout transfer.');
+  }
+}
+
+export function createStripePayoutRail(stripeOverride?: Stripe): Rail {
+  return {
+    onboardAccount: (input) => onboardConnectAccount({ ...input, stripe: stripeOverride }),
+    getAccountSnapshot: (input) => getConnectAccountSnapshot({ ...input, stripe: stripeOverride }),
+    createCustomer: (input) => createCustomerForPayout({ ...input, stripe: stripeOverride }),
+    createFinancialConnectionsSession: (input) =>
+      createFinancialConnectionsSession({ ...input, stripe: stripeOverride }),
+    replaceExternalAccount: (input) => replaceExternalAccount({ ...input, stripe: stripeOverride }),
+    uploadVerificationDocument: (input) => uploadVerificationDocument({ ...input, stripe: stripeOverride }),
+    transfer: (input) => createTransfer({ ...input, stripe: stripeOverride }),
+  };
+}

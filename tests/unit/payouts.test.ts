@@ -6,6 +6,7 @@ const CREATOR_SVM = '37JroxVmoush852hx51BVpsLYPwy9taxCmKLuQHgTXco';
 import { Failure } from '../../checkout/stripe.js';
 import {
   createFinancialConnectionsSession,
+  createTransfer,
   DEBIT_CARD_PAYOUT_COUNTRIES,
   deriveV1AccountStatus,
   FINANCIAL_CONNECTIONS_COUNTRIES,
@@ -14,6 +15,7 @@ import {
   replaceExternalAccount,
   SUPPORTED_PAYOUT_COUNTRIES,
   uploadVerificationDocument,
+  type Rail,
 } from '../../payouts/stripe.js';
 describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC, external accounts, docs, Two-Layer EUR/USD FX Transfer', () => {
   it('defines all 35 supported countries, 31 debit card countries, US/CA Financial Connections, and $10.00 min payout', () => {
@@ -334,4 +336,65 @@ describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC,
     expect(docSnap.status).toBe('active');
   });
 
+  it('createTransfer executes EUR FX conversion via /v1/fx_quotes when platform only holds EUR, and uses direct USD when USD balance covers payout', async () => {
+    const balanceRetrieve = vi
+      .fn()
+      .mockResolvedValueOnce({ available: [{ currency: 'eur', amount: 4408 }] })
+      .mockResolvedValueOnce({ available: [{ currency: 'usd', amount: 5000 }, { currency: 'eur', amount: 4408 }] });
+
+    const rawRequest = vi.fn(async () => ({
+      id: 'fxq_1',
+      rates: {
+        usd: {
+          exchange_rate: 0.916668,
+          rate_details: { base_rate: 0.935376 },
+        },
+      },
+    }));
+
+    const transfersCreate = vi.fn(async (params: Stripe.TransferCreateParams) => ({
+      id: `tr_${params.currency}_1`,
+      amount: params.amount,
+      currency: params.currency,
+    }));
+
+    const stripeMock = {
+      balance: { retrieve: balanceRetrieve },
+      rawRequest,
+      transfers: { create: transfersCreate },
+    } as unknown as Stripe;
+
+    const eurRes = await createTransfer({
+      mode: 'sandbox',
+      stripeAccountId: 'acct_creator_1',
+      amountCents: 1000,
+      payoutId: 'pay-eur-1',
+      owner: CREATOR_EVM,
+      stripe: stripeMock,
+    });
+    expect(eurRes).toEqual({
+      id: 'tr_eur_1',
+      amount: 935,
+      currency: 'eur',
+      usdCents: 1000,
+      fxRate: 0.935376,
+    });
+
+    const usdRes = await createTransfer({
+      mode: 'sandbox',
+      stripeAccountId: 'acct_creator_1',
+      amountCents: 1000,
+      payoutId: 'pay-usd-2',
+      owner: CREATOR_EVM,
+      stripe: stripeMock,
+    });
+    expect(usdRes).toEqual({
+      id: 'tr_usd_1',
+      amount: 1000,
+      currency: 'usd',
+      usdCents: 1000,
+      fxRate: null,
+    });
+    expect(rawRequest).toHaveBeenCalledTimes(1);
+  });
 });
