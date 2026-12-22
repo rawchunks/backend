@@ -929,27 +929,32 @@ export class CreditStore {
     return balance;
   }
 
-  async reserve(owner: string, source: Source, id: string, maximum: bigint, resource: string, creator?: string) {
+  async reserveAuto(
+    rawOwner: string,
+    id: string,
+    maximum: bigint,
+    resource: string,
+    creator?: string,
+  ) {
     positive(maximum);
     identifier(id);
-    if (source !== 'promo') {
-      throw fail('Only Welcome Credits (promo) are supported in the credits store', 400);
-    }
-    if (creator) {
-      throw fail("Promo credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!", 402);
-    }
+    const owner = normalizeOwner(rawOwner);
+    const normalizedCreator = creator ? normalizeOwner(creator) : undefined;
+
     const hold = await this.tx(async (c) => {
-      await this.account(c, owner, 'promo');
+      await this.lockAccountsOrdered(
+        c,
+        AUTO_BURN_ORDER.map((source) => ({ owner, source })),
+      );
       const existing = (
         await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id])
       ).rows[0];
       if (existing) {
         if (
           existing.owner !== owner ||
-          existing.credit_source !== source ||
           String(existing.maximum) !== String(maximum) ||
           existing.resource !== resource ||
-          (existing.creator || undefined) !== creator
+          (existing.creator || undefined) !== normalizedCreator
         ) {
           throw fail('Operation reservation replay mismatch');
         }
@@ -970,53 +975,74 @@ export class CreditStore {
 
       const lots = (
         await c.query(
-          "SELECT * FROM credit_lots WHERE environment=$1 AND owner=$2 AND available>0 AND NOT disputed AND id LIKE 'promo:%' ORDER BY created_at,id FOR UPDATE",
+          `SELECT * FROM credit_lots
+           WHERE environment = $1 AND owner = $2 AND available > 0 AND NOT disputed
+           ORDER BY CASE source WHEN 'promo' THEN 0 WHEN 'card' THEN 1 WHEN 'royalties' THEN 2 ELSE 3 END, created_at, id
+           FOR UPDATE`,
           [this.environment, owner],
         )
       ).rows;
 
-      const holdRow = (
-        await c.query(
-          'INSERT INTO credit_holds(environment,id,session_id,owner,credit_source,maximum,resource,creator) VALUES($1,$2,$3,$4,$3,$5,$6,$7) RETURNING *',
-          [this.environment, id, source, owner, String(maximum), resource, null],
-        )
-      ).rows[0];
-
       let remaining = maximum;
+      const allocations: Array<{ lotId: string; source: Source; take: bigint }> = [];
+      const debitBySource = new Map<Source, bigint>();
+      let primarySource: Source = 'card';
+
       for (const lot of lots) {
         const take = BigInt(lot.available) < remaining ? BigInt(lot.available) : remaining;
         if (!take) break;
-        await c.query(
-          'UPDATE credit_lots SET available=available-$3,reserved=reserved+$3 WHERE environment=$1 AND id=$2',
-          [this.environment, lot.id, String(take)],
-        );
-        await c.query(
-          'INSERT INTO credit_hold_lots(environment,hold_id,lot_id,remaining) VALUES($1,$2,$3,$4)',
-          [this.environment, id, lot.id, String(take)],
-        );
+        const lotSource = assertSource(lot.source);
+        if (allocations.length === 0) primarySource = lotSource;
+        allocations.push({ lotId: lot.id, source: lotSource, take });
+        debitBySource.set(lotSource, (debitBySource.get(lotSource) ?? 0n) + take);
         remaining -= take;
       }
 
       if (remaining > 0n) {
-        throw fail('Insufficient available Welcome Credits', 402);
+        throw fail('Insufficient available credits', 402);
       }
 
-      await c.query('UPDATE credit_accounts SET available=available-$3 WHERE environment=$1 AND owner=$2', [
-        this.environment,
-        owner,
-        String(maximum),
-      ]);
+      const holdRow = (
+        await c.query(
+          'INSERT INTO credit_holds(environment,id,owner,credit_source,maximum,resource,creator) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *',
+          [this.environment, id, owner, primarySource, String(maximum), resource, normalizedCreator ?? null],
+        )
+      ).rows[0];
+
+      for (const alloc of allocations) {
+        await c.query(
+          'UPDATE credit_lots SET available=available-$3,reserved=reserved+$3 WHERE environment=$1 AND id=$2',
+          [this.environment, alloc.lotId, String(alloc.take)],
+        );
+        await c.query(
+          'INSERT INTO credit_hold_lots(environment,hold_id,lot_id,remaining) VALUES($1,$2,$3,$4)',
+          [this.environment, id, alloc.lotId, String(alloc.take)],
+        );
+      }
+
+      for (const [src, amt] of debitBySource.entries()) {
+        await c.query(
+          'UPDATE credit_accounts SET available=available-$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+          [this.environment, owner, src, String(amt)],
+        );
+      }
+
       return { ...holdRow, created: true };
     });
+
     await this.invalidateOwner(owner);
     return hold;
   }
 
-  private async hold(c: Connection, owner: string, id: string) {
-    await this.account(c, owner, 'promo');
+  private async hold(c: Connection, owner: string, id: string, env: Environment = this.environment) {
+    await this.lockAccountsOrdered(
+      c,
+      CREDIT_SOURCES.map((source) => ({ owner, source })),
+      env,
+    );
     const hold = (
       await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
-        this.environment,
+        env,
         id,
         owner,
       ])
@@ -1025,8 +1051,23 @@ export class CreditStore {
     return hold;
   }
 
-  async commit(owner: string, id: string, amount: bigint) {
+  private async loadHoldLotsOrdered(c: Connection, holdId: string, env: Environment = this.environment) {
+    return (
+      await c.query(
+        `SELECT hl.lot_id, hl.remaining, l.source
+         FROM credit_hold_lots hl
+         JOIN credit_lots l ON l.environment = hl.environment AND l.id = hl.lot_id
+         WHERE hl.environment = $1 AND hl.hold_id = $2 AND hl.remaining > 0
+         ORDER BY CASE l.source WHEN 'promo' THEN 0 WHEN 'card' THEN 1 WHEN 'royalties' THEN 2 ELSE 3 END, l.created_at, l.id
+         FOR UPDATE OF hl, l`,
+        [env, holdId],
+      )
+    ).rows as Array<{ lot_id: string; remaining: string; source: Source }>;
+  }
+
+  async commit(rawOwner: string, id: string, amount: bigint) {
     if (amount < 0n) throw fail('Invalid charge', 400);
+    const owner = normalizeOwner(rawOwner);
     const result = await this.tx(async (c) => {
       const hold = await this.hold(c, owner, id);
       const previous = BigInt(hold.charged);
@@ -1036,16 +1077,13 @@ export class CreditStore {
       if (!(await this.posting(c, owner, `charge:${id}:${amount}`, delta, 'service-charge'))) {
         throw fail('Charge posting mismatch');
       }
-      const lots = (
-        await c.query(
-          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 ORDER BY lot_id FOR UPDATE',
-          [this.environment, id],
-        )
-      ).rows;
+      const lots = await this.loadHoldLotsOrdered(c, id);
       let remaining = delta;
+      const spentBySource = new Map<Source, bigint>();
       for (const lot of lots) {
         const take = BigInt(lot.remaining) < remaining ? BigInt(lot.remaining) : remaining;
         if (!take) break;
+        const src = assertSource(lot.source);
         await c.query(
           'UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2',
           [this.environment, lot.lot_id, String(take)],
@@ -1054,53 +1092,60 @@ export class CreditStore {
           'UPDATE credit_hold_lots SET remaining=remaining-$4 WHERE environment=$1 AND hold_id=$2 AND lot_id=$3',
           [this.environment, id, lot.lot_id, String(take)],
         );
+        spentBySource.set(src, (spentBySource.get(src) ?? 0n) + take);
         remaining -= take;
       }
       if (remaining > 0n) throw fail('Charge attribution missing');
-      await c.query('UPDATE credit_accounts SET spent=spent+$3 WHERE environment=$1 AND owner=$2', [
-        this.environment,
-        owner,
-        String(delta),
-      ]);
+      for (const [src, amt] of spentBySource.entries()) {
+        await c.query(
+          'UPDATE credit_accounts SET spent=spent+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+          [this.environment, owner, src, String(amt)],
+        );
+      }
+      const fiatSpent = (spentBySource.get('card') ?? 0n) + (spentBySource.get('royalties') ?? 0n);
+      const accrued = fiatSpent > 0n
+        ? await this.accruePlatform(c, this.environment, `service:${id}:${amount}`, 'service', fiatSpent)
+        : false;
       await c.query('UPDATE credit_holds SET charged=$3 WHERE environment=$1 AND id=$2', [
         this.environment,
         id,
         String(amount),
       ]);
-      return { billedWei: String(amount), deltaWei: String(delta) };
+      return { billedWei: String(amount), deltaWei: String(delta), accrued };
     });
     await this.invalidateOwner(owner);
-    return result;
+    if (result.accrued) notifyPlatformRevenue(this.environment);
+    return { billedWei: result.billedWei, deltaWei: result.deltaWei };
   }
 
-  async release(owner: string, id: string) {
+  async release(rawOwner: string, id: string) {
+    const owner = normalizeOwner(rawOwner);
     await this.tx(async (c) => {
       const hold = await this.hold(c, owner, id);
       if (hold.closed) return;
       const amount = BigInt(hold.maximum) - BigInt(hold.charged);
       if (!(await this.posting(c, owner, `release:${id}`, amount, 'service-release'))) return;
-      const lots = (
-        await c.query(
-          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 FOR UPDATE',
-          [this.environment, id],
-        )
-      ).rows;
+      const lots = await this.loadHoldLotsOrdered(c, id);
+      const releasedBySource = new Map<Source, bigint>();
       for (const lot of lots) {
+        const rem = BigInt(lot.remaining);
+        if (rem <= 0n) continue;
+        const src = assertSource(lot.source);
         await c.query(
           'UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2',
-          [this.environment, lot.lot_id, String(lot.remaining)],
+          [this.environment, lot.lot_id, String(rem)],
         );
+        releasedBySource.set(src, (releasedBySource.get(src) ?? 0n) + rem);
       }
       await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [
         this.environment,
         id,
       ]);
-      if (amount > 0n) {
-        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
-          this.environment,
-          owner,
-          String(amount),
-        ]);
+      for (const [src, amt] of releasedBySource.entries()) {
+        await c.query(
+          'UPDATE credit_accounts SET available=available+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+          [this.environment, owner, src, String(amt)],
+        );
       }
       await c.query('UPDATE credit_holds SET closed=true WHERE environment=$1 AND id=$2', [this.environment, id]);
     });
@@ -1109,11 +1154,15 @@ export class CreditStore {
 
   /**
    * Single-transaction atomic settlement (commit + release remaining + close hold)
-   * collapsing 4 sequential NeonPool round-trips into 1 atomic TX.
+   * collapsing sequential NeonPool round-trips into 1 atomic TX.
    */
-  async settleHoldAtomic(owner: string, id: string, finalAmountWei?: bigint): Promise<void> {
-    await this.tx(async (c) => {
-      await this.account(c, owner, 'promo');
+  async settleHoldAtomic(rawOwner: string, id: string, finalAmountWei?: bigint): Promise<void> {
+    const owner = normalizeOwner(rawOwner);
+    const accrued = await this.tx(async (c) => {
+      await this.lockAccountsOrdered(
+        c,
+        CREDIT_SOURCES.map((source) => ({ owner, source })),
+      );
       const hold = (
         await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
           this.environment,
@@ -1121,7 +1170,7 @@ export class CreditStore {
           owner,
         ])
       ).rows[0];
-      if (!hold || hold.closed) return;
+      if (!hold || hold.closed) return false;
 
       const maximum = BigInt(hold.maximum);
       const previous = BigInt(hold.charged);
@@ -1135,32 +1184,36 @@ export class CreditStore {
               : finalAmountWei;
 
       const delta = target > previous ? target - previous : 0n;
-      const lots = (
-        await c.query(
-          'SELECT * FROM credit_hold_lots WHERE environment=$1 AND hold_id=$2 AND remaining>0 ORDER BY lot_id FOR UPDATE',
-          [this.environment, id],
-        )
-      ).rows;
+      const lots = await this.loadHoldLotsOrdered(c, id);
+      let didAccrue = false;
 
       if (delta > 0n) {
         if (await this.posting(c, owner, `charge:${id}:${target}`, delta, 'service-charge')) {
           let toSpend = delta;
+          const spentBySource = new Map<Source, bigint>();
           for (const lot of lots) {
             const lotRem = BigInt(lot.remaining);
             const take = lotRem < toSpend ? lotRem : toSpend;
             if (!take) break;
+            const src = assertSource(lot.source);
             lot.remaining = String(lotRem - take);
             await c.query(
               'UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2',
               [this.environment, lot.lot_id, String(take)],
             );
+            spentBySource.set(src, (spentBySource.get(src) ?? 0n) + take);
             toSpend -= take;
           }
-          await c.query('UPDATE credit_accounts SET spent=spent+$3 WHERE environment=$1 AND owner=$2', [
-            this.environment,
-            owner,
-            String(delta),
-          ]);
+          for (const [src, amt] of spentBySource.entries()) {
+            await c.query(
+              'UPDATE credit_accounts SET spent=spent+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+              [this.environment, owner, src, String(amt)],
+            );
+          }
+          const fiatSpent = (spentBySource.get('card') ?? 0n) + (spentBySource.get('royalties') ?? 0n);
+          if (fiatSpent > 0n) {
+            didAccrue = await this.accruePlatform(c, this.environment, `service:${id}:${target}`, 'service', fiatSpent);
+          }
           await c.query('UPDATE credit_holds SET charged=$3 WHERE environment=$1 AND id=$2', [
             this.environment,
             id,
@@ -1172,30 +1225,35 @@ export class CreditStore {
       const finalCharged = target > previous ? target : previous;
       const toRelease = maximum - finalCharged;
       if (await this.posting(c, owner, `release:${id}`, toRelease, 'service-release')) {
+        const releasedBySource = new Map<Source, bigint>();
         for (const lot of lots) {
           const lotRem = BigInt(lot.remaining);
           if (lotRem <= 0n) continue;
+          const src = assertSource(lot.source);
           await c.query(
             'UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2',
             [this.environment, lot.lot_id, String(lotRem)],
           );
+          releasedBySource.set(src, (releasedBySource.get(src) ?? 0n) + lotRem);
         }
         await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [
           this.environment,
           id,
         ]);
-        if (toRelease > 0n) {
-          await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
-            this.environment,
-            owner,
-            String(toRelease),
-          ]);
+        for (const [src, amt] of releasedBySource.entries()) {
+          await c.query(
+            'UPDATE credit_accounts SET available=available+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+            [this.environment, owner, src, String(amt)],
+          );
         }
         await c.query('UPDATE credit_holds SET closed=true WHERE environment=$1 AND id=$2', [this.environment, id]);
       }
+      return didAccrue;
     });
     await this.invalidateOwner(owner);
+    if (accrued) notifyPlatformRevenue(this.environment);
   }
+
 }
 
 let store: CreditStore | undefined;

@@ -206,7 +206,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       id: _holdId,
       committedAtomics: amount.toString(),
     }));
-    const reserveSpy = vi.fn(async (_owner, _source, holdId) => {
+    const reserveSpy = vi.fn(async (_owner, holdId) => {
       await new Promise((r) => setTimeout(r, 10));
       return { id: holdId, created: true, context: null };
     });
@@ -218,11 +218,11 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
     vi.spyOn(creditsStoreModule, 'creditStore').mockReturnValue({
       environment: 'test',
       hotAvailKey: (owner: string) => `credits:avail:test:${owner}`,
-      reserve: reserveSpy,
+      reserveAuto: reserveSpy,
       commit: commitSpy,
       release: vi.fn(async () => {}),
       bindTask: vi.fn(async () => {}),
-      balance: vi.fn(async () => ({ promo: { availableAtomics: '100000' } })),
+      balance: vi.fn(async () => ({ totalAvailableAtomics: '100000', promo: { availableAtomics: '100000' } })),
       tx: vi.fn(async (fn: any) =>
         fn({
           query: async (_sql: string, params: unknown[]) => ({

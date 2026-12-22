@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { authenticate } from './auth.js';
-import { creditStore, type Source } from './store.js';
+import { creditStore } from './store.js';
 import { getActiveNetworkSet } from '../broker/chains.js';
 import { applyExposedHeaders, buildPaymentResponseHeader, clampFinalAmountWei, type Settlement } from '../broker/compose.js';
 import { appendServerTiming } from '../broker/payment.js';
@@ -94,7 +94,6 @@ export async function admitCredits(
   if (requestedNetwork && !getActiveNetworkSet().has(requestedNetwork)) {
     throw Object.assign(new Error('Network is not active in current mode'), { statusCode: 402 });
   }
-  const source: Source = 'promo';
   const tAuth = performance.now();
   const identity = await authenticate(req);
   if (typeof (req as any).authDurMs !== 'number') {
@@ -188,7 +187,7 @@ export async function admitCredits(
         }
       }
       try {
-        const hold = await store.reserve(identity.owner, source, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
+        const hold = await store.reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
         if (hold.context || hold.created === false) {
           if (usedFastPath) {
             void valkey.del(availKey, holdKey).catch((delErr) => {
@@ -201,7 +200,7 @@ export async function admitCredits(
         if (!usedFastPath && hasLiveCreditsValkey()) {
           void store
             .balance(identity.owner)
-            .then((bal) => valkey.set(availKey, bal.promo.availableAtomics, 'EX', 60))
+            .then((bal) => valkey.set(availKey, bal.totalAvailableAtomics, 'EX', 60))
             .catch((warmErr) => {
               req.log?.warn?.({ err: warmErr, owner: identity.owner }, '[Credits] Failed to warm hot promo availability cache');
             });
@@ -276,7 +275,7 @@ export async function admitCredits(
       if (luaRes >= 0) {
         fastPathAdmitted = true;
         reservePromise = store
-          .reserve(identity.owner, source, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress)
+          .reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress)
           .then((hold) => {
             if (hold.context || hold.created === false) {
               void valkey.del(availKey, holdKey).catch((delErr) => {
@@ -305,7 +304,7 @@ export async function admitCredits(
 
   let resolvedHoldId = holdId;
   if (!fastPathAdmitted) {
-    const hold = await store.reserve(identity.owner, source, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
+    const hold = await store.reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
     if (hold.context || hold.created === false) {
       throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
     }
@@ -313,7 +312,7 @@ export async function admitCredits(
     if (hasLiveCreditsValkey()) {
       void store
         .balance(identity.owner)
-        .then((bal) => valkey.set(store.hotAvailKey(identity.owner), bal.promo.availableAtomics, 'EX', 60))
+        .then((bal) => valkey.set(store.hotAvailKey(identity.owner), bal.totalAvailableAtomics, 'EX', 60))
         .catch((cacheErr) => {
           console.warn('[CreditsBilling] Failed to warm hot Valkey balance:', cacheErr instanceof Error ? cacheErr.message : String(cacheErr));
         });

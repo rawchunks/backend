@@ -102,7 +102,7 @@ vi.mock('../../credits/auth.js', async () => {
 vi.mock('../../credits/store.js', () => ({
   creditStore: () => ({
     environment: 'sandbox',
-    reserve: (...args: any[]) => creditMocks.reserve(...args),
+    reserveAuto: (...args: any[]) => creditMocks.reserve(...args),
     commit: (...args: any[]) => creditMocks.commit(...args),
     release: (...args: any[]) => creditMocks.release(...args),
     tx: async (fn: (client: { query: (sql: string, params?: any[]) => Promise<{ rows: any[] }> }) => Promise<any>) =>

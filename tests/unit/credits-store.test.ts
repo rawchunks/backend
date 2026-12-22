@@ -183,4 +183,35 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     });
   });
 
+  it('burns strictly promo -> card -> royalties in reserveAuto and releases untouched higher-priority buckets back on partial commit', async () => {
+    await store.claimPromo(owner, 'id-burn', 'claim-burn'); // 1_000_000 promo
+    await store.mintLot({ env: 'sandbox', id: 'c1', owner, captureId: 'c1', amount: 2_000_000n, source: 'card' });
+    await store.mintLot({ env: 'sandbox', id: 'r1', owner, captureId: 'r1', amount: 5_000_000n, source: 'royalties' });
+
+    // Reserve 4_000_000 across all 3 (1M promo + 2M card + 1M royalties)
+    await store.reserveAuto(owner, 'auto-op-1', 4_000_000n, '/api/generate');
+    // Settle only 1_500_000 -> should spend 1M promo + 500k card, releasing 1.5M card + full 1M royalties!
+    await store.settleHoldAtomic(owner, 'auto-op-1', 1_500_000n);
+
+    const bal = await store.balance(owner);
+    expect(bal.sources.promo).toMatchObject({ availableAtomics: '0', spentAtomics: '1000000', reservedAtomics: '0' });
+    expect(bal.sources.card).toMatchObject({ availableAtomics: '1500000', spentAtomics: '500000', reservedAtomics: '0' });
+    expect(bal.sources.royalties).toMatchObject({ availableAtomics: '5000000', spentAtomics: '0', reservedAtomics: '0' });
+    expect(bal.totalAvailableAtomics).toBe('6500000');
+  });
+
+  it('prevents concurrent reservations from overspending and isolates sandbox from live', async () => {
+    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
+    const results = await Promise.allSettled([
+      store.reserveAuto(owner, 'op-a', 700000n, 'generate'),
+      store.reserveAuto(owner, 'op-b', 700000n, 'generate'),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect((await store.balance(owner, 'identity-hash-1')).promo).toMatchObject({
+      availableAtomics: '300000',
+      reservedAtomics: '700000',
+    });
+    expect((await new CreditStore(store.pool, 'live').balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('0');
+  });
+
 });
