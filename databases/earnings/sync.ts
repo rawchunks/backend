@@ -9,7 +9,7 @@ import { estimateStreamedMs, recordSongEarning, toBigIntSafe } from './ledger.js
 export interface Meta {
   creator: string;
   network: string | null;
-  streamPrice: number;
+  streamPrice: number | null;
 }
 
 export async function syncValkeyStreamPayments(
@@ -60,12 +60,12 @@ export async function syncValkeyStreamPayments(
           const totalGross = billedAtomics >= sumObligationGross ? billedAtomics : sumObligationGross;
           if (totalGross <= 0n) return;
 
-          if (maxMillis <= 0 && songMeta && songMeta.streamPrice > 0) {
+          if (maxMillis <= 0 && songMeta && typeof songMeta.streamPrice === 'number' && songMeta.streamPrice > 0) {
             maxMillis = Number(estimateStreamedMs(totalGross, songMeta.streamPrice));
           }
 
           const creatorShare = computeCreatorShare(totalGross);
-          if (!lastNetwork || !getActiveNetworkSet().has(lastNetwork)) return;
+          if (!lastNetwork || (lastNetwork !== 'credits' && !getActiveNetworkSet().has(lastNetwork))) return;
           const earningId = state.holdId ? `crd:${state.holdId}` : `x402:${sessionId}`;
 
           await recordSongEarning({
@@ -139,8 +139,8 @@ export async function syncCreditStreamHolds(
       }
       const startedAtMs = Number(row.context?.startedAt || 0);
       const createdAt = startedAtMs > 0 ? new Date(startedAtMs) : row.created_at;
-      const holdNetwork = row.context?.network || meta.network;
-      if (!holdNetwork || !getActiveNetworkSet().has(holdNetwork)) continue;
+      const holdNetwork = row.context?.network || 'credits';
+      if (holdNetwork !== 'credits' && !getActiveNetworkSet().has(holdNetwork)) continue;
 
       await recordSongEarning({
         id: `crd:${row.id}`,
@@ -160,11 +160,74 @@ export async function syncCreditStreamHolds(
   }
 }
 
+export async function syncOffChainLicenseEarnings(
+  allSongIds: string[],
+  songMap: Map<string, Meta>,
+): Promise<void> {
+  if (!allSongIds.length) return;
+  try {
+    const mode = getNetworkMode();
+    const rows = await songSql`
+      SELECT id, song_id, licensee_owner, creator_owner, gross_atomics, creator_atomics, created_at
+      FROM song_licenses
+      WHERE mode = ${mode}
+        AND song_id = ANY(${allSongIds})
+    `;
+    for (const row of rows as Array<{
+      id: string;
+      song_id: string;
+      licensee_owner: string;
+      creator_owner: string;
+      gross_atomics: string | number;
+      creator_atomics: string | number;
+      created_at: Date | string;
+    }>) {
+      const meta = songMap.get(row.song_id);
+      if (!meta) continue;
+      const gross = toBigIntSafe(row.gross_atomics);
+      if (gross <= 0n) continue;
+      const creatorShare = toBigIntSafe(row.creator_atomics) || computeCreatorShare(gross);
+      const licensee = normalizeAddress(row.licensee_owner);
+      await recordSongEarning({
+        id: `lic:crd:${mode}:${row.song_id}:${licensee}`,
+        songId: row.song_id,
+        creator: meta.creator,
+        network: 'credits',
+        kind: 'license',
+        grossAtomics: gross,
+        creatorAtomics: creatorShare,
+        streamedMs: 0n,
+        txHash: null,
+        payer: licensee,
+        createdAt: row.created_at,
+      });
+    }
+  } catch {
+    // Non-fatal when song_licenses is absent in minimal test setups
+  }
+}
+
 export async function syncLicensedRemixEarnings(allSongIds: string[]): Promise<void> {
   if (!allSongIds.length) return;
   try {
     const mode = getNetworkMode();
     const activeSet = getActiveNetworkSet();
+    const offChainSet = new Set<string>();
+    try {
+      const offChainRows = await songSql`
+        SELECT song_id, licensee_owner
+        FROM song_licenses
+        WHERE mode = ${mode}
+          AND song_id = ANY(${allSongIds})
+      `;
+      for (const r of offChainRows as Array<{ song_id: string; licensee_owner: string }>) {
+        if (r.song_id && r.licensee_owner) {
+          offChainSet.add(`${r.song_id}:${normalizeAddress(r.licensee_owner)}`);
+        }
+      }
+    } catch {
+      // song_licenses may not exist yet in isolated migration tests
+    }
     const rows = await songSql`
       SELECT
         r.id AS remix_id,
@@ -177,12 +240,13 @@ export async function syncLicensedRemixEarnings(allSongIds: string[]): Promise<v
         p.creator AS parent_creator,
         p.testnet AS parent_testnet,
         p.mainnet AS parent_mainnet,
-        COALESCE(p.license_price, 0) AS license_price
+        p.license_price AS license_price
       FROM songs r
       JOIN songs p ON p.id = r.source
       WHERE r.source = ANY(${allSongIds})
         AND LOWER(r.creator) <> LOWER(p.creator)
-        AND COALESCE(p.license_price, 0) > 0
+        AND p.license_price IS NOT NULL
+        AND p.license_price > 0
     `;
     for (const r of rows as Array<{
       remix_id: string;
@@ -205,6 +269,7 @@ export async function syncLicensedRemixEarnings(allSongIds: string[]): Promise<v
       const gross = BigInt(Math.round(Number(r.license_price) * 1_000_000));
       if (gross <= 0n) continue;
       const licensee = normalizeAddress(r.payer);
+      if (offChainSet.has(`${r.song_id}:${licensee}`)) continue;
       await recordSongEarning({
         id: `lic:${mode}:${r.song_id}:${licensee}`,
         songId: r.song_id,

@@ -371,4 +371,63 @@ describe('zero-fabrication creator earnings', () => {
       payer: remixer,
     });
   });
+
+  it('includes network=credits stream and license rows in /api/earnings without fabricating synthetic onc:lic: rows', async () => {
+    await createSong({
+      id: 'sng-credits-earn',
+      title: 'Credits Royalty Track',
+      creator,
+      url: 'https://r2.test/credits.wav',
+      duration: 180,
+      stream_price: 0.03,
+      license_price: 25,
+      licenses: 5,
+      public: true,
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '99' },
+      plays: 4,
+    });
+
+    await recordSongEarning({
+      id: 'crd:hold-stream-credits',
+      songId: 'sng-credits-earn',
+      creator,
+      network: 'credits',
+      kind: 'stream',
+      grossAtomics: 30_000n,
+      creatorAtomics: 24_000n,
+      streamedMs: 60_000n,
+      payer: listener,
+      createdAt: '2026-06-02T10:00:00.000Z',
+    });
+    await recordSongEarning({
+      id: `lic:crd:testnet:sng-credits-earn:${remixer}`,
+      songId: 'sng-credits-earn',
+      creator,
+      network: 'credits',
+      kind: 'license',
+      grossAtomics: 25_000_000n,
+      creatorAtomics: 20_000_000n,
+      streamedMs: 0n,
+      payer: remixer,
+      createdAt: '2026-06-02T10:05:00.000Z',
+    });
+
+    const earnings = await getCreatorEarnings(creator, { refresh: true });
+    const item = earnings.songs['sng-credits-earn'];
+    expect(item.licensesSold).toBe(1);
+    expect(item.licensesRemaining).toBe(4);
+    expect(item.licenseProfitUsd).toBe(20);
+    expect(item.streamProfitUsd).toBeCloseTo(0.024, 6);
+    expect(item.totalProfitUsd).toBeCloseTo(20.024, 6);
+
+    expect(earnings.events).toHaveLength(2);
+    expect(earnings.events.map((e) => ({ id: e.id, network: e.network, label: e.networkLabel }))).toEqual([
+      { id: `lic:crd:testnet:sng-credits-earn:${remixer}`, network: 'credits', label: 'Credits' },
+      { id: 'crd:hold-stream-credits', network: 'credits', label: 'Credits' },
+    ]);
+
+    const syntheticRows = await postgres.song.query("SELECT id FROM song_earnings WHERE id LIKE 'onc:lic:%'");
+    expect(syntheticRows.rows).toHaveLength(0);
+  });
 });

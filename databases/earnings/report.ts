@@ -17,10 +17,11 @@ import {
   type Family,
   type State,
 } from '../chain.js';
-import { atomicsToUsd, estimateStreamedMs, recordSongEarning, toBigIntSafe } from './ledger.js';
+import { atomicsToUsd, estimateStreamedMs, toBigIntSafe } from './ledger.js';
 import {
   syncCreditStreamHolds,
   syncLicensedRemixEarnings,
+  syncOffChainLicenseEarnings,
   syncValkeyStreamPayments,
   type Meta,
 } from './sync.js';
@@ -208,9 +209,9 @@ async function reconcileSongItem(
   mode: 'testnet' | 'mainnet',
   chains: Map<string, FacilitatorChain>,
   remixCountBySong: Map<string, number>,
+  offChainLicenseCountBySong: Map<string, number>,
   licenseStatsBySong: Map<string, LicenseBucket>,
   streamStatsBySong: Map<string, StreamBucket>,
-  dbEarningsRows: Row[],
   bypassChainCache = false,
 ): Promise<Item> {
   const network = song[mode] || null;
@@ -236,20 +237,31 @@ async function reconcileSongItem(
     lastAt: 0,
   };
 
-  const dbAllocation = Math.max(0, Number(song.licenses || 0));
+  const dbAllocation = typeof song.licenses === 'number' && Number.isFinite(song.licenses) ? Math.max(0, song.licenses) : 0;
   const onChainRemaining = onChain ? Number(onChain.licenseAmount) : dbAllocation;
+  const offChainSold = offChainLicenseCountBySong.get(song.id) || 0;
   const remixCount = remixCountBySong.get(song.id) || 0;
   const chainDiffSold = Math.max(0, Math.max(dbAllocation, onChainRemaining) - Math.max(0, onChainRemaining));
-  const licensesSold = Math.max(chainDiffSold, remixCount, licenseEntry.count);
-  const licensesRemaining = Math.max(0, onChainRemaining);
+  const licensesSold = Math.max(chainDiffSold + offChainSold, remixCount, licenseEntry.count);
+  const licensesRemaining = Math.max(0, onChainRemaining - offChainSold);
   const licensesMinted = Math.max(dbAllocation, licensesRemaining + licensesSold);
 
   const licensePriceAtomics = onChain
     ? onChain.licensePrice
-    : BigInt(Math.round(Math.max(0, Number(song.license_price || 0)) * 1_000_000));
+    : BigInt(
+        Math.round(
+          (typeof song.license_price === 'number' && Number.isFinite(song.license_price) ? Math.max(0, song.license_price) : 0) *
+            1_000_000,
+        ),
+      );
   const streamPriceAtomics = onChain
     ? onChain.streamPrice
-    : BigInt(Math.round(Math.max(0, Number(song.stream_price || 0)) * 1_000_000));
+    : BigInt(
+        Math.round(
+          (typeof song.stream_price === 'number' && Number.isFinite(song.stream_price) ? Math.max(0, song.stream_price) : 0) *
+            1_000_000,
+        ),
+      );
 
   const computedLicenseGrossAtomics = BigInt(licensesSold) * licensePriceAtomics;
   const computedLicenseProfitAtomics = computeCreatorShare(computedLicenseGrossAtomics);
@@ -262,42 +274,6 @@ async function reconcileSongItem(
     computedLicenseGrossAtomics >= licenseEntry.grossAtomics
       ? computedLicenseGrossAtomics
       : licenseEntry.grossAtomics;
-
-  if (licensesSold > licenseEntry.count && licensePriceAtomics > 0n && network) {
-    const missingCount = Math.min(licensesSold - licenseEntry.count, 100);
-    const unitGross = licensePriceAtomics;
-    const unitCreator = computeCreatorShare(unitGross);
-    for (let idx = 0; idx < missingCount; idx++) {
-      const synId = `onc:lic:${mode}:${song.id}:${licenseEntry.count + idx + 1}`;
-      const synCreatedAt = song.last_played_at || song.created_at || new Date();
-      await recordSongEarning({
-        id: synId,
-        songId: song.id,
-        creator: song.creator,
-        network,
-        kind: 'license',
-        grossAtomics: unitGross,
-        creatorAtomics: unitCreator,
-        streamedMs: 0n,
-        txHash: modeTxHash,
-        createdAt: synCreatedAt,
-      });
-      if (!dbEarningsRows.some((r) => r.id === synId)) {
-        dbEarningsRows.push({
-          id: synId,
-          song_id: song.id,
-          kind: 'license',
-          creator_atomics: unitCreator.toString(),
-          gross_atomics: unitGross.toString(),
-          streamed_ms: '0',
-          tx_hash: modeTxHash,
-          payer: null,
-          network,
-          created_at: synCreatedAt,
-        });
-      }
-    }
-  }
 
   const streamEntry = streamStatsBySong.get(song.id) || {
     creatorAtomics: 0n,
@@ -405,8 +381,11 @@ function buildEvents(
     const feeAtomics = grossAtomics > creatorAtomics ? grossAtomics - creatorAtomics : 0n;
 
     const net = row.network || songItem.network;
-    if (!net || !activeSet.has(net)) continue;
-    const { family, label } = classifyNetwork(net, chains.get(net));
+    if (!net || (net !== 'credits' && !activeSet.has(net))) continue;
+    const { family, label } =
+      net === 'credits'
+        ? { family: 'other' as Family, label: 'Credits' }
+        : classifyNetwork(net, chains.get(net));
     let evStreamedMs = Number(toBigIntSafe(row.streamed_ms));
     if (row.kind === 'stream' && evStreamedMs <= 0 && songItem.streamPriceUsd > 0) {
       evStreamedMs = Number(estimateStreamedMs(grossAtomics, songItem.streamPriceUsd));
@@ -554,7 +533,7 @@ export async function getCreatorEarnings(
         songMap.set(s.id, {
           creator: normalizeAddress(s.creator),
           network: modeNet && activeSet.has(modeNet) ? modeNet : null,
-          streamPrice: Math.max(0, Number(s.stream_price || 0)),
+          streamPrice: typeof s.stream_price === 'number' && Number.isFinite(s.stream_price) ? Math.max(0, s.stream_price) : null,
         });
       }
 
@@ -564,18 +543,20 @@ export async function getCreatorEarnings(
       await Promise.all([
         syncValkeyStreamPayments(creatorSet, songMap),
         syncCreditStreamHolds(allSongIds, songMap),
+        syncOffChainLicenseEarnings(allSongIds, songMap),
         syncLicensedRemixEarnings(allSongIds),
       ]);
 
       const chains = await getActiveChainMap();
+      const earningsNetworks = [...activeNetworks, 'credits'];
 
-      const [rawEarningsRows, rawRemixRows] = allSongIds.length > 0
+      const [rawEarningsRows, rawRemixRows, rawOffChainLicenseRows] = allSongIds.length > 0
         ? await Promise.all([
             songSql`
               SELECT id, song_id, kind, creator_atomics, gross_atomics, streamed_ms, tx_hash, payer, network, created_at
               FROM song_earnings
               WHERE song_id = ANY(${allSongIds})
-                AND network = ANY(${activeNetworks})
+                AND network = ANY(${earningsNetworks})
               ORDER BY created_at DESC
             `,
             mode === 'mainnet'
@@ -597,15 +578,35 @@ export async function getCreatorEarnings(
                     AND (r.testnet IS NULL OR r.testnet = ANY(${activeNetworks}))
                   GROUP BY r.source
                 `,
+            songSql`
+              SELECT song_id, COUNT(*)::int AS cnt
+              FROM song_licenses
+              WHERE mode = ${mode}
+                AND song_id = ANY(${allSongIds})
+              GROUP BY song_id
+            `.catch(() => []),
           ])
-        : [[], []];
+        : [[], [], []];
 
       const dbEarningsRows = rawEarningsRows as Row[];
       const remixRows = rawRemixRows as Array<{ source: string; cnt: number }>;
+      const offChainRows = rawOffChainLicenseRows as Array<{ song_id: string; cnt: number }>;
 
       const remixCountBySong = new Map<string, number>();
       for (const r of remixRows) {
         if (r.source && r.cnt > 0) remixCountBySong.set(r.source, Number(r.cnt));
+      }
+
+      const offChainLicenseCountBySong = new Map<string, number>();
+      for (const r of offChainRows) {
+        if (r.song_id && r.cnt > 0) offChainLicenseCountBySong.set(r.song_id, Number(r.cnt));
+      }
+      if (offChainLicenseCountBySong.size === 0) {
+        for (const r of dbEarningsRows) {
+          if (r.kind === 'license' && r.network === 'credits') {
+            offChainLicenseCountBySong.set(r.song_id, (offChainLicenseCountBySong.get(r.song_id) ?? 0) + 1);
+          }
+        }
       }
 
       const { streamStatsBySong, licenseStatsBySong } = aggregateLedgerRows(dbEarningsRows);
@@ -618,9 +619,9 @@ export async function getCreatorEarnings(
             mode,
             chains,
             remixCountBySong,
+            offChainLicenseCountBySong,
             licenseStatsBySong,
             streamStatsBySong,
-            dbEarningsRows,
             bypassChainCache,
           );
         }),
@@ -652,14 +653,15 @@ export async function getCreatorEarnings(
     return baseData;
   }
 
+  const filteredEvents = baseData.events.filter((ev) => matchesNetworkFilter(ev.network, filter));
+  const creditEventSongs = filter === 'credits' ? new Set(filteredEvents.map((ev) => ev.songId)) : null;
   const filteredSongs: Record<string, Item> = {};
   for (const [songId, item] of Object.entries(baseData.songs)) {
-    if (matchesNetworkFilter(item.network, filter)) {
+    if (matchesNetworkFilter(item.network, filter) || creditEventSongs?.has(songId)) {
       filteredSongs[songId] = item;
     }
   }
   const filteredItems = Object.values(filteredSongs);
-  const filteredEvents = baseData.events.filter((ev) => matchesNetworkFilter(ev.network, filter));
 
   return {
     ...baseData,

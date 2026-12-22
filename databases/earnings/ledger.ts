@@ -62,14 +62,14 @@ export function atomicsToUsd(atomics: bigint): number {
 
 export function estimateStreamedMs(
   grossAtomics: bigint,
-  streamPriceUsd: number,
+  streamPriceUsd: number | null,
   rateAtomics?: bigint,
 ): bigint {
   if (grossAtomics <= 0n) return 0n;
   if (rateAtomics && rateAtomics > 0n) {
     return (grossAtomics * 60000n) / rateAtomics;
   }
-  if (streamPriceUsd > 0) {
+  if (typeof streamPriceUsd === 'number' && Number.isFinite(streamPriceUsd) && streamPriceUsd > 0) {
     return BigInt(Math.round((Number(grossAtomics) * 60000) / (streamPriceUsd * 1_000_000)));
   }
   return 0n;
