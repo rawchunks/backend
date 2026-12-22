@@ -386,6 +386,57 @@ export class Store {
     return this.getSession(id);
   }
 
+  async claimEvent(
+    eventId: string,
+    eventType: string,
+    objectId?: string | null,
+    staleMs = DEFAULT_EVENT_STALE_MS,
+  ): Promise<Claim> {
+    const now = new Date(this.nowFn());
+    const inserted = await this.pool.query(
+      `INSERT INTO checkout_events(environment, event_id, event_type, object_id, processed, claimed_at)
+       VALUES($1, $2, $3, $4, false, $5)
+       ON CONFLICT (environment, event_id) DO NOTHING
+       RETURNING event_id`,
+      [this.environment, eventId, eventType, objectId ?? null, now],
+    );
+    if (inserted.rows.length > 0) return 'claimed';
+
+    const existing = await this.pool.query(
+      'SELECT processed, claimed_at FROM checkout_events WHERE environment=$1 AND event_id=$2',
+      [this.environment, eventId],
+    );
+    const row = existing.rows[0];
+    if (!row) return 'in_progress';
+    if (row.processed === true) return 'duplicate';
+
+    const staleCutoff = new Date(this.nowFn() - staleMs);
+    const reclaimed = await this.pool.query(
+      `UPDATE checkout_events
+       SET claimed_at = $3
+       WHERE environment=$1 AND event_id=$2 AND NOT processed AND claimed_at <= $4
+       RETURNING event_id`,
+      [this.environment, eventId, now, staleCutoff],
+    );
+    return reclaimed.rows.length > 0 ? 'claimed' : 'in_progress';
+  }
+
+  async completeEvent(eventId: string): Promise<void> {
+    const now = new Date(this.nowFn());
+    await this.pool.query(
+      `UPDATE checkout_events
+       SET processed = true, processed_at = $3
+       WHERE environment=$1 AND event_id=$2`,
+      [this.environment, eventId, now],
+    );
+  }
+
+  async releaseEvent(eventId: string): Promise<void> {
+    await this.pool.query(
+      'DELETE FROM checkout_events WHERE environment=$1 AND event_id=$2 AND NOT processed',
+      [this.environment, eventId],
+    );
+  }
 }
 
 let cachedStore: Store | undefined;
