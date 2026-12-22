@@ -666,6 +666,123 @@ export class CreditStore {
     }
   }
 
+  async freezeDisputedCharge(
+    env: Environment,
+    stripeChargeId: string,
+    disputeState?: string,
+  ): Promise<{ frozen: boolean; amount: bigint; owner?: string }> {
+    identifier(stripeChargeId);
+    const targetState: 'suspended' | 'reversed' = disputeState === 'reversed' ? 'reversed' : 'suspended';
+
+    const outcome = await this.tx(async (c) => {
+      const peek = (
+        await c.query(
+          'SELECT owner, source FROM credit_lots WHERE environment=$1 AND stripe_charge_id=$2 ORDER BY id',
+          [env, stripeChargeId],
+        )
+      ).rows;
+      if (!peek.length) return { frozen: false, amount: 0n, affectedOwners: [] as string[] };
+
+      await this.lockAccountsOrdered(
+        c,
+        peek.map((row) => ({ owner: String(row.owner), source: assertSource(row.source) })),
+        env,
+      );
+
+      const lots = (
+        await c.query(
+          'SELECT * FROM credit_lots WHERE environment=$1 AND stripe_charge_id=$2 ORDER BY id FOR UPDATE',
+          [env, stripeChargeId],
+        )
+      ).rows;
+
+      let totalAffected = 0n;
+      let anyUpdated = false;
+      let firstOwner: string | undefined;
+      const affectedOwners = new Set<string>();
+
+      for (const lot of lots) {
+        const lotOwner = String(lot.owner);
+        const lotSource = assertSource(lot.source);
+        if (!firstOwner) firstOwner = lotOwner;
+
+        if (lot.disputed && lot.dispute_state === targetState) {
+          continue;
+        }
+
+        const avail = BigInt(lot.available ?? '0');
+        const prevSuspended = BigInt(lot.suspended ?? '0');
+
+        if (targetState === 'suspended') {
+          await c.query(
+            `UPDATE credit_lots
+             SET available = 0,
+                 suspended = suspended + $3,
+                 disputed = true,
+                 dispute_state = 'suspended'
+             WHERE environment=$1 AND id=$2`,
+            [env, lot.id, String(avail)],
+          );
+          if (avail > 0n) {
+            await c.query(
+              `UPDATE credit_accounts
+               SET available = GREATEST(0, available - $4),
+                   suspended = suspended + $4
+               WHERE environment=$1 AND owner=$2 AND source=$3`,
+              [env, lotOwner, lotSource, String(avail)],
+            );
+          }
+          await this.posting(c, lotOwner, `dispute:${stripeChargeId}:${lot.id}`, avail, 'dispute-suspend', env);
+          totalAffected += avail;
+          anyUpdated = true;
+          affectedOwners.add(lotOwner);
+        } else {
+          // targetState === 'reversed'
+          const toReverse = avail + prevSuspended;
+          await c.query(
+            `UPDATE credit_lots
+             SET available = 0,
+                 suspended = 0,
+                 reversed = reversed + $3,
+                 disputed = true,
+                 dispute_state = 'reversed'
+             WHERE environment=$1 AND id=$2`,
+            [env, lot.id, String(toReverse)],
+          );
+          if (avail > 0n || prevSuspended > 0n) {
+            await c.query(
+              `UPDATE credit_accounts
+               SET available = GREATEST(0, available - $4),
+                   suspended = GREATEST(0, suspended - $5)
+               WHERE environment=$1 AND owner=$2 AND source=$3`,
+              [env, lotOwner, lotSource, String(avail), String(prevSuspended)],
+            );
+          }
+          await this.posting(c, lotOwner, `dispute-reverse:${stripeChargeId}:${lot.id}`, toReverse, 'dispute-reverse', env);
+          totalAffected += toReverse;
+          anyUpdated = true;
+          affectedOwners.add(lotOwner);
+        }
+      }
+
+      return {
+        frozen: anyUpdated,
+        amount: totalAffected,
+        owner: firstOwner,
+        affectedOwners: Array.from(affectedOwners),
+      };
+    });
+
+    for (const owner of outcome.affectedOwners) {
+      await this.invalidateOwner(owner, false, env);
+    }
+    return {
+      frozen: outcome.frozen,
+      amount: outcome.amount,
+      ...(outcome.owner ? { owner: outcome.owner } : {}),
+    };
+  }
+
   async claimPromo(rawOwner: string, identityHash: string | null | undefined, key: string): Promise<Balance> {
     identifier(key);
     if (!identityHash) throw fail('A verified email or social account is required to claim Campaign Credits', 403);

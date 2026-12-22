@@ -112,4 +112,45 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
 
   });
 
+  it('freezes disputed card charges idempotently and supports suspended -> reversed transitions', async () => {
+    await store.mintLot({
+      env: 'sandbox',
+      id: 'lot-disp',
+      owner,
+      captureId: 'cap-disp',
+      amount: 10_000_000n,
+      source: 'card',
+      stripeChargeId: 'ch_dispute_1',
+    });
+    const frozen = await store.freezeDisputedCharge('sandbox', 'ch_dispute_1', 'suspended');
+    expect(frozen).toEqual({ frozen: true, amount: 10_000_000n, owner });
+    expect(await store.getAccountBalance('sandbox', owner, 'card')).toEqual({
+      available: 0n,
+      spent: 0n,
+      suspended: 10_000_000n,
+    });
+    const bal = await store.balance(owner);
+    expect(bal.sources.card.availableAtomics).toBe('0');
+    expect(bal.sources.card.suspendedAtomics).toBe('10000000');
+
+    // Replay with same state is a no-op
+    expect(await store.freezeDisputedCharge('sandbox', 'ch_dispute_1', 'suspended')).toEqual({
+      frozen: false,
+      amount: 0n,
+      owner,
+    });
+
+    // Transition suspended -> reversed
+    expect(await store.freezeDisputedCharge('sandbox', 'ch_dispute_1', 'reversed')).toEqual({
+      frozen: true,
+      amount: 10_000_000n,
+      owner,
+    });
+    expect(await store.getAccountBalance('sandbox', owner, 'card')).toEqual({
+      available: 0n,
+      spent: 0n,
+      suspended: 0n,
+    });
+  });
+
 });
