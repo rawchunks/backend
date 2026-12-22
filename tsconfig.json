@@ -23,6 +23,7 @@
     "databases/**/*",
     "editing/**/*",
     "generation/**/*",
+    "licenses/**/*",
     "oauth/**/*",
     "onramp/**/*",
     "options/**/*",
