@@ -28,6 +28,7 @@
     "oauth/**/*",
     "onramp/**/*",
     "options/**/*",
+    "payouts/**/*",
     "scribe/**/*",
     "snippets/**/*",
     "storage/**/*",

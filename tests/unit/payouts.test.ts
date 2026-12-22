@@ -1,0 +1,237 @@
+import type Stripe from 'stripe';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const CREATOR_EVM = '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e';
+const CREATOR_SVM = '37JroxVmoush852hx51BVpsLYPwy9taxCmKLuQHgTXco';
+import { Failure } from '../../checkout/stripe.js';
+import {
+  DEBIT_CARD_PAYOUT_COUNTRIES,
+  deriveV1AccountStatus,
+  FINANCIAL_CONNECTIONS_COUNTRIES,
+  MIN_PAYOUT_ATOMICS,
+  onboardConnectAccount,
+  SUPPORTED_PAYOUT_COUNTRIES,
+} from '../../payouts/stripe.js';
+describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC, external accounts, docs, Two-Layer EUR/USD FX Transfer', () => {
+  it('defines all 35 supported countries, 31 debit card countries, US/CA Financial Connections, and $10.00 min payout', () => {
+    expect(SUPPORTED_PAYOUT_COUNTRIES).toHaveLength(35);
+    expect(DEBIT_CARD_PAYOUT_COUNTRIES).toHaveLength(31);
+    expect(FINANCIAL_CONNECTIONS_COUNTRIES).toEqual(['US', 'CA']);
+    expect(SUPPORTED_PAYOUT_COUNTRIES).not.toContain('IS');
+    expect(MIN_PAYOUT_ATOMICS).toBe(10_000_000n);
+  });
+
+  it('deriveV1AccountStatus accurately derives active, restricted, and pending states', () => {
+    expect(
+      deriveV1AccountStatus({
+        payouts_enabled: false,
+        capabilities: { transfers: 'active' },
+        requirements: { disabled_reason: null, past_due: [], currently_due: [] },
+      } as unknown as Stripe.Account),
+    ).toBe('active');
+
+    expect(
+      deriveV1AccountStatus({
+        payouts_enabled: true,
+        details_submitted: true,
+        requirements: {
+          disabled_reason: null,
+          past_due: [],
+          currently_due: ['individual.verification.document'],
+        },
+      } as unknown as Stripe.Account),
+    ).toBe('restricted');
+
+    expect(
+      deriveV1AccountStatus(
+        {
+          payouts_enabled: false,
+          details_submitted: false,
+          requirements: {
+            disabled_reason: 'requirements.past_due',
+            past_due: ['individual.id_number'],
+            currently_due: [],
+          },
+        } as unknown as Stripe.Account,
+        true,
+      ),
+    ).toBe('restricted');
+
+    expect(
+      deriveV1AccountStatus({
+        payouts_enabled: false,
+        details_submitted: false,
+        requirements: { disabled_reason: null, past_due: [], currently_due: ['external_account'] },
+      } as unknown as Stripe.Account),
+    ).toBe('pending');
+  });
+
+  it('onboardConnectAccount creates single-call application-collected accounts for EEA, CA, US, and SG (with Person nationality)', async () => {
+    const accountsCreate = vi.fn(async (params: Stripe.AccountCreateParams) => ({
+      id: `acct_${params.country?.toLowerCase()}_1`,
+      country: params.country,
+      payouts_enabled: true,
+      details_submitted: true,
+      capabilities: { transfers: 'active' },
+      requirements: { disabled_reason: null, past_due: [], currently_due: [] },
+      individual: { id: `person_${params.country?.toLowerCase()}_1` },
+      external_accounts: {
+        data: [
+          {
+            object: 'bank_account',
+            bank_name: 'Intesa Sanpaolo',
+            last4: '3456',
+            currency: 'eur',
+            default_for_currency: true,
+          },
+        ],
+      },
+    }));
+    const accountsUpdate = vi.fn(async (id: string) => ({
+      id,
+      country: 'IT',
+      payouts_enabled: true,
+      details_submitted: true,
+      capabilities: { transfers: 'active' },
+      requirements: { disabled_reason: null, past_due: [], currently_due: [] },
+      external_accounts: { data: [] },
+    }));
+    const accountsUpdatePerson = vi.fn(async () => ({ id: 'person_sg_1', nationality: 'SG' }));
+    const accountsRetrieve = vi.fn(async (id: string) => ({
+      id,
+      country: 'SG',
+      payouts_enabled: true,
+      details_submitted: true,
+      capabilities: { transfers: 'active' },
+      requirements: { disabled_reason: null, past_due: [], currently_due: [] },
+      external_accounts: { data: [] },
+    }));
+
+    const stripeMock = {
+      accounts: {
+        create: accountsCreate,
+        update: accountsUpdate,
+        updatePerson: accountsUpdatePerson,
+        retrieve: accountsRetrieve,
+      },
+    } as unknown as Stripe;
+
+    // 1. IT (EEA): transfers only (no card_payments), controller application/none, profile URL with handle
+    const itRes = await onboardConnectAccount({
+      mode: 'sandbox',
+      owner: CREATOR_EVM,
+      handle: '@malysh',
+      identity: {
+        firstName: 'Mario',
+        lastName: 'Rossi',
+        email: 'mario@rawchunks.space',
+        country: 'IT',
+        dob: { day: 15, month: 5, year: 1994 },
+        address: { line1: 'Via Roma 1', city: 'Milano', postalCode: '20121', country: 'IT' },
+      },
+      externalAccountToken: 'btok_it_1234',
+      clientIp: '203.0.113.5',
+      userAgent: 'Mozilla/5.0',
+      stripe: stripeMock,
+    });
+    expect(itRes.id).toBe('acct_it_1');
+    expect(itRes.snapshot.status).toBe('active');
+    expect(itRes.snapshot.currentlyDue).toEqual([]);
+    expect(itRes.snapshot.payoutMethod?.last4).toBe('3456');
+
+    const itParams = accountsCreate.mock.calls[0][0];
+    expect(itParams).toMatchObject({
+      country: 'IT',
+      business_type: 'individual',
+      controller: {
+        fees: { payer: 'application' },
+        losses: { payments: 'application' },
+        stripe_dashboard: { type: 'none' },
+        requirement_collection: 'application',
+      },
+      capabilities: { transfers: { requested: true } },
+      business_profile: {
+        mcc: '5815',
+        url: 'https://rawchunks.space/@malysh',
+        product_description: 'Original music royalties and licensing on Rawchunks',
+      },
+      external_account: 'btok_it_1234',
+      tos_acceptance: { ip: '203.0.113.5', user_agent: 'Mozilla/5.0' },
+    });
+    expect(itParams.capabilities.card_payments).toBeUndefined();
+
+    // 2. CA: includes card_payments + relationship.title = 'Creator'
+    await onboardConnectAccount({
+      mode: 'sandbox',
+      owner: CREATOR_EVM,
+      identity: {
+        firstName: 'Alex',
+        lastName: 'Tremblay',
+        email: 'alex@rawchunks.space',
+        country: 'CA',
+        dob: { day: 3, month: 9, year: 1992 },
+        address: { line1: '100 King St', city: 'Toronto', state: 'ON', postalCode: 'M5X 1A9' },
+      },
+      externalAccountToken: 'btok_ca_1234',
+      clientIp: '198.51.100.2',
+      stripe: stripeMock,
+    });
+    const caParams = accountsCreate.mock.calls[1][0];
+    expect(caParams.capabilities).toEqual({
+      transfers: { requested: true },
+      card_payments: { requested: true },
+    });
+    expect(caParams.individual.relationship).toEqual({ title: 'Creator' });
+
+    // 3. SG: includes card_payments, id_number, full_name_aliases, and updates Person nationality
+    await onboardConnectAccount({
+      mode: 'sandbox',
+      owner: CREATOR_EVM,
+      identity: {
+        firstName: 'Wei',
+        lastName: 'Tan',
+        email: 'wei@rawchunks.space',
+        country: 'SG',
+        dob: { day: 11, month: 2, year: 1990 },
+        address: { line1: '10 Collyer Quay', city: 'Singapore', postalCode: '049315' },
+        idNumber: 'S1234567D',
+        nationality: 'SG',
+      },
+      externalAccountToken: 'btok_sg_1234',
+      clientIp: '198.51.100.3',
+      stripe: stripeMock,
+    });
+    const sgParams = accountsCreate.mock.calls[2][0];
+    expect(sgParams.individual.id_number).toBe('S1234567D');
+    expect(sgParams.individual.full_name_aliases).toEqual(['Wei Tan']);
+    expect(accountsUpdatePerson).toHaveBeenCalledWith(
+      'acct_sg_1',
+      'person_sg_1',
+      { nationality: 'SG' },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
+
+    // 4. Existing account update calls accounts.update (no country/controller)
+    await onboardConnectAccount({
+      mode: 'sandbox',
+      owner: CREATOR_EVM,
+      existingAccountId: 'acct_it_1',
+      identity: {
+        firstName: 'Mario',
+        lastName: 'Rossi',
+        email: 'mario@rawchunks.space',
+        country: 'IT',
+        dob: { day: 15, month: 5, year: 1994 },
+        address: { line1: 'Via Roma 1', city: 'Milano', postalCode: '20121' },
+        phone: '+390212345678',
+      },
+      clientIp: '203.0.113.5',
+      stripe: stripeMock,
+    });
+    expect(accountsUpdate).toHaveBeenCalledTimes(1);
+    expect(accountsUpdate.mock.calls[0][0]).toBe('acct_it_1');
+    expect(accountsUpdate.mock.calls[0][1].country).toBeUndefined();
+    expect(accountsUpdate.mock.calls[0][1].controller).toBeUndefined();
+  });
+
+});
