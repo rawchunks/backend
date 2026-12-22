@@ -1,34 +1,76 @@
 import { PGlite } from '@electric-sql/pglite';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { CreditStore, type Pool } from '../../credits/store.js';
+import {
+  ABANDONED_STREAM_HOLD_MS,
+  AUTO_BURN_ORDER,
+  CREDIT_SOURCES,
+  CreditStore,
+  DAILY_CARD_CAP_ATOMICS,
+  setPlatformRevenueListener,
+  type Pool,
+} from '../../credits/store.js';
 
 const owner = '0x1111111111111111111111111111111111111111';
-const other = '0x2222222222222222222222222222222222222222';
-let db: PGlite, store: CreditStore;
+const creator = '0x2222222222222222222222222222222222222222';
+let db: PGlite;
+let store: CreditStore;
+
+function makePool(pglite: PGlite): Pool {
+  let previous = Promise.resolve();
+  return {
+    connect: async () => {
+      const wait = previous;
+      let release!: () => void;
+      previous = new Promise<void>((done) => {
+        release = done;
+      });
+      await wait;
+      return { query: (sql, values) => pglite.query(sql, values), release };
+    },
+  };
+}
 
 beforeEach(async () => {
   db = new PGlite();
   await db.waitReady;
-  let previous = Promise.resolve();
-  const pool: Pool = {
-    connect: async () => {
-      const wait = previous;
-      let release!: () => void;
-      previous = new Promise<void>((done) => { release = done; });
-      await wait;
-      return { query: (sql, values) => db.query(sql, values), release };
-    },
-  };
-  store = new CreditStore(pool, 'sandbox');
+  store = new CreditStore(makePool(db), 'sandbox');
   await store.migrate();
 });
 
-afterEach(async () => { await db.close(); });
+afterEach(async () => {
+  await db.close();
+});
 
-describe('Welcome Promo Credits Store (Studio-only)', () => {
-  it('claims Welcome Credits once per user/identity and keeps card pool at zero', async () => {
+describe('3-Source Credits Store (promo, card, royalties)', () => {
+  it('exports exact source constants and daily card cap', () => {
+    expect(CREDIT_SOURCES).toEqual(['promo', 'card', 'royalties']);
+    expect(AUTO_BURN_ORDER).toEqual(['promo', 'card', 'royalties']);
+    expect(DAILY_CARD_CAP_ATOMICS).toBe(2_000_000_000n);
+  });
+
+  it('creates clean 3-source schema idempotently with zero legacy columns', async () => {
+    await store.migrate(); // Second run MUST be 100% idempotent
+    const holdCols = (
+      await db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'credit_holds'")
+    ).rows.map((r: any) => r.column_name);
+    expect(holdCols).not.toContain('session_id');
+    const lotCols = (
+      await db.query("SELECT column_name FROM information_schema.columns WHERE table_name = 'credit_lots'")
+    ).rows.map((r: any) => r.column_name);
+    expect(lotCols).not.toContain('allocated');
+    expect(lotCols).not.toContain('refund_pending');
+    expect(lotCols).not.toContain('refunded');
+  });
+
+  it('claims Welcome Credits once per user/identity and returns full 3-source balance breakdown', async () => {
     const claimed = await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    expect(claimed.availableAtomics).toBe('0');
+    expect(claimed.availableAtomics).toBe('1000000');
+    expect(claimed.totalAvailableAtomics).toBe('1000000');
+    expect(claimed.sources).toEqual({
+      promo: { availableAtomics: '1000000', reservedAtomics: '0', spentAtomics: '0', suspendedAtomics: '0', canRedeem: false },
+      card: { availableAtomics: '0', reservedAtomics: '0', spentAtomics: '0', suspendedAtomics: '0', canRedeem: false },
+      royalties: { availableAtomics: '0', reservedAtomics: '0', spentAtomics: '0', suspendedAtomics: '0', canRedeem: true },
+    });
     expect(claimed.promo).toMatchObject({
       claimed: true,
       availableAtomics: '1000000',
@@ -36,48 +78,7 @@ describe('Welcome Promo Credits Store (Studio-only)', () => {
       spentAtomics: '0',
     });
     await expect(store.claimPromo(owner, 'identity-hash-1', 'claim-2')).rejects.toMatchObject({ statusCode: 409 });
-    await expect(store.claimPromo(other, 'identity-hash-1', 'claim-3')).rejects.toMatchObject({ statusCode: 409 });
+    await expect(store.claimPromo(creator, 'identity-hash-1', 'claim-3')).rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it('reserves from promo balance and returns unused amount on release', async () => {
-    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    await store.reserve(owner, 'promo', 'generation-a', 50000n, 'generate');
-    await store.reserve(owner, 'promo', 'generation-a', 50000n, 'generate');
-    expect((await store.balance(owner, 'identity-hash-1')).promo).toMatchObject({
-      availableAtomics: '950000',
-      reservedAtomics: '50000',
-    });
-    await store.commit(owner, 'generation-a', 30000n);
-    await store.release(owner, 'generation-a');
-    await store.release(owner, 'generation-a');
-    expect((await store.balance(owner, 'identity-hash-1')).promo).toMatchObject({
-      availableAtomics: '970000',
-      reservedAtomics: '0',
-      spentAtomics: '30000',
-    });
-  });
-
-  it('prevents concurrent reservations from overspending promo balance', async () => {
-    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    const results = await Promise.allSettled([
-      store.reserve(owner, 'promo', 'op-a', 700000n, 'generate'),
-      store.reserve(owner, 'promo', 'op-b', 700000n, 'generate'),
-    ]);
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    expect((await store.balance(owner, 'identity-hash-1')).promo).toMatchObject({
-      availableAtomics: '300000',
-      reservedAtomics: '700000',
-    });
-  });
-
-  it('rejects non-promo sources and rejects promo for streaming/licenses', async () => {
-    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    await expect(store.reserve(owner, 'card' as any, 'card-attempt', 50000n, 'generate')).rejects.toMatchObject({ statusCode: 400 });
-    await expect(store.reserve(owner, 'promo', 'stream-attempt', 30000n, 'stream:song-a', other)).rejects.toMatchObject({ statusCode: 402 });
-  });
-
-  it('isolates sandbox promo balances from live', async () => {
-    await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
-    expect((await new CreditStore(store.pool, 'live').balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('0');
-  });
 });

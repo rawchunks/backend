@@ -2,14 +2,54 @@ import { Pool as NeonPool, neonConfig } from '@neondatabase/serverless';
 import ws from 'ws';
 import { cacheDel, cacheGet, cacheSet, singleFlight } from '../databases/cache.js';
 import { getNetworkMode } from '../broker/chains.js';
+import { computeCreatorShare } from '../broker/pricing.js';
 import { valkey } from '../broker/valkey.js';
 
+export type Environment = 'sandbox' | 'live';
+export type Source = 'promo' | 'card' | 'royalties';
+export type PlatformKind = 'service' | 'stream_fee' | 'license_fee';
+
+export interface PlatformMetrics {
+  earnedAtomics: bigint;
+  feesEurCents: number;
+  creatorLiabilityAtomics: bigint;
+}
+
+type PlatformRevenueListener = (env: Environment) => void;
+let platformRevenueListener: PlatformRevenueListener | null = null;
+
+export function setPlatformRevenueListener(listener: PlatformRevenueListener | null): void {
+  platformRevenueListener = listener;
+}
+
+function notifyPlatformRevenue(env: Environment): void {
+  if (!platformRevenueListener) return;
+  try {
+    platformRevenueListener(env);
+  } catch {
+    // Non-blocking notification; reconciliation sweep recovers any skipped trigger
+  }
+}
+
+export const CREDIT_SOURCES: readonly Source[] = ['promo', 'card', 'royalties'] as const;
+export const AUTO_BURN_ORDER: readonly Source[] = ['promo', 'card', 'royalties'] as const;
+export const DAILY_CARD_CAP_ATOMICS = 2_000_000_000n;
+export const ABANDONED_STREAM_HOLD_MS = 4 * 60 * 60 * 1000;
+
+export const PROMO_CAMPAIGN_ID = 'promo:welcome-100';
+export const PROMO_MAX_CLAIMS = 1000;
+export const PROMO_AMOUNT_ATOMICS = 1_000_000n;
+
+const SOURCE_SET = new Set<string>(CREDIT_SOURCES);
+
 const schema = `
-CREATE TABLE IF NOT EXISTS credit_accounts (environment text NOT NULL,owner text NOT NULL,available bigint NOT NULL DEFAULT 0 CHECK(available>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),PRIMARY KEY(environment,owner));
-CREATE TABLE IF NOT EXISTS credit_holds (environment text NOT NULL,id text NOT NULL,session_id text NOT NULL DEFAULT 'pool',owner text,credit_source text NOT NULL DEFAULT 'card',maximum bigint NOT NULL CHECK(maximum>0),charged bigint NOT NULL DEFAULT 0 CHECK(charged>=0),closed boolean NOT NULL DEFAULT false,resource text NOT NULL,creator text,context jsonb,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),CHECK(charged<=maximum));
+CREATE TABLE IF NOT EXISTS credit_accounts (environment text NOT NULL,owner text NOT NULL,source text NOT NULL DEFAULT 'card' CHECK(source IN ('promo','card','royalties')),available bigint NOT NULL DEFAULT 0 CHECK(available>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),PRIMARY KEY(environment,owner,source));
+CREATE TABLE IF NOT EXISTS credit_holds (environment text NOT NULL,id text NOT NULL,owner text,credit_source text NOT NULL DEFAULT 'card' CHECK(credit_source IN ('promo','card','royalties')),maximum bigint NOT NULL CHECK(maximum>0),charged bigint NOT NULL DEFAULT 0 CHECK(charged>=0),closed boolean NOT NULL DEFAULT false,resource text NOT NULL,creator text,context jsonb,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),CHECK(charged<=maximum));
 CREATE TABLE IF NOT EXISTS credit_postings (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,amount bigint NOT NULL,kind text NOT NULL,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
-CREATE TABLE IF NOT EXISTS credit_lots (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,capture_id text NOT NULL,amount bigint NOT NULL CHECK(amount>0),available bigint NOT NULL DEFAULT 0 CHECK(available>=0),allocated bigint NOT NULL DEFAULT 0 CHECK(allocated>=0),reserved bigint NOT NULL DEFAULT 0 CHECK(reserved>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),refund_pending bigint NOT NULL DEFAULT 0 CHECK(refund_pending>=0),refunded bigint NOT NULL DEFAULT 0 CHECK(refunded>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),reversed bigint NOT NULL DEFAULT 0 CHECK(reversed>=0),disputed boolean NOT NULL DEFAULT false,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),CHECK(amount=available+allocated+reserved+spent+refund_pending+refunded+suspended+reversed));
+CREATE TABLE IF NOT EXISTS credit_lots (environment text NOT NULL,id text NOT NULL,owner text NOT NULL,capture_id text NOT NULL,source text NOT NULL DEFAULT 'card' CHECK(source IN ('promo','card','royalties')),amount bigint NOT NULL CHECK(amount>0),available bigint NOT NULL DEFAULT 0 CHECK(available>=0),reserved bigint NOT NULL DEFAULT 0 CHECK(reserved>=0),spent bigint NOT NULL DEFAULT 0 CHECK(spent>=0),suspended bigint NOT NULL DEFAULT 0 CHECK(suspended>=0),reversed bigint NOT NULL DEFAULT 0 CHECK(reversed>=0),disputed boolean NOT NULL DEFAULT false,dispute_state text NOT NULL DEFAULT 'active' CHECK(dispute_state IN ('active','suspended','reversed')),stripe_session_id text,stripe_charge_id text,created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id),UNIQUE(environment,capture_id),CHECK(amount=available+reserved+spent+suspended+reversed));
 CREATE TABLE IF NOT EXISTS credit_hold_lots (environment text NOT NULL,hold_id text NOT NULL,lot_id text NOT NULL,remaining bigint NOT NULL CHECK(remaining>=0),PRIMARY KEY(environment,hold_id,lot_id));
+CREATE TABLE IF NOT EXISTS platform_ledger (environment text NOT NULL,id text NOT NULL,kind text NOT NULL CHECK(kind IN ('service','stream_fee','license_fee')),amount_atomics bigint NOT NULL CHECK(amount_atomics>0),created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
+CREATE TABLE IF NOT EXISTS platform_fees (environment text NOT NULL,id text NOT NULL,fee_eur_cents bigint NOT NULL CHECK(fee_eur_cents>=0),created_at timestamptz NOT NULL DEFAULT now(),PRIMARY KEY(environment,id));
 `;
 
 const fail = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode });
@@ -18,6 +58,14 @@ const identifier = (value: string) => {
 };
 const positive = (value: bigint) => {
   if (value <= 0n || value > 999999999999999999n) throw fail('Invalid atomic amount', 400);
+};
+const assertSource = (value: string): Source => {
+  if (!SOURCE_SET.has(value)) throw fail('Invalid credit source', 400);
+  return value as Source;
+};
+const normalizeOwner = (owner: string): string => {
+  const trimmed = owner.trim();
+  return trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.toLowerCase() : trimmed;
 };
 
 export interface Connection {
@@ -28,10 +76,6 @@ export interface Pool {
   connect(): Promise<Connection>;
   end?(): Promise<void>;
 }
-export type Source = 'promo';
-export const PROMO_CAMPAIGN_ID = 'promo:welcome-100';
-export const PROMO_MAX_CLAIMS = 1000;
-export const PROMO_AMOUNT_ATOMICS = 1_000_000n;
 
 export interface Promo {
   eligible: boolean;
@@ -45,12 +89,73 @@ export interface Promo {
   reason?: 'claimed' | 'identity_required' | 'exhausted';
 }
 
+export interface Bucket {
+  availableAtomics: string;
+  reservedAtomics: string;
+  spentAtomics: string;
+  suspendedAtomics: string;
+  canRedeem: boolean;
+}
+
 export interface Balance {
   availableAtomics: string;
   reservedAtomics: string;
   spentAtomics: string;
   suspendedAtomics: string;
+  totalAvailableAtomics: string;
+  sources: Record<Source, Bucket>;
   promo: Promo;
+}
+
+export interface MintInput {
+  env: Environment;
+  id: string;
+  owner: string;
+  captureId: string;
+  amount: bigint;
+  source: Source;
+  stripeSessionId?: string | null;
+  stripeChargeId?: string | null;
+}
+
+export interface StreamCheckpoint {
+  env?: Environment;
+  holdId: string;
+  owner: string;
+  songId: string;
+  listenedSeconds: number;
+  terminal?: boolean;
+}
+
+export interface StreamResult {
+  status: 'confirmed' | 'skipped';
+  acceptedListenedSeconds: number;
+  billedWei: string;
+  deltaWei: string;
+  creatorRoyaltiesWei: string;
+  creatorDeltaWei: string;
+  closed: boolean;
+}
+
+export interface AtomicInput {
+  env?: Environment;
+  id: string;
+  buyerOwner: string;
+  creatorOwner: string;
+  grossAtomics: bigint;
+  creatorAtomics: bigint;
+  kind?: string;
+}
+
+export interface AtomicResult {
+  settled: boolean;
+  primarySource: Source;
+  sourcesUsed: Partial<Record<Source, string>>;
+  grossAtomics: string;
+  creatorAtomics: string;
+  platformAtomics: string;
+  buyerAvailableAtomics: string;
+  creatorRoyaltiesAtomics: string;
 }
 
 const SNAPSHOT_L2_TTL_SEC = 120;
@@ -59,27 +164,34 @@ const PROMO_COUNT_L2_TTL_SEC = 60;
 const PROMO_COUNT_L1_TTL_MS = 15_000;
 
 export class CreditStore {
-  constructor(public readonly pool: Pool, public readonly environment: 'sandbox' | 'live') {}
+  constructor(public readonly pool: Pool, public readonly environment: Environment) {}
 
-  private promoCountKey(): string {
-    return `cr:promo:${this.environment}`;
+  private promoCountKey(env: Environment = this.environment): string {
+    return `cr:promo:${env}`;
   }
 
-  private ownerSnapKey(owner: string): string {
-    return `cr:snap:${this.environment}:${owner.toLowerCase()}`;
+  private ownerSnapKey(owner: string, env: Environment = this.environment): string {
+    return `cr:snap:${env}:${owner.toLowerCase()}`;
   }
 
-  hotAvailKey(owner: string): string {
-    return `credits:avail:${this.environment}:${owner.toLowerCase()}`;
+  hotAvailKey(owner: string, env: Environment = this.environment): string {
+    return `credits:avail:${env}:${owner.toLowerCase()}`;
   }
 
-  async invalidateOwner(owner: string, invalidatePromoCount = false): Promise<void> {
-    const keys = [this.ownerSnapKey(owner)];
-    if (invalidatePromoCount) keys.push(this.promoCountKey());
+  async invalidateOwner(
+    owner: string,
+    invalidatePromoCount = false,
+    env: Environment = this.environment,
+  ): Promise<void> {
+    const keys = [this.ownerSnapKey(owner, env)];
+    if (invalidatePromoCount) keys.push(this.promoCountKey(env));
     await cacheDel(...keys);
     if (!process.env.VITEST && typeof valkey?.del === 'function') {
-      void valkey.del(this.hotAvailKey(owner)).catch((err) => {
-        console.warn('[CreditStore] Failed to invalidate hot Valkey balance key:', err instanceof Error ? err.message : String(err));
+      void valkey.del(this.hotAvailKey(owner, env)).catch((err) => {
+        console.warn(
+          '[CreditStore] Failed to invalidate hot Valkey balance key:',
+          err instanceof Error ? err.message : String(err),
+        );
       });
     }
   }
@@ -105,18 +217,24 @@ export class CreditStore {
       for (const statement of schema.split(';').filter((part) => part.trim())) {
         await c.query(statement);
       }
-      await c.query('ALTER TABLE credit_holds ADD COLUMN IF NOT EXISTS owner text');
-      await c.query("ALTER TABLE credit_holds ADD COLUMN IF NOT EXISTS credit_source text NOT NULL DEFAULT 'card'");
-      await c.query("ALTER TABLE credit_holds ALTER COLUMN session_id SET DEFAULT 'pool'");
-      await c.query('ALTER TABLE credit_holds DROP CONSTRAINT IF EXISTS credit_holds_environment_session_id_fkey');
+
       await c.query(
-        "CREATE INDEX IF NOT EXISTS credit_holds_open_task_idx ON credit_holds (environment, (context->>'taskId')) WHERE NOT closed AND credit_source = 'promo'",
+        "CREATE INDEX IF NOT EXISTS credit_holds_open_task_idx ON credit_holds (environment, (context->>'taskId')) WHERE NOT closed AND credit_source IN ('promo','card','royalties')",
       );
       await c.query(
-        "CREATE INDEX IF NOT EXISTS credit_holds_open_recovery_idx ON credit_holds (environment, created_at) WHERE NOT closed AND credit_source = 'promo' AND owner IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS credit_holds_open_recovery_idx ON credit_holds (environment, created_at) WHERE NOT closed AND credit_source IN ('promo','card','royalties') AND owner IS NOT NULL",
       );
       await c.query(
         'CREATE INDEX IF NOT EXISTS credit_lots_owner_avail_idx ON credit_lots (environment, owner, created_at, id) WHERE available > 0',
+      );
+      await c.query(
+        'CREATE INDEX IF NOT EXISTS credit_lots_owner_source_avail_idx ON credit_lots (environment, owner, source, created_at, id) WHERE available > 0 AND NOT disputed',
+      );
+      await c.query(
+        'CREATE INDEX IF NOT EXISTS credit_lots_owner_24h_idx ON credit_lots (environment, owner, source, created_at DESC)',
+      );
+      await c.query(
+        'CREATE INDEX IF NOT EXISTS credit_lots_stripe_charge_idx ON credit_lots (environment, stripe_charge_id) WHERE stripe_charge_id IS NOT NULL',
       );
       await c.query(
         'CREATE INDEX IF NOT EXISTS credit_hold_lots_hold_idx ON credit_hold_lots (environment, hold_id)',
@@ -124,27 +242,129 @@ export class CreditStore {
     });
   }
 
-  private async account(c: Connection, owner: string) {
-    await c.query('INSERT INTO credit_accounts(environment,owner) VALUES($1,$2) ON CONFLICT DO NOTHING', [
-      this.environment,
-      owner,
-    ]);
+  private async account(c: Connection, owner: string, source: Source, env: Environment = this.environment) {
+    await c.query(
+      'INSERT INTO credit_accounts(environment,owner,source) VALUES($1,$2,$3) ON CONFLICT DO NOTHING',
+      [env, owner, source],
+    );
     return (
-      await c.query('SELECT * FROM credit_accounts WHERE environment=$1 AND owner=$2 FOR UPDATE', [
-        this.environment,
-        owner,
-      ])
+      await c.query(
+        'SELECT * FROM credit_accounts WHERE environment=$1 AND owner=$2 AND source=$3 FOR UPDATE',
+        [env, owner, source],
+      )
     ).rows[0];
   }
 
-  private async posting(c: Connection, owner: string, id: string, amount: bigint, kind: string) {
+  private async lockAccountsOrdered(
+    c: Connection,
+    targets: ReadonlyArray<{ owner: string; source: Source }>,
+    env: Environment = this.environment,
+  ): Promise<Map<string, any>> {
+    const seen = new Set<string>();
+    const unique: Array<{ owner: string; source: Source }> = [];
+    for (const item of targets) {
+      const key = `${item.owner}:${item.source}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        unique.push(item);
+      }
+    }
+    unique.sort((a, b) => (a.owner === b.owner ? a.source.localeCompare(b.source) : a.owner.localeCompare(b.owner)));
+    const out = new Map<string, any>();
+    for (const item of unique) {
+      const row = await this.account(c, item.owner, item.source, env);
+      out.set(`${item.owner}:${item.source}`, row);
+    }
+    return out;
+  }
+
+  private async accruePlatform(
+    c: Connection,
+    env: Environment,
+    id: string,
+    kind: PlatformKind,
+    amount: bigint,
+  ): Promise<boolean> {
+    if (amount <= 0n) return false;
+    const res = await c.query(
+      `INSERT INTO platform_ledger (environment, id, kind, amount_atomics)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (environment, id) DO NOTHING
+       RETURNING id`,
+      [env, id, kind, String(amount)],
+    );
+    return res.rows.length > 0;
+  }
+
+  async recordPlatformRevenue(
+    env: Environment,
+    id: string,
+    kind: PlatformKind,
+    amountAtomics: bigint,
+  ): Promise<boolean> {
+    identifier(id);
+    if (amountAtomics <= 0n) return false;
+    const inserted = await this.tx((c) => this.accruePlatform(c, env, id, kind, amountAtomics));
+    if (inserted) notifyPlatformRevenue(env);
+    return inserted;
+  }
+
+  async recordPlatformFee(env: Environment, id: string, feeEurCents: number): Promise<boolean> {
+    identifier(id);
+    if (!Number.isSafeInteger(feeEurCents) || feeEurCents < 0) return false;
+    const res = await this.tx((c) =>
+      c.query(
+        `INSERT INTO platform_fees (environment, id, fee_eur_cents)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (environment, id) DO NOTHING
+         RETURNING id`,
+        [env, id, String(feeEurCents)],
+      ),
+    );
+    return res.rows.length > 0;
+  }
+
+  async getPlatformTreasuryMetrics(env: Environment = this.environment): Promise<PlatformMetrics> {
+    return this.tx(async (c) => {
+      const [earnedRow, feeRow, liabilityRow] = await Promise.all([
+        c.query(
+          'SELECT COALESCE(SUM(amount_atomics), 0)::text AS total FROM platform_ledger WHERE environment = $1',
+          [env],
+        ),
+        c.query(
+          'SELECT COALESCE(SUM(fee_eur_cents), 0)::text AS total FROM platform_fees WHERE environment = $1',
+          [env],
+        ),
+        c.query(
+          `SELECT COALESCE(SUM(available + reserved), 0)::text AS total
+           FROM credit_lots
+           WHERE environment = $1 AND source = 'royalties' AND NOT disputed`,
+          [env],
+        ),
+      ]);
+      return {
+        earnedAtomics: BigInt(String(earnedRow.rows[0]?.total ?? '0')),
+        feesEurCents: Number(BigInt(String(feeRow.rows[0]?.total ?? '0'))),
+        creatorLiabilityAtomics: BigInt(String(liabilityRow.rows[0]?.total ?? '0')),
+      };
+    });
+  }
+
+  private async posting(
+    c: Connection,
+    owner: string,
+    id: string,
+    amount: bigint,
+    kind: string,
+    env: Environment = this.environment,
+  ) {
     const result = await c.query(
       'INSERT INTO credit_postings(environment,id,owner,amount,kind) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING id',
-      [this.environment, id, owner, String(amount), kind],
+      [env, id, owner, String(amount), kind],
     );
     if (result.rows.length) return true;
     const previous = (
-      await c.query('SELECT * FROM credit_postings WHERE environment=$1 AND id=$2', [this.environment, id])
+      await c.query('SELECT * FROM credit_postings WHERE environment=$1 AND id=$2', [env, id])
     ).rows[0];
     if (previous.owner !== owner || String(previous.amount) !== String(amount) || previous.kind !== kind) {
       throw fail('Operation replay mismatch');
@@ -152,13 +372,13 @@ export class CreditStore {
     return false;
   }
 
-  private async getPromoRemaining(c: Connection): Promise<number> {
-    const key = this.promoCountKey();
+  private async getPromoRemaining(c: Connection, env: Environment = this.environment): Promise<number> {
+    const key = this.promoCountKey(env);
     const hit = await cacheGet<number>(key, PROMO_COUNT_L1_TTL_MS);
     if (hit !== undefined) return hit;
     const countRow = (
       await c.query('SELECT count(*)::int AS count FROM credit_lots WHERE environment=$1 AND id LIKE $2', [
-        this.environment,
+        env,
         `${PROMO_CAMPAIGN_ID}:%`,
       ])
     ).rows[0];
@@ -196,7 +416,12 @@ export class CreditStore {
     };
   }
 
-  private async promoStatus(c: Connection, owner: string, identityHash?: string | null): Promise<Promo> {
+  private async promoStatus(
+    c: Connection,
+    owner: string,
+    promoBucket: Bucket,
+    identityHash?: string | null,
+  ): Promise<Promo> {
     const remaining = await this.getPromoRemaining(c);
     const maxClaims = PROMO_MAX_CLAIMS;
     const lotId = `${PROMO_CAMPAIGN_ID}:${owner}`;
@@ -216,50 +441,107 @@ export class CreditStore {
         ).rows[0];
     const claimed = Boolean(claimedRow);
     const amountAtomics = String(PROMO_AMOUNT_ATOMICS);
-    const totals = (
-      await c.query(
-        "SELECT coalesce(sum(available),0)::text AS available,coalesce(sum(reserved),0)::text AS reserved,coalesce(sum(spent),0)::text AS spent FROM credit_lots WHERE environment=$1 AND owner=$2 AND id LIKE 'promo:%' AND NOT disputed",
-        [this.environment, owner],
-      )
-    ).rows[0];
     const balances = {
-      availableAtomics: totals?.available ?? '0',
-      reservedAtomics: totals?.reserved ?? '0',
-      spentAtomics: totals?.spent ?? '0',
+      availableAtomics: promoBucket.availableAtomics,
+      reservedAtomics: promoBucket.reservedAtomics,
+      spentAtomics: promoBucket.spentAtomics,
     };
     if (claimed) return { eligible: false, claimed: true, remaining, maxClaims, amountAtomics, ...balances, reason: 'claimed' };
     if (remaining <= 0) return { eligible: false, claimed: false, remaining: 0, maxClaims, amountAtomics, ...balances, reason: 'exhausted' };
     return { eligible: true, claimed: false, remaining, maxClaims, amountAtomics, ...balances };
   }
 
-  private async balanceInConnection(c: Connection, owner: string, identityHash?: string | null): Promise<Balance> {
-    const promo = await this.promoStatus(c, owner, identityHash);
+  private async balanceInConnection(c: Connection, rawOwner: string, identityHash?: string | null): Promise<Balance> {
+    const owner = normalizeOwner(rawOwner);
+    const rows = (
+      await c.query(
+        `SELECT
+           source,
+           coalesce(sum(available) FILTER (WHERE NOT disputed), 0)::text AS available,
+           coalesce(sum(reserved) FILTER (WHERE NOT disputed), 0)::text AS reserved,
+           coalesce(sum(spent), 0)::text AS spent,
+           coalesce(sum(suspended), 0)::text AS suspended
+         FROM credit_lots
+         WHERE environment = $1 AND owner = $2
+         GROUP BY source`,
+        [this.environment, owner],
+      )
+    ).rows;
+
+    const bySource = new Map<Source, { available: bigint; reserved: bigint; spent: bigint; suspended: bigint }>();
+    for (const src of CREDIT_SOURCES) {
+      bySource.set(src, { available: 0n, reserved: 0n, spent: 0n, suspended: 0n });
+    }
+    for (const row of rows) {
+      const src = SOURCE_SET.has(row.source) ? (row.source as Source) : 'card';
+      const entry = bySource.get(src)!;
+      entry.available += BigInt(row.available ?? '0');
+      entry.reserved += BigInt(row.reserved ?? '0');
+      entry.spent += BigInt(row.spent ?? '0');
+      entry.suspended += BigInt(row.suspended ?? '0');
+    }
+
+    const toBucket = (src: Source): Bucket => {
+      const v = bySource.get(src)!;
+      return {
+        availableAtomics: String(v.available),
+        reservedAtomics: String(v.reserved),
+        spentAtomics: String(v.spent),
+        suspendedAtomics: String(v.suspended),
+        canRedeem: src === 'royalties',
+      };
+    };
+
+    const sources: Record<Source, Bucket> = {
+      promo: toBucket('promo'),
+      card: toBucket('card'),
+      royalties: toBucket('royalties'),
+    };
+
+    let totalAvailable = 0n;
+    let totalReserved = 0n;
+    let totalSpent = 0n;
+    let totalSuspended = 0n;
+    for (const v of bySource.values()) {
+      totalAvailable += v.available;
+      totalReserved += v.reserved;
+      totalSpent += v.spent;
+      totalSuspended += v.suspended;
+    }
+
+    const promo = await this.promoStatus(c, owner, sources.promo, identityHash);
+    const totalAvailableAtomics = String(totalAvailable);
+
     return {
-      availableAtomics: '0',
-      reservedAtomics: '0',
-      spentAtomics: '0',
-      suspendedAtomics: '0',
+      availableAtomics: totalAvailableAtomics,
+      reservedAtomics: String(totalReserved),
+      spentAtomics: String(totalSpent),
+      suspendedAtomics: String(totalSuspended),
+      totalAvailableAtomics,
+      sources,
       promo,
     };
   }
 
   async balance(owner: string, identityHash?: string | null): Promise<Balance> {
-    const key = this.ownerSnapKey(owner);
+    const normalized = normalizeOwner(owner);
+    const key = this.ownerSnapKey(normalized);
     const hit = await cacheGet<Balance>(key, SNAPSHOT_L1_TTL_MS);
     if (hit) return hit;
     return singleFlight(`sf:${key}`, async () => {
-      const balance = await this.tx((c) => this.balanceInConnection(c, owner, identityHash));
+      const balance = await this.tx((c) => this.balanceInConnection(c, normalized, identityHash));
       await cacheSet(key, balance, SNAPSHOT_L2_TTL_SEC, SNAPSHOT_L1_TTL_MS);
       return balance;
     });
   }
 
-  async claimPromo(owner: string, identityHash: string | null | undefined, key: string): Promise<Balance> {
+  async claimPromo(rawOwner: string, identityHash: string | null | undefined, key: string): Promise<Balance> {
     identifier(key);
     if (!identityHash) throw fail('A verified email or social account is required to claim Campaign Credits', 403);
+    const owner = normalizeOwner(rawOwner);
     const balance = await this.tx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock($1)', [20261000]);
-      await this.account(c, owner);
+      await this.account(c, owner, 'promo');
       const lotId = `${PROMO_CAMPAIGN_ID}:${owner}`;
       const captureId = `${PROMO_CAMPAIGN_ID}:${identityHash}`;
       const existing = (
@@ -281,14 +563,13 @@ export class CreditStore {
       }
       if (await this.posting(c, owner, `capture:${captureId}`, PROMO_AMOUNT_ATOMICS, 'promo')) {
         await c.query(
-          'INSERT INTO credit_lots(environment,id,owner,capture_id,amount,available) VALUES($1,$2,$3,$4,$5,$5)',
+          "INSERT INTO credit_lots(environment,id,owner,capture_id,source,amount,available) VALUES($1,$2,$3,$4,'promo',$5,$5)",
           [this.environment, lotId, owner, captureId, String(PROMO_AMOUNT_ATOMICS)],
         );
-        await c.query('UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2', [
-          this.environment,
-          owner,
-          String(PROMO_AMOUNT_ATOMICS),
-        ]);
+        await c.query(
+          "UPDATE credit_accounts SET available=available+$3 WHERE environment=$1 AND owner=$2 AND source='promo'",
+          [this.environment, owner, String(PROMO_AMOUNT_ATOMICS)],
+        );
       } else {
         throw fail('Campaign Credits already claimed', 409);
       }
@@ -308,7 +589,7 @@ export class CreditStore {
       throw fail("Promo credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!", 402);
     }
     const hold = await this.tx(async (c) => {
-      await this.account(c, owner);
+      await this.account(c, owner, 'promo');
       const existing = (
         await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2', [this.environment, id])
       ).rows[0];
@@ -382,7 +663,7 @@ export class CreditStore {
   }
 
   private async hold(c: Connection, owner: string, id: string) {
-    await this.account(c, owner);
+    await this.account(c, owner, 'promo');
     const hold = (
       await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
         this.environment,
@@ -482,7 +763,7 @@ export class CreditStore {
    */
   async settleHoldAtomic(owner: string, id: string, finalAmountWei?: bigint): Promise<void> {
     await this.tx(async (c) => {
-      await this.account(c, owner);
+      await this.account(c, owner, 'promo');
       const hold = (
         await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE', [
           this.environment,
@@ -570,7 +851,7 @@ export class CreditStore {
 let store: CreditStore | undefined;
 export function creditStore(): CreditStore {
   const mode = getNetworkMode();
-  const environment = mode === 'mainnet' ? 'live' : 'sandbox';
+  const environment: Environment = mode === 'mainnet' ? 'live' : 'sandbox';
   if (store && store.environment === environment) return store;
   const url = process.env.USER_DATABASE_URL;
   if (!url) throw new Error('Credits database unavailable');
