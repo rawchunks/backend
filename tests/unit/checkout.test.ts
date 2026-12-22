@@ -4,10 +4,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const TEST_WEBHOOK_SECRET = 'whsec_test_checkout_secret_0123456789';
 import {
   assertStripeConfig,
+  detectCurrency,
+  EUROZONE_COUNTRIES,
   Failure,
   getStripeClient,
+  getUsdToEurUnitCents,
   mapStripeError,
   PACKS,
+  resetFxQuoteCache,
   resetStripeClients,
   resolveMode,
   resolveTrustedOrigin,
@@ -79,6 +83,64 @@ describe('checkout/stripe.ts — config, Eurozone currency detection, FX quote c
 
     process.env.STRIPE_TESTNET_SECRET_KEY = 'sk_live_wrong_mode';
     expect(() => assertStripeConfig('sandbox')).toThrow(Failure);
+  });
+
+  it('detectCurrency classifies Eurozone geo headers and Accept-Language regions cleanly', () => {
+    expect(EUROZONE_COUNTRIES.size).toBe(20);
+    expect(detectCurrency({ 'cf-ipcountry': 'IT' })).toBe('eur');
+    expect(detectCurrency({ 'cf-ipcountry': 'de' })).toBe('eur');
+    expect(detectCurrency({ 'cf-ipcountry': 'US', 'accept-language': 'it-IT,en-US;q=0.9' })).toBe('usd');
+    expect(detectCurrency({ 'cf-ipcountry': 'GB' })).toBe('usd');
+    expect(detectCurrency({ 'accept-language': 'it-IT,en-US;q=0.9' })).toBe('eur');
+    expect(detectCurrency({ 'accept-language': 'en-US,it-IT;q=0.9' })).toBe('usd');
+    expect(detectCurrency({ 'accept-language': 'fr-FR' })).toBe('eur');
+    expect(detectCurrency({})).toBe('usd');
+  });
+
+  it('getUsdToEurUnitCents caches live /v1/fx_quotes base_rate for 15 min per mode and returns null without fallback on failure', async () => {
+    let now = 1_790_000_000_000;
+    const rawRequest = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: 'fxq_1',
+        rates: { usd: { rate_details: { base_rate: 0.9368 } } },
+      })
+      .mockResolvedValueOnce({
+        id: 'fxq_2',
+        rates: { usd: { rate_details: { base_rate: 0.9512 } } },
+      });
+
+    const stripeMock = { rawRequest } as unknown as Stripe;
+
+    const first = await getUsdToEurUnitCents('sandbox', { stripe: stripeMock, now: () => now });
+    expect(first).toBe(94);
+    expect(rawRequest).toHaveBeenCalledTimes(1);
+    expect(rawRequest).toHaveBeenCalledWith(
+      'POST',
+      '/v1/fx_quotes',
+      {
+        to_currency: 'eur',
+        from_currencies: ['usd'],
+        lock_duration: 'none',
+        usage: { type: 'payment' },
+      },
+      { apiVersion: '2026-12-16.preview' },
+    );
+
+    // Within 15 min -> cached
+    now += 10 * 60 * 1_000;
+    expect(await getUsdToEurUnitCents('sandbox', { stripe: stripeMock, now: () => now })).toBe(94);
+    expect(rawRequest).toHaveBeenCalledTimes(1);
+
+    // Past 15 min -> re-fetches
+    now += 6 * 60 * 1_000;
+    expect(await getUsdToEurUnitCents('sandbox', { stripe: stripeMock, now: () => now })).toBe(95);
+    expect(rawRequest).toHaveBeenCalledTimes(2);
+
+    // Failure -> returns null, never a hardcoded rate
+    resetFxQuoteCache();
+    rawRequest.mockRejectedValueOnce(new Error('FX endpoint down'));
+    expect(await getUsdToEurUnitCents('sandbox', { stripe: stripeMock, now: () => now })).toBeNull();
   });
 
   it('mapStripeError surfaces actionable safe decline codes with zero vendor names', () => {

@@ -186,8 +186,106 @@ export function getStripeClient(modeInput?: Mode | NetworkMode): Stripe {
   return client;
 }
 
+interface FxQuoteEntry {
+  unitCents: number;
+  expiresAt: number;
+}
+
+interface FxQuoteResponse {
+  id?: string;
+  rates?: Record<
+    string,
+    {
+      exchange_rate?: number;
+      rate_details?: {
+        base_rate?: number;
+      };
+    }
+  >;
+}
+
+const fxQuoteCache = new Map<Mode, FxQuoteEntry>();
+const fxQuoteInflight = new Map<Mode, Promise<number | null>>();
+
+export function resetFxQuoteCache(): void {
+  fxQuoteCache.clear();
+  fxQuoteInflight.clear();
+}
+
 export function resetStripeClients(): void {
   clients.clear();
+  resetFxQuoteCache();
+}
+
+export async function getUsdToEurUnitCents(
+  modeInput?: Mode | NetworkMode,
+  options?: { stripe?: Stripe; now?: () => number },
+): Promise<number | null> {
+  const mode = resolveMode(modeInput);
+  const nowFn = options?.now ?? (() => Date.now());
+  const now = nowFn();
+
+  const cached = fxQuoteCache.get(mode);
+  if (cached && cached.expiresAt > now) {
+    return cached.unitCents;
+  }
+
+  const inflight = fxQuoteInflight.get(mode);
+  if (inflight) {
+    return inflight;
+  }
+
+  const task = (async (): Promise<number | null> => {
+    let stripe: Stripe;
+    try {
+      stripe = options?.stripe ?? getStripeClient(mode);
+    } catch {
+      return null;
+    }
+
+    if (typeof stripe.rawRequest !== 'function') {
+      return null;
+    }
+
+    try {
+      const quote = (await stripe.rawRequest(
+        'POST',
+        '/v1/fx_quotes',
+        {
+          to_currency: 'eur',
+          from_currencies: ['usd'],
+          lock_duration: 'none',
+          usage: { type: 'payment' },
+        },
+        { apiVersion: FX_QUOTE_API_VERSION },
+      )) as FxQuoteResponse;
+
+      const baseRate = quote?.rates?.usd?.rate_details?.base_rate;
+      if (typeof baseRate !== 'number' || !Number.isFinite(baseRate) || baseRate <= 0) {
+        return null;
+      }
+
+      const unitCents = Math.round(baseRate * 100);
+      if (!Number.isSafeInteger(unitCents) || unitCents <= 0) {
+        return null;
+      }
+
+      fxQuoteCache.set(mode, {
+        unitCents,
+        expiresAt: nowFn() + FX_QUOTE_TTL_MS,
+      });
+      return unitCents;
+    } catch {
+      return null;
+    }
+  })().finally(() => {
+    if (fxQuoteInflight.get(mode) === task) {
+      fxQuoteInflight.delete(mode);
+    }
+  });
+
+  fxQuoteInflight.set(mode, task);
+  return task;
 }
 
 export function normalizeOwner(owner: string): string {
