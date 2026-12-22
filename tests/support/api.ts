@@ -113,6 +113,15 @@ vi.mock('../../onramp/router.js', () => ({
 vi.mock('../../onramp/bridge.js', () => ({
   startOnrampRecovery: vi.fn(() => () => {}),
 }));
+vi.mock('../../licenses/store.js', () => ({
+  licensesStore: () => ({
+    migrate: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  }),
+}));
+vi.mock('../../licenses/router.js', () => ({
+  licensesRouter: async () => {},
+}));
 vi.mock('../../agents/mix/router.js', () => ({
   mixRouter: async () => {},
 }));

@@ -272,6 +272,92 @@ export class LicensesStore {
     };
   }
 
+  /**
+   * Idempotently grants an off-chain license settled via Stripe Checkout,
+   * mints 80% creator 'royalties' in the credits ledger, and records a `network='credits'` earning.
+   */
+  async grantLicenseFromCheckout(input: CheckoutGrantInput): Promise<{ granted: boolean; license: License }> {
+    if (!input.songId || !input.licenseeOwner || !input.stripeSessionId) {
+      throw fail('Invalid license checkout payload', 400);
+    }
+    if (input.grossAtomics <= 0n) {
+      throw fail('Invalid license amount', 400);
+    }
+
+    const song = await getSongById(input.songId);
+    if (!song) throw fail('Song not found', 404);
+
+    const licenseeOwner = normalizeAddress(input.licenseeOwner);
+    let creatorOwner: string;
+    if (input.creatorOwner) {
+      creatorOwner = normalizeAddress(input.creatorOwner);
+    } else {
+      const creatorPair = await getWalletPair(song.creator).catch(() => null);
+      creatorOwner = creatorPair?.evmAddress
+        ? creatorPair.evmAddress.toLowerCase()
+        : normalizeAddress(song.creator);
+    }
+
+    const creatorAtomics = computeCreatorShare(input.grossAtomics);
+    const platformAtomics = input.grossAtomics - creatorAtomics;
+    const licenseId = `lic:chk:${input.mode}:${song.id}:${licenseeOwner}`;
+
+    const { inserted, license } = await this.insertLicense({
+      id: licenseId,
+      mode: input.mode,
+      songId: song.id,
+      licenseeOwner,
+      creatorOwner,
+      source: 'checkout',
+      holdId: null,
+      grossAtomics: input.grossAtomics,
+      creatorAtomics,
+      platformAtomics,
+      stripeSessionId: input.stripeSessionId,
+    });
+
+    const env: Environment = input.mode === 'mainnet' ? 'live' : 'sandbox';
+    const mintedCreatorAmount = BigInt(license.creatorAtomics);
+    const hasThirdPartyCreator = license.creatorOwner !== license.licenseeOwner;
+    if (mintedCreatorAmount > 0n && hasThirdPartyCreator) {
+      const royaltyLotId = `royalty:lic:${license.id}`;
+      await creditStore().mintLot({
+        env,
+        id: royaltyLotId,
+        owner: license.creatorOwner,
+        captureId: royaltyLotId,
+        amount: mintedCreatorAmount,
+        source: 'royalties',
+        stripeSessionId: input.stripeSessionId,
+      });
+    }
+
+    const platformShare = hasThirdPartyCreator ? BigInt(license.platformAtomics) : BigInt(license.grossAtomics);
+    if (platformShare > 0n) {
+      await creditStore().recordPlatformRevenue(
+        env,
+        `license_fee:${license.id}`,
+        'license_fee',
+        platformShare,
+      );
+    }
+
+    await recordSongEarning({
+      id: `lic:crd:${input.mode}:${song.id}:${license.licenseeOwner}`,
+      songId: song.id,
+      creator: song.creator,
+      network: 'credits',
+      kind: 'license',
+      grossAtomics: BigInt(license.grossAtomics),
+      creatorAtomics: BigInt(license.creatorAtomics),
+      streamedMs: 0n,
+      txHash: null,
+      payer: license.licenseeOwner,
+      createdAt: license.createdAt,
+    });
+
+    return { granted: inserted, license };
+  }
 }
 
 let instance: LicensesStore | undefined;

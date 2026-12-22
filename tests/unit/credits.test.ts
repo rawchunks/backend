@@ -4,9 +4,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CreditStore } from '../../credits/store.js';
 
 const owner = '0x1111111111111111111111111111111111111111';
+const creator = '0x2222222222222222222222222222222222222222';
 
 const state = vi.hoisted(() => ({
   store: null as CreditStore | null,
+  songDb: null as PGlite | null,
   identity: {
     owner: '0x1111111111111111111111111111111111111111',
     userAddress: '0x1111111111111111111111111111111111111111',
@@ -16,6 +18,9 @@ const state = vi.hoisted(() => ({
   } as { owner: string; userAddress: string; addresses: string[]; promoIdentityHash?: string | null; email?: string | null },
   valkeyDown: false,
   valkeyKv: new Map<string, string>(),
+  songs: new Map<string, any>(),
+  onChainLicensed: false,
+  recordedEarnings: [] as any[],
 }));
 
 vi.mock('../../credits/store.js', async (importOriginal) => {
@@ -35,6 +40,51 @@ vi.mock('../../credits/auth.js', async (importOriginal) => {
     ...actual,
     authenticate: vi.fn(async () => ({ ...state.identity })),
     resolveCreditOwner: vi.fn(async () => ({ ...state.identity })),
+  };
+});
+
+vi.mock('../../databases/client.js', () => ({
+  userSql: vi.fn(async () => []),
+  songSql: async (chunks: TemplateStringsArray, ...values: unknown[]) => {
+    if (!state.songDb) return [];
+    const text = chunks.reduce((q, chunk, i) => q + chunk + (i < values.length ? `$${i + 1}` : ''), '');
+    return (await state.songDb.query(text, values)).rows;
+  },
+  songDb: {},
+}));
+
+vi.mock('../../databases/songs.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../databases/songs.js')>();
+  return {
+    ...actual,
+    getSongById: vi.fn(async (id: string) => state.songs.get(id) ?? null),
+  };
+});
+
+vi.mock('../../databases/users.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../databases/users.js')>();
+  return {
+    ...actual,
+    getWalletPair: vi.fn(async () => null),
+  };
+});
+
+vi.mock('../../databases/chain.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../databases/chain.js')>();
+  return {
+    ...actual,
+    getActiveChainMap: vi.fn(async () => new Map()),
+    verifyOnChainRemixLicense: vi.fn(async () => state.onChainLicensed),
+  };
+});
+
+vi.mock('../../databases/earnings/ledger.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../databases/earnings/ledger.js')>();
+  return {
+    ...actual,
+    recordSongEarning: vi.fn(async (entry: any) => {
+      state.recordedEarnings.push(entry);
+    }),
   };
 });
 
@@ -73,10 +123,13 @@ vi.mock('../../broker/valkey.js', () => ({
 
 import { isTrustedOrigin } from '../../auth/token.js';
 import { CreditStore as RealCreditStore } from '../../credits/store.js';
-import { extractVerifiedEmail } from '../../credits/token.js';
 import { creditsRouter } from '../../credits/router.js';
+import { extractVerifiedEmail } from '../../credits/token.js';
+import { licensesRouter } from '../../licenses/router.js';
+import { licensesStore } from '../../licenses/store.js';
 
 let db: PGlite;
+let songDb: PGlite;
 let app: FastifyInstance;
 
 async function initStore(mode: 'testnet' | 'mainnet') {
@@ -111,22 +164,69 @@ beforeEach(async () => {
   };
   state.valkeyDown = false;
   state.valkeyKv.clear();
+  state.songs.clear();
+  state.onChainLicensed = false;
+  state.recordedEarnings = [];
 
   db = new PGlite();
-  await db.waitReady;
+  songDb = new PGlite();
+  await Promise.all([db.waitReady, songDb.waitReady]);
+  state.songDb = songDb;
+  await songDb.exec('CREATE TABLE songs (id TEXT PRIMARY KEY)');
+  await songDb.query("INSERT INTO songs (id) VALUES ('song-lic-1'), ('song-remix-1'), ('song-soldout')");
   await initStore('testnet');
+  await licensesStore().migrate();
+
+  state.songs.set('song-lic-1', {
+    id: 'song-lic-1',
+    title: 'Licensable Master',
+    creator,
+    public: true,
+    testnet: 'eip155:84532',
+    chain_song_id: { testnet: '7' },
+    licenses: 5,
+    license_price: 25,
+    stream_price: 0.02,
+    is_remix: false,
+    source: null,
+  });
+  state.songs.set('song-remix-1', {
+    id: 'song-remix-1',
+    title: 'Existing Remix',
+    creator,
+    public: true,
+    testnet: 'eip155:84532',
+    chain_song_id: { testnet: '8' },
+    licenses: 5,
+    license_price: 25,
+    is_remix: true,
+    source: 'song-lic-1',
+  });
+  state.songs.set('song-soldout', {
+    id: 'song-soldout',
+    title: 'Sold Out Track',
+    creator,
+    public: true,
+    testnet: 'eip155:84532',
+    chain_song_id: { testnet: '9' },
+    licenses: 0,
+    license_price: 25,
+    is_remix: false,
+    source: null,
+  });
 
   app = Fastify();
   await app.register(creditsRouter, { prefix: '/api' });
+  await app.register(licensesRouter, { prefix: '/api' });
   await app.ready();
 });
 
 afterEach(async () => {
   await app.close();
-  await db.close();
+  await Promise.all([db.close(), songDb.close()]);
 });
 
-describe('creditsRouter, extractVerifiedEmail, and auth origin rules', () => {
+describe('creditsRouter, licensesRouter, extractVerifiedEmail, and auth origin rules', () => {
   it('serves GET /credits, GET /credits/balance, and GET /credits/promo with 3-source breakdown across sandbox & live', async () => {
     const promoTestnet = await app.inject({ method: 'GET', url: '/api/credits/promo' });
     expect(promoTestnet.statusCode).toBe(200);
@@ -246,6 +346,77 @@ describe('creditsRouter, extractVerifiedEmail, and auth origin rules', () => {
       headers: { 'x-idempotency-key': 'claim-key-v6-4' },
     });
     expect(blockedV6.statusCode).toBe(429);
+  });
+
+  it('buys off-chain licenses with Credits (80:20 split), guards 409/402 cases, and grants checkout licenses idempotently', async () => {
+    // Initial GET /songs/:id/license
+    const before = await app.inject({ method: 'GET', url: '/api/songs/song-lic-1/license' });
+    expect(before.statusCode).toBe(200);
+    expect(before.json()).toMatchObject({ licensed: false, license: null, remaining: 5 });
+
+    // Insufficient credits -> 402
+    const noFunds = await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} });
+    expect(noFunds.statusCode).toBe(402);
+
+    // Mint $1 promo + $24 card -> $25 total
+    await state.store!.claimPromo(owner, 'hash-lic-1', 'claim-lic-1');
+    await state.store!.mintLot({ env: 'sandbox', id: 'card-lic-1', owner, captureId: 'card-lic-1', amount: 24_000_000n, source: 'card' });
+
+    // Purchase succeeds with 80:20 creator royalty mint + song_earnings network='credits'
+    const bought = await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} });
+    expect(bought.statusCode).toBe(201);
+    expect(bought.json()).toMatchObject({
+      licensed: true,
+      remaining: 4,
+      license: {
+        songId: 'song-lic-1',
+        licenseeOwner: owner,
+        creatorOwner: creator,
+        grossAtomics: '25000000',
+        creatorAtomics: '20000000',
+        platformAtomics: '5000000',
+      },
+    });
+    expect((await state.store!.getAccountBalance('sandbox', creator, 'royalties')).available).toBe(20_000_000n);
+    expect(state.recordedEarnings).toHaveLength(1);
+    expect(state.recordedEarnings[0]).toMatchObject({
+      songId: 'song-lic-1',
+      network: 'credits',
+      kind: 'license',
+      grossAtomics: 25_000_000n,
+      creatorAtomics: 20_000_000n,
+    });
+
+    // Duplicate -> 409
+    const dup = await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} });
+    expect(dup.statusCode).toBe(409);
+
+    // Remix -> 409; Sold-out -> 409; Self-purchase -> 409
+    expect((await app.inject({ method: 'POST', url: '/api/songs/song-remix-1/license', payload: {} })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'POST', url: '/api/songs/song-soldout/license', payload: {} })).statusCode).toBe(409);
+    state.identity = { owner: creator, userAddress: creator, addresses: [creator] };
+    expect((await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} })).statusCode).toBe(409);
+
+    // Checkout grant is idempotent and mints 80% creator royalties
+    const otherBuyer = `0x${'9'.repeat(40)}`;
+    const granted = await licensesStore().grantLicenseFromCheckout({
+      mode: 'testnet',
+      songId: 'song-lic-1',
+      licenseeOwner: otherBuyer,
+      stripeSessionId: 'cs_test_lic_1',
+      grossAtomics: 25_000_000n,
+    });
+    expect(granted.granted).toBe(true);
+    const grantedReplay = await licensesStore().grantLicenseFromCheckout({
+      mode: 'testnet',
+      songId: 'song-lic-1',
+      licenseeOwner: otherBuyer,
+      stripeSessionId: 'cs_test_lic_1',
+      grossAtomics: 25_000_000n,
+    });
+    expect(grantedReplay.granted).toBe(false);
+    expect((await state.store!.getAccountBalance('sandbox', creator, 'royalties')).available).toBe(40_000_000n);
+    expect(await licensesStore().countLicensesForSong('testnet', 'song-lic-1')).toBe(2);
   });
 
   it('extracts verified emails cleanly and enforces sandbox-only trycloudflare + https localhost trusted origins', () => {

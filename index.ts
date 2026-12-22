@@ -50,6 +50,8 @@ import { startOnrampRecovery } from './onramp/bridge.js';
 import { onrampRouter } from './onramp/router.js';
 import { onrampStore } from './onramp/store.js';
 import { assertStripeConfig } from './onramp/stripe.js';
+import { licensesRouter } from './licenses/router.js';
+import { licensesStore } from './licenses/store.js';
 import { snippetRouter } from './snippets/router.js';
 import { snippetQueue } from './snippets/service.js';
 
@@ -306,7 +308,12 @@ async function main() {
   await app.register(onrampRouter, { prefix: '/api' });
   app.addHook('onClose', async () => {
     await onrampInstance.close();
+    await licensesInstance.close();
   });
+
+  const licensesInstance = licensesStore();
+  await licensesInstance.migrate();
+  await app.register(licensesRouter, { prefix: '/api' });
 
   await app.register(databaseRouter, { prefix: '/api' });
   await app.register(showcaseRouter, { prefix: '/api' });
