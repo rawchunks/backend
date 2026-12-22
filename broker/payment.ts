@@ -40,7 +40,7 @@ export interface Task {
   paymentIntentId: string;
   token: string;
   network: string;
-  purpose?: 'session' | 'api' | 'credit';
+  purpose?: 'session' | 'api';
   account: string;
   amountWei: string;
   action: string;
@@ -58,7 +58,7 @@ export interface Director {
   paymentIntentId: string;
   token: string;
   network: string;
-  purpose?: 'session' | 'api' | 'credit';
+  purpose?: 'session' | 'api';
   account: string;
   amountWei: string;
   deliveredWei: string;
@@ -825,14 +825,13 @@ export function requireSessionPayment(
       }
 
       const now = Math.floor(Date.now() / 1000);
-      if (payload.purpose !== 'credit' && payload.exp && payload.exp < now) {
+      if (payload.exp && payload.exp < now) {
         recordBillingTiming();
         return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Compose session has expired' });
       }
 
       const requestedNetwork = request.headers['x-network-id'];
       if (
-        payload.purpose !== 'credit' &&
         typeof requestedNetwork === 'string' &&
         payload.network &&
         requestedNetwork !== payload.network

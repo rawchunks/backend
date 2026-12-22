@@ -19,7 +19,7 @@ export type Body = Record<string, unknown>;
 export interface KeyPayload {
   sub: string;
   keyId: string;
-  purpose?: 'session' | 'api' | 'credit';
+  purpose?: 'session' | 'api';
   network?: string;
   budgetLimit: number;
   budgetUsed: number;
@@ -32,7 +32,7 @@ export interface State {
   token: string;
   userAddress: string;
   network: string;
-  purpose?: 'session' | 'api' | 'credit';
+  purpose?: 'session' | 'api';
   amountWei: string;
   action: string;
   resource: string;
@@ -149,14 +149,14 @@ export async function verifyComposeToken(token: string): Promise<KeyPayload | nu
   if (!payload || !payload.network) return null;
   const network = payload.network;
   const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.purpose !== 'credit' && payload.exp && payload.exp < nowSec) return null;
+  if (payload.exp && payload.exp < nowSec) return null;
 
   const hash = createHash('sha256').update(clean).digest('hex');
   const cacheKey = `id:cmp:${hash}`;
   const cached = await cacheGet<KeyPayload | false>(cacheKey, COMPOSE_TOKEN_L1_TTL_MS);
   if (cached !== undefined) {
     if (!cached) return null;
-    if (cached.purpose !== 'credit' && cached.exp && cached.exp < Math.floor(Date.now() / 1000)) return null;
+    if (cached.exp && cached.exp < Math.floor(Date.now() / 1000)) return null;
     return cached;
   }
 
@@ -168,11 +168,8 @@ export async function verifyComposeToken(token: string): Promise<KeyPayload | nu
         network,
       });
       const record = await client.keys.get(payload.keyId);
-      const recordPurpose = record ? (record as { purpose?: unknown }).purpose : undefined;
-      const isCredit = payload.purpose === 'credit' || recordPurpose === 'credit';
       const isExpiredRecord =
         typeof record?.expiresAt === 'number' &&
-        !(isCredit && record.expiresAt === 0) &&
         record.expiresAt <= Date.now();
       if (
         !record ||
@@ -183,14 +180,13 @@ export async function verifyComposeToken(token: string): Promise<KeyPayload | nu
         await cacheSet<false>(cacheKey, false, 30, 15_000);
         return null;
       }
-      const verifiedPayload: KeyPayload = isCredit && !payload.purpose ? { ...payload, purpose: 'credit' } : payload;
       const remainingSec =
         typeof record.expiresAt === 'number' && record.expiresAt > 0
           ? Math.max(1, Math.floor((record.expiresAt - Date.now()) / 1000))
           : COMPOSE_TOKEN_MAX_TTL_SEC;
       const ttlSec = Math.min(COMPOSE_TOKEN_MAX_TTL_SEC, remainingSec);
-      await cacheSet(cacheKey, verifiedPayload, ttlSec, Math.min(COMPOSE_TOKEN_L1_TTL_MS, ttlSec * 1000));
-      return verifiedPayload;
+      await cacheSet(cacheKey, payload, ttlSec, Math.min(COMPOSE_TOKEN_L1_TTL_MS, ttlSec * 1000));
+      return payload;
     } catch (error) {
       if (error instanceof APIError && (error.status === 401 || error.status === 403 || error.status === 404)) {
         await cacheSet<false>(cacheKey, false, 30, 15_000);
@@ -248,10 +244,10 @@ export function extractBudgetSnapshot(headers: Record<string, string>): Snapshot
   let remainingWei: string | undefined;
   for (const [name, value] of Object.entries(headers)) {
     const key = name.toLowerCase();
-    if (key === 'x-session-budget-limit' || (!limitWei && key === 'x-key-budget-limit')) limitWei = value;
-    else if (key === 'x-session-budget-used' || (!usedWei && key === 'x-key-budget-used')) usedWei = value;
+    if (key === 'x-session-budget-limit') limitWei = value;
+    else if (key === 'x-session-budget-used') usedWei = value;
     else if (key === 'x-session-budget-locked') lockedWei = value;
-    else if (key === 'x-session-budget-remaining' || (!remainingWei && key === 'x-key-budget-remaining')) remainingWei = value;
+    else if (key === 'x-session-budget-remaining') remainingWei = value;
   }
   if (!limitWei && !usedWei && !lockedWei && !remainingWei) return undefined;
   return {
@@ -371,11 +367,10 @@ export function splitRoyalties(
 export function buildDirectSettleBody(state: State, finalAmountWei?: string): Body {
   const totalWei = clampFinalAmountWei(state.amountWei, finalAmountWei);
   const { creatorWei, treasuryWei } = splitRoyalties(totalWei, state.creatorAddress);
-  const isEvmCredit = state.purpose === 'credit' && !state.network.startsWith('solana:');
   const settleBody: Body = {
     paymentIntentId: state.paymentIntentId,
     finalAmountWei: totalWei.toString(),
-    executeImmediately: !isEvmCredit,
+    executeImmediately: true,
     royalties: {
       creator: state.creatorAddress,
       treasury: state.payTo,

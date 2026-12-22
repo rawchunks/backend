@@ -32,9 +32,7 @@ function isExpiredComposeToken(token: unknown): boolean {
   try {
     const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
       exp?: unknown;
-      purpose?: unknown;
     };
-    if (payload?.purpose === 'credit') return false;
     if (payload?.exp === undefined || payload?.exp === null || payload?.exp === 0) return false;
     return typeof payload.exp === 'number' && Number.isFinite(payload.exp) && payload.exp <= Math.floor(Date.now() / 1000);
   } catch (err) {
