@@ -200,6 +200,53 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     expect(bal.totalAvailableAtomics).toBe('6500000');
   });
 
+  it('settleAtomic debits buyer in promo -> card -> royalties order and mints creator royalties atomically in same tx', async () => {
+    await store.claimPromo(owner, 'id-atomic', 'claim-atomic'); // 1M promo
+    await store.mintLot({ env: 'sandbox', id: 'card-a', owner, captureId: 'card-a', amount: 24_000_000n, source: 'card' });
+
+    const settled = await store.settleAtomic({
+      id: 'lic:testnet:song-1:' + owner,
+      buyerOwner: owner,
+      creatorOwner: creator,
+      grossAtomics: 25_000_000n,
+      creatorAtomics: 20_000_000n,
+      kind: 'license-purchase',
+    });
+    expect(settled).toMatchObject({
+      settled: true,
+      primarySource: 'promo',
+      sourcesUsed: { promo: '1000000', card: '24000000' },
+      grossAtomics: '25000000',
+      creatorAtomics: '20000000',
+      platformAtomics: '5000000',
+      buyerAvailableAtomics: '0',
+      creatorRoyaltiesAtomics: '20000000',
+    });
+
+    // Idempotent replay does not double-debit or double-mint
+    const replay = await store.settleAtomic({
+      id: 'lic:testnet:song-1:' + owner,
+      buyerOwner: owner,
+      creatorOwner: creator,
+      grossAtomics: 25_000_000n,
+      creatorAtomics: 20_000_000n,
+      kind: 'license-purchase',
+    });
+    expect(replay.settled).toBe(false);
+    expect((await store.getAccountBalance('sandbox', creator, 'royalties')).available).toBe(20_000_000n);
+
+    // Self-settlement rejected with 409
+    await expect(
+      store.settleAtomic({
+        id: 'self-op',
+        buyerOwner: creator,
+        creatorOwner: creator,
+        grossAtomics: 1_000_000n,
+        creatorAtomics: 800_000n,
+      }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+  });
+
   it('prevents concurrent reservations from overspending and isolates sandbox from live', async () => {
     await store.claimPromo(owner, 'identity-hash-1', 'claim-1');
     const results = await Promise.allSettled([
