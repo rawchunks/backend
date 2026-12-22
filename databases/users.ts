@@ -94,6 +94,7 @@ export interface WalletPair {
   guidesSeen?: string[];
   isAdmin?: boolean;
   isWriter?: boolean;
+  isCreator?: boolean;
 }
 
 export interface Consent {
@@ -214,6 +215,7 @@ function pairFromRow(row: any): WalletPair | null {
       : [],
     isAdmin: Boolean(row.is_admin),
     isWriter: Boolean(row.is_writer),
+    isCreator: Boolean(row.is_creator),
   };
 }
 
@@ -963,4 +965,46 @@ export async function setWalletRoles(
   await invalidateNicknameCaches(target.nickname, updated.nickname);
   await cachePair(updated);
   return updated;
+}
+
+export async function setCreatorVerified(owner: string, verified: boolean): Promise<void> {
+  const parsed = parseAddress(owner);
+  const next = Boolean(verified);
+  const existing = await getWalletPair(parsed.value);
+  let rows: any[];
+  if (existing) {
+    rows = existing.evmAddress
+      ? await userSql`
+          UPDATE public.wallet_pairs
+          SET is_creator = ${next}
+          WHERE evm_address = ${existing.evmAddress}
+          RETURNING *
+        `
+      : await userSql`
+          UPDATE public.wallet_pairs
+          SET is_creator = ${next}
+          WHERE svm_address = ${existing.svmAddress}
+          RETURNING *
+        `;
+  } else {
+    rows =
+      parsed.kind === 'evm'
+        ? await userSql`
+            INSERT INTO public.wallet_pairs (evm_address, svm_address, is_creator)
+            VALUES (${parsed.value}, NULL, ${next})
+            ON CONFLICT (evm_address) DO UPDATE SET is_creator = EXCLUDED.is_creator
+            RETURNING *
+          `
+        : await userSql`
+            INSERT INTO public.wallet_pairs (evm_address, svm_address, is_creator)
+            VALUES (NULL, ${parsed.value}, ${next})
+            ON CONFLICT (svm_address) DO UPDATE SET is_creator = EXCLUDED.is_creator
+            RETURNING *
+          `;
+  }
+  const updated = pairFromRow(rows[0]);
+  if (updated) {
+    await invalidateNicknameCaches(existing?.nickname, updated.nickname);
+    await cachePair(updated);
+  }
 }

@@ -33,7 +33,7 @@ vi.mock('../../databases/client.js', async () => {
 });
 import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
-import { getUserConsent, getWalletPair, putUserConsent, putWalletPair, searchUsers, updateProfile } from '../../databases/users.js';
+import { getUserConsent, getWalletPair, getWalletPairByAddressOrNickname, getWalletPairsByAddresses, putUserConsent, putWalletPair, searchUsers, setCreatorVerified, updateProfile } from '../../databases/users.js';
 import { STARTER_SONG_ID } from '../../databases/starter.js';
 import { createSong, deleteSong, finalizeSong, getFullSongProject, getSongById, listSongsByCreator, updateSong } from '../../databases/songs.js';
 import { listAllSongs } from '../../databases/market.js';
@@ -597,5 +597,23 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     const fullRows = await listTakesBySong(f.song.id);
     expect(fullRows.find((r) => r.id === 'take-bulky-inactive')?.prompt).toBe('bulky dropped prompt');
     expect(fullRows.find((r) => r.id === 'take-bulky-inactive')?.provenance).toMatchObject({ taskId: 'task-bulky' });
+  });
+
+  it('persists is_creator via setCreatorVerified and exposes isCreator on own and public profile lookups', async () => {
+    await updateProfile({ address: f.evm, nickname: 'VerifiedArtist' });
+    expect((await getWalletPair(f.evm))?.isCreator).toBe(false);
+
+    await setCreatorVerified(f.evm, true);
+    expect((await getWalletPair(f.evm))?.isCreator).toBe(true);
+    expect((await getWalletPairByAddressOrNickname('VerifiedArtist'))?.isCreator).toBe(true);
+    expect((await getWalletPairsByAddresses([f.evm]))[0]?.isCreator).toBe(true);
+
+    await setCreatorVerified(f.evm, false);
+    expect((await getWalletPair(f.evm))?.isCreator).toBe(false);
+
+    // Also works when no wallet_pairs row exists yet
+    const brandNew = `0x${'f'.repeat(40)}`;
+    await setCreatorVerified(brandNew, true);
+    expect((await getWalletPair(brandNew))?.isCreator).toBe(true);
   });
 });

@@ -18,6 +18,7 @@ export const walletPairs = pgTable('wallet_pairs', {
   guides_seen: jsonb('guides_seen').$type<string[]>().default([]).notNull(),
   is_admin: boolean('is_admin').default(false).notNull(),
   is_writer: boolean('is_writer').default(false).notNull(),
+  is_creator: boolean('is_creator').default(false).notNull(),
 });
 
 export const blogPosts = pgTable('blog_posts', {

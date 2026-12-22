@@ -13,7 +13,7 @@ describe('migration CLI entrypoint with intercepted exit and isolated SQL transp
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
     await import('../../databases/migrate.js');
     await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(0));
-    expect(mocks.userSql).toHaveBeenCalledTimes(13); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(8);
+    expect(mocks.userSql).toHaveBeenCalledTimes(16); expect(mocks.songSql.mock.calls.length).toBeGreaterThan(8);
     expect(String(mocks.userSql.mock.calls[0][0].join(''))).toContain('pg_advisory_lock');
     expect(String(mocks.userSql.mock.calls.at(-1)![0].join(''))).toContain('pg_advisory_unlock');
     expect(String(mocks.songSql.mock.calls[0][0].join(''))).toContain('pg_advisory_lock');

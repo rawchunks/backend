@@ -45,6 +45,7 @@ export interface Identity {
   avatar?: string | null;
   isAdmin?: boolean;
   isWriter?: boolean;
+  isCreator?: boolean;
 }
 
 function signingKey(): Buffer {
@@ -157,6 +158,7 @@ export function buildIdentityCookieValue(pair: Identity): string {
     avatar: pair.avatar ?? null,
     isAdmin: Boolean(pair.isAdmin),
     isWriter: Boolean(pair.isWriter),
+    isCreator: Boolean(pair.isCreator),
   }));
 }
 
