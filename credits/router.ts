@@ -95,12 +95,15 @@ export const creditsRouter: FastifyPluginAsync = async (app) => {
     return { promo, ...publicMeta(store) };
   });
 
-  app.get('/credits/balance', async (req) => {
+  const balanceHandler = async (req: any) => {
     const store = creditStore();
     const identity = await resolveCreditOwner(req);
-    const bal = await store.balance(identity.owner);
+    const bal = await store.balance(identity.owner, identity.promoIdentityHash);
     return { userAddress: identity.userAddress, ...bal, ...publicMeta(store) };
-  });
+  };
+
+  app.get('/credits', balanceHandler);
+  app.get('/credits/balance', balanceHandler);
 
   app.post('/credits/promo/claim', async (req) => {
     const store = creditStore();

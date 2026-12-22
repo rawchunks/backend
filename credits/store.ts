@@ -535,6 +535,137 @@ export class CreditStore {
     });
   }
 
+  async getAccountBalance(
+    env: Environment,
+    owner: string,
+    source: Source,
+  ): Promise<{ available: bigint; spent: bigint; suspended: bigint }> {
+    assertSource(source);
+    const normalized = normalizeOwner(owner);
+    const conn = await this.pool.connect();
+    try {
+      const row = (
+        await conn.query(
+          'SELECT available, spent, suspended FROM credit_accounts WHERE environment=$1 AND owner=$2 AND source=$3',
+          [env, normalized, source],
+        )
+      ).rows[0];
+      if (!row) return { available: 0n, spent: 0n, suspended: 0n };
+      return {
+        available: BigInt(row.available ?? '0'),
+        spent: BigInt(row.spent ?? '0'),
+        suspended: BigInt(row.suspended ?? '0'),
+      };
+    } finally {
+      conn.release();
+    }
+  }
+
+  async mintLot(input: MintInput): Promise<{ minted: boolean; available: bigint }> {
+    const source = assertSource(input.source);
+    identifier(input.id);
+    identifier(input.captureId);
+    positive(input.amount);
+    const owner = normalizeOwner(input.owner);
+    const env = input.env;
+
+    const result = await this.tx(async (c) => {
+      const acct = await this.account(c, owner, source, env);
+      const inserted = (
+        await c.query(
+          `INSERT INTO credit_lots (
+             environment, id, owner, capture_id, source, amount, available, stripe_session_id, stripe_charge_id
+           ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [
+            env,
+            input.id,
+            owner,
+            input.captureId,
+            source,
+            String(input.amount),
+            input.stripeSessionId ?? null,
+            input.stripeChargeId ?? null,
+          ],
+        )
+      ).rows[0];
+
+      if (!inserted) {
+        const existing = (
+          await c.query(
+            'SELECT * FROM credit_lots WHERE environment=$1 AND (id=$2 OR capture_id=$3) LIMIT 1 FOR UPDATE',
+            [env, input.id, input.captureId],
+          )
+        ).rows[0];
+        if (
+          !existing ||
+          existing.owner !== owner ||
+          existing.source !== source ||
+          String(existing.amount) !== String(input.amount)
+        ) {
+          throw fail('Operation replay mismatch', 409);
+        }
+        if (
+          (input.stripeChargeId && !existing.stripe_charge_id) ||
+          (input.stripeSessionId && !existing.stripe_session_id)
+        ) {
+          await c.query(
+            `UPDATE credit_lots
+             SET stripe_session_id = COALESCE(stripe_session_id, $3),
+                 stripe_charge_id = COALESCE(stripe_charge_id, $4)
+             WHERE environment=$1 AND id=$2`,
+            [env, existing.id, input.stripeSessionId ?? null, input.stripeChargeId ?? null],
+          );
+        }
+        return { minted: false, available: BigInt(acct.available) };
+      }
+
+      await this.posting(c, owner, `mint:${input.captureId}`, input.amount, `mint:${source}`, env);
+      const updated = (
+        await c.query(
+          'UPDATE credit_accounts SET available = available + $4 WHERE environment=$1 AND owner=$2 AND source=$3 RETURNING available',
+          [env, owner, source, String(input.amount)],
+        )
+      ).rows[0];
+      return { minted: true, available: BigInt(updated.available) };
+    });
+
+    await this.invalidateOwner(owner, source === 'promo', env);
+    return result;
+  }
+
+  async getDailyCardCapUsage(
+    env: Environment,
+    owner: string,
+  ): Promise<{ cardAvailable: bigint; recent24hCardMinted: bigint }> {
+    const normalized = normalizeOwner(owner);
+    const conn = await this.pool.connect();
+    try {
+      const [acctRes, recentRes] = await Promise.all([
+        conn.query(
+          "SELECT coalesce(available, 0)::text AS available FROM credit_accounts WHERE environment=$1 AND owner=$2 AND source='card'",
+          [env, normalized],
+        ),
+        conn.query(
+          `SELECT coalesce(sum(amount), 0)::text AS minted
+           FROM credit_lots
+           WHERE environment = $1
+             AND owner = $2
+             AND source = 'card'
+             AND created_at >= now() - interval '24 hours'`,
+          [env, normalized],
+        ),
+      ]);
+      return {
+        cardAvailable: BigInt(acctRes.rows[0]?.available ?? '0'),
+        recent24hCardMinted: BigInt(recentRes.rows[0]?.minted ?? '0'),
+      };
+    } finally {
+      conn.release();
+    }
+  }
+
   async claimPromo(rawOwner: string, identityHash: string | null | undefined, key: string): Promise<Balance> {
     identifier(key);
     if (!identityHash) throw fail('A verified email or social account is required to claim Campaign Credits', 403);

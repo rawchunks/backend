@@ -81,4 +81,35 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     await expect(store.claimPromo(creator, 'identity-hash-1', 'claim-3')).rejects.toMatchObject({ statusCode: 409 });
   });
 
+  it('credits each payment once and tracks the daily card limit', async () => {
+    const cardMint = await store.mintLot({
+      env: 'sandbox',
+      id: 'cs_1',
+      owner,
+      captureId: 'cs_1',
+      amount: 25_000_000n,
+      source: 'card',
+      stripeSessionId: 'cs_test_1',
+      stripeChargeId: 'ch_test_1',
+    });
+    expect(cardMint).toEqual({ minted: true, available: 25_000_000n });
+
+    // Idempotent replay does not double-mint
+    const replay = await store.mintLot({
+      env: 'sandbox',
+      id: 'cs_1',
+      owner,
+      captureId: 'cs_1',
+      amount: 25_000_000n,
+      source: 'card',
+      stripeSessionId: 'cs_test_1',
+      stripeChargeId: 'ch_test_1',
+    });
+    expect(replay).toEqual({ minted: false, available: 25_000_000n });
+
+    const cap = await store.getDailyCardCapUsage('sandbox', owner);
+    expect(cap).toEqual({ cardAvailable: 25_000_000n, recent24hCardMinted: 25_000_000n });
+
+  });
+
 });

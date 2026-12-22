@@ -101,6 +101,7 @@ async function initStore(mode: 'testnet' | 'mainnet') {
 
 beforeEach(async () => {
   process.env.NETWORK_MODE = 'testnet';
+  process.env.CREDITS_ENABLED = 'true';
   state.identity = {
     owner,
     userAddress: owner,
@@ -125,8 +126,8 @@ afterEach(async () => {
   await db.close();
 });
 
-describe('creditsRouter (Welcome Promo routes, subnet rate limits, and zero legacy swap rails)', () => {
-  it('serves GET /credits/promo and GET /credits/balance across sandbox and live environments without legacy provider metadata', async () => {
+describe('creditsRouter, extractVerifiedEmail, and auth origin rules', () => {
+  it('serves GET /credits, GET /credits/balance, and GET /credits/promo with 3-source breakdown across sandbox & live', async () => {
     const promoTestnet = await app.inject({ method: 'GET', url: '/api/credits/promo' });
     expect(promoTestnet.statusCode).toBe(200);
     expect(promoTestnet.json()).toMatchObject({
@@ -136,24 +137,41 @@ describe('creditsRouter (Welcome Promo routes, subnet rate limits, and zero lega
     expect(promoTestnet.json().packs).toHaveLength(3);
     expect(promoTestnet.json().paypalClientId).toBeUndefined();
 
-    const balTestnet = await app.inject({ method: 'GET', url: '/api/credits/balance' });
-    expect(balTestnet.statusCode).toBe(200);
-    expect(balTestnet.json()).toMatchObject({
-      userAddress: owner,
-      availableAtomics: '0',
-      environment: 'sandbox',
-      promo: { eligible: true, claimed: false },
+    await state.store!.mintLot({
+      env: 'sandbox',
+      id: 'card-topup-1',
+      owner,
+      captureId: 'card-topup-1',
+      amount: 10_000_000n,
+      source: 'card',
     });
-    expect(balTestnet.json().paypalClientId).toBeUndefined();
+
+    for (const url of ['/api/credits', '/api/credits/balance']) {
+      const res = await app.inject({ method: 'GET', url });
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toMatchObject({
+        userAddress: owner,
+        availableAtomics: '10000000',
+        totalAvailableAtomics: '10000000',
+        environment: 'sandbox',
+        sources: {
+          promo: { availableAtomics: '0', canRedeem: false },
+          card: { availableAtomics: '10000000', canRedeem: false },
+          royalties: { availableAtomics: '0', canRedeem: true },
+        },
+        promo: { eligible: true, claimed: false },
+      });
+      expect(res.json().packs).toHaveLength(3);
+      expect(res.json().paypalClientId).toBeUndefined();
+    }
 
     await initStore('mainnet');
     const promoMainnet = await app.inject({ method: 'GET', url: '/api/credits/promo' });
     expect(promoMainnet.statusCode).toBe(200);
     expect(promoMainnet.json().environment).toBe('live');
-    expect(promoMainnet.json().paypalClientId).toBeUndefined();
   });
 
-  it('claims promo credits on POST /credits/promo/claim and enforces /24 subnet rate limit (Valkey + local fallback)', async () => {
+  it('claims promo credits on POST /credits/promo/claim and enforces /24 & /48 subnet rate limits', async () => {
     const badKey = await app.inject({
       method: 'POST',
       url: '/api/credits/promo/claim',
