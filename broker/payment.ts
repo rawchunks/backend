@@ -724,6 +724,7 @@ export function requireSessionPayment(
     const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
     if (
       isTestMode &&
+      !options?.metered &&
       !request.headers['x-test-require-session'] &&
       !token &&
       !rawHeaderNetwork &&

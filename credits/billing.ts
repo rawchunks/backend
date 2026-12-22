@@ -125,6 +125,111 @@ export async function admitCredits(
       : `crd:${randomUUID()}`;
   const resourcePath = req.url.split('?')[0];
 
+  if (options?.metered) {
+    const { getSongById } = await import('../databases/songs.js');
+    const song = await getSongById((req.params as any).id);
+    if (!song) throw Object.assign(new Error('Song not found'), { statusCode: 404 });
+    (req as any).song = song;
+
+    const normalizedSongCreator = normalizeAddr(song.creator);
+    let isCreator = identity.addresses.includes(normalizedSongCreator);
+    if (!isCreator) {
+      try {
+        const { checkUserOrPair } = await import('../databases/guard.js');
+        await checkUserOrPair(identity.owner, song.creator);
+        isCreator = true;
+      } catch {
+        isCreator = false;
+      }
+    }
+    if (isCreator) {
+      reply.header('x-creator-exempt', 'true');
+      return;
+    }
+
+    const { isPublicInMode } = await import('../databases/market.js');
+    if (!isPublicInMode(song)) {
+      const { readSong } = await import('../databases/guard.js');
+      await readSong(req, song.id, { allowRole: 'viewer', prefetchedSong: song });
+      reply.header('x-creator-exempt', 'true');
+      return;
+    }
+
+    if (typeof song.stream_price !== 'number' || !Number.isFinite(song.stream_price) || song.stream_price < 0) {
+      throw Object.assign(new Error('Streaming price or duration unavailable'), { statusCode: 503 });
+    }
+    const rate = Math.round(song.stream_price * 1_000_000);
+    const durationSec = song.duration && song.duration > 0 ? song.duration : 180;
+    const durationMs = Math.ceil(durationSec * 1000);
+    if (!Number.isSafeInteger(rate) || rate < 0 || !Number.isSafeInteger(durationMs) || durationMs <= 0) {
+      throw Object.assign(new Error('Streaming price or duration unavailable'), { statusCode: 503 });
+    }
+    if (rate === 0) {
+      reply.header('x-creator-exempt', 'true');
+      return;
+    }
+
+    const maximum = (BigInt(rate) * BigInt(durationMs) + 59_999n) / 60_000n;
+    const { getWalletPair } = await import('../databases/users.js');
+    const creatorPair = await getWalletPair(song.creator).catch(() => null);
+    const creatorOwner = creatorPair?.evmAddress
+      ? creatorPair.evmAddress.toLowerCase()
+      : normalizedSongCreator;
+
+    const hold = await store.reserveAuto(identity.owner, holdId, maximum, resourcePath, creatorOwner);
+
+    const streamCtx = {
+      kind: 'stream',
+      songId: song.id,
+      creator: creatorOwner,
+      songCreator: song.creator,
+      rate: String(rate),
+      durationMs,
+      acceptedMs: Number(hold.context?.acceptedMs ?? 0),
+      billedWei: String(hold.charged ?? '0'),
+      creatorRoyaltiesPaidWei: String(hold.context?.creatorRoyaltiesPaidWei ?? '0'),
+      network: 'credits',
+      userAddress: identity.userAddress,
+      startedAt: Number(hold.context?.startedAt ?? Date.now()),
+    };
+
+    if (!hold.context) {
+      await store.tx((c) =>
+        c.query('UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2 AND NOT closed', [
+          store.environment,
+          hold.id,
+          JSON.stringify(streamCtx),
+        ]),
+      );
+    }
+
+    const billing: Billing = {
+      owner: identity.owner,
+      hold: hold.id,
+      amountWei: String(maximum),
+      network: 'credits',
+      userAddress: identity.userAddress,
+      action: 'stream-playback',
+    };
+    (req as any).creditBilling = billing;
+    (req as any).creditDeferred = true;
+    (req as any).creditFinalized = true;
+    (req as any).paymentIntentId = hold.id;
+    reply.header('x-credit-hold-id', hold.id);
+    reply.header('x-credit-charged-atomics', String(hold.charged ?? '0'));
+    applyExposedHeaders(reply, {
+      'PAYMENT-RESPONSE': buildPaymentResponseHeader({
+        paymentIntentId: hold.id,
+        action: 'stream-playback',
+        status: 'prepared',
+        network: 'credits',
+        payer: identity.userAddress,
+        amountWei: String(maximum),
+      }),
+    });
+    return;
+  }
+
   const config = typeof resolver === 'function' ? await resolver(req) : resolver;
   if (!config) return;
 

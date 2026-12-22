@@ -596,11 +596,51 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         request.ip;
 
       const intentId = String((request.body as any)?.paymentIntentId || '');
-      if (request.headers['x-credit-source'] || intentId.startsWith('crd:')) {
-        return reply.status(402).send({ error: 'Streaming requires an active wallet session' });
-      }
       const song = await getSongById(id);
       if (!song) return reply.status(404).send({ error: 'Song not found' });
+
+      if (intentId.startsWith('crd:')) {
+        if (process.env.CREDITS_ENABLED !== 'true') {
+          return reply.status(503).send({ error: 'Credits unavailable' });
+        }
+        const { authenticate, resolveCreditOwner } = await import('../../credits/auth.js');
+        const { creditStore } = await import('../../credits/store.js');
+        const hasWalletToken =
+          typeof request.headers['x-wallet-auth-token'] === 'string' &&
+          request.headers['x-wallet-auth-token'].trim().length > 0;
+        const identity = hasWalletToken ? await authenticate(request) : await resolveCreditOwner(request);
+        const result = await creditStore().settleCreditStreamCheckpoint({
+          holdId: intentId,
+          owner: identity.owner,
+          songId: id,
+          listenedSeconds,
+          terminal: (request.body as any)?.terminal === true,
+        });
+
+        if (listenedSeconds >= 10 && !isPrivateWorkspacePlayback) {
+          await incrementSongPlay(
+            id,
+            viewerAddresses.length > 0 ? viewerAddresses : identity.addresses,
+          ).catch(() => {});
+        }
+
+        if (BigInt(result.billedWei) > 0n) {
+          void recordSongEarning({
+            id: `crd:${intentId}`,
+            songId: id,
+            creator: song.creator,
+            network: 'credits',
+            kind: 'stream',
+            grossAtomics: BigInt(result.billedWei),
+            creatorAtomics: BigInt(result.creatorRoyaltiesWei),
+            streamedMs: Math.round(result.acceptedListenedSeconds * 1000),
+            txHash: null,
+            payer: identity.userAddress,
+          }).catch(() => {});
+        }
+
+        return reply.status(200).send({ success: true, result });
+      }
 
       const body = request.body as { paymentIntentId?: string; listenedSeconds?: number } | undefined;
       const paymentIntentId = body?.paymentIntentId;

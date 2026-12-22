@@ -148,49 +148,93 @@ it.each([['eip155:84532', svmCreator], [solana, evmCreator]])('exempts the authe
   } finally { await app.close(); }
 });
 
-it('rejects x-credit-source card and promo on streaming admission and crd: checkpoint intents', async () => {
+it('admits credit streaming across promo/card/royalties/auto and settles crd: checkpoints with 80:20 creator royalties', async () => {
+  const { PGlite } = await import('@electric-sql/pglite');
+  const { CreditStore } = await import('../../credits/store.js');
   const { default: Fastify } = await import('fastify');
   const { databaseRouter } = await import('../../databases/router.js');
+
   process.env.CREDITS_ENABLED = 'true';
+  const db = new PGlite();
+  await db.waitReady;
+  let previous = Promise.resolve();
+  const cStore = new CreditStore(
+    {
+      connect: async () => {
+        const wait = previous;
+        let release!: () => void;
+        previous = new Promise<void>((done) => {
+          release = done;
+        });
+        await wait;
+        return { query: (sql, values) => db.query(sql, values), release };
+      },
+    },
+    'sandbox',
+  );
+  await cStore.migrate();
+  await cStore.claimPromo(evmListener, 'playback-promo-hash', 'playback-promo-claim');
+  wallets.creditStore.mockReturnValue(cStore);
   wallets.authenticate.mockResolvedValue({ owner: evmListener, userAddress: evmListener, addresses: [evmListener] });
+
   const app = Fastify();
   await app.register(databaseRouter, { prefix: '/api' });
   try {
-    const cardRes = await app.inject({
+    // Rejects invalid credit source
+    const badRes = await app.inject({
       url: '/api/songs/song/stream',
       headers: {
         accept: 'application/json',
-        'x-network-id': 'eip155:84532',
         'x-wallet-auth-token': 'wallet-token',
-        'x-credit-source': 'card',
+        'x-credit-source': 'invalid-source',
       },
     });
-    expect(cardRes.statusCode).toBe(400);
+    expect(badRes.statusCode).toBe(400);
 
-    const promoRes = await app.inject({
+    // Admits streaming with x-credit-source: credits (burns promo -> card -> royalties) without requiring x-network-id
+    const admitted = await app.inject({
       url: '/api/songs/song/stream',
       headers: {
         accept: 'application/json',
-        'x-network-id': 'eip155:84532',
         'x-wallet-auth-token': 'wallet-token',
-        'x-credit-source': 'promo',
+        'x-credit-source': 'credits',
+        'x-idempotency-key': 'crd-stream-key',
       },
     });
-    expect(promoRes.statusCode).toBe(402);
+    expect(admitted.statusCode).toBe(200);
+    const paymentIntentId = admitted.json().paymentIntentId as string;
+    expect(paymentIntentId).toMatch(/^crd:/);
 
-    const checkpointRes = await app.inject({
+    // Incremental checkpoint + terminal checkpoint settle 80:20 creator royalties cleanly
+    const cp1 = await app.inject({
       method: 'POST',
       url: '/api/songs/song/stream/checkpoint',
-      headers: {
-        'x-network-id': 'eip155:84532',
-        'x-wallet-auth-token': 'wallet-token',
-      },
-      payload: { paymentIntentId: 'crd:0x1111111111111111:legacy', listenedSeconds: 15, terminal: true },
+      headers: { 'x-wallet-auth-token': 'wallet-token' },
+      payload: { paymentIntentId, listenedSeconds: 20, terminal: false },
     });
-    expect(checkpointRes.statusCode).toBe(402);
+    expect(cp1.statusCode).toBe(200);
+    expect(cp1.json()).toMatchObject({
+      success: true,
+      result: { status: 'confirmed', acceptedListenedSeconds: 20, billedWei: '10000', deltaWei: '10000', creatorRoyaltiesWei: '8000', closed: false },
+    });
+
+    const cpFinal = await app.inject({
+      method: 'POST',
+      url: '/api/songs/song/stream/checkpoint',
+      headers: { 'x-wallet-auth-token': 'wallet-token' },
+      payload: { paymentIntentId, listenedSeconds: 60, terminal: true },
+    });
+    expect(cpFinal.statusCode).toBe(200);
+    expect(cpFinal.json()).toMatchObject({
+      success: true,
+      result: { status: 'confirmed', acceptedListenedSeconds: 60, billedWei: '30000', deltaWei: '20000', creatorRoyaltiesWei: '24000', closed: true },
+    });
+    expect((await cStore.getAccountBalance('sandbox', evmCreator, 'royalties')).available).toBe(24_000n);
+    expect((await cStore.getAccountBalance('sandbox', evmListener, 'promo')).available).toBe(970_000n);
     expect(requests).toHaveLength(0);
   } finally {
     await app.close();
+    await db.close();
   }
 });
 
