@@ -666,6 +666,108 @@ export class CreditStore {
     }
   }
 
+  async debitRoyaltiesForPayout(
+    env: Environment,
+    owner: string,
+    amount: bigint,
+    payoutId: string,
+  ): Promise<{ available: bigint }> {
+    positive(amount);
+    identifier(payoutId);
+    const normalized = normalizeOwner(owner);
+
+    const result = await this.tx(async (c) => {
+      const acct = await this.account(c, normalized, 'royalties', env);
+      if (!(await this.posting(c, normalized, `payout:${payoutId}`, amount, 'royalty-payout', env))) {
+        return { available: BigInt(acct.available) };
+      }
+      if (BigInt(acct.available) < amount) {
+        throw fail('Insufficient available royalty credits', 402);
+      }
+
+      const lots = (
+        await c.query(
+          `SELECT * FROM credit_lots
+           WHERE environment = $1
+             AND owner = $2
+             AND source = 'royalties'
+             AND available > 0
+             AND NOT disputed
+           ORDER BY created_at, id
+           FOR UPDATE`,
+          [env, normalized],
+        )
+      ).rows;
+
+      let remaining = amount;
+      for (const lot of lots) {
+        const take = BigInt(lot.available) < remaining ? BigInt(lot.available) : remaining;
+        if (!take) break;
+        await c.query(
+          'UPDATE credit_lots SET available = available - $3, spent = spent + $3 WHERE environment=$1 AND id=$2',
+          [env, lot.id, String(take)],
+        );
+        remaining -= take;
+      }
+      if (remaining > 0n) {
+        throw fail('Insufficient available royalty credits', 402);
+      }
+
+      const updated = (
+        await c.query(
+          `UPDATE credit_accounts
+           SET available = available - $4, spent = spent + $4
+           WHERE environment=$1 AND owner=$2 AND source=$3
+           RETURNING available`,
+          [env, normalized, 'royalties', String(amount)],
+        )
+      ).rows[0];
+      return { available: BigInt(updated.available) };
+    });
+
+    await this.invalidateOwner(normalized, false, env);
+    return result;
+  }
+
+  async refundRoyaltiesPayout(
+    env: Environment,
+    owner: string,
+    amount: bigint,
+    payoutId: string,
+  ): Promise<{ available: bigint }> {
+    positive(amount);
+    identifier(payoutId);
+    const normalized = normalizeOwner(owner);
+    const refundId = `payout-refund:${payoutId}`;
+
+    const result = await this.tx(async (c) => {
+      const acct = await this.account(c, normalized, 'royalties', env);
+      if (!(await this.posting(c, normalized, refundId, amount, 'royalty-payout-refund', env))) {
+        return { available: BigInt(acct.available) };
+      }
+
+      await c.query(
+        `INSERT INTO credit_lots (environment, id, owner, capture_id, source, amount, available)
+         VALUES ($1, $2, $3, $4, 'royalties', $5, $5)
+         ON CONFLICT DO NOTHING`,
+        [env, refundId, normalized, refundId, String(amount)],
+      );
+      const updated = (
+        await c.query(
+          `UPDATE credit_accounts
+           SET available = available + $4
+           WHERE environment=$1 AND owner=$2 AND source=$3
+           RETURNING available`,
+          [env, normalized, 'royalties', String(amount)],
+        )
+      ).rows[0];
+      return { available: BigInt(updated.available) };
+    });
+
+    await this.invalidateOwner(normalized, false, env);
+    return result;
+  }
+
   async freezeDisputedCharge(
     env: Environment,
     stripeChargeId: string,

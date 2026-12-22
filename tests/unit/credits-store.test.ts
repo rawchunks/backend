@@ -81,7 +81,7 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     await expect(store.claimPromo(creator, 'identity-hash-1', 'claim-3')).rejects.toMatchObject({ statusCode: 409 });
   });
 
-  it('credits each payment once and tracks the daily card limit', async () => {
+  it('mints card & royalties lots idempotently, tracks 24h card cap, and enforces strict royalties-only payout debits & refunds', async () => {
     const cardMint = await store.mintLot({
       env: 'sandbox',
       id: 'cs_1',
@@ -110,6 +110,36 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     const cap = await store.getDailyCardCapUsage('sandbox', owner);
     expect(cap).toEqual({ cardAvailable: 25_000_000n, recent24hCardMinted: 25_000_000n });
 
+    // Even with $25 card + $1 promo, royalties payout debit MUST fail with 402
+    await store.claimPromo(owner, 'id-cap', 'claim-cap');
+    await expect(store.debitRoyaltiesForPayout('sandbox', owner, 10_000_000n, 'po-1')).rejects.toMatchObject({
+      statusCode: 402,
+    });
+
+    // Mint $15 royalties, debit $10 idempotently, then refund $10 idempotently
+    await store.mintLot({
+      env: 'sandbox',
+      id: 'roy-1',
+      owner,
+      captureId: 'roy-1',
+      amount: 15_000_000n,
+      source: 'royalties',
+    });
+    const debited = await store.debitRoyaltiesForPayout('sandbox', owner, 10_000_000n, 'po-2');
+    expect(debited).toEqual({ available: 5_000_000n });
+    expect(await store.debitRoyaltiesForPayout('sandbox', owner, 10_000_000n, 'po-2')).toEqual({
+      available: 5_000_000n,
+    });
+
+    // Card and promo accounts remain completely untouched
+    expect((await store.getAccountBalance('sandbox', owner, 'card')).available).toBe(25_000_000n);
+    expect((await store.getAccountBalance('sandbox', owner, 'promo')).available).toBe(1_000_000n);
+
+    const refunded = await store.refundRoyaltiesPayout('sandbox', owner, 10_000_000n, 'po-2');
+    expect(refunded).toEqual({ available: 15_000_000n });
+    expect(await store.refundRoyaltiesPayout('sandbox', owner, 10_000_000n, 'po-2')).toEqual({
+      available: 15_000_000n,
+    });
   });
 
   it('freezes disputed card charges idempotently and supports suspended -> reversed transitions', async () => {
