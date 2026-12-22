@@ -19,6 +19,7 @@
     "blog/**/*",
     "broker/**/*",
     "checks/**/*",
+    "checkout/**/*",
     "credits/**/*",
     "databases/**/*",
     "editing/**/*",
