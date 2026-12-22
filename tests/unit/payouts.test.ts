@@ -5,12 +5,15 @@ const CREATOR_EVM = '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e';
 const CREATOR_SVM = '37JroxVmoush852hx51BVpsLYPwy9taxCmKLuQHgTXco';
 import { Failure } from '../../checkout/stripe.js';
 import {
+  createFinancialConnectionsSession,
   DEBIT_CARD_PAYOUT_COUNTRIES,
   deriveV1AccountStatus,
   FINANCIAL_CONNECTIONS_COUNTRIES,
   MIN_PAYOUT_ATOMICS,
   onboardConnectAccount,
+  replaceExternalAccount,
   SUPPORTED_PAYOUT_COUNTRIES,
+  uploadVerificationDocument,
 } from '../../payouts/stripe.js';
 describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC, external accounts, docs, Two-Layer EUR/USD FX Transfer', () => {
   it('defines all 35 supported countries, 31 debit card countries, US/CA Financial Connections, and $10.00 min payout', () => {
@@ -232,6 +235,103 @@ describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC,
     expect(accountsUpdate.mock.calls[0][0]).toBe('acct_it_1');
     expect(accountsUpdate.mock.calls[0][1].country).toBeUndefined();
     expect(accountsUpdate.mock.calls[0][1].controller).toBeUndefined();
+  });
+
+  it('supports Financial Connections sessions, external account swaps, and verification document uploads', async () => {
+    const fcCreate = vi.fn(async () => ({
+      id: 'fcsess_test_1',
+      client_secret: 'fcsess_client_secret_1',
+    }));
+    const extCreate = vi.fn(async () => ({ id: 'ba_new_1' }));
+    const filesCreate = vi
+      .fn()
+      .mockResolvedValueOnce({ id: 'file_front_1' })
+      .mockResolvedValueOnce({ id: 'file_back_1' });
+    const accountsUpdate = vi.fn(async () => ({ id: 'acct_1' }));
+    const accountsRetrieve = vi.fn(async () => ({
+      id: 'acct_1',
+      country: 'US',
+      payouts_enabled: true,
+      details_submitted: true,
+      capabilities: { transfers: 'active' },
+      requirements: { disabled_reason: null, past_due: [], currently_due: [] },
+      external_accounts: {
+        data: [
+          {
+            object: 'card',
+            brand: 'Visa',
+            funding: 'debit',
+            last4: '4242',
+            currency: 'usd',
+            default_for_currency: true,
+          },
+        ],
+      },
+    }));
+
+    const stripeMock = {
+      financialConnections: { sessions: { create: fcCreate } },
+      accounts: {
+        createExternalAccount: extCreate,
+        update: accountsUpdate,
+        retrieve: accountsRetrieve,
+      },
+      files: { create: filesCreate },
+    } as unknown as Stripe;
+
+    const fc = await createFinancialConnectionsSession({
+      mode: 'sandbox',
+      stripeCustomerId: 'cus_1',
+      country: 'US',
+      stripe: stripeMock,
+    });
+    expect(fc).toEqual({ sessionId: 'fcsess_test_1', clientSecret: 'fcsess_client_secret_1' });
+    expect(fcCreate).toHaveBeenCalledWith(
+      {
+        account_holder: { type: 'customer', customer: 'cus_1' },
+        permissions: ['payment_method'],
+        filters: { country: 'US' },
+      },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
+
+    const swapped = await replaceExternalAccount({
+      mode: 'sandbox',
+      stripeAccountId: 'acct_1',
+      externalAccountToken: 'tok_debit_4242',
+      stripe: stripeMock,
+    });
+    expect(extCreate).toHaveBeenCalledWith(
+      'acct_1',
+      { external_account: 'tok_debit_4242', default_for_currency: true },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
+    expect(swapped.payoutMethod).toMatchObject({
+      type: 'card',
+      label: 'Visa Debit •••• 4242',
+      last4: '4242',
+    });
+
+    const docSnap = await uploadVerificationDocument({
+      mode: 'sandbox',
+      stripeAccountId: 'acct_1',
+      front: { data: Buffer.from('front-bytes'), name: 'identity-front.jpg', type: 'image/jpeg' },
+      back: { data: Buffer.from('back-bytes'), name: 'identity-back.jpg', type: 'image/jpeg' },
+      stripe: stripeMock,
+    });
+    expect(filesCreate).toHaveBeenCalledTimes(2);
+    expect(accountsUpdate).toHaveBeenCalledWith(
+      'acct_1',
+      {
+        individual: {
+          verification: {
+            document: { front: 'file_front_1', back: 'file_back_1' },
+          },
+        },
+      },
+      expect.objectContaining({ idempotencyKey: expect.any(String) }),
+    );
+    expect(docSnap.status).toBe('active');
   });
 
 });

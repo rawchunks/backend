@@ -427,3 +427,149 @@ export async function getConnectAccountSnapshot(input: {
   }
 }
 
+export async function createCustomerForPayout(input: {
+  mode: Mode;
+  owner: string;
+  email?: string | null;
+  stripe?: Stripe;
+}): Promise<string> {
+  const stripe = input.stripe ?? getStripeClient(input.mode);
+  try {
+    const created = await stripe.customers.create(
+      {
+        ...(input.email ? { email: input.email } : {}),
+        metadata: {
+          environment: input.mode,
+          owner: input.owner,
+        },
+      },
+      { idempotencyKey: randomUUID() },
+    );
+    return created.id;
+  } catch (err) {
+    throw mapStripeError(err, 'Unable to initialize customer profile for bank connection.');
+  }
+}
+
+export async function createFinancialConnectionsSession(input: {
+  mode: Mode;
+  stripeCustomerId: string;
+  country?: string | null;
+  stripe?: Stripe;
+}): Promise<{ clientSecret: string; sessionId: string }> {
+  const stripe = input.stripe ?? getStripeClient(input.mode);
+  const upperCountry = input.country ? input.country.trim().toUpperCase() : null;
+  const fcCountry =
+    upperCountry && FINANCIAL_CONNECTIONS_COUNTRY_SET.has(upperCountry) ? upperCountry : null;
+  try {
+    const session = await stripe.financialConnections.sessions.create(
+      {
+        account_holder: {
+          type: 'customer',
+          customer: input.stripeCustomerId,
+        },
+        permissions: ['payment_method'],
+        ...(fcCountry ? { filters: { country: fcCountry } } : {}),
+      },
+      { idempotencyKey: randomUUID() },
+    );
+    if (!session.client_secret) {
+      throw new Failure('Unable to initialize instant bank connection.', 502, 'bank_session_failed', true);
+    }
+    return {
+      clientSecret: session.client_secret,
+      sessionId: session.id,
+    };
+  } catch (err) {
+    throw mapStripeError(err, 'Unable to initialize instant bank connection.');
+  }
+}
+
+export async function replaceExternalAccount(input: {
+  mode: Mode;
+  stripeAccountId: string;
+  externalAccountToken: string;
+  stripe?: Stripe;
+}): Promise<Snapshot> {
+  const stripe = input.stripe ?? getStripeClient(input.mode);
+  try {
+    await stripe.accounts.createExternalAccount(
+      input.stripeAccountId,
+      {
+        external_account: input.externalAccountToken,
+        default_for_currency: true,
+      },
+      { idempotencyKey: randomUUID() },
+    );
+    return await getConnectAccountSnapshot({
+      mode: input.mode,
+      stripeAccountId: input.stripeAccountId,
+      stripe,
+    });
+  } catch (err) {
+    throw mapStripeError(err, 'Unable to update payout method.');
+  }
+}
+
+export async function uploadVerificationDocument(input: {
+  mode: Mode;
+  stripeAccountId: string;
+  front: DocumentFile;
+  back?: DocumentFile | null;
+  stripe?: Stripe;
+}): Promise<Snapshot> {
+  const stripe = input.stripe ?? getStripeClient(input.mode);
+  try {
+    const frontFile = await stripe.files.create(
+      {
+        purpose: 'identity_document',
+        file: {
+          data: input.front.data,
+          name: input.front.name,
+          type: input.front.type,
+        },
+      },
+      { idempotencyKey: randomUUID() },
+    );
+
+    let backFileId: string | undefined;
+    if (input.back) {
+      const backFile = await stripe.files.create(
+        {
+          purpose: 'identity_document',
+          file: {
+            data: input.back.data,
+            name: input.back.name,
+            type: input.back.type,
+          },
+        },
+        { idempotencyKey: randomUUID() },
+      );
+      backFileId = backFile.id;
+    }
+
+    await stripe.accounts.update(
+      input.stripeAccountId,
+      {
+        individual: {
+          verification: {
+            document: {
+              front: frontFile.id,
+              ...(backFileId ? { back: backFileId } : {}),
+            },
+          },
+        },
+      },
+      { idempotencyKey: randomUUID() },
+    );
+
+    return await getConnectAccountSnapshot({
+      mode: input.mode,
+      stripeAccountId: input.stripeAccountId,
+      stripe,
+    });
+  } catch (err) {
+    throw mapStripeError(err, 'Unable to upload verification document.');
+  }
+}
+
