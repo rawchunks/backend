@@ -37,6 +37,7 @@ import { extractSessionToken, verifyComposeToken } from '../../broker/compose.js
 import { requireSessionPayment } from '../../broker/payment.js';
 import { settleStreamCheckpoint } from '../../broker/playback.js';
 import { readSignedSessionToken } from '../../auth/token.js';
+import { licensesStore } from '../../licenses/store.js';
 import { parseR2Url } from '../../storage/bucket.js';
 import { filterInFlightUrls, playableUrl, waitForInFlightAudio } from '../../storage/r2.js';
 import {
@@ -176,6 +177,30 @@ function presentInFlightUrl<T extends string | null | undefined>(url: T, inFligh
   return playableUrl(url, prefix, inFlight) as T;
 }
 
+async function applyOffChainLicenseSupply<T extends { id?: string; licenses?: number | null }>(songs: T[]): Promise<T[]> {
+  const candidates = songs.filter(
+    (s): s is T & { id: string; licenses: number } =>
+      typeof s?.id === 'string' && s.id.length > 0 && typeof s.licenses === 'number' && s.licenses > 0,
+  );
+  if (candidates.length === 0) return songs;
+  const counts = await licensesStore()
+    .countLicensesForSongs(
+      getNetworkMode(),
+      candidates.map((s) => s.id),
+    )
+    .catch(() => new Map<string, number>());
+  if (counts.size === 0) return songs;
+  return songs.map((song) => {
+    const sold = song?.id ? counts.get(song.id) ?? 0 : 0;
+    if (sold <= 0 || typeof song.licenses !== 'number') return song;
+    return {
+      ...song,
+      licenses: Math.max(0, song.licenses - sold),
+      offchain_licenses_sold: sold,
+    };
+  });
+}
+
 export async function projectFolds(folds: Folds) {
   const uniqueById = new Map<string, Folds['newReleases']['songs'][number]>();
   const collect = (list: Folds['newReleases']['songs']) => {
@@ -191,7 +216,8 @@ export async function projectFolds(folds: Folds) {
   for (const group of folds.creators) collect(group.songs);
 
   const uniqueSongs = Array.from(uniqueById.values());
-  const projectedList = uniqueSongs.length > 0 ? await marketModule.projectSongs(uniqueSongs) : [];
+  const rawProjectedList = uniqueSongs.length > 0 ? await marketModule.projectSongs(uniqueSongs) : [];
+  const projectedList = await applyOffChainLicenseSupply(rawProjectedList);
   type Projected = (typeof projectedList)[number];
   const projectedById = new Map<string, Projected>();
   for (let i = 0; i < uniqueSongs.length; i++) {
@@ -362,7 +388,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           search: query.search,
           sinceMinutes: query.sinceMinutes,
         });
-        const items = await projectSongs(result.items);
+        const items = await applyOffChainLicenseSupply(await projectSongs(result.items));
         return reply.send(query.paginated === 'true' ? { ...result, items } : items);
       }
       reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
@@ -370,7 +396,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         query.limit === undefined && query.offset === undefined
           ? await listAllSongs()
           : await listAllSongs(query.limit, query.offset);
-      return reply.send(await projectSongs(rows));
+      return reply.send(await applyOffChainLicenseSupply(await projectSongs(rows)));
     } catch (error) {
       return failure(request, reply, error, 'Failed to list songs');
     }
@@ -389,7 +415,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         search: query.search,
         sinceMinutes: query.sinceMinutes,
       });
-      return reply.send({ ...result, items: await projectSongs(result.items) });
+      return reply.send({ ...result, items: await applyOffChainLicenseSupply(await projectSongs(result.items)) });
     } catch (error) {
       return failure(request, reply, error, 'Failed to list new songs');
     }
@@ -407,7 +433,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         genre: query.genre,
         search: query.search,
       });
-      return reply.send({ ...result, items: await projectSongs(result.items) });
+      return reply.send({ ...result, items: await applyOffChainLicenseSupply(await projectSongs(result.items)) });
     } catch (error) {
       return failure(request, reply, error, 'Failed to list popular songs');
     }
@@ -500,12 +526,13 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       }
       const project = await getFullSongProject(existing.id);
       if (!project?.song) return reply.status(404).send({ error: 'Song not found' });
-      const [song] = await projectSongs([project.song], {
+      const [projectedSong] = await projectSongs([project.song], {
         includePrivateAlbums: viewerIsOwner,
         ...(project.song.id
           ? { takesBySong: new Map([[project.song.id, project.takes ?? []]]) }
           : {}),
       });
+      const [song] = projectedSong ? await applyOffChainLicenseSupply([projectedSong]) : [projectedSong];
       const inFlight = shouldCheckInFlightProject(
         project.song,
         project.stems ?? [],
@@ -739,17 +766,24 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
         () => false,
       );
       let licensedAddress = normalizeAddress(creator);
+      let usedOffChainLicense = false;
       if (!isSourceOwner) {
         const callerAddresses = await resolveIdentityAddresses(creator).catch(() => [creator]);
         const candidates = Array.from(new Set([creator, ...callerAddresses]));
-        const licensed = await verifyOnChainRemixLicense(
-          sourceNetwork,
-          sourceChainSongId,
-          candidates,
-        );
-        if (!licensed) {
-          throw new RequestError('A purchased on-chain license is required to remix this song', 403);
+        const offChainLicensed = await licensesStore()
+          .hasOffChainLicense(mode, source.id, candidates)
+          .catch(() => false);
+        const onChainLicensed = offChainLicensed
+          ? false
+          : await verifyOnChainRemixLicense(
+              sourceNetwork,
+              sourceChainSongId,
+              candidates,
+            );
+        if (!offChainLicensed && !onChainLicensed) {
+          throw new RequestError('A purchased license is required to remix this song', 403);
         }
+        usedOffChainLicense = offChainLicensed;
         const normalizedCandidates = candidates.map(normalizeAddress);
         licensedAddress =
           (sourceNetwork.startsWith('solana:')
@@ -771,8 +805,8 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           network: sourceNetwork,
         }),
       );
-      if (!isSourceOwner && (source.license_price ?? 0) > 0 && sourceNetwork) {
-        const gross = BigInt(Math.round(Number(source.license_price) * 1_000_000));
+      if (!isSourceOwner && !usedOffChainLicense && typeof source.license_price === 'number' && source.license_price > 0 && sourceNetwork) {
+        const gross = BigInt(Math.round(source.license_price * 1_000_000));
         void recordSongEarning({
           id: `lic:${mode}:${source.id}:${licensedAddress}`,
           songId: source.id,
