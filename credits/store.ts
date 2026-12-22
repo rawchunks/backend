@@ -1255,6 +1255,216 @@ export class CreditStore {
   }
 
   /**
+   * Atomically settles an incremental metered stream checkpoint against an open credit hold
+   * using locked 80:20 cumulative floor math, minting creator 'royalties' in the same PG tx.
+   */
+  async settleCreditStreamCheckpoint(input: StreamCheckpoint): Promise<StreamResult> {
+    identifier(input.holdId);
+    if (!Number.isFinite(input.listenedSeconds) || input.listenedSeconds < 0) {
+      throw fail('Invalid playback checkpoint', 400);
+    }
+    const env = input.env ?? this.environment;
+    const buyerOwner = normalizeOwner(input.owner);
+
+    const outcome = await this.tx(async (c) => {
+      const peek = (
+        await c.query('SELECT owner, creator, context FROM credit_holds WHERE environment=$1 AND id=$2', [
+          env,
+          input.holdId,
+        ])
+      ).rows[0];
+      if (!peek) throw fail('Unknown playback identifier; restart playback', 404);
+      if (peek.owner !== buyerOwner) {
+        throw fail('Playback credential or song does not match', 403);
+      }
+
+      const rawCreator = typeof peek.creator === 'string' && peek.creator ? peek.creator : peek.context?.creator;
+      const creatorOwner = typeof rawCreator === 'string' && rawCreator ? normalizeOwner(rawCreator) : null;
+      const lockTargets: Array<{ owner: string; source: Source }> = CREDIT_SOURCES.map((source) => ({
+        owner: buyerOwner,
+        source,
+      }));
+      if (creatorOwner && creatorOwner !== buyerOwner) {
+        lockTargets.push({ owner: creatorOwner, source: 'royalties' });
+      }
+      await this.lockAccountsOrdered(c, lockTargets, env);
+
+      const hold = (
+        await c.query('SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 FOR UPDATE', [env, input.holdId])
+      ).rows[0];
+      if (!hold) throw fail('Unknown playback identifier; restart playback', 404);
+      const ctx = (hold.context && typeof hold.context === 'object' ? hold.context : {}) as Record<string, any>;
+      if (hold.owner !== buyerOwner || ctx.kind !== 'stream' || ctx.songId !== input.songId) {
+        throw fail('Playback credential or song does not match', 403);
+      }
+
+      const durationMs = Math.max(1, Number(ctx.durationMs || 60_000));
+      const rate = BigInt(String(ctx.rate || '0'));
+      const maximum = BigInt(hold.maximum);
+      const prevCharged = BigInt(hold.charged);
+      const prevAcceptedMs = Math.max(0, Number(ctx.acceptedMs || 0));
+      const millis = Math.min(durationMs, Math.round(input.listenedSeconds * 1000));
+
+      if (hold.closed) {
+        if (millis > prevAcceptedMs) {
+          throw fail('Playback has already closed', 409);
+        }
+        const totalCreator = computeCreatorShare(prevCharged);
+        return {
+          result: {
+            status: (prevCharged > 0n ? 'confirmed' : 'skipped') as 'confirmed' | 'skipped',
+            acceptedListenedSeconds: prevAcceptedMs / 1000,
+            billedWei: String(prevCharged),
+            deltaWei: '0',
+            creatorRoyaltiesWei: String(totalCreator),
+            creatorDeltaWei: '0',
+            closed: true,
+          },
+          creatorToInvalidate: null as string | null,
+        };
+      }
+
+      const nextAcceptedMs = Math.max(prevAcceptedMs, millis);
+      const rawCumulative = (BigInt(nextAcceptedMs) * rate) / 60_000n;
+      const clampedCumulative = rawCumulative > maximum ? maximum : rawCumulative;
+      const effectiveCharged = clampedCumulative > prevCharged ? clampedCumulative : prevCharged;
+      const delta = effectiveCharged - prevCharged;
+
+      const prevCreatorCum = computeCreatorShare(prevCharged);
+      const nextCreatorCum = computeCreatorShare(effectiveCharged);
+      const creatorDelta = nextCreatorCum - prevCreatorCum;
+
+      const lots = await this.loadHoldLotsOrdered(c, input.holdId, env);
+      let accruedPlatform = false;
+
+      if (delta > 0n) {
+        if (await this.posting(c, buyerOwner, `charge:${input.holdId}:${effectiveCharged}`, delta, 'stream-charge', env)) {
+          let toSpend = delta;
+          const spentBySource = new Map<Source, bigint>();
+          for (const lot of lots) {
+            const lotRem = BigInt(lot.remaining);
+            const take = lotRem < toSpend ? lotRem : toSpend;
+            if (!take) break;
+            const src = assertSource(lot.source);
+            lot.remaining = String(lotRem - take);
+            await c.query(
+              'UPDATE credit_lots SET reserved=reserved-$3,spent=spent+$3 WHERE environment=$1 AND id=$2',
+              [env, lot.lot_id, String(take)],
+            );
+            await c.query(
+              'UPDATE credit_hold_lots SET remaining=remaining-$4 WHERE environment=$1 AND hold_id=$2 AND lot_id=$3',
+              [env, input.holdId, lot.lot_id, String(take)],
+            );
+            spentBySource.set(src, (spentBySource.get(src) ?? 0n) + take);
+            toSpend -= take;
+          }
+          if (toSpend > 0n) throw fail('Charge attribution missing');
+          for (const [src, amt] of spentBySource.entries()) {
+            await c.query(
+              'UPDATE credit_accounts SET spent=spent+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+              [env, buyerOwner, src, String(amt)],
+            );
+          }
+
+          const hasThirdPartyCreator = Boolean(creatorOwner && creatorOwner !== buyerOwner);
+          if (creatorDelta > 0n && hasThirdPartyCreator && creatorOwner) {
+            const royaltyId = `royalty:stream:${input.holdId}:${effectiveCharged}`;
+            if (await this.posting(c, creatorOwner, royaltyId, creatorDelta, 'royalty-mint', env)) {
+              await c.query(
+                `INSERT INTO credit_lots (environment, id, owner, capture_id, source, amount, available)
+                 VALUES ($1, $2, $3, $4, 'royalties', $5, $5)
+                 ON CONFLICT DO NOTHING`,
+                [env, royaltyId, creatorOwner, royaltyId, String(creatorDelta)],
+              );
+              await c.query(
+                `UPDATE credit_accounts
+                 SET available = available + $4
+                 WHERE environment=$1 AND owner=$2 AND source=$3`,
+                [env, creatorOwner, 'royalties', String(creatorDelta)],
+              );
+            }
+          }
+
+          const fiatSpent = (spentBySource.get('card') ?? 0n) + (spentBySource.get('royalties') ?? 0n);
+          if (fiatSpent > 0n) {
+            const platformShare = hasThirdPartyCreator ? fiatSpent - computeCreatorShare(fiatSpent) : fiatSpent;
+            if (platformShare > 0n) {
+              accruedPlatform = await this.accruePlatform(
+                c,
+                env,
+                `${hasThirdPartyCreator ? 'stream_fee' : 'service'}:${input.holdId}:${effectiveCharged}`,
+                hasThirdPartyCreator ? 'stream_fee' : 'service',
+                platformShare,
+              );
+            }
+          }
+        }
+      }
+
+      const terminal = input.terminal === true;
+      if (terminal) {
+        const toRelease = maximum - effectiveCharged;
+        if (await this.posting(c, buyerOwner, `release:${input.holdId}`, toRelease, 'stream-release', env)) {
+          const releasedBySource = new Map<Source, bigint>();
+          for (const lot of lots) {
+            const lotRem = BigInt(lot.remaining);
+            if (lotRem <= 0n) continue;
+            const src = assertSource(lot.source);
+            await c.query(
+              'UPDATE credit_lots SET reserved=reserved-$3,available=available+$3 WHERE environment=$1 AND id=$2',
+              [env, lot.lot_id, String(lotRem)],
+            );
+            releasedBySource.set(src, (releasedBySource.get(src) ?? 0n) + lotRem);
+          }
+          await c.query('UPDATE credit_hold_lots SET remaining=0 WHERE environment=$1 AND hold_id=$2', [
+            env,
+            input.holdId,
+          ]);
+          for (const [src, amt] of releasedBySource.entries()) {
+            await c.query(
+              'UPDATE credit_accounts SET available=available+$4 WHERE environment=$1 AND owner=$2 AND source=$3',
+              [env, buyerOwner, src, String(amt)],
+            );
+          }
+        }
+      }
+
+      const nextCtx = {
+        ...ctx,
+        acceptedMs: nextAcceptedMs,
+        billedWei: String(effectiveCharged),
+        creatorRoyaltiesPaidWei: String(nextCreatorCum),
+        lastCheckpointAt: Date.now(),
+      };
+      await c.query(
+        'UPDATE credit_holds SET charged=$3, closed=$4, context=$5 WHERE environment=$1 AND id=$2',
+        [env, input.holdId, String(effectiveCharged), terminal, JSON.stringify(nextCtx)],
+      );
+
+      return {
+        result: {
+          status: (effectiveCharged > 0n ? 'confirmed' : 'skipped') as 'confirmed' | 'skipped',
+          acceptedListenedSeconds: nextAcceptedMs / 1000,
+          billedWei: String(effectiveCharged),
+          deltaWei: String(delta),
+          creatorRoyaltiesWei: String(nextCreatorCum),
+          creatorDeltaWei: String(creatorDelta),
+          closed: terminal,
+        },
+        creatorToInvalidate: creatorDelta > 0n && creatorOwner ? creatorOwner : null,
+        accruedPlatform,
+      };
+    });
+
+    await this.invalidateOwner(buyerOwner, false, env);
+    if (outcome.creatorToInvalidate) {
+      await this.invalidateOwner(outcome.creatorToInvalidate, false, env);
+    }
+    if (outcome.accruedPlatform) notifyPlatformRevenue(env);
+    return outcome.result;
+  }
+
+  /**
    * Atomically debits buyer credits (promo -> card -> royalties)
    * AND mints creator 'royalties' in the same Postgres transaction.
    */
@@ -1424,6 +1634,38 @@ export class CreditStore {
     return outcome.result;
   }
 
+  /**
+   * Releases abandoned open metered stream holds idle for more than maxAgeMs (default >4h).
+   */
+  async recoverAbandonedStreamHolds(maxAgeMs = ABANDONED_STREAM_HOLD_MS): Promise<number> {
+    const rows = (
+      await this.tx((c) =>
+        c.query(
+          `SELECT id, owner, created_at, context
+           FROM credit_holds
+           WHERE environment = $1
+             AND NOT closed
+             AND owner IS NOT NULL
+             AND context->>'kind' = 'stream'
+           ORDER BY created_at
+           LIMIT 50`,
+          [this.environment],
+        ),
+      )
+    ).rows;
+
+    const now = Date.now();
+    let recovered = 0;
+    for (const row of rows) {
+      const ctx = row.context && typeof row.context === 'object' ? row.context : {};
+      const lastActivity = Number(ctx.lastCheckpointAt || ctx.startedAt || new Date(row.created_at).getTime());
+      if (Number.isFinite(lastActivity) && now - lastActivity > maxAgeMs) {
+        await this.release(row.owner, row.id);
+        recovered += 1;
+      }
+    }
+    return recovered;
+  }
 }
 
 let store: CreditStore | undefined;

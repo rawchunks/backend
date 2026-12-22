@@ -200,6 +200,85 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     expect(bal.totalAvailableAtomics).toBe('6500000');
   });
 
+  it('settles metered credit stream checkpoints with locked 80:20 cumulative floor, atomic creator royalties, and >4h abandoned recovery', async () => {
+    await store.claimPromo(owner, 'id-stream', 'claim-stream'); // 1_000_000 promo
+    // Rate: 30_000 atomics / 60s = 500 atomics/sec, 180s song -> 90_000 max
+    await store.reserveAuto(owner, 'crd:stream-1', 90_000n, '/api/songs/s1/stream', creator);
+    await store.tx((c) =>
+      c.query('UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2', [
+        'sandbox',
+        'crd:stream-1',
+        JSON.stringify({
+          kind: 'stream',
+          songId: 's1',
+          creator,
+          rate: '30000',
+          durationMs: 180_000,
+          acceptedMs: 0,
+          network: 'credits',
+          startedAt: Date.now(),
+        }),
+      ]),
+    );
+
+    // 10 tiny 0.002s increments = 1 atomic each -> cumulative floor guarantees exact 8 atomics (80%) for creator!
+    let creatorDeltaSum = 0n;
+    for (let i = 1; i <= 10; i++) {
+      const res = await store.settleCreditStreamCheckpoint({
+        holdId: 'crd:stream-1',
+        owner,
+        songId: 's1',
+        listenedSeconds: i * 0.002,
+      });
+      creatorDeltaSum += BigInt(res.creatorDeltaWei);
+    }
+    expect(creatorDeltaSum).toBe(8n);
+
+    // Terminal at 60s -> total 30_000 billed, 24_000 creator royalties, 60_000 released back to buyer
+    const finalRes = await store.settleCreditStreamCheckpoint({
+      holdId: 'crd:stream-1',
+      owner,
+      songId: 's1',
+      listenedSeconds: 60,
+      terminal: true,
+    });
+    expect(finalRes).toMatchObject({
+      status: 'confirmed',
+      acceptedListenedSeconds: 60,
+      billedWei: '30000',
+      creatorRoyaltiesWei: '24000',
+      closed: true,
+    });
+
+    expect((await store.getAccountBalance('sandbox', creator, 'royalties')).available).toBe(24_000n);
+    expect((await store.getAccountBalance('sandbox', owner, 'promo')).available).toBe(970_000n);
+
+    // Post-close higher checkpoint rejects with 409
+    await expect(
+      store.settleCreditStreamCheckpoint({ holdId: 'crd:stream-1', owner, songId: 's1', listenedSeconds: 80 }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+
+    // Abandoned >4h hold recovery releases unused remainder
+    await store.reserveAuto(owner, 'crd:stream-old', 50_000n, '/api/songs/s2/stream', creator);
+    await store.tx((c) =>
+      c.query('UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2', [
+        'sandbox',
+        'crd:stream-old',
+        JSON.stringify({
+          kind: 'stream',
+          songId: 's2',
+          creator,
+          rate: '30000',
+          durationMs: 100_000,
+          acceptedMs: 0,
+          startedAt: Date.now() - ABANDONED_STREAM_HOLD_MS - 60_000,
+        }),
+      ]),
+    );
+    expect(await store.recoverAbandonedStreamHolds()).toBe(1);
+    expect((await store.getAccountBalance('sandbox', owner, 'promo')).available).toBe(970_000n);
+  });
+
   it('settleAtomic debits buyer in promo -> card -> royalties order and mints creator royalties atomically in same tx', async () => {
     await store.claimPromo(owner, 'id-atomic', 'claim-atomic'); // 1M promo
     await store.mintLot({ env: 'sandbox', id: 'card-a', owner, captureId: 'card-a', amount: 24_000_000n, source: 'card' });
@@ -261,4 +340,72 @@ describe('3-Source Credits Store (promo, card, royalties)', () => {
     expect((await new CreditStore(store.pool, 'live').balance(owner, 'identity-hash-1')).promo.availableAtomics).toBe('0');
   });
 
+  it('tracks platform_ledger (100% service ops, 20% streams & licenses, 0% promo) and platform_fees accurately for payout sweeps', async () => {
+    const notified: string[] = [];
+    setPlatformRevenueListener((env) => notified.push(env));
+    try {
+      await store.claimPromo(owner, 'id-plat', 'claim-plat'); // 1_000_000 promo (free)
+      await store.mintLot({ env: 'sandbox', id: 'card-p', owner, captureId: 'card-p', amount: 20_000_000n, source: 'card' });
+
+      // 1. Reserve 2_000_000 (1M promo + 1M card) and settleHoldAtomic -> only 1M fiat card accrues 100% as 'service'
+      await store.reserveAuto(owner, 'op-svc-1', 2_000_000n, '/api/vibe');
+      await store.settleHoldAtomic(owner, 'op-svc-1', 2_000_000n);
+
+      // 2. Reserve 3_000_000 card and commit full hold -> 3M accrues 100% as 'service'
+      await store.reserveAuto(owner, 'op-svc-2', 3_000_000n, '/api/generate');
+      await store.commit(owner, 'op-svc-2', 3_000_000n);
+
+      // 3. Stream checkpoint billed from card (100_000 card): 80k creator royalty + 20k platform 'stream_fee'
+      await store.reserveAuto(owner, 'crd:plat-stream', 100_000n, '/api/songs/s1/stream', creator);
+      await store.tx((c) =>
+        c.query('UPDATE credit_holds SET context=$3 WHERE environment=$1 AND id=$2', [
+          'sandbox',
+          'crd:plat-stream',
+          JSON.stringify({
+            kind: 'stream',
+            songId: 's1',
+            creator,
+            rate: '60000',
+            durationMs: 120_000,
+            acceptedMs: 0,
+            network: 'credits',
+            startedAt: Date.now(),
+          }),
+        ]),
+      );
+      await store.settleCreditStreamCheckpoint({
+        holdId: 'crd:plat-stream',
+        owner,
+        songId: 's1',
+        listenedSeconds: 100,
+        terminal: true,
+      });
+
+      // 4. Atomic credit license from card (10_000_000 card): 8M creator royalty + 2M platform 'license_fee'
+      await store.settleAtomic({
+        id: 'lic:plat:song-1',
+        buyerOwner: owner,
+        creatorOwner: creator,
+        grossAtomics: 10_000_000n,
+        creatorAtomics: 8_000_000n,
+        kind: 'license-purchase',
+      });
+
+      // 5. Direct card license 20% fee via recordPlatformRevenue (idempotent) + Managed Payments non-tax fee
+      expect(await store.recordPlatformRevenue('sandbox', 'license_fee:direct-1', 'license_fee', 500_000n)).toBe(true);
+      expect(await store.recordPlatformRevenue('sandbox', 'license_fee:direct-1', 'license_fee', 500_000n)).toBe(false);
+      expect(await store.recordPlatformFee('sandbox', 'fee:cs_1', 142)).toBe(true);
+      expect(await store.recordPlatformFee('sandbox', 'fee:cs_1', 142)).toBe(false);
+
+      const metrics = await store.getPlatformTreasuryMetrics('sandbox');
+      // earnedAtomics = 1_000_000 (svc1) + 3_000_000 (svc2) + 20_000 (stream) + 2_000_000 (lic) + 500_000 (direct lic) = 6_520_000
+      expect(metrics.earnedAtomics).toBe(6_520_000n);
+      expect(metrics.feesEurCents).toBe(142);
+      // creatorLiabilityAtomics = 80_000 (stream) + 8_000_000 (lic) = 8_080_000
+      expect(metrics.creatorLiabilityAtomics).toBe(8_080_000n);
+      expect(notified.length).toBeGreaterThanOrEqual(5);
+    } finally {
+      setPlatformRevenueListener(null);
+    }
+  });
 });
