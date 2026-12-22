@@ -594,7 +594,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
       method: 'POST',
       url: '/api/checks',
       headers: {
-        'x-credit-source': 'promo',
+        'x-credit-source': 'credits',
         'x-wallet-auth-token': 'valid-token',
         'x-session-user-address': OWNER_EVM,
       },
@@ -626,7 +626,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
       method: 'POST',
       url: '/api/checks',
       headers: {
-        'x-credit-source': 'promo',
+        'x-credit-source': 'credits',
         'x-wallet-auth-token': 'valid-token',
         'x-session-user-address': OWNER_EVM,
       },
@@ -763,7 +763,7 @@ describe('checks router, owner-only auth, deduplication, deferred settlement, an
       method: 'POST',
       url: '/api/checks',
       headers: {
-        'x-credit-source': 'promo',
+        'x-credit-source': 'credits',
         'x-wallet-auth-token': 'valid-token',
         'x-session-user-address': OWNER_EVM,
       },

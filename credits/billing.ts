@@ -1,10 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { authenticate } from './auth.js';
+import { authenticate, resolveCreditOwner } from './auth.js';
 import { creditStore } from './store.js';
-import { getActiveNetworkSet } from '../broker/chains.js';
-import { applyExposedHeaders, buildPaymentResponseHeader, clampFinalAmountWei, type Settlement } from '../broker/compose.js';
+import {
+  applyExposedHeaders,
+  buildPaymentResponseHeader,
+  clampFinalAmountWei,
+  type Settlement,
+} from '../broker/compose.js';
 import { appendServerTiming } from '../broker/payment.js';
 import type { Config, Options, Resolver } from '../broker/pricing.js';
 import { pollTaskTerminalState } from '../broker/tasks.js';
@@ -26,7 +30,9 @@ interface Billing {
 
 const context = new AsyncLocalStorage<Billing>();
 
-const HOT_RESERVE_LUA = `-- credits_reserve
+const ABANDONED_STREAM_HOLD_MS = 4 * 60 * 60 * 1000;
+
+export const HOT_RESERVE_LUA = `-- credits_reserve
 local availRaw = redis.call('GET', KEYS[1])
 if not availRaw then return -2 end
 if redis.call('EXISTS', KEYS[2]) == 1 then return -3 end
@@ -35,13 +41,26 @@ local req = tonumber(ARGV[1])
 if not avail or not req then return -2 end
 if avail < req then return -1 end
 local nextAvail = avail - req
-redis.call('SET', KEYS[1], tostring(nextAvail), 'EX', tonumber(ARGV[2]))
+redis.call('SET', KEYS[1], string.format('%.0f', nextAvail), 'EX', tonumber(ARGV[2]))
 redis.call('SET', KEYS[2], ARGV[3], 'EX', tonumber(ARGV[4]))
-return nextAvail`;
+return string.format('%.0f', nextAvail)`;
 
 function hasLiveCreditsValkey(): boolean {
   const uri = process.env.VALKEY_REQUESTS_SERVICE_URI || process.env.VALKEY_REQUESTS_HOST || '';
   return Boolean(uri && !uri.includes('127.0.0.1:1') && typeof (valkey as any)?.eval === 'function');
+}
+
+export function parseCreditSourceHeader(raw: unknown): 'credits' {
+  const normalized = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (normalized !== 'credits') {
+    throw Object.assign(new Error('Invalid credit source. Expected: credits.'), { statusCode: 400 });
+  }
+  return 'credits';
+}
+
+function normalizeAddr(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.toLowerCase() : trimmed;
 }
 
 export async function bindCreditTask(taskId: string, worker: any, req?: FastifyRequest) {
@@ -78,24 +97,14 @@ export async function admitCredits(
   options?: Options,
 ) {
   if (process.env.CREDITS_ENABLED !== 'true') {
-    throw Object.assign(new Error('Welcome Credits unavailable'), { statusCode: 503 });
+    throw Object.assign(new Error('Credits unavailable'), { statusCode: 503 });
   }
-  const rawSource = req.headers['x-credit-source'];
-  if (rawSource !== 'promo') {
-    throw Object.assign(
-      new Error('Card top-ups fund your on-chain wallet session directly. Only promo credits use x-credit-source: promo.'),
-      { statusCode: 400 },
-    );
-  }
-  const requestedNetwork =
-    typeof req.headers['x-network-id'] === 'string' && req.headers['x-network-id'].trim()
-      ? req.headers['x-network-id'].trim()
-      : undefined;
-  if (requestedNetwork && !getActiveNetworkSet().has(requestedNetwork)) {
-    throw Object.assign(new Error('Network is not active in current mode'), { statusCode: 402 });
-  }
+  parseCreditSourceHeader(req.headers['x-credit-source']);
+
   const tAuth = performance.now();
-  const identity = await authenticate(req);
+  const hasWalletToken =
+    typeof req.headers['x-wallet-auth-token'] === 'string' && req.headers['x-wallet-auth-token'].trim().length > 0;
+  const identity = hasWalletToken ? await authenticate(req) : await resolveCreditOwner(req);
   if (typeof (req as any).authDurMs !== 'number') {
     (req as any).authDurMs = performance.now() - tAuth;
   }
@@ -104,37 +113,38 @@ export async function admitCredits(
   const supplied = req.body as any;
   for (const name of ['userAddress', 'creatorAddress', 'creator']) {
     const value = supplied?.[name];
-    if (typeof value === 'string' && !identity.addresses.includes(value.startsWith('0x') ? value.toLowerCase() : value)) {
+    if (typeof value === 'string' && !identity.addresses.includes(normalizeAddr(value))) {
       throw Object.assign(new Error('Operation owner is not authenticated'), { statusCode: 403 });
     }
   }
 
-  if (options?.metered) {
-    const { getSongById } = await import('../databases/songs.js');
-    const song = await getSongById((req.params as any).id);
-    if (!song) throw Object.assign(new Error('Song not found'), { statusCode: 404 });
-    (req as any).song = song;
-    if (identity.addresses.includes(song.creator.startsWith('0x') ? song.creator.toLowerCase() : song.creator)) {
-      reply.header('x-creator-exempt', 'true');
-      return;
-    }
-    throw Object.assign(
-      new Error("Welcome credits can't be used for Streaming and Licenses. Use your free credits to generate and edit your songs!"),
-      { statusCode: 402 },
-    );
-  }
+  const key = req.headers['x-idempotency-key'];
+  const holdId =
+    typeof key === 'string' && key.length <= 80
+      ? `crd:${identity.owner.slice(0, 18)}:${key}`
+      : `crd:${randomUUID()}`;
+  const resourcePath = req.url.split('?')[0];
 
   const config = typeof resolver === 'function' ? await resolver(req) : resolver;
   if (!config) return;
 
-  const key = req.headers['x-idempotency-key'];
-  const holdId = typeof key === 'string' && key.length <= 80 ? `crd:${identity.owner.slice(0, 18)}:${key}` : `crd:${randomUUID()}`;
-  const resourcePath = req.url.split('?')[0];
+  const executePgReserve = () =>
+    store.reserveAuto(
+      identity.owner,
+      holdId,
+      BigInt(config.amountWei),
+      resourcePath,
+      config.creatorAddress,
+    );
 
   if (options?.overlap) {
     if (!reply.sent) {
       const existingTiming = reply.getHeader('Server-Timing');
-      const timingRaw = Array.isArray(existingTiming) ? existingTiming.join(', ') : typeof existingTiming === 'string' ? existingTiming : '';
+      const timingRaw = Array.isArray(existingTiming)
+        ? existingTiming.join(', ')
+        : typeof existingTiming === 'string'
+          ? existingTiming
+          : '';
       if (!timingRaw.split(',').some((part) => part.trim().startsWith('auth;'))) {
         appendServerTiming(reply, 'auth', typeof (req as any).authDurMs === 'number' ? (req as any).authDurMs : 0);
       }
@@ -145,7 +155,7 @@ export async function admitCredits(
       owner: identity.owner,
       hold: holdId,
       amountWei: config.amountWei,
-      network: requestedNetwork,
+      network: 'credits',
       userAddress: identity.userAddress,
       action: config.action,
       overlapMode: true,
@@ -176,18 +186,21 @@ export async function admitCredits(
             throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
           }
           if (luaRes === -1) {
-            throw Object.assign(new Error('Insufficient available Welcome Credits'), { statusCode: 402 });
+            throw Object.assign(new Error('Insufficient available credits'), { statusCode: 402 });
           }
           if (luaRes >= 0) {
             usedFastPath = true;
           }
         } catch (err: any) {
           if (err?.statusCode === 402 || err?.statusCode === 409) throw err;
-          req.log?.warn?.({ err, hold: holdId, owner: identity.owner }, '[Credits] Valkey fast-path reserve unavailable; falling back to Postgres');
+          req.log?.warn?.(
+            { err, hold: holdId, owner: identity.owner },
+            '[Credits] Valkey fast-path reserve unavailable; falling back to Postgres',
+          );
         }
       }
       try {
-        const hold = await store.reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
+        const hold = await executePgReserve();
         if (hold.context || hold.created === false) {
           if (usedFastPath) {
             void valkey.del(availKey, holdKey).catch((delErr) => {
@@ -202,7 +215,7 @@ export async function admitCredits(
             .balance(identity.owner)
             .then((bal) => valkey.set(availKey, bal.totalAvailableAtomics, 'EX', 60))
             .catch((warmErr) => {
-              req.log?.warn?.({ err: warmErr, owner: identity.owner }, '[Credits] Failed to warm hot promo availability cache');
+              req.log?.warn?.({ err: warmErr, owner: identity.owner }, '[Credits] Failed to warm hot availability cache');
             });
         }
         return hold;
@@ -239,7 +252,7 @@ export async function admitCredits(
         paymentIntentId: holdId,
         action: config.action,
         status: 'prepared',
-        network: requestedNetwork,
+        network: 'credits',
         payer: identity.userAddress,
         amountWei: config.amountWei,
       }),
@@ -270,16 +283,18 @@ export async function admitCredits(
         throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
       }
       if (luaRes === -1) {
-        throw Object.assign(new Error('Insufficient available Welcome Credits'), { statusCode: 402 });
+        throw Object.assign(new Error('Insufficient available credits'), { statusCode: 402 });
       }
       if (luaRes >= 0) {
         fastPathAdmitted = true;
-        reservePromise = store
-          .reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress)
+        reservePromise = executePgReserve()
           .then((hold) => {
             if (hold.context || hold.created === false) {
               void valkey.del(availKey, holdKey).catch((delErr) => {
-                console.warn('[CreditsBilling] Valkey cleanup failed on duplicate hold:', delErr instanceof Error ? delErr.message : String(delErr));
+                console.warn(
+                  '[CreditsBilling] Valkey cleanup failed on duplicate hold:',
+                  delErr instanceof Error ? delErr.message : String(delErr),
+                );
               });
               throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
             }
@@ -287,24 +302,33 @@ export async function admitCredits(
           })
           .catch((pgErr: any) => {
             void valkey.del(availKey, holdKey).catch((delErr) => {
-              console.warn('[CreditsBilling] Valkey cleanup failed after reservation error:', delErr instanceof Error ? delErr.message : String(delErr));
+              console.warn(
+                '[CreditsBilling] Valkey cleanup failed after reservation error:',
+                delErr instanceof Error ? delErr.message : String(delErr),
+              );
             });
-            if (pgErr?.statusCode === 409) throw pgErr;
+            if (pgErr?.statusCode === 409 || pgErr?.statusCode === 402 || pgErr?.statusCode === 400) throw pgErr;
             throw Object.assign(new Error('Credit ledger reservation failed'), { statusCode: 503, cause: pgErr });
           });
         reservePromise.catch((bgErr) => {
-          console.warn('[CreditsBilling] Background reservation rejection observed:', bgErr instanceof Error ? bgErr.message : String(bgErr));
+          console.warn(
+            '[CreditsBilling] Background reservation rejection observed:',
+            bgErr instanceof Error ? bgErr.message : String(bgErr),
+          );
         });
       }
     } catch (err: any) {
       if (err?.statusCode === 402 || err?.statusCode === 409) throw err;
-      console.warn('[CreditsBilling] Valkey hot reserve failed; falling back to Postgres:', err instanceof Error ? err.message : String(err));
+      console.warn(
+        '[CreditsBilling] Valkey hot reserve failed; falling back to Postgres:',
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 
   let resolvedHoldId = holdId;
   if (!fastPathAdmitted) {
-    const hold = await store.reserveAuto(identity.owner, holdId, BigInt(config.amountWei), resourcePath, config.creatorAddress);
+    const hold = await executePgReserve();
     if (hold.context || hold.created === false) {
       throw Object.assign(new Error('This operation has already been admitted'), { statusCode: 409 });
     }
@@ -314,7 +338,10 @@ export async function admitCredits(
         .balance(identity.owner)
         .then((bal) => valkey.set(store.hotAvailKey(identity.owner), bal.totalAvailableAtomics, 'EX', 60))
         .catch((cacheErr) => {
-          console.warn('[CreditsBilling] Failed to warm hot Valkey balance:', cacheErr instanceof Error ? cacheErr.message : String(cacheErr));
+          console.warn(
+            '[CreditsBilling] Failed to warm hot Valkey balance:',
+            cacheErr instanceof Error ? cacheErr.message : String(cacheErr),
+          );
         });
     }
   }
@@ -323,7 +350,7 @@ export async function admitCredits(
     owner: identity.owner,
     hold: resolvedHoldId,
     amountWei: config.amountWei,
-    network: requestedNetwork,
+    network: 'credits',
     userAddress: identity.userAddress,
     action: config.action,
     ...(reservePromise ? { reservePromise } : {}),
@@ -337,7 +364,7 @@ export async function admitCredits(
       paymentIntentId: resolvedHoldId,
       action: config.action,
       status: 'prepared',
-      network: requestedNetwork,
+      network: 'credits',
       payer: identity.userAddress,
       amountWei: config.amountWei,
     }),
@@ -388,7 +415,10 @@ export async function finalizeCreditSettlement(
         await billing.reservePromise;
       } catch (reserveErr) {
         if (typeof req.log?.warn === 'function') {
-          req.log.warn({ err: reserveErr, hold: billing.hold, owner: billing.owner }, '[Credits] Skipping hold finalization after PG reserve failure');
+          req.log.warn(
+            { err: reserveErr, hold: billing.hold, owner: billing.owner },
+            '[Credits] Skipping hold finalization after PG reserve failure',
+          );
         } else {
           console.warn('[Credits] Skipping hold finalization after PG reserve failure:', billing.hold, reserveErr);
         }
@@ -426,7 +456,7 @@ export async function settleCreditHoldByTaskId(
     const store = creditStore();
     const row = await store.tx(async (c) =>
       (await c.query(
-        "SELECT * FROM credit_holds WHERE environment=$1 AND credit_source='promo' AND NOT closed AND context->>'taskId'=$2 LIMIT 1",
+        "SELECT * FROM credit_holds WHERE environment=$1 AND credit_source IN ('promo','card','royalties') AND NOT closed AND context->>'taskId'=$2 LIMIT 1",
         [store.environment, taskId],
       )).rows[0],
     );
@@ -441,7 +471,7 @@ export async function settleCreditHoldByTaskId(
     await store.release(row.owner, row.id);
     return { status: 'aborted', finalAmountWei: '0' };
   } catch (err) {
-    console.error(`[Credits] Failed to settle promo hold for task ${taskId} (recoverable via sweep):`, err);
+    console.error(`[Credits] Failed to settle credit hold for task ${taskId} (recoverable via sweep):`, err);
     return null;
   }
 }
@@ -472,6 +502,9 @@ export function installCreditBilling(app: FastifyInstance) {
           appendServerTiming(reply, 'billing_overlap', measuredOverlap);
           billing.overlapRecorded = true;
         }
+        reply.removeHeader('x-credit-hold-id');
+        reply.removeHeader('x-credit-charged-atomics');
+        reply.removeHeader('PAYMENT-RESPONSE');
         const status = typeof err?.statusCode === 'number' ? err.statusCode : 503;
         reply.code(status);
         reply.header('content-type', 'application/json; charset=utf-8');
@@ -506,7 +539,10 @@ export function installCreditBilling(app: FastifyInstance) {
               try {
                 await billing.reservePromise;
               } catch (reserveErr) {
-                app.log.warn({ err: reserveErr, hold: billing.hold }, '[Credits] Skipping post-close hold finalization after PG reserve failure');
+                app.log.warn(
+                  { err: reserveErr, hold: billing.hold },
+                  '[Credits] Skipping post-close hold finalization after PG reserve failure',
+                );
                 return;
               }
             }
@@ -522,7 +558,10 @@ export function installCreditBilling(app: FastifyInstance) {
               await store.release(billing.owner, billing.hold);
             }
           } catch (err) {
-            app.log.error({ err, hold: billing.hold, succeeded }, '[Credits] Post-close promo hold finalization failed (recoverable via sweep)');
+            app.log.error(
+              { err, hold: billing.hold, succeeded },
+              '[Credits] Post-close credit hold finalization failed (recoverable via sweep)',
+            );
           }
         })();
       });
@@ -532,7 +571,10 @@ export function installCreditBilling(app: FastifyInstance) {
       try {
         await billing.reservePromise;
       } catch (reserveErr) {
-        app.log.warn({ err: reserveErr, hold: billing.hold }, '[Credits] Skipping sync hold finalization after PG reserve failure');
+        app.log.warn(
+          { err: reserveErr, hold: billing.hold },
+          '[Credits] Skipping sync hold finalization after PG reserve failure',
+        );
         return payload;
       }
     }
@@ -559,13 +601,22 @@ export async function recoverCreditServices() {
   const store = creditStore();
   const rows = await store.tx((c) =>
     c.query(
-      "SELECT * FROM credit_holds WHERE environment=$1 AND credit_source='promo' AND NOT closed AND owner IS NOT NULL ORDER BY created_at LIMIT 30",
+      "SELECT * FROM credit_holds WHERE environment=$1 AND credit_source IN ('promo','card','royalties') AND NOT closed AND owner IS NOT NULL ORDER BY created_at LIMIT 30",
       [store.environment],
     ),
   );
   for (const hold of rows.rows) {
     if (!hold.context) {
-      if (Date.now() - new Date(hold.created_at).getTime() > 15 * 60000) await store.release(hold.owner, hold.id);
+      if (Date.now() - new Date(hold.created_at).getTime() > 15 * 60_000) await store.release(hold.owner, hold.id);
+      continue;
+    }
+    if (hold.context.kind === 'stream') {
+      const lastActivity = Number(
+        hold.context.lastCheckpointAt || hold.context.startedAt || new Date(hold.created_at).getTime(),
+      );
+      if (Number.isFinite(lastActivity) && Date.now() - lastActivity > ABANDONED_STREAM_HOLD_MS) {
+        await store.release(hold.owner, hold.id);
+      }
       continue;
     }
     if ((hold.context.kind === 'voice' || hold.context.kind === 'check') && hold.context.taskId) {

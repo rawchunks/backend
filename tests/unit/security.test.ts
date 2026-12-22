@@ -1113,7 +1113,7 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
     vi.spyOn(valkey as any, 'eval').mockResolvedValueOnce(990000);
     const delSpy = vi.spyOn(valkey, 'del').mockResolvedValue(1 as any);
     const store = creditStore();
-    vi.spyOn(store, 'reserve').mockRejectedValueOnce(new Error('PG connection reset'));
+    vi.spyOn(store, 'reserveAuto').mockRejectedValueOnce(new Error('PG connection reset'));
 
     const app = Fastify({ logger: false });
     installCreditBilling(app);
@@ -1128,7 +1128,7 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
         method: 'POST',
         url: '/credit-fastpath',
         headers: {
-          'x-credit-source': 'promo',
+          'x-credit-source': 'credits',
           'x-wallet-auth-token': 'valid-wallet-auth-token',
           'x-session-user-address': ownerEvm,
           'x-session-token': ownerToken,

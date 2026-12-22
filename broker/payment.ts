@@ -365,6 +365,13 @@ export async function ensurePaymentPrepared(
   if (creditBilling?.reservePromise) {
     try {
       await creditBilling.reservePromise;
+    } catch (err) {
+      if (reply && !reply.sent) {
+        reply.removeHeader('x-credit-hold-id');
+        reply.removeHeader('x-credit-charged-atomics');
+        reply.removeHeader('PAYMENT-RESPONSE');
+      }
+      throw err;
     } finally {
       if (reply && !reply.sent && !creditBilling.overlapRecorded) {
         const dur =
@@ -735,18 +742,6 @@ export function requireSessionPayment(
     };
 
     try {
-      const activeNetworks = getActiveNetworkSet();
-      if (rawHeaderNetwork && !activeNetworks.has(rawHeaderNetwork)) {
-        recordBillingTiming();
-        return reply.status(402).send({ error: 'Network is not active in current mode', code: 'inactive_network' });
-      }
-      if (rawPaymentSig !== undefined) {
-        const sigNet = extractX402SignatureNetwork(rawPaymentSig);
-        if (sigNet === 'malformed' || !sigNet || !activeNetworks.has(sigNet) || (rawHeaderNetwork && rawHeaderNetwork !== sigNet)) {
-          recordBillingTiming();
-          return reply.status(402).send({ error: 'Network is not active in current mode', code: 'inactive_network' });
-        }
-      }
       if (options?.isExempt) {
         const isExempt = await options.isExempt(request);
         if (isExempt) {
@@ -772,6 +767,19 @@ export function requireSessionPayment(
         } finally {
           recordAuthTimingIfMissing(request, reply);
           recordBillingTiming();
+        }
+      }
+
+      const activeNetworks = getActiveNetworkSet();
+      if (rawHeaderNetwork && !activeNetworks.has(rawHeaderNetwork)) {
+        recordBillingTiming();
+        return reply.status(402).send({ error: 'Network is not active in current mode', code: 'inactive_network' });
+      }
+      if (rawPaymentSig !== undefined) {
+        const sigNet = extractX402SignatureNetwork(rawPaymentSig);
+        if (sigNet === 'malformed' || !sigNet || !activeNetworks.has(sigNet) || (rawHeaderNetwork && rawHeaderNetwork !== sigNet)) {
+          recordBillingTiming();
+          return reply.status(402).send({ error: 'Network is not active in current mode', code: 'inactive_network' });
         }
       }
 

@@ -250,7 +250,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       method: 'POST',
       url: '/promo-paid',
       headers: {
-        'x-credit-source': 'promo',
+        'x-credit-source': 'credits',
         'x-session-user-address': EVM_USER,
         'x-wallet-auth-token': 'valid-promo-token',
       },
