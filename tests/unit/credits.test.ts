@@ -12,7 +12,8 @@ const state = vi.hoisted(() => ({
     userAddress: '0x1111111111111111111111111111111111111111',
     addresses: ['0x1111111111111111111111111111111111111111'],
     promoIdentityHash: 'promo-hash-default',
-  } as { owner: string; userAddress: string; addresses: string[]; promoIdentityHash?: string | null },
+    email: 'buyer@example.com',
+  } as { owner: string; userAddress: string; addresses: string[]; promoIdentityHash?: string | null; email?: string | null },
   valkeyDown: false,
   valkeyKv: new Map<string, string>(),
 }));
@@ -70,7 +71,9 @@ vi.mock('../../broker/valkey.js', () => ({
   subscribeCacheInvalidation: vi.fn(async () => async () => {}),
 }));
 
+import { isTrustedOrigin } from '../../auth/token.js';
 import { CreditStore as RealCreditStore } from '../../credits/store.js';
+import { extractVerifiedEmail } from '../../credits/token.js';
 import { creditsRouter } from '../../credits/router.js';
 
 let db: PGlite;
@@ -103,6 +106,7 @@ beforeEach(async () => {
     userAddress: owner,
     addresses: [owner],
     promoIdentityHash: 'promo-hash-1',
+    email: 'buyer@example.com',
   };
   state.valkeyDown = false;
   state.valkeyKv.clear();
@@ -224,6 +228,28 @@ describe('creditsRouter (Welcome Promo routes, subnet rate limits, and zero lega
       headers: { 'x-idempotency-key': 'claim-key-v6-4' },
     });
     expect(blockedV6.statusCode).toBe(429);
+  });
+
+  it('extracts verified emails cleanly and enforces sandbox-only trycloudflare + https localhost trusted origins', () => {
+    expect(
+      extractVerifiedEmail([
+        { type: 'siwe', details: { email: 'spoofed@evil.test' } },
+        { type: 'google', details: { email: '  Artist@Example.COM  ' } },
+      ]),
+    ).toBe('artist@example.com');
+    expect(extractVerifiedEmail([{ type: 'siwe', details: { address: owner } }])).toBeNull();
+
+    process.env.NETWORK_MODE = 'testnet';
+    expect(isTrustedOrigin('https://localhost:5173')).toBe(true);
+    expect(isTrustedOrigin('http://127.0.0.1:5173')).toBe(true);
+    expect(isTrustedOrigin('https://cool-tunnel-123.trycloudflare.com')).toBe(true);
+    expect(isTrustedOrigin('http://cool-tunnel-123.trycloudflare.com')).toBe(false);
+    expect(isTrustedOrigin('https://cool.trycloudflare.com.evil.com')).toBe(false);
+
+    process.env.NETWORK_MODE = 'mainnet';
+    expect(isTrustedOrigin('https://app.rawchunks.space')).toBe(true);
+    expect(isTrustedOrigin('https://localhost:5173')).toBe(true);
+    expect(isTrustedOrigin('https://cool-tunnel-123.trycloudflare.com')).toBe(false);
   });
 
   it('does not mount removed PayPal/Coinflow/Thirdweb swap routes', async () => {

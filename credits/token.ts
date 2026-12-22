@@ -12,6 +12,7 @@ export interface Pair {
 export interface Entry {
   pairs: Pair[];
   promoIdentityHash: string | null;
+  email: string | null;
   strict: boolean;
 }
 
@@ -20,6 +21,7 @@ export interface Identity {
   userAddress: string;
   addresses: string[];
   promoIdentityHash?: string | null;
+  email?: string | null;
 }
 
 export interface Options {
@@ -99,6 +101,29 @@ export function extractPromoIdentity(accountId: string, linkedAccounts: unknown[
   return null;
 }
 
+const VERIFIED_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function extractVerifiedEmail(profiles: unknown[]): string | null {
+  if (!Array.isArray(profiles)) return null;
+  for (const entry of profiles) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, any>;
+    const type = typeof rec.type === 'string' ? rec.type.toLowerCase() : '';
+    if (type && !VERIFIED_AUTH_PROVIDERS.has(type)) continue;
+    const details = rec.details && typeof rec.details === 'object' ? (rec.details as Record<string, any>) : rec;
+    const rawEmail =
+      typeof details.email === 'string'
+        ? details.email
+        : typeof rec.email === 'string'
+          ? rec.email
+          : '';
+    const trimmed = rawEmail.trim().toLowerCase();
+    if (!trimmed || trimmed.length > 254 || !VERIFIED_EMAIL_RE.test(trimmed)) continue;
+    return trimmed;
+  }
+  return null;
+}
+
 function identityFromEntry(entry: Entry, userAddress: string): Identity | null {
   const pair = entry.pairs.find((p) => p.evm.toLowerCase() === userAddress || p.svm === userAddress);
   if (!pair) return null;
@@ -107,6 +132,7 @@ function identityFromEntry(entry: Entry, userAddress: string): Identity | null {
     userAddress,
     addresses: [pair.evm.toLowerCase(), pair.svm],
     ...(entry.promoIdentityHash ? { promoIdentityHash: entry.promoIdentityHash } : {}),
+    ...(entry.email ? { email: entry.email } : {}),
   };
 }
 
@@ -216,7 +242,8 @@ export async function fetchEmbeddedWallets(token: string, options: Options = {})
       svm: resolved[idx][1],
     }));
     const promoIdentityHash = extractPromoIdentity(accountId, linkedAccounts);
-    const entry: Entry = { pairs, promoIdentityHash, strict: validatedStrict };
+    const email = extractVerifiedEmail(linkedAccounts);
+    const entry: Entry = { pairs, promoIdentityHash, email, strict: validatedStrict };
 
     if (useCache) {
       await cacheSet<Entry>(cacheKey, entry, TOKEN_L2_TTL_SEC, TOKEN_L1_TTL_MS);

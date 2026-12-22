@@ -4,6 +4,7 @@ import { ensureSessionPairLinked, getWalletPair } from '../databases/users.js';
 import { fetchEmbeddedWallets, type Entry, type Identity } from './token.js';
 
 export type { Identity } from './token.js';
+export type CreditOwner = Identity;
 
 export interface Options {
   clientId: string;
@@ -31,6 +32,7 @@ function matchIdentity(entry: Entry, userAddress: string): Identity {
     userAddress,
     addresses: [evm, pair.svm],
     ...(entry.promoIdentityHash ? { promoIdentityHash: entry.promoIdentityHash } : {}),
+    ...(entry.email ? { email: entry.email } : {}),
   };
 }
 

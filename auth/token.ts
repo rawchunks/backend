@@ -13,12 +13,20 @@ export const TRUSTED_ORIGINS: ReadonlySet<string> = new Set([
   'https://docs.rawchunks.space',
 ]);
 
+const LOCAL_ORIGIN_RE = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+const TRYCLOUDFLARE_ORIGIN_RE = /^https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)*\.trycloudflare\.com$/i;
+
+function isSandboxTunnelOrigin(origin: string): boolean {
+  return process.env.NETWORK_MODE !== 'mainnet' && TRYCLOUDFLARE_ORIGIN_RE.test(origin);
+}
+
 export function isTrustedOrigin(origin?: string | null): boolean {
   if (typeof origin !== 'string') return false;
   const trimmed = origin.trim();
   if (!trimmed) return false;
   if (TRUSTED_ORIGINS.has(trimmed)) return true;
-  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmed);
+  if (LOCAL_ORIGIN_RE.test(trimmed)) return true;
+  return isSandboxTunnelOrigin(trimmed);
 }
 
 export interface Payload {
@@ -119,8 +127,8 @@ function isProductionDomain(request: FastifyRequest): boolean {
 }
 
 function isLocalOrigin(request: FastifyRequest): boolean {
-  const origin = String(request.headers.origin || '').toLowerCase();
-  return /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+  const origin = String(request.headers.origin || '').trim().toLowerCase();
+  return LOCAL_ORIGIN_RE.test(origin) || isSandboxTunnelOrigin(origin);
 }
 
 function cookieAttributes(request: FastifyRequest, httpOnly: boolean, maxAge: number): string {
