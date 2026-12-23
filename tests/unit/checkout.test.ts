@@ -989,4 +989,252 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
     expect(noFx.json().packs.every((p: { eurCents: number | null }) => p.eurCents === null)).toBe(true);
   });
 
+  it('POST /api/checkout/sessions creates branded Managed Payments hosted_page sessions, reuses matching pack+currency, and expires/recreates on currency switch', async () => {
+    // 1. Eurozone auto-detected -> native EUR hosted_page with Managed Payments MoR, business_icon, and txcd_10105001
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { origin: 'https://app.rawchunks.space', 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-25', reuse: true, returnUrl: 'https://app.rawchunks.space/studio' },
+    });
+    expect(first.statusCode).toBe(200);
+    const created = first.json();
+    expect(created).toMatchObject({
+      stripeSessionId: 'cs_test_1',
+      checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_1',
+      purpose: 'topup',
+      packId: 'usd-25',
+      currency: 'eur',
+      unitAmountCents: 94,
+      amountCents: 2350,
+      creditAtomics: '25000000',
+      reused: false,
+    });
+
+    const [params, reqOpts] = sessionsCreate.mock.calls[0];
+    expect(reqOpts.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(params).toMatchObject({
+      ui_mode: 'hosted_page',
+      mode: 'payment',
+      currency: 'eur',
+      managed_payments: { enabled: true },
+      customer: 'cus_test_1',
+      branding_settings: {
+        background_color: '#0c0c0e',
+        button_color: '#00ff41',
+        border_style: 'rounded',
+        display_name: 'Rawchunks',
+        icon: { type: 'file', file: 'file_icon_test_1' },
+      },
+      success_url: `https://app.rawchunks.space/studio?checkout=return&session_id=${encodeURIComponent(created.id)}`,
+      cancel_url: 'https://app.rawchunks.space/studio?checkout=cancelled',
+    });
+    expect(params.adaptive_pricing).toBeUndefined();
+    expect(params.automatic_tax).toBeUndefined();
+    expect(params.customer_update).toBeUndefined();
+    expect(params.saved_payment_method_options).toBeUndefined();
+    expect(params.line_items).toEqual([
+      {
+        quantity: 25,
+        price_data: {
+          currency: 'eur',
+          unit_amount: 94,
+          tax_behavior: 'exclusive',
+          product_data: {
+            name: '2.5K CR — Rawchunks Credits',
+            description: 'Digital studio, streaming, and licensing credits · Never expire',
+            tax_code: 'txcd_10105001',
+          },
+        },
+      },
+    ]);
+
+    // 2. Reuse in same pack + currency ('eur') reuses open session without calling sessions.create again
+    const reused = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-25', reuse: true },
+    });
+    expect(reused.statusCode).toBe(200);
+    expect(reused.json()).toMatchObject({
+      id: created.id,
+      stripeSessionId: 'cs_test_1',
+      checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_1',
+      currency: 'eur',
+      unitAmountCents: 94,
+      reused: true,
+    });
+    expect(sessionsCreate).toHaveBeenCalledTimes(1);
+
+    // 3. Toggle to explicit currency: 'usd' with reuse: true -> expires EUR session and creates fresh USD session!
+    const switched = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-25', currency: 'usd', reuse: true },
+    });
+    expect(switched.statusCode).toBe(200);
+    expect(switched.json()).toMatchObject({
+      stripeSessionId: 'cs_test_2',
+      checkoutUrl: 'https://checkout.stripe.com/c/pay/cs_test_2',
+      currency: 'usd',
+      unitAmountCents: 100,
+      amountCents: 2500,
+      reused: false,
+    });
+    expect(sessionsExpire).toHaveBeenCalledWith('cs_test_1');
+    expect((await store.getSession(created.id))?.status).toBe('expired');
+    expect(sessionsCreate).toHaveBeenCalledTimes(2);
+
+    // 4. Advance clock past 20m reuse window -> expires stale open session and creates new one
+    clockMs += 21 * 60 * 1_000;
+    const afterWindow = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-10', currency: 'usd', reuse: true },
+    });
+    expect(afterWindow.statusCode).toBe(200);
+    expect(afterWindow.json()).toMatchObject({
+      stripeSessionId: 'cs_test_3',
+      packId: 'usd-10',
+      currency: 'usd',
+      reused: false,
+    });
+    expect(sessionsCreate).toHaveBeenCalledTimes(3);
+  });
+
+  it('handles FX unavailability cleanly: explicit EUR -> 503, auto-detected EUR -> USD', async () => {
+    resetFxQuoteCache();
+    rawRequest.mockRejectedValue(new Error('FX temporarily unavailable'));
+
+    // Explicit EUR request fails cleanly with 503 fx_rate_unavailable
+    const explicitEur = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-10', currency: 'eur' },
+    });
+    expect(explicitEur.statusCode).toBe(503);
+    expect(explicitEur.json().code).toBe('fx_rate_unavailable');
+    expect(sessionsCreate).not.toHaveBeenCalled();
+
+    // Auto-detected EUR without explicit currency degrades to native USD cleanly
+    const autoEur = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-10' },
+    });
+    expect(autoEur.statusCode).toBe(200);
+    expect(autoEur.json()).toMatchObject({
+      currency: 'usd',
+      unitAmountCents: 100,
+      amountCents: 1000,
+    });
+  });
+
+  it('enforces $2,000/day closed-loop card cap across balance, 24h minted lots, and open sessions', async () => {
+    creditsMock.getDailyCardCapUsage.mockResolvedValueOnce({
+      cardAvailable: 1_950_000_000n,
+      recent24hCardMinted: 1_950_000_000n,
+    });
+    const over = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-100', currency: 'usd' },
+    });
+    expect(over.statusCode).toBe(400);
+    expect(over.json().code).toBe('daily_limit_exceeded');
+    expect(sessionsCreate).not.toHaveBeenCalled();
+
+    creditsMock.getDailyCardCapUsage.mockResolvedValueOnce({
+      cardAvailable: 1_950_000_000n,
+      recent24hCardMinted: 0n,
+    });
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-10', currency: 'usd' },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(sessionsCreate.mock.calls[0][0].line_items[0].quantity).toBe(10);
+
+    creditsMock.getDailyCardCapUsage.mockResolvedValueOnce({
+      cardAvailable: 0n,
+      recent24hCardMinted: 1_950_000_000n,
+    });
+    const blockedByOpen = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-100', currency: 'usd' },
+    });
+    expect(blockedByOpen.statusCode).toBe(400);
+    expect(blockedByOpen.json().code).toBe('daily_limit_exceeded');
+  });
+
+  it('enforces pre-Stripe 409 license guards and converts EUR license charges while keeping USD creditAtomics', async () => {
+    authState.identity = { owner: CREATOR_EVM, userAddress: CREATOR_EVM, addresses: [CREATOR_EVM], email: 'c@r.space' };
+    const ownRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id },
+    });
+    expect(ownRes.statusCode).toBe(409);
+    expect(ownRes.json().code).toBe('own_song');
+    expect(sessionsCreate).not.toHaveBeenCalled();
+
+    authState.identity = { owner: USER_EVM, userAddress: USER_EVM, addresses: [USER_EVM, USER_SVM], email: 'buyer@r.space' };
+
+    licensesMock.hasOffChainLicense.mockResolvedValueOnce(true);
+    const dupRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id },
+    });
+    expect(dupRes.statusCode).toBe(409);
+    expect(dupRes.json().code).toBe('already_licensed');
+    expect(sessionsCreate).not.toHaveBeenCalled();
+
+    licensesMock.countLicensesForSong.mockResolvedValueOnce(5);
+    const soldRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id },
+    });
+    expect(soldRes.statusCode).toBe(409);
+    expect(soldRes.json().code).toBe('sold_out');
+    expect(sessionsCreate).not.toHaveBeenCalled();
+
+    // Native EUR license: $12.50 (1250 USD cents) * 94 / 100 = 1175 EUR cents, creditAtomics stays 12_500_000 (USD)!
+    const eurRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id },
+    });
+    expect(eurRes.statusCode).toBe(200);
+    expect(eurRes.json()).toMatchObject({
+      purpose: 'license',
+      songId: SAMPLE_SONG.id,
+      currency: 'eur',
+      unitAmountCents: 1175,
+      amountCents: 1175,
+      creditAtomics: '12500000',
+    });
+    expect(sessionsCreate.mock.calls[0][0]).toMatchObject({
+      ui_mode: 'hosted_page',
+      managed_payments: { enabled: true },
+    });
+    expect(sessionsCreate.mock.calls[0][0].line_items[0]).toMatchObject({
+      quantity: 1,
+      price_data: {
+        currency: 'eur',
+        unit_amount: 1175,
+        tax_behavior: 'exclusive',
+        product_data: { tax_code: 'txcd_10401000' },
+      },
+    });
+  });
+
 });

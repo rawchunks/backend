@@ -379,6 +379,146 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
     return { currency: 'eur', eurUnitCents };
   }
 
+  async function ensureCustomer(
+    mode: Mode,
+    owner: string,
+    email?: string | null,
+  ): Promise<string> {
+    const store = getStore();
+    const existing = await store.getCustomer(owner);
+    if (existing) return existing.stripeCustomerId;
+
+    const stripe = getStripe(mode);
+    let created: Stripe.Customer;
+    try {
+      created = await stripe.customers.create(
+        {
+          ...(email ? { email } : {}),
+          metadata: {
+            environment: mode,
+            owner,
+          },
+        },
+        { idempotencyKey: randomUUID() },
+      );
+    } catch (err) {
+      throw mapStripeError(err, 'Unable to initialize customer profile for checkout.');
+    }
+
+    const stored = await store.upsertCustomer(owner, created.id);
+    return stored.stripeCustomerId;
+  }
+
+  async function enforceDailyCardCap(
+    mode: Mode,
+    owner: string,
+    requestedAtomics: bigint,
+    excludeSessionId?: string,
+  ): Promise<number> {
+    const store = getStore();
+    const credits = getCredits();
+
+    const [{ cardAvailable, recent24hCardMinted }, openTopupAtomics] = await Promise.all([
+      credits.getDailyCardCapUsage(mode, owner),
+      store.sumOpenTopupAtomics(owner, excludeSessionId),
+    ]);
+
+    const baseline = cardAvailable > recent24hCardMinted ? cardAvailable : recent24hCardMinted;
+    const projected = baseline + openTopupAtomics + requestedAtomics;
+    if (projected > DAILY_CARD_CAP_ATOMICS) {
+      throw new Failure(
+        'This purchase exceeds the $2,000 daily card credit limit.',
+        400,
+        'daily_limit_exceeded',
+        false,
+      );
+    }
+
+    const remainingAtomics = DAILY_CARD_CAP_ATOMICS - baseline - openTopupAtomics;
+    const remainingDollars = Number(remainingAtomics / ATOMICS_PER_DOLLAR);
+    return Math.max(10, Math.min(100, remainingDollars));
+  }
+
+  async function resolveBrandingIcon(mode: Mode, stripe: Stripe): Promise<string | null> {
+    if (opts.stripe) {
+      if (typeof stripe.files?.list !== 'function') return null;
+    }
+    const now = nowFn();
+    const cached = brandingIconCache.get(mode);
+    if (cached && cached.expiresAt > now) {
+      return cached.fileId;
+    }
+    if (typeof stripe.files?.list !== 'function') return null;
+    try {
+      const files = await stripe.files.list({ purpose: 'business_icon', limit: 1 });
+      const fileId = files.data?.[0]?.id ?? null;
+      brandingIconCache.set(mode, { fileId, expiresAt: now + BRANDING_ICON_TTL_MS });
+      return fileId;
+    } catch {
+      return null;
+    }
+  }
+
+  async function reconcileFulfillment(
+    mode: Mode,
+    session: Session,
+    remote: Stripe.Checkout.Session,
+  ): Promise<Session> {
+    const store = getStore();
+    if (session.status === 'fulfilled') return session;
+
+    const { paymentIntentId, chargeId } = extractPaymentRefs(remote);
+    const networkMode = modeToNetworkMode(mode);
+    const nonTaxFeeEurCents = extractStripeNonTaxFeeEurCents(remote);
+    const credits = getCredits();
+
+    if (session.purpose === 'topup') {
+      const settled = resolveSettledTopup(remote);
+      await credits.mintLot({
+        env: mode,
+        id: `checkout:${session.id}`,
+        owner: session.owner,
+        captureId: `stripe-session:${session.stripeSessionId}`,
+        amount: settled.creditAtomics,
+        source: 'card',
+        stripeSessionId: session.stripeSessionId,
+        stripeChargeId: chargeId,
+      });
+      if (nonTaxFeeEurCents !== null && nonTaxFeeEurCents > 0 && typeof credits.recordPlatformFee === 'function') {
+        await credits.recordPlatformFee(mode, `fee:${session.stripeSessionId}`, nonTaxFeeEurCents);
+      }
+      const updated = await store.markSessionFulfilled(session.id, {
+        creditAtomics: settled.creditAtomics,
+        packId: settled.packId ?? session.packId,
+        stripePaymentIntentId: paymentIntentId,
+        stripeChargeId: chargeId,
+      });
+      return updated ?? session;
+    }
+
+    if (!session.songId) {
+      throw new Failure('Checkout session is missing licensed track reference.', 500, 'corrupted_state', false);
+    }
+
+    await getLicenses().grantLicenseFromCheckout({
+      mode: networkMode,
+      songId: session.songId,
+      licenseeOwner: session.owner,
+      stripeSessionId: session.stripeSessionId,
+      grossAtomics: session.creditAtomics,
+    });
+    if (nonTaxFeeEurCents !== null && nonTaxFeeEurCents > 0 && typeof credits.recordPlatformFee === 'function') {
+      await credits.recordPlatformFee(mode, `fee:${session.stripeSessionId}`, nonTaxFeeEurCents);
+    }
+
+    const updated = await store.markSessionFulfilled(session.id, {
+      creditAtomics: session.creditAtomics,
+      stripePaymentIntentId: paymentIntentId,
+      stripeChargeId: chargeId,
+    });
+    return updated ?? session;
+  }
+
   app.get('/checkout/config', async (req, reply) => {
     const mode = resolveMode();
     let cfg: { publishableKey: string } | null = null;
@@ -418,4 +558,303 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
     };
   });
 
+  app.post('/checkout/sessions', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(createSessionSchema, req.body);
+    const mode = resolveMode();
+    const networkMode = getNetworkMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+    const stripe = getStripe(mode);
+    const origin = resolveTrustedOrigin(req.headers);
+    const customerEmail = normalizeEmail(body.email) ?? normalizeEmail(identity.email);
+
+    if (body.purpose === 'topup') {
+      const pack = findPack(body.packId);
+      if (!pack) {
+        throw new Failure('Selected credit pack is not supported.', 400, 'invalid_pack', false);
+      }
+
+      const { currency, eurUnitCents } = await resolveCheckoutCurrency(mode, req.headers, body.currency);
+      const qty = Math.round(pack.amountCents / 100);
+      const unitAmountCents = currency === 'eur' ? eurUnitCents! : 100;
+
+      const stale = await store.expireStaleOpenSessions(owner, DEFAULT_REUSE_WINDOW_MS);
+      for (const expired of stale) {
+        void stripe.checkout.sessions.expire(expired.stripeSessionId).catch(() => {});
+      }
+
+      if (body.reuse === true) {
+        const existing = await store.getLatestOpenTopupSession(owner, DEFAULT_REUSE_WINDOW_MS, pack.id);
+        if (existing && existing.packId === pack.id) {
+          try {
+            const remote = await stripe.checkout.sessions.retrieve(existing.stripeSessionId, {
+              expand: ['payment_intent.latest_charge.balance_transaction', 'line_items'],
+            });
+            const remoteCurrency = typeof remote.currency === 'string' ? remote.currency.toLowerCase() : '';
+            if (
+              remote.status === 'open' &&
+              remoteCurrency === currency &&
+              typeof remote.url === 'string' &&
+              remote.url.length > 0 &&
+              (remote.expires_at ?? 0) * 1_000 > nowFn() + REUSE_MIN_REMAINING_MS
+            ) {
+              await enforceDailyCardCap(mode, owner, pack.amountAtomics, existing.id);
+              const remoteUnitAmount = remote.line_items?.data?.[0]?.price?.unit_amount;
+              const resolvedUnitAmount =
+                typeof remoteUnitAmount === 'number' && Number.isInteger(remoteUnitAmount) && remoteUnitAmount > 0
+                  ? remoteUnitAmount
+                  : unitAmountCents;
+              return {
+                id: existing.id,
+                stripeSessionId: existing.stripeSessionId,
+                checkoutUrl: remote.url,
+                status: 'open' as const,
+                purpose: 'topup' as const,
+                packId: existing.packId ?? pack.id,
+                currency,
+                unitAmountCents: resolvedUnitAmount,
+                creditAtomics: String(existing.creditAtomics),
+                amountAtomics: String(existing.creditAtomics),
+                amountCents: qty * resolvedUnitAmount,
+                reused: true,
+                ...(typeof remote.expires_at === 'number' ? { expiresAt: remote.expires_at } : {}),
+              };
+            }
+            if (remote.payment_status === 'paid') {
+              await reconcileFulfillment(mode, existing, remote);
+            } else {
+              if (remote.status === 'open') {
+                await stripe.checkout.sessions.expire(existing.stripeSessionId).catch(() => {});
+              }
+              await store.markSessionExpired(existing.id);
+            }
+          } catch {
+            await store.markSessionExpired(existing.id);
+          }
+        }
+      }
+
+      await enforceDailyCardCap(mode, owner, pack.amountAtomics);
+      const [stripeCustomerId, iconFileId] = await Promise.all([
+        ensureCustomer(mode, owner, customerEmail),
+        resolveBrandingIcon(mode, stripe),
+      ]);
+      const sessionId = randomUUID();
+      const returnBase = resolveReturnBase(origin, body.returnUrl);
+      const successUrl = `${returnBase}?checkout=return&session_id=${encodeURIComponent(sessionId)}`;
+      const cancelUrl = `${returnBase}?checkout=cancelled`;
+
+      let stripeSession: Stripe.Checkout.Session;
+      try {
+        stripeSession = await stripe.checkout.sessions.create(
+          {
+            ui_mode: 'hosted_page',
+            mode: 'payment',
+            currency,
+            managed_payments: { enabled: true },
+            customer: stripeCustomerId,
+            branding_settings: buildBrandingSettings(iconFileId),
+            success_url: successUrl,
+            cancel_url: cancelUrl,
+            client_reference_id: sessionId,
+            line_items: [
+              {
+                quantity: qty,
+                price_data: {
+                  currency,
+                  unit_amount: unitAmountCents,
+                  tax_behavior: 'exclusive',
+                  product_data: {
+                    name: `${pack.label} — Rawchunks Credits`,
+                    description: 'Digital studio, streaming, and licensing credits · Never expire',
+                    tax_code: CREDITS_TAX_CODE,
+                  },
+                },
+              },
+            ],
+            metadata: {
+              environment: mode,
+              sessionId,
+              owner,
+              purpose: 'topup',
+              packId: pack.id,
+              currency,
+              creditAtomics: String(pack.amountAtomics),
+            },
+          },
+          { idempotencyKey: randomUUID() },
+        );
+      } catch (err) {
+        throw mapStripeError(err, 'Unable to initialize card checkout.');
+      }
+
+      if (!stripeSession.url) {
+        throw new Failure('Card checkout could not be initialized.', 502, 'checkout_init_failed', true);
+      }
+
+      await store.createSession({
+        id: sessionId,
+        stripeSessionId: stripeSession.id,
+        owner,
+        purpose: 'topup',
+        packId: pack.id,
+        creditAtomics: pack.amountAtomics,
+      });
+
+      return {
+        id: sessionId,
+        stripeSessionId: stripeSession.id,
+        checkoutUrl: stripeSession.url,
+        status: 'open' as const,
+        purpose: 'topup' as const,
+        packId: pack.id,
+        currency,
+        unitAmountCents,
+        creditAtomics: String(pack.amountAtomics),
+        amountAtomics: String(pack.amountAtomics),
+        amountCents: qty * unitAmountCents,
+        reused: false,
+        ...(typeof stripeSession.expires_at === 'number' ? { expiresAt: stripeSession.expires_at } : {}),
+      };
+    }
+
+    // purpose === 'license'
+    const song = await getSong(body.songId);
+    if (!song) {
+      throw new Failure('Track was not found.', 404, 'song_not_found', false);
+    }
+    if (!song.public || song.is_remix || song.source) {
+      throw new Failure('This track is not available for licensing.', 409, 'not_licensable', false);
+    }
+    if (typeof song.licenses !== 'number' || !Number.isInteger(song.licenses) || song.licenses <= 0) {
+      throw new Failure('All licenses for this track have been claimed.', 409, 'sold_out', false);
+    }
+
+    const ownerAddresses = new Set<string>([owner, ...identity.addresses.map(normalizeOwner)]);
+    const normalizedCreator = normalizeOwner(song.creator);
+    let isOwnSong = ownerAddresses.has(normalizedCreator);
+    if (!isOwnSong) {
+      const creatorPair = await lookupWalletPair(song.creator).catch(() => null);
+      if (creatorPair) {
+        const creatorEvm = creatorPair.evmAddress ? normalizeOwner(creatorPair.evmAddress) : '';
+        const creatorSvm = creatorPair.svmAddress ? normalizeOwner(creatorPair.svmAddress) : '';
+        isOwnSong = (Boolean(creatorEvm) && ownerAddresses.has(creatorEvm)) ||
+          (Boolean(creatorSvm) && ownerAddresses.has(creatorSvm));
+      }
+    }
+    if (isOwnSong) {
+      throw new Failure('You cannot purchase a license for your own track.', 409, 'own_song', false);
+    }
+
+    const licenses = getLicenses();
+    const [alreadyLicensed, issuedCount] = await Promise.all([
+      licenses.hasOffChainLicense(networkMode, song.id, owner),
+      licenses.countLicensesForSong(networkMode, song.id),
+    ]);
+
+    if (alreadyLicensed) {
+      throw new Failure('You already hold a license for this track.', 409, 'already_licensed', false);
+    }
+    if (issuedCount >= song.licenses) {
+      throw new Failure('All licenses for this track have been claimed.', 409, 'sold_out', false);
+    }
+
+    if (typeof song.license_price !== 'number' || !Number.isFinite(song.license_price)) {
+      throw new Failure('Track license price is invalid for card checkout.', 400, 'invalid_license_price', false);
+    }
+    const priceCents = Math.round(song.license_price * 100);
+    if (!Number.isSafeInteger(priceCents) || priceCents < MIN_LICENSE_CENTS) {
+      throw new Failure('Track license price is invalid for card checkout.', 400, 'invalid_license_price', false);
+    }
+    const creditAtomics = BigInt(priceCents) * ATOMICS_PER_CENT;
+
+    const { currency, eurUnitCents } = await resolveCheckoutCurrency(mode, req.headers, body.currency);
+    const unitAmountCents =
+      currency === 'eur'
+        ? Math.max(MIN_LICENSE_CENTS, Math.round((priceCents * eurUnitCents!) / 100))
+        : priceCents;
+
+    const [stripeCustomerId, iconFileId] = await Promise.all([
+      ensureCustomer(mode, owner, customerEmail),
+      resolveBrandingIcon(mode, stripe),
+    ]);
+    const sessionId = randomUUID();
+    const returnBase = resolveReturnBase(origin, body.returnUrl);
+    const successUrl = `${returnBase}?checkout=return&session_id=${encodeURIComponent(sessionId)}`;
+    const cancelUrl = `${returnBase}?checkout=cancelled`;
+
+    let stripeSession: Stripe.Checkout.Session;
+    try {
+      stripeSession = await stripe.checkout.sessions.create(
+        {
+          ui_mode: 'hosted_page',
+          mode: 'payment',
+          currency,
+          managed_payments: { enabled: true },
+          customer: stripeCustomerId,
+          branding_settings: buildBrandingSettings(iconFileId),
+          success_url: successUrl,
+          cancel_url: cancelUrl,
+          client_reference_id: sessionId,
+          line_items: [
+            {
+              quantity: 1,
+              price_data: {
+                currency,
+                unit_amount: unitAmountCents,
+                tax_behavior: 'exclusive',
+                product_data: {
+                  name: `${song.title} — Remix License`,
+                  description: 'Non-exclusive remix and commercial usage license',
+                  tax_code: LICENSE_TAX_CODE,
+                },
+              },
+            },
+          ],
+          metadata: {
+            environment: mode,
+            sessionId,
+            owner,
+            purpose: 'license',
+            songId: song.id,
+            currency,
+            creditAtomics: String(creditAtomics),
+          },
+        },
+        { idempotencyKey: randomUUID() },
+      );
+    } catch (err) {
+      throw mapStripeError(err, 'Unable to initialize license checkout.');
+    }
+
+    if (!stripeSession.url) {
+      throw new Failure('Card checkout could not be initialized.', 502, 'checkout_init_failed', true);
+    }
+
+    await store.createSession({
+      id: sessionId,
+      stripeSessionId: stripeSession.id,
+      owner,
+      purpose: 'license',
+      songId: song.id,
+      creditAtomics,
+    });
+
+    return {
+      id: sessionId,
+      stripeSessionId: stripeSession.id,
+      checkoutUrl: stripeSession.url,
+      status: 'open' as const,
+      purpose: 'license' as const,
+      songId: song.id,
+      currency,
+      unitAmountCents,
+      creditAtomics: String(creditAtomics),
+      amountAtomics: String(creditAtomics),
+      amountCents: unitAmountCents,
+      reused: false,
+      ...(typeof stripeSession.expires_at === 'number' ? { expiresAt: stripeSession.expires_at } : {}),
+    };
+  });
 };
