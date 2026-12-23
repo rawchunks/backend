@@ -340,3 +340,291 @@ export function platformPayoutStore(): PlatformStore {
   return cachedPlatformStore;
 }
 
+const localLocks = new Set<string>();
+
+async function withPayoutLock<T>(mode: Mode, fn: () => Promise<T>): Promise<{ acquired: boolean; value?: T }> {
+  const key = `lock:platform-payout:${mode}`;
+  if (process.env.VITEST || typeof valkey?.set !== 'function') {
+    if (localLocks.has(key)) return { acquired: false };
+    localLocks.add(key);
+    try {
+      return { acquired: true, value: await fn() };
+    } finally {
+      localLocks.delete(key);
+    }
+  }
+
+  const token = randomUUID();
+  const acquired = await valkey.set(key, token, 'PX', LOCK_TTL_MS, 'NX');
+  if (acquired !== 'OK') return { acquired: false };
+  try {
+    return { acquired: true, value: await fn() };
+  } finally {
+    await valkey.eval(RELEASE_LOCK_LUA, 1, key, token).catch(() => {});
+  }
+}
+
+async function computeState(mode: Mode, deps: PlatformDeps = {}) {
+  const store = deps.store ?? platformPayoutStore();
+  const stripe = deps.stripe ?? getStripeClient(mode);
+  const getMetrics = deps.getMetrics ?? ((env: Environment) => creditStore().getPlatformTreasuryMetrics(env));
+  const sumActiveCreators =
+    deps.sumActiveCreatorPayouts ?? (() => payoutsStore().sumActiveCreatorPayoutsAtomics());
+  const resolveEurRate =
+    deps.getEurUnitCents ??
+    ((m: Mode) => getUsdToEurUnitCents(m, { stripe: deps.stripe, now: deps.now }));
+
+  const [balance, metrics, activeCreatorPayoutsAtomics, paidOutEurCents, eurUnitCents, recentPayouts] =
+    await Promise.all([
+      stripe.balance.retrieve(),
+      getMetrics(mode),
+      sumActiveCreators(),
+      store.sumCommittedEurCents(),
+      resolveEurRate(mode),
+      store.listPayouts(25),
+    ]);
+
+  if (!eurUnitCents || eurUnitCents <= 0) {
+    throw new Failure(
+      'Unable to obtain EUR conversion rate for platform payout.',
+      503,
+      'fx_rate_unavailable',
+      true,
+    );
+  }
+
+  const stripeAvailableEurCents = Math.max(0, sumCurrencyCents(balance.available, 'eur'));
+  const stripePendingEurCents = Math.max(0, sumCurrencyCents(balance.pending, 'eur'));
+  const hasInstantBucket = Array.isArray(balance.instant_available);
+  const stripeInstantAvailableEurCents = hasInstantBucket
+    ? Math.max(0, sumCurrencyCents(balance.instant_available, 'eur'))
+    : 0;
+
+  const creatorReserveAtomics = metrics.creatorLiabilityAtomics + activeCreatorPayoutsAtomics;
+  const creatorReserveEurCents = usdAtomicsToEurCentsCeil(creatorReserveAtomics, eurUnitCents);
+
+  const earnedEurCents = usdAtomicsToEurCentsFloor(metrics.earnedAtomics, eurUnitCents);
+  const earnedNetEurCents = Math.max(0, earnedEurCents - metrics.feesEurCents - paidOutEurCents);
+
+  const instantHeadroomEurCents = Math.max(0, stripeInstantAvailableEurCents - creatorReserveEurCents);
+  const standardHeadroomEurCents = Math.max(0, stripeAvailableEurCents - creatorReserveEurCents);
+
+  const instantWithdrawableEurCents = Math.min(earnedNetEurCents, instantHeadroomEurCents);
+  const standardWithdrawableEurCents = Math.min(earnedNetEurCents, standardHeadroomEurCents);
+  const withdrawableEurCents = Math.max(instantWithdrawableEurCents, standardWithdrawableEurCents);
+
+  return {
+    store,
+    stripe,
+    summary: {
+      mode,
+      currency: 'eur' as const,
+      eurUnitCents,
+      earnedAtomics: String(metrics.earnedAtomics),
+      earnedEurCents,
+      feesEurCents: metrics.feesEurCents,
+      paidOutEurCents,
+      earnedNetEurCents,
+      creatorReserveAtomics: String(creatorReserveAtomics),
+      creatorReserveEurCents,
+      stripeAvailableEurCents,
+      stripePendingEurCents,
+      stripeInstantAvailableEurCents,
+      instantEligible: hasInstantBucket,
+      instantWithdrawableEurCents,
+      standardWithdrawableEurCents,
+      withdrawableEurCents,
+      minPayoutEurCents: MIN_EUR_PAYOUT_CENTS,
+      payouts: recentPayouts.map(projectPlatformPayout),
+    } satisfies PlatformSummary,
+  };
+}
+
+export async function getPlatformPayoutSummary(
+  mode: Mode = resolveMode(),
+  deps: PlatformDeps = {},
+): Promise<PlatformSummary> {
+  const { summary } = await computeState(mode, deps);
+  return summary;
+}
+
+export interface ExecutePlatformPayoutInput {
+  mode?: Mode;
+  trigger: Trigger;
+  amountCents?: number;
+  method?: PayoutMethod;
+  deps?: PlatformDeps;
+}
+
+export interface ExecutePlatformPayoutResult {
+  executed: boolean;
+  skippedReason?: 'locked' | 'below_minimum' | 'insufficient_headroom';
+  payouts: PlatformPayout[];
+  summary: PlatformSummary | null;
+}
+
+export async function executePlatformPayout(
+  input: ExecutePlatformPayoutInput,
+): Promise<ExecutePlatformPayoutResult> {
+  const mode = input.mode ?? resolveMode();
+  const deps = input.deps ?? {};
+
+  const lockResult = await withPayoutLock(mode, async (): Promise<ExecutePlatformPayoutResult> => {
+    const { store, stripe, summary } = await computeState(mode, deps);
+
+    const requestedAmount = input.amountCents;
+    if (requestedAmount !== undefined) {
+      if (!Number.isSafeInteger(requestedAmount) || requestedAmount < MIN_EUR_PAYOUT_CENTS) {
+        throw new Failure('Minimum platform payout amount is €1.00.', 400, 'amount_below_minimum', false);
+      }
+    }
+
+    const plans: Array<{ method: PayoutMethod; amountCents: number }> = [];
+    let remainingBudget = requestedAmount ?? summary.earnedNetEurCents;
+
+    if (input.method === 'instant') {
+      const amt = Math.min(remainingBudget, summary.instantWithdrawableEurCents);
+      if (amt >= MIN_EUR_PAYOUT_CENTS) plans.push({ method: 'instant', amountCents: amt });
+    } else if (input.method === 'standard') {
+      const amt = Math.min(remainingBudget, summary.standardWithdrawableEurCents);
+      if (amt >= MIN_EUR_PAYOUT_CENTS) plans.push({ method: 'standard', amountCents: amt });
+    } else {
+      // Automatic mode: instant first when Stripe unlocks instant_available, then standard SEPA on cleared funds
+      const instantAmt = Math.min(remainingBudget, summary.instantWithdrawableEurCents);
+      if (instantAmt >= MIN_EUR_PAYOUT_CENTS) {
+        plans.push({ method: 'instant', amountCents: instantAmt });
+        remainingBudget -= instantAmt;
+      }
+      const remainingStandardCap = Math.max(
+        0,
+        summary.standardWithdrawableEurCents - (plans[0]?.amountCents ?? 0),
+      );
+      const standardAmt = Math.min(remainingBudget, remainingStandardCap);
+      if (standardAmt >= MIN_EUR_PAYOUT_CENTS) {
+        plans.push({ method: 'standard', amountCents: standardAmt });
+      }
+    }
+
+    if (plans.length === 0) {
+      return {
+        executed: false,
+        skippedReason: summary.withdrawableEurCents > 0 ? 'below_minimum' : 'insufficient_headroom',
+        payouts: [],
+        summary,
+      };
+    }
+
+    const createdPayouts: PlatformPayout[] = [];
+    for (const plan of plans) {
+      const payoutId = randomUUID();
+      await store.createPayout({
+        id: payoutId,
+        amountCents: plan.amountCents,
+        currency: 'eur',
+        method: plan.method,
+      });
+
+      try {
+        const remote = await stripe.payouts.create(
+          {
+            amount: plan.amountCents,
+            currency: 'eur',
+            method: plan.method,
+            statement_descriptor: STATEMENT_DESCRIPTOR,
+            metadata: {
+              platform: 'rawchunks',
+              environment: mode,
+              payoutId,
+              trigger: input.trigger,
+            },
+          },
+          { idempotencyKey: `platform-payout:${mode}:${payoutId}` },
+        );
+        const mappedStatus: PayoutStatus =
+          remote.status === 'paid' ? 'paid' : remote.status === 'failed' || remote.status === 'canceled' ? 'failed' : 'submitted';
+        const saved =
+          (await store.markSubmitted(payoutId, remote.id, mappedStatus)) ??
+          (await store.listPayouts(1))[0];
+        if (saved) createdPayouts.push(saved);
+      } catch (err) {
+        const mapped = mapStripeError(err, 'Unable to execute platform payout.');
+        await store.markFailedById(payoutId, mapped.message);
+        if (input.trigger === 'admin') throw mapped;
+      }
+    }
+
+    const refreshed = await getPlatformPayoutSummary(mode, deps);
+    return {
+      executed: createdPayouts.length > 0,
+      payouts: createdPayouts,
+      summary: refreshed,
+    };
+  });
+
+  if (!lockResult.acquired || !lockResult.value) {
+    return {
+      executed: false,
+      skippedReason: 'locked',
+      payouts: [],
+      summary: null,
+    };
+  }
+  return lockResult.value;
+}
+
+const coalescedTimers = new Map<Mode, ReturnType<typeof setTimeout>>();
+
+export function scheduleImmediatePlatformPayout(mode: Mode = resolveMode(), deps?: PlatformDeps): void {
+  if (process.env.VITEST && !deps) return;
+  if (coalescedTimers.has(mode)) return;
+  const timer = setTimeout(() => {
+    coalescedTimers.delete(mode);
+    void executePlatformPayout({ mode, trigger: 'spend', deps }).catch((err) => {
+      console.warn(
+        '[PlatformPayout] Immediate payout trigger skipped/will retry:',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }, COALESCE_DELAY_MS);
+  timer.unref?.();
+  coalescedTimers.set(mode, timer);
+}
+
+export async function handlePlatformPayoutWebhook(
+  mode: Mode,
+  event: Stripe.Event,
+  deps: PlatformDeps = {},
+): Promise<boolean> {
+  const store = deps.store ?? platformPayoutStore();
+  if (event.type === 'balance.available') {
+    await executePlatformPayout({ mode, trigger: 'webhook', deps }).catch((err) => {
+      console.warn(
+        '[PlatformPayout] balance.available sweep failed (will retry):',
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+    return true;
+  }
+
+  if (event.type === 'payout.paid') {
+    const payout = event.data.object as Stripe.Payout;
+    if (typeof payout?.id === 'string' && payout.id) {
+      await store.markPaidByStripeId(payout.id);
+    }
+    return true;
+  }
+
+  if (event.type === 'payout.failed' || event.type === 'payout.canceled') {
+    const payout = event.data.object as Stripe.Payout;
+    if (typeof payout?.id === 'string' && payout.id) {
+      const reason =
+        (typeof payout.failure_message === 'string' && payout.failure_message.trim()) ||
+        (typeof payout.failure_code === 'string' && payout.failure_code.trim()) ||
+        event.type;
+      await store.markFailedByStripeId(payout.id, reason);
+    }
+    return true;
+  }
+
+  return false;
+}
