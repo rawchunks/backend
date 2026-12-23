@@ -79,6 +79,165 @@ export interface Options {
   now?: () => number;
 }
 
+interface IbanSpec {
+  readonly length: number;
+  readonly currency: string;
+  readonly bankStart: number;
+  readonly bankEnd: number;
+}
+
+const IBAN_SPECS: Readonly<Record<string, IbanSpec>> = {
+  AT: { length: 20, currency: 'eur', bankStart: 4, bankEnd: 9 },
+  BE: { length: 16, currency: 'eur', bankStart: 4, bankEnd: 7 },
+  BG: { length: 22, currency: 'bgn', bankStart: 4, bankEnd: 12 },
+  CH: { length: 21, currency: 'chf', bankStart: 4, bankEnd: 9 },
+  CY: { length: 28, currency: 'eur', bankStart: 4, bankEnd: 12 },
+  CZ: { length: 24, currency: 'czk', bankStart: 4, bankEnd: 8 },
+  DE: { length: 22, currency: 'eur', bankStart: 4, bankEnd: 12 },
+  DK: { length: 18, currency: 'dkk', bankStart: 4, bankEnd: 8 },
+  EE: { length: 20, currency: 'eur', bankStart: 4, bankEnd: 6 },
+  ES: { length: 24, currency: 'eur', bankStart: 4, bankEnd: 12 },
+  FI: { length: 18, currency: 'eur', bankStart: 4, bankEnd: 10 },
+  FR: { length: 27, currency: 'eur', bankStart: 4, bankEnd: 14 },
+  GB: { length: 22, currency: 'gbp', bankStart: 4, bankEnd: 14 },
+  GR: { length: 27, currency: 'eur', bankStart: 4, bankEnd: 11 },
+  HR: { length: 21, currency: 'eur', bankStart: 4, bankEnd: 11 },
+  HU: { length: 28, currency: 'huf', bankStart: 4, bankEnd: 11 },
+  IE: { length: 22, currency: 'eur', bankStart: 4, bankEnd: 14 },
+  IT: { length: 27, currency: 'eur', bankStart: 5, bankEnd: 15 },
+  LI: { length: 21, currency: 'chf', bankStart: 4, bankEnd: 9 },
+  LT: { length: 20, currency: 'eur', bankStart: 4, bankEnd: 9 },
+  LU: { length: 20, currency: 'eur', bankStart: 4, bankEnd: 7 },
+  LV: { length: 21, currency: 'eur', bankStart: 4, bankEnd: 8 },
+  MT: { length: 31, currency: 'eur', bankStart: 4, bankEnd: 13 },
+  NL: { length: 18, currency: 'eur', bankStart: 4, bankEnd: 8 },
+  NO: { length: 15, currency: 'nok', bankStart: 4, bankEnd: 8 },
+  PL: { length: 28, currency: 'pln', bankStart: 4, bankEnd: 12 },
+  PT: { length: 25, currency: 'eur', bankStart: 4, bankEnd: 12 },
+  RO: { length: 24, currency: 'ron', bankStart: 4, bankEnd: 8 },
+  SE: { length: 24, currency: 'sek', bankStart: 4, bankEnd: 7 },
+  SI: { length: 19, currency: 'eur', bankStart: 4, bankEnd: 9 },
+  SK: { length: 24, currency: 'eur', bankStart: 4, bankEnd: 8 },
+};
+
+const IBAN_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+const IBAN_CACHE_MAX = 2_000;
+const IBAN_FETCH_TIMEOUT_MS = 3_000;
+const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
+
+const ALLOWED_DOCUMENT_MIMES: ReadonlyMap<string, string> = new Map([
+  ['image/jpeg', 'jpg'],
+  ['image/png', 'png'],
+  ['application/pdf', 'pdf'],
+]);
+
+interface IbanCacheEntry {
+  value: IbanDirectoryResult;
+  expiresAt: number;
+}
+
+const ibanBankCache = new Map<string, IbanCacheEntry>();
+
+export function resetIbanCache(): void {
+  ibanBankCache.clear();
+}
+
+export function cleanIban(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === ' ' || ch === '-' || ch === '\t') continue;
+    out += ch.toUpperCase();
+  }
+  return out;
+}
+
+function isAsciiUpperLetter(code: number): boolean {
+  return code >= 65 && code <= 90;
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+export function validateIbanChecksum(clean: string): {
+  valid: boolean;
+  country: string | null;
+  currency: string | null;
+  spec: IbanSpec | null;
+} {
+  if (clean.length < 4 || clean.length > 34) {
+    return { valid: false, country: null, currency: null, spec: null };
+  }
+  const c0 = clean.charCodeAt(0);
+  const c1 = clean.charCodeAt(1);
+  if (!isAsciiUpperLetter(c0) || !isAsciiUpperLetter(c1)) {
+    return { valid: false, country: null, currency: null, spec: null };
+  }
+  const country = clean.slice(0, 2);
+  const spec = IBAN_SPECS[country] ?? null;
+  if (!spec || clean.length !== spec.length) {
+    return { valid: false, country, currency: spec?.currency ?? null, spec };
+  }
+  if (!isAsciiDigit(clean.charCodeAt(2)) || !isAsciiDigit(clean.charCodeAt(3))) {
+    return { valid: false, country, currency: spec.currency, spec };
+  }
+  for (let i = 4; i < clean.length; i += 1) {
+    const code = clean.charCodeAt(i);
+    if (!isAsciiDigit(code) && !isAsciiUpperLetter(code)) {
+      return { valid: false, country, currency: spec.currency, spec };
+    }
+  }
+
+  const rearranged = clean.slice(4) + clean.slice(0, 4);
+  let remainder = 0;
+  for (let i = 0; i < rearranged.length; i += 1) {
+    const code = rearranged.charCodeAt(i);
+    if (isAsciiDigit(code)) {
+      remainder = (remainder * 10 + (code - 48)) % 97;
+    } else if (isAsciiUpperLetter(code)) {
+      remainder = (remainder * 100 + (code - 55)) % 97;
+    } else {
+      return { valid: false, country, currency: spec.currency, spec };
+    }
+  }
+
+  return {
+    valid: remainder === 1,
+    country,
+    currency: spec.currency,
+    spec,
+  };
+}
+
+async function defaultFetchOpenIban(clean: string): Promise<IbanDirectoryResult | null> {
+  const url = `https://openiban.com/validate/${encodeURIComponent(clean)}?getBIC=true&validateBankCode=true`;
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(IBAN_FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      valid?: unknown;
+      bankData?: { name?: unknown; bic?: unknown } | null;
+    };
+    const valid = data?.valid === true;
+    const bankName =
+      typeof data?.bankData?.name === 'string' && data.bankData.name.trim()
+        ? data.bankData.name.trim()
+        : null;
+    const bic =
+      typeof data?.bankData?.bic === 'string' && data.bankData.bic.trim()
+        ? data.bankData.bic.trim().toUpperCase()
+        : null;
+    return { valid, bankName, bic };
+  } catch {
+    return null;
+  }
+}
+
 function isEmailShape(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length < 3 || trimmed.length > 320 || trimmed !== value) return false;
@@ -128,6 +287,21 @@ function isValidCalendarDob(dob: { day: number; month: number; year: number }): 
     dt.getUTCDate() === dob.day
   );
 }
+
+const bankSessionSchema = z
+  .object({
+    country: z
+      .string()
+      .trim()
+      .refine((val) => val.length === 0 || val.length === 2, 'Invalid country code.')
+      .optional(),
+    email: z.string().trim().max(320).optional(),
+  })
+  .optional();
+
+const ibanParamSchema = z.object({
+  iban: z.string().trim().min(1).max(64),
+});
 
 function parseInput<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {
   const parsed = schema.safeParse(raw);
@@ -237,6 +411,7 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
   const getCredits = (): CreditClient => opts.credits ?? creditStore();
   const lookupWalletPair = opts.getWalletPair ?? getWalletPair;
   const syncCreatorVerified = opts.setCreatorVerified ?? setCreatorVerified;
+  const fetchIbanDir = opts.fetchIban ?? defaultFetchOpenIban;
 
   const inflightOnboards = new Map<string, Promise<Record<string, unknown>>>();
 
@@ -277,6 +452,16 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
       financialConnectionsCountries: [...FINANCIAL_CONNECTIONS_COUNTRIES],
       payouts: input.payouts.map(projectPayout),
     };
+  }
+
+  async function ensureCustomerId(mode: Mode, owner: string, email?: string | null): Promise<string> {
+    const cStore = getCheckoutStore();
+    const existing = await cStore.getCustomer(owner);
+    if (existing) return existing.stripeCustomerId;
+
+    const createdId = await getRail().createCustomer({ mode, owner, email });
+    const stored = await cStore.upsertCustomer(owner, createdId);
+    return stored.stripeCustomerId;
   }
 
   app.get('/payouts/status', async (req) => {
@@ -325,6 +510,88 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
       royaltiesAvailableAtomics: royaltiesBalance.available,
       payouts,
     });
+  });
+
+  app.post('/payouts/bank-session', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(bankSessionSchema, req.body);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const email = normalizeEmail(body?.email) ?? normalizeEmail(identity.email);
+
+    const requestedCountry = body?.country?.trim().toUpperCase() || null;
+    if (requestedCountry && !FINANCIAL_CONNECTIONS_COUNTRY_SET.has(requestedCountry)) {
+      throw new Failure(
+        'Instant bank connection is available for US and Canada accounts.',
+        400,
+        'unsupported_bank_session_country',
+        false,
+      );
+    }
+
+    const stripeCustomerId = await ensureCustomerId(mode, owner, email);
+    return getRail().createFinancialConnectionsSession({
+      mode,
+      stripeCustomerId,
+      country: requestedCountry,
+    });
+  });
+
+  app.get('/payouts/iban/:iban', async (req) => {
+    await resolveCreditOwner(req);
+    const params = parseInput(ibanParamSchema, req.params);
+    const clean = cleanIban(params.iban);
+    const check = validateIbanChecksum(clean);
+
+    if (!check.valid || !check.country || !check.spec) {
+      return {
+        valid: false,
+        country: check.country,
+        currency: check.currency,
+        bankName: null,
+        bic: null,
+      };
+    }
+
+    const cacheKey = `${check.country}:${clean.slice(check.spec.bankStart, check.spec.bankEnd)}`;
+    const now = nowFn();
+    const cached = ibanBankCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return {
+        valid: cached.value.valid,
+        country: check.country,
+        currency: check.currency,
+        bankName: cached.value.bankName,
+        bic: cached.value.bic,
+      };
+    }
+
+    const lookedUp = await fetchIbanDir(clean);
+    if (lookedUp) {
+      if (ibanBankCache.size >= IBAN_CACHE_MAX) {
+        const oldestKey = ibanBankCache.keys().next().value;
+        if (oldestKey !== undefined) ibanBankCache.delete(oldestKey);
+      }
+      ibanBankCache.set(cacheKey, {
+        value: lookedUp,
+        expiresAt: now + IBAN_CACHE_TTL_MS,
+      });
+      return {
+        valid: lookedUp.valid,
+        country: check.country,
+        currency: check.currency,
+        bankName: lookedUp.bankName,
+        bic: lookedUp.bic,
+      };
+    }
+
+    return {
+      valid: true,
+      country: check.country,
+      currency: check.currency,
+      bankName: null,
+      bic: null,
+    };
   });
 
 };

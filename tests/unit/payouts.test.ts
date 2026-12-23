@@ -51,7 +51,10 @@ import {
 } from '../../payouts/platform.js';
 import { Store as PayoutStore, type Pool as PayoutPool } from '../../payouts/store.js';
 import {
+  cleanIban,
   payoutsRouter,
+  resetIbanCache,
+  validateIbanChecksum,
   type CreditClient,
 } from '../../payouts/router.js';
 
@@ -606,6 +609,7 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
   let store: PayoutStore;
   let checkoutStoreInstance: CheckoutStore;
   let clockMs: number;
+  let fetchIbanSpy: ReturnType<typeof vi.fn>;
   let railMock: Rail & {
     onboardAccount: ReturnType<typeof vi.fn>;
     getAccountSnapshot: ReturnType<typeof vi.fn>;
@@ -627,6 +631,7 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     networkBackup = process.env.NETWORK_MODE;
     process.env.NETWORK_MODE = 'testnet';
     clockMs = 1_790_000_000_000;
+    resetIbanCache();
 
     authState.identity = {
       owner: CREATOR_EVM,
@@ -640,6 +645,12 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
 
     checkoutStoreInstance = new CheckoutStore(createMemoryCheckoutPool(), 'sandbox', { now: () => clockMs });
     await checkoutStoreInstance.migrate();
+
+    fetchIbanSpy = vi.fn(async () => ({
+      valid: true,
+      bankName: 'INTESA SANPAOLO S.P.A.',
+      bic: 'BCITITMM',
+    }));
 
     railMock = {
       onboardAccount: vi.fn(async ({ identity }) => ({
@@ -718,12 +729,14 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
       credits: creditsMock,
       getWalletPair: async () => ({ nickname: 'malysh' }),
       setCreatorVerified: setCreatorVerifiedSpy,
+      fetchIban: fetchIbanSpy,
       now: () => clockMs,
     });
   });
 
   afterEach(async () => {
     await app.close();
+    resetIbanCache();
     if (networkBackup === undefined) delete process.env.NETWORK_MODE;
     else process.env.NETWORK_MODE = networkBackup;
   });
@@ -771,6 +784,106 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     expect(body.supportedCountries).toHaveLength(35);
     expect(body.debitCardCountries).toHaveLength(31);
     expect(setCreatorVerifiedSpy).toHaveBeenCalledWith(CREATOR_EVM, true);
+  });
+
+  it('POST /api/payouts/bank-session creates/reuses Stripe Customer via checkoutStore with zero orphan Connect accounts', async () => {
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/bank-session',
+      payload: { country: 'US' },
+    });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({
+      clientSecret: 'fcsess_client_secret_xyz',
+      sessionId: 'fcsess_xyz',
+    });
+    expect(railMock.createCustomer).toHaveBeenCalledTimes(1);
+    expect(railMock.onboardAccount).not.toHaveBeenCalled();
+    expect(await store.getAccount(CREATOR_EVM)).toBeNull();
+
+    // Second call reuses persisted Stripe Customer in checkoutStore
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/bank-session',
+      payload: { country: 'CA' },
+    });
+    expect(second.statusCode).toBe(200);
+    expect(railMock.createCustomer).toHaveBeenCalledTimes(1);
+    expect(railMock.createFinancialConnectionsSession).toHaveBeenLastCalledWith({
+      mode: 'sandbox',
+      stripeCustomerId: 'cus_payout_1',
+      country: 'CA',
+    });
+
+    // Non-US/CA country rejected 400
+    const badCountry = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/bank-session',
+      payload: { country: 'IT' },
+    });
+    expect(badCountry.statusCode).toBe(400);
+    expect(badCountry.json().code).toBe('unsupported_bank_session_country');
+  });
+
+  it('GET /api/payouts/iban/:iban validates ISO-13616 Mod-97 checksum and caches OpenIBAN bank/BIC by bank-code prefix', async () => {
+    expect(validateIbanChecksum(cleanIban('IT60 X054 2811 1010 0000 0123 456')).valid).toBe(true);
+    expect(validateIbanChecksum(cleanIban('DE89 3704 0044 0532 0130 00')).valid).toBe(true);
+    expect(validateIbanChecksum(cleanIban('IT61 X054 2811 1010 0000 0123 456')).valid).toBe(false);
+
+    // Invalid checksum -> 200 { valid: false } without hitting OpenIBAN
+    const badRes = await app.inject({
+      method: 'GET',
+      url: '/api/payouts/iban/IT61X0542811101000000123456',
+    });
+    expect(badRes.statusCode).toBe(200);
+    expect(badRes.json()).toEqual({
+      valid: false,
+      country: 'IT',
+      currency: 'eur',
+      bankName: null,
+      bic: null,
+    });
+    expect(fetchIbanSpy).not.toHaveBeenCalled();
+
+    // Valid IBAN -> queries OpenIBAN once
+    const okRes = await app.inject({
+      method: 'GET',
+      url: '/api/payouts/iban/IT60%20X054%202811%201010%200000%200123%20456',
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json()).toEqual({
+      valid: true,
+      country: 'IT',
+      currency: 'eur',
+      bankName: 'INTESA SANPAOLO S.P.A.',
+      bic: 'BCITITMM',
+    });
+    expect(fetchIbanSpy).toHaveBeenCalledTimes(1);
+
+    // Repeat call hits 24h bank-code prefix cache
+    const cachedRes = await app.inject({
+      method: 'GET',
+      url: '/api/payouts/iban/IT60X0542811101000000123456',
+    });
+    expect(cachedRes.statusCode).toBe(200);
+    expect(cachedRes.json().bic).toBe('BCITITMM');
+    expect(fetchIbanSpy).toHaveBeenCalledTimes(1);
+
+    // OpenIBAN unavailable -> still returns valid: true from Mod-97 checksum with null bankName/bic
+    resetIbanCache();
+    fetchIbanSpy.mockResolvedValueOnce(null);
+    const degradedRes = await app.inject({
+      method: 'GET',
+      url: '/api/payouts/iban/DE89370400440532013000',
+    });
+    expect(degradedRes.statusCode).toBe(200);
+    expect(degradedRes.json()).toEqual({
+      valid: true,
+      country: 'DE',
+      currency: 'eur',
+      bankName: null,
+      bic: null,
+    });
   });
 
 });
