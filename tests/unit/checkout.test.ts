@@ -1237,4 +1237,73 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
     });
   });
 
+  it('GET /api/checkout/sessions/:id credits EXACT settled quantity across native EUR and USD and blocks cross-owner access', async () => {
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      headers: { 'cf-ipcountry': 'IT' },
+      payload: { purpose: 'topup', packId: 'usd-25' },
+    });
+    const { id, stripeSessionId } = createRes.json();
+
+    // User switched pack in-place from 2.5K (€23.50) -> 1K (€9.40) via updateLineItemQuantity
+    sessionsRetrieve.mockResolvedValueOnce({
+      id: stripeSessionId,
+      status: 'complete',
+      payment_status: 'paid',
+      currency: 'eur',
+      amount_subtotal: 940,
+      payment_intent: {
+        id: 'pi_settled_10',
+        latest_charge: {
+          id: 'ch_settled_10',
+          balance_transaction: {
+            id: 'txn_settled_10',
+            currency: 'eur',
+            fee: 300,
+            fee_details: [
+              { type: 'stripe_fee', amount: 93, currency: 'eur' },
+              { type: 'withheld_tax', amount: 207, currency: 'eur' },
+            ],
+          },
+        },
+      },
+      line_items: { data: [{ quantity: 10, price: { currency: 'eur', unit_amount: 94 } }] },
+      metadata: { packId: 'usd-25', creditAtomics: '25000000' },
+    });
+
+    const poll1 = await app.inject({ method: 'GET', url: `/api/checkout/sessions/${id}` });
+    expect(poll1.statusCode).toBe(200);
+    expect(poll1.json()).toMatchObject({
+      id,
+      status: 'fulfilled',
+      packId: 'usd-10',
+      creditAtomics: '10000000',
+    });
+
+    expect(creditsMock.recordPlatformFee).toHaveBeenCalledWith('sandbox', `fee:${stripeSessionId}`, 93);
+
+    expect(creditsMock.mintLot).toHaveBeenCalledTimes(1);
+    expect(creditsMock.mintLot).toHaveBeenCalledWith({
+      env: 'sandbox',
+      id: `checkout:${id}`,
+      owner: USER_EVM,
+      captureId: `stripe-session:${stripeSessionId}`,
+      amount: 10_000_000n,
+      source: 'card',
+      stripeSessionId,
+      stripeChargeId: 'ch_settled_10',
+    });
+
+    const poll2 = await app.inject({ method: 'GET', url: `/api/checkout/sessions/${id}` });
+    expect(poll2.statusCode).toBe(200);
+    expect(poll2.json().status).toBe('fulfilled');
+    expect(creditsMock.mintLot).toHaveBeenCalledTimes(1);
+    expect(sessionsRetrieve).toHaveBeenCalledTimes(1);
+
+    authState.identity = { owner: OTHER_EVM, userAddress: OTHER_EVM, addresses: [OTHER_EVM], email: null };
+    const forbidden = await app.inject({ method: 'GET', url: `/api/checkout/sessions/${id}` });
+    expect(forbidden.statusCode).toBe(403);
+  });
+
 });

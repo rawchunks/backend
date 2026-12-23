@@ -857,4 +857,44 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
       ...(typeof stripeSession.expires_at === 'number' ? { expiresAt: stripeSession.expires_at } : {}),
     };
   });
+
+  app.get('/checkout/sessions/:id', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const params = parseInput(sessionParamSchema, req.params);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+
+    let session = await store.getSession(params.id);
+    if (!session && params.id.startsWith('cs_')) {
+      session = await store.getSessionByStripeId(params.id);
+    }
+    if (!session) {
+      throw new Failure('Checkout session was not found.', 404, 'not_found', false);
+    }
+    if (normalizeOwner(session.owner) !== owner) {
+      throw new Failure('Account access denied.', 403, 'forbidden', false);
+    }
+
+    if (session.status === 'open') {
+      const stripe = getStripe(mode);
+      let remote: Stripe.Checkout.Session;
+      try {
+        remote = await stripe.checkout.sessions.retrieve(session.stripeSessionId, {
+          expand: ['payment_intent.latest_charge.balance_transaction', 'line_items'],
+        });
+      } catch (err) {
+        throw mapStripeError(err, 'Unable to verify checkout status.');
+      }
+
+      if (remote.payment_status === 'paid') {
+        session = await reconcileFulfillment(mode, session, remote);
+      } else if (remote.status === 'expired') {
+        session = (await store.markSessionExpired(session.id)) ?? session;
+      }
+    }
+
+    return projectSession(session);
+  });
+
 };
