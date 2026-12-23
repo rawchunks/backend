@@ -26,7 +26,6 @@
     "generation/**/*",
     "licenses/**/*",
     "oauth/**/*",
-    "onramp/**/*",
     "options/**/*",
     "payouts/**/*",
     "scribe/**/*",
