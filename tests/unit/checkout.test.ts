@@ -16,6 +16,10 @@ import {
   resolveMode,
   resolveTrustedOrigin,
 } from '../../checkout/stripe.js';
+import {
+  extractStripeNonTaxFeeEurCents,
+  resolveSettledTopup,
+} from '../../checkout/router.js';
 const ENV_KEYS = [
   'NETWORK_MODE',
   'STRIPE_PUBLISHABLE_KEY',
@@ -176,4 +180,113 @@ describe('checkout/stripe.ts — config, Eurozone currency detection, FX quote c
     expect(resolveTrustedOrigin({})).toBe('https://app.rawchunks.space');
   });
 
+  it('resolveSettledTopup computes currency-independent credits from line_items quantity across EUR and USD and ignores stale metadata', () => {
+    const eurSession = {
+      id: 'cs_test_eur',
+      currency: 'eur',
+      amount_subtotal: 940,
+      metadata: { packId: 'usd-25', creditAtomics: '25000000' },
+      line_items: {
+        data: [
+          {
+            quantity: 10,
+            price: { currency: 'eur', unit_amount: 94 },
+          },
+        ],
+      },
+    } as unknown as Stripe.Checkout.Session;
+
+    expect(resolveSettledTopup(eurSession)).toEqual({
+      creditAtomics: 10_000_000n,
+      packId: 'usd-10',
+    });
+
+    const usdSession = {
+      id: 'cs_test_usd_qty',
+      currency: 'usd',
+      amount_subtotal: 2500,
+      line_items: {
+        data: [
+          {
+            quantity: 25,
+            price: { currency: 'usd', unit_amount: 100 },
+          },
+        ],
+      },
+    } as unknown as Stripe.Checkout.Session;
+
+    expect(resolveSettledTopup(usdSession)).toEqual({
+      creditAtomics: 25_000_000n,
+      packId: 'usd-25',
+    });
+
+    const usdSubtotalSession = {
+      id: 'cs_test_usd',
+      currency: 'usd',
+      amount_subtotal: 1000,
+      metadata: { packId: 'usd-25', creditAtomics: '25000000' },
+    } as unknown as Stripe.Checkout.Session;
+
+    expect(resolveSettledTopup(usdSubtotalSession)).toEqual({
+      creditAtomics: 10_000_000n,
+      packId: 'usd-10',
+    });
+  });
+
+  it('extractStripeNonTaxFeeEurCents sums only non-tax Managed Payments fee_details and excludes withheld VAT', () => {
+    const withFeeDetails = {
+      id: 'cs_fee_1',
+      currency: 'eur',
+      total_details: { amount_tax: 501 },
+      payment_intent: {
+        id: 'pi_1',
+        latest_charge: {
+          id: 'ch_1',
+          balance_transaction: {
+            id: 'txn_1',
+            currency: 'eur',
+            fee: 266,
+            fee_details: [
+              { type: 'stripe_fee', amount: 61, currency: 'eur' },
+              { type: 'withheld_tax', amount: 205, currency: 'eur' },
+            ],
+          },
+        },
+      },
+    } as unknown as Stripe.Checkout.Session;
+    expect(extractStripeNonTaxFeeEurCents(withFeeDetails)).toBe(61);
+
+    const withoutFeeDetails = {
+      id: 'cs_fee_2',
+      currency: 'eur',
+      total_details: { amount_tax: 501 },
+      payment_intent: {
+        id: 'pi_2',
+        latest_charge: {
+          id: 'ch_2',
+          balance_transaction: {
+            id: 'txn_2',
+            currency: 'eur',
+            fee: 643,
+            fee_details: [],
+          },
+        },
+      },
+    } as unknown as Stripe.Checkout.Session;
+    expect(extractStripeNonTaxFeeEurCents(withoutFeeDetails)).toBe(142);
+
+    const usdBt = {
+      id: 'cs_fee_3',
+      currency: 'usd',
+      payment_intent: {
+        id: 'pi_3',
+        latest_charge: {
+          id: 'ch_3',
+          balance_transaction: { id: 'txn_3', currency: 'usd', fee: 120, fee_details: [] },
+        },
+      },
+    } as unknown as Stripe.Checkout.Session;
+    expect(extractStripeNonTaxFeeEurCents(usdBt)).toBeNull();
+  });
 });
+
