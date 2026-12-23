@@ -62,7 +62,7 @@ import {
   PRODUCTION_CATEGORIES,
   VOCAL_CATEGORIES,
 } from '../../options/catalog.js';
-import { NEBIUS_API_URL } from '../../agents/llm.js';
+import { FIREWORKS_API_URL } from '../../agents/llm.js';
 import { CRAFT_INDEX } from '../../agents/vibe/craft.js';
 import { GENRE_INDEX } from '../../agents/vibe/genres.js';
 import { LYRICS_SYSTEM_PROMPT, VERBATIM_LYRICS_SYSTEM_PROMPT } from '../../agents/vibe/lyrics.js';
@@ -150,10 +150,10 @@ function makeToolCallChunks(
 }
 
 describe('Vibe 3-Call Harness DAG', () => {
-  const prevNebiusKey = process.env.NEBIUS_API_KEY;
+  const prevFireworksKey = process.env.FIREWORKS_API_KEY;
 
   beforeEach(() => {
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     vi.clearAllMocks();
     mockCacheStore.clear();
     mockCachedCalls.length = 0;
@@ -161,8 +161,8 @@ describe('Vibe 3-Call Harness DAG', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (prevNebiusKey === undefined) delete process.env.NEBIUS_API_KEY;
-    else process.env.NEBIUS_API_KEY = prevNebiusKey;
+    if (prevFireworksKey === undefined) delete process.env.FIREWORKS_API_KEY;
+    else process.env.FIREWORKS_API_KEY = prevFireworksKey;
   });
 
   it('executes Wave 1 -> parallel Wave 2A (1-call json_schema) + Wave 2B (calibrated lyrics) in 3 calls with usage telemetry', async () => {
@@ -203,10 +203,7 @@ describe('Vibe 3-Call Harness DAG', () => {
         expect(body.temperature).toBe(0.65);
         expect(body.top_p).toBe(0.92);
         expect(body.min_p).toBeUndefined();
-        expect(body.chat_template_kwargs).toEqual({
-          enable_thinking: false,
-          force_nonempty_content: true,
-        });
+        expect(body.reasoning_effort).toBe('none');
         expect(body.stream_options).toEqual({ include_usage: true });
 
         return makeSseResponse(
@@ -251,11 +248,9 @@ describe('Vibe 3-Call Harness DAG', () => {
         expect(body.response_format).toEqual(buildTagResponseSchema(false));
         expect(body.temperature).toBe(0.2);
         expect(body.top_p).toBe(0.9);
+        expect(body.max_tokens).toBe(384);
         expect(body.min_p).toBeUndefined();
-        expect(body.chat_template_kwargs).toEqual({
-          enable_thinking: false,
-          force_nonempty_content: true,
-        });
+        expect(body.reasoning_effort).toBe('none');
 
         return makeJsonResponse(
           JSON.stringify({
@@ -313,7 +308,7 @@ describe('Vibe 3-Call Harness DAG', () => {
       onMetric: (m) => metrics.push(m),
     });
 
-    expect(requestUrls.every((u) => u === NEBIUS_API_URL)).toBe(true);
+    expect(requestUrls.every((u) => u === FIREWORKS_API_URL)).toBe(true);
     expect(requestBodies).toHaveLength(3);
 
     const fields = Object.fromEntries(
@@ -549,7 +544,7 @@ describe('Vibe 3-Call Harness DAG', () => {
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(String(init?.body || '{}'));
-      if (body.model === VISION_PROMPT_MODEL) {
+      if (body.model === VISION_PROMPT_MODEL && Array.isArray(body.messages?.[1]?.content)) {
         const visionSys = String(body.messages[0]?.content || '');
         expect(visionSys).toContain('real playable instruments');
         expect(visionSys).toContain('vivid color');
@@ -894,10 +889,10 @@ describe('Vibe 3-Call Harness DAG', () => {
 });
 
 describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () => {
-  const prevNebiusKey = process.env.NEBIUS_API_KEY;
+  const prevFireworksKey = process.env.FIREWORKS_API_KEY;
 
   beforeEach(() => {
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     vi.clearAllMocks();
     mockCacheStore.clear();
     mockCachedCalls.length = 0;
@@ -905,8 +900,8 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
 
   afterEach(() => {
     vi.restoreAllMocks();
-    if (prevNebiusKey === undefined) delete process.env.NEBIUS_API_KEY;
-    else process.env.NEBIUS_API_KEY = prevNebiusKey;
+    if (prevFireworksKey === undefined) delete process.env.FIREWORKS_API_KEY;
+    else process.env.FIREWORKS_API_KEY = prevFireworksKey;
   });
 
   it('emits done and closes HTTP stream immediately without awaiting slow finalizePayment', async () => {

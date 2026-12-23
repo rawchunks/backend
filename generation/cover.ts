@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getDirectorLimits } from '../agents/director/skills.js';
 import { postImage, workerBaseUrl } from '../agents/director/worker.js';
-import { completeChat } from '../agents/llm.js';
+import { FIREWORKS_MODEL, completeChat } from '../agents/llm.js';
 import { uploadToR2 } from '../storage/r2.js';
 
 export interface Cover {
@@ -59,7 +59,7 @@ export const COVER_BRAND =
 const COVER_BRAND_COLORS =
   'acid neon green, hot punk magenta, and electric cyan illumination against deep pitch black';
 
-const COVER_UPSAMPLER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
+const COVER_UPSAMPLER_MODEL = FIREWORKS_MODEL;
 
 const ALBUM_UPSAMPLER_SYSTEM = [
   'You are a FLUX 3 Image Klein prompt upsampler. Expand the user request into ONE single continuous paragraph (90-140 words) of concrete, positive visual description for square minimalist artwork.',

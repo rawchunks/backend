@@ -174,6 +174,7 @@ const cloudRunTargets = {
 };
 
 export const BACKEND_SECRET_KEYS = [
+  'FIREWORKS_API_KEY',
   'STRIPE_PUBLISHABLE_KEY',
   'STRIPE_SECRET_KEY',
   'STRIPE_WEBHOOK_SECRET',

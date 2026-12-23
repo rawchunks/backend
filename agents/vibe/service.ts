@@ -2,7 +2,7 @@ import { createHash, randomInt } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { cacheGet, cached } from '../../databases/cache.js';
 import { assertPublicUrl } from '../../storage/http.js';
-import { completeChat, streamText, streamToolTurn, type Usage } from '../llm.js';
+import { FIREWORKS_MODEL, completeChat, streamText, streamToolTurn, type Usage } from '../llm.js';
 import { analyzeAudioVibe, type AudioVibe } from './audio.js';
 import { CRAFT_IDS, CRAFT_INDEX, getCraft, renderCraftCard, type Craft } from './craft.js';
 import {
@@ -38,8 +38,8 @@ import {
 } from './styles.js';
 import { BRIEF_TOOLS, parseToolArgs } from './tools.js';
 
-export const SONGWRITER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
-export const VISION_PROMPT_MODEL = 'nvidia/Nemotron-3.5-Super-VL';
+export const SONGWRITER_MODEL = FIREWORKS_MODEL;
+export const VISION_PROMPT_MODEL = FIREWORKS_MODEL;
 export const VISION_SYSTEM_PROMPT =
   'Translate this image into a concrete human emotional story, setting, physical details, natural lighting mood, and real playable musical instruments or vocal feel for songwriting. Return strictly valid JSON. Even when artwork shows stylized lines or vivid color, describe real playable instruments, vocal timbres, and human emotion rather than audio-engineering test measurements or technical terminology. Be vivid, grounded, and concise.';
 
@@ -383,8 +383,7 @@ export async function selectSongTags(params: {
     responseFormat: buildTagResponseSchema(params.instrumental),
     temperature: 0.2,
     topP: 0.9,
-    forceNonemptyContent: true,
-    maxTokens: 320,
+    maxTokens: 384,
     timeoutMs: TAGS_TIMEOUT_MS,
     signal: params.signal,
     onUsage: params.onUsage,
@@ -735,7 +734,6 @@ export async function runVibeAgentStream(params: {
     toolChoice: 'required',
     temperature: rawUserPrompt ? 0.65 : 0.75,
     topP: 0.92,
-    forceNonemptyContent: true,
     maxTokens: 900,
     timeoutMs: BRIEF_TIMEOUT_MS,
     signal,

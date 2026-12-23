@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { valkeyCache } from '../../broker/valkey.js';
 import { normalizeAddress } from '../../databases/address.js';
 import { resolveSongMetadata } from './composer/service.js';
-import { streamToolTurn, type ToolCall } from '../llm.js';
+import { FIREWORKS_MODEL, streamToolTurn, type ToolCall } from '../llm.js';
 import { analyzeMix, resolveTrackRole, type AnalyzeReport } from '../mix/analyze.js';
 import { calculateMaster } from '../mix/master.js';
 import { BANDS, normalizeBands, round1, type Genre, type TargetId } from '../mix/schema.js';
@@ -17,7 +17,7 @@ import {
   validateStagedOperations,
 } from './tools.js';
 
-export const STUDIO_COPILOT_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
+export const STUDIO_COPILOT_MODEL = FIREWORKS_MODEL;
 
 const STOCK_DEVICE_SET = new Set<string>(DEVICES);
 const STAGE_STUDIO_EDITS_ONLY_TOOLS = STUDIO_TOOLS.filter(
@@ -925,7 +925,6 @@ export async function runStudioTurnStream(params: {
       tools: activeTools,
       toolChoice: 'required',
       temperature: 0.3,
-      enableThinking: false,
       reasoningEffort: 'none',
       maxTokens: STUDIO_MAX_TOKENS,
       timeoutMs,

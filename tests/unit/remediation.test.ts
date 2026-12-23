@@ -965,8 +965,8 @@ describe('Backend Pass 2 Remediations', () => {
     for (const key of exciterKeys) {
       expect(builtMsgs[0].content).toContain(key);
     }
-    const prevNebius = process.env.NEBIUS_API_KEY;
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    const prevFireworks = process.env.FIREWORKS_API_KEY;
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     let capturedStudioBody: any = null;
     vi.stubGlobal(
       'fetch',
@@ -1017,8 +1017,8 @@ describe('Backend Pass 2 Remediations', () => {
       expect(capturedStudioBody.tools).toHaveLength(1);
       expect(capturedStudioBody.tools[0].function.name).toBe('stage_studio_edits');
     } finally {
-      if (prevNebius === undefined) delete process.env.NEBIUS_API_KEY;
-      else process.env.NEBIUS_API_KEY = prevNebius;
+      if (prevFireworks === undefined) delete process.env.FIREWORKS_API_KEY;
+      else process.env.FIREWORKS_API_KEY = prevFireworks;
     }
 
     // 3. DEF-15: guard caches wallet-pair lookups in 30s LRU and fast-paths JWT owner checks with 0 DB pair lookups.
@@ -1155,8 +1155,8 @@ describe('Backend Pass 2 Remediations', () => {
     expect(sepDone.stems?.[0]?.peaks).toEqual(workerPeaks);
 
     // 2. PB-02: runStudioTurnStream sends reasoning_effort: 'none' and chat_template_kwargs.enable_thinking: false.
-    const prevNebius = process.env.NEBIUS_API_KEY;
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    const prevFireworks = process.env.FIREWORKS_API_KEY;
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     let capturedBody: any = null;
     vi.stubGlobal(
       'fetch',
@@ -1199,10 +1199,10 @@ describe('Backend Pass 2 Remediations', () => {
       });
       expect(plan.operations).toHaveLength(1);
       expect(capturedBody.reasoning_effort).toBe('none');
-      expect(capturedBody.chat_template_kwargs).toEqual({ enable_thinking: false });
+      expect(capturedBody.chat_template_kwargs).toBeUndefined();
     } finally {
-      if (prevNebius === undefined) delete process.env.NEBIUS_API_KEY;
-      else process.env.NEBIUS_API_KEY = prevNebius;
+      if (prevFireworks === undefined) delete process.env.FIREWORKS_API_KEY;
+      else process.env.FIREWORKS_API_KEY = prevFireworks;
     }
 
     // 3. PB-03: generation/service.ts parallelizes multi-variation finalizeSong via Promise.all.

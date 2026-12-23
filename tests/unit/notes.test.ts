@@ -12,7 +12,7 @@ import { buildStrudelComposerMessages, resolveComposerGraph } from '../../agents
 
 describe('Algorithmic Composer agent', () => {
   it('configures Algorithmic Composer for Nemotron-3-Ultra with music theory and validation guards', () => {
-    expect(ALGORITHMIC_COMPOSER_MODEL).toBe('nvidia/Nemotron-3-Ultra-550b-a55b');
+    expect(ALGORITHMIC_COMPOSER_MODEL).toBe('accounts/fireworks/models/deepseek-v4p1-flash-1214');
     const theory = computeStrudelTheoryReference('C minor');
     expect(theory.strudelScaleName).toBe('C:minor');
     expect(theory.bassRoots).toContain('c2');

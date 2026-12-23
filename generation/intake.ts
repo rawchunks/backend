@@ -1,4 +1,4 @@
-import { completeChat } from '../agents/llm.js';
+import { FIREWORKS_MODEL, completeChat } from '../agents/llm.js';
 import { normalizeLanguage } from '../agents/vibe/parameters.js';
 
 export type Kind = 'style_only' | 'lyrics_only' | 'mixed';
@@ -10,7 +10,7 @@ export interface Intake {
   vocalLanguage?: string;
 }
 
-const MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
+const MODEL = FIREWORKS_MODEL;
 const MAX_TOKENS = 120;
 const TIMEOUT_MS = 6_000;
 
@@ -154,7 +154,7 @@ export async function classifyPromptIntake(promptText: string, signal?: AbortSig
     ],
     temperature: 0,
     maxTokens: MAX_TOKENS,
-    enableThinking: false,
+    reasoningEffort: 'none',
     responseFormat: INTAKE_SCHEMA,
     signal,
     timeoutMs: TIMEOUT_MS,

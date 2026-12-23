@@ -109,7 +109,7 @@ describe('cover storage', () => {
     expect(m.uploadToR2).not.toHaveBeenCalled();
   });
   it('builds a clean positive BFL L3 song visual prompt without hex codes or text negations and stores FLUX 3 /image output', async () => {
-    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('FIREWORKS_API_KEY', 'fireworks-test-key');
     vi.stubEnv('VIDEO_API_URL', 'https://video.test/');
     vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
     const bytes = Buffer.alloc(2 * 1024 * 1024, 9);
@@ -129,14 +129,14 @@ describe('cover storage', () => {
     expect(result.statusCode).toBe(200);
     expect(result.json()).toEqual({ imageUrl: 'https://songs.test/covers/image' });
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.tokenfactory.nebius.com/v1/chat/completions', expect.objectContaining({
+    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://api.fireworks.ai/inference/v1/chat/completions', expect.objectContaining({
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer nebius-test-key' },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer fireworks-test-key' },
     }));
     const upsampleBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body));
-    expect(upsampleBody.model).toBe('nvidia/Nemotron-3-Ultra-550b-a55b');
+    expect(upsampleBody.model).toBe('accounts/fireworks/models/deepseek-v4p1-flash-1214');
     expect(upsampleBody.temperature).toBe(0.65);
-    expect(upsampleBody.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(upsampleBody.reasoning_effort).toBe('none');
     expect(upsampleBody.messages[1].content).toBe(
       'Visual centerpiece inspired by title: Pulse | concept: acid bassline | tags: acid. Palette and lighting: acid neon green, hot punk magenta, and electric cyan illumination against deep pitch black.',
     );
@@ -158,7 +158,7 @@ describe('cover storage', () => {
     expect(m.uploadToR2).toHaveBeenCalledWith('songs', expect.stringMatching(/^covers\/[\da-f-]+$/), bytes, 'image/png');
   });
   it('distinguishes genre covers cleanly from song covers and keeps album cover behavior untouched', async () => {
-    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('FIREWORKS_API_KEY', 'fireworks-test-key');
     vi.stubEnv('VIDEO_API_URL', 'https://video.test');
     vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
     const fetchMock = vi.fn()
@@ -200,7 +200,7 @@ describe('cover storage', () => {
     expect(albumBody.messages[1].content).toContain('#00ff41');
   });
   it('enriches cover context from persisted song and takes when songId is provided', async () => {
-    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('FIREWORKS_API_KEY', 'fireworks-test-key');
     vi.stubEnv('VIDEO_API_URL', 'https://video.test');
     vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
     m.getFullSongProject.mockResolvedValue({
@@ -272,7 +272,7 @@ describe('cover storage', () => {
   });
 
   it('serves /cover, /format, and /sample at FREE 0 CR and enforces max 3 generated covers per song (429 on 4th; multipart exempt)', async () => {
-    vi.stubEnv('NEBIUS_API_KEY', 'nebius-test-key');
+    vi.stubEnv('FIREWORKS_API_KEY', 'fireworks-test-key');
     vi.stubEnv('VIDEO_API_URL', 'https://video.test');
     vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
     const authHeaders = {

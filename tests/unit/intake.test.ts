@@ -5,6 +5,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('../../agents/llm.js', () => ({
+  FIREWORKS_MODEL: 'accounts/fireworks/models/deepseek-v4p1-flash-1214',
   completeChat: mocks.completeChat,
 }));
 
@@ -39,10 +40,10 @@ describe('generation intake: structured zero-copy classification and verbatim sp
     });
     expect(Object.isFrozen(INTAKE_SYSTEM_PROMPT)).toBe(true);
     expect(mocks.completeChat).toHaveBeenCalledWith(expect.objectContaining({
-      model: 'nvidia/Nemotron-3-Ultra-550b-a55b',
+      model: 'accounts/fireworks/models/deepseek-v4p1-flash-1214',
       temperature: 0,
       maxTokens: 120,
-      enableThinking: false,
+      reasoningEffort: 'none',
       timeoutMs: 6_000,
       signal: controller.signal,
       responseFormat: expect.objectContaining({

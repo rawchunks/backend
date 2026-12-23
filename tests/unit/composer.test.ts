@@ -266,7 +266,7 @@ describe('Algorithmic Composer — Strict Validator, Theory, Graph & Archetypes'
 describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Security/Abort', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     process.env.NETWORK_MODE = 'testnet';
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     mocks.getSongById.mockResolvedValue(null);

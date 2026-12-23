@@ -6,7 +6,7 @@ import { listStemsBySong } from '../../../databases/stems.js';
 import { canonicalUrl, sourceSettings } from '../../../editing/lineage.js';
 import { peekCachedRhythm } from '../../../editing/analysis.js';
 import { readStoredAlignment } from '../../../scribe/store.js';
-import { streamToolTurn, type ToolCall } from '../../llm.js';
+import { FIREWORKS_MODEL, streamToolTurn, type ToolCall } from '../../llm.js';
 import { getArchetypeContext, matchStrudelArchetype, type ArchetypeId } from './archetypes.js';
 import { getDrumsLibraryContext } from './drums.js';
 import {
@@ -30,7 +30,7 @@ import {
   type SynthTargetRole,
 } from './synths.js';
 
-export const ALGORITHMIC_COMPOSER_MODEL = 'nvidia/Nemotron-3-Ultra-550b-a55b';
+export const ALGORITHMIC_COMPOSER_MODEL = FIREWORKS_MODEL;
 
 export type Event =
   | { type: 'status'; step: string }
@@ -373,7 +373,7 @@ function createAbortError(): Error {
  * Orchestrates the Algorithmic Composer (/strudel) workflow using a Directed-Graph + ReAct architecture:
  * 1. Resolves song & timeline metadata (key, tempo, active section, aligned lyrics).
  * 2. Traverses the Composer Directed Graph in <1ms to pre-mount ONLY the required library slices (~60% token savings).
- * 3. Runs a streaming ReAct loop on nvidia/Nemotron-3-Ultra-550b-a55b with on-demand library tools and AST validation inside `set_strudel_pattern`.
+ * 3. Runs a streaming ReAct loop on DeepSeek V4.1 Flash with on-demand library tools and AST validation inside `set_strudel_pattern`.
  */
 export async function runStrudelAgentStream(params: {
   request: ComposeStrudelParams;

@@ -29,7 +29,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:894c5826cfb879db4e427e5367344a39dece7a59bcf1879d7e3df80caf28b02c
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:4a0a0f601ad67be7c89d75a38320695705e448194caa5b732defa3350e9aba50
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -76,11 +76,11 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: GOOGLE_GENERATIVE_AI_API_KEY
-            - name: NEBIUS_API_KEY
+            - name: FIREWORKS_API_KEY
               valueFrom:
                 secretKeyRef:
                   name: backend-secrets
-                  key: NEBIUS_API_KEY
+                  key: FIREWORKS_API_KEY
             - name: ELEVENLABS_API_KEY
               valueFrom:
                 secretKeyRef:

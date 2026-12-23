@@ -931,8 +931,9 @@ describe('STRIPE_* K8s secret sync in deploy.mjs', () => {
     vi.restoreAllMocks();
   });
 
-  it('syncs all 12 real STRIPE_* keys via --patch-file without printing or exposing secret values', async () => {
+  it('syncs all 6 real STRIPE_* keys via --patch-file without printing or exposing secret values', async () => {
     const deployMod = (await import('../../deploy.mjs' as string)) as {
+      BACKEND_SECRET_KEYS: string[];
       STRIPE_SECRET_KEYS: string[];
       readStripeSecretEntries: (envPath?: string, env?: Record<string, string | undefined>) => Record<string, string>;
       buildStripeSecretPatch: (entries: Record<string, string>) => { data: Record<string, string> };
@@ -947,45 +948,35 @@ describe('STRIPE_* K8s secret sync in deploy.mjs', () => {
     };
 
     expect(deployMod.STRIPE_SECRET_KEYS).toEqual([
-      'STRIPE_APP_ID',
-      'STRIPE_CLIENT_ID',
-      'STRIPE_CLIENT_SECRET',
       'STRIPE_PUBLISHABLE_KEY',
       'STRIPE_SECRET_KEY',
       'STRIPE_WEBHOOK_SECRET',
-      'STRIPE_TESTNET_APP_ID',
-      'STRIPE_TESTNET_CLIENT_ID',
-      'STRIPE_TESTNET_CLIENT_SECRET',
       'STRIPE_TESTNET_PUBLISHABLE_KEY',
       'STRIPE_TESTNET_SECRET_KEY',
       'STRIPE_TESTNET_WEBHOOK_SECRET',
     ]);
+    expect(deployMod.BACKEND_SECRET_KEYS).toContain('FIREWORKS_API_KEY');
 
-    // Verify all 12 real keys exist in backend/.env (without reading or logging values into assertions)
+    // Verify all real keys exist in backend/.env (without reading or logging values into assertions)
     const realEnvPath = resolve(process.cwd(), '.env');
     if (existsSync(realEnvPath)) {
       const presentEntries = deployMod.readStripeSecretEntries(realEnvPath, {});
-      expect(Object.keys(presentEntries).sort()).toEqual([...deployMod.STRIPE_SECRET_KEYS].sort());
+      expect(Object.keys(presentEntries).sort()).toEqual([...deployMod.BACKEND_SECRET_KEYS].sort());
     }
 
     // Synthetic fixture verifying patch generation, missing-key failure, cleanup, and zero value leakage
     const tempDir = mkdtempSync(join(tmpdir(), 'resilience-stripe-test-'));
     try {
       const incompleteEnv = join(tempDir, 'incomplete.env');
-      writeFileSync(incompleteEnv, 'STRIPE_APP_ID=app_live_test\n', 'utf8');
-      expect(() => deployMod.readStripeSecretEntries(incompleteEnv, {})).toThrow('Missing required Stripe credentials');
+      writeFileSync(incompleteEnv, 'STRIPE_PUBLISHABLE_KEY=pk_live_test\n', 'utf8');
+      expect(() => deployMod.readStripeSecretEntries(incompleteEnv, {})).toThrow('Missing required credentials');
       expect(() => deployMod.readStripeSecretEntries(incompleteEnv, {})).toThrow('STRIPE_SECRET_KEY');
 
       const fixtureValues: Record<string, string> = {
-        STRIPE_APP_ID: 'app_live_fixture',
-        STRIPE_CLIENT_ID: 'ca_live_fixture',
-        STRIPE_CLIENT_SECRET: 'cs_live_fixture_secret',
+        FIREWORKS_API_KEY: 'fw_fixture_secret',
         STRIPE_PUBLISHABLE_KEY: 'pk_live_fixture',
         STRIPE_SECRET_KEY: 'sk_live_fixture_secret',
         STRIPE_WEBHOOK_SECRET: 'whsec_live_fixture_secret',
-        STRIPE_TESTNET_APP_ID: 'app_test_fixture',
-        STRIPE_TESTNET_CLIENT_ID: 'ca_test_fixture',
-        STRIPE_TESTNET_CLIENT_SECRET: 'cs_test_fixture_secret',
         STRIPE_TESTNET_PUBLISHABLE_KEY: 'pk_test_fixture',
         STRIPE_TESTNET_SECRET_KEY: 'sk_test_fixture_secret',
         STRIPE_TESTNET_WEBHOOK_SECRET: 'whsec_test_fixture_secret',
@@ -1019,7 +1010,7 @@ describe('STRIPE_* K8s secret sync in deploy.mjs', () => {
         },
       });
 
-      expect(result.syncedKeys).toEqual(deployMod.STRIPE_SECRET_KEYS);
+      expect(result.syncedKeys).toEqual(deployMod.BACKEND_SECRET_KEYS);
       expect(capturedArgs).toContain('patch');
       expect(capturedArgs).toContain('backend-secrets');
       expect(capturedArgs).toContain('--type=merge');

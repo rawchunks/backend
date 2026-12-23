@@ -115,7 +115,7 @@ function makeToolCallChunks(
 describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.NEBIUS_API_KEY = 'test-nebius-key';
+    process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     process.env.NETWORK_MODE = 'testnet';
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     mocks.getSongById.mockResolvedValue(null);
@@ -298,8 +298,8 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstBody = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
-    expect(firstBody.model).toBe('nvidia/Nemotron-3-Ultra-550b-a55b');
-    expect(firstBody.chat_template_kwargs).toEqual({ enable_thinking: false });
+    expect(firstBody.model).toBe('accounts/fireworks/models/deepseek-v4p1-flash-1214');
+    expect(firstBody.reasoning_effort).toBe('none');
     expect(firstBody.tool_choice).toBe('required');
     expect(firstBody.messages[1].content).toContain('MASTER 8-BAND SPECTRUM:');
     expect(firstBody.messages[1].content).toContain('TRACK 8-BAND SPECTRA:');
@@ -747,7 +747,7 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
   });
 
   it('Phase 5B: validates #17 Exciter, all 11 zero-redundancy MIT .wclap plugins from @rawchunks/dsp/shelf.json, ERB32 masking, Tempo/VCA/Aux/ControlRoom, and vendor-free errors & /live', async () => {
-    expect(STUDIO_COPILOT_MODEL).toBe('nvidia/Nemotron-3-Ultra-550b-a55b');
+    expect(STUDIO_COPILOT_MODEL).toBe('accounts/fireworks/models/deepseek-v4p1-flash-1214');
     expect(DEVICES).toContain('exciter');
     expect(DEVICES).not.toContain('spatial');
     expect(DEVICES).not.toContain('synth');

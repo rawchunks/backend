@@ -1,4 +1,5 @@
-export const NEBIUS_API_URL = 'https://api.tokenfactory.nebius.com/v1/chat/completions';
+export const FIREWORKS_API_URL = 'https://api.fireworks.ai/inference/v1/chat/completions';
+export const FIREWORKS_MODEL = 'accounts/fireworks/models/deepseek-v4p1-flash-1214';
 
 export interface ToolCall {
   id: string;
@@ -34,19 +35,6 @@ function extractUsage(raw: any): Usage | undefined {
   return usage;
 }
 
-function buildChatTemplateKwargs(
-  enableThinking?: boolean,
-  forceNonemptyContent?: boolean,
-): Record<string, boolean> {
-  const kwargs: Record<string, boolean> = {
-    enable_thinking: enableThinking ?? false,
-  };
-  if (forceNonemptyContent !== undefined) {
-    kwargs.force_nonempty_content = forceNonemptyContent;
-  }
-  return kwargs;
-}
-
 function applyOptionalBodyParams(
   body: Record<string, unknown>,
   params: {
@@ -63,14 +51,14 @@ function applyOptionalBodyParams(
   if (params.frequencyPenalty !== undefined) body.frequency_penalty = params.frequencyPenalty;
   if (params.presencePenalty !== undefined) body.presence_penalty = params.presencePenalty;
   if (params.responseFormat !== undefined) body.response_format = params.responseFormat;
-  if (params.reasoningEffort !== undefined) body.reasoning_effort = params.reasoningEffort;
+  body.reasoning_effort = params.reasoningEffort ?? 'none';
   if (isStream && params.onUsage) body.stream_options = { include_usage: true };
 }
 
-function getNebiusApiKey(): string {
-  const key = (process.env.NEBIUS_API_KEY || '').trim();
+function getFireworksApiKey(): string {
+  const key = (process.env.FIREWORKS_API_KEY || '').trim();
   if (!key) {
-    throw Object.assign(new Error('NEBIUS_API_KEY is not configured'), { statusCode: 500 });
+    throw Object.assign(new Error('FIREWORKS_API_KEY is not configured'), { statusCode: 500 });
   }
   return key;
 }
@@ -104,9 +92,7 @@ export async function streamToolTurn(params: {
   frequencyPenalty?: number;
   presencePenalty?: number;
   responseFormat?: Record<string, unknown>;
-  enableThinking?: boolean;
   reasoningEffort?: Effort;
-  forceNonemptyContent?: boolean;
   maxTokens?: number;
   onToolCallReady?: (call: ToolCall) => Promise<void> | void;
   onUsage?: (usage: Usage) => void;
@@ -114,7 +100,7 @@ export async function streamToolTurn(params: {
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<{ calls: ToolCall[]; textContent: string }> {
-  const apiKey = getNebiusApiKey();
+  const apiKey = getFireworksApiKey();
   const body: Record<string, unknown> = {
     model: params.model,
     messages: params.messages,
@@ -123,11 +109,10 @@ export async function streamToolTurn(params: {
     temperature: params.temperature ?? 0.6,
     max_tokens: params.maxTokens ?? 1024,
     stream: true,
-    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
   };
   applyOptionalBodyParams(body, params, true);
 
-  const response = await fetch(NEBIUS_API_URL, {
+  const response = await fetch(FIREWORKS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -231,9 +216,7 @@ export async function streamText(params: {
   topP?: number;
   frequencyPenalty?: number;
   presencePenalty?: number;
-  enableThinking?: boolean;
   reasoningEffort?: Effort;
-  forceNonemptyContent?: boolean;
   maxTokens?: number;
   onDelta: (delta: string) => void;
   onUsage?: (usage: Usage) => void;
@@ -241,18 +224,17 @@ export async function streamText(params: {
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<string> {
-  const apiKey = getNebiusApiKey();
+  const apiKey = getFireworksApiKey();
   const body: Record<string, unknown> = {
     model: params.model,
     messages: params.messages,
     temperature: params.temperature ?? 0.75,
     max_tokens: params.maxTokens ?? 1200,
     stream: true,
-    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
   };
   applyOptionalBodyParams(body, params, true);
 
-  const response = await fetch(NEBIUS_API_URL, {
+  const response = await fetch(FIREWORKS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -323,27 +305,24 @@ export async function completeChat(params: {
   frequencyPenalty?: number;
   presencePenalty?: number;
   responseFormat?: Record<string, unknown>;
-  enableThinking?: boolean;
   reasoningEffort?: Effort;
-  forceNonemptyContent?: boolean;
   maxTokens?: number;
   onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
   errorPrefix?: string;
 }): Promise<string> {
-  const apiKey = getNebiusApiKey();
+  const apiKey = getFireworksApiKey();
   const body: Record<string, unknown> = {
     model: params.model,
     messages: params.messages,
     temperature: params.temperature ?? 0.65,
     max_tokens: params.maxTokens ?? 260,
     stream: false,
-    chat_template_kwargs: buildChatTemplateKwargs(params.enableThinking, params.forceNonemptyContent),
   };
   applyOptionalBodyParams(body, params, false);
 
-  const response = await fetch(NEBIUS_API_URL, {
+  const response = await fetch(FIREWORKS_API_URL, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
