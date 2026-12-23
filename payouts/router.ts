@@ -919,4 +919,135 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
     };
   });
 
+  app.post('/payouts/withdraw', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(withdrawSchema, req.body);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+    const credits = getCredits();
+
+    const amountAtomics = BigInt(body.amountAtomics);
+    if (amountAtomics < MIN_PAYOUT_ATOMICS) {
+      throw new Failure('Minimum withdrawal amount is $10.00.', 400, 'amount_below_minimum', false);
+    }
+    if (amountAtomics % ATOMICS_PER_CENT !== 0n) {
+      throw new Failure('Withdrawal amount must be in whole cents.', 400, 'invalid_amount', false);
+    }
+    const amountCents = Number(amountAtomics / ATOMICS_PER_CENT);
+    if (!Number.isSafeInteger(amountCents) || amountCents <= 0) {
+      throw new Failure('Withdrawal amount exceeds supported range.', 400, 'invalid_amount', false);
+    }
+
+    const account = await store.getAccount(owner);
+    if (!account) {
+      throw new Failure(
+        'Unlock the Creators tier before converting royalties.',
+        409,
+        'payout_account_missing',
+        false,
+      );
+    }
+
+    const snapshot = await getRail().getAccountSnapshot({
+      mode,
+      stripeAccountId: account.stripeAccountId,
+    });
+    if (snapshot.status !== account.status || (snapshot.country && snapshot.country !== account.country)) {
+      await store.updateAccountStatus(owner, snapshot.status, snapshot.country);
+    }
+    await syncCreatorVerified(owner, snapshot.status === 'active');
+
+    if (snapshot.status !== 'active') {
+      throw new Failure(
+        'Complete creator verification before converting royalties.',
+        409,
+        'payout_account_inactive',
+        false,
+      );
+    }
+
+    const payoutId = randomUUID();
+    await credits.debitRoyaltiesForPayout(mode, owner, amountAtomics, payoutId);
+
+    try {
+      await store.createPayout({
+        id: payoutId,
+        owner,
+        amountAtomics,
+        currency: 'usd',
+      });
+    } catch (createErr) {
+      await credits.refundRoyaltiesPayout(mode, owner, amountAtomics, payoutId).catch((refundErr) => {
+        req.log.error(
+          { payoutId, owner, err: refundErr instanceof Error ? refundErr.message : String(refundErr) },
+          'Failed to refund royalties after payout row creation failure',
+        );
+      });
+      throw createErr;
+    }
+
+    // Strict transfer-failure isolation: refund royalties ONLY if rail.transfer itself throws.
+    let transfer: TransferResult;
+    try {
+      transfer = await getRail().transfer({
+        mode,
+        stripeAccountId: account.stripeAccountId,
+        amountCents,
+        payoutId,
+        owner,
+      });
+    } catch (transferErr) {
+      const mapped = transferErr instanceof Failure
+        ? transferErr
+        : mapStripeError(transferErr, 'Unable to complete payout transfer. Your royalties balance was restored.');
+      await Promise.allSettled([
+        store.markPayoutFailed(payoutId, mapped.message),
+        credits.refundRoyaltiesPayout(mode, owner, amountAtomics, payoutId),
+      ]);
+      throw mapped;
+    }
+
+    // Transfer succeeded: NEVER refund royalties if markPayoutPaid fails!
+    let paid: Payout | null;
+    try {
+      paid = await store.markPayoutPaid(payoutId, {
+        stripeTransferId: transfer.id,
+        currency: transfer.currency,
+      });
+    } catch (recordErr) {
+      req.log.error(
+        {
+          payoutId,
+          stripeTransferId: transfer.id,
+          owner,
+          amountAtomics: String(amountAtomics),
+          currency: transfer.currency,
+          err: recordErr instanceof Error ? recordErr.message : String(recordErr),
+        },
+        'CRITICAL: Payout transfer succeeded but markPayoutPaid failed; royalties intentionally NOT refunded',
+      );
+      throw new Failure(
+        'Payout transfer succeeded; status reconciliation is pending.',
+        500,
+        'payout_record_error',
+        true,
+      );
+    }
+
+    if (!paid) {
+      throw new Failure(
+        'Payout transfer succeeded; status reconciliation is pending.',
+        500,
+        'payout_record_error',
+        true,
+      );
+    }
+
+    return {
+      ok: true,
+      payout: projectPayout(paid),
+    };
+  });
+
 };

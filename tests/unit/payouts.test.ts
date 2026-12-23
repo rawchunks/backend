@@ -1038,4 +1038,74 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     );
   });
 
+  it('POST /api/payouts/withdraw validates >= $10 & whole cents, settles paid EUR payouts, and strictly isolates rail.transfer vs markPayoutPaid failures', async () => {
+    await store.insertAccountIfAbsent({
+      owner: CREATOR_EVM,
+      stripeAccountId: 'acct_active_1',
+      country: 'IT',
+      status: 'active',
+    });
+
+    const tooSmall = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/withdraw',
+      payload: { amountAtomics: '9990000' },
+    });
+    expect(tooSmall.statusCode).toBe(400);
+    expect(tooSmall.json().code).toBe('amount_below_minimum');
+
+    const subCent = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/withdraw',
+      payload: { amountAtomics: '10000001' },
+    });
+    expect(subCent.statusCode).toBe(400);
+    expect(subCent.json().code).toBe('invalid_amount');
+
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/withdraw',
+      payload: { amountAtomics: '10000000' },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json()).toMatchObject({
+      ok: true,
+      payout: {
+        amountAtomics: '10000000',
+        currency: 'eur',
+        status: 'paid',
+      },
+    });
+    expect(creditsMock.debitRoyaltiesForPayout).toHaveBeenCalledTimes(1);
+    expect(creditsMock.refundRoyaltiesPayout).not.toHaveBeenCalled();
+
+    railMock.transfer.mockRejectedValueOnce(
+      new Failure('Payouts are temporarily delayed.', 503, 'payout_funds_unavailable', true),
+    );
+    const failedRes = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/withdraw',
+      payload: { amountAtomics: '10000000' },
+    });
+    expect(failedRes.statusCode).toBe(503);
+    expect(creditsMock.refundRoyaltiesPayout).toHaveBeenCalledTimes(1);
+    const historyAfterFail = await store.listPayouts(CREATOR_EVM);
+    expect(historyAfterFail.some((p) => p.status === 'failed')).toBe(true);
+
+    creditsMock.refundRoyaltiesPayout.mockClear();
+    const markPaidSpy = vi.spyOn(store, 'markPayoutPaid').mockRejectedValueOnce(new Error('DB connection reset'));
+    const markFailedSpy = vi.spyOn(store, 'markPayoutFailed');
+
+    const dbErrRes = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/withdraw',
+      payload: { amountAtomics: '10000000' },
+    });
+    expect(dbErrRes.statusCode).toBe(500);
+    expect(dbErrRes.json().code).toBe('payout_record_error');
+    expect(creditsMock.refundRoyaltiesPayout).not.toHaveBeenCalled();
+    expect(markFailedSpy).not.toHaveBeenCalled();
+    markPaidSpy.mockRestore();
+  });
+
 });
