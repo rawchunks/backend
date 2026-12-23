@@ -288,6 +288,59 @@ function isValidCalendarDob(dob: { day: number; month: number; year: number }): 
   );
 }
 
+function decodeDocumentBase64(raw: string, mime: string, side: 'front' | 'back'): DocumentFile {
+  const ext = ALLOWED_DOCUMENT_MIMES.get(mime);
+  if (!ext) {
+    throw new Failure('Verification document must be a JPG, PNG, or PDF file.', 400, 'invalid_document_type', false);
+  }
+  let payload = raw.trim();
+  if (payload.startsWith('data:')) {
+    const commaIdx = payload.indexOf(',');
+    if (commaIdx === -1) {
+      throw new Failure('Verification document payload is invalid.', 400, 'invalid_document', false);
+    }
+    payload = payload.slice(commaIdx + 1);
+  }
+
+  let clean = '';
+  for (let i = 0; i < payload.length; i += 1) {
+    const code = payload.charCodeAt(i);
+    if (code <= 32) continue;
+    const isBase64Char =
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) ||
+      code === 43 ||
+      code === 47 ||
+      code === 61;
+    if (!isBase64Char) {
+      throw new Failure('Verification document payload is invalid.', 400, 'invalid_document', false);
+    }
+    clean += payload[i];
+  }
+
+  if (!clean) {
+    throw new Failure('Verification document cannot be empty.', 400, 'invalid_document', false);
+  }
+  if (Math.floor((clean.length * 3) / 4) > MAX_DOCUMENT_BYTES + 4) {
+    throw new Failure('Verification document must be 8 MB or smaller.', 400, 'document_too_large', false);
+  }
+
+  const decoded = Buffer.from(clean, 'base64');
+  if (decoded.byteLength === 0) {
+    throw new Failure('Verification document cannot be empty.', 400, 'invalid_document', false);
+  }
+  if (decoded.byteLength > MAX_DOCUMENT_BYTES) {
+    throw new Failure('Verification document must be 8 MB or smaller.', 400, 'document_too_large', false);
+  }
+
+  return {
+    data: decoded,
+    name: `identity-${side}.${ext}`,
+    type: mime,
+  };
+}
+
 const bankSessionSchema = z
   .object({
     country: z
@@ -302,6 +355,84 @@ const bankSessionSchema = z
 const ibanParamSchema = z.object({
   iban: z.string().trim().min(1).max(64),
 });
+
+const onboardSchema = z.object({
+  email: z.string().trim().min(3).max(320),
+  firstName: z.string().trim().min(1).max(100),
+  lastName: z.string().trim().min(1).max(100),
+  dob: z
+    .object({
+      day: z.number().int().min(1).max(31),
+      month: z.number().int().min(1).max(12),
+      year: z.number().int().min(1900).max(2100),
+    })
+    .refine(isValidCalendarDob, 'Invalid date of birth.'),
+  country: z.string().trim().min(2).max(2),
+  address: z.object({
+    line1: z.string().trim().min(1).max(200),
+    line2: z.string().trim().max(200).optional().nullable(),
+    city: z.string().trim().min(1).max(100),
+    state: z.string().trim().max(100).optional().nullable(),
+    postalCode: z.string().trim().min(1).max(32),
+    country: z
+      .string()
+      .trim()
+      .refine((val) => val.length === 0 || val.length === 2, 'Invalid address country code.')
+      .optional()
+      .nullable(),
+  }),
+  phone: z.string().trim().max(40).optional().nullable(),
+  ssnLast4: z
+    .string()
+    .trim()
+    .refine((val) => val.length === 0 || (val.length === 4 && isUnsignedDigits(val)), 'Invalid SSN last 4 digits.')
+    .optional()
+    .nullable(),
+  idNumber: z.string().trim().max(64).optional().nullable(),
+  nationality: z
+    .string()
+    .trim()
+    .refine((val) => val.length === 0 || val.length === 2, 'Invalid nationality code.')
+    .optional()
+    .nullable(),
+  externalAccountToken: z
+    .string()
+    .trim()
+    .refine((val) => val.length === 0 || isExternalAccountToken(val), 'Invalid payout method token.')
+    .optional()
+    .nullable(),
+  tosAccepted: z.literal(true),
+});
+
+const methodSchema = z.object({
+  externalAccountToken: z
+    .string()
+    .trim()
+    .refine(isExternalAccountToken, 'Invalid payout method token.'),
+});
+
+const documentSchema = z.object({
+  frontBase64: z.string().min(1).max(12_000_000),
+  frontMime: z.enum(['image/jpeg', 'image/png', 'application/pdf']),
+  backBase64: z.string().min(1).max(12_000_000).optional().nullable(),
+  backMime: z.enum(['image/jpeg', 'image/png', 'application/pdf']).optional().nullable(),
+});
+
+const withdrawSchema = z.object({
+  amountAtomics: z
+    .string()
+    .trim()
+    .min(1)
+    .max(30)
+    .refine(isUnsignedDigits, 'Invalid withdrawal amount.'),
+});
+
+const platformWithdrawSchema = z
+  .object({
+    amountCents: z.number().int().min(100).optional(),
+    method: z.enum(['instant', 'standard']).optional(),
+  })
+  .optional();
 
 function parseInput<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {
   const parsed = schema.safeParse(raw);
@@ -591,6 +722,200 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
       currency: check.currency,
       bankName: null,
       bic: null,
+    };
+  });
+
+  app.post('/payouts/onboard', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(onboardSchema, req.body);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+
+    const email = normalizeEmail(body.email);
+    if (!email) {
+      throw new Failure('A valid email address is required.', 400, 'invalid_email', false);
+    }
+
+    const country = normalizeCountry(body.country);
+    if (!country) {
+      throw new Failure('Selected payout country is not supported.', 400, 'unsupported_country', false);
+    }
+
+    const flightKey = `${mode}:${owner}`;
+    const inFlight = inflightOnboards.get(flightKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const task = (async () => {
+      const existing = await store.getAccount(owner);
+      const token = body.externalAccountToken?.trim() || null;
+      if (!existing && !token) {
+        throw new Failure(
+          'A payout bank account or debit card is required.',
+          400,
+          'payout_method_required',
+          false,
+        );
+      }
+
+      const clientIp = extractClientIp(req);
+      const userAgent =
+        typeof req.headers['user-agent'] === 'string' && req.headers['user-agent'].trim()
+          ? req.headers['user-agent'].trim().slice(0, 500)
+          : null;
+
+      const pair = await lookupWalletPair(owner).catch(() => null);
+
+      const onboarded = await getRail().onboardAccount({
+        mode,
+        owner,
+        existingAccountId: existing?.stripeAccountId ?? null,
+        handle: pair?.nickname ?? null,
+        identity: {
+          firstName: body.firstName,
+          lastName: body.lastName,
+          email,
+          country,
+          dob: body.dob,
+          address: {
+            line1: body.address.line1,
+            line2: body.address.line2 ?? null,
+            city: body.address.city,
+            state: body.address.state ?? null,
+            postalCode: body.address.postalCode,
+            country: body.address.country ?? country,
+          },
+          phone: body.phone ?? null,
+          ssnLast4: body.ssnLast4 || null,
+          idNumber: body.idNumber ?? null,
+          nationality: body.nationality ?? null,
+        },
+        externalAccountToken: token,
+        clientIp,
+        userAgent,
+      });
+
+      const resolvedCountry = isSupportedPayoutCountry(onboarded.snapshot.country)
+        ? onboarded.snapshot.country
+        : country;
+
+      if (existing) {
+        await store.updateAccountStatus(owner, onboarded.snapshot.status, resolvedCountry);
+      } else {
+        const saved = await store.insertAccountIfAbsent({
+          owner,
+          stripeAccountId: onboarded.id,
+          country: resolvedCountry,
+          status: onboarded.snapshot.status,
+        });
+        if (!saved.inserted) {
+          await store.updateAccountStatus(owner, onboarded.snapshot.status, resolvedCountry);
+        }
+      }
+
+      await syncCreatorVerified(owner, onboarded.snapshot.status === 'active');
+
+      const [royaltiesBalance, payouts] = await Promise.all([
+        getCredits().getAccountBalance(mode, owner, 'royalties'),
+        store.listPayouts(owner, 15),
+      ]);
+
+      return {
+        ok: true,
+        ...buildStatusResponse({
+          status: onboarded.snapshot.status,
+          country: resolvedCountry,
+          detectedCountry: readDetectedCountry(req),
+          detectedEmail: normalizeEmail(identity.email) ?? email,
+          currentlyDue: onboarded.snapshot.currentlyDue,
+          payoutMethod: onboarded.snapshot.payoutMethod,
+          royaltiesAvailableAtomics: royaltiesBalance.available,
+          payouts,
+        }),
+      };
+    })().finally(() => {
+      if (inflightOnboards.get(flightKey) === task) {
+        inflightOnboards.delete(flightKey);
+      }
+    });
+
+    inflightOnboards.set(flightKey, task);
+    return task;
+  });
+
+  app.post('/payouts/method', async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(methodSchema, req.body);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+
+    const account = await store.getAccount(owner);
+    if (!account) {
+      throw new Failure('Creator payout account is not set up yet.', 404, 'payout_account_missing', false);
+    }
+
+    const snapshot = await getRail().replaceExternalAccount({
+      mode,
+      stripeAccountId: account.stripeAccountId,
+      externalAccountToken: body.externalAccountToken,
+    });
+
+    if (snapshot.status !== account.status || (snapshot.country && snapshot.country !== account.country)) {
+      await store.updateAccountStatus(owner, snapshot.status, snapshot.country);
+    }
+    await syncCreatorVerified(owner, snapshot.status === 'active');
+
+    return {
+      ok: true,
+      payoutMethod: snapshot.payoutMethod,
+      status: snapshot.status,
+      currentlyDue: snapshot.currentlyDue,
+    };
+  });
+
+  app.post('/payouts/document', { bodyLimit: 24 * 1024 * 1024 }, async (req) => {
+    const identity = await resolveCreditOwner(req);
+    const body = parseInput(documentSchema, req.body);
+    const mode = resolveMode();
+    const owner = normalizeOwner(identity.owner);
+    const store = getStore();
+
+    const hasBackBase64 = typeof body.backBase64 === 'string' && body.backBase64.trim().length > 0;
+    const hasBackMime = typeof body.backMime === 'string' && body.backMime.length > 0;
+    if (hasBackBase64 !== hasBackMime) {
+      throw new Failure('Both back image data and file type are required when uploading a back side.', 400, 'invalid_document', false);
+    }
+
+    const account = await store.getAccount(owner);
+    if (!account) {
+      throw new Failure('Creator payout account is not set up yet.', 404, 'payout_account_missing', false);
+    }
+
+    const front = decodeDocumentBase64(body.frontBase64, body.frontMime, 'front');
+    const back =
+      hasBackBase64 && body.backBase64 && body.backMime
+        ? decodeDocumentBase64(body.backBase64, body.backMime, 'back')
+        : null;
+
+    const snapshot = await getRail().uploadVerificationDocument({
+      mode,
+      stripeAccountId: account.stripeAccountId,
+      front,
+      back,
+    });
+
+    if (snapshot.status !== account.status || (snapshot.country && snapshot.country !== account.country)) {
+      await store.updateAccountStatus(owner, snapshot.status, snapshot.country);
+    }
+    await syncCreatorVerified(owner, snapshot.status === 'active');
+
+    return {
+      ok: true,
+      status: snapshot.status,
+      currentlyDue: snapshot.currentlyDue,
     };
   });
 

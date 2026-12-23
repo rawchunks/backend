@@ -886,4 +886,156 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     });
   });
 
+  it('POST /api/payouts/onboard validates ToS/token/DOB, forwards XFF client IP, persists account, and syncs creator verification', async () => {
+    const validPayload = {
+      email: 'mario@rawchunks.space',
+      firstName: 'Mario',
+      lastName: 'Rossi',
+      dob: { day: 15, month: 5, year: 1994 },
+      country: 'IT',
+      address: {
+        line1: 'Via Roma 1',
+        city: 'Milano',
+        postalCode: '20121',
+      },
+      externalAccountToken: 'btok_it_valid_123',
+      tosAccepted: true,
+    };
+
+    // Missing tosAccepted -> 400
+    const noTos = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/onboard',
+      payload: { ...validPayload, tosAccepted: false },
+    });
+    expect(noTos.statusCode).toBe(400);
+
+    // Invalid token prefix -> 400
+    const badTok = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/onboard',
+      payload: { ...validPayload, externalAccountToken: 'pm_not_a_token' },
+    });
+    expect(badTok.statusCode).toBe(400);
+
+    // Missing externalAccountToken on initial onboard -> 400 payout_method_required
+    const missingTok = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/onboard',
+      payload: { ...validPayload, externalAccountToken: undefined },
+    });
+    expect(missingTok.statusCode).toBe(400);
+    expect(missingTok.json().code).toBe('payout_method_required');
+
+    // Valid initial onboard -> 200 full status response, persists DB row, sets isCreator = true
+    const ok = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/onboard',
+      headers: {
+        'x-forwarded-for': '203.0.113.42, 10.0.0.1',
+        'user-agent': 'RawchunksTest/2.0',
+        'cf-ipcountry': 'IT',
+      },
+      payload: validPayload,
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({
+      ok: true,
+      status: 'active',
+      isCreator: true,
+      country: 'IT',
+      currentlyDue: [],
+      payoutMethod: { last4: '3456' },
+      financialConnectionsCountries: ['US', 'CA'],
+    });
+    expect(railMock.onboardAccount).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'sandbox',
+        owner: CREATOR_EVM,
+        existingAccountId: null,
+        handle: 'malysh',
+        externalAccountToken: 'btok_it_valid_123',
+        clientIp: '203.0.113.42',
+        userAgent: 'RawchunksTest/2.0',
+      }),
+    );
+    expect((await store.getAccount(CREATOR_EVM))?.stripeAccountId).toBe('acct_onboarded_1');
+    expect(setCreatorVerifiedSpy).toHaveBeenCalledWith(CREATOR_EVM, true);
+  });
+
+  it('POST /api/payouts/method swaps payout method and POST /api/payouts/document validates size/MIME and uploads to Files API', async () => {
+    // Without an existing account -> 404
+    const noAcctMethod = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/method',
+      payload: { externalAccountToken: 'tok_debit_4242' },
+    });
+    expect(noAcctMethod.statusCode).toBe(404);
+
+    await store.insertAccountIfAbsent({
+      owner: CREATOR_EVM,
+      stripeAccountId: 'acct_active_1',
+      country: 'IT',
+      status: 'restricted',
+    });
+
+    // Method swap succeeds
+    const swapped = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/method',
+      payload: { externalAccountToken: 'tok_debit_4242' },
+    });
+    expect(swapped.statusCode).toBe(200);
+    expect(swapped.json()).toEqual({
+      ok: true,
+      payoutMethod: {
+        type: 'card',
+        label: 'Visa Debit •••• 4242',
+        last4: '4242',
+        currency: 'eur',
+        brand: 'Visa',
+      },
+      status: 'active',
+      currentlyDue: [],
+    });
+
+    // Document upload: rejects oversized > 8MB payload
+    const oversized = Buffer.alloc(8 * 1024 * 1024 + 32, 0x61).toString('base64');
+    const tooBig = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/document',
+      payload: { frontBase64: oversized, frontMime: 'image/jpeg' },
+    });
+    expect(tooBig.statusCode).toBe(400);
+    expect(tooBig.json().code).toBe('document_too_large');
+
+    // Document upload: accepts data URL + raw base64 front & back
+    const frontDataUrl = `data:image/png;base64,${Buffer.from('fake-front-png').toString('base64')}`;
+    const backRaw = Buffer.from('fake-back-png').toString('base64');
+    const docOk = await app.inject({
+      method: 'POST',
+      url: '/api/payouts/document',
+      payload: {
+        frontBase64: frontDataUrl,
+        frontMime: 'image/png',
+        backBase64: backRaw,
+        backMime: 'image/png',
+      },
+    });
+    expect(docOk.statusCode).toBe(200);
+    expect(docOk.json()).toEqual({
+      ok: true,
+      status: 'active',
+      currentlyDue: [],
+    });
+    expect(railMock.uploadVerificationDocument).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: 'sandbox',
+        stripeAccountId: 'acct_active_1',
+        front: expect.objectContaining({ name: 'identity-front.png', type: 'image/png' }),
+        back: expect.objectContaining({ name: 'identity-back.png', type: 'image/png' }),
+      }),
+    );
+  });
+
 });
