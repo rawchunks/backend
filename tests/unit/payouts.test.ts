@@ -1108,4 +1108,177 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     markPaidSpy.mockRestore();
   });
 
+  it('enforces isAdmin on GET /api/payouts/platform and POST /api/payouts/platform/withdraw', async () => {
+    const nonAdminRes = await app.inject({ method: 'GET', url: '/api/payouts/platform' });
+    expect(nonAdminRes.statusCode).toBe(403);
+
+    const nonAdminWd = await app.inject({ method: 'POST', url: '/api/payouts/platform/withdraw', payload: {} });
+    expect(nonAdminWd.statusCode).toBe(403);
+
+    const rows = new Map<string, Record<string, unknown>>();
+    const exec = async (sql: string, values: unknown[] = []) => {
+      const q = sql.replace(/\s+/g, ' ').trim();
+      if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK' || q.startsWith('SELECT pg_advisory_xact_lock') || q.startsWith('CREATE TABLE') || q.startsWith('CREATE INDEX')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (q.startsWith('INSERT INTO platform_payouts')) {
+        const row = {
+          environment: values[0], id: values[1], amount_cents: values[2], currency: values[3], method: values[4],
+          stripe_payout_id: null, status: 'submitted', error: null, created_at: values[5], settled_at: null,
+        };
+        rows.set(`${values[0]}:${values[1]}`, row);
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (q.startsWith('UPDATE platform_payouts SET stripe_payout_id = $3')) {
+        const row = rows.get(`${values[0]}:${values[1]}`);
+        if (!row) return { rows: [], rowCount: 0 };
+        row.stripe_payout_id = values[2];
+        row.status = values[3];
+        if (values[4]) row.settled_at = values[4];
+        return { rows: [{ ...row }], rowCount: 1 };
+      }
+      if (q.startsWith("UPDATE platform_payouts SET status = 'failed'")) {
+        for (const row of rows.values()) {
+          if (row.environment === values[0] && (row.id === values[1] || row.stripe_payout_id === values[1]) && row.status !== 'paid') {
+            row.status = 'failed';
+            row.error = values[2];
+            return { rows: [{ ...row }], rowCount: 1 };
+          }
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (q.startsWith('SELECT COALESCE(SUM(amount_cents), 0)::text AS total FROM platform_payouts')) {
+        let sum = 0n;
+        for (const row of rows.values()) {
+          if (row.environment === values[0] && (row.status === 'submitted' || row.status === 'paid')) {
+            sum += BigInt(String(row.amount_cents));
+          }
+        }
+        return { rows: [{ total: String(sum) }], rowCount: 1 };
+      }
+      if (q.startsWith('SELECT * FROM platform_payouts WHERE environment = $1')) {
+        const list = [...rows.values()].filter((r) => r.environment === values[0]).map((r) => ({ ...r }));
+        return { rows: list, rowCount: list.length };
+      }
+      throw new Error(`Unhandled SQL: ${q}`);
+    };
+    const pStore = new PlatformStore({ query: exec, connect: async () => ({ query: exec, release: () => {} }) } as PlatformPool, 'sandbox', { now: () => clockMs });
+    await pStore.migrate();
+
+    const payoutsCreate = vi.fn(async (params: Stripe.PayoutCreateParams) => ({
+      id: `po_${params.method}_1`,
+      amount: params.amount,
+      currency: params.currency,
+      status: params.method === 'instant' ? 'paid' : 'pending',
+    }));
+    const stripeMock = {
+      balance: {
+        retrieve: vi.fn(async () => ({
+          available: [{ currency: 'eur', amount: 10_000 }],
+          instant_available: [{ currency: 'eur', amount: 4_000 }],
+          pending: [{ currency: 'eur', amount: 2_500 }],
+        })),
+      },
+      payouts: { create: payoutsCreate },
+    } as unknown as Stripe;
+
+    const adminApp = Fastify();
+    await adminApp.register(payoutsRouter, {
+      prefix: '/api',
+      store,
+      checkout: checkoutStoreInstance,
+      rail: railMock,
+      credits: creditsMock,
+      platform: {
+        store: pStore,
+        stripe: stripeMock,
+        getMetrics: async () => ({
+          earnedAtomics: 60_000_000n, // $60 -> 5640 EUR cents at 94
+          feesEurCents: 240,          // net earned = 5400 EUR cents
+          creatorLiabilityAtomics: 20_000_000n, // $20 -> 1880 EUR cents reserve
+        }),
+        sumActiveCreatorPayouts: async () => 5_000_000n, // +$5 -> total reserve $25 = 2350 EUR cents
+        getEurUnitCents: async () => 94,
+        now: () => clockMs,
+      },
+      getWalletPair: async () => ({ nickname: 'admin', isAdmin: true }),
+      setCreatorVerified: setCreatorVerifiedSpy,
+      now: () => clockMs,
+    });
+
+    const summaryRes = await adminApp.inject({ method: 'GET', url: '/api/payouts/platform' });
+    expect(summaryRes.statusCode).toBe(200);
+    // creatorReserve = 2350, instantHeadroom = 4000 - 2350 = 1650, standardHeadroom = 10000 - 2350 = 7650, earnedNet = 5400
+    expect(summaryRes.json()).toMatchObject({
+      earnedEurCents: 5640,
+      feesEurCents: 240,
+      earnedNetEurCents: 5400,
+      creatorReserveEurCents: 2350,
+      instantEligible: true,
+      instantWithdrawableEurCents: 1650,
+      standardWithdrawableEurCents: 5400,
+      withdrawableEurCents: 5400,
+    });
+
+    // Automatic sweep fires instant (1650) FIRST, then standard SEPA (5400 - 1650 = 3750) while NEVER touching 2350 creator reserve!
+    const wdRes = await adminApp.inject({ method: 'POST', url: '/api/payouts/platform/withdraw', payload: {} });
+    expect(wdRes.statusCode).toBe(200);
+    expect(payoutsCreate).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ amount: 1650, currency: 'eur', method: 'instant', statement_descriptor: 'RAWCHUNKS REV' }),
+      expect.anything(),
+    );
+    expect(payoutsCreate).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ amount: 3750, currency: 'eur', method: 'standard', statement_descriptor: 'RAWCHUNKS REV' }),
+      expect.anything(),
+    );
+    expect(wdRes.json().summary.earnedNetEurCents).toBe(0);
+
+    // If standard payout fails via webhook, those 3750 cents re-enter earnedNetEurCents for automatic retry
+    await handlePlatformPayoutWebhook(
+      'sandbox',
+      {
+        id: 'evt_po_fail',
+        type: 'payout.failed',
+        data: { object: { id: 'po_standard_1', failure_code: 'account_closed' } },
+      } as unknown as Stripe.Event,
+      { store: pStore },
+    );
+    const afterFail = await getPlatformPayoutSummary('sandbox', {
+      store: pStore,
+      stripe: stripeMock,
+      getMetrics: async () => ({
+        earnedAtomics: 60_000_000n,
+        feesEurCents: 240,
+        creatorLiabilityAtomics: 20_000_000n,
+      }),
+      sumActiveCreatorPayouts: async () => 5_000_000n,
+      getEurUnitCents: async () => 94,
+    });
+    expect(afterFail.earnedNetEurCents).toBe(3750);
+
+    // Creator reserve clamp: when Stripe available (2000) <= creatorReserve (2350), executePlatformPayout withdraws 0!
+    const clamped = await executePlatformPayout({
+      mode: 'sandbox',
+      trigger: 'spend',
+      deps: {
+        store: pStore,
+        stripe: {
+          balance: { retrieve: vi.fn(async () => ({ available: [{ currency: 'eur', amount: 2000 }], pending: [] })) },
+          payouts: { create: vi.fn() },
+        } as unknown as Stripe,
+        getMetrics: async () => ({
+          earnedAtomics: 60_000_000n,
+          feesEurCents: 240,
+          creatorLiabilityAtomics: 20_000_000n,
+        }),
+        sumActiveCreatorPayouts: async () => 5_000_000n,
+        getEurUnitCents: async () => 94,
+      },
+    });
+    expect(clamped.executed).toBe(false);
+    expect(clamped.skippedReason).toBe('insufficient_headroom');
+    await adminApp.close();
+  });
 });

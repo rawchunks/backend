@@ -1050,4 +1050,47 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
     };
   });
 
+  async function requirePlatformAdmin(req: FastifyRequest): Promise<string> {
+    const identity = await resolveCreditOwner(req);
+    const owner = normalizeOwner(identity.owner);
+    const pair = await lookupWalletPair(owner).catch(() => null);
+    if (!pair?.isAdmin) {
+      throw new Failure('Administrator access required.', 403, 'forbidden', false);
+    }
+    return owner;
+  }
+
+  app.get('/payouts/platform', async (req) => {
+    await requirePlatformAdmin(req);
+    const mode = resolveMode();
+    return getPlatformPayoutSummary(mode, {
+      ...opts.platform,
+      ...(opts.stripe ? { stripe: opts.stripe } : {}),
+      ...(opts.now ? { now: opts.now } : {}),
+    });
+  });
+
+  app.post('/payouts/platform/withdraw', async (req) => {
+    await requirePlatformAdmin(req);
+    const body = parseInput(platformWithdrawSchema, req.body);
+    const mode = resolveMode();
+    const result = await executePlatformPayout({
+      mode,
+      trigger: 'admin',
+      ...(body?.amountCents !== undefined ? { amountCents: body.amountCents } : {}),
+      ...(body?.method ? { method: body.method } : {}),
+      deps: {
+        ...opts.platform,
+        ...(opts.stripe ? { stripe: opts.stripe } : {}),
+        ...(opts.now ? { now: opts.now } : {}),
+      },
+    });
+    return {
+      ok: true,
+      executed: result.executed,
+      ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
+      payouts: result.payouts.map(projectPlatformPayout),
+      summary: result.summary,
+    };
+  });
 };
