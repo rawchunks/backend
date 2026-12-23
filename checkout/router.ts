@@ -897,4 +897,148 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
     return projectSession(session);
   });
 
+  await app.register(async (rawScope) => {
+    rawScope.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, raw, done) => {
+      done(null, raw);
+    });
+
+    rawScope.post('/webhooks/stripe', async (req) => {
+      if (typeof req.body !== 'string' || req.body.length === 0) {
+        throw new Failure('Webhook payload must be raw text.', 400, 'invalid_webhook', false);
+      }
+      const signature =
+        typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : '';
+      if (!signature) {
+        throw new Failure('Missing webhook signature.', 400, 'invalid_webhook', false);
+      }
+
+      const mode = resolveMode();
+      const cfg = assertStripeConfig(mode);
+      const stripe = getStripe(mode);
+
+      let event: Stripe.Event;
+      try {
+        event = stripe.webhooks.constructEvent(req.body, signature, cfg.webhookSecret);
+      } catch {
+        throw new Failure('Invalid webhook signature.', 400, 'invalid_webhook', false);
+      }
+
+      if (event.livemode !== (mode === 'live')) {
+        throw new Failure('Webhook environment mismatch.', 400, 'environment_mismatch', false);
+      }
+
+      const store = getStore();
+      const dataObj = event.data.object as { id?: string };
+      const objectId = typeof dataObj?.id === 'string' ? dataObj.id : null;
+
+      const claim = await store.claimEvent(event.id, event.type, objectId);
+      if (claim === 'duplicate') {
+        return { received: true, duplicate: true };
+      }
+      if (claim === 'in_progress') {
+        throw new Failure('Webhook event is already being processed.', 409, 'event_in_progress', true);
+      }
+
+      try {
+        switch (event.type) {
+          case 'checkout.session.completed':
+          case 'checkout.session.async_payment_succeeded': {
+            const payloadSession = event.data.object as Stripe.Checkout.Session;
+            const localSession = await store.getSessionByStripeId(payloadSession.id);
+            if (!localSession) {
+              await store.completeEvent(event.id);
+              return { received: true, ignored: true };
+            }
+            if (payloadSession.payment_status !== 'paid') {
+              await store.completeEvent(event.id);
+              return { received: true, pending: true };
+            }
+            const expanded = await stripe.checkout.sessions.retrieve(payloadSession.id, {
+              expand: ['payment_intent.latest_charge.balance_transaction', 'line_items'],
+            });
+            await reconcileFulfillment(mode, localSession, expanded);
+            break;
+          }
+
+          case 'checkout.session.expired': {
+            const payloadSession = event.data.object as Stripe.Checkout.Session;
+            const localSession = await store.getSessionByStripeId(payloadSession.id);
+            if (localSession) {
+              await store.markSessionExpired(localSession.id);
+            }
+            break;
+          }
+
+          case 'charge.dispute.created': {
+            const dispute = event.data.object as Stripe.Dispute;
+            const chargeId =
+              typeof dispute.charge === 'string'
+                ? dispute.charge
+                : typeof dispute.charge?.id === 'string'
+                  ? dispute.charge.id
+                  : '';
+            if (chargeId) {
+              await getCredits().freezeDisputedCharge(mode, chargeId, 'suspended');
+            }
+            break;
+          }
+
+          case 'account.updated': {
+            const acct = event.data.object as Stripe.Account;
+            if (typeof acct?.id === 'string' && acct.id) {
+              const payoutStore = getPayoutStore();
+              const tracked = await payoutStore.getAccountByStripeId(acct.id);
+              if (tracked) {
+                let nextStatus = deriveV1AccountStatus(acct);
+                let nextCountry: string | null = acct.country ? acct.country.toUpperCase() : null;
+                try {
+                  const snapshot = await getPayoutRail().getAccountSnapshot({
+                    mode,
+                    stripeAccountId: tracked.stripeAccountId,
+                  });
+                  nextStatus = snapshot.status;
+                  nextCountry = snapshot.country ?? nextCountry;
+                } catch {
+                  // Fall back to webhook event snapshot when live retrieval fails
+                }
+                await payoutStore.updateAccountStatus(tracked.owner, nextStatus, nextCountry);
+                await syncCreatorVerified(tracked.owner, nextStatus === 'active');
+              }
+            }
+            break;
+          }
+
+          case 'balance.available':
+          case 'payout.paid':
+          case 'payout.failed':
+          case 'payout.canceled': {
+            await handlePlatformPayoutWebhook(mode, event, {
+              ...opts.platform,
+              ...(opts.stripe ? { stripe: opts.stripe } : {}),
+              ...(opts.now ? { now: opts.now } : {}),
+            });
+            break;
+          }
+
+          default: {
+            await store.completeEvent(event.id);
+            return { received: true, ignored: true };
+          }
+        }
+
+        await store.completeEvent(event.id);
+        return { received: true };
+      } catch (err) {
+        try {
+          await store.releaseEvent(event.id);
+        } catch (releaseErr) {
+          req.log.warn(
+            { eventId: event.id, err: releaseErr instanceof Error ? releaseErr.message : String(releaseErr) },
+            'Failed to release webhook event claim',
+          );
+        }
+        throw err;
+      }
+    });
+  });
 };

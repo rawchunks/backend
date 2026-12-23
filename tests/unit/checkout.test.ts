@@ -1306,4 +1306,313 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
     expect(forbidden.statusCode).toBe(403);
   });
 
+  it('POST /api/webhooks/stripe verifies raw-body signature, deduplicates events, fulfills paid sessions, freezes disputes, and syncs account.updated', async () => {
+    const createRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id, currency: 'usd' },
+    });
+    const { id: licSessId, stripeSessionId: licStripeId } = createRes.json();
+
+    const badSig = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: { 'content-type': 'application/json', 'stripe-signature': 't=123,v1=deadbeef' },
+      payload: JSON.stringify({ id: 'evt_bad', type: 'checkout.session.completed' }),
+    });
+    expect(badSig.statusCode).toBe(400);
+
+    sessionsRetrieve.mockResolvedValueOnce({
+      id: licStripeId,
+      status: 'complete',
+      payment_status: 'paid',
+      currency: 'usd',
+      amount_subtotal: 1250,
+      payment_intent: { id: 'pi_lic_1', latest_charge: 'ch_lic_1' },
+    });
+
+    const completedPayload = JSON.stringify({
+      id: 'evt_lic_completed_1',
+      object: 'event',
+      type: 'checkout.session.completed',
+      livemode: false,
+      data: { object: { id: licStripeId, object: 'checkout.session', payment_status: 'paid' } },
+    });
+    const completedHeader = realStripe.webhooks.generateTestHeaderString({
+      payload: completedPayload,
+      secret: TEST_WEBHOOK_SECRET,
+    });
+
+    const wh1 = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: { 'content-type': 'application/json', 'stripe-signature': completedHeader },
+      payload: completedPayload,
+    });
+    expect(wh1.statusCode).toBe(200);
+    expect(wh1.json()).toEqual({ received: true });
+    expect(licensesMock.grantLicenseFromCheckout).toHaveBeenCalledWith({
+      mode: 'testnet',
+      songId: SAMPLE_SONG.id,
+      licenseeOwner: USER_EVM,
+      stripeSessionId: licStripeId,
+      grossAtomics: 12_500_000n,
+    });
+    expect((await store.getSession(licSessId))?.status).toBe('fulfilled');
+
+    const wh1Replay = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: { 'content-type': 'application/json', 'stripe-signature': completedHeader },
+      payload: completedPayload,
+    });
+    expect(wh1Replay.statusCode).toBe(200);
+    expect(wh1Replay.json()).toEqual({ received: true, duplicate: true });
+    expect(licensesMock.grantLicenseFromCheckout).toHaveBeenCalledTimes(1);
+
+    const disputePayload = JSON.stringify({
+      id: 'evt_dispute_1',
+      object: 'event',
+      type: 'charge.dispute.created',
+      livemode: false,
+      data: { object: { id: 'dp_1', object: 'dispute', charge: 'ch_settled_10' } },
+    });
+    const whDispute = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: disputePayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: disputePayload,
+    });
+    expect(whDispute.statusCode).toBe(200);
+    expect(creditsMock.freezeDisputedCharge).toHaveBeenCalledWith('sandbox', 'ch_settled_10', 'suspended');
+
+    // account.updated -> syncs active AND uses updated deriveV1AccountStatus if snapshot call fails
+    await payoutStore.insertAccountIfAbsent({
+      owner: CREATOR_EVM,
+      stripeAccountId: 'acct_creator_1',
+      country: 'IT',
+      status: 'pending',
+    });
+    const acctPayload = JSON.stringify({
+      id: 'evt_acct_updated_1',
+      object: 'event',
+      type: 'account.updated',
+      livemode: false,
+      data: {
+        object: {
+          id: 'acct_creator_1',
+          object: 'account',
+          country: 'IT',
+          payouts_enabled: true,
+          capabilities: { transfers: 'active' },
+          requirements: { past_due: [], currently_due: [], disabled_reason: null },
+        },
+      },
+    });
+    const whAcct = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: acctPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: acctPayload,
+    });
+    expect(whAcct.statusCode).toBe(200);
+    expect((await payoutStore.getAccount(CREATOR_EVM))?.status).toBe('active');
+    expect(setCreatorVerifiedSpy).toHaveBeenCalledWith(CREATOR_EVM, true);
+
+    // account.updated with currently_due when snapshot fails -> derives 'restricted' cleanly!
+    (payoutRailMock.getAccountSnapshot as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('timeout'));
+    const acctRestrictedPayload = JSON.stringify({
+      id: 'evt_acct_updated_2',
+      object: 'event',
+      type: 'account.updated',
+      livemode: false,
+      data: {
+        object: {
+          id: 'acct_creator_1',
+          object: 'account',
+          country: 'IT',
+          details_submitted: true,
+          payouts_enabled: false,
+          requirements: {
+            past_due: [],
+            currently_due: ['individual.verification.document'],
+            disabled_reason: null,
+          },
+        },
+      },
+    });
+    const whAcctRestricted = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: acctRestrictedPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: acctRestrictedPayload,
+    });
+    expect(whAcctRestricted.statusCode).toBe(200);
+    expect((await payoutStore.getAccount(CREATOR_EVM))?.status).toBe('restricted');
+    expect(setCreatorVerifiedSpy).toHaveBeenCalledWith(CREATOR_EVM, false);
+
+    // Unpaid checkout.session.completed does NOT mint, async_payment_succeeded DOES mint, expired marks expired
+    const topupRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-25', currency: 'usd' },
+    });
+    const { id: asyncSessId, stripeSessionId: asyncStripeId } = topupRes.json();
+
+    const unpaidPayload = JSON.stringify({
+      id: 'evt_async_unpaid_1',
+      object: 'event',
+      type: 'checkout.session.completed',
+      livemode: false,
+      data: { object: { id: asyncStripeId, object: 'checkout.session', payment_status: 'unpaid' } },
+    });
+    const unpaidRes = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: unpaidPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: unpaidPayload,
+    });
+    expect(unpaidRes.statusCode).toBe(200);
+    expect(creditsMock.mintLot).not.toHaveBeenCalled();
+
+    sessionsRetrieve.mockResolvedValueOnce({
+      id: asyncStripeId,
+      status: 'complete',
+      payment_status: 'paid',
+      currency: 'eur',
+      amount_subtotal: 940,
+      payment_intent: { id: 'pi_async_1', latest_charge: 'ch_async_1' },
+      line_items: { data: [{ quantity: 10, price: { currency: 'eur', unit_amount: 94 } }] },
+    });
+    const asyncPaidPayload = JSON.stringify({
+      id: 'evt_async_paid_1',
+      object: 'event',
+      type: 'checkout.session.async_payment_succeeded',
+      livemode: false,
+      data: { object: { id: asyncStripeId, object: 'checkout.session', payment_status: 'paid' } },
+    });
+    const asyncPaidRes = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: asyncPaidPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: asyncPaidPayload,
+    });
+    expect(asyncPaidRes.statusCode).toBe(200);
+    expect(creditsMock.mintLot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: `checkout:${asyncSessId}`,
+        amount: 10_000_000n,
+        source: 'card',
+        stripeChargeId: 'ch_async_1',
+      }),
+    );
+
+    const expRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'topup', packId: 'usd-10', currency: 'usd' },
+    });
+    const { id: expSessId, stripeSessionId: expStripeId } = expRes.json();
+    const expiredPayload = JSON.stringify({
+      id: 'evt_sess_expired_1',
+      object: 'event',
+      type: 'checkout.session.expired',
+      livemode: false,
+      data: { object: { id: expStripeId, object: 'checkout.session', status: 'expired' } },
+    });
+    const whExpired = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: expiredPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: expiredPayload,
+    });
+    expect(whExpired.statusCode).toBe(200);
+    expect((await store.getSession(expSessId))?.status).toBe('expired');
+
+    // balance.available -> triggers automatic platform sweep respecting 80% creator reserve; payout.paid & payout.failed sync DB status
+    const balPayload = JSON.stringify({
+      id: 'evt_bal_avail_1',
+      object: 'event',
+      type: 'balance.available',
+      livemode: false,
+      data: { object: { object: 'balance', available: [{ currency: 'eur', amount: 5000 }] } },
+    });
+    const whBal = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: balPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: balPayload,
+    });
+    expect(whBal.statusCode).toBe(200);
+    // earned = 30 * 94 = 2820, fees = 150 -> earnedNet = 2670; available 5000 - creatorReserve(10*94=940) = 4060 -> sweeps 2670
+    expect(payoutsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 2670, currency: 'eur', method: 'standard', statement_descriptor: 'RAWCHUNKS REV' }),
+      expect.objectContaining({ idempotencyKey: expect.stringMatching(/^platform-payout:sandbox:/) }),
+    );
+
+    const paidPayload = JSON.stringify({
+      id: 'evt_po_paid_1',
+      object: 'event',
+      type: 'payout.paid',
+      livemode: false,
+      data: { object: { id: 'po_auto_1', object: 'payout', status: 'paid' } },
+    });
+    const whPaid = await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/stripe',
+      headers: {
+        'content-type': 'application/json',
+        'stripe-signature': realStripe.webhooks.generateTestHeaderString({
+          payload: paidPayload,
+          secret: TEST_WEBHOOK_SECRET,
+        }),
+      },
+      payload: paidPayload,
+    });
+    expect(whPaid.statusCode).toBe(200);
+    const listAfterPaid = await platformStore.listPayouts(5);
+    expect(listAfterPaid[0]).toMatchObject({ stripePayoutId: 'po_auto_1', status: 'paid' });
+  });
 });
