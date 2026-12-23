@@ -171,7 +171,13 @@ function isValidCover(url?: string | null): string | null {
 async function buildCatalog(): Promise<Catalog> {
   const query = await queryPublicSongs({ sort: 'popular', limit: 24, offset: 0 });
   const projected = await projectSongs(query.items);
-  const withAudio = projected.filter((s) => Boolean(s.id && s.url && parseR2Url(s.url)));
+  const withAudio = projected.filter(
+    (s) =>
+      Boolean(s.id && s.url && parseR2Url(s.url)) &&
+      typeof s.license_price === 'number' &&
+      typeof s.licenses === 'number' &&
+      typeof s.stream_price === 'number',
+  );
 
   const creators = Array.from(new Set(withAudio.map((s) => s.creator).filter(Boolean)));
   const [stemLists, profiles] = await Promise.all([
@@ -211,8 +217,8 @@ async function buildCatalog(): Promise<Catalog> {
       duration: typeof song.duration === 'number' && song.duration > 0 ? Math.round(song.duration) : 180,
       plays: song.plays ?? 0,
       likes: song.likes ?? 0,
-      licensePrice: Number(song.license_price ?? 0),
-      licenses: Number(song.licenses ?? 0),
+      licensePrice: song.license_price as number,
+      licenses: song.licenses as number,
       stems: orderedStems,
       extractSeconds: song.snippet?.duration ? Math.round(song.snippet.duration) : EXTRACT_SECONDS,
       ...(song.snippet ? { snippetStart: song.snippet.start, peaks: song.snippet.peaks } : {}),

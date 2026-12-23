@@ -320,6 +320,9 @@ export async function resolveSongStreamPayment(request: FastifyRequest): Promise
     await readSong(request, song.id, { allowRole: 'viewer', prefetchedSong: song });
     return null;
   }
+  if (typeof song.stream_price !== 'number' || !Number.isFinite(song.stream_price) || song.stream_price < 0) {
+    throw new RequestError('Streaming price or duration unavailable', 503);
+  }
   const rate = Math.round(song.stream_price * 1000000);
   const durationSec = song.duration && song.duration > 0 ? song.duration : 180;
   const durationMs = Math.ceil(durationSec * 1000);
@@ -579,11 +582,16 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
       const isCreator = reply.getHeader('x-creator-exempt') === 'true';
       const paymentIntentId = (request as any).paymentIntentId || null;
 
+      if (!isCreator && (typeof song.stream_price !== 'number' || !Number.isFinite(song.stream_price) || song.stream_price < 0)) {
+        return reply.status(503).send({ error: 'Streaming price or duration unavailable' });
+      }
+
       if (typeof waitForInFlightAudio === 'function' && song.url) {
         await waitForInFlightAudio(song.url);
       }
 
       if (request.headers.accept?.includes('application/json')) {
+        const streamPrice = isCreator ? 0 : song.stream_price;
         return reply.send({
           id: song.id,
           title: song.title,
@@ -592,8 +600,8 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
           creator: song.creator,
           isCreator,
           paymentIntentId,
-          streamPriceUsd: isCreator ? 0 : song.stream_price,
-          streamPriceWei: isCreator ? '0' : Math.round(song.stream_price * 1_000_000).toString(),
+          streamPriceUsd: streamPrice,
+          streamPriceWei: isCreator ? '0' : Math.round(streamPrice * 1_000_000).toString(),
         });
       }
 

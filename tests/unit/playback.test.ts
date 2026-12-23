@@ -267,3 +267,129 @@ it.each(['profile', 'profile-tracks', 'dashboard', 'dashboard-earn'])('does not 
     await app.close();
   }
 });
+
+it('fails closed with 503 when stream_price is null (including test mode, redirect, JSON, and credits) while exempting creator and explicit $0', async () => {
+  const { default: Fastify } = await import('fastify');
+  const { databaseRouter } = await import('../../databases/router.js');
+  const { prepareStreamPaymentIntent } = await import('../../broker/playback.js');
+  const app = Fastify();
+  await app.register(databaseRouter, { prefix: '/api' });
+  try {
+    // Public song corrupted/missing stream_price -> 503 across JSON, redirect, test mode, and credits
+    wallets.song.mockImplementation(async (id: string) => ({
+      id,
+      title: 'Unpriced Public',
+      url: 'https://cdn.invalid/song.wav',
+      creator: evmCreator,
+      stream_price: null,
+      duration: 180,
+      public: true,
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '1' },
+    }));
+
+    const headerlessJson = await app.inject({ url: '/api/songs/unpriced/stream', headers: { accept: 'application/json' } });
+    expect(headerlessJson.statusCode).toBe(503);
+
+    const headerlessRedirect = await app.inject({ url: '/api/songs/unpriced/stream' });
+    expect(headerlessRedirect.statusCode).toBe(503);
+
+    const nonCreator = await app.inject({
+      url: '/api/songs/unpriced/stream',
+      headers: {
+        accept: 'application/json',
+        'x-network-id': 'eip155:84532',
+        'x-test-require-session': 'true',
+      },
+    });
+    expect(nonCreator.statusCode).toBe(503);
+
+    const prevCreditsEnabled = process.env.CREDITS_ENABLED;
+    process.env.CREDITS_ENABLED = 'true';
+    try {
+      wallets.authenticate.mockResolvedValueOnce({
+        owner: evmListener,
+        userAddress: evmListener,
+        addresses: [evmListener],
+      });
+      const creditsRes = await app.inject({
+        url: '/api/songs/unpriced/stream',
+        headers: {
+          accept: 'application/json',
+          'x-wallet-auth-token': 'wallet-token',
+          'x-credit-source': 'credits',
+        },
+      });
+      expect(creditsRes.statusCode).toBe(503);
+      expect(creditsRes.json().message).toContain('Streaming price or duration unavailable');
+    } finally {
+      if (prevCreditsEnabled === undefined) delete process.env.CREDITS_ENABLED;
+      else process.env.CREDITS_ENABLED = prevCreditsEnabled;
+    }
+
+    // Creator streaming own unpriced draft remains exempt (200, streamPriceWei: '0')
+    wallets.song.mockImplementationOnce(async (id: string) => ({
+      id,
+      title: 'Private Draft',
+      url: 'https://cdn.invalid/draft.wav',
+      creator: evmCreator,
+      stream_price: null,
+      duration: 180,
+      public: false,
+    }));
+    wallets.authenticate.mockResolvedValueOnce({
+      owner: evmCreator,
+      userAddress: evmCreator,
+      addresses: [evmCreator],
+    });
+    const creatorRes = await app.inject({
+      url: '/api/songs/draft-1/stream',
+      headers: {
+        accept: 'application/json',
+        'x-wallet-auth-token': 'creator-wallet-token',
+        'x-network-id': 'eip155:84532',
+      },
+    });
+    expect(creatorRes.statusCode).toBe(200);
+    expect(creatorRes.json()).toMatchObject({ isCreator: true, streamPriceUsd: 0, streamPriceWei: '0' });
+
+    // Published song with explicit stream_price: 0 still streams free
+    wallets.song.mockImplementationOnce(async (id: string) => ({
+      id,
+      title: 'Explicit Free',
+      url: 'https://cdn.invalid/free.wav',
+      creator: evmCreator,
+      stream_price: 0,
+      duration: 180,
+      public: true,
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '2' },
+    }));
+    const freeRes = await app.inject({
+      url: '/api/songs/free-1/stream',
+      headers: {
+        accept: 'application/json',
+        'x-network-id': 'eip155:84532',
+        'x-test-require-session': 'true',
+      },
+    });
+    expect(freeRes.statusCode).toBe(200);
+    expect(freeRes.json()).toMatchObject({ isCreator: true, streamPriceUsd: 0, streamPriceWei: '0' });
+
+    // prepareStreamPaymentIntent rejects null/non-positive streamPriceUsd with 400 (no maxAmountWei fallback)
+    await expect(
+      prepareStreamPaymentIntent({
+        token: 'tok',
+        network: 'eip155:84532',
+        userAddress: '0x2222222222222222222222222222222222222222',
+        maxAmountWei: '30000',
+        songId: 'unpriced',
+        creatorAddress: evmCreator,
+        streamPriceUsd: null as any,
+        durationMs: 60000,
+      }),
+    ).rejects.toMatchObject({ statusCode: 400 });
+  } finally {
+    await app.close();
+  }
+});
