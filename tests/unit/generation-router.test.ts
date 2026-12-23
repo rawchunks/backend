@@ -332,13 +332,16 @@ describe('cover storage', () => {
 });
 
 describe('generation Fastify routing and schemas', () => {
-  it('forwards selected prices with the generation request', async () => {
-    const pricing = { licenses: 12, stream_price: 0.04, license_price: 11 };
-    const result = await app.inject({ method: 'POST', url: '/api/generate', payload: { ...base, ...pricing } });
-    expect(result.statusCode).toBe(202);
-    expect(m.initiateGeneration).toHaveBeenCalledWith(expect.objectContaining(pricing));
-  });
-  it.each([{ licenses: -1 }, { licenses: 1.5 }, { stream_price: -1 }, { license_price: -1 }])('rejects invalid pricing %j', async pricing => {
+  it.each([
+    { licenses: 12, stream_price: 0.04, license_price: 11 },
+    { licenses: 0, stream_price: 0, license_price: 0 },
+    { licenses: 20 },
+    { stream_price: 0.01 },
+    { license_price: 5 },
+    { licenses: -1 },
+    { stream_price: -1 },
+    { license_price: -1 },
+  ])('rejects pricing key payload %j on POST /api/generate with 400', async pricing => {
     const result = await app.inject({ method: 'POST', url: '/api/generate', payload: { ...base, ...pricing } });
     expect(result.statusCode).toBe(400);
     expect(m.initiateGeneration).not.toHaveBeenCalled();

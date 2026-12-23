@@ -124,11 +124,36 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ title: 'Untitled #4 (#1)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
     expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: 'Untitled #4 (#2)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
   });
-  it('records selected prices before dispatch on both songs, including zero', async () => {
+  it('rejects pricing keys on generation and creates draft songs with null pricing', async () => {
+    for (const bad of [{ licenses: 20 }, { stream_price: 0.01 }, { license_price: 5 }, { licenses: 0, stream_price: 0, license_price: 0 }]) {
+      await expect(api.initiateGeneration({ ...base, ...(bad as any) })).rejects.toThrow(/Unrecognized key/i);
+    }
+    expect(mocks.createSong).not.toHaveBeenCalled();
+
     contexts.delete('task-1');
-    await api.initiateGeneration({ ...base, licenses: 0, stream_price: 0, license_price: 11 });
-    expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ licenses: 0, stream_price: 0, license_price: 11, source: null }));
-    expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ licenses: 0, stream_price: 0, license_price: 11, source: null }));
+    await api.initiateGeneration({ ...base, genres: ['Acid Techno'] });
+    expect(mocks.createSong).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({
+        licenses: null,
+        stream_price: null,
+        license_price: null,
+        genres: ['Acid Techno'],
+        tags: ['Acid Techno'],
+        source: null,
+      }),
+    );
+    expect(mocks.createSong).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({
+        licenses: null,
+        stream_price: null,
+        license_price: null,
+        genres: ['Acid Techno'],
+        tags: ['Acid Techno'],
+        source: null,
+      }),
+    );
   });
   it('preserves the explicit title with (#1) and (#2) labels', async () => {
     contexts.delete('task-1');
@@ -285,11 +310,11 @@ describe('generation Service: status, persistence and non-destructive takes', ()
   });
   it('finalizes both upfront songs independently as first-class tracks with separate master stems and active takes', async () => {
     contexts.delete('task-1');
-    const initial = await api.initiateGeneration({ ...base, title: 'Midnight', licenses: 5, stream_price: 0.03, license_price: 15 });
+    const initial = await api.initiateGeneration({ ...base, title: 'Midnight' });
     const [slotA, slotB] = initial.songs;
     mocks.getSongById.mockImplementation(async id => {
-      if (id === slotA.id) return { ...parent, id, title: slotA.title, licenses: 5, stream_price: 0.03, license_price: 15 };
-      if (id === slotB.id) return { ...parent, id, title: slotB.title, licenses: 5, stream_price: 0.03, license_price: 15 };
+      if (id === slotA.id) return { ...parent, id, title: slotA.title, licenses: null, stream_price: null, license_price: null };
+      if (id === slotB.id) return { ...parent, id, title: slotB.title, licenses: null, stream_price: null, license_price: null };
       return null;
     });
     mocks.queryResult.mockResolvedValue(ready(['raw-a.wav', 'raw-b.wav'], [{ duration: '41.6', seed: 101 }, { duration: 50.2, seed: 202 }]));
@@ -299,8 +324,8 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     const [idB, outB, stemB, takesB] = mocks.finalizeSong.mock.calls[1];
     expect(idA).toBe(slotA.id);
     expect(idB).toBe(slotB.id);
-    expect(outA[0]).toMatchObject({ id: slotA.id, title: 'Midnight (#1)', source: null, is_remix: false, licenses: 5, license_price: 15, duration: 42 });
-    expect(outB[0]).toMatchObject({ id: slotB.id, title: 'Midnight (#2)', source: null, is_remix: false, licenses: 5, license_price: 15, duration: 50 });
+    expect(outA[0]).toMatchObject({ id: slotA.id, title: 'Midnight (#1)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, duration: 42 });
+    expect(outB[0]).toMatchObject({ id: slotB.id, title: 'Midnight (#2)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, duration: 50 });
     expect(stemA.song_id).toBe(slotA.id);
     expect(stemB.song_id).toBe(slotB.id);
     expect(stemA.id).not.toBe(stemB.id);

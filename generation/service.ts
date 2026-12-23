@@ -50,9 +50,6 @@ export interface Generate {
   useAdg?: boolean;
   lmCfgScale?: number;
   lmTemperature?: number;
-  licenses?: number;
-  stream_price?: number;
-  license_price?: number;
 }
 
 export interface Slot {
@@ -528,9 +525,9 @@ export class Service {
               origin: 'generated',
               creator,
               url: '',
-              licenses: params.licenses ?? 0,
-              stream_price: params.stream_price ?? 0.02,
-              license_price: params.license_price ?? 25,
+              licenses: null,
+              stream_price: null,
+              license_price: null,
               duration: params.audioDuration,
               tags: partitioned.genres,
               genres: partitioned.genres,

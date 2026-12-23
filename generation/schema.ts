@@ -2,7 +2,6 @@ import { z } from 'zod';
 
 export const generateSchema = z.object({
   creatorAddress: z.string().min(10), prompt: z.string().optional().default(''),
-  licenses: z.number().int().nonnegative().optional(), stream_price: z.number().finite().nonnegative().optional(), license_price: z.number().finite().nonnegative().optional(),
   title: z.string().optional(), image: z.string().optional(), albumId: z.string().optional(), lyrics: z.string().optional(), instrumental: z.boolean().optional(),
   modelVariant: z.enum(['turbo', 'sft']).default('turbo'),
   vocalLanguage: z.string().optional(),
