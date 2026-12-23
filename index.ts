@@ -44,12 +44,18 @@ import { checksService } from './checks/service.js';
 import { reconcileSampleScans } from './checks/samples.js';
 import { optionsRouter } from './options/router.js';
 import { creditsRouter } from './credits/router.js';
-import { creditStore } from './credits/store.js';
+import { creditStore, setPlatformRevenueListener } from './credits/store.js';
 import { installCreditBilling, startCreditRecovery } from './credits/billing.js';
-import { startOnrampRecovery } from './onramp/bridge.js';
-import { onrampRouter } from './onramp/router.js';
-import { onrampStore } from './onramp/store.js';
-import { assertStripeConfig } from './onramp/stripe.js';
+import { checkoutRouter } from './checkout/router.js';
+import { checkoutStore } from './checkout/store.js';
+import { assertStripeConfig, resolveMode as resolveStripeMode } from './checkout/stripe.js';
+import {
+  executePlatformPayout,
+  platformPayoutStore,
+  scheduleImmediatePlatformPayout,
+} from './payouts/platform.js';
+import { payoutsRouter } from './payouts/router.js';
+import { payoutsStore } from './payouts/store.js';
 import { licensesRouter } from './licenses/router.js';
 import { licensesStore } from './licenses/store.js';
 import { snippetRouter } from './snippets/router.js';
@@ -303,17 +309,30 @@ async function main() {
   }
 
   assertStripeConfig(mode);
-  const onrampInstance = onrampStore();
-  await onrampInstance.migrate();
-  await app.register(onrampRouter, { prefix: '/api' });
-  app.addHook('onClose', async () => {
-    await onrampInstance.close();
-    await licensesInstance.close();
-  });
+  const checkoutInstance = checkoutStore();
+  await checkoutInstance.migrate();
+  await app.register(checkoutRouter, { prefix: '/api' });
+
+  const payoutsInstance = payoutsStore();
+  await payoutsInstance.migrate();
+  const platformPayoutInstance = platformPayoutStore();
+  await platformPayoutInstance.migrate();
+  setPlatformRevenueListener((env) => scheduleImmediatePlatformPayout(env));
+  await app.register(payoutsRouter, { prefix: '/api' });
 
   const licensesInstance = licensesStore();
   await licensesInstance.migrate();
   await app.register(licensesRouter, { prefix: '/api' });
+
+  app.addHook('onClose', async () => {
+    setPlatformRevenueListener(null);
+    await Promise.allSettled([
+      checkoutInstance.close(),
+      payoutsInstance.close(),
+      platformPayoutInstance.close(),
+      licensesInstance.close(),
+    ]);
+  });
 
   await app.register(databaseRouter, { prefix: '/api' });
   await app.register(showcaseRouter, { prefix: '/api' });
@@ -353,9 +372,10 @@ async function main() {
   let paymentRecoveryTimer: ReturnType<typeof setInterval> | undefined;
   let paymentRecoveryRunning = false;
   let stopCreditRecovery: (() => void) | undefined;
-  let stopOnrampRecovery: (() => void) | undefined;
   let playFlushTimer: ReturnType<typeof setInterval> | undefined;
   let playFlushRunning = false;
+  let platformPayoutTimer: ReturnType<typeof setInterval> | undefined;
+  let platformPayoutRunning = false;
   let maintenanceLeader: LeaderLease | undefined;
 
   const startMaintenanceWorkers = () => {
@@ -365,9 +385,6 @@ async function main() {
     snippetQueue.start();
     if (creditsInstance && !stopCreditRecovery) {
       stopCreditRecovery = startCreditRecovery(app);
-    }
-    if (!stopOnrampRecovery) {
-      stopOnrampRecovery = startOnrampRecovery(app, onrampInstance);
     }
     if (!paymentRecoveryTimer) {
       paymentRecoveryTimer = setInterval(() => {
@@ -417,16 +434,24 @@ async function main() {
       }, 300_000);
       verifyExpiryTimer.unref();
     }
+    if (!platformPayoutTimer) {
+      platformPayoutTimer = setInterval(() => {
+        if (platformPayoutRunning) return;
+        platformPayoutRunning = true;
+        void executePlatformPayout({ mode: resolveStripeMode(), trigger: 'reconcile' })
+          .catch(() => app.log.warn('Platform payout reconciliation will retry'))
+          .finally(() => {
+            platformPayoutRunning = false;
+          });
+      }, 60_000);
+      platformPayoutTimer.unref();
+    }
   };
 
   const stopMaintenanceWorkers = async () => {
     if (stopCreditRecovery) {
       stopCreditRecovery();
       stopCreditRecovery = undefined;
-    }
-    if (stopOnrampRecovery) {
-      stopOnrampRecovery();
-      stopOnrampRecovery = undefined;
     }
     if (paymentRecoveryTimer) {
       clearInterval(paymentRecoveryTimer);
@@ -443,6 +468,10 @@ async function main() {
     if (verifyExpiryTimer) {
       clearInterval(verifyExpiryTimer);
       verifyExpiryTimer = undefined;
+    }
+    if (platformPayoutTimer) {
+      clearInterval(platformPayoutTimer);
+      platformPayoutTimer = undefined;
     }
     await checksService.stop();
     await snippetQueue.stop();

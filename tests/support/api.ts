@@ -98,20 +98,26 @@ vi.mock('../../broker/rooms.js', () => ({
 vi.mock('../../agents/editor/router.js', () => ({
   editorRouter: async () => {},
 }));
-vi.mock('../../onramp/stripe.js', () => ({
+vi.mock('../../checkout/stripe.js', () => ({
   assertStripeConfig: vi.fn(),
 }));
-vi.mock('../../onramp/store.js', () => ({
-  onrampStore: () => ({
+vi.mock('../../checkout/store.js', () => ({
+  checkoutStore: () => ({
     migrate: vi.fn(async () => {}),
     close: vi.fn(async () => {}),
   }),
 }));
-vi.mock('../../onramp/router.js', () => ({
-  onrampRouter: async () => {},
+vi.mock('../../checkout/router.js', () => ({
+  checkoutRouter: async () => {},
 }));
-vi.mock('../../onramp/bridge.js', () => ({
-  startOnrampRecovery: vi.fn(() => () => {}),
+vi.mock('../../payouts/store.js', () => ({
+  payoutsStore: () => ({
+    migrate: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  }),
+}));
+vi.mock('../../payouts/router.js', () => ({
+  payoutsRouter: async () => {},
 }));
 vi.mock('../../licenses/store.js', () => ({
   licensesStore: () => ({

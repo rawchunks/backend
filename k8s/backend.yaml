@@ -255,21 +255,6 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: PINATA_GATEWAY_URL
-            - name: STRIPE_APP_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_APP_ID
-            - name: STRIPE_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_CLIENT_ID
-            - name: STRIPE_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_CLIENT_SECRET
             - name: STRIPE_PUBLISHABLE_KEY
               valueFrom:
                 secretKeyRef:
@@ -285,21 +270,6 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: STRIPE_WEBHOOK_SECRET
-            - name: STRIPE_TESTNET_APP_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_TESTNET_APP_ID
-            - name: STRIPE_TESTNET_CLIENT_ID
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_TESTNET_CLIENT_ID
-            - name: STRIPE_TESTNET_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: STRIPE_TESTNET_CLIENT_SECRET
             - name: STRIPE_TESTNET_PUBLISHABLE_KEY
               valueFrom:
                 secretKeyRef:

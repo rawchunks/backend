@@ -173,26 +173,22 @@ const cloudRunTargets = {
   },
 };
 
-export const STRIPE_SECRET_KEYS = [
-  'STRIPE_APP_ID',
-  'STRIPE_CLIENT_ID',
-  'STRIPE_CLIENT_SECRET',
+export const BACKEND_SECRET_KEYS = [
   'STRIPE_PUBLISHABLE_KEY',
   'STRIPE_SECRET_KEY',
   'STRIPE_WEBHOOK_SECRET',
-  'STRIPE_TESTNET_APP_ID',
-  'STRIPE_TESTNET_CLIENT_ID',
-  'STRIPE_TESTNET_CLIENT_SECRET',
   'STRIPE_TESTNET_PUBLISHABLE_KEY',
   'STRIPE_TESTNET_SECRET_KEY',
   'STRIPE_TESTNET_WEBHOOK_SECRET',
 ];
 
+export const STRIPE_SECRET_KEYS = BACKEND_SECRET_KEYS.filter((k) => k.startsWith('STRIPE_'));
+
 export function readStripeSecretEntries(envPath = resolve(root, '.env'), env = process.env) {
   const fileVars = existsSync(envPath) ? parseEnv(readFileSync(envPath, 'utf8')) : {};
   const entries = {};
   const missing = [];
-  for (const key of STRIPE_SECRET_KEYS) {
+  for (const key of BACKEND_SECRET_KEYS) {
     const raw = fileVars[key] ?? env[key] ?? '';
     const value = typeof raw === 'string' ? raw.trim() : '';
     if (!value) {
@@ -202,17 +198,17 @@ export function readStripeSecretEntries(envPath = resolve(root, '.env'), env = p
     }
   }
   if (missing.length > 0) {
-    throw new Error(`Missing required Stripe credentials for backend-secrets sync: ${missing.join(', ')}`);
+    throw new Error(`Missing required credentials for backend-secrets sync: ${missing.join(', ')}`);
   }
   return entries;
 }
 
 export function buildStripeSecretPatch(entries) {
   const data = {};
-  for (const key of STRIPE_SECRET_KEYS) {
+  for (const key of BACKEND_SECRET_KEYS) {
     const value = typeof entries?.[key] === 'string' ? entries[key].trim() : '';
     if (!value) {
-      throw new Error(`Missing required Stripe credential in secret patch: ${key}`);
+      throw new Error(`Missing required credential in secret patch: ${key}`);
     }
     data[key] = Buffer.from(value, 'utf8').toString('base64');
   }
@@ -254,8 +250,8 @@ export function syncBackendStripeSecrets({
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
-  console.log(`Synced ${STRIPE_SECRET_KEYS.length} STRIPE_* keys into ${namespace}/${secretName}`);
-  return { syncedKeys: [...STRIPE_SECRET_KEYS], namespace, secretName };
+  console.log(`Synced ${BACKEND_SECRET_KEYS.length} secret keys into ${namespace}/${secretName}`);
+  return { syncedKeys: [...BACKEND_SECRET_KEYS], namespace, secretName };
 }
 
 function isExactSemver(raw) {
