@@ -328,3 +328,94 @@ function sanitizeError(err: unknown): { statusCode: number; code: string; messag
   };
 }
 
+export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => {
+  const nowFn = opts.now ?? (() => Date.now());
+  const getStore = () => opts.store ?? checkoutStore();
+  const getPayoutStore = () => opts.payouts ?? payoutsStore();
+  const getCredits = (): CreditClient => opts.credits ?? creditStore();
+  const getLicenses = (): LicenseClient => opts.licenses ?? licensesStore();
+  const getSong = opts.getSong ?? getSongById;
+  const lookupWalletPair = opts.getWalletPair ?? getWalletPair;
+  const syncCreatorVerified = opts.setCreatorVerified ?? setCreatorVerified;
+  const getStripe = (mode: Mode) => opts.stripe ?? getStripeClient(mode);
+  const getPayoutRail = () => opts.payoutRail ?? createStripePayoutRail(opts.stripe);
+
+  app.setErrorHandler((error, req, reply) => {
+    const mapped = sanitizeError(error);
+    if (mapped.statusCode >= 500) {
+      req.log.error({ err: error, code: mapped.code }, 'Checkout route failed');
+    }
+    return reply.code(mapped.statusCode).send({
+      error: mapped.message,
+      code: mapped.code,
+      retryable: mapped.retryable,
+    });
+  });
+
+  async function resolveCheckoutCurrency(
+    mode: Mode,
+    headers: Record<string, string | string[] | undefined>,
+    explicit?: Currency,
+  ): Promise<{ currency: Currency; eurUnitCents: number | null }> {
+    const requested: Currency = explicit ?? detectCurrency(headers);
+    if (requested !== 'eur') {
+      return { currency: 'usd', eurUnitCents: null };
+    }
+    const eurUnitCents = await getUsdToEurUnitCents(mode, {
+      stripe: opts.stripe,
+      now: nowFn,
+    });
+    if (eurUnitCents === null) {
+      if (explicit === 'eur') {
+        throw new Failure(
+          'EUR pricing is temporarily unavailable. Please try again or pay in USD.',
+          503,
+          'fx_rate_unavailable',
+          true,
+        );
+      }
+      return { currency: 'usd', eurUnitCents: null };
+    }
+    return { currency: 'eur', eurUnitCents };
+  }
+
+  app.get('/checkout/config', async (req, reply) => {
+    const mode = resolveMode();
+    let cfg: { publishableKey: string } | null = null;
+    try {
+      cfg = assertStripeConfig(mode);
+    } catch {
+      cfg = null;
+    }
+    const detectedCurrency = detectCurrency(req.headers);
+    const eurUnitCents = cfg
+      ? await getUsdToEurUnitCents(mode, { stripe: opts.stripe, now: nowFn })
+      : null;
+
+    reply.header('Cache-Control', 'private, max-age=60');
+    reply.header('Vary', 'Accept-Language, CF-IPCountry');
+    return {
+      enabled: cfg !== null,
+      mode,
+      publishableKey: cfg?.publishableKey ?? null,
+      detectedCurrency,
+      eurUnitCents,
+      pricing: {
+        generationMasterCents: Math.round(PRICING.generationMaster.priceUsd * 100),
+        generationFastCents: Math.round(PRICING.generationFast.priceUsd * 100),
+        editCents: Math.round(PRICING.edit.priceUsd * 100),
+      },
+      packs: PACKS.map((pack) => ({
+        id: pack.id,
+        credits: pack.credits,
+        amountCents: pack.amountCents,
+        eurCents: eurUnitCents !== null ? Math.round((pack.amountCents / 100) * eurUnitCents) : null,
+        amountAtomics: String(pack.amountAtomics),
+        usd: (pack.amountCents / 100).toFixed(2),
+        label: pack.label,
+        popular: pack.id === 'usd-25',
+      })),
+    };
+  });
+
+};
