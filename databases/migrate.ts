@@ -150,9 +150,9 @@ async function migrateCatalog(): Promise<void> {
       parent_chain_song_id TEXT,
       creator TEXT NOT NULL,
       url TEXT NOT NULL,
-      licenses INTEGER DEFAULT 0 NOT NULL,
-      stream_price REAL DEFAULT 0.02 NOT NULL,
-      license_price REAL DEFAULT 25.0 NOT NULL,
+      licenses INTEGER,
+      stream_price REAL,
+      license_price REAL,
       duration REAL,
       tags JSONB DEFAULT '[]'::jsonb NOT NULL,
       genres JSONB DEFAULT '[]'::jsonb NOT NULL,
@@ -292,14 +292,16 @@ async function migrateCatalog(): Promise<void> {
       GREATEST(COALESCE(s.duration, 180) * 1000, 60000)::bigint,
       GREATEST(
         1,
-        ROUND((se.gross_atomics::numeric * 60000.0) / GREATEST(COALESCE(NULLIF(s.stream_price, 0), 0.01) * 1000000.0, 1.0))
+        ROUND((se.gross_atomics::numeric * 60000.0) / GREATEST(s.stream_price * 1000000.0, 1.0))
       )::bigint
     )
     FROM songs s
     WHERE se.song_id = s.id
       AND se.kind = 'stream'
       AND se.streamed_ms = 0
-      AND se.gross_atomics > 0;
+      AND se.gross_atomics > 0
+      AND s.stream_price IS NOT NULL
+      AND s.stream_price > 0;
   `;
 
   await songSql`
@@ -443,6 +445,16 @@ async function migrateCatalog(): Promise<void> {
       ON CONFLICT (id) DO NOTHING;
     `;
   }
+
+  await songSql`
+    ALTER TABLE songs
+      ALTER COLUMN licenses DROP NOT NULL,
+      ALTER COLUMN licenses DROP DEFAULT,
+      ALTER COLUMN stream_price DROP NOT NULL,
+      ALTER COLUMN stream_price DROP DEFAULT,
+      ALTER COLUMN license_price DROP NOT NULL,
+      ALTER COLUMN license_price DROP DEFAULT;
+  `;
 }
 
 async function migrateStudio(): Promise<void> {

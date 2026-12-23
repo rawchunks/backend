@@ -31,9 +31,9 @@ export const songs = pgTable('songs', {
   parent_chain_song_id: text('parent_chain_song_id'), // Preserved on-chain parent ID if original source is deleted
   creator: text('creator').notNull(), // User EVM or SVM address
   url: text('url').notNull(), // Master stereo audio URL
-  licenses: integer('licenses').default(0).notNull(), // Amount of licenses minted/available
-  stream_price: real('stream_price').default(0.02).notNull(), // $ per minute
-  license_price: real('license_price').default(25.0).notNull(), // $ per license
+  licenses: integer('licenses'), // Amount of licenses minted/available (NULL on unpublished drafts)
+  stream_price: real('stream_price'), // $ per minute (NULL on unpublished drafts)
+  license_price: real('license_price'), // $ per license (NULL on unpublished drafts)
   duration: real('duration'), // Duration in seconds (dynamic, set on generation/playback)
   tags: jsonb('tags').$type<string[]>().default([]).notNull(),
   genres: jsonb('genres').$type<string[]>().default([]).notNull(),
