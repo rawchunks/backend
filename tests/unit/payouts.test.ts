@@ -1,9 +1,34 @@
+import Fastify, { type FastifyInstance } from 'fastify';
 import type Stripe from 'stripe';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const CREATOR_EVM = '0x4f5062acf4009fa24e94bd518a11b9e9becd2e0e';
 const CREATOR_SVM = '37JroxVmoush852hx51BVpsLYPwy9taxCmKLuQHgTXco';
+
+const authState = vi.hoisted(() => ({
+  identity: {
+    owner: '',
+    userAddress: '',
+    addresses: [] as string[],
+    email: null as string | null,
+  },
+}));
+
+vi.mock('../../credits/auth.js', () => ({
+  resolveCreditOwner: vi.fn(async () => ({ ...authState.identity })),
+}));
+
+vi.mock('../../credits/store.js', () => ({
+  creditStore: vi.fn(),
+}));
+
+vi.mock('../../databases/users.js', () => ({
+  getWalletPair: vi.fn(async () => ({ nickname: 'malysh' })),
+  setCreatorVerified: vi.fn(async () => {}),
+}));
+
 import { Failure } from '../../checkout/stripe.js';
+import { Store as CheckoutStore, type Pool as CheckoutPool } from '../../checkout/store.js';
 import {
   createFinancialConnectionsSession,
   createTransfer,
@@ -17,6 +42,183 @@ import {
   uploadVerificationDocument,
   type Rail,
 } from '../../payouts/stripe.js';
+import {
+  executePlatformPayout,
+  getPlatformPayoutSummary,
+  handlePlatformPayoutWebhook,
+  PlatformStore,
+  type Pool as PlatformPool,
+} from '../../payouts/platform.js';
+import { Store as PayoutStore, type Pool as PayoutPool } from '../../payouts/store.js';
+import {
+  payoutsRouter,
+  type CreditClient,
+} from '../../payouts/router.js';
+
+function createMemoryPayoutPool(): PayoutPool {
+  const accounts = new Map<string, Record<string, unknown>>();
+  const payouts = new Map<string, Record<string, unknown>>();
+
+  const exec = async (sql: string, values: unknown[] = []) => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+
+    if (
+      q === 'BEGIN' ||
+      q === 'COMMIT' ||
+      q === 'ROLLBACK' ||
+      q.startsWith('SELECT pg_advisory_xact_lock') ||
+      q.startsWith('CREATE TABLE') ||
+      q.startsWith('CREATE INDEX')
+    ) {
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (q.startsWith('SELECT * FROM payout_accounts WHERE environment=$1 AND owner=$2')) {
+      const row = accounts.get(`${values[0]}:${values[1]}`);
+      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (q.startsWith('SELECT * FROM payout_accounts WHERE environment=$1 AND stripe_account_id=$2')) {
+      for (const row of accounts.values()) {
+        if (row.environment === values[0] && row.stripe_account_id === values[1]) {
+          return { rows: [{ ...row }], rowCount: 1 };
+        }
+      }
+      return { rows: [], rowCount: 0 };
+    }
+
+    if (q.startsWith('INSERT INTO payout_accounts')) {
+      const key = `${values[0]}:${values[1]}`;
+      if (accounts.has(key)) return { rows: [], rowCount: 0 };
+      const row = {
+        environment: values[0],
+        owner: values[1],
+        stripe_account_id: values[2],
+        country: values[3],
+        status: values[4],
+        created_at: values[5],
+        updated_at: values[5],
+      };
+      accounts.set(key, row);
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith('UPDATE payout_accounts SET status = $3')) {
+      const row = accounts.get(`${values[0]}:${values[1]}`);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.status = values[2];
+      if (values[3] !== null) row.country = values[3];
+      row.updated_at = values[4];
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith('INSERT INTO payouts')) {
+      const key = `${values[0]}:${values[1]}`;
+      const row = {
+        environment: values[0],
+        id: values[1],
+        owner: values[2],
+        amount_atomics: values[3],
+        currency: values[4],
+        stripe_transfer_id: null,
+        status: 'queued',
+        error: null,
+        created_at: values[5],
+        settled_at: null,
+      };
+      payouts.set(key, row);
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith('SELECT * FROM payouts WHERE environment=$1 AND id=$2')) {
+      const row = payouts.get(`${values[0]}:${values[1]}`);
+      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+    }
+
+    if (q.startsWith('SELECT * FROM payouts WHERE environment=$1 AND owner=$2 ORDER BY created_at DESC LIMIT $3')) {
+      const limit = Number(values[2]);
+      const rows = [...payouts.values()]
+        .filter((row) => row.environment === values[0] && row.owner === values[1])
+        .sort((a, b) => (b.created_at as Date).getTime() - (a.created_at as Date).getTime())
+        .slice(0, limit)
+        .map((row) => ({ ...row }));
+      return { rows, rowCount: rows.length };
+    }
+
+    if (q.startsWith("UPDATE payouts SET status = 'paid'")) {
+      const row = payouts.get(`${values[0]}:${values[1]}`);
+      if (!row) return { rows: [], rowCount: 0 };
+      row.status = 'paid';
+      row.stripe_transfer_id = values[2];
+      if (values[3] !== null) row.currency = values[3];
+      row.error = null;
+      row.settled_at = values[4];
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith("UPDATE payouts SET status = 'failed'")) {
+      const row = payouts.get(`${values[0]}:${values[1]}`);
+      if (!row || row.status === 'paid') return { rows: [], rowCount: 0 };
+      row.status = 'failed';
+      row.error = values[2];
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    throw new Error(`Unhandled payout SQL in test pool: ${q}`);
+  };
+
+  return {
+    query: exec,
+    connect: async () => ({
+      query: exec,
+      release: () => {},
+    }),
+  };
+}
+
+function createMemoryCheckoutPool(): CheckoutPool {
+  const customers = new Map<string, Record<string, unknown>>();
+
+  const exec = async (sql: string, values: unknown[] = []) => {
+    const q = sql.replace(/\s+/g, ' ').trim();
+    if (
+      q === 'BEGIN' ||
+      q === 'COMMIT' ||
+      q === 'ROLLBACK' ||
+      q.startsWith('SELECT pg_advisory_xact_lock') ||
+      q.startsWith('CREATE TABLE') ||
+      q.startsWith('CREATE INDEX')
+    ) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (q.startsWith('SELECT * FROM checkout_customers WHERE environment=$1 AND owner=$2')) {
+      const row = customers.get(`${values[0]}:${values[1]}`);
+      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (q.startsWith('INSERT INTO checkout_customers')) {
+      const key = `${values[0]}:${values[1]}`;
+      if (customers.has(key)) return { rows: [], rowCount: 0 };
+      const row = {
+        environment: values[0],
+        owner: values[1],
+        stripe_customer_id: values[2],
+        created_at: values[3],
+      };
+      customers.set(key, row);
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+    throw new Error(`Unhandled checkout SQL in test pool: ${q}`);
+  };
+
+  return {
+    query: exec,
+    connect: async () => ({
+      query: exec,
+      release: () => {},
+    }),
+  };
+}
+
 describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC, external accounts, docs, Two-Layer EUR/USD FX Transfer', () => {
   it('defines all 35 supported countries, 31 debit card countries, US/CA Financial Connections, and $10.00 min payout', () => {
     expect(SUPPORTED_PAYOUT_COUNTRIES).toHaveLength(35);
@@ -397,4 +599,178 @@ describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC,
     });
     expect(rawRequest).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onboard, method, document, withdraw isolation', () => {
+  let app: FastifyInstance;
+  let store: PayoutStore;
+  let checkoutStoreInstance: CheckoutStore;
+  let clockMs: number;
+  let railMock: Rail & {
+    onboardAccount: ReturnType<typeof vi.fn>;
+    getAccountSnapshot: ReturnType<typeof vi.fn>;
+    createCustomer: ReturnType<typeof vi.fn>;
+    createFinancialConnectionsSession: ReturnType<typeof vi.fn>;
+    replaceExternalAccount: ReturnType<typeof vi.fn>;
+    uploadVerificationDocument: ReturnType<typeof vi.fn>;
+    transfer: ReturnType<typeof vi.fn>;
+  };
+  let creditsMock: CreditClient & {
+    getAccountBalance: ReturnType<typeof vi.fn>;
+    debitRoyaltiesForPayout: ReturnType<typeof vi.fn>;
+    refundRoyaltiesPayout: ReturnType<typeof vi.fn>;
+  };
+  let setCreatorVerifiedSpy: ReturnType<typeof vi.fn>;
+  let networkBackup: string | undefined;
+
+  beforeEach(async () => {
+    networkBackup = process.env.NETWORK_MODE;
+    process.env.NETWORK_MODE = 'testnet';
+    clockMs = 1_790_000_000_000;
+
+    authState.identity = {
+      owner: CREATOR_EVM,
+      userAddress: CREATOR_EVM,
+      addresses: [CREATOR_EVM, CREATOR_SVM],
+      email: 'malysh@rawchunks.space',
+    };
+
+    store = new PayoutStore(createMemoryPayoutPool(), 'sandbox', { now: () => clockMs });
+    await store.migrate();
+
+    checkoutStoreInstance = new CheckoutStore(createMemoryCheckoutPool(), 'sandbox', { now: () => clockMs });
+    await checkoutStoreInstance.migrate();
+
+    railMock = {
+      onboardAccount: vi.fn(async ({ identity }) => ({
+        id: 'acct_onboarded_1',
+        snapshot: {
+          status: 'active' as const,
+          country: identity.country,
+          currentlyDue: [],
+          payoutMethod: {
+            type: 'bank_account' as const,
+            label: 'Intesa Sanpaolo •••• 3456',
+            last4: '3456',
+            currency: 'eur',
+            bankName: 'Intesa Sanpaolo',
+          },
+        },
+      })),
+      getAccountSnapshot: vi.fn(async () => ({
+        status: 'active' as const,
+        country: 'IT',
+        currentlyDue: [],
+        payoutMethod: {
+          type: 'bank_account' as const,
+          label: 'Intesa Sanpaolo •••• 6789',
+          last4: '6789',
+          currency: 'eur',
+          bankName: 'Intesa Sanpaolo',
+        },
+      })),
+      createCustomer: vi.fn(async () => 'cus_payout_1'),
+      createFinancialConnectionsSession: vi.fn(async () => ({
+        clientSecret: 'fcsess_client_secret_xyz',
+        sessionId: 'fcsess_xyz',
+      })),
+      replaceExternalAccount: vi.fn(async () => ({
+        status: 'active' as const,
+        country: 'IT',
+        currentlyDue: [],
+        payoutMethod: {
+          type: 'card' as const,
+          label: 'Visa Debit •••• 4242',
+          last4: '4242',
+          currency: 'eur',
+          brand: 'Visa',
+        },
+      })),
+      uploadVerificationDocument: vi.fn(async () => ({
+        status: 'active' as const,
+        country: 'IT',
+        currentlyDue: [],
+        payoutMethod: null,
+      })),
+      transfer: vi.fn(async ({ amountCents }) => ({
+        id: 'tr_payout_ok_1',
+        amount: Math.round(amountCents * 0.935),
+        currency: 'eur',
+        usdCents: amountCents,
+        fxRate: 0.935,
+      })),
+    };
+
+    creditsMock = {
+      getAccountBalance: vi.fn(async () => ({ available: 25_000_000n, spent: 0n, suspended: 0n })),
+      debitRoyaltiesForPayout: vi.fn(async (_env, _owner, amount) => ({ available: 25_000_000n - amount })),
+      refundRoyaltiesPayout: vi.fn(async () => ({ available: 25_000_000n })),
+    };
+
+    setCreatorVerifiedSpy = vi.fn(async () => {});
+
+    app = Fastify();
+    await app.register(payoutsRouter, {
+      prefix: '/api',
+      store,
+      checkout: checkoutStoreInstance,
+      rail: railMock,
+      credits: creditsMock,
+      getWalletPair: async () => ({ nickname: 'malysh' }),
+      setCreatorVerified: setCreatorVerifiedSpy,
+      now: () => clockMs,
+    });
+  });
+
+  afterEach(async () => {
+    await app.close();
+    if (networkBackup === undefined) delete process.env.NETWORK_MODE;
+    else process.env.NETWORK_MODE = networkBackup;
+  });
+
+  it('removes legacy /payouts/prepare, /payouts/link, and /payouts/dashboard routes', async () => {
+    for (const path of ['/api/payouts/prepare', '/api/payouts/link', '/api/payouts/dashboard']) {
+      const res = await app.inject({ method: 'POST', url: path, payload: {} });
+      expect(res.statusCode).toBe(404);
+    }
+  });
+
+  it('GET /api/payouts/status enriches response with currentlyDue, debitCardCountries, and financialConnectionsCountries', async () => {
+    await store.insertAccountIfAbsent({
+      owner: CREATOR_EVM,
+      stripeAccountId: 'acct_active_1',
+      country: 'IT',
+      status: 'pending',
+    });
+
+    const statusRes = await app.inject({
+      method: 'GET',
+      url: '/api/payouts/status',
+      headers: { 'cf-ipcountry': 'IT' },
+    });
+    expect(statusRes.statusCode).toBe(200);
+    const body = statusRes.json();
+    expect(body).toMatchObject({
+      status: 'active',
+      isCreator: true,
+      country: 'IT',
+      detectedCountry: 'IT',
+      detectedEmail: 'malysh@rawchunks.space',
+      currentlyDue: [],
+      payoutMethod: {
+        type: 'bank_account',
+        label: 'Intesa Sanpaolo •••• 6789',
+        last4: '6789',
+        currency: 'eur',
+      },
+      royaltiesAvailableAtomics: '25000000',
+      minPayoutAtomics: '10000000',
+      financialConnectionsCountries: ['US', 'CA'],
+      payouts: [],
+    });
+    expect(body.supportedCountries).toHaveLength(35);
+    expect(body.debitCardCountries).toHaveLength(31);
+    expect(setCreatorVerifiedSpy).toHaveBeenCalledWith(CREATOR_EVM, true);
+  });
+
 });
