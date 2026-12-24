@@ -27,9 +27,14 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
 
     const newSongId = `sng-${randomUUID()}`;
     const tagsJson = JSON.stringify(Array.isArray(template.tags) ? template.tags : []);
+    const genresJson = JSON.stringify(Array.isArray(template.genres) ? template.genres : []);
+    const productionJson = JSON.stringify(Array.isArray(template.production) ? template.production : []);
+    const moodJson = JSON.stringify(Array.isArray(template.mood) ? template.mood : []);
+    const vocalJson = JSON.stringify(Array.isArray(template.vocal) ? template.vocal : []);
     const insertedSongs = await songSql`
       INSERT INTO songs (
-        id, title, family, basis, creator, source, origin, version, url, duration, tags,
+        id, title, family, basis, creator, source, origin, version, url, duration,
+        tags, genres, production, mood, vocal,
         licenses, stream_price, license_price, image, public, metadata_cid
       )
       SELECT
@@ -44,9 +49,13 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
         ${template.url},
         ${template.duration != null ? Number(template.duration) : null},
         ${tagsJson}::jsonb,
-        ${Number(template.licenses ?? 0)},
-        ${Number(template.stream_price ?? 0.01)},
-        ${Number(template.license_price ?? 5)},
+        ${genresJson}::jsonb,
+        ${productionJson}::jsonb,
+        ${moodJson}::jsonb,
+        ${vocalJson}::jsonb,
+        NULL,
+        NULL,
+        NULL,
         ${template.image ?? null},
         false,
         NULL

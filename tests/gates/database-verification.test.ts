@@ -369,20 +369,35 @@ describe('verification, attestation, pgvector artist voiceprint, scan & provenan
     expect(template.origin).toBe('generated');
 
     await seedStarterSongForNewUser(f.evm);
-    const starterClone = (await postgres.song.query<{ id: string; origin: string }>(
-      'SELECT id, origin FROM songs WHERE creator = $1',
+    const starterClone = (await postgres.song.query<{
+      id: string;
+      origin: string;
+      licenses: number | null;
+      stream_price: number | null;
+      license_price: number | null;
+    }>(
+      'SELECT id, origin, licenses, stream_price, license_price FROM songs WHERE creator = $1',
       [f.evm],
     )).rows[0];
     expect(starterClone.origin).toBe('starter');
+    expect(starterClone.licenses).toBeNull();
+    expect(starterClone.stream_price).toBeNull();
+    expect(starterClone.license_price).toBeNull();
 
     const remix = await createSong(buildRemixDraft(template, `0x${'2'.repeat(40)}`));
     expect(remix.origin).toBe('remix');
     expect(remix.is_remix).toBe(true);
+    expect(remix.licenses).toBeNull();
+    expect(remix.stream_price).toBeNull();
+    expect(remix.license_price).toBeNull();
 
-    // Copying a published song preserves origin verbatim
-    await updateSong(remix.id, { metadata_cid: 'cid-remix' });
+    // Copying a published song preserves origin verbatim and resets draft pricing to null
+    await updateSong(remix.id, { metadata_cid: 'cid-remix', licenses: 0, license_price: 0, stream_price: 0.02 });
     const remixCopy = await copySong(remix.id);
     expect(remixCopy.origin).toBe('remix');
+    expect(remixCopy.licenses).toBeNull();
+    expect(remixCopy.stream_price).toBeNull();
+    expect(remixCopy.license_price).toBeNull();
 
     // updateSong rejects mutating origin
     await expect(updateSong(template.id, { origin: 'starter' })).rejects.toThrow(/ownership/i);

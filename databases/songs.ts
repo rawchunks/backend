@@ -173,9 +173,9 @@ export function buildRemixDraft(
     production: source.production,
     mood: source.mood,
     vocal: source.vocal,
-    licenses: 0,
-    license_price: 0,
-    stream_price: source.stream_price,
+    licenses: null,
+    license_price: null,
+    stream_price: null,
     image: source.image,
     ...(options?.mode && options.network !== undefined
       ? { [options.mode]: options.network }
@@ -341,9 +341,9 @@ export async function copySong(id: string): Promise<Song> {
     select ${next}, title, ${family}, ${id}, creator, source, is_remix, origin,
       (select coalesce(max(version), 0) + 1 from songs where coalesce(family, id) = ${family}),
       url, duration, tags, genres, production, mood, vocal,
-      case when source is null and not is_remix then licenses else 0 end,
-      stream_price,
-      case when source is null and not is_remix then license_price else 0 end,
+      null,
+      null,
+      null,
       case when (source is not null or is_remix) and ${mode} = 'testnet' then testnet else null end,
       case when (source is not null or is_remix) and ${mode} = 'mainnet' then mainnet else null end,
       image, video, snippet

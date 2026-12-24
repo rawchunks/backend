@@ -286,6 +286,9 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     expect(seededSong.creator).toBe(f.evm);
     expect(seededSong.origin).toBe('starter');
     expect(seededSong.public).toBe(false);
+    expect(seededSong.licenses).toBeNull();
+    expect(seededSong.stream_price).toBeNull();
+    expect(seededSong.license_price).toBeNull();
 
     const project = await getFullSongProject(seededSong.id);
     expect(project.stems).toHaveLength(1);
