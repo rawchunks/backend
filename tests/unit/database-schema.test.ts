@@ -58,9 +58,11 @@ describe('all Drizzle table contracts', () => {
     expect(stems.is_muted.default).toBe(false); expect(stems.is_solo.default).toBe(false);
     expect(takes.take_number.default).toBe(1); expect(takes.is_active.default).toBe(false);
   });
-  it('declares song commerce defaults and required JSON fields', () => {
-    expect(songs.version.default).toBe(1); expect(songs.licenses.default).toBe(0);
-    expect(songs.stream_price.default).toBe(0.02); expect(songs.license_price.default).toBe(25);
+  it('declares nullable draft song commerce fields without defaults and required JSON fields', () => {
+    expect(songs.version.default).toBe(1);
+    expect(songs.licenses.notNull).toBe(false); expect(songs.licenses.hasDefault).toBe(false);
+    expect(songs.stream_price.notNull).toBe(false); expect(songs.stream_price.hasDefault).toBe(false);
+    expect(songs.license_price.notNull).toBe(false); expect(songs.license_price.hasDefault).toBe(false);
     expect(songs.tags.default).toEqual([]); expect(songs.tags.notNull).toBe(true);
     expect('album_id' in songs).toBe(false);
     expect(commits.timeline_snapshot.notNull).toBe(true);
@@ -122,6 +124,8 @@ describe('actual migration SQL emitted to isolated transports', () => {
     expect(songDdl).toContain('voiceprints_embedding_hnsw_idx');
     expect(songDdl).toContain('attestations_immutable');
     expect(songDdl).toContain('2026_12_songs_origin');
+    expect(songDdl).toContain('2026_12_nullify_draft_pricing');
+    expect(songDdl).toContain('songs_published_pricing_check');
     expect(songDdl).toContain('album_songs_album_position_idx');
     expect(songDdl).toContain('album_songs_song_idx');
     expect(songDdl).toContain('ALTER TABLE songs DROP COLUMN IF EXISTS album_id');

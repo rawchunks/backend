@@ -455,6 +455,77 @@ async function migrateCatalog(): Promise<void> {
       ALTER COLUMN license_price DROP NOT NULL,
       ALTER COLUMN license_price DROP DEFAULT;
   `;
+
+  const draftPricingMigrationDone = await songSql`
+    SELECT id FROM schema_migrations WHERE id = '2026_12_nullify_draft_pricing' LIMIT 1;
+  `;
+  if (draftPricingMigrationDone.length === 0) {
+    await songSql`ALTER TABLE songs DROP CONSTRAINT IF EXISTS songs_values_check;`;
+    await songSql`ALTER TABLE songs DROP CONSTRAINT IF EXISTS songs_published_pricing_check;`;
+    await songSql`
+      UPDATE songs
+      SET licenses = NULL, stream_price = NULL, license_price = NULL
+      WHERE public = false
+        AND NULLIF(TRIM(metadata_cid), '') IS NULL
+        AND (chain_song_id IS NULL OR jsonb_strip_nulls(chain_song_id) = '{}'::jsonb)
+        AND (tx_hash IS NULL OR jsonb_strip_nulls(tx_hash) = '{}'::jsonb);
+    `;
+    await songSql`
+      UPDATE songs
+      SET licenses = 0, license_price = 0
+      WHERE (is_remix = true OR source IS NOT NULL)
+        AND (
+          public = true
+          OR NULLIF(TRIM(metadata_cid), '') IS NOT NULL
+          OR (chain_song_id IS NOT NULL AND jsonb_strip_nulls(chain_song_id) <> '{}'::jsonb)
+          OR (tx_hash IS NOT NULL AND jsonb_strip_nulls(tx_hash) <> '{}'::jsonb)
+        )
+        AND (licenses IS DISTINCT FROM 0 OR license_price IS DISTINCT FROM 0);
+    `;
+    await songSql`
+      INSERT INTO schema_migrations (id) VALUES ('2026_12_nullify_draft_pricing')
+      ON CONFLICT (id) DO NOTHING;
+    `;
+  }
+
+  await songSql`
+    DO $$ BEGIN
+      ALTER TABLE songs DROP CONSTRAINT IF EXISTS songs_values_check;
+      ALTER TABLE songs ADD CONSTRAINT songs_values_check CHECK (
+        version > 0
+        AND (licenses IS NULL OR licenses >= 0)
+        AND (stream_price IS NULL OR (stream_price >= 0 AND stream_price < 'Infinity'::real))
+        AND (license_price IS NULL OR (license_price >= 0 AND license_price < 'Infinity'::real))
+        AND (duration IS NULL OR (duration >= 0 AND duration < 'Infinity'::real))
+      );
+      ALTER TABLE songs DROP CONSTRAINT IF EXISTS songs_published_pricing_check;
+      ALTER TABLE songs ADD CONSTRAINT songs_published_pricing_check CHECK (
+        (
+          NOT (
+            public = true
+            OR NULLIF(TRIM(metadata_cid), '') IS NOT NULL
+            OR (chain_song_id IS NOT NULL AND jsonb_strip_nulls(chain_song_id) <> '{}'::jsonb)
+            OR (tx_hash IS NOT NULL AND jsonb_strip_nulls(tx_hash) <> '{}'::jsonb)
+          )
+          AND licenses IS NULL
+          AND stream_price IS NULL
+          AND license_price IS NULL
+        )
+        OR (
+          (
+            public = true
+            OR NULLIF(TRIM(metadata_cid), '') IS NOT NULL
+            OR (chain_song_id IS NOT NULL AND jsonb_strip_nulls(chain_song_id) <> '{}'::jsonb)
+            OR (tx_hash IS NOT NULL AND jsonb_strip_nulls(tx_hash) <> '{}'::jsonb)
+          )
+          AND licenses IS NOT NULL
+          AND stream_price IS NOT NULL
+          AND license_price IS NOT NULL
+          AND ((NOT is_remix AND source IS NULL) OR (licenses = 0 AND license_price = 0))
+        )
+      );
+    END $$;
+  `;
 }
 
 async function migrateStudio(): Promise<void> {
@@ -666,9 +737,6 @@ async function migrateStudio(): Promise<void> {
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'commits_song_parent_fk' AND conrelid = 'commits'::regclass) THEN
         ALTER TABLE commits ADD CONSTRAINT commits_song_parent_fk FOREIGN KEY (song_id, parent_commit_id) REFERENCES commits (song_id, id);
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'songs_values_check' AND conrelid = 'songs'::regclass) THEN
-        ALTER TABLE songs ADD CONSTRAINT songs_values_check CHECK (version > 0 AND licenses >= 0 AND stream_price >= 0 AND stream_price < 'Infinity'::real AND license_price >= 0 AND license_price < 'Infinity'::real AND (duration IS NULL OR (duration >= 0 AND duration < 'Infinity'::real)));
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'stems_mixer_check' AND conrelid = 'stems'::regclass) THEN
         ALTER TABLE stems ADD CONSTRAINT stems_mixer_check CHECK (volume >= 0 AND volume < 'Infinity'::real AND pan BETWEEN -1 AND 1);

@@ -79,10 +79,16 @@ describe('durable schema constraints and indexes', () => {
     const ddl = mocks.songSql.mock.calls.find(([chunks]) => chunks.join('').includes('CREATE TABLE IF NOT EXISTS voices'))![0].join('');
     expect(/\n\s+url\s+TEXT/.test(ddl)).toBe(false); expect(ddl).toContain('training_group TEXT NOT NULL');
   });
-  it('migration songs.duration nullability/default match the runtime schema', async () => {
+  it('migration songs pricing and duration nullability/default match the runtime schema', async () => {
     await runMigrations();
     const ddl = mocks.songSql.mock.calls.find(([chunks]) => chunks.join('').includes('CREATE TABLE IF NOT EXISTS songs'))![0].join('');
     expect(/duration\s+REAL\s+DEFAULT[^,]+NOT NULL/.test(ddl)).toBe(songs.duration.notNull);
     expect(/duration\s+REAL\s+DEFAULT/.test(ddl)).toBe(songs.duration.hasDefault);
+    expect(/licenses\s+INTEGER\s+[^,]*NOT NULL/.test(ddl)).toBe(songs.licenses.notNull);
+    expect(/licenses\s+INTEGER\s+DEFAULT/.test(ddl)).toBe(songs.licenses.hasDefault);
+    expect(/stream_price\s+REAL\s+[^,]*NOT NULL/.test(ddl)).toBe(songs.stream_price.notNull);
+    expect(/stream_price\s+REAL\s+DEFAULT/.test(ddl)).toBe(songs.stream_price.hasDefault);
+    expect(/license_price\s+REAL\s+[^,]*NOT NULL/.test(ddl)).toBe(songs.license_price.notNull);
+    expect(/license_price\s+REAL\s+DEFAULT/.test(ddl)).toBe(songs.license_price.hasDefault);
   });
 });
