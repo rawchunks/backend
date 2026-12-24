@@ -57,7 +57,7 @@ describe('userAddress header and resource scope', () => {
     mocks.createSong.mockImplementationOnce(async song => ({ ...song, public: false }));
     const response = await app.inject({ method: 'POST', url: '/api/songs/source/remix', headers: authHeaders(evm) });
     expect(response.statusCode).toBe(201);
-    expect(response.json()).toMatchObject({ source: 'source', creator: evm, public: false, url: 'audio.wav', licenses: 0, license_price: 0, network: 'eip155:84532' });
+    expect(response.json()).toMatchObject({ source: 'source', creator: evm, public: false, url: 'audio.wav', licenses: null, license_price: null, stream_price: null, network: 'eip155:84532' });
     expect(response.json().chain_song_id).toBeUndefined();
     expect(response.json().tx_hash).toBeUndefined();
   });

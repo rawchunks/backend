@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { eq, desc, inArray, sql, and } from 'drizzle-orm';
 import { songDb, songSql } from './client.js';
-import { songs, type Song, type NewSong, type Snippet, type SongOrigin } from './schema/songs.js';
+import { songs, type Song, type NewSong, type Snippet, type SongOrigin, type Modes } from './schema/songs.js';
 import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
 import { commits } from './schema/commits.js';
@@ -30,6 +30,44 @@ export function validatePagination(limit: number | undefined, offset: number): v
 
 function isRecord(value: unknown): value is Record<string, any> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeModes(base?: Modes | null, patch?: Modes | null): Modes | null {
+  const merged: Modes = {};
+  const apply = (source?: Modes | null) => {
+    if (!source || typeof source !== 'object') return;
+    if (typeof source.testnet === 'string' && source.testnet.trim().length > 0) {
+      merged.testnet = source.testnet.trim();
+    }
+    if (typeof source.mainnet === 'string' && source.mainnet.trim().length > 0) {
+      merged.mainnet = source.mainnet.trim();
+    }
+  };
+  apply(base);
+  apply(patch);
+  return merged.testnet || merged.mainnet ? merged : null;
+}
+
+function hasModeEntry(modes?: Modes | null): boolean {
+  return Boolean(
+    modes &&
+      ((typeof modes.testnet === 'string' && modes.testnet.trim().length > 0) ||
+        (typeof modes.mainnet === 'string' && modes.mainnet.trim().length > 0)),
+  );
+}
+
+function isPublishedState(song: {
+  public?: boolean | null;
+  metadata_cid?: string | null;
+  chain_song_id?: Modes | null;
+  tx_hash?: Modes | null;
+}): boolean {
+  return Boolean(
+    song.public === true ||
+      (typeof song.metadata_cid === 'string' && song.metadata_cid.trim().length > 0) ||
+      hasModeEntry(song.chain_song_id) ||
+      hasModeEntry(song.tx_hash),
+  );
 }
 
 /** Matches backend/voice/service.ts instrumental detection on take provenance parameters. */
@@ -229,6 +267,49 @@ export async function createSong(songData: NewSong): Promise<Song> {
   });
   const isRemix = Boolean(songData.is_remix || songData.source);
   const origin: SongOrigin = isRemix ? 'remix' : (songData.origin ?? 'generated');
+  const normalizedMetadataCid =
+    typeof songData.metadata_cid === 'string' && songData.metadata_cid.trim().length > 0
+      ? songData.metadata_cid.trim()
+      : null;
+  const normalizedChainSongId = normalizeModes(songData.chain_song_id);
+  const normalizedTxHash = normalizeModes(songData.tx_hash);
+  const published = isPublishedState({
+    public: songData.public,
+    metadata_cid: normalizedMetadataCid,
+    chain_song_id: normalizedChainSongId,
+    tx_hash: normalizedTxHash,
+  });
+
+  let licenses: number | null;
+  let streamPrice: number | null;
+  let licensePrice: number | null;
+  if (published) {
+    licenses = isRemix ? 0 : (songData.licenses ?? null);
+    licensePrice = isRemix ? 0 : (songData.license_price ?? null);
+    streamPrice = songData.stream_price ?? null;
+    if (
+      typeof licenses !== 'number' ||
+      !Number.isInteger(licenses) ||
+      typeof streamPrice !== 'number' ||
+      !Number.isFinite(streamPrice) ||
+      typeof licensePrice !== 'number' ||
+      !Number.isFinite(licensePrice)
+    ) {
+      throw new RequestError('Published songs must set licenses, stream_price, and license_price', 400);
+    }
+  } else {
+    if (
+      songData.licenses != null ||
+      songData.stream_price != null ||
+      songData.license_price != null
+    ) {
+      throw new RequestError('Unpublished drafts cannot set pricing until published', 400);
+    }
+    licenses = null;
+    streamPrice = null;
+    licensePrice = null;
+  }
+
   let inheritedTestnet = songData.testnet ?? null;
   let inheritedMainnet = songData.mainnet ?? null;
   let inheritedParentChainSongId = songData.parent_chain_song_id ?? null;
@@ -255,7 +336,12 @@ export async function createSong(songData: NewSong): Promise<Song> {
     parent_chain_song_id: inheritedParentChainSongId,
     testnet: inheritedTestnet,
     mainnet: inheritedMainnet,
-    ...(isRemix ? { licenses: 0, license_price: 0 } : {}),
+    metadata_cid: normalizedMetadataCid,
+    chain_song_id: normalizedChainSongId,
+    tx_hash: normalizedTxHash,
+    licenses,
+    stream_price: streamPrice,
+    license_price: licensePrice,
     creator: normalizeAddress(songData.creator),
   }).returning();
   const created = result[0];
@@ -544,23 +630,64 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     normalizedUpdates.is_remix = true;
   }
   const otherMode = getNetworkMode() === 'mainnet' ? 'testnet' : 'mainnet';
+  if (updates.metadata_cid !== undefined) {
+    normalizedUpdates.metadata_cid =
+      typeof updates.metadata_cid === 'string' && updates.metadata_cid.trim().length > 0
+        ? updates.metadata_cid.trim()
+        : null;
+  }
   if (updates.chain_song_id !== undefined) {
     normalizedUpdates.chain_song_id = updates.chain_song_id
-      ? { ...(song.chain_song_id ?? {}), ...updates.chain_song_id }
-      : song.chain_song_id?.[otherMode]
-        ? { [otherMode]: song.chain_song_id[otherMode] }
-        : null;
+      ? normalizeModes(song.chain_song_id, updates.chain_song_id)
+      : normalizeModes(song.chain_song_id?.[otherMode] ? { [otherMode]: song.chain_song_id[otherMode] } : null);
   }
   if (updates.tx_hash !== undefined) {
     normalizedUpdates.tx_hash = updates.tx_hash
-      ? { ...(song.tx_hash ?? {}), ...updates.tx_hash }
-      : song.tx_hash?.[otherMode]
-        ? { [otherMode]: song.tx_hash[otherMode] }
-        : null;
+      ? normalizeModes(song.tx_hash, updates.tx_hash)
+      : normalizeModes(song.tx_hash?.[otherMode] ? { [otherMode]: song.tx_hash[otherMode] } : null);
+  }
+
+  const nextPublic = normalizedUpdates.public !== undefined ? normalizedUpdates.public : song.public;
+  const nextMetadataCid = normalizedUpdates.metadata_cid !== undefined ? normalizedUpdates.metadata_cid : song.metadata_cid;
+  const nextChainSongId = normalizedUpdates.chain_song_id !== undefined ? normalizedUpdates.chain_song_id : song.chain_song_id;
+  const nextTxHash = normalizedUpdates.tx_hash !== undefined ? normalizedUpdates.tx_hash : song.tx_hash;
+  const nextIsRemix = Boolean(
+    (normalizedUpdates.source !== undefined ? normalizedUpdates.source : song.source) ||
+      (normalizedUpdates.is_remix !== undefined ? normalizedUpdates.is_remix : song.is_remix),
+  );
+  const nextLicenses = normalizedUpdates.licenses !== undefined ? normalizedUpdates.licenses : song.licenses;
+  const nextStreamPrice = normalizedUpdates.stream_price !== undefined ? normalizedUpdates.stream_price : song.stream_price;
+  const nextLicensePrice = normalizedUpdates.license_price !== undefined ? normalizedUpdates.license_price : song.license_price;
+
+  if (isPublishedState({
+    public: nextPublic,
+    metadata_cid: nextMetadataCid,
+    chain_song_id: nextChainSongId,
+    tx_hash: nextTxHash,
+  })) {
+    if (
+      typeof nextLicenses !== 'number' ||
+      !Number.isInteger(nextLicenses) ||
+      typeof nextStreamPrice !== 'number' ||
+      !Number.isFinite(nextStreamPrice) ||
+      typeof nextLicensePrice !== 'number' ||
+      !Number.isFinite(nextLicensePrice)
+    ) {
+      throw new RequestError('Published songs must set licenses, stream_price, and license_price', 400);
+    }
+    if (nextIsRemix && (nextLicenses !== 0 || nextLicensePrice !== 0)) {
+      throw new RequestError('Remixes cannot be licensed', 400);
+    }
+  } else if (
+    updates.licenses != null ||
+    updates.stream_price != null ||
+    updates.license_price != null
+  ) {
+    throw new RequestError('Unpublished drafts cannot set pricing until published', 400);
   }
 
   const mintNetwork = updates.mainnet ?? updates.testnet;
-  if (updates.chain_song_id && mintNetwork && !song.chain_song_id?.testnet && !song.chain_song_id?.mainnet) {
+  if (hasModeEntry(normalizedUpdates.chain_song_id) && mintNetwork && !hasModeEntry(song.chain_song_id)) {
     const wantsEvm = mintNetwork.startsWith('eip155:');
     const wantsSvm = mintNetwork.startsWith('solana:');
     const hasEvm = song.creator.startsWith('0x');
@@ -575,7 +702,7 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   }
   if (
     !song.published_at &&
-    (Boolean(updates.chain_song_id) || Boolean(updates.tx_hash) || (updates.public === true && !song.public))
+    (hasModeEntry(normalizedUpdates.chain_song_id) || hasModeEntry(normalizedUpdates.tx_hash) || (updates.public === true && !song.public))
   ) {
     normalizedUpdates.published_at = new Date();
   }
@@ -615,7 +742,7 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   const mediaChanged =
     'url' in updates || 'image' in updates || 'video' in updates || 'title' in updates;
   const publishedNow =
-    updates.public === true || Boolean(updates.chain_song_id) || Boolean(updates.tx_hash);
+    updates.public === true || hasModeEntry(normalizedUpdates.chain_song_id) || hasModeEntry(normalizedUpdates.tx_hash);
   if (updated && publishedNow) {
     void enqueueScribe(id, { priority: 'urgent' }).catch((err) => {
       console.warn(`[Songs] Failed to enqueue scribe after publish (${id}):`, err instanceof Error ? err.message : err);

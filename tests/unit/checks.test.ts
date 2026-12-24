@@ -491,7 +491,7 @@ describe('ACRCloud container auto-discovery and HMAC verification', () => {
 
 describe('checks router, owner-only auth, deduplication, deferred settlement, and recovery', () => {
   it('enforces strictly owner-only 401/403 across GET, POST, and events even on public songs', async () => {
-    await createSong({ ...fixtures.song, id: 'pub-song', creator: OWNER_EVM, public: true });
+    await createSong({ ...fixtures.song, id: 'pub-song', creator: OWNER_EVM, public: true, licenses: 0, stream_price: 0.02, license_price: 0 });
     await putWalletPair({ evmAddress: OWNER_EVM, svmAddress: OWNER_SVM });
     const existing = await checkStore.insertCheck({
       id: 'chk-owner',

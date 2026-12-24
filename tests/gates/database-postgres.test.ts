@@ -18,36 +18,39 @@ beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; await clearPostgr
 afterAll(closePostgres);
 
 describe('production gates exercised on fresh PostgreSQL initialized by production migrations', () => {
-  it('creates and copies remixes without license amounts or prices', async () => {
-    await createSong({ ...f.song, source: 'original', licenses: 10, license_price: 25, metadata_cid: 'cid' });
-    expect(await getSongById(f.song.id)).toMatchObject({ licenses: 0, license_price: 0, source: 'original', is_remix: true });
+  it('creates and copies remixes without license amounts or prices and enforces null draft pricing', async () => {
+    await createSong({ ...f.song, source: 'original', licenses: 10, license_price: 25, stream_price: 0.02, metadata_cid: 'cid' });
+    expect(await getSongById(f.song.id)).toMatchObject({ licenses: 0, license_price: 0, stream_price: expect.closeTo(0.02), source: 'original', is_remix: true });
     const draft = await copySong(f.song.id);
-    expect(draft).toMatchObject({ licenses: 0, license_price: 0, source: 'original', is_remix: true, public: false, metadata_cid: null });
+    expect(draft).toMatchObject({ licenses: null, license_price: null, stream_price: null, source: 'original', is_remix: true, public: false, metadata_cid: null });
     await expect(updateSong(draft.id, { licenses: 10 })).rejects.toThrow('Remixes cannot be licensed');
     await expect(updateSong(draft.id, { license_price: 25 })).rejects.toThrow('Remixes cannot be licensed');
-    expect(await updateSong(draft.id, { stream_price: .03 })).toMatchObject({ stream_price: expect.closeTo(.03) });
+    await expect(updateSong(draft.id, { stream_price: .03 })).rejects.toMatchObject({ statusCode: 400 });
+    expect(
+      await updateSong(draft.id, { public: true, metadata_cid: 'cid-2', licenses: 0, license_price: 0, stream_price: .03 }),
+    ).toMatchObject({ licenses: 0, license_price: 0, stream_price: expect.closeTo(.03) });
   });
   it('preserves remix copies, stems, and parent chain linkage when the original song is deleted', async () => {
     const licenseeA = `0x${'c'.repeat(40)}`;
     const licenseeB = `0x${'d'.repeat(40)}`;
-    await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '2' }, testnet: 'eip155:84532', licenses: 10, license_price: 25 });
+    await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '2' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02 });
     await createStem({ ...f.stem, name: 'vocals', url: 'https://fixture.invalid/vocals.wav' });
     const remixA = await createSong({ ...f.song, id: 'remix-a', source: f.song.id, creator: licenseeA, public: false, metadata_cid: null, chain_song_id: null });
-    expect(remixA).toMatchObject({ is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532' });
+    expect(remixA).toMatchObject({ is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532', licenses: null, license_price: null, stream_price: null });
     expect(await listStemsBySong('remix-a')).toHaveLength(1);
     expect(await deleteSong(f.song.id, [licenseeA, licenseeB])).toBe(true);
     expect(await getSongById(f.song.id)).toBeNull();
     expect(await getFullSongProject(f.song.id)).toEqual({ song: null, stems: [], takes: [] });
-    expect(await getSongById('remix-a')).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532' });
+    expect(await getSongById('remix-a')).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532', licenses: null, license_price: null, stream_price: null });
     const bSongs = await listSongsByCreator(licenseeB);
     expect(bSongs).toHaveLength(1);
-    expect(bSongs[0]).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532', licenses: 0, license_price: 0 });
+    expect(bSongs[0]).toMatchObject({ source: f.song.id, is_remix: true, parent_chain_song_id: '2', testnet: 'eip155:84532', licenses: null, license_price: null, stream_price: null });
     expect(await listStemsBySong(bSongs[0].id)).toHaveLength(1);
   });
   it('orders public songs by publication/minting timestamp while preserving creation order in creator catalog', async () => {
     await createSong({ ...f.song, id: 'old-draft', public: false, created_at: new Date('2026-10-01T00:00:00.000Z') });
-    await createSong({ ...f.song, id: 'earlier-public', public: true, testnet: 'eip155:84532', chain_song_id: { testnet: '1' }, created_at: new Date('2026-10-20T00:00:00.000Z'), published_at: new Date('2026-10-20T00:00:00.000Z') });
-    await updateSong('old-draft', { metadata_cid: 'cid', testnet: 'eip155:84532', chain_song_id: { testnet: '28' }, tx_hash: { testnet: '0x123' } });
+    await createSong({ ...f.song, id: 'earlier-public', public: true, testnet: 'eip155:84532', chain_song_id: { testnet: '1' }, licenses: 0, stream_price: 0.02, license_price: 0, created_at: new Date('2026-10-20T00:00:00.000Z'), published_at: new Date('2026-10-20T00:00:00.000Z') });
+    await updateSong('old-draft', { metadata_cid: 'cid', testnet: 'eip155:84532', chain_song_id: { testnet: '28' }, tx_hash: { testnet: '0x123' }, licenses: 20, stream_price: 0.01, license_price: 5 });
     const published = await updateSong('old-draft', { public: true });
     expect(published?.created_at?.toISOString()).toBe('2026-10-01T00:00:00.000Z');
     expect(published?.published_at?.getTime()).toBeGreaterThan(new Date('2026-10-20T00:00:00.000Z').getTime());
@@ -60,7 +63,7 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     expect(await listSongsByCreator(f.evm)).toHaveLength(1);
   });
   it('copies the full arrangement and history while preserving the minted version', async () => {
-    const original = await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '1' }, tx_hash: { testnet: 'tx' }, testnet: 'eip155:84532', licenses: 10, license_price: 25 });
+    const original = await createSong({ ...f.song, public: true, metadata_cid: 'cid', chain_song_id: { testnet: '1' }, tx_hash: { testnet: 'tx' }, testnet: 'eip155:84532', licenses: 10, license_price: 25, stream_price: 0.02 });
     await createStem({ ...f.stem, volume: .7, pan: -.4, is_muted: true, waveform_peaks_url: 'peaks.json' });
     await createTake({ ...f.take, provenance: { taskId: 'task', sourceUrl: f.song.url, sourceTakeId: f.take.id, sourceDuration: 120, target: 'stem', targetStemId: f.stem.id, region: { start: 10, end: 20 }, outputDuration: 120, parameters: {} } });
     const snapshot = {
@@ -73,7 +76,7 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await createCommit({ id: 'parent', song_id: f.song.id, user_address: f.evm, message: 'First', timeline_snapshot: snapshot, created_at: date });
     await createCommit({ id: 'child', song_id: f.song.id, user_address: f.evm, parent_commit_id: 'parent', message: 'Second', timeline_snapshot: snapshot, created_at: date });
     const draft = await copySong(f.song.id), project = await getFullSongProject(draft.id), history = await listCommitsBySong(draft.id);
-    expect(draft).toMatchObject({ family: f.song.id, basis: f.song.id, version: 2, public: false, metadata_cid: null, chain_song_id: null, tx_hash: null, url: f.song.url, licenses: 10, license_price: 25 });
+    expect(draft).toMatchObject({ family: f.song.id, basis: f.song.id, version: 2, public: false, metadata_cid: null, chain_song_id: null, tx_hash: null, url: f.song.url, licenses: null, license_price: null, stream_price: null });
     expect(project.stems).toHaveLength(1); expect(project.takes).toHaveLength(1); expect(history).toHaveLength(2);
     const lane = project.stems[0], take = project.takes[0], child = history.find(commit => commit.message === 'Second')!, parent = history.find(commit => commit.message === 'First')!;
     expect(lane.id).not.toBe(f.stem.id); expect(take.id).not.toBe(f.take.id);
@@ -87,18 +90,18 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await expect(updateSong(f.song.id, { url: 'changed.wav' })).rejects.toMatchObject({ statusCode: 409 });
   });
   it('reuses the editable version under repeated concurrent requests', async () => {
-    await createSong({ ...f.song, metadata_cid: 'cid' });
+    await createSong({ ...f.song, metadata_cid: 'cid', licenses: 0, stream_price: 0.02, license_price: 0 });
     await createStem(f.stem);
     const copies = await Promise.all(Array.from({ length: 5 }, () => copySong(f.song.id)));
     expect(new Set(copies.map(song => song.id)).size).toBe(1);
     expect(await listSongsByCreator(f.evm)).toHaveLength(2);
     expect(await listStemsBySong(copies[0].id)).toHaveLength(1);
-    await updateSong(copies[0].id, { metadata_cid: 'next-cid' });
+    await updateSong(copies[0].id, { metadata_cid: 'next-cid', licenses: 0, stream_price: 0.02, license_price: 0 });
     expect(await copySong(copies[0].id)).toMatchObject({ family: f.song.id, basis: copies[0].id, version: 3 });
     expect(await copySong(f.song.id)).toMatchObject({ family: f.song.id, basis: f.song.id, version: 4 });
   });
   it('rolls back the song and children when copying history fails', async () => {
-    await createSong({ ...f.song, metadata_cid: 'cid' }); await createStem(f.stem); await createTake(f.take);
+    await createSong({ ...f.song, metadata_cid: 'cid', licenses: 0, stream_price: 0.02, license_price: 0 }); await createStem(f.stem); await createTake(f.take);
     await createCommit({ id: 'parent', song_id: f.song.id, user_address: f.evm, message: 'First', timeline_snapshot: {} });
     await postgres.song.exec(`CREATE FUNCTION reject_copy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.song_id != 'song-a' THEN RAISE EXCEPTION 'copy failure'; END IF; RETURN NEW; END $$;
       CREATE TRIGGER reject_copy BEFORE INSERT ON commits FOR EACH ROW EXECUTE FUNCTION reject_copy();`);
@@ -111,6 +114,7 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
   it('returns all public songs across creators, excludes private songs and honors explicit pages', async () => {
     const records = Array.from({ length: 61 }, (_, i) => ({
       ...f.song, id: `public-${i}`, creator: i % 2 ? f.evm : f.svm, public: true, testnet: 'eip155:84532',
+      licenses: 0, stream_price: 0.02, license_price: 0,
       created_at: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
     }));
     for (const record of records) await createSong(record);
@@ -204,9 +208,52 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await activateTake(f.song.id, null, f.take.id);
     expect((await listTakesBySong(f.song.id)).filter(take => take.is_active).map(take => take.id)).toEqual([f.take.id]);
   });
-  it.each([{ license_price: -1 }, { stream_price: -1 }, { duration: -1 }, { licenses: -1 }, { version: 0 }])('database rejects invalid commerce/metadata values %j', async (changes) => {
+  it.each([
+    { public: true, metadata_cid: 'cid', licenses: 0, stream_price: 0.02, license_price: -1 },
+    { public: true, metadata_cid: 'cid', licenses: 0, stream_price: -1, license_price: 0 },
+    { public: true, metadata_cid: 'cid', licenses: -1, stream_price: 0.02, license_price: 0 },
+    { duration: -1 },
+    { version: 0 },
+  ])('database rejects invalid commerce/metadata values %j', async (changes) => {
     await createSong(f.song);
     await expect(updateSong(f.song.id, changes).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });
+  });
+  it('enforces bidirectional draft-null pricing invariant in both app validation (400) and PostgreSQL CHECK (23514)', async () => {
+    await expect(createSong({ ...f.song, licenses: 5, stream_price: 0.01, license_price: 5 })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(createSong({ ...f.song, public: true })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(createSong({ ...f.song, metadata_cid: 'cid-only' })).rejects.toMatchObject({ statusCode: 400 });
+    const draft = await createSong(f.song);
+    expect(draft).toMatchObject({ licenses: null, stream_price: null, license_price: null });
+    await expect(updateSong(draft.id, { public: true })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(updateSong(draft.id, { metadata_cid: 'cid-only' })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(updateSong(draft.id, { stream_price: 0.01 })).rejects.toMatchObject({ statusCode: 400 });
+
+    // Empty JSONB {} on chain_song_id/tx_hash is normalized to null (never trips published check)
+    await expect(updateSong(draft.id, { chain_song_id: {} as any, tx_hash: {} as any })).resolves.toMatchObject({
+      chain_song_id: null, tx_hash: null, licenses: null, stream_price: null, license_price: null,
+    });
+
+    // Direct PostgreSQL CHECK (songs_published_pricing_check) rejects both directions with 23514
+    await expect(
+      postgres.song.query('UPDATE songs SET stream_price = 0.02 WHERE id = $1', [draft.id]),
+    ).rejects.toMatchObject({ code: '23514' });
+    await expect(
+      postgres.song.query('UPDATE songs SET public = true WHERE id = $1', [draft.id]),
+    ).rejects.toMatchObject({ code: '23514' });
+
+    // Atomic post-confirm mint PATCH succeeds once; cross-mode second-network publish succeeds without repeating immutable pricing
+    const minted = await updateSong(draft.id, {
+      metadata_cid: 'cid-atomic',
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '77' },
+      tx_hash: { testnet: '0xabc' },
+      licenses: 20,
+      stream_price: 0.01,
+      license_price: 5,
+    });
+    expect(minted).toMatchObject({ metadata_cid: 'cid-atomic', licenses: 20, stream_price: expect.closeTo(0.01), license_price: 5 });
+    await expect(updateSong(draft.id, { public: true })).resolves.toMatchObject({ public: true });
+    await expect(updateSong(draft.id, { stream_price: 0.05 })).rejects.toMatchObject({ statusCode: 409 });
   });
   it.each([{ pan: 2 }, { pan: -2 }, { volume: -1 }, { volume: Infinity }])('database rejects invalid mixer values %j', async (state) => {
     await createSong(f.song); await createStem(f.stem);
@@ -261,7 +308,7 @@ describe('generation transaction', () => {
     expect((await getFullSongProject(f.song.id)).takes).toHaveLength(1);
   });
   it('rejects an immutable song without creating a master or take', async () => {
-    await createSong({ ...f.song, metadata_cid: 'cid' });
+    await createSong({ ...f.song, metadata_cid: 'cid', licenses: 0, stream_price: 0.02, license_price: 0 });
     await expect(finalizeSong(f.song.id, [{ ...f.song, url: audio }], master, [initial])).rejects.toThrow();
     expect(await getFullSongProject(f.song.id)).toMatchObject({ song: { url: f.song.url }, stems: [], takes: [] });
   });

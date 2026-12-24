@@ -167,6 +167,9 @@ describe('many-to-many album membership, projection, and custom ordering', () =>
       public: true,
       testnet: 'eip155:84532',
       chain_song_id: { testnet: '42' },
+      licenses: 0,
+      stream_price: 0.02,
+      license_price: 0,
     });
 
     for (const albumId of [privateAlbum.id, publicAlbum.id]) {
@@ -240,6 +243,9 @@ describe('many-to-many album membership, projection, and custom ordering', () =>
         public: true,
         testnet: 'eip155:84532',
         chain_song_id: { testnet: id.slice(-1) },
+        licenses: 0,
+        stream_price: 0.02,
+        license_price: 0,
       });
       await addSongToAlbum(album.id, id);
     }
@@ -381,6 +387,9 @@ describe('album security, dual ownership, draft privacy, headers, and cache inva
       public: true,
       testnet: 'eip155:84532',
       chain_song_id: { testnet: '7' },
+      licenses: 0,
+      stream_price: 0.02,
+      license_price: 0,
     });
     const mainnetOnlyTrack = await createSong({
       id: 'sng-mainnet-pub',
@@ -390,6 +399,9 @@ describe('album security, dual ownership, draft privacy, headers, and cache inva
       public: true,
       mainnet: 'eip155:8453',
       chain_song_id: { mainnet: '9' },
+      licenses: 0,
+      stream_price: 0.02,
+      license_price: 0,
     });
 
     await addSongToAlbum(privateAlbum.id, draft.id);
@@ -486,6 +498,9 @@ describe('album security, dual ownership, draft privacy, headers, and cache inva
       public: true,
       testnet: 'eip155:84532',
       chain_song_id: { testnet: '1' },
+      licenses: 0,
+      stream_price: 0.02,
+      license_price: 0,
     });
     const s2 = await createSong({
       id: 'sng-c2',
@@ -495,6 +510,9 @@ describe('album security, dual ownership, draft privacy, headers, and cache inva
       public: true,
       testnet: 'eip155:84532',
       chain_song_id: { testnet: '2' },
+      licenses: 0,
+      stream_price: 0.02,
+      license_price: 0,
     });
 
     const watchedKeys = [
