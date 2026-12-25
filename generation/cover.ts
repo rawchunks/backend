@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { getDirectorLimits } from '../agents/director/skills.js';
 import { postImage, workerBaseUrl } from '../agents/director/worker.js';
 import { FIREWORKS_MODEL, completeChat } from '../agents/llm.js';
+import { instrumentTagsSchema } from '../options/tags.js';
 import { uploadToR2 } from '../storage/r2.js';
 
 export interface Cover {
@@ -15,6 +16,7 @@ export interface Cover {
   production?: string[];
   mood?: string[];
   vocal?: string[];
+  instruments?: string[];
   tags?: string[];
   kind?: 'song' | 'genre' | 'album';
 }
@@ -32,6 +34,7 @@ export const coverSchema = z
     production: tagListSchema,
     mood: tagListSchema,
     vocal: tagListSchema,
+    instruments: instrumentTagsSchema.optional(),
     tags: tagListSchema,
     kind: z.enum(['song', 'genre', 'album']).optional(),
   })
@@ -47,6 +50,7 @@ export const coverSchema = z
         data.production?.length ||
         data.mood?.length ||
         data.vocal?.length ||
+        data.instruments?.length ||
         data.tags?.length,
       ),
     { message: 'Provide song context, prompt, title, lyrics, or tags to generate cover art' },
@@ -131,6 +135,7 @@ export function buildCoverBasis(input: Cover): string {
     ...(input.production ?? []),
     ...(input.mood ?? []),
     ...(input.vocal ?? []),
+    ...(input.instruments ?? []),
     ...(input.tags ?? []),
     ...splitStyleTokens(input.style),
   ];

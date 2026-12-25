@@ -211,6 +211,7 @@ describe('cover storage', () => {
         production: ['Analog Tape'],
         mood: ['Playful'],
         vocal: ['Male Vocals'],
+        instruments: ['808 Bass', 'Rhodes Piano'],
         tags: ['Tropical'],
       },
       takes: [
@@ -240,14 +241,20 @@ describe('cover storage', () => {
     expect(upsampleBody.messages[1].content).toContain('title: King Pineapple');
     expect(upsampleBody.messages[1].content).toContain('concept: upbeat tropical brass groove');
     expect(upsampleBody.messages[1].content).toContain('lyrics: The pineapple king wears a crown / All the bananas bow down');
-    expect(upsampleBody.messages[1].content).toContain('tags: Afrobeat, Analog Tape, Playful, Male Vocals, Tropical');
+    expect(upsampleBody.messages[1].content).toContain('tags: Afrobeat, Analog Tape, Playful, Male Vocals, 808 Bass, Rhodes Piano, Tropical');
     expect(upsampleBody.messages[1].content).not.toContain('[Verse 1]');
   });
   it('builds deduplicated single-value and multi-field cover basis strings', () => {
     expect(buildCoverBasis({ prompt: 'Afrobeat', kind: 'genre' })).toBe('Afrobeat');
-    expect(buildCoverBasis({ title: 'Cardboxes', prompt: 'cardboxes', lyrics: '[Intro]\ninstrumental\nEmpty boxes stacked in rain', genres: ['Rock', 'rock'] })).toBe(
-      'title: Cardboxes | lyrics: Empty boxes stacked in rain | tags: Rock',
+    expect(buildCoverBasis({ title: 'Cardboxes', prompt: 'cardboxes', lyrics: '[Intro]\ninstrumental\nEmpty boxes stacked in rain', genres: ['Rock', 'rock'], instruments: ['Electric Guitar', '808 Bass'] })).toBe(
+      'title: Cardboxes | lyrics: Empty boxes stacked in rain | tags: Rock, Electric Guitar, 808 Bass',
     );
+  });
+  it('rejects invalid cover instruments with 400', async () => {
+    const unknown = await app.inject({ method: 'POST', url: '/api/cover', payload: { instruments: ['Unknown Cue'] } });
+    expect(unknown.statusCode).toBe(400);
+    const sameSlot = await app.inject({ method: 'POST', url: '/api/cover', payload: { instruments: ['808 Bass', '808 Drums'] } });
+    expect(sameSlot.statusCode).toBe(400);
   });
   it('rejects an empty cover request body with 400', async () => {
     const result = await app.inject({ method: 'POST', url: '/api/cover', payload: {} });
