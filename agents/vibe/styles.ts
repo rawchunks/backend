@@ -1,7 +1,9 @@
 import {
   GENRE_CATEGORIES,
   GENRE_TAGS,
+  INSTRUMENT_CATEGORIES,
   MAX_GENRE_TAGS,
+  MAX_INSTRUMENT_TAGS,
   MAX_MOOD_TAGS,
   MAX_PRODUCTION_TAGS,
   MAX_VOCAL_TAGS,
@@ -13,6 +15,7 @@ import {
   VOCAL_CATEGORIES,
   type Category,
   type GenreTag,
+  type InstrumentTag,
   type MoodTag,
   type ProductionTag,
   type VocalTag,
@@ -22,6 +25,7 @@ export const GENRE_TAGS_LIBRARY = GENRE_CATEGORIES;
 export const PRODUCTION_TAGS_LIBRARY = PRODUCTION_CATEGORIES;
 export const MOOD_TAGS_LIBRARY = MOOD_CATEGORIES;
 export const VOCAL_TAGS_LIBRARY = VOCAL_CATEGORIES;
+export const INSTRUMENT_TAGS_LIBRARY = INSTRUMENT_CATEGORIES;
 export const STYLE_TAGS_LIBRARY = STYLE_CATEGORIES;
 
 export interface Selection {
@@ -29,6 +33,7 @@ export interface Selection {
   readonly production: ProductionTag[];
   readonly mood: MoodTag[];
   readonly vocal: VocalTag[];
+  readonly instruments: InstrumentTag[];
 }
 
 interface SlotMeta<T extends string> {
@@ -63,6 +68,7 @@ const MOOD_MAP = buildExactMap<MoodTag>(MOOD_TAGS);
 const STYLE_MAP = buildExactMap<string>(PROMPT_TAGS);
 const PRODUCTION_MAP = buildSegmentedMap<ProductionTag>(PRODUCTION_CATEGORIES);
 const VOCAL_MAP = buildSegmentedMap<VocalTag>(VOCAL_CATEGORIES);
+const INSTRUMENT_MAP = buildSegmentedMap<InstrumentTag>(INSTRUMENT_CATEGORIES);
 
 function matchExactList<T extends string>(
   raw: unknown,
@@ -129,6 +135,10 @@ export function normalizeVocal(tags: unknown): VocalTag[] {
   return matchExactSegmented(tags, VOCAL_MAP, MAX_VOCAL_TAGS);
 }
 
+export function normalizeInstruments(tags: unknown): InstrumentTag[] {
+  return matchExactSegmented(tags, INSTRUMENT_MAP, MAX_INSTRUMENT_TAGS);
+}
+
 export function normalizeStyleTags(tags: unknown): string[] {
   return matchExactList(tags, STYLE_MAP, MAX_GENRE_TAGS + MAX_PRODUCTION_TAGS);
 }
@@ -142,7 +152,7 @@ function formatManifestSection(title: string, categories: readonly Category[]): 
 
 export const TAG_CATALOG_PROMPT: string = [
   'Select exact, musically coherent catalog tags matching the song brief and genre affinity. Return strictly valid JSON.',
-  `Rules: genres 1-${MAX_GENRE_TAGS} (typically 1-2); production max 1/slot (null if inapplicable, especially era); mood 1-${MAX_MOOD_TAGS} (typically 2); vocal max 1/slot when non-instrumental.`,
+  `Rules: genres 1-${MAX_GENRE_TAGS} (typically 1-2); production max 1/slot (null if inapplicable, especially era); mood 1-${MAX_MOOD_TAGS} (typically 2); vocal max 1/slot when non-instrumental; instruments max 1/slot (null if inapplicable).`,
   '',
   formatManifestSection('GENRES:', GENRE_CATEGORIES),
   '',
@@ -151,6 +161,8 @@ export const TAG_CATALOG_PROMPT: string = [
   formatManifestSection('MOOD:', MOOD_CATEGORIES),
   '',
   formatManifestSection('VOCAL (voice, register, vocal_timbre, delivery):', VOCAL_CATEGORIES),
+  '',
+  formatManifestSection('INSTRUMENTS (rhythm, keys, strings):', INSTRUMENT_CATEGORIES),
 ].join('\n');
 
 function buildSegmentedSchema(categories: readonly Category[]): Record<string, unknown> {
@@ -195,8 +207,9 @@ const VOCAL_RESPONSE_SCHEMA: Record<string, unknown> = Object.freeze({
           items: { type: 'string', enum: [...MOOD_TAGS] },
         },
         vocal: buildSegmentedSchema(VOCAL_CATEGORIES),
+        instruments: buildSegmentedSchema(INSTRUMENT_CATEGORIES),
       },
-      required: ['genres', 'production', 'mood', 'vocal'],
+      required: ['genres', 'production', 'mood', 'vocal', 'instruments'],
       additionalProperties: false,
     },
   },
@@ -223,8 +236,9 @@ const INSTRUMENTAL_RESPONSE_SCHEMA: Record<string, unknown> = Object.freeze({
           maxItems: MAX_MOOD_TAGS,
           items: { type: 'string', enum: [...MOOD_TAGS] },
         },
+        instruments: buildSegmentedSchema(INSTRUMENT_CATEGORIES),
       },
-      required: ['genres', 'production', 'mood'],
+      required: ['genres', 'production', 'mood', 'instruments'],
       additionalProperties: false,
     },
   },
@@ -236,7 +250,7 @@ export function buildTagResponseSchema(instrumental: boolean): Record<string, un
 
 export function sanitizeTagSelection(raw: unknown, instrumental: boolean): Selection {
   if (!raw || typeof raw !== 'object') {
-    return { genres: [], production: [], mood: [], vocal: [] };
+    return { genres: [], production: [], mood: [], vocal: [], instruments: [] };
   }
   const obj = raw as Record<string, unknown>;
   return {
@@ -244,5 +258,6 @@ export function sanitizeTagSelection(raw: unknown, instrumental: boolean): Selec
     production: normalizeProduction(obj.production),
     mood: normalizeMood(obj.mood),
     vocal: instrumental ? [] : normalizeVocal(obj.vocal),
+    instruments: normalizeInstruments(obj.instruments),
   };
 }

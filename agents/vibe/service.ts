@@ -169,6 +169,7 @@ export type Event =
         | 'production'
         | 'mood'
         | 'vocal'
+        | 'instruments'
         | 'tags'
         | 'bpm'
         | 'timeSignature'
@@ -677,6 +678,7 @@ export async function runVibeAgentStream(params: {
     production: string[];
     mood: string[];
     vocal: string[];
+    instruments: string[];
     tags: string[];
     bpm?: number;
     timeSignature?: Meter;
@@ -693,6 +695,7 @@ export async function runVibeAgentStream(params: {
     production: [],
     mood: [],
     vocal: [],
+    instruments: [],
     tags: [],
     bpm: measuredBpm,
     timeSignature: undefined,
@@ -918,6 +921,10 @@ export async function runVibeAgentStream(params: {
     if (!state.instrumental && selection.vocal.length > 0) {
       state.vocal = [...selection.vocal];
       emit({ type: 'field', field: 'vocal', value: state.vocal });
+    }
+    if (selection.instruments.length > 0) {
+      state.instruments = [...selection.instruments];
+      emit({ type: 'field', field: 'instruments', value: state.instruments });
     }
     const combined = Array.from(new Set([...state.genres, ...state.production, ...state.mood]));
     if (combined.length > 0) {

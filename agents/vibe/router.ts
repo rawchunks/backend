@@ -32,11 +32,13 @@ import {
 } from './service.js';
 import {
   GENRE_TAGS_LIBRARY,
+  INSTRUMENT_TAGS_LIBRARY,
   MOOD_TAGS_LIBRARY,
   PRODUCTION_TAGS_LIBRARY,
   STYLE_TAGS_LIBRARY,
   VOCAL_TAGS_LIBRARY,
   normalizeGenres,
+  normalizeInstruments,
   normalizeMood,
   normalizeProduction,
   normalizeStyleTags,
@@ -478,6 +480,7 @@ export async function vibeRouter(fastify: FastifyInstance) {
     production: PRODUCTION_TAGS_LIBRARY,
     moods: MOOD_TAGS_LIBRARY,
     vocals: VOCAL_TAGS_LIBRARY,
+    instruments: INSTRUMENT_TAGS_LIBRARY,
     styles: STYLE_TAGS_LIBRARY,
   }));
 
@@ -491,6 +494,7 @@ export async function vibeRouter(fastify: FastifyInstance) {
       production?: string[];
       mood?: string[];
       vocal?: string[];
+      instruments?: string[];
       tags?: string[];
     };
   }>(
@@ -540,8 +544,9 @@ export async function vibeRouter(fastify: FastifyInstance) {
       const production = normalizeProduction(request.body?.production);
       const mood = normalizeMood(request.body?.mood);
       const vocal = normalizeVocal(request.body?.vocal);
+      const instruments = normalizeInstruments(request.body?.instruments);
       const tags = normalizeStyleTags([...genres, ...production, ...rawTags]);
-      return { genres, production, mood, vocal, tags };
+      return { genres, production, mood, vocal, instruments, tags };
     },
   );
 

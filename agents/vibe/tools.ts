@@ -165,7 +165,7 @@ export const BRIEF_TOOLS = [
           prompt: {
             type: 'string',
             description:
-              '1-2 complete short sentences ending in a period (130-190 chars, strictly under 220 chars, max 250) describing groove pocket, playable instruments, vocal texture, and dynamic arc without recording artist or song names, technical audio measurements, or repeated genre, mood, or vocal tag names.',
+              '1-2 complete short sentences ending in a period (130-190 chars, strictly under 220 chars, max 250) describing groove pocket, playable instruments, vocal texture, and dynamic arc without recording artist or song names, technical audio measurements, or repeated genre, mood, vocal, or instrument tag names.',
           },
         },
         required: ['prompt'],

@@ -36,6 +36,7 @@ import {
   TAG_CATALOG_PROMPT,
   buildTagResponseSchema,
   normalizeGenres,
+  normalizeInstruments,
   normalizeMood,
   normalizeProduction,
   normalizeVocal,
@@ -219,21 +220,28 @@ describe('Genre Library (backend/agents/vibe/genres.ts)', () => {
 });
 
 describe('Tag Catalog & Strict Schema (backend/agents/vibe/styles.ts)', () => {
-  it('embeds all 240 active catalog tags in byte-invariant TAG_CATALOG_PROMPT', () => {
-    const all240 = [...GENRE_TAGS, ...PRODUCTION_TAGS, ...MOOD_TAGS, ...VOCAL_TAGS];
-    expect(all240).toHaveLength(240);
-    for (const tag of all240) {
+  it('embeds all 276 active catalog tags in byte-invariant TAG_CATALOG_PROMPT', () => {
+    const all276 = [...GENRE_TAGS, ...PRODUCTION_TAGS, ...MOOD_TAGS, ...VOCAL_TAGS, ...INSTRUMENT_TAGS];
+    expect(all276).toHaveLength(276);
+    expect(TAG_CATALOG_PROMPT).toContain('INSTRUMENTS (rhythm, keys, strings):');
+    for (const tag of all276) {
       expect(TAG_CATALOG_PROMPT).toContain(tag);
     }
   });
 
-  it('builds strict json_schema with exact catalog enums and omits vocal when instrumental=true', () => {
+  it('builds strict json_schema with exact catalog enums, includes instruments in both schemas, and omits vocal when instrumental=true', () => {
     const vocalSchema = buildTagResponseSchema(false) as any;
     const instSchema = buildTagResponseSchema(true) as any;
 
     expect(vocalSchema.type).toBe('json_schema');
     expect(vocalSchema.json_schema.strict).toBe(true);
-    expect(vocalSchema.json_schema.schema.required).toEqual(['genres', 'production', 'mood', 'vocal']);
+    expect(vocalSchema.json_schema.schema.required).toEqual([
+      'genres',
+      'production',
+      'mood',
+      'vocal',
+      'instruments',
+    ]);
     expect(vocalSchema.json_schema.schema.properties.genres.items.enum).toEqual([...GENRE_TAGS]);
     expect(vocalSchema.json_schema.schema.properties.mood.items.enum).toEqual([...MOOD_TAGS]);
 
@@ -247,9 +255,23 @@ describe('Tag Catalog & Strict Schema (backend/agents/vibe/styles.ts)', () => {
       expect(slot.anyOf[0].enum).toEqual(cat.tags.map((t) => t.id));
       expect(slot.anyOf[1]).toEqual({ type: 'null' });
     }
+    for (const cat of INSTRUMENT_CATEGORIES) {
+      const vocalSlot = vocalSchema.json_schema.schema.properties.instruments.properties[cat.id];
+      expect(vocalSlot.anyOf[0].enum).toEqual(cat.tags.map((t) => t.id));
+      expect(vocalSlot.anyOf[1]).toEqual({ type: 'null' });
+
+      const instSlot = instSchema.json_schema.schema.properties.instruments.properties[cat.id];
+      expect(instSlot.anyOf[0].enum).toEqual(cat.tags.map((t) => t.id));
+      expect(instSlot.anyOf[1]).toEqual({ type: 'null' });
+    }
 
     expect(instSchema.json_schema.strict).toBe(true);
-    expect(instSchema.json_schema.schema.required).toEqual(['genres', 'production', 'mood']);
+    expect(instSchema.json_schema.schema.required).toEqual([
+      'genres',
+      'production',
+      'mood',
+      'instruments',
+    ]);
     expect(instSchema.json_schema.schema.properties.vocal).toBeUndefined();
   });
 
@@ -272,6 +294,18 @@ describe('Tag Catalog & Strict Schema (backend/agents/vibe/styles.ts)', () => {
       'Alto',
       'Whispered',
     ]);
+    expect(
+      normalizeInstruments([
+        '808',
+        'Rhodes',
+        'Guitar',
+        '808 bass',
+        'Brushed Drums',
+        'rhodes piano',
+        'Acoustic Guitar',
+        'Cello',
+      ]),
+    ).toEqual(['808 Bass', 'Rhodes Piano', 'Acoustic Guitar']);
 
     // Structured object form from json_schema
     const vocalSel = sanitizeTagSelection(
@@ -280,6 +314,7 @@ describe('Tag Catalog & Strict Schema (backend/agents/vibe/styles.ts)', () => {
         production: { timbre: 'airy', production: 'Tape Saturation', mix: 'Deep Reverb', era: null },
         mood: ['Dreamy', 'NotAMood', 'Wistful'],
         vocal: { voice: 'Female Vocal', register: 'Soprano', vocal_timbre: 'Breathy', delivery: 'Legato' },
+        instruments: { rhythm: 'brushed drums', keys: 'Analog Polysynth Pad', strings: 'FakeString' },
       },
       false,
     );
@@ -288,21 +323,24 @@ describe('Tag Catalog & Strict Schema (backend/agents/vibe/styles.ts)', () => {
       production: ['Airy', 'Tape Saturation', 'Deep Reverb'],
       mood: ['Dreamy', 'Wistful'],
       vocal: ['Female Vocal', 'Soprano', 'Breathy', 'Legato'],
+      instruments: ['Brushed Drums', 'Analog Polysynth Pad'],
     });
 
-    // Instrumental strictly clears vocal
+    // Instrumental strictly clears vocal while preserving instruments
     const instSel = sanitizeTagSelection(
       {
         genres: ['Techno'],
         production: { timbre: 'Crisp', production: null, mix: 'Sidechain', era: null },
         mood: ['Hypnotic'],
         vocal: { voice: 'Female Vocal', register: 'Alto', vocal_timbre: 'Breathy', delivery: 'Legato' },
+        instruments: { rhythm: 'Four-on-the-Floor', keys: 'Arpeggiated Synth', strings: null },
       },
       true,
     );
     expect(instSel.vocal).toEqual([]);
     expect(instSel.genres).toEqual(['Techno']);
     expect(instSel.production).toEqual(['Crisp', 'Sidechain']);
+    expect(instSel.instruments).toEqual(['Four-on-the-Floor', 'Arpeggiated Synth']);
   });
 });
 

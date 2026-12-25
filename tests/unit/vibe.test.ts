@@ -58,6 +58,7 @@ vi.mock('../../agents/vibe/audio.js', async (importOriginal) => {
 
 import {
   GENRE_CATEGORIES,
+  INSTRUMENT_CATEGORIES,
   MOOD_CATEGORIES,
   PRODUCTION_CATEGORIES,
   VOCAL_CATEGORIES,
@@ -175,6 +176,9 @@ describe('Vibe 3-Call Harness DAG', () => {
     const vocalSlots = Object.fromEntries(
       VOCAL_CATEGORIES.map((c) => [c.id, c.tags[0].id]),
     );
+    const instSlots = Object.fromEntries(
+      INSTRUMENT_CATEGORIES.map((c) => [c.id, c.tags[0].id]),
+    );
     const overlongPrompt =
       'Warm tape-saturated electric piano chords pulsing over tight brushed snare groove, deep upright bass movement, and subtle vinyl crackle. Chorus swells with brass pads, wide room tails, and sparkling tambourine lifts that extend far past two hundred fifty characters into a third trailing clause.';
 
@@ -245,6 +249,7 @@ describe('Vibe 3-Call Harness DAG', () => {
       if (body.response_format?.type === 'json_schema') {
         expect(body.messages[0]?.content).toBe(TAG_CATALOG_PROMPT);
         expect(body.messages[1]?.content).toContain('Genre Affinity (synthpop + dreampop):');
+        expect(body.messages[1]?.content).toContain('- Instruments:');
         expect(body.response_format).toEqual(buildTagResponseSchema(false));
         expect(body.temperature).toBe(0.2);
         expect(body.top_p).toBe(0.9);
@@ -258,6 +263,7 @@ describe('Vibe 3-Call Harness DAG', () => {
             production: prodSlots,
             mood: [firstMood],
             vocal: vocalSlots,
+            instruments: instSlots,
           }),
           {
             prompt_tokens: 940,
@@ -334,6 +340,7 @@ describe('Vibe 3-Call Harness DAG', () => {
     expect(fields.mood).toEqual([firstMood]);
     expect(fields.production).toEqual(Object.values(prodSlots));
     expect(fields.vocal).toEqual(Object.values(vocalSlots));
+    expect(fields.instruments).toEqual(Object.values(instSlots));
     expect(fields.tags).toEqual(
       Array.from(new Set([...(fields.genres as string[]), ...(fields.production as string[]), ...(fields.mood as string[])])),
     );
@@ -382,6 +389,9 @@ describe('Vibe 3-Call Harness DAG', () => {
     const prodSlots = Object.fromEntries(
       PRODUCTION_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
     );
+    const instSlots = Object.fromEntries(
+      INSTRUMENT_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
     const requestBodies: any[] = [];
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -423,6 +433,7 @@ describe('Vibe 3-Call Harness DAG', () => {
             genres: [firstGenre],
             production: prodSlots,
             mood: [firstMood],
+            instruments: instSlots,
           }),
         );
       }
@@ -442,6 +453,16 @@ describe('Vibe 3-Call Harness DAG', () => {
     expect(
       events.some(
         (e) => e.type === 'field' && e.field === 'vocal' && Array.isArray(e.value) && e.value.length === 0,
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (e) =>
+          e.type === 'field' &&
+          e.field === 'instruments' &&
+          Array.isArray(e.value) &&
+          e.value.length === 1 &&
+          e.value[0] === INSTRUMENT_CATEGORIES[0].tags[0].id,
       ),
     ).toBe(true);
     expect(events[events.length - 1]).toEqual({ type: 'done' });
@@ -478,7 +499,12 @@ describe('Vibe 3-Call Harness DAG', () => {
       expect(userBrief).not.toContain('A minor');
       expect(userBrief).not.toContain('Duration: 120s');
       return makeJsonResponse(
-        JSON.stringify({ genres: [firstGenre], production: prodSlots, mood: [firstMood] }),
+        JSON.stringify({
+          genres: [firstGenre],
+          production: prodSlots,
+          mood: [firstMood],
+          instruments: { rhythm: null, keys: null, strings: null },
+        }),
       );
     });
 
@@ -597,7 +623,13 @@ describe('Vibe 3-Call Harness DAG', () => {
         // Must use vocal schema (instrumental = false), not instrumental schema
         expect(body.response_format).toEqual(buildTagResponseSchema(false));
         return makeJsonResponse(
-          JSON.stringify({ genres: [firstGenre], production: prodSlots, mood: [firstMood], vocal: vocalSlots }),
+          JSON.stringify({
+            genres: [firstGenre],
+            production: prodSlots,
+            mood: [firstMood],
+            vocal: vocalSlots,
+            instruments: { rhythm: null, keys: null, strings: null },
+          }),
         );
       }
       const lyricsUser = String(body.messages[1]?.content || '');
@@ -1076,13 +1108,22 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
     const vocalSlots = Object.fromEntries(
       VOCAL_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
     );
+    const instSlots = Object.fromEntries(
+      INSTRUMENT_CATEGORIES.map((c, idx) => [c.id, idx === 0 ? c.tags[0].id : null]),
+    );
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       const body = JSON.parse(String(init?.body || '{}'));
       if (body.response_format?.type === 'json_schema') {
         expect(body.model).toBe(SONGWRITER_MODEL);
         return makeJsonResponse(
-          JSON.stringify({ genres: [firstGenre], production: prodSlots, mood: [firstMood], vocal: vocalSlots }),
+          JSON.stringify({
+            genres: [firstGenre],
+            production: prodSlots,
+            mood: [firstMood],
+            vocal: vocalSlots,
+            instruments: instSlots,
+          }),
         );
       }
       expect(String(body.messages[1]?.content || '')).toContain('[GENRE: boombap');
@@ -1092,6 +1133,10 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
 
     const app = fastify();
     await app.register(vibeRouter, { prefix: '/api/vibe' });
+
+    const stylesLibRes = await app.inject({ method: 'GET', url: '/api/vibe/styles' });
+    expect(stylesLibRes.statusCode).toBe(200);
+    expect(stylesLibRes.json().instruments).toEqual(INSTRUMENT_CATEGORIES);
 
     const paramsRes = await app.inject({ method: 'GET', url: '/api/vibe/parameters' });
     expect(paramsRes.statusCode).toBe(200);
@@ -1108,6 +1153,27 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
     });
     expect(stylesRes.statusCode).toBe(200);
     expect(stylesRes.json().genres).toEqual([firstGenre]);
+    expect(stylesRes.json().instruments).toEqual([INSTRUMENT_CATEGORIES[0].tags[0].id]);
+    expect(stylesRes.json().tags).not.toContain(INSTRUMENT_CATEGORIES[0].tags[0].id);
+
+    const normalizeRes = await app.inject({
+      method: 'POST',
+      url: '/api/vibe/styles',
+      payload: {
+        genres: [firstGenre],
+        instruments: [
+          INSTRUMENT_CATEGORIES[0].tags[0].id.toLowerCase(),
+          INSTRUMENT_CATEGORIES[0].tags[1].id,
+          INSTRUMENT_CATEGORIES[1].tags[0].id,
+          'Fake Instrument',
+        ],
+      },
+    });
+    expect(normalizeRes.statusCode).toBe(200);
+    expect(normalizeRes.json().instruments).toEqual([
+      INSTRUMENT_CATEGORIES[0].tags[0].id,
+      INSTRUMENT_CATEGORIES[1].tags[0].id,
+    ]);
 
     const lyricsRes = await app.inject({
       method: 'POST',
