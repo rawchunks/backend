@@ -40,6 +40,7 @@ export const songs = pgTable('songs', {
   production: jsonb('production').$type<string[]>().default([]).notNull(),
   mood: jsonb('mood').$type<string[]>().default([]).notNull(),
   vocal: jsonb('vocal').$type<string[]>().default([]).notNull(),
+  instruments: jsonb('instruments').$type<string[]>().default([]).notNull(),
   metadata_cid: text('metadata_cid'), // IPFS Pinata CID for immutable decentralized metadata
   image: text('image'), // Album or song cover art URL / Data URL
   video: text('video'), // Persisted silent background video URL (R2)

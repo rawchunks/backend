@@ -64,6 +64,7 @@ describe('all Drizzle table contracts', () => {
     expect(songs.stream_price.notNull).toBe(false); expect(songs.stream_price.hasDefault).toBe(false);
     expect(songs.license_price.notNull).toBe(false); expect(songs.license_price.hasDefault).toBe(false);
     expect(songs.tags.default).toEqual([]); expect(songs.tags.notNull).toBe(true);
+    expect(songs.instruments.default).toEqual([]); expect(songs.instruments.notNull).toBe(true);
     expect('album_id' in songs).toBe(false);
     expect(commits.timeline_snapshot.notNull).toBe(true);
   });
@@ -125,7 +126,9 @@ describe('actual migration SQL emitted to isolated transports', () => {
     expect(songDdl).toContain('attestations_immutable');
     expect(songDdl).toContain('2026_12_songs_origin');
     expect(songDdl).toContain('2026_12_nullify_draft_pricing');
+    expect(songDdl).toContain('2026_12_partition_instruments');
     expect(songDdl).toContain('songs_published_pricing_check');
+    expect(songDdl).toContain("instruments JSONB DEFAULT '[]'::jsonb NOT NULL");
     expect(songDdl).toContain('album_songs_album_position_idx');
     expect(songDdl).toContain('album_songs_song_idx');
     expect(songDdl).toContain('ALTER TABLE songs DROP COLUMN IF EXISTS album_id');

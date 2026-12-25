@@ -275,6 +275,7 @@ function makeSong(id: string, overrides: Partial<Song> = {}): Song {
     production: [],
     mood: [],
     vocal: [],
+    instruments: [],
     metadata_cid: null,
     image: null,
     video: null,

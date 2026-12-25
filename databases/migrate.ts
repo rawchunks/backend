@@ -159,6 +159,7 @@ async function migrateCatalog(): Promise<void> {
       production JSONB DEFAULT '[]'::jsonb NOT NULL,
       mood JSONB DEFAULT '[]'::jsonb NOT NULL,
       vocal JSONB DEFAULT '[]'::jsonb NOT NULL,
+      instruments JSONB DEFAULT '[]'::jsonb NOT NULL,
       metadata_cid TEXT,
       image TEXT,
       video TEXT,
@@ -455,6 +456,7 @@ async function migrateCatalog(): Promise<void> {
       ALTER COLUMN license_price DROP NOT NULL,
       ALTER COLUMN license_price DROP DEFAULT;
   `;
+  await songSql`ALTER TABLE songs ADD COLUMN IF NOT EXISTS instruments JSONB DEFAULT '[]'::jsonb NOT NULL;`;
 
   const draftPricingMigrationDone = await songSql`
     SELECT id FROM schema_migrations WHERE id = '2026_12_nullify_draft_pricing' LIMIT 1;
@@ -526,6 +528,67 @@ async function migrateCatalog(): Promise<void> {
       );
     END $$;
   `;
+
+  const instrumentsMigrationDone = await songSql`
+    SELECT id FROM schema_migrations WHERE id = '2026_12_partition_instruments' LIMIT 1;
+  `;
+  if (instrumentsMigrationDone.length === 0) {
+    const existingSongs = await songSql`
+      SELECT id, tags, genres, production, mood, vocal, instruments FROM songs;
+    `;
+    for (const row of existingSongs) {
+      const rawTags = Array.isArray(row.tags) ? row.tags : [];
+      const rawGenres = Array.isArray(row.genres) ? row.genres : [];
+      const rawProduction = Array.isArray(row.production) ? row.production : [];
+      const rawMood = Array.isArray(row.mood) ? row.mood : [];
+      const rawVocal = Array.isArray(row.vocal) ? row.vocal : [];
+      const rawInstruments = Array.isArray(row.instruments) ? row.instruments : [];
+      const partitioned = partitionSongTags({
+        genres: rawGenres,
+        production: rawProduction,
+        mood: rawMood,
+        vocal: rawVocal,
+        instruments: rawInstruments,
+        tags: rawTags,
+      });
+      const nextTagsJson = JSON.stringify(partitioned.genres);
+      const nextGenresJson = JSON.stringify(partitioned.genres);
+      const nextProductionJson = JSON.stringify(partitioned.production);
+      const nextMoodJson = JSON.stringify(partitioned.mood);
+      const nextVocalJson = JSON.stringify(partitioned.vocal);
+      const nextInstrumentsJson = JSON.stringify(partitioned.instruments);
+      if (
+        JSON.stringify(rawTags) !== nextTagsJson ||
+        JSON.stringify(rawGenres) !== nextGenresJson ||
+        JSON.stringify(rawProduction) !== nextProductionJson ||
+        JSON.stringify(rawMood) !== nextMoodJson ||
+        JSON.stringify(rawVocal) !== nextVocalJson ||
+        JSON.stringify(rawInstruments) !== nextInstrumentsJson
+      ) {
+        await songSql`
+          UPDATE songs
+          SET
+            tags = ${nextTagsJson}::jsonb,
+            genres = ${nextGenresJson}::jsonb,
+            production = ${nextProductionJson}::jsonb,
+            mood = ${nextMoodJson}::jsonb,
+            vocal = ${nextVocalJson}::jsonb,
+            instruments = ${nextInstrumentsJson}::jsonb
+          WHERE id = ${row.id};
+        `;
+      }
+    }
+
+    const nonGenreSlugs = Array.from(NON_GENRE_SLUGS);
+    if (nonGenreSlugs.length > 0) {
+      await songSql`DELETE FROM genre_covers WHERE slug = ANY(${nonGenreSlugs});`;
+    }
+
+    await songSql`
+      INSERT INTO schema_migrations (id) VALUES ('2026_12_partition_instruments')
+      ON CONFLICT (id) DO NOTHING;
+    `;
+  }
 }
 
 async function migrateStudio(): Promise<void> {
