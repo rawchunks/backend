@@ -23,8 +23,20 @@ import {
   normalizeGenreSlug,
   __resetGenreCoverMemoryForTests,
 } from '../../databases/genres.js';
-import { STATIC_GENRE_COVERS } from '../../options/catalog.js';
-import { partitionSongTags } from '../../options/tags.js';
+import {
+  GENRE_TAGS,
+  INSTRUMENT_CATEGORIES,
+  INSTRUMENT_TAGS,
+  MOOD_TAGS,
+  PRODUCTION_TAGS,
+  STATIC_GENRE_COVERS,
+  VOCAL_TAGS,
+} from '../../options/catalog.js';
+import {
+  NON_GENRE_SLUGS,
+  instrumentTagsSchema,
+  partitionSongTags,
+} from '../../options/tags.js';
 
 describe('Genre Cover Art Pipeline', () => {
   beforeEach(() => {
@@ -112,18 +124,129 @@ describe('Genre Cover Art Pipeline', () => {
     expect(mocks.invalidateMarketSongCache).toHaveBeenCalled();
   });
 
-  it('partitions mixed legacy tags into genres, production, mood, and vocal on the backend', () => {
+  it('partitions mixed legacy tags into genres, production, mood, vocal, and instruments on the backend', () => {
     const partitioned = partitionSongTags({
-      tags: ['Acid Techno', 'Raw', 'Live Room Recording', 'Wide Stereo', 'Retro 80s Synths', 'Wistful', 'Baritone', 'ALT MIX', 'Cyberpunk Industrial'],
+      tags: [
+        'Acid Techno',
+        'Raw',
+        'Live Room Recording',
+        'Wide Stereo',
+        'Retro 80s Synths',
+        'Wistful',
+        'Baritone',
+        '808 Bass',
+        'Brushed Drums',
+        'Rhodes Piano',
+        'ALT MIX',
+        'Cyberpunk Industrial',
+      ],
+      instruments: ['Acoustic Guitar', 'Not An Instrument'],
     });
 
     expect(partitioned.genres).toEqual(['Acid Techno', 'Cyberpunk Industrial']);
     expect(partitioned.production).toEqual(['Raw', 'Live Room Recording', 'Wide Stereo', 'Retro 80s Synths']);
     expect(partitioned.mood).toEqual(['Wistful']);
     expect(partitioned.vocal).toEqual(['Baritone']);
-    expect(extractGenreLabels(['Acid Techno', 'Raw', 'Live Room Recording', 'Wide Stereo', 'Retro 80s Synths', 'Wistful', 'Cyberpunk Industrial'])).toEqual([
+    expect(partitioned.instruments).toEqual(['Acoustic Guitar', '808 Bass', 'Rhodes Piano']);
+    expect(partitioned.allConditioningTags).toEqual([
+      'Acid Techno',
+      'Cyberpunk Industrial',
+      'Raw',
+      'Live Room Recording',
+      'Wide Stereo',
+      'Retro 80s Synths',
+      'Wistful',
+      'Baritone',
+      'Acoustic Guitar',
+      '808 Bass',
+      'Rhodes Piano',
+    ]);
+    expect(
+      extractGenreLabels([
+        'Acid Techno',
+        'Raw',
+        'Live Room Recording',
+        'Wide Stereo',
+        'Retro 80s Synths',
+        'Wistful',
+        '808 Bass',
+        'Rhodes Piano',
+        'Acoustic Guitar',
+        'Cyberpunk Industrial',
+      ]),
+    ).toEqual([
       { slug: 'acid-techno', label: 'Acid Techno' },
       { slug: 'cyberpunk-industrial', label: 'Cyberpunk Industrial' },
     ]);
+
+    const instrumentalPartitioned = partitionSongTags({
+      genres: ['Techno'],
+      vocal: ['Baritone'],
+      instruments: ['Four-on-the-Floor', 'Arpeggiated Synth', 'Unknown Cue'],
+      instrumental: true,
+    });
+    expect(instrumentalPartitioned.genres).toEqual(['Techno']);
+    expect(instrumentalPartitioned.vocal).toEqual([]);
+    expect(instrumentalPartitioned.instruments).toEqual(['Four-on-the-Floor', 'Arpeggiated Synth']);
+    expect(instrumentalPartitioned.allConditioningTags).toEqual([
+      'Techno',
+      'Four-on-the-Floor',
+      'Arpeggiated Synth',
+    ]);
+  });
+
+  it('excludes all 36 instrument tags from genre_covers and guarantees zero slug collisions across all 276 catalog tags', () => {
+    expect(INSTRUMENT_TAGS).toHaveLength(36);
+    expect(extractGenreLabels([...INSTRUMENT_TAGS])).toEqual([]);
+
+    for (const tag of INSTRUMENT_TAGS) {
+      const slug = normalizeGenreSlug(tag);
+      expect(NON_GENRE_SLUGS.has(slug)).toBe(true);
+      expect(STATIC_GENRE_COVERS[slug]).toBeUndefined();
+    }
+
+    const allCatalogTags = [
+      ...GENRE_TAGS,
+      ...PRODUCTION_TAGS,
+      ...MOOD_TAGS,
+      ...VOCAL_TAGS,
+      ...INSTRUMENT_TAGS,
+    ];
+    expect(allCatalogTags).toHaveLength(276);
+    const seenSlugs = new Set<string>();
+    for (const tag of allCatalogTags) {
+      const slug = normalizeGenreSlug(tag);
+      expect(slug.length).toBeGreaterThan(0);
+      expect(seenSlugs.has(slug)).toBe(false);
+      seenSlugs.add(slug);
+    }
+  });
+
+  it('validates instrumentTagsSchema fail-closed across canonical casing, unknown tags, duplicates, and per-slot caps', () => {
+    expect(instrumentTagsSchema.parse([])).toEqual([]);
+    expect(
+      instrumentTagsSchema.parse(['808 bass', 'RHODES PIANO', 'Cello']),
+    ).toEqual(['808 Bass', 'Rhodes Piano', 'Cello']);
+
+    expect(instrumentTagsSchema.safeParse(['']).success).toBe(false);
+    expect(instrumentTagsSchema.safeParse(['   ']).success).toBe(false);
+    expect(instrumentTagsSchema.safeParse(['Unknown Instrument']).success).toBe(false);
+    expect(instrumentTagsSchema.safeParse(['808 Bass', '808 Bass']).success).toBe(false);
+    expect(instrumentTagsSchema.safeParse(['808 Bass', '808 bass']).success).toBe(false);
+
+    // Same-slot rejection across each of rhythm, keys, and strings
+    for (const cat of INSTRUMENT_CATEGORIES) {
+      expect(instrumentTagsSchema.safeParse([cat.tags[0].id, cat.tags[1].id]).success).toBe(false);
+    }
+
+    // Exceeds MAX_INSTRUMENT_TAGS (3)
+    expect(
+      instrumentTagsSchema.safeParse([
+        INSTRUMENT_CATEGORIES[0].tags[0].id,
+        INSTRUMENT_CATEGORIES[1].tags[0].id,
+        INSTRUMENT_CATEGORIES[2].tags[0].id,
+        INSTRUMENT_CATEGORIES[0].tags[1].id,
+      ]).success,
+    ).toBe(false);
   });
 });
