@@ -18,6 +18,7 @@ import { isProvenanceConfigured, signAudioProvenance } from './provenance.js';
 import { scribeQueue } from '../scribe/queue.js';
 import { partitionSongTags } from '../options/tags.js';
 import { classifyPromptIntake, type Intake } from './intake.js';
+import { sanitizeLyricsForWorker } from './lyrics.js';
 
 export const DEFAULT_VARIATIONS = 2;
 
@@ -602,8 +603,9 @@ export class Service {
           needsCaption ||
           useCotLanguage);
 
+      const workerLyrics = sanitizeLyricsForWorker(lyrics, Boolean(params.instrumental));
       const payload: Release = {
-        model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics,
+        model, task: 'text2music', task_type: 'text2music', prompt: conditioningPrompt, lyrics: workerLyrics,
         instrumental: !!params.instrumental, sample_mode: sampleMode, sample_query: sampleMode ? conditioningPrompt : undefined,
         vocal_language: resolvedVocalLanguage || 'unknown', bpm: params.bpm, key_scale: params.keyScale, seed: params.seed,
         thinking, use_format: false, use_cot_metas: useCotMetas, use_cot_caption: needsCaption, use_cot_language: useCotLanguage,

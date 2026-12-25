@@ -105,6 +105,63 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({ lyrics: '  [Verse]\nHello  ', sample_mode: false, sample_query: undefined, instrumental: false }));
     expect(result.lyrics).toBe(base.lyrics);
   });
+  it('removes only exact duplicate headers and [Instrumental]/[Silence] over vocals while preserving unlimited distinct tags', async () => {
+    contexts.delete('task-1');
+    const stackedLyrics = [
+      '[Intro]',
+      '[Instrumental]',
+      '[Spoken Word]',
+      '[ambient room sound]',
+      'Alright, settle down',
+      '',
+      '[Verse 1]',
+      '[Verse 1]',
+      '[whispered]',
+      '[intimate vocal]',
+      '[raspy vocal]',
+      '[half-time]',
+      'Barefoot on the rail',
+      '[falsetto]',
+      '[layered harmonies]',
+      'Dust lifts off the timber',
+      '',
+      '[Instrumental]',
+      '[Guitar Solo]',
+      '[Breakdown]',
+      '',
+      '[Outro]',
+      '[Outro]',
+      '[Fade Out]',
+    ].join('\n');
+    const result = await api.initiateGeneration({ ...base, lyrics: stackedLyrics });
+    const dispatchedLyrics = mocks.releaseTask.mock.calls[0][0].lyrics;
+    expect(dispatchedLyrics).toBe(
+      [
+        '[Intro]',
+        '[Spoken Word]',
+        '[ambient room sound]',
+        'Alright, settle down',
+        '',
+        '[Verse 1]',
+        '[whispered]',
+        '[intimate vocal]',
+        '[raspy vocal]',
+        '[half-time]',
+        'Barefoot on the rail',
+        '[falsetto]',
+        '[layered harmonies]',
+        'Dust lifts off the timber',
+        '',
+        '[Instrumental]',
+        '[Guitar Solo]',
+        '[Breakdown]',
+        '',
+        '[Outro]',
+        '[Fade Out]',
+      ].join('\n'),
+    );
+    expect(result.lyrics).toBe(stackedLyrics);
+  });
   it.each([undefined, '', ' \n\t '])('uses sample mode when lyrics are %j', async (lyrics) => {
     contexts.delete('task-1');
     const result = await api.initiateGeneration({ ...base, lyrics });
