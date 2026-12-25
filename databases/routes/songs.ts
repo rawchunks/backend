@@ -32,6 +32,7 @@ import { verifyOnChainRemixLicense } from '../chain.js';
 import { recordSongEarning } from '../earnings/ledger.js';
 import type { NewSong } from '../schema/songs.js';
 import { getNetworkMode } from '../../broker/chains.js';
+import { instrumentTagsSchema } from '../../options/tags.js';
 import { computeCreatorShare, type Config } from '../../broker/pricing.js';
 import { extractSessionToken, verifyComposeToken } from '../../broker/compose.js';
 import { requireSessionPayment } from '../../broker/payment.js';
@@ -86,6 +87,7 @@ const songPatch = z
     production: z.array(z.string()).optional(),
     mood: z.array(z.string()).optional(),
     vocal: z.array(z.string()).optional(),
+    instruments: instrumentTagsSchema.optional(),
     metadata_cid: z.string().nullable().optional(),
     image: z.string().nullable().optional(),
     video: z.string().nullable().optional(),

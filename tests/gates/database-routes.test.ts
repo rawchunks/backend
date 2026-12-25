@@ -157,10 +157,30 @@ describe('HTTP validation, query semantics and diagnostic hygiene', () => {
     { url: 'https://evil.invalid/celeb.wav' }, { source: 'stolen-song' }, { is_remix: false }, { origin: 'generated' },
     { album_id: 'alb-1' }, { album_id: null },
     { license_price: -1 }, { stream_price: -1 }, { duration: -1 }, { licenses: -1 }, { version: 0 },
+    { instruments: ['Unknown Instrument'] }, { instruments: ['808 Bass', '808 Drums'] }, { instruments: ['808 Bass', '808 Bass'] },
     { tags: 'invalid-array' }, { title: '' }, { unknownColumn: 'fixture' }, {}, ['invalid-array'],
   ])('rejects unsafe song patch %j before update', async (payload) => {
     const response = await app.inject({ method: 'PATCH', url: '/api/songs/victim-song', headers: authHeaders(evm), payload });
     expect(response.statusCode).toBe(400); expect(mocks.updateSong).not.toHaveBeenCalled();
+  });
+  it('accepts valid canonical instruments on PATCH /api/songs/:id including clearing with []', async () => {
+    const ok = await app.inject({
+      method: 'PATCH',
+      url: '/api/songs/victim-song',
+      headers: authHeaders(evm),
+      payload: { instruments: ['808 bass', 'rhodes piano', 'violin'] },
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(mocks.updateSong).toHaveBeenCalledWith('victim-song', { instruments: ['808 Bass', 'Rhodes Piano', 'Violin'] });
+
+    const cleared = await app.inject({
+      method: 'PATCH',
+      url: '/api/songs/victim-song',
+      headers: authHeaders(evm),
+      payload: { instruments: [] },
+    });
+    expect(cleared.statusCode).toBe(200);
+    expect(mocks.updateSong).toHaveBeenCalledWith('victim-song', { instruments: [] });
   });
   it('applies requested consent version to the returned consent decision', async () => {
     const response = await app.inject(`/api/user/consent/${evm}?version=2.0.0`);

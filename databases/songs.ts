@@ -211,6 +211,7 @@ export function buildRemixDraft(
     production: source.production,
     mood: source.mood,
     vocal: source.vocal,
+    instruments: source.instruments,
     licenses: null,
     license_price: null,
     stream_price: null,
@@ -263,6 +264,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
     production: songData.production,
     mood: songData.mood,
     vocal: songData.vocal,
+    instruments: songData.instruments,
     tags: songData.tags,
   });
   const isRemix = Boolean(songData.is_remix || songData.source);
@@ -331,6 +333,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
     production: partitioned.production,
     mood: partitioned.mood,
     vocal: partitioned.vocal,
+    instruments: partitioned.instruments,
     is_remix: isRemix,
     origin,
     parent_chain_song_id: inheritedParentChainSongId,
@@ -423,10 +426,10 @@ export async function copySong(id: string): Promise<Song> {
   const statements: any[] = [
     songDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${family}, 0))`),
     songDb.execute(sql`
-    insert into songs (id, title, family, basis, creator, source, is_remix, origin, version, url, duration, tags, genres, production, mood, vocal, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
+    insert into songs (id, title, family, basis, creator, source, is_remix, origin, version, url, duration, tags, genres, production, mood, vocal, instruments, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
     select ${next}, title, ${family}, ${id}, creator, source, is_remix, origin,
       (select coalesce(max(version), 0) + 1 from songs where coalesce(family, id) = ${family}),
-      url, duration, tags, genres, production, mood, vocal,
+      url, duration, tags, genres, production, mood, vocal, instruments,
       null,
       null,
       null,
@@ -579,6 +582,7 @@ const IMMUTABLE_PUBLISHED_KEYS = [
   'production',
   'mood',
   'vocal',
+  'instruments',
   'image',
 ] as const;
 
@@ -706,12 +710,13 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   ) {
     normalizedUpdates.published_at = new Date();
   }
-  if (['tags', 'genres', 'production', 'mood', 'vocal'].some((key) => key in updates)) {
+  if (['tags', 'genres', 'production', 'mood', 'vocal', 'instruments'].some((key) => key in updates)) {
     const partitioned = partitionSongTags({
       genres: updates.genres,
       production: updates.production,
       mood: updates.mood,
       vocal: updates.vocal,
+      instruments: updates.instruments,
       tags: updates.tags,
     });
     if ('tags' in updates || 'genres' in updates) {
@@ -726,6 +731,9 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     }
     if ('vocal' in updates || partitioned.vocal.length > 0) {
       normalizedUpdates.vocal = partitioned.vocal;
+    }
+    if ('instruments' in updates || partitioned.instruments.length > 0) {
+      normalizedUpdates.instruments = partitioned.instruments;
     }
   }
   const result = await songDb

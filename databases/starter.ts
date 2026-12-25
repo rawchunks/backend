@@ -31,10 +31,11 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
     const productionJson = JSON.stringify(Array.isArray(template.production) ? template.production : []);
     const moodJson = JSON.stringify(Array.isArray(template.mood) ? template.mood : []);
     const vocalJson = JSON.stringify(Array.isArray(template.vocal) ? template.vocal : []);
+    const instrumentsJson = JSON.stringify(Array.isArray(template.instruments) ? template.instruments : []);
     const insertedSongs = await songSql`
       INSERT INTO songs (
         id, title, family, basis, creator, source, origin, version, url, duration,
-        tags, genres, production, mood, vocal,
+        tags, genres, production, mood, vocal, instruments,
         licenses, stream_price, license_price, image, public, metadata_cid
       )
       SELECT
@@ -53,6 +54,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
         ${productionJson}::jsonb,
         ${moodJson}::jsonb,
         ${vocalJson}::jsonb,
+        ${instrumentsJson}::jsonb,
         NULL,
         NULL,
         NULL,
