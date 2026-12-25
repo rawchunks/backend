@@ -1,6 +1,6 @@
 import type {
   GenreTag,
-  InstrumentCue,
+  InstrumentTag,
   Meter,
   MoodTag,
   Pillar,
@@ -63,7 +63,7 @@ export interface Profile {
   readonly production: readonly ProductionTag[];
   readonly mood: readonly MoodTag[];
   readonly vocal: readonly VocalTag[];
-  readonly caption: readonly InstrumentCue[];
+  readonly caption: readonly InstrumentTag[];
   readonly cues: readonly string[];
 }
 
@@ -925,6 +925,9 @@ export function renderAffinityHint(primary: Genre | Profile, blend?: Genre | Pro
   const vocal = validBlend
     ? Array.from(new Set([...main.vocal, ...validBlend.vocal.slice(0, 2)]))
     : main.vocal;
+  const instruments = validBlend
+    ? Array.from(new Set([...main.caption, ...validBlend.caption.slice(0, 2)]))
+    : main.caption;
 
   return [
     `Genre Affinity (${main.id}${validBlend ? ` + ${validBlend.id}` : ''}):`,
@@ -932,6 +935,7 @@ export function renderAffinityHint(primary: Genre | Profile, blend?: Genre | Pro
     `- Production: ${production.join(', ')}`,
     `- Mood: ${mood.join(', ')}`,
     `- Vocal: ${vocal.join(', ')}`,
+    `- Instruments: ${instruments.join(', ')}`,
   ].join('\n');
 }
 

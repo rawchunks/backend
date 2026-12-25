@@ -50,7 +50,7 @@ describe('musicOptions model ordering and editing parameters', () => {
       { id: 'sft', label: 'MASTER', credits: 10, description: expect.any(String) },
     ]);
     expect(opts.generation.duration).toEqual({ min: 5, max: 300, default: 120 });
-    expect(opts.generation.limits).toEqual({ genres: 3, production: 4, mood: 3, vocal: 4, voiceNameMax: 80 });
+    expect(opts.generation.limits).toEqual({ genres: 3, production: 4, mood: 3, vocal: 4, instruments: 3, voiceNameMax: 80 });
     expect(opts.voices).toMatchObject({
       minActiveSec: 4,
       maxAttempts: 3,
@@ -107,5 +107,40 @@ describe('musicOptions model ordering and editing parameters', () => {
       tileTargetSec: 12,
       thresholds: { caution: 50, match: 80 },
     });
+  });
+
+  it('exposes 36 verbatim instrument tags across 3 single-select categories with zero cross-dimension overlap', () => {
+    const opts = musicOptions(workerOptions);
+    expect(opts.generation.limits.instruments).toBe(3);
+    expect(opts.generation.instruments.map(c => c.id)).toEqual(['rhythm', 'keys', 'strings']);
+    expect(opts.generation.instruments.map(c => c.label)).toEqual([
+      'Drums & Bass',
+      'Keys & Synths',
+      'Guitar & Orchestra',
+    ]);
+
+    for (const cat of opts.generation.instruments) {
+      expect(cat.max).toBe(1);
+      expect(cat.desc.endsWith('(select 1)')).toBe(true);
+      expect(cat.tags).toHaveLength(12);
+      for (const tag of cat.tags) {
+        expect(tag.id).toBe(tag.label);
+        expect(tag.desc.length).toBeGreaterThan(0);
+      }
+    }
+
+    const flattened = opts.generation.instruments.flatMap(c => c.tags.map(t => t.id));
+    expect(opts.generation.instrumentTags).toEqual(flattened);
+    expect(opts.generation.instrumentTags).toHaveLength(36);
+    expect(new Set(opts.generation.instrumentTags).size).toBe(36);
+
+    const otherTags = new Set([
+      ...opts.generation.tags,
+      ...opts.generation.moodTags,
+      ...opts.generation.vocalTags,
+    ]);
+    for (const tag of opts.generation.instrumentTags) {
+      expect(otherTags.has(tag)).toBe(false);
+    }
   });
 });

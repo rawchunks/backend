@@ -158,6 +158,7 @@ export const MAX_GENRE_TAGS = 3;
 export const MAX_PRODUCTION_TAGS = 4;
 export const MAX_MOOD_TAGS = 3;
 export const MAX_VOCAL_TAGS = 4;
+export const MAX_INSTRUMENT_TAGS = 3;
 
 export const GENRE_CATEGORIES = [
   {
@@ -566,58 +567,75 @@ export const VOCAL_CATEGORIES = [
   },
 ] as const satisfies readonly Category[];
 
-export const ADVANCED_INSTRUMENTAL_TAGS = {
-  rhythm: [
-    '808 Bass',
-    '808 Drums',
-    '808 Sub-Bass',
-    'Punchy 808 Kick',
-    'Crisp Hi-Hats',
-    'Hi-Hat Rolls',
-    'Acoustic Drum Kit',
-    'Brushed Drums',
-    'Drum Machine',
-    'Four-on-the-Floor',
-    'Amen Breaks',
-    'Slap Bass',
-  ],
-  keys: [
-    'Piano',
-    'Concert Grand Piano',
-    'Honky-Tonk Piano',
-    'Rhodes Piano',
-    'Wurlitzer Electric Piano',
-    'Hammond B3 Organ',
-    'Synth Pad',
-    'Synth Lead',
-    'Supersaw Synth Lead',
-    'Arpeggiated Synth',
-    'Pluck Synth',
-    'Analog Polysynth Pad',
-  ],
-  strings: [
-    'Acoustic Guitar',
-    'Nylon Guitar',
-    'Clean Jazz Guitar',
-    'Electric Guitar',
-    'Jangly Guitars',
-    'Distorted Electric Guitars',
-    'Fingerpicking',
-    'Palm Muting',
-    'Cinematic String Section',
-    'Violin',
-    'Cello',
-    'French Horn Fanfare',
-  ],
-} as const;
+export const INSTRUMENT_CATEGORIES = [
+  {
+    id: 'rhythm',
+    label: 'Drums & Bass',
+    desc: 'Drum kit character, percussion programming, and low-end bass foundation (select 1)',
+    max: 1,
+    tags: [
+      { id: '808 Bass', label: '808 Bass', desc: 'Deep, sustained Roland TR-808 sub-bass foundation' },
+      { id: '808 Drums', label: '808 Drums', desc: 'Classic electronic 808 drum kit transients and percussion' },
+      { id: '808 Sub-Bass', label: '808 Sub-Bass', desc: 'Ultra-low sub-frequency bass glide and weight' },
+      { id: 'Punchy 808 Kick', label: 'Punchy 808 Kick', desc: 'Hard-hitting, transient-forward 808 kick drum attack' },
+      { id: 'Crisp Hi-Hats', label: 'Crisp Hi-Hats', desc: 'Sharp, articulate high-frequency cymbal patterns' },
+      { id: 'Hi-Hat Rolls', label: 'Hi-Hat Rolls', desc: 'Rapid subdivided triplet and 32nd-note trap hi-hat flurries' },
+      { id: 'Acoustic Drum Kit', label: 'Acoustic Drum Kit', desc: 'Natural live-room multi-mic acoustic drum kit' },
+      { id: 'Brushed Drums', label: 'Brushed Drums', desc: 'Soft wire-brush snare and cymbal sweep for jazz and ballads' },
+      { id: 'Drum Machine', label: 'Drum Machine', desc: 'Quantized vintage or modern electronic drum machine groove' },
+      { id: 'Four-on-the-Floor', label: 'Four-on-the-Floor', desc: 'Steady quarter-note kick pulse on every beat for club momentum' },
+      { id: 'Amen Breaks', label: 'Amen Breaks', desc: 'Rapid-fire sliced breakbeat percussion for jungle and drum & bass' },
+      { id: 'Slap Bass', label: 'Slap Bass', desc: 'Percussive thumb-slap and finger-popped electric bass groove' },
+    ],
+  },
+  {
+    id: 'keys',
+    label: 'Keys & Synths',
+    desc: 'Acoustic pianos, electromechanical keys, organs, and synthesizer voices (select 1)',
+    max: 1,
+    tags: [
+      { id: 'Piano', label: 'Piano', desc: 'Balanced acoustic piano for harmonic and melodic accompaniment' },
+      { id: 'Concert Grand Piano', label: 'Concert Grand Piano', desc: 'Full-bodied concert grand with wide dynamic range and resonance' },
+      { id: 'Honky-Tonk Piano', label: 'Honky-Tonk Piano', desc: 'Slightly detuned, bright upright tack-piano with vintage character' },
+      { id: 'Rhodes Piano', label: 'Rhodes Piano', desc: 'Warm tine-based Fender Rhodes electric piano with bell-like overtones' },
+      { id: 'Wurlitzer Electric Piano', label: 'Wurlitzer Electric Piano', desc: 'Reedy, barky vintage electric piano with warm tremolo' },
+      { id: 'Hammond B3 Organ', label: 'Hammond B3 Organ', desc: 'Classic tonewheel drawbar organ with rotary Leslie speaker swirl' },
+      { id: 'Synth Pad', label: 'Synth Pad', desc: 'Sustained, evolving synthesizer chord bed filling the stereo field' },
+      { id: 'Synth Lead', label: 'Synth Lead', desc: 'Focused monophonic or polyphonic synthesizer melody line' },
+      { id: 'Supersaw Synth Lead', label: 'Supersaw Synth Lead', desc: 'Detuned multi-oscillator sawtooth lead for wide festival hooks' },
+      { id: 'Arpeggiated Synth', label: 'Arpeggiated Synth', desc: 'Sequenced, rhythmic note-by-note synthesizer arpeggio pattern' },
+      { id: 'Pluck Synth', label: 'Pluck Synth', desc: 'Short-decay, percussive synthesizer pluck for chords and melodies' },
+      { id: 'Analog Polysynth Pad', label: 'Analog Polysynth Pad', desc: 'Warm, slightly detuned vintage polyphonic synthesizer pad' },
+    ],
+  },
+  {
+    id: 'strings',
+    label: 'Guitar & Orchestra',
+    desc: 'Acoustic and electric guitars, solo bowed strings, and orchestral sections (select 1)',
+    max: 1,
+    tags: [
+      { id: 'Acoustic Guitar', label: 'Acoustic Guitar', desc: 'Steel-string acoustic guitar strumming or accompaniment' },
+      { id: 'Nylon Guitar', label: 'Nylon Guitar', desc: 'Warm, intimate classical or bossa nova nylon-string guitar' },
+      { id: 'Clean Jazz Guitar', label: 'Clean Jazz Guitar', desc: 'Round, mellow hollow-body electric guitar tone without breakup' },
+      { id: 'Electric Guitar', label: 'Electric Guitar', desc: 'Versatile amplified electric guitar for rhythm or lead parts' },
+      { id: 'Jangly Guitars', label: 'Jangly Guitars', desc: 'Bright, chiming twelve-string or indie-rock electric guitars' },
+      { id: 'Distorted Electric Guitars', label: 'Distorted Electric Guitars', desc: 'Saturated, high-gain overdriven electric guitar power chords and riffs' },
+      { id: 'Fingerpicking', label: 'Fingerpicking', desc: 'Articulate plucked fingerstyle guitar patterns' },
+      { id: 'Palm Muting', label: 'Palm Muting', desc: 'Tight, dampened chugging guitar articulation on the bridge' },
+      { id: 'Cinematic String Section', label: 'Cinematic String Section', desc: 'Sweeping orchestral violins, violas, cellos, and basses' },
+      { id: 'Violin', label: 'Violin', desc: 'Expressive solo or lead bowed violin melody' },
+      { id: 'Cello', label: 'Cello', desc: 'Rich, resonant low-register bowed solo or ensemble cello' },
+      { id: 'French Horn Fanfare', label: 'French Horn Fanfare', desc: 'Noble, heroic symphonic brass horn calls and swells' },
+    ],
+  },
+] as const satisfies readonly Category[];
 
 export type Pillar = (typeof GENRE_CATEGORIES)[number]['id'];
 export type GenreTag = (typeof GENRE_CATEGORIES)[number]['tags'][number]['id'];
 export type ProductionTag = (typeof PRODUCTION_CATEGORIES)[number]['tags'][number]['id'];
 export type MoodTag = (typeof MOOD_CATEGORIES)[number]['tags'][number]['id'];
 export type VocalTag = (typeof VOCAL_CATEGORIES)[number]['tags'][number]['id'];
-export type InstrumentCue =
-  (typeof ADVANCED_INSTRUMENTAL_TAGS)[keyof typeof ADVANCED_INSTRUMENTAL_TAGS][number];
+export type InstrumentTag = (typeof INSTRUMENT_CATEGORIES)[number]['tags'][number]['id'];
 
 export const STYLE_CATEGORIES: readonly Category[] = [...GENRE_CATEGORIES, ...PRODUCTION_CATEGORIES];
 
@@ -632,6 +650,9 @@ export const MOOD_TAGS: readonly MoodTag[] = MOOD_CATEGORIES.flatMap(category =>
   category.tags.map(tag => tag.id),
 );
 export const VOCAL_TAGS: readonly VocalTag[] = VOCAL_CATEGORIES.flatMap(category =>
+  category.tags.map(tag => tag.id),
+);
+export const INSTRUMENT_TAGS: readonly InstrumentTag[] = INSTRUMENT_CATEGORIES.flatMap(category =>
   category.tags.map(tag => tag.id),
 );
 export const PROMPT_TAGS = STYLE_TAGS;

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ADVANCED_INSTRUMENTAL_TAGS,
   GENRE_CATEGORIES,
   GENRE_TAGS,
+  INSTRUMENT_CATEGORIES,
+  INSTRUMENT_TAGS,
+  MAX_INSTRUMENT_TAGS,
   MOOD_TAGS,
   PRODUCTION_CATEGORIES,
   PRODUCTION_TAGS,
@@ -79,16 +81,15 @@ describe('Genre Library (backend/agents/vibe/genres.ts)', () => {
     const validVocal = new Set<string>(VOCAL_TAGS);
     const validMeters = new Set<string>(TIME_SIGNATURES.map((t) => t.id));
 
-    const allAdvancedCues = [
-      ...ADVANCED_INSTRUMENTAL_TAGS.rhythm,
-      ...ADVANCED_INSTRUMENTAL_TAGS.keys,
-      ...ADVANCED_INSTRUMENTAL_TAGS.strings,
-    ];
-    expect(ADVANCED_INSTRUMENTAL_TAGS.rhythm).toHaveLength(12);
-    expect(ADVANCED_INSTRUMENTAL_TAGS.keys).toHaveLength(12);
-    expect(ADVANCED_INSTRUMENTAL_TAGS.strings).toHaveLength(12);
-    expect(new Set(allAdvancedCues).size).toBe(36);
-    const validCues = new Set<string>(allAdvancedCues);
+    expect(MAX_INSTRUMENT_TAGS).toBe(3);
+    expect(INSTRUMENT_CATEGORIES.map((c) => c.id)).toEqual(['rhythm', 'keys', 'strings']);
+    for (const cat of INSTRUMENT_CATEGORIES) {
+      expect(cat.max).toBe(1);
+      expect(cat.tags).toHaveLength(12);
+    }
+    expect(INSTRUMENT_TAGS).toHaveLength(36);
+    expect(new Set(INSTRUMENT_TAGS).size).toBe(36);
+    const validCues = new Set<string>(INSTRUMENT_TAGS);
 
     for (const profile of GENRES.values()) {
       expect(validPillars.has(profile.pillar)).toBe(true);
@@ -144,11 +145,16 @@ describe('Genre Library (backend/agents/vibe/genres.ts)', () => {
     const singleHint = renderAffinityHint('boombap');
     expect(singleHint).toContain('Genre Affinity (boombap):');
     expect(singleHint).toContain('Boom Bap');
+    expect(singleHint).toContain('- Instruments:');
+    expect(singleHint).toContain(getGenre('boombap')!.caption[0]);
 
     const fusionHint = renderAffinityHint('bossa', 'lofi');
     expect(fusionHint).toContain('Genre Affinity (bossa + lofi):');
     expect(fusionHint).toContain('Bossa Nova');
     expect(fusionHint).toContain('Lo-Fi Hip-Hop');
+    expect(fusionHint).toContain('- Instruments:');
+    expect(fusionHint).toContain(getGenre('bossa')!.caption[0]);
+    expect(fusionHint).toContain(getGenre('lofi')!.caption[0]);
   });
 
   it('computes deterministic bar and even-line section budgets across all 4 meters, durations, and representative genres', () => {
