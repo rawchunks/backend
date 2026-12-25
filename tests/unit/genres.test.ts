@@ -216,6 +216,12 @@ describe('Genre Library (backend/agents/vibe/genres.ts)', () => {
     const houseLines = house150.sections.reduce((acc, s) => acc + s.lines, 0);
     const boomLines = boom150.sections.reduce((acc, s) => acc + s.lines, 0);
     expect(houseLines).toBeLessThan(boomLines);
+
+    // Vocal genres scale lyric volume proportionally to 120s/180s durations without artificial 6-line chorus caps
+    const indie120 = computeBudget(112, '4', 120, getGenre('indie')!);
+    const indie180 = computeBudget(112, '4', 180, getGenre('indie')!);
+    expect(indie120.sections.reduce((acc, s) => acc + s.lines, 0)).toBeGreaterThanOrEqual(24);
+    expect(indie180.sections.reduce((acc, s) => acc + s.lines, 0)).toBeGreaterThanOrEqual(34);
   });
 });
 

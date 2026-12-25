@@ -969,25 +969,23 @@ export function computeBudget(
 
   const weightSum = weights.reduce<number>((acc, w) => acc + w, 0);
   const sungCount = weights.filter((w) => w > 0).length;
-  const totalLines = Math.max(
-    sungCount * 2,
-    Math.round(sungBars * profile.cadence.linesPerBar),
-  );
+  const sungSeconds = safeDuration * (1 - profile.timeline.instRatio);
+  const barDrivenLines = Math.round(sungBars * profile.cadence.linesPerBar);
+  const vocalFloorLines =
+    profile.timeline.instRatio < 0.35 ? Math.round(sungSeconds / 3.8) : 0;
+  const totalLines = Math.max(sungCount * 2, barDrivenLines, vocalFloorLines);
 
   const sections = template.map((tag, idx) => {
     const w = weights[idx];
     if (w === 0 || weightSum === 0) {
       return { tag, lines: 0, syllables: [0, 0] as const };
     }
-    const rawLines = Math.round((totalLines * w) / weightSum);
+    const rawLines = Math.max(2, Math.round((totalLines * w) / weightSum));
     const isPre = PRE_CHORUS_TAGS.has(tag);
     const isBridge = BRIDGE_TAGS.has(tag);
     const isChorus = CHORUS_TAGS.has(tag);
 
-    const minLines = 2;
-    const maxLines = isPre ? 4 : isBridge ? 6 : isChorus ? 6 : 12;
-    const clamped = Math.max(minLines, Math.min(maxLines, rawLines));
-    const lines = clamped % 2 === 1 ? Math.max(minLines, clamped - 1) : clamped;
+    const lines = rawLines % 2 === 1 ? rawLines + 1 : rawLines;
 
     const syllables = isChorus
       ? profile.cadence.chorus
