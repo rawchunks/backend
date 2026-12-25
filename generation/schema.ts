@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { instrumentTagsSchema } from '../options/tags.js';
 
 export const generateSchema = z.object({
   creatorAddress: z.string().min(10), prompt: z.string().optional().default(''),
@@ -11,7 +12,7 @@ export const generateSchema = z.object({
   voicePitch: z.union([z.literal('auto'), z.number().int().min(-12).max(12)]).optional(),
   voiceHarmony: z.boolean().optional(),
   tags: z.array(z.string()).optional(),
-  genres: z.array(z.string()).optional(), production: z.array(z.string()).optional(), mood: z.array(z.string()).optional(), vocal: z.array(z.string()).optional(),
+  genres: z.array(z.string()).optional(), production: z.array(z.string()).optional(), mood: z.array(z.string()).optional(), vocal: z.array(z.string()).optional(), instruments: instrumentTagsSchema.optional(),
   timeSignature: z.enum(['2', '3', '4', '6']).optional(),
   voiceMode: z.enum(['instant', 'trained']).optional(),
   thinking: z.boolean().optional(),
@@ -25,7 +26,7 @@ export const generateSchema = z.object({
   }
   const hasPrompt = promptTrimmed.length >= 3;
   const hasLyrics = (value.lyrics ?? '').trim().length >= 3;
-  const hasTags = [value.tags, value.genres, value.production, value.mood, value.instrumental ? [] : value.vocal]
+  const hasTags = [value.tags, value.genres, value.production, value.mood, value.instrumental ? [] : value.vocal, value.instruments]
     .some(list => Array.isArray(list) && list.some(tag => tag.trim().length > 0));
   if (value.instrumental && !hasPrompt && !hasTags) {
     context.addIssue({ code: 'custom', path: ['prompt'], message: 'Prompt is required for instrumental songs (min 3 chars)' });

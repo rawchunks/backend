@@ -271,6 +271,7 @@ describe('generation Service finalize fast-shot & 88%->92%->96%->100% progress',
       production: [],
       mood: [],
       vocal: [],
+      instruments: [],
       image: '',
     }));
   });

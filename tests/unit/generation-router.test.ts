@@ -353,6 +353,33 @@ describe('generation Fastify routing and schemas', () => {
     expect(result.statusCode).toBe(400);
     expect(m.initiateGeneration).not.toHaveBeenCalled();
   });
+  it('accepts valid canonical instruments including instruments-only requests and rejects invalid instruments with 400', async () => {
+    const valid = await app.inject({
+      method: 'POST',
+      url: '/api/generate',
+      payload: { creatorAddress: base.creatorAddress, instruments: ['808 bass', 'rhodes piano', 'violin'] },
+    });
+    expect(valid.statusCode).toBe(202);
+    expect(m.initiateGeneration).toHaveBeenCalledWith(
+      expect.objectContaining({ instruments: ['808 Bass', 'Rhodes Piano', 'Violin'] }),
+    );
+
+    m.initiateGeneration.mockClear();
+    for (const bad of [
+      ['Not An Instrument'],
+      ['808 Bass', '808 bass'],
+      ['808 Bass', '808 Drums'],
+      ['808 Bass', 'Rhodes Piano', 'Violin', 'Cello'],
+    ]) {
+      const rejected = await app.inject({
+        method: 'POST',
+        url: '/api/generate',
+        payload: { ...base, instruments: bad },
+      });
+      expect(rejected.statusCode).toBe(400);
+    }
+    expect(m.initiateGeneration).not.toHaveBeenCalled();
+  });
   it('accepts a minimal generate request and supplies the default turbo option', async () => {
     const result = await app.inject({ method: 'POST', url: '/api/generate', payload: base });
     expect(result.statusCode).toBe(202); expect(result.json()).toEqual({ taskId: 't', songId: 's', status: 'pending' });

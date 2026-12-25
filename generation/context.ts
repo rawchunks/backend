@@ -38,6 +38,7 @@ export async function resolveCoverContext(input: Cover, request?: any): Promise<
     production: input.production !== undefined ? input.production : project.song.production ?? undefined,
     mood: input.mood !== undefined ? input.mood : project.song.mood ?? undefined,
     vocal: input.vocal !== undefined ? input.vocal : project.song.vocal ?? undefined,
+    instruments: input.instruments !== undefined ? input.instruments : project.song.instruments ?? undefined,
     tags: input.tags !== undefined ? input.tags : project.song.tags ?? undefined,
   };
 }

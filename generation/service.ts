@@ -45,6 +45,7 @@ export interface Generate {
   production?: string[];
   mood?: string[];
   vocal?: string[];
+  instruments?: string[];
   timeSignature?: '2' | '3' | '4' | '6';
   thinking?: boolean;
   useAdg?: boolean;
@@ -534,6 +535,7 @@ export class Service {
               production: partitioned.production,
               mood: partitioned.mood,
               vocal: partitioned.vocal,
+              instruments: partitioned.instruments,
               image: params.image || '',
             }),
           ),
@@ -940,6 +942,7 @@ export class Service {
             production: target.production ?? [],
             mood: target.mood ?? [],
             vocal: target.vocal ?? [],
+            instruments: target.instruments ?? [],
             image: target.image,
           };
           const resolvedSeed =

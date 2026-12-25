@@ -124,14 +124,14 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.createSong).toHaveBeenNthCalledWith(1, expect.objectContaining({ title: 'Untitled #4 (#1)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
     expect(mocks.createSong).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: 'Untitled #4 (#2)', creator: 'SolanaCaseSensitiveAddress', tags: [], source: null }));
   });
-  it('rejects pricing keys on generation and creates draft songs with null pricing', async () => {
+  it('rejects pricing keys on generation and creates draft songs with null pricing and partitioned instruments', async () => {
     for (const bad of [{ licenses: 20 }, { stream_price: 0.01 }, { license_price: 5 }, { licenses: 0, stream_price: 0, license_price: 0 }]) {
       await expect(api.initiateGeneration({ ...base, ...(bad as any) })).rejects.toThrow(/Unrecognized key/i);
     }
     expect(mocks.createSong).not.toHaveBeenCalled();
 
     contexts.delete('task-1');
-    await api.initiateGeneration({ ...base, genres: ['Acid Techno'] });
+    await api.initiateGeneration({ ...base, genres: ['Acid Techno'], instruments: ['808 Bass', 'Rhodes Piano'] });
     expect(mocks.createSong).toHaveBeenNthCalledWith(
       1,
       expect.objectContaining({
@@ -140,6 +140,7 @@ describe('generation Service: model, lyrics and initial song', () => {
         license_price: null,
         genres: ['Acid Techno'],
         tags: ['Acid Techno'],
+        instruments: ['808 Bass', 'Rhodes Piano'],
         source: null,
       }),
     );
@@ -151,6 +152,7 @@ describe('generation Service: model, lyrics and initial song', () => {
         license_price: null,
         genres: ['Acid Techno'],
         tags: ['Acid Techno'],
+        instruments: ['808 Bass', 'Rhodes Piano'],
         source: null,
       }),
     );
@@ -310,11 +312,11 @@ describe('generation Service: status, persistence and non-destructive takes', ()
   });
   it('finalizes both upfront songs independently as first-class tracks with separate master stems and active takes', async () => {
     contexts.delete('task-1');
-    const initial = await api.initiateGeneration({ ...base, title: 'Midnight' });
+    const initial = await api.initiateGeneration({ ...base, title: 'Midnight', instruments: ['808 Bass', 'Violin'] });
     const [slotA, slotB] = initial.songs;
     mocks.getSongById.mockImplementation(async id => {
-      if (id === slotA.id) return { ...parent, id, title: slotA.title, licenses: null, stream_price: null, license_price: null };
-      if (id === slotB.id) return { ...parent, id, title: slotB.title, licenses: null, stream_price: null, license_price: null };
+      if (id === slotA.id) return { ...parent, id, title: slotA.title, licenses: null, stream_price: null, license_price: null, instruments: ['808 Bass', 'Violin'] };
+      if (id === slotB.id) return { ...parent, id, title: slotB.title, licenses: null, stream_price: null, license_price: null, instruments: ['808 Bass', 'Violin'] };
       return null;
     });
     mocks.queryResult.mockResolvedValue(ready(['raw-a.wav', 'raw-b.wav'], [{ duration: '41.6', seed: 101 }, { duration: 50.2, seed: 202 }]));
@@ -324,8 +326,8 @@ describe('generation Service: status, persistence and non-destructive takes', ()
     const [idB, outB, stemB, takesB] = mocks.finalizeSong.mock.calls[1];
     expect(idA).toBe(slotA.id);
     expect(idB).toBe(slotB.id);
-    expect(outA[0]).toMatchObject({ id: slotA.id, title: 'Midnight (#1)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, duration: 42 });
-    expect(outB[0]).toMatchObject({ id: slotB.id, title: 'Midnight (#2)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, duration: 50 });
+    expect(outA[0]).toMatchObject({ id: slotA.id, title: 'Midnight (#1)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, instruments: ['808 Bass', 'Violin'], duration: 42 });
+    expect(outB[0]).toMatchObject({ id: slotB.id, title: 'Midnight (#2)', source: null, is_remix: false, licenses: null, stream_price: null, license_price: null, instruments: ['808 Bass', 'Violin'], duration: 50 });
     expect(stemA.song_id).toBe(slotA.id);
     expect(stemB.song_id).toBe(slotB.id);
     expect(stemA.id).not.toBe(stemB.id);
@@ -903,6 +905,89 @@ describe('generation Service: CONTROL intake routing, conditioning tags and CoT 
       sample_query: 'Grunge',
       vocal_language: 'unknown',
       use_cot_metas: false,
+    });
+  });
+
+  it('passes selected instruments once across all ACE-Step modes without adding unselected instruments or polluting genres', async () => {
+    // 1. Style-only (instruments-only sample mode)
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      instruments: ['808 Bass', 'Rhodes Piano'],
+    });
+    expect(mocks.releaseTask.mock.calls.at(-1)?.[0]).toMatchObject({
+      prompt: '808 Bass, Rhodes Piano',
+      sample_mode: true,
+      sample_query: '808 Bass, Rhodes Piano',
+    });
+    expect(mocks.createSong.mock.calls.at(-1)?.[0]).toMatchObject({
+      tags: [],
+      genres: [],
+      instruments: ['808 Bass', 'Rhodes Piano'],
+    });
+
+    // 2. Lyrics-only + instruments (keeps use_cot_caption=false)
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      lyrics: '[Verse 1]\nMoonlight over concrete',
+      instruments: ['Violin'],
+    });
+    expect(mocks.releaseTask.mock.calls.at(-1)?.[0]).toMatchObject({
+      prompt: 'Violin',
+      sample_mode: false,
+      use_cot_caption: false,
+    });
+
+    // 3. Explicit prompt + lyrics with whole-term dedup (808 Bass already in prompt -> not duplicated)
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Dark electro groove with 808 bass and neon stabs',
+      lyrics: '[Verse 1]\nNeon signals',
+      instruments: ['808 Bass', 'Synth Lead'],
+    });
+    expect(mocks.releaseTask.mock.calls.at(-1)?.[0]).toMatchObject({
+      prompt: 'Synth Lead. Dark electro groove with 808 bass and neon stabs',
+      sample_mode: false,
+      use_cot_caption: false,
+    });
+
+    // 4. Instrumental mode preserves instruments while stripping vocal tags
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: '',
+      instrumental: true,
+      vocal: ['Whispered'],
+      instruments: ['Acoustic Drum Kit', 'Concert Grand Piano', 'Cello'],
+    });
+    expect(mocks.releaseTask.mock.calls.at(-1)?.[0]).toMatchObject({
+      prompt: 'Acoustic Drum Kit, Concert Grand Piano, Cello',
+      lyrics: '[Instrumental]',
+      instrumental: true,
+      sample_mode: false,
+      use_cot_caption: false,
+    });
+    expect(mocks.createSong.mock.calls.at(-1)?.[0]).toMatchObject({
+      vocal: [],
+      instruments: ['Acoustic Drum Kit', 'Concert Grand Piano', 'Cello'],
+    });
+
+    // 5. Unselected instruments -> zero instrument tags added
+    contexts.delete('task-1');
+    await api.initiateGeneration({
+      creatorAddress: base.creatorAddress,
+      prompt: 'Minimal pulse',
+      lyrics: '[Verse 1]\nQuiet room',
+    });
+    expect(mocks.releaseTask.mock.calls.at(-1)?.[0]).toMatchObject({
+      prompt: 'Minimal pulse',
+    });
+    expect(mocks.createSong.mock.calls.at(-1)?.[0]).toMatchObject({
+      instruments: [],
     });
   });
 });

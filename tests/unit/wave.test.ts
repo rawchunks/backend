@@ -211,6 +211,7 @@ function makeSong(overrides: Partial<Song> & { id: string; creator: string }): S
     production: [],
     mood: [],
     vocal: [],
+    instruments: [],
     image: '',
     video: null,
     metadata_cid: null,

@@ -1268,6 +1268,7 @@ export async function dispatchEditTask(
     production: Array.isArray((song as any).production) ? (song as any).production : undefined,
     mood: Array.isArray((song as any).mood) ? (song as any).mood : undefined,
     vocal: Array.isArray((song as any).vocal) ? (song as any).vocal : undefined,
+    instruments: Array.isArray((song as any).instruments) ? (song as any).instruments : undefined,
     tags: Array.isArray(song.tags) ? song.tags : undefined,
   });
   const songStyleDNA = buildStyle([
