@@ -410,7 +410,7 @@ function formatBudgetSchedule(
     return [
       `[USER-SPECIFIED STRUCTURE OVERRIDES DEFAULT TIMELINE: ${durationSec}s @ ${bpm} BPM in ${meterLabel} = ${budget.totalBars} total bars]`,
       '- Emit ONLY the exact sections and counts requested by the user (omit unrequested [Verse 2], [Pre-Chorus], [Bridge], or mid-song [Instrumental]/[Breakdown] blocks).',
-      `- Pacing Reference: Verse ~${verseSyl[0]}-${verseSyl[1]} syllables/line, Chorus ~${chorusSyl[0]}-${chorusSyl[1]} syllables/line; stack 2-3 [Bracket] header tags directly above the first sung line of every section.`,
+      `- Pacing Reference: Verse ~${verseSyl[0]}-${verseSyl[1]} syllables/line, Chorus ~${chorusSyl[0]}-${chorusSyl[1]} syllables/line; place any fitting distinct [Bracket] delivery/intensity cues directly above sections or mid-stanza without repeating a section tag twice or attaching [Instrumental]/[Silence] to sung or spoken lines.`,
     ].join('\n');
   }
   return [
@@ -418,11 +418,11 @@ function formatBudgetSchedule(
     ...budget.sections.map((section) => {
       if (section.lines === 0) {
         if (section.tag === '[Instrumental]') {
-          return '- [Instrumental]: MUST INCLUDE this instrumental block (stack [Instrumental] + one complementary solo/intensity tag like [Breakdown] or [Piano Interlude], never repeat [Instrumental] twice, then a blank line)';
+          return '- [Instrumental]: MUST INCLUDE this instrumental break with zero sung lines (never repeat [Instrumental] twice, optionally add complementary solo/intensity cues, then a blank line)';
         }
-        return `- ${section.tag}: MUST INCLUDE this instrumental/solo block (stack ${section.tag} + [Instrumental] or matching solo/intensity tag on consecutive lines, then a blank line — do NOT omit!)`;
+        return `- ${section.tag}: MUST INCLUDE this opening/closing/solo block cleanly with any fitting distinct cues and a blank line (only tag [Instrumental] if it has zero sung or spoken lines — never combine [Instrumental] with vocal lines!)`;
       }
-      return `- ${section.tag}: ${section.lines} lines, ${section.syllables[0]}-${section.syllables[1]} syllables/line (stack ${section.tag} + 1-2 intensity/vocal delivery tags on header lines)`;
+      return `- ${section.tag}: ${section.lines} lines, ${section.syllables[0]}-${section.syllables[1]} syllables/line (emit ${section.tag} once, plus any fitting distinct vocal/intensity/mid-stanza cues — never repeat ${section.tag} and never tag with [Instrumental] or [Silence])`;
     }),
   ].join('\n');
 }
@@ -458,7 +458,7 @@ export async function streamSongLyrics(params: {
   if (mode === 'verbatim') {
     const verbatimMaxTokens = Math.max(1200, Math.min(2400, Math.ceil(rawPrompt.length * 0.6) + 400));
     const verbatimUser = [
-      'User-Provided Verbatim Lyrics (preserve every sung line 100% word-for-word, in exact order; strip non-lyric instructions; stack 2-3 total [Bracket] tags directly above each section):',
+      'User-Provided Verbatim Lyrics (preserve every sung line 100% word-for-word, in exact order; strip non-lyric instructions; include fitting distinct [Bracket] delivery/intensity cues without repeating tags or placing [Instrumental]/[Silence] on sung sections):',
       rawPrompt,
       '',
       params.title ? `Song Title: ${params.title}` : '',

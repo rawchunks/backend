@@ -279,8 +279,9 @@ describe('Vibe 3-Call Harness DAG', () => {
       expect(userText).toContain('[GENRE: synthpop × dreampop');
       expect(userText).toContain('[CRAFT: Imagist]');
       expect(userText).toContain('[STRUCTURAL BUDGET: 150s @ 108 BPM in 4/4');
-      expect(userText).toContain('MUST INCLUDE this instrumental/solo block');
-      expect(userText).toContain('1-2 intensity/vocal delivery tags on header lines');
+      expect(userText).toContain('MUST INCLUDE this opening/closing/solo block');
+      expect(userText).toContain('never combine [Instrumental] with vocal lines');
+      expect(userText).toContain('never repeat [Verse 1] and never tag with [Instrumental] or [Silence]');
       expect(userText).toContain('Silent Production Context (DO NOT sing, quote, or mention these instruments/mix terms in lyrics):');
       expect(userText).toContain('Sensory Motifs (weave naturally into rhymed imagery, never paste verbatim):');
       expect(userText).toContain('folded ferry ticket');

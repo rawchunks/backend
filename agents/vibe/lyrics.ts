@@ -43,11 +43,11 @@ export const LYRICS_CANVAS_TAGS: Record<Kind, Cue[]> = {
 
 export function getLyricsLibraryContext(): string {
   return [
-    'Stacked Section & Delivery Tags — put 2-3 separate [Bracket] tags on consecutive header lines above every sung section, and emit stacked [Bracket] header lines + a blank line for every instrumental/solo section (NEVER use hyphenated combined tags like [Chorus - anthemic]):',
+    'Section, Delivery & In-Stanza Tags — place any fitting distinct [Bracket] tags on header lines above sections or mid-stanza to direct phrasing, dynamics, and arrangement (never repeat the exact same [Tag] twice on a header, and never put [Instrumental] or [Silence] on a section that has sung or spoken lines):',
     `- Structure: ${LYRICS_CANVAS_TAGS.structure.map((t) => t.token).join(', ')}`,
     `- Intensity: ${LYRICS_CANVAS_TAGS.intensity.map((t) => t.token).join(', ')}`,
     `- Solo / Instrumental: ${LYRICS_CANVAS_TAGS.solo.map((t) => t.token).join(', ')}`,
-    `- Vocal Style: ${LYRICS_CANVAS_TAGS.vocal.map((t) => t.token).join(', ')} (plus concise 1-3 word delivery cues aligned to Vocal Direction & genre, e.g. [layered harmonies], [powerful belting], [falsetto], [intimate vocal], [laid-back flow], [call and response], [stripped back], [anthemic], [spoken word], [half-time])`,
+    `- Vocal & Performance Cues: ${LYRICS_CANVAS_TAGS.vocal.map((t) => t.token).join(', ')} (plus any concise delivery, vocal, or arrangement cues matching Vocal Direction & genre, e.g. [layered harmonies], [powerful belting], [falsetto], [intimate vocal], [laid-back flow], [call and response], [stripped back], [anthemic], [spoken word], [half-time])`,
   ].join('\n');
 }
 
