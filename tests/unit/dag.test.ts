@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { getTableName } from 'drizzle-orm';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 interface MemState {
   branches: Map<string, any>;
@@ -417,6 +417,7 @@ import {
   revertAll,
   revertLast,
   saveLanes,
+  setDagLockProvider,
   switchBranch,
   upsertMember,
 } from '../../databases/dag.js';
@@ -425,6 +426,7 @@ import { dagEditingRoutes } from '../../editing/dag.js';
 const owner = `0x${'a'.repeat(40)}`;
 
 beforeEach(() => {
+  setDagLockProvider((_resource, fn) => fn());
   mem.branches.clear();
   mem.snapshots.clear();
   mem.lanes.clear();
@@ -438,6 +440,10 @@ beforeEach(() => {
   mocks.getWipState.mockResolvedValue(null);
   mocks.getSongById.mockResolvedValue({ id: 'song-1', creator: owner, metadata_cid: null });
   mocks.readSong.mockResolvedValue({ userAddress: owner, song: { id: 'song-1', creator: owner, metadata_cid: null } });
+});
+
+afterEach(() => {
+  setDagLockProvider();
 });
 
 describe('DAG schemas, pure idempotent DDL, versioning, branching & revert', () => {

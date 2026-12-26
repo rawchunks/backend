@@ -19,33 +19,29 @@ import type { Song } from './schema/songs.js';
 
 const DAG_L2_TTL = 120;
 const DAG_L1_TTL_MS = 30_000;
-const dagLocalLocks = new Map<string, Promise<void>>();
+
+export type DagLockFn = <T>(resource: string, fn: () => Promise<T>) => Promise<T>;
+
+let dagLockImpl: DagLockFn = (resource, fn) => {
+  if (typeof valkeyBroker.withJobLock !== 'function') {
+    throw new Error('Distributed DAG lock unavailable');
+  }
+  return valkeyBroker.withJobLock(resource, () => fn());
+};
+
+export function setDagLockProvider(fn?: DagLockFn): void {
+  dagLockImpl =
+    fn ??
+    ((resource, op) => {
+      if (typeof valkeyBroker.withJobLock !== 'function') {
+        throw new Error('Distributed DAG lock unavailable');
+      }
+      return valkeyBroker.withJobLock(resource, () => op());
+    });
+}
 
 async function withDagLock<T>(songId: string, fn: () => Promise<T>): Promise<T> {
-  const lockFn = Object.hasOwn(valkeyBroker, 'withJobLock') ? valkeyBroker.withJobLock : undefined;
-  const mockedLock = Boolean((lockFn as unknown as { mock?: unknown } | undefined)?.mock);
-  if (!process.env.VITEST || mockedLock) {
-    if (typeof lockFn !== 'function') {
-      throw new Error('Distributed DAG lock unavailable');
-    }
-    return lockFn(`dag:${songId}`, () => fn());
-  }
-  const prev = dagLocalLocks.get(songId) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const tail = prev.then(() => next);
-  dagLocalLocks.set(songId, tail);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (dagLocalLocks.get(songId) === tail) {
-      dagLocalLocks.delete(songId);
-    }
-  }
+  return dagLockImpl(`dag:${songId}`, fn);
 }
 
 export function dagBranchesCacheKey(songId: string): string {
@@ -177,7 +173,7 @@ export function mergeLoroSnapshots(
   }
 }
 
-function mergeFallbackFrontiers(targetFrontier: unknown[] = [], sourceFrontier: unknown[] = []): unknown[] {
+function mergeFrontierLists(targetFrontier: unknown[] = [], sourceFrontier: unknown[] = []): unknown[] {
   const seen = new Set<string>();
   const out: unknown[] = [];
   for (const item of [...targetFrontier, ...sourceFrontier]) {
@@ -189,7 +185,33 @@ function mergeFallbackFrontiers(targetFrontier: unknown[] = [], sourceFrontier: 
   return out;
 }
 
-function mergeStates(
+function mergeIdArray(targetArr: readonly unknown[], sourceArr: readonly unknown[]): unknown[] {
+  const hasStringId = (item: unknown): item is Record<string, unknown> & { id: string } =>
+    Boolean(item && typeof item === 'object' && !Array.isArray(item) && typeof (item as Record<string, unknown>).id === 'string' && (item as Record<string, unknown>).id);
+
+  if (!targetArr.every(hasStringId) || !sourceArr.every(hasStringId)) {
+    return [...sourceArr];
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  const order: string[] = [];
+  for (const item of targetArr) {
+    byId.set(item.id, { ...item });
+    order.push(item.id);
+  }
+  for (const item of sourceArr) {
+    const existing = byId.get(item.id);
+    if (existing) {
+      byId.set(item.id, { ...existing, ...item });
+    } else {
+      byId.set(item.id, { ...item });
+      order.push(item.id);
+    }
+  }
+  return order.map((id) => byId.get(id)!);
+}
+
+export function mergeStates(
   targetState: Record<string, unknown>,
   sourceState: Record<string, unknown>,
   strategy: 'theirs' | 'ours' | 'merge',
@@ -197,10 +219,12 @@ function mergeStates(
   if (strategy === 'ours') return { ...targetState };
   if (strategy === 'theirs') return { ...sourceState };
   const merged: Record<string, unknown> = { ...targetState, ...sourceState };
-  for (const key of ['tracks', 'trackEdits', 'devices', 'automationLanes', 'bus', 'spatial']) {
+  for (const key of ['tracks', 'trackEdits', 'devices', 'automationLanes', 'clips', 'markers', 'vcaGroups', 'auxBuses', 'modRoutes', 'bus', 'spatial']) {
     const tVal = targetState[key];
     const sVal = sourceState[key];
-    if (tVal && sVal && typeof tVal === 'object' && typeof sVal === 'object' && !Array.isArray(tVal) && !Array.isArray(sVal)) {
+    if (Array.isArray(tVal) && Array.isArray(sVal)) {
+      merged[key] = mergeIdArray(tVal, sVal);
+    } else if (tVal && sVal && typeof tVal === 'object' && typeof sVal === 'object' && !Array.isArray(tVal) && !Array.isArray(sVal)) {
       merged[key] = { ...(tVal as Record<string, unknown>), ...(sVal as Record<string, unknown>) };
     }
   }
@@ -230,6 +254,35 @@ export async function getSnapshotById(songId: string, snapshotId: string): Promi
     LIMIT 1;
   `;
   return (rows[0] as unknown as Snapshot | undefined) ?? null;
+}
+
+export async function findSnapshotById(id: string): Promise<Snapshot | null> {
+  const clean = id.trim();
+  if (!clean) return null;
+  const rows = await songSql`
+    SELECT * FROM snapshots
+    WHERE id = ${clean}
+    LIMIT 1;
+  `;
+  return (rows[0] as unknown as Snapshot | undefined) ?? null;
+}
+
+export async function getLatestSnapshotId(songId: string, branchId?: string): Promise<string | null> {
+  const rows = branchId
+    ? await songSql`
+        SELECT id FROM snapshots
+        WHERE song_id = ${songId} AND branch_id = ${branchId}
+        ORDER BY created_at DESC
+        LIMIT 1;
+      `
+    : await songSql`
+        SELECT id FROM snapshots
+        WHERE song_id = ${songId}
+        ORDER BY created_at DESC
+        LIMIT 1;
+      `;
+  const row = rows[0] as { id?: unknown } | undefined;
+  return typeof row?.id === 'string' ? row.id : null;
 }
 
 export async function listSnapshots(
@@ -592,6 +645,7 @@ export async function switchBranch(params: {
 }
 
 export async function commitSnapshot(params: {
+  id?: string;
   songId: string;
   author: string;
   message: string;
@@ -619,6 +673,19 @@ export async function commitSnapshot(params: {
       if (params.branchId || params.branchName) throw new RequestError('Target branch not found', 404);
       const ensured = await ensureMainBranchUnlocked(params.songId, cleanAuthor);
       target = ensured.branch;
+    }
+
+    const explicitId = params.id?.trim();
+    if (explicitId) {
+      const existing = await getSnapshotById(params.songId, explicitId);
+      if (existing) {
+        const existingLanes = params.lanes !== undefined ? await listLanes(params.songId, target.id) : undefined;
+        return {
+          snapshot: existing,
+          branch: target,
+          ...(existingLanes ? { lanes: existingLanes } : {}),
+        };
+      }
     }
 
     const parentId = target.head_snapshot_id ?? null;
@@ -651,7 +718,7 @@ export async function commitSnapshot(params: {
       state: stateWithLanes,
       loroFrontier,
     });
-    const snapshotId = `snap-${randomUUID()}`;
+    const snapshotId = explicitId || `snap-${randomUUID()}`;
 
     const insertSnapQuery = songDb
       .insert(snapshots)
@@ -798,7 +865,7 @@ export async function mergeBranch(params: {
       mergedLoroSnapshotB64 = compacted.snapshotB64;
       mergedFrontier = compacted.frontier;
     } else {
-      mergedFrontier = mergeFallbackFrontiers(targetSnap?.loro_frontier, sourceSnap?.loro_frontier);
+      mergedFrontier = mergeFrontierLists(targetSnap?.loro_frontier, sourceSnap?.loro_frontier);
     }
 
     const merkleRoot = computeSnapshotHash({
@@ -1262,7 +1329,35 @@ export async function recordBlob(params: {
       song_id = COALESCE(blobs.song_id, EXCLUDED.song_id)
     RETURNING *;
   `;
+  if (params.songId) {
+    await linkSongBlob(params.songId, hash);
+  }
   return rows[0] as unknown as BlobRecord;
+}
+
+export async function linkSongBlob(songId: string, hash: string): Promise<void> {
+  const cleanSong = songId.trim();
+  const cleanHash = hash.trim().toLowerCase();
+  if (!cleanSong || !/^[a-f0-9]{64}$/.test(cleanHash)) {
+    throw new RequestError('Invalid song_blobs association', 400);
+  }
+  await songSql`
+    INSERT INTO song_blobs (song_id, hash)
+    VALUES (${cleanSong}, ${cleanHash})
+    ON CONFLICT (song_id, hash) DO NOTHING;
+  `;
+}
+
+export async function hasSongBlob(songId: string, hash: string): Promise<boolean> {
+  const cleanSong = songId.trim();
+  const cleanHash = hash.trim().toLowerCase();
+  if (!cleanSong || !/^[a-f0-9]{64}$/.test(cleanHash)) return false;
+  const rows = await songSql`
+    SELECT 1 FROM song_blobs
+    WHERE song_id = ${cleanSong} AND hash = ${cleanHash}
+    LIMIT 1;
+  `;
+  return rows.length > 0;
 }
 
 export async function getBlob(hash: string): Promise<BlobRecord | null> {
