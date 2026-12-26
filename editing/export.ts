@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import { runtime } from '../config.js';
 import { sanitizeClientError } from '../broker/errors.js';
 import { setCachedPeaks } from '../broker/wip.js';
 import { startSampleScan } from '../checks/samples.js';
@@ -19,7 +20,9 @@ import {
 } from '../generation/provenance.js';
 import {
   ADM_CONTAINERS,
+  ADM_MAX_OBJECTS,
   BINAURAL_FILTERS,
+  IAMF_MAX_OBJECTS,
   admSceneSchema,
   bedChannelCount,
   encodeAdmAsync,
@@ -55,7 +58,7 @@ async function signAudioProvenanceAsync(
 ): Promise<SignResult> {
   const materials = loadProvenanceMaterials();
   if (!materials) {
-    return { buffer, signed: false };
+    throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
   }
   const raw = await runDspTask<SignResult>(
     'c2pa',
@@ -63,6 +66,9 @@ async function signAudioProvenanceAsync(
     () => signAudioProvenance(buffer, mimeType, meta, materials),
     C2PA_WORKER_TIMEOUT_MS,
   );
+  if (!raw.signed) {
+    throw Object.assign(new Error('Content provenance signing failed'), { statusCode: 503 });
+  }
   const signedBuffer = Buffer.isBuffer(raw.buffer)
     ? raw.buffer
     : Buffer.from(
@@ -72,7 +78,8 @@ async function signAudioProvenanceAsync(
       );
   return {
     buffer: signedBuffer,
-    signed: Boolean(raw.signed),
+    signed: true,
+    ...(raw.mode ? { mode: raw.mode } : {}),
     ...(raw.manifestBytes !== undefined ? { manifestBytes: raw.manifestBytes } : {}),
   };
 }
@@ -129,7 +136,7 @@ export const iamfExportRequestSchema = z
     bitDepth: z.union([z.literal(16), z.literal(24), z.literal(32)]).default(24),
     durationSec: z.number().finite().positive().max(600).optional(),
     bed: exportBedInputSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
-    objects: z.array(exportObjectInputSchema).max(26).default([]),
+    objects: z.array(exportObjectInputSchema).max(ADM_MAX_OBJECTS).default([]),
     loudness: iamfLoudnessSchema.optional(),
   })
   .superRefine((req, ctx) => {
@@ -138,6 +145,13 @@ export const iamfExportRequestSchema = z
         code: z.ZodIssueCode.custom,
         path: ['bitDepth'],
         message: 'IAMF export supports 16 or 24 bitDepth',
+      });
+    }
+    if (req.format === 'iamf' && req.objects.length > IAMF_MAX_OBJECTS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['objects'],
+        message: `IAMF export supports at most ${IAMF_MAX_OBJECTS} spatial objects (28 channels total)`,
       });
     }
   });
@@ -151,7 +165,7 @@ export const admExportRequestSchema = z.object({
   filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
   durationSec: z.number().finite().positive().max(600).optional(),
   bed: exportBedInputSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
-  objects: z.array(exportObjectInputSchema).max(26).default([]),
+  objects: z.array(exportObjectInputSchema).max(ADM_MAX_OBJECTS).default([]),
   loudness: iamfLoudnessSchema.optional(),
 });
 
@@ -285,7 +299,7 @@ async function encodeViaRemoteService(
   const channels = bedChannelCount(parsedScene.bed) + parsedScene.objects.length;
   const fallbackProfile = resolveIamfProfile(channels, parsedScene.profile);
 
-  const response = await fetch(`${exportApiUrl}/encode`, {
+  const response = await fetch(`${exportApiUrl}/v1/export/iamf`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -519,22 +533,25 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
     let finalBuffer = encoded.buffer;
     let finalSha256 = encoded.sha256;
     let c2paSigned = false;
+    if (!isProvenanceConfigured() && runtime.requireProvenanceSigning) {
+      throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
+    }
     if (isProvenanceConfigured()) {
+      const lanes = await listLanes(song.id);
+      const songOrigin = (song as { origin?: string | null }).origin ?? null;
+      const dag = classifyDagProvenance({ songOrigin, lanes, takes });
+      const regionsOfInterest = collectExportRegions({
+        songOrigin,
+        lanes,
+        takes,
+        durationSec: encoded.durationSec,
+      });
+      const exportWatermarkCode =
+        dag.classification === 'human'
+          ? null
+          : dag.ingredients.find((ing) => ing.origin !== 'human' && typeof ing.watermarkCode === 'number')
+              ?.watermarkCode ?? deriveWatermarkCode(song.id);
       try {
-        const lanes = await listLanes(song.id);
-        const songOrigin = (song as { origin?: string | null }).origin ?? null;
-        const dag = classifyDagProvenance({ songOrigin, lanes, takes });
-          const regionsOfInterest = collectExportRegions({
-          songOrigin,
-          lanes,
-          takes,
-          durationSec: encoded.durationSec,
-        });
-        const exportWatermarkCode =
-          dag.classification === 'human'
-            ? null
-            : dag.ingredients.find((ing) => ing.origin !== 'human' && typeof ing.watermarkCode === 'number')
-                ?.watermarkCode ?? deriveWatermarkCode(song.id);
         const signed = await signAudioProvenanceAsync(finalBuffer, 'audio/wav', {
           songId: song.id,
           title: validatedScene.title,
@@ -545,13 +562,12 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
           ...(regionsOfInterest.length > 0 ? { regionsOfInterest } : {}),
           action: 'c2pa.transcoded',
         });
-        if (signed.signed) {
-          finalBuffer = signed.buffer;
-          finalSha256 = createHash('sha256').update(finalBuffer).digest('hex');
-          c2paSigned = true;
-        }
+        finalBuffer = signed.buffer;
+        finalSha256 = createHash('sha256').update(finalBuffer).digest('hex');
+        c2paSigned = true;
       } catch (signErr) {
         request.log.error({ err: signErr, songId: song.id }, '[ExportEditingRoutes] C2PA signing failed for ADM BWF WAV container');
+        throw signErr;
       }
     }
 
@@ -560,9 +576,7 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
     void extractPeaks(finalBuffer, 512)
       .then(async (peaks) => {
         setInMemoryPeaks(url, peaks, 512);
-        if (!process.env.VITEST || typeof (setCachedPeaks as { mock?: unknown }).mock === 'object') {
-          await setCachedPeaks(url, peaks, 512);
-        }
+        await setCachedPeaks(url, peaks, 512);
       })
       .catch((peaksErr) => {
         request.log.warn(
@@ -734,22 +748,25 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
       let finalBuffer = encoded.buffer;
       let finalSha256 = encoded.sha256;
       let c2paSigned = false;
+      if (!isProvenanceConfigured() && runtime.requireProvenanceSigning) {
+        throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
+      }
       if (isProvenanceConfigured()) {
+        const lanes = await listLanes(song.id);
+        const songOrigin = (song as { origin?: string | null }).origin ?? null;
+        const dag = classifyDagProvenance({ songOrigin, lanes, takes });
+        const regionsOfInterest = collectExportRegions({
+          songOrigin,
+          lanes,
+          takes,
+          durationSec: encoded.durationSec,
+        });
+        const exportWatermarkCode =
+          dag.classification === 'human'
+            ? null
+            : dag.ingredients.find((ing) => ing.origin !== 'human' && typeof ing.watermarkCode === 'number')
+                ?.watermarkCode ?? deriveWatermarkCode(song.id);
         try {
-          const lanes = await listLanes(song.id);
-          const songOrigin = (song as { origin?: string | null }).origin ?? null;
-          const dag = classifyDagProvenance({ songOrigin, lanes, takes });
-          const regionsOfInterest = collectExportRegions({
-            songOrigin,
-            lanes,
-            takes,
-            durationSec: encoded.durationSec,
-          });
-          const exportWatermarkCode =
-            dag.classification === 'human'
-              ? null
-              : dag.ingredients.find((ing) => ing.origin !== 'human' && typeof ing.watermarkCode === 'number')
-                  ?.watermarkCode ?? deriveWatermarkCode(song.id);
           const signed = await signAudioProvenanceAsync(finalBuffer, 'audio/mp4', {
             songId: song.id,
             title: validatedScene.title,
@@ -760,13 +777,12 @@ export const exportEditingRoutes: FastifyPluginAsync = async (fastify) => {
             ...(regionsOfInterest.length > 0 ? { regionsOfInterest } : {}),
             action: 'c2pa.transcoded',
           });
-          if (signed.signed) {
-            finalBuffer = signed.buffer;
-            finalSha256 = createHash('sha256').update(finalBuffer).digest('hex');
-            c2paSigned = true;
-          }
+          finalBuffer = signed.buffer;
+          finalSha256 = createHash('sha256').update(finalBuffer).digest('hex');
+          c2paSigned = true;
         } catch (signErr) {
-          request.log.warn({ err: signErr, songId: song.id }, '[ExportEditingRoutes] C2PA signing skipped for IAMF MP4 container');
+          request.log.error({ err: signErr, songId: song.id }, '[ExportEditingRoutes] C2PA signing failed for IAMF MP4 container');
+          throw signErr;
         }
       }
 

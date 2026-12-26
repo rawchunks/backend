@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(&chna[6..18], b"ATU_00000001");
 
         let axml = std::str::from_utf8(axml_body.expect("ADM missing axml chunk")).unwrap();
-        assert!(axml.contains("version=\"ITU-R_BS.2076-2\""));
+        assert!(axml.contains("version=\"ITU-R_BS.2076-3\""));
         assert!(axml.contains("Atmos Open Master &amp; &lt;Test&gt;"));
         assert!(axml.contains("typeDefinition=\"DirectSpeakers\""));
         assert!(axml.contains("typeDefinition=\"Objects\""));
@@ -1331,5 +1331,103 @@ mod tests {
         assert!(ch_mixed.contains("rtime=\"00:00:05.20000\" duration=\"00:00:04.80000\""));
         // Verify curved Bezier midpoint elevates Z well above 0.0 (cp_el = 60 deg -> midpoint el = 30 deg -> Z = 0.50000)
         assert!(ch_mixed.contains("<position coordinate=\"Z\">0.50000</position>"));
+    }
+
+    #[test]
+    fn adm_bwf_supports_128_channels_and_bs2076_3_while_rejecting_129_and_preserving_iamf_28_cap() {
+        let make_objects = |count: usize| -> Vec<Object> {
+            (0..count)
+                .map(|i| Object {
+                    id: format!("obj-{i:03}"),
+                    name: format!("Object {i}"),
+                    gain_db: -6.0,
+                    azimuth_deg: -170.0 + ((i as f64) * 340.0 / (count.max(1) as f64)),
+                    elevation_deg: ((i % 5) as f64) * 10.0,
+                    distance: 1.0,
+                    spread: 0.05,
+                    keyframes: vec![],
+                    audio_base64: None,
+                })
+                .collect()
+        };
+
+        // 1. Stereo bed (2 ch) + 126 objects = 128 channels (full ADM BWF cap) with automatic loudness calculation
+        let scene_128 = Scene {
+            title: "ADM 128ch Master".to_string(),
+            profile: None,
+            codec: Codec::Lpcm,
+            sample_rate: 48_000,
+            bit_depth: 16,
+            opus_bitrate_bps: None,
+            container: Container::Rf64,
+            filter_profile: Filter::Direct,
+            ceiling_dbtp: None,
+            duration_sec: Some(0.04),
+            bed: Bed {
+                kind: BedKind::Stereo,
+                order: None,
+                label: "Stereo Bed".to_string(),
+                gain_db: 0.0,
+                audio_base64: None,
+            },
+            objects: make_objects(126),
+            loudness: None,
+        };
+
+        let out = adm::encode(&scene_128).expect("ADM BWF 128-channel encode failed");
+        assert_eq!(out.channels, 128);
+        assert_eq!(out.bed_channels, 2);
+        assert_eq!(out.object_count, 126);
+        assert_eq!(out.chna_tracks, 128);
+
+        let mut axml_body: Option<&[u8]> = None;
+        let mut chna_body: Option<&[u8]> = None;
+        let mut ds64_data_size = 0usize;
+        let mut off = 12usize;
+        while off + 8 <= out.wav.len() {
+            let id = &out.wav[off..off + 4];
+            let raw_sz = u32::from_le_bytes([
+                out.wav[off + 4],
+                out.wav[off + 5],
+                out.wav[off + 6],
+                out.wav[off + 7],
+            ]) as usize;
+            let sz = if id == b"data" && raw_sz == 0xFFFF_FFFF {
+                ds64_data_size
+            } else {
+                raw_sz
+            };
+            let body = &out.wav[off + 8..off + 8 + sz];
+            if id == b"ds64" {
+                ds64_data_size = u64::from_le_bytes(body[8..16].try_into().unwrap()) as usize;
+            } else if id == b"chna" {
+                chna_body = Some(body);
+            } else if id == b"axml" {
+                axml_body = Some(body);
+            }
+            off += 8 + sz + (sz & 1);
+        }
+
+        let chna = chna_body.expect("128-ch ADM missing chna");
+        assert_eq!(chna.len(), 4 + 128 * 40);
+        assert_eq!(u16::from_le_bytes([chna[0], chna[1]]), 128);
+        let axml = std::str::from_utf8(axml_body.expect("128-ch ADM missing axml")).unwrap();
+        assert!(axml.contains("version=\"ITU-R_BS.2076-3\""));
+        assert!(axml.contains("ATU_00000001"));
+        assert!(axml.contains("ATU_00000128"));
+        let decoded = wav::decode(&out.wav).expect("128-ch ADM WAV decode failed");
+        assert_eq!(decoded.channels.len(), 128);
+
+        // 2. 129 channels (2 + 127) fails closed for ADM BWF
+        let mut scene_129 = scene_128.clone();
+        scene_129.objects = make_objects(127);
+        let err_adm = adm::encode(&scene_129).err().expect("129-ch ADM must fail closed");
+        assert!(err_adm.contains("128"), "Expected 128-ch ADM error, got: {err_adm}");
+
+        // 3. IAMF strictly preserves 28-channel Advanced-2 limit (29 ch rejected)
+        let mut scene_iamf_29 = scene_128.clone();
+        scene_iamf_29.objects = make_objects(27);
+        let err_iamf = iamf::encode(&scene_iamf_29).err().expect("29-ch IAMF must fail closed");
+        assert!(err_iamf.contains("28"), "Expected 28-ch IAMF error, got: {err_iamf}");
     }
 }

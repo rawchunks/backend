@@ -748,8 +748,15 @@ pub fn encode(scene: &Scene) -> Result<Output, String> {
     };
 
     // Assemble Descriptor OBUs
+    let profile = prepared.profile.ok_or_else(|| {
+        format!(
+            "Total channel count ({}) exceeds IAMF v2.0.0 Advanced-2 limit of {} channels",
+            prepared.total_channels,
+            crate::scene::MAX_ADVANCED_2_CH
+        )
+    })?;
     let mut descriptor_obus = Vec::new();
-    descriptor_obus.extend_from_slice(&build_sequence_header_obu(prepared.profile));
+    descriptor_obus.extend_from_slice(&build_sequence_header_obu(profile));
     descriptor_obus.extend_from_slice(&build_codec_config_obu(
         scene.codec,
         prepared.samples_per_frame,
@@ -915,7 +922,7 @@ pub fn encode(scene: &Scene) -> Result<Output, String> {
 
     Ok(Output {
         mp4,
-        profile: prepared.profile,
+        profile,
         codec: scene.codec,
         channels: prepared.total_channels,
         bed_channels: prepared.bed_channels,

@@ -125,7 +125,7 @@ pub fn decode(bytes: &[u8]) -> Result<Pcm, String> {
         || (audio_format == 3 && matches!(bits_per_sample, 32 | 64));
     if !valid_fmt
         || num_channels == 0
-        || num_channels > 28
+        || num_channels > crate::scene::MAX_ADM_CH
         || !(8_000..=192_000).contains(&sample_rate)
         || block_align == 0
         || block_align != num_channels * (bits_per_sample / 8)

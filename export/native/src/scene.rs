@@ -7,6 +7,7 @@ use crate::wav::{self, Pcm};
 pub const MAX_DURATION_SEC: f64 = 600.0;
 pub const MAX_BASE_ADVANCED_CH: usize = 18;
 pub const MAX_ADVANCED_2_CH: usize = 28;
+pub const MAX_ADM_CH: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
@@ -309,7 +310,7 @@ pub struct Scene {
 pub struct Prepared {
     pub bed_channels: usize,
     pub total_channels: usize,
-    pub profile: Profile,
+    pub profile: Option<Profile>,
     pub sample_rate: u32,
     pub samples_per_frame: usize,
     pub temporal_units: usize,
@@ -356,7 +357,7 @@ fn decode_b64_wav(raw: Option<&str>) -> Result<Option<Pcm>, String> {
 }
 
 impl Scene {
-    pub fn validate(&self, require_iamf_limits: bool) -> Result<(usize, usize, Profile), String> {
+    pub fn validate(&self, require_iamf_limits: bool) -> Result<(usize, usize, Option<Profile>), String> {
         if self.bed.kind != BedKind::Hoa && self.bed.order.is_some() {
             return Err("Ambisonic order is only valid when bed.kind is \"hoa\"".to_string());
         }
@@ -395,7 +396,20 @@ impl Scene {
 
         let bed_ch = self.bed.channels()?;
         let total_ch = bed_ch + self.objects.len();
-        let profile = resolve_profile(total_ch, self.profile)?;
+        let profile = if require_iamf_limits {
+            Some(resolve_profile(total_ch, self.profile)?)
+        } else {
+            if total_ch == 0 || total_ch > MAX_ADM_CH {
+                return Err(format!(
+                    "Total channel count ({total_ch}) exceeds ADM BWF limit of {MAX_ADM_CH} channels"
+                ));
+            }
+            if total_ch <= MAX_ADVANCED_2_CH {
+                Some(resolve_profile(total_ch, self.profile)?)
+            } else {
+                None
+            }
+        };
         Ok((bed_ch, total_ch, profile))
     }
 

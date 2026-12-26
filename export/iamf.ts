@@ -33,6 +33,10 @@ export const PROFILE_MAX_CHANNELS: Record<IamfProfile, number> = {
   'Advanced-2': 28,
 };
 
+export const IAMF_MAX_OBJECTS = 26 as const;
+export const ADM_MAX_CHANNELS = 128 as const;
+export const ADM_MAX_OBJECTS = 126 as const;
+
 const MAX_SCENE_DURATION_SEC = 600;
 const NATIVE_TIMEOUT_MS = 120_000;
 const NATIVE_MAX_STDOUT_BYTES = 1024 * 1024;
@@ -104,22 +108,33 @@ export const iamfLoudnessSchema = z.object({
 function validateSceneChannels(
   scene: { bed: Pick<IamfBed, 'kind' | 'order'>; objects: Array<{ id: string }>; profile?: IamfProfile },
   ctx: z.RefinementCtx,
+  mode: 'iamf' | 'adm' | 'binaural' = 'iamf',
 ): void {
   const bedCh = bedChannelCount(scene.bed);
   const totalCh = bedCh + scene.objects.length;
-  if (totalCh > PROFILE_MAX_CHANNELS['Advanced-2']) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['objects'],
-      message: `Total channel count (${totalCh}) exceeds IAMF v2.0.0 Advanced-2 limit of 28 channels`,
-    });
-  }
-  if (scene.profile && totalCh > PROFILE_MAX_CHANNELS[scene.profile]) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['profile'],
-      message: `Total channel count (${totalCh}) exceeds ${scene.profile} limit of ${PROFILE_MAX_CHANNELS[scene.profile]} channels`,
-    });
+  if (mode === 'adm') {
+    if (totalCh > ADM_MAX_CHANNELS) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['objects'],
+        message: `Total channel count (${totalCh}) exceeds ADM BWF limit of ${ADM_MAX_CHANNELS} channels`,
+      });
+    }
+  } else {
+    if (totalCh > PROFILE_MAX_CHANNELS['Advanced-2']) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['objects'],
+        message: `Total channel count (${totalCh}) exceeds IAMF v2.0.0 Advanced-2 limit of 28 channels`,
+      });
+    }
+    if (scene.profile && totalCh > PROFILE_MAX_CHANNELS[scene.profile]) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['profile'],
+        message: `Total channel count (${totalCh}) exceeds ${scene.profile} limit of ${PROFILE_MAX_CHANNELS[scene.profile]} channels`,
+      });
+    }
   }
   const seenIds = new Set<string>();
   for (let i = 0; i < scene.objects.length; i++) {
@@ -146,7 +161,7 @@ export const iamfSceneSchema = z
     filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
     durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
     bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
-    objects: z.array(iamfObjectSchema).max(26).default([]),
+    objects: z.array(iamfObjectSchema).max(IAMF_MAX_OBJECTS).default([]),
     loudness: iamfLoudnessSchema.optional(),
   })
   .superRefine((scene, ctx) => {
@@ -157,7 +172,7 @@ export const iamfSceneSchema = z
         message: 'Opus IAMF encoding requires 48000 Hz sampleRate',
       });
     }
-    validateSceneChannels(scene, ctx);
+    validateSceneChannels(scene, ctx, 'iamf');
   });
 
 export type IamfSceneInput = z.input<typeof iamfSceneSchema>;
@@ -172,11 +187,11 @@ export const admSceneSchema = z
     filterProfile: z.enum(BINAURAL_FILTERS).default('direct'),
     durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
     bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
-    objects: z.array(iamfObjectSchema).max(26).default([]),
+    objects: z.array(iamfObjectSchema).max(ADM_MAX_OBJECTS).default([]),
     loudness: iamfLoudnessSchema.optional(),
   })
   .superRefine((scene, ctx) => {
-    validateSceneChannels(scene, ctx);
+    validateSceneChannels(scene, ctx, 'adm');
   });
 
 export type AdmInput = z.input<typeof admSceneSchema>;
@@ -191,10 +206,10 @@ export const binauralSceneSchema = z
     ceilingDbtp: z.number().finite().min(-12).max(0).default(-1.0),
     durationSec: z.number().finite().positive().max(MAX_SCENE_DURATION_SEC).optional(),
     bed: iamfBedSchema.default({ kind: 'stereo', label: 'Stereo Bed', gainDb: 0 }),
-    objects: z.array(iamfObjectSchema).max(26).default([]),
+    objects: z.array(iamfObjectSchema).max(IAMF_MAX_OBJECTS).default([]),
   })
   .superRefine((scene, ctx) => {
-    validateSceneChannels(scene, ctx);
+    validateSceneChannels(scene, ctx, 'binaural');
   });
 
 export type BinauralInput = z.input<typeof binauralSceneSchema>;

@@ -220,7 +220,7 @@ fn build_axml(
     xml.push_str("<ebuCoreMain xmlns=\"urn:ebu:metadata-schema:ebuCore_2016\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n");
     xml.push_str("  <coreMetadata>\n");
     xml.push_str("    <format>\n");
-    xml.push_str("      <audioFormatExtended version=\"ITU-R_BS.2076-2\">\n");
+    xml.push_str("      <audioFormatExtended version=\"ITU-R_BS.2076-3\">\n");
 
     // Programme
     xml.push_str(&format!(
@@ -661,7 +661,7 @@ fn push_chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8], force_max_size: bool
     }
 }
 
-/// Encode a spatial scene into an open ITU-R BS.2076-2 ADM BWF (RF64/BW64/RIFF WAV)
+/// Encode a spatial scene into an open ITU-R BS.2076-3 ADM BWF (RF64/BW64/RIFF WAV)
 /// with 24-bit TPDF-dithered PCM or 32-bit IEEE float PCM, valid `chna` chunk, and valid `axml` XML.
 pub fn encode(scene: &Scene) -> Result<AdmOutput, String> {
     let prepared = scene.prepare(false)?;
