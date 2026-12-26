@@ -54,10 +54,10 @@ spec:
           resources:
             requests:
               cpu: "500m"
-              memory: "2560Mi"
+              memory: "4Gi"
             limits:
               cpu: "4"
-              memory: "5Gi"
+              memory: "6Gi"
           startupProbe:
             httpGet:
               path: /health
@@ -104,7 +104,9 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               app: verify

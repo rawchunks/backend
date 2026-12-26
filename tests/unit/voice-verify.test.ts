@@ -375,12 +375,12 @@ describe('voice/artists.ts pgvector HNSW matcher & opt-out enrollment', () => {
 });
 
 describe('generation/provenance.ts $0.00 self-managed 2-cert C2PA signing', () => {
-  it('returns unsigned buffer cleanly when no C2PA cert material is configured', async () => {
+  it('fails closed with 503 when no C2PA cert material is configured', async () => {
     expect(isProvenanceConfigured('/nonexistent/c2pa/dir')).toBe(false);
     const wav = makePcmWav(16000, 0.25);
-    const res = await signAudioProvenance(wav, 'audio/wav', { songId: 'sng-1' }, null);
-    expect(res.signed).toBe(false);
-    expect(res.buffer.equals(wav)).toBe(true);
+    await expect(signAudioProvenance(wav, 'audio/wav', { songId: 'sng-1' }, null)).rejects.toMatchObject({
+      statusCode: 503,
+    });
   });
 
   it('signs WAV with real 2-cert OpenSSL ES256 chain and reads back space.rawchunks.voice provenance', async () => {
@@ -431,6 +431,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
     transcribeChallenge: ReturnType<typeof vi.fn>;
     separate: ReturnType<typeof vi.fn>;
     queryResult: ReturnType<typeof vi.fn>;
+    requestTimestampToken: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(async () => {
@@ -443,6 +444,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       transcribeChallenge: vi.fn(),
       separate: vi.fn(),
       queryResult: vi.fn(),
+      requestTimestampToken: vi.fn(async () => Buffer.from([0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00])),
     };
 
     app = Fastify({ logger: false });
@@ -456,6 +458,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
         embedAudio: mocks.embedAudio,
         checkLiveness: mocks.checkLiveness,
         transcribeChallenge: mocks.transcribeChallenge,
+        requestTimestampToken: mocks.requestTimestampToken,
         worker: { separate: mocks.separate, queryResult: mocks.queryResult },
       }),
       { prefix: '/api/voices' },
@@ -499,9 +502,26 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
     });
     mocks.startSampleScan.mockResolvedValueOnce({ scan, cached: true });
 
+    // BIPA: mode=other WITHOUT biometricConsent MUST be rejected with 400 before staging
+    const noConsentRes = await app.inject({
+      method: 'POST',
+      url: '/api/voices/verify',
+      headers: {
+        'content-type': `multipart/form-data; boundary=${boundary}`,
+        'x-session-user-address': creator,
+      },
+      payload: buildMultipart(boundary, [
+        { name: 'mode', value: 'other' },
+        { name: 'name', value: 'Studio Rip' },
+        { name: 'file', filename: 'rip.wav', mime: 'audio/wav', buffer: wav },
+      ]),
+    });
+    expect(noConsentRes.statusCode).toBe(400);
+
     const payload = buildMultipart(boundary, [
       { name: 'mode', value: 'other' },
       { name: 'name', value: 'Studio Rip' },
+      { name: 'biometricConsent', value: 'true' },
       { name: 'file', filename: 'rip.wav', mime: 'audio/wav', buffer: wav },
     ]);
     const res = await app.inject({
@@ -550,7 +570,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
     mocks.separate.mockResolvedValueOnce({
       task_id: 'iso-1',
       status: 'ready',
-      stems: { vocals: 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/vocals/clean.wav' },
+      stems: { vocals: 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/vocals/clean.wav' },
     });
 
     const stageRes = await app.inject({
@@ -697,6 +717,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       payload: buildMultipart(boundary, [
         { name: 'mode', value: 'other' },
         { name: 'name', value: 'Friend Vocal' },
+        { name: 'biometricConsent', value: 'true' },
         { name: 'file', filename: 'friend.wav', mime: 'audio/wav', buffer: wav },
       ]),
     });
@@ -739,6 +760,9 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
     const attRow = await getAttestationById(attested.attestationId);
     expect(attRow?.voice_id).toBe(attested.voice.id);
     expect(attRow?.signer_address).toBe(creator);
+    expect(mocks.requestTimestampToken).toHaveBeenCalledTimes(1);
+    expect(attRow?.tsa_token).toBeInstanceOf(Buffer);
+    expect(attRow?.tsa_token?.equals(Buffer.from([0x30, 0x05, 0x30, 0x03, 0x02, 0x01, 0x00]))).toBe(true);
 
     // Replay of consumed single-use attestation nonce is rejected
     const replayRes = await app.inject({
@@ -892,6 +916,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       payload: buildMultipart(boundary, [
         { name: 'mode', value: 'other' },
         { name: 'name', value: 'Celebrity Lookalike' },
+        { name: 'biometricConsent', value: 'true' },
         { name: 'file', filename: 'celeb.wav', mime: 'audio/wav', buffer: wav },
       ]),
     });
@@ -927,6 +952,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       payload: buildMultipart(boundary, [
         { name: 'mode', value: 'other' },
         { name: 'name', value: 'Caution Multi Clip' },
+        { name: 'biometricConsent', value: 'true' },
         { name: 'file', filename: 'primary.wav', mime: 'audio/wav', buffer: primaryWav },
         { name: 'file', filename: 'extra.wav', mime: 'audio/wav', buffer: extraWav },
       ]),
@@ -979,6 +1005,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       payload: buildMultipart(boundary, [
         { name: 'mode', value: 'other' },
         { name: 'name', value: 'Pending Extra Clip' },
+        { name: 'biometricConsent', value: 'true' },
         { name: 'file', filename: 'primary.wav', mime: 'audio/wav', buffer: primaryWav },
         { name: 'file', filename: 'extra-pending.wav', mime: 'audio/wav', buffer: extraPendingWav },
       ]),
@@ -1040,6 +1067,7 @@ describe('Flows 0-3 voice verification routes & takedown on PGlite', () => {
       payload: buildMultipart(boundary, [
         { name: 'mode', value: 'other' },
         { name: 'name', value: 'Watermarked Voice' },
+        { name: 'biometricConsent', value: 'true' },
         { name: 'file', filename: 'wm.wav', mime: 'audio/wav', buffer: wav },
       ]),
     });
@@ -1427,6 +1455,7 @@ describe('Flow 4 provenance & resolveVoice hardening', () => {
         payload: buildMultipart(boundary, [
           { name: 'mode', value: 'other' },
           { name: 'name', value: 'Duplicate Vocal' },
+          { name: 'biometricConsent', value: 'true' },
           { name: 'file', filename: 'dup.wav', mime: 'audio/wav', buffer: wav },
         ]),
       });
@@ -1504,6 +1533,7 @@ describe('Flow 4 provenance & resolveVoice hardening', () => {
         payload: buildMultipart(boundary, [
           { name: 'mode', value: 'other' },
           { name: 'name', value: 'Rollback Vocal' },
+          { name: 'biometricConsent', value: 'true' },
           { name: 'file', filename: 'rollback.wav', mime: 'audio/wav', buffer: freshWav },
         ]),
       });

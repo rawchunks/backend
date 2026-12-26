@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createPrivateKey, createSign } from 'node:crypto';
+import { createPrivateKey, createSign, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -112,9 +112,17 @@ export interface ProvenanceMaterials {
   tsaUrl?: string | null;
 }
 
+export type SignMode = 'auto' | 'embedded' | 'sidecar';
+
+export interface SignOptions {
+  mode?: SignMode;
+}
+
 export interface SignResult {
   buffer: Buffer;
   signed: boolean;
+  mode?: 'embedded' | 'sidecar';
+  sidecar?: Buffer;
   manifestBytes?: number;
 }
 
@@ -179,8 +187,8 @@ export function getRootCertPem(dir = resolveSecretDir()): Buffer | null {
 }
 
 /**
- * Generates a C2PA-compliant 2-cert ECDSA P-256 chain (Root CA -> Leaf signing cert with
- * AuthorityKeyIdentifier, keyUsage=digitalSignature, extendedKeyUsage=emailProtection).
+ * Generates a C2PA v2.5-compliant 2-cert ECDSA P-256 chain (Root CA -> Leaf signing cert with
+ * AuthorityKeyIdentifier, keyUsage=digitalSignature, extendedKeyUsage=1.3.6.1.5.5.7.3.36 c2pa-kp-claimSigning).
  * Intended ONLY for explicit operator setup or test suites — never invoked implicitly as a fallback.
  */
 export async function generateSelfSignedChain(options?: {
@@ -228,7 +236,7 @@ export async function generateSelfSignedChain(options?: {
       [
         'basicConstraints = critical, CA:FALSE',
         'keyUsage = critical, digitalSignature',
-        'extendedKeyUsage = emailProtection',
+        'extendedKeyUsage = 1.3.6.1.5.5.7.3.36',
         'subjectKeyIdentifier = hash',
         'authorityKeyIdentifier = keyid:always,issuer',
       ].join('\n'),
@@ -287,12 +295,113 @@ function normalizeAudioMime(mimeType: string): string {
   const base = mimeType.split(';')[0].trim().toLowerCase();
   if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
   if (base === 'audio/mp3') return 'audio/mpeg';
+  if (base === 'audio/x-flac') return 'audio/flac';
+  if (base === 'audio/x-m4a') return 'audio/m4a';
+  if (base === 'audio/x-aac') return 'audio/aac';
   return base;
 }
 
 const PEM_CERT_BEGIN = '-----BEGIN CERTIFICATE-----';
 const PEM_CERT_END = '-----END CERTIFICATE-----';
 const CALLBACK_SIGNER_RESERVE_BYTES = 20_480;
+const RFC3161_TIMEOUT_MS = 10_000;
+const SHA256_ALG_ID_DER = Buffer.from([
+  0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00,
+]);
+
+function encodeDerLength(len: number): Buffer {
+  if (len < 0x80) return Buffer.from([len]);
+  const bytes: number[] = [];
+  let remaining = len;
+  while (remaining > 0) {
+    bytes.unshift(remaining & 0xff);
+    remaining >>= 8;
+  }
+  return Buffer.from([0x80 | bytes.length, ...bytes]);
+}
+
+function encodeDerTag(tag: number, content: Buffer): Buffer {
+  return Buffer.concat([Buffer.from([tag]), encodeDerLength(content.length), content]);
+}
+
+function readDerElement(buf: Buffer, offset: number): { tag: number; contentStart: number; contentEnd: number } | null {
+  if (offset + 2 > buf.length) return null;
+  const tag = buf[offset];
+  const firstLen = buf[offset + 1];
+  if (firstLen < 0x80) {
+    const contentStart = offset + 2;
+    const contentEnd = contentStart + firstLen;
+    return contentEnd <= buf.length ? { tag, contentStart, contentEnd } : null;
+  }
+  const numBytes = firstLen & 0x7f;
+  if (numBytes === 0 || numBytes > 4 || offset + 2 + numBytes > buf.length) return null;
+  let len = 0;
+  for (let i = 0; i < numBytes; i++) {
+    len = (len << 8) | buf[offset + 2 + i];
+  }
+  const contentStart = offset + 2 + numBytes;
+  const contentEnd = contentStart + len;
+  return contentEnd <= buf.length ? { tag, contentStart, contentEnd } : null;
+}
+
+/** Builds a DER-encoded RFC 3161 TimeStampReq for a 32-byte SHA-256 digest. */
+export function buildRfc3161TimeStampReq(digest: Buffer): Buffer {
+  if (!Buffer.isBuffer(digest) || digest.byteLength !== 32) {
+    throw new Error('RFC 3161 timestamp request requires a 32-byte SHA-256 digest');
+  }
+  const version = Buffer.from([0x02, 0x01, 0x01]);
+  const messageImprint = encodeDerTag(0x30, Buffer.concat([SHA256_ALG_ID_DER, encodeDerTag(0x04, digest)]));
+  const nonceBytes = randomBytes(8);
+  nonceBytes[0] &= 0x7f;
+  if (nonceBytes[0] === 0) nonceBytes[0] = 1;
+  const nonce = encodeDerTag(0x02, nonceBytes);
+  const certReq = Buffer.from([0x01, 0x01, 0xff]);
+  return encodeDerTag(0x30, Buffer.concat([version, messageImprint, nonce, certReq]));
+}
+
+/** Extracts RFC 3161 PKIStatus integer (0 = granted, 1 = grantedWithMods) from a DER TimeStampResp. */
+export function parseRfc3161ResponseStatus(der: Buffer): number | null {
+  const root = readDerElement(der, 0);
+  if (!root || root.tag !== 0x30) return null;
+  const statusInfo = readDerElement(der, root.contentStart);
+  if (!statusInfo || statusInfo.tag !== 0x30) return null;
+  const statusInt = readDerElement(der, statusInfo.contentStart);
+  if (!statusInt || statusInt.tag !== 0x02 || statusInt.contentEnd - statusInt.contentStart !== 1) {
+    return null;
+  }
+  return der[statusInt.contentStart];
+}
+
+/** Requests a real RFC 3161 DER TimeStampResp from the configured TSA (default Sigstore TSA). */
+export async function requestRfc3161Timestamp(
+  digest: Buffer,
+  options?: { tsaUrl?: string; fetch?: typeof fetch; timeoutMs?: number },
+): Promise<Buffer> {
+  const tsaUrl = options?.tsaUrl?.trim() || DEFAULT_C2PA_TSA_URL;
+  const fetchFn = options?.fetch ?? fetch;
+  const timeoutMs = options?.timeoutMs ?? RFC3161_TIMEOUT_MS;
+  const reqDer = buildRfc3161TimeStampReq(digest);
+  const res = await fetchFn(tsaUrl, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/timestamp-query',
+      Accept: 'application/timestamp-reply',
+    },
+    body: new Uint8Array(reqDer),
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw Object.assign(new Error(`RFC 3161 timestamp request failed (${res.status})`), { statusCode: 502 });
+  }
+  const reply = Buffer.from(await res.arrayBuffer());
+  const status = parseRfc3161ResponseStatus(reply);
+  if (status !== 0 && status !== 1) {
+    throw Object.assign(new Error(`RFC 3161 timestamp authority rejected request (status=${status ?? 'malformed'})`), {
+      statusCode: 502,
+    });
+  }
+  return reply;
+}
 
 function splitPemCertificates(chainPem: Buffer): Buffer[] {
   const text = chainPem.toString('utf8');
@@ -313,7 +422,11 @@ function splitPemCertificates(chainPem: Buffer): Buffer[] {
   return certs;
 }
 
-const SIGNABLE_AUDIO_MIMES = new Set(['audio/wav', 'audio/mpeg', 'audio/mp4', 'audio/m4a']);
+const EMBEDDABLE_AUDIO_MIMES = new Set(['audio/wav', 'audio/flac', 'audio/mpeg', 'audio/mp4', 'audio/m4a']);
+
+export function isEmbeddableAudioMime(mimeType: string): boolean {
+  return EMBEDDABLE_AUDIO_MIMES.has(normalizeAudioMime(mimeType));
+}
 
 const AI_GENERATION_TASKS = new Set([
   'text2music',
@@ -595,16 +708,23 @@ export async function signAudioProvenance(
   mimeType: string,
   meta: ProvenanceMetadata,
   explicitMaterials?: ProvenanceMaterials | null,
+  options?: SignOptions,
 ): Promise<SignResult> {
   const materials = explicitMaterials === undefined ? loadProvenanceMaterials() : explicitMaterials;
   if (!materials) {
-    return { buffer, signed: false };
+    throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
   }
 
   const normalizedMime = normalizeAudioMime(mimeType);
-  if (!SIGNABLE_AUDIO_MIMES.has(normalizedMime)) {
-    return { buffer, signed: false };
+  const requestedMode: SignMode = options?.mode ?? 'auto';
+  const canEmbed = EMBEDDABLE_AUDIO_MIMES.has(normalizedMime);
+  if (requestedMode === 'embedded' && !canEmbed) {
+    throw Object.assign(new Error('Embedded provenance signing is not supported for this audio format'), {
+      statusCode: 415,
+    });
   }
+  const resolvedMode: 'embedded' | 'sidecar' =
+    requestedMode === 'sidecar' ? 'sidecar' : canEmbed ? 'embedded' : 'sidecar';
 
   const resolvedDst = meta.digitalSourceType || TRAINED_ALGORITHMIC_MEDIA_URI;
   const when = meta.createdAt ?? new Date().toISOString();
@@ -770,6 +890,25 @@ export async function signAudioProvenance(
   );
 
   const output: { buffer: Buffer | null } = { buffer: null };
+  if (resolvedMode === 'sidecar') {
+    builder.setNoEmbed(true);
+    const sidecarBuf = await builder.signAsync(
+      signer,
+      { buffer, mimeType: 'application/octet-stream' },
+      output,
+    );
+    if (!sidecarBuf || !sidecarBuf.byteLength) {
+      throw new Error('C2PA sidecar signing produced an empty manifest');
+    }
+    return {
+      buffer,
+      signed: true,
+      mode: 'sidecar',
+      sidecar: sidecarBuf,
+      manifestBytes: sidecarBuf.byteLength,
+    };
+  }
+
   const manifestBuf = await builder.signAsync(signer, { buffer, mimeType: normalizedMime }, output);
   if (!output.buffer || !output.buffer.byteLength) {
     throw new Error('C2PA signing produced an empty audio buffer');
@@ -777,6 +916,7 @@ export async function signAudioProvenance(
   return {
     buffer: output.buffer,
     signed: true,
+    mode: 'embedded',
     manifestBytes: manifestBuf.byteLength,
   };
 }
@@ -836,6 +976,7 @@ export async function readProvenance(
   buffer: Buffer,
   mimeType?: string,
   explicitRootCertPem?: Buffer | null,
+  sidecar?: Buffer | null,
 ): Promise<ProvenanceReading | null> {
   if (!Buffer.isBuffer(buffer) || buffer.byteLength === 0) {
     return null;
@@ -851,13 +992,21 @@ export async function readProvenance(
 
   let reader: Reader | null;
   try {
-    reader = await Reader.fromAsset(
-      {
-        buffer,
-        ...(normalizedMime ? { mimeType: normalizedMime } : {}),
-      },
-      context,
-    );
+    if (sidecar && Buffer.isBuffer(sidecar) && sidecar.byteLength > 0) {
+      reader = await Reader.fromManifestDataAndAsset(
+        sidecar,
+        { buffer, mimeType: 'application/octet-stream' },
+        context,
+      );
+    } else {
+      reader = await Reader.fromAsset(
+        {
+          buffer,
+          ...(normalizedMime ? { mimeType: normalizedMime } : {}),
+        },
+        context,
+      );
+    }
   } catch {
     return null;
   }

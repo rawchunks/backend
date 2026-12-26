@@ -29,6 +29,7 @@ import {
 } from '../databases/verifications.js';
 import { deleteVoice, findVoiceByHash, getVoiceById, updateVoice } from '../databases/voices.js';
 import { client as workerClient } from '../generation/client.js';
+import { requestRfc3161Timestamp } from '../generation/provenance.js';
 import { deleteFromR2, parseR2Url } from '../storage/bucket.js';
 import { readAudio, uploadToR2 } from '../storage/r2.js';
 import { artistMatcher, l2Normalize, type Matcher } from './artists.js';
@@ -580,6 +581,7 @@ export interface VerifyDeps {
   deleteFromR2: typeof deleteFromR2;
   verifyWalletSignature: typeof verifyWalletSignature;
   insertAttestation: typeof insertAttestation;
+  requestTimestampToken: typeof requestRfc3161Timestamp;
   revokeVoice: typeof revokeVoice;
   promoteVoice: typeof voiceService.promoteVerifiedVoice;
 }
@@ -599,6 +601,7 @@ const defaultVerifyDeps: VerifyDeps = {
   deleteFromR2,
   verifyWalletSignature,
   insertAttestation,
+  requestTimestampToken: requestRfc3161Timestamp,
   revokeVoice,
   promoteVoice: (input) => voiceService.promoteVerifiedVoice(input),
 };
@@ -872,8 +875,8 @@ export async function stageVerificationFromBuffer(
   payload: Record<string, unknown>;
 }> {
   const deps: VerifyDeps = { ...defaultVerifyDeps, ...overrides };
-  if (input.mode === 'self' && !input.biometricConsent) {
-    throw new RequestError('Biometric comparison consent is required to verify your voice', 400);
+  if (!input.biometricConsent) {
+    throw new RequestError('Biometric comparison consent is required before voice verification', 400);
   }
   const extension = validateVoiceFormat(input.buffer, input.filename, input.mimeType);
   const sampleHash = sha256(input.buffer);
@@ -894,7 +897,7 @@ export async function stageVerificationFromBuffer(
     stage: 'scanning',
     staging_url: stagingUrl,
     sample_hash: sampleHash,
-    biometric_consent_at: input.mode === 'self' ? new Date() : null,
+    biometric_consent_at: new Date(),
     expires_at: new Date(Date.now() + VOICE_POLICY.stagingTtlSec * 1000),
   });
 
@@ -990,9 +993,9 @@ export function createVerifyVoiceRoutes(
         const biometricRaw = multipartText(data.fields, 'biometricConsent')?.trim().toLowerCase();
         const biometricConsent = biometricRaw === 'true' || biometricRaw === '1';
 
-        if (modeRaw === 'self' && !biometricConsent) {
+        if (!biometricConsent) {
           return reply.status(400).send({
-            error: 'Biometric comparison consent is required to verify your voice',
+            error: 'Biometric comparison consent is required before voice verification',
           });
         }
 
@@ -1749,6 +1752,13 @@ export function createVerifyVoiceRoutes(
 
           let attestation;
           try {
+            const tsaDigest = createHash('sha256')
+              .update(
+                [attestationId, current.sample_hash, stored.policyHash, body.signature!].join('|'),
+                'utf8',
+              )
+              .digest();
+            const tsaToken = await deps.requestTimestampToken(tsaDigest);
             attestation = await deps.insertAttestation({
               id: attestationId,
               voice_id: voice.id,
@@ -1760,6 +1770,7 @@ export function createVerifyVoiceRoutes(
               nonce: stored.nonce,
               message: body.message,
               signature: body.signature!,
+              tsa_token: tsaToken,
               metadata: {
                 ipHash: req.ip ? sha256(req.ip) : undefined,
                 userAgent:
