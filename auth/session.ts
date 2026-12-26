@@ -272,7 +272,6 @@ export async function resolveSession(request: FastifyRequest): Promise<Session |
     }
   }
 
-  let fallbackSession: Session | null = null;
   for (const [raw, via] of candidates) {
     if (!raw) continue;
     const resolved = await resolveFromSignedToken(raw, via);
@@ -284,7 +283,6 @@ export async function resolveSession(request: FastifyRequest): Promise<Session |
     ) {
       return resolved;
     }
-    if (!fallbackSession) fallbackSession = resolved;
   }
 
   const walletToken = request.headers['x-wallet-auth-token'];
@@ -297,7 +295,7 @@ export async function resolveSession(request: FastifyRequest): Promise<Session |
     return { address: pair.evmAddress || pair.svmAddress, pair, via: 'token' };
   }
 
-  return fallbackSession;
+  return null;
 }
 
 export async function requireBlogRole(

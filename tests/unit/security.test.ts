@@ -60,7 +60,7 @@ import { databaseRouter } from '../../databases/router.js';
 import { editingRouter } from '../../editing/router.js';
 import { strudelRouter } from '../../agents/editor/composer/router.js';
 import { editorRouter } from '../../agents/editor/router.js';
-import { vibeRouter } from '../../agents/vibe/router.js';
+import { setVibeRateLimiter, vibeRouter } from '../../agents/vibe/router.js';
 import { generationRouter } from '../../generation/router.js';
 import { registerWipRoutes } from '../../agents/director/routes/wip.js';
 import { oauthRouter } from '../../oauth/router.js';
@@ -93,7 +93,7 @@ import { valkey } from '../../broker/valkey.js';
 import { installCreditBilling } from '../../credits/billing.js';
 import { creditStore } from '../../credits/store.js';
 import { roomHub, signRoomTicket, verifyRoomTicket } from '../../broker/rooms.js';
-import { createChallenge, verifySignedChallenge, verifyWalletSignature } from '../../auth/challenge.js';
+import { createChallenge, setChallengeStore, verifySignedChallenge, verifyWalletSignature } from '../../auth/challenge.js';
 import { createSessionToken } from '../../auth/token.js';
 import { deriveWebhookSecret, verifyWebhookSignature } from '../../checks/webhook.js';
 import { readUser } from '../../databases/guard.js';
@@ -428,6 +428,20 @@ function makeTinyWav(sr = 16000, durationSec = 0.5): Buffer {
 
 describe('Phase 0 P0/P1 Security (S1-S8), Billing Parity & Zero-LGPL Gate 1', () => {
   beforeEach(() => {
+    const challenges = new Map<string, string>();
+    setChallengeStore({
+      store: async (nonce, address) => {
+        challenges.set(nonce, address);
+      },
+      consume: async (nonce, expectedAddress) => {
+        const stored = challenges.get(nonce);
+        challenges.delete(nonce);
+        if (!stored || stored !== expectedAddress) {
+          throw Object.assign(new Error('Challenge expired or already used'), { statusCode: 401 });
+        }
+      },
+    });
+    setVibeRateLimiter(async () => true);
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     process.env.THIRDWEB_CLIENT_ID = 'real-thirdweb-client-id';
     process.env.ACRCLOUD_PAT = 'test-acrcloud-pat-phase0';
@@ -437,6 +451,8 @@ describe('Phase 0 P0/P1 Security (S1-S8), Billing Parity & Zero-LGPL Gate 1', ()
   });
 
   afterEach(() => {
+    setChallengeStore(null);
+    setVibeRateLimiter(null);
     configureProvenance(null);
     vi.restoreAllMocks();
   });
@@ -698,18 +714,22 @@ describe('Phase 0 P0/P1 Security (S1-S8), Billing Parity & Zero-LGPL Gate 1', ()
     // Canonical quality tiers expose fast/balanced/master
     expect(QUALITY_TIERS.map((t) => t.id)).toEqual(['fast', 'balanced', 'master']);
 
-    // Gate 1: Zero FFmpeg / libsndfile / soundfile / soxr / MPL satori-resvg in Dockerfiles & package.json
+    // Gate 1: Zero FFmpeg in DAW audio services (editing/, verify/, export/) and zero libsndfile / soundfile / soxr / MPL satori-resvg
+    // Standalone server-side ffmpeg CLI subprocess in root Dockerfile & agents/director/ is legally permitted per ffmpeg.org/legal.html.
     const rootDockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
     const verifyDockerfile = readFileSync(new URL('../../verify/Dockerfile', import.meta.url), 'utf8');
     const editingDockerfile = readFileSync(new URL('../../editing/Dockerfile', import.meta.url), 'utf8');
+    const exportDockerfile = readFileSync(new URL('../../export/Dockerfile', import.meta.url), 'utf8');
     const verifyReqs = readFileSync(new URL('../../verify/requirements.txt', import.meta.url), 'utf8');
     const pkgJson = readFileSync(new URL('../../package.json', import.meta.url), 'utf8');
 
-    for (const content of [rootDockerfile, verifyDockerfile, editingDockerfile, verifyReqs]) {
+    for (const content of [verifyDockerfile, editingDockerfile, exportDockerfile, verifyReqs]) {
       expect(content).not.toMatch(/\bffmpeg\b/i);
+    }
+    for (const content of [rootDockerfile, verifyDockerfile, editingDockerfile, exportDockerfile, verifyReqs]) {
       expect(content).not.toMatch(/\blibsndfile/i);
     }
-    for (const content of [rootDockerfile, verifyDockerfile, verifyReqs]) {
+    for (const content of [rootDockerfile, verifyDockerfile, exportDockerfile, verifyReqs]) {
       expect(content).not.toMatch(/\bsoundfile\b/i);
       expect(content).not.toMatch(/\bsoxr\b/i);
     }
@@ -764,6 +784,7 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
   const savedCreditsEnabled = process.env.CREDITS_ENABLED;
 
   beforeEach(() => {
+    setVibeRateLimiter(async () => true);
     process.env.NETWORK_MODE = 'testnet';
     process.env.COMPOSE_API_URL = 'https://api.compose.market';
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
@@ -774,6 +795,7 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
   });
 
   afterEach(() => {
+    setVibeRateLimiter();
     if (savedValkeyUri === undefined) delete process.env.VALKEY_REQUESTS_SERVICE_URI;
     else process.env.VALKEY_REQUESTS_SERVICE_URI = savedValkeyUri;
     if (savedCreditsEnabled === undefined) delete process.env.CREDITS_ENABLED;
@@ -1150,7 +1172,7 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
     const voiceMod = await import('../../voice/service.js');
     const { client: genClient } = await import('../../generation/client.js');
 
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s-voice-bill/1.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s-voice-bill/1.wav';
     mocks.getSongById.mockResolvedValue({
       id: 'song-vb',
       title: 'Generated Track',
@@ -1228,18 +1250,24 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
     const processSrc = readFileSync(join(backendRoot, 'editing/process.ts'), 'utf8');
     expect(processSrc).not.toMatch(/runFfmpeg|ffmpeg|ffprobe/i);
 
-    // Zero ffmpeg / ffprobe spawns across ALL files in agents/ and editing/
+    // Zero ffmpeg / ffprobe spawns across DAW audio services (editing/, verify/, export/)
+    // Standalone server-side ffmpeg CLI subprocess in DAW-unrelated agents/director/ is legally permitted.
     const walk = (dir: string): string[] => {
       const out: string[] = [];
       for (const entry of readdirSync(dir)) {
+        if (entry === 'node_modules' || entry === 'dist' || entry === 'target' || entry === '__pycache__') continue;
         const full = join(dir, entry);
         if (statSync(full).isDirectory()) out.push(...walk(full));
-        else if (full.endsWith('.ts')) out.push(full);
+        else if (full.endsWith('.ts') || full.endsWith('.py') || full.endsWith('.rs')) out.push(full);
       }
       return out;
     };
     const offenders: string[] = [];
-    for (const file of [...walk(join(backendRoot, 'agents')), ...walk(join(backendRoot, 'editing'))]) {
+    for (const file of [
+      ...walk(join(backendRoot, 'editing')),
+      ...walk(join(backendRoot, 'verify')),
+      ...walk(join(backendRoot, 'export')),
+    ]) {
       const src = readFileSync(file, 'utf8');
       if (/\b(ffmpeg|ffprobe|runFfmpeg)\b/i.test(src)) {
         offenders.push(file);

@@ -15,7 +15,18 @@ if v then redis.call('DEL', KEYS[1]) end
 return v`;
 
 const evmPublicClients = new Map<string, ReturnType<typeof createPublicClient>>();
-const localChallengeNonces = new Map<string, { address: string; exp: number }>();
+
+export interface ChallengeStore {
+  store(nonce: string, address: string, ttlSec: number): Promise<void>;
+  consume(nonce: string, expectedAddress: string): Promise<void>;
+}
+
+let customChallengeStore: ChallengeStore | null = null;
+
+/** Clean DI hook for unit tests without process-local production fallbacks. */
+export function setChallengeStore(store: ChallengeStore | null): void {
+  customChallengeStore = store;
+}
 
 interface Challenge {
   address: string;
@@ -53,55 +64,39 @@ function getValkeyClient() {
   return Object.hasOwn(valkeyBroker, 'valkey') ? valkeyBroker.valkey : undefined;
 }
 
-function shouldUseValkey(): boolean {
-  const client = getValkeyClient() as
-    | {
-        set?: { mock?: unknown };
-        getdel?: { mock?: unknown };
-        eval?: { mock?: unknown };
-      }
-    | undefined;
-  if (!process.env.VITEST) return Boolean(client);
-  return Boolean(client?.set?.mock && (client?.getdel?.mock || client?.eval?.mock));
-}
-
-async function storeChallengeNonce(nonce: string, address: string, exp: number): Promise<void> {
-  if (shouldUseValkey()) {
-    const client = getValkeyClient();
-    if (!client) throw new RequestError('Challenge store unavailable', 503);
-    await client.set(`auth:challenge:${nonce}`, address, 'EX', CHALLENGE_TTL_SEC);
+async function storeChallengeNonce(nonce: string, address: string): Promise<void> {
+  if (customChallengeStore) {
+    await customChallengeStore.store(nonce, address, CHALLENGE_TTL_SEC);
     return;
   }
-  const now = Date.now();
-  for (const [key, entry] of localChallengeNonces.entries()) {
-    if (entry.exp < now) localChallengeNonces.delete(key);
+  const client = getValkeyClient();
+  if (!client || typeof client.set !== 'function') {
+    throw new RequestError('Challenge store unavailable', 503);
   }
-  localChallengeNonces.set(nonce, { address, exp });
+  await client.set(`auth:challenge:${nonce}`, address, 'EX', CHALLENGE_TTL_SEC);
 }
 
 async function consumeChallengeNonce(nonce: string, expectedAddress: string): Promise<void> {
-  if (shouldUseValkey()) {
-    const key = `auth:challenge:${nonce}`;
-    const rawClient = getValkeyClient();
-    if (!rawClient) throw new RequestError('Challenge store unavailable', 503);
-    const client = rawClient as unknown as {
-      getdel?: ((k: string) => Promise<string | null>) & { mock?: unknown };
-      eval: (script: string, numKeys: number, k: string) => Promise<unknown>;
-    };
-    const useGetDel =
-      typeof client.getdel === 'function' && (!process.env.VITEST || Boolean(client.getdel.mock));
-    const stored = useGetDel
-      ? await client.getdel!(key)
-      : await client.eval(CONSUME_CHALLENGE_SCRIPT, 1, key);
-    if (stored !== expectedAddress) {
-      throw new RequestError('Sign-in challenge already used or expired', 401);
-    }
+  if (customChallengeStore) {
+    await customChallengeStore.consume(nonce, expectedAddress);
     return;
   }
-
-  const entry = localChallengeNonces.get(nonce);
-  localChallengeNonces.delete(nonce);
-  if (!entry || entry.address !== expectedAddress || entry.exp < Date.now()) {
+  const key = `auth:challenge:${nonce}`;
+  const rawClient = getValkeyClient();
+  if (!rawClient) throw new RequestError('Challenge store unavailable', 503);
+  const client = rawClient as unknown as {
+    getdel?: (k: string) => Promise<string | null>;
+    eval?: (script: string, numKeys: number, k: string) => Promise<unknown>;
+  };
+  let stored: unknown;
+  if (typeof client.getdel === 'function') {
+    stored = await client.getdel(key);
+  } else if (typeof client.eval === 'function') {
+    stored = await client.eval(CONSUME_CHALLENGE_SCRIPT, 1, key);
+  } else {
+    throw new RequestError('Challenge store unavailable', 503);
+  }
+  if (stored !== expectedAddress) {
     throw new RequestError('Sign-in challenge already used or expired', 401);
   }
 }
@@ -171,7 +166,7 @@ export async function createChallenge(rawAddress: string): Promise<{
     issuedAt,
     exp,
   } satisfies Challenge);
-  await storeChallengeNonce(nonce, parsed.value, exp);
+  await storeChallengeNonce(nonce, parsed.value);
   return { message, challengeToken, expiresAt: new Date(exp).toISOString() };
 }
 

@@ -49,7 +49,7 @@ export interface Identity {
 }
 
 function signingKey(): Buffer {
-  const secret = (process.env.THIRDWEB_WEBHOOK_SECRET || process.env.OAUTH_GITHUB_CLIENT_SECRET || '').trim();
+  const secret = (process.env.THIRDWEB_WEBHOOK_SECRET || '').trim();
   if (!secret) {
     throw Object.assign(new Error('Session signing secret is not configured'), { statusCode: 503 });
   }

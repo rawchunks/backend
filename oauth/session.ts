@@ -54,7 +54,7 @@ export async function mintThirdwebAuthResult(params: {
 
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(`Thirdweb enclave session issuance failed (${res.status}): ${text}`);
+    throw new Error(`Wallet session issuance failed (${res.status}): ${text}`);
   }
 
   return await res.json();
