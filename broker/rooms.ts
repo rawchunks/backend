@@ -1,32 +1,35 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { PassThrough, type Duplex } from 'node:stream';
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
-import { LoroDoc } from 'loro-crdt';
+import type { Redis } from 'ioredis';
+import { LoroDoc, decodeImportBlobMeta } from 'loro-crdt';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { z } from 'zod';
 import { readSignedSessionToken, type Payload } from '../auth/token.js';
-import { readUser } from '../databases/guard.js';
 import { normalizeAddress, parseAddress } from '../databases/address.js';
+import { songSql } from '../databases/client.js';
 import {
   getMemberRole,
   listMembers,
   removeMember,
   upsertMember,
 } from '../databases/dag.js';
+import { readUser } from '../databases/guard.js';
+import type { MemberRole } from '../databases/schema/members.js';
 import {
   getWalletPair,
   getWalletPairByAddressOrNickname,
   getWalletPairsByAddresses,
   type WalletPair,
 } from '../databases/users.js';
-import type { MemberRole } from '../databases/schema/members.js';
 import { subscribeChannel, valkey } from './valkey.js';
 
 export interface RoomTicketPayload {
   songId: string;
   userAddress: string;
   role: MemberRole;
+  peerId?: string;
   exp: number;
   iat?: number;
   jti: string;
@@ -51,6 +54,7 @@ export interface LoroUpdateEnvelope {
   songId: string;
   userAddress: string;
   clientId: string;
+  peerId?: string;
   updateB64: string;
   version?: string;
   origin?: string;
@@ -61,6 +65,7 @@ interface RoomPeer {
   id: string;
   userAddress: string;
   role: MemberRole;
+  peerId?: string;
   send: (payload: Record<string, unknown>) => void;
   sendBinary?: (payload: Buffer) => void;
   close: () => void;
@@ -72,24 +77,113 @@ export interface RoomSnapshotState {
   seq: number;
 }
 
+export interface PeerLease {
+  songId: string;
+  peerId: string;
+  userAddress: string;
+  role: MemberRole;
+  expiresAt: number;
+}
+
+export interface PeerLeaseStore {
+  mint(params: {
+    songId: string;
+    userAddress: string;
+    role: MemberRole;
+    clientId?: string;
+    ttlMs: number;
+  }): Promise<PeerLease>;
+  verify(params: {
+    songId: string;
+    peerId: string;
+    userAddress: string;
+    role: MemberRole;
+    ttlMs?: number;
+  }): Promise<boolean>;
+  revokeUser(songId: string, userAddress: string): Promise<void>;
+  revokeRoom(songId: string): Promise<void>;
+}
+
 interface RoomState {
   songId: string;
   seq: number;
   ops: LoroUpdateEnvelope[];
   doc: LoroDoc;
   hasLoroState: boolean;
+  hydrated: boolean;
+  hydrationPromise?: Promise<void>;
   opsSinceCompact: number;
   peers: Map<string, RoomPeer>;
   presence: Map<string, CursorPresence>;
+  peerOwners: Map<string, string>;
   stopValkeySub?: () => Promise<void>;
   idleTimer?: ReturnType<typeof setTimeout>;
+}
+
+interface ActiveStreamEntry {
+  songId: string;
+  room: RoomState;
+  streamKey: string;
+  groupName: string;
+  startId: string;
+  groupReady: boolean;
+  drainPending: boolean;
+}
+
+export interface StreamStore {
+  get: (key: string) => Promise<string | null>;
+  set: (key: string, value: string, expiryMode: 'EX', ttlSec: number) => Promise<unknown>;
+  incr: (key: string) => Promise<number>;
+  expire: (key: string, ttlSec: number) => Promise<unknown>;
+  xadd: (...args: string[]) => Promise<string | null>;
+  xrange: (key: string, start: string, end: string) => Promise<Array<[string, string[]]>>;
+  xgroup: (...args: string[]) => Promise<unknown>;
+  xreadgroup: (...args: Array<string | number>) => Promise<Array<[string, Array<[string, string[]]>]> | null>;
+  xack: (key: string, group: string, ...ids: string[]) => Promise<unknown>;
+  duplicate?: (options?: Record<string, unknown>) => StreamStore & {
+    quit?: () => Promise<unknown>;
+    disconnect?: () => void;
+    on?: (event: string, listener: (err: unknown) => void) => void;
+  };
 }
 
 const MAX_ROOM_OPS = 500;
 const ROOM_COMPACT_INTERVAL = 64;
 const MAX_UPDATE_BYTES = 2 * 1024 * 1024;
+const MAX_OPS_PER_UPDATE = 10_000;
+const MAX_CHANGES_PER_UPDATE = 512;
+const MAX_ROOM_TOTAL_OPS = 500_000;
+const MAX_SCHEMA_VERSION = 2;
+const MAX_ROOM_TRACKS = 256;
+const MAX_TEXT_CHARS = 256_000;
+const MAX_ROOM_JSON_BYTES = 16 * 1024 * 1024;
+const MAX_CONTAINER_ITEMS = 8_192;
+const LORO_MAGIC_0 = 0x6c; // 'l'
+const LORO_MAGIC_1 = 0x6f; // 'o'
+const LORO_MAGIC_2 = 0x72; // 'r'
+const LORO_MAGIC_3 = 0x6f; // 'o'
+
 export const WS_FRAME_LORO = 0x01;
 export const WS_FRAME_OPUS = 0x02;
+export const WS_FRAME_LORO_CHUNK = 0x03;
+export const WS_LORO_CHUNK_HEADER_BYTES = 9;
+export const WS_LORO_CHUNK_MAX_COUNT = 256;
+export const WS_LORO_CHUNK_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+export const WS_LORO_CHUNK_MAX_CONCURRENT = 4;
+export const WS_LORO_CHUNK_TTL_MS = 30_000;
+const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+const WS_RATE_LIMIT_WINDOW_MS = 10_000;
+const WS_RATE_LIMIT_MAX_MESSAGES = 120;
+const WS_RATE_LIMIT_MAX_CHUNKS = 300;
+const WS_OPUS_RATE_LIMIT_WINDOW_MS = 1_000;
+const WS_OPUS_RATE_LIMIT_MAX_FRAMES = 100;
+const WS_RATE_LIMIT_MAX_VIOLATIONS = 10;
+const STREAM_RECONNECT_BASE_MS = 200;
+const STREAM_RECONNECT_MAX_MS = 5_000;
+const STREAM_READ_BLOCK_MS = 500;
+export const ROOM_WS_SUBPROTOCOL = 'room';
+export const ROOM_TICKET_COOKIE = 'room_ticket';
+const WS_TICKET_PROTOCOL_PREFIX = 'ticket.';
 const MAX_WS_OPUS_BYTES = 16 * 1024;
 const TICKET_TTL_MS = 10 * 60_000;
 const REVOCATION_TTL_SEC = 600;
@@ -97,6 +191,8 @@ const REVOCATION_TTL_MS = REVOCATION_TTL_SEC * 1000;
 const ROOM_STATE_TTL_SEC = 604_800;
 const ROOM_IDLE_EVICT_MS = 300_000;
 const ROOM_INSTANCE_ID = randomUUID();
+const ROOM_JWT_KID = 'rawchunks';
+const TICKET_DOMAIN = 'room-ticket';
 
 const addMemberSchema = z.object({
   userAddress: z
@@ -139,117 +235,17 @@ const presenceSchema = z.object({
   bpm: z.number().finite().min(30).max(300).optional(),
 });
 
-const MOQ_INTERNAL_BASE_URL = 'http://moq:4443';
-const MOQ_INTERNAL_CERT_URL = `${MOQ_INTERNAL_BASE_URL}/certificate.sha256`;
-const MOQ_CERT_HASH_TTL_MS = 60_000;
-const MOQ_JWT_KID = 'rawchunks';
-const TICKET_DOMAIN = 'room-ticket';
-
-let cachedMoqCertHash: { hash: string; expiresAt: number } | null = null;
-
-function stripWrappingQuotes(value: string): string {
-  let out = value.trim();
-  while (out.length > 0 && (out.startsWith('"') || out.startsWith("'"))) {
-    out = out.slice(1).trim();
-  }
-  while (out.length > 0 && (out.endsWith('"') || out.endsWith("'"))) {
-    out = out.slice(0, -1).trim();
-  }
-  return out;
-}
-
-function isValidRfc1123Hostname(host: string): boolean {
-  if (!host || host.length > 253) return false;
-  const labels = host.split('.');
-  if (labels.length === 0) return false;
-  for (const label of labels) {
-    if (label.length < 1 || label.length > 63) return false;
-    if (label.startsWith('-') || label.endsWith('-')) return false;
-    for (let i = 0; i < label.length; i++) {
-      const code = label.charCodeAt(i);
-      const isLower = code >= 97 && code <= 122;
-      const isDigit = code >= 48 && code <= 57;
-      const isDash = code === 45;
-      if (!isLower && !isDigit && !isDash) return false;
-    }
-  }
-  return true;
-}
-
-export function resolveMoqRelayUrl(): string {
-  const canonicalHost = 'rawchunks.space';
-  const cleaned = stripWrappingQuotes(process.env.PROJECT_DOMAIN || '');
-  let candidate = canonicalHost;
-  if (cleaned) {
-    if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) {
-      try {
-        candidate = stripWrappingQuotes(new URL(cleaned).hostname).toLowerCase();
-      } catch (err) {
-        console.warn('[Rooms] Invalid PROJECT_DOMAIN URL, using canonical hostname:', err);
-      }
-    } else {
-      const withoutPath = cleaned.split('/')[0] || '';
-      const withoutPort = withoutPath.split(':')[0] || '';
-      candidate = stripWrappingQuotes(withoutPort).toLowerCase();
-    }
-  }
-  if (candidate.endsWith('.')) {
-    candidate = candidate.slice(0, -1);
-  }
-  const host = isValidRfc1123Hostname(candidate) ? candidate : canonicalHost;
-  const relayHost = host.startsWith('moq.') ? host : `moq.${host}`;
-  return `https://${relayHost}:4443`;
-}
-
-export function clearMoqCertHashCache(): void {
-  cachedMoqCertHash = null;
-}
-
-export async function fetchMoqCertHash(fetchImpl?: typeof fetch): Promise<string | undefined> {
-  const now = Date.now();
-  if (!fetchImpl && cachedMoqCertHash && cachedMoqCertHash.expiresAt > now) {
-    return cachedMoqCertHash.hash;
-  }
-  if (!fetchImpl && process.env.VITEST) {
-    return undefined;
-  }
-  const doFetch = fetchImpl ?? globalThis.fetch;
-  if (typeof doFetch !== 'function') {
-    return cachedMoqCertHash && cachedMoqCertHash.expiresAt > now ? cachedMoqCertHash.hash : undefined;
-  }
-  try {
-    const res = await doFetch(MOQ_INTERNAL_CERT_URL, {
-      method: 'GET',
-      signal: AbortSignal.timeout(1500),
-    });
-    if (!res.ok) {
-      return cachedMoqCertHash && cachedMoqCertHash.expiresAt > now ? cachedMoqCertHash.hash : undefined;
-    }
-    const raw = (await res.text()).trim().toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(raw)) {
-      return cachedMoqCertHash && cachedMoqCertHash.expiresAt > now ? cachedMoqCertHash.hash : undefined;
-    }
-    if (!fetchImpl) {
-      cachedMoqCertHash = { hash: raw, expiresAt: now + MOQ_CERT_HASH_TTL_MS };
-    }
-    return raw;
-  } catch (err) {
-    console.warn('[Rooms] Failed to fetch MoQ certificate fingerprint:', err instanceof Error ? err.message : String(err));
-    return cachedMoqCertHash && cachedMoqCertHash.expiresAt > now ? cachedMoqCertHash.hash : undefined;
-  }
-}
-
 function warnRooms(context: string, err: unknown): void {
   console.warn(`[Rooms] ${context}:`, err instanceof Error ? err.message : String(err));
 }
 
-interface MoqJwtHeader {
+interface RoomJwtHeader {
   alg: 'HS256';
   typ: 'JWT';
   kid: string;
 }
 
-interface MoqJwtClaims {
+interface RoomJwtClaims {
   root: string;
   publish?: string[];
   subscribe: string[];
@@ -258,6 +254,7 @@ interface MoqJwtClaims {
   jti: string;
   sub: string;
   iss: string;
+  pid?: string;
 }
 
 function ticketKey(): Buffer {
@@ -268,74 +265,95 @@ function ticketKey(): Buffer {
   return createHmac('sha256', secret).update(TICKET_DOMAIN).digest();
 }
 
-async function sendMoqControl(
-  action: 'kick' | 'unrevoke' | 'close',
-  songId: string,
-  userAddress: string,
-  opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number; userAddresses?: string[] },
-): Promise<{ notified: boolean; status?: number }> {
-  const baseUrl = (opts?.relayUrl ?? MOQ_INTERNAL_BASE_URL).trim().replace(/\/+$/, '');
-  if (!baseUrl) return { notified: false };
-  if (!opts?.fetchImpl && !opts?.relayUrl && process.env.VITEST) {
-    return { notified: false };
-  }
-  const doFetch = opts?.fetchImpl ?? globalThis.fetch;
-  if (typeof doFetch !== 'function') return { notified: false };
-  const target = action === 'close' ? '*' : normalizeAddress(userAddress);
-  const ts = String(Math.floor(Date.now() / 1000));
-  let sig: string;
-  try {
-    sig = createHmac('sha256', ticketKey())
-      .update(`${action}:${songId}:${target}:${ts}`)
-      .digest('hex');
-  } catch (err) {
-    warnRooms(`sendMoqControl.${action}.sign(${songId})`, err);
-    return { notified: false };
-  }
-  const payload: Record<string, unknown> = { songId, userAddress: target, ts: Number(ts) };
-  if (action === 'close' && opts?.userAddresses && opts.userAddresses.length > 0) {
-    payload.userAddresses = opts.userAddresses.map(normalizeAddress);
+function isValidPeerIdString(raw: string): boolean {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 20) return false;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code < 48 || code > 57) return false;
   }
   try {
-    const res = await doFetch(`${baseUrl}/session/${encodeURIComponent(songId)}/${action}`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        [`x-room-${action}-ts`]: ts,
-        [`x-room-${action}-sig`]: sig,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(opts?.timeoutMs ?? 2000),
-    });
-    return { notified: res.ok, status: res.status };
-  } catch (err) {
-    warnRooms(`sendMoqControl.${action}.fetch(${songId})`, err);
-    return { notified: false };
+    return BigInt(raw) > 0n;
+  } catch {
+    return false;
   }
 }
 
-export async function notifyMoqKick(
-  songId: string,
-  userAddress: string,
-  opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-): Promise<{ notified: boolean; status?: number }> {
-  return sendMoqControl('kick', songId, userAddress, opts);
+function generatePeerId(): string {
+  // 48-bit random positive integer (1 .. 2^48) — safe in Postgres BIGINT, JS Number, and Loro u64 PeerID.
+  const n = randomBytes(6).readUIntBE(0, 6) + 1;
+  return String(n);
 }
 
-export async function notifyMoqUnrevoke(
-  songId: string,
-  userAddress: string,
-  opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-): Promise<{ notified: boolean; status?: number }> {
-  return sendMoqControl('unrevoke', songId, userAddress, opts);
-}
+export function createPostgresPeerLeaseStore(): PeerLeaseStore {
+  return {
+    async mint(params) {
+      const userAddress = normalizeAddress(params.userAddress);
+      const expiresAt = Date.now() + Math.max(10_000, params.ttlMs);
+      const expiresDate = new Date(expiresAt);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const peerId = generatePeerId();
+        const rows = await songSql`
+          INSERT INTO peer_leases (song_id, peer_id, user_address, role, client_id, expires_at, updated_at)
+          VALUES (${params.songId}, ${peerId}::bigint, ${userAddress}, ${params.role}, ${params.clientId ?? null}, ${expiresDate}, NOW())
+          ON CONFLICT (song_id, peer_id) DO NOTHING
+          RETURNING peer_id;
+        `;
+        if (Array.isArray(rows) && rows.length > 0) {
+          return {
+            songId: params.songId,
+            peerId,
+            userAddress,
+            role: params.role,
+            expiresAt,
+          };
+        }
+      }
+      throw Object.assign(new Error('Failed to allocate unique PeerID lease'), { statusCode: 503 });
+    },
 
-export async function notifyMoqClose(
-  songId: string,
-  userAddresses: string[] = [],
-  opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-): Promise<{ notified: boolean; status?: number }> {
-  return sendMoqControl('close', songId, '*', { ...opts, userAddresses });
+    async verify(params) {
+      if (!isValidPeerIdString(params.peerId)) return false;
+      const userAddress = normalizeAddress(params.userAddress);
+      const existing = await songSql`
+        SELECT user_address, role, expires_at
+        FROM peer_leases
+        WHERE song_id = ${params.songId} AND peer_id = ${params.peerId}::bigint
+        LIMIT 1;
+      `;
+      if (!Array.isArray(existing) || existing.length === 0) {
+        return false;
+      }
+      const row = existing[0] as { user_address?: string; role?: string; expires_at?: string | Date };
+      const ownerAddr = typeof row.user_address === 'string' ? normalizeAddress(row.user_address) : '';
+      const expMs = row.expires_at ? new Date(row.expires_at).getTime() : 0;
+      // Never reassign an existing or expired peer_id to a different user_address.
+      if (ownerAddr !== userAddress) {
+        return false;
+      }
+      if (expMs <= Date.now()) {
+        return false;
+      }
+      if (row.role && row.role !== params.role) {
+        return false;
+      }
+      return true;
+    },
+
+    async revokeUser(songId, userAddress) {
+      const target = normalizeAddress(userAddress);
+      await songSql`
+        DELETE FROM peer_leases
+        WHERE song_id = ${songId} AND user_address = ${target};
+      `;
+    },
+
+    async revokeRoom(songId) {
+      await songSql`
+        DELETE FROM peer_leases
+        WHERE song_id = ${songId};
+      `;
+    },
+  };
 }
 
 export function signRoomTicket(payload: Omit<RoomTicketPayload, 'exp' | 'jti'>, ttlMs = TICKET_TTL_MS): string {
@@ -347,8 +365,8 @@ export function signRoomTicket(payload: Omit<RoomTicketPayload, 'exp' | 'jti'>, 
       : Math.max(nowSec + 1, Math.floor((nowMs + ttlMs) / 1000));
   const cleanSongId = payload.songId.trim().replace(/^\/+|\/+$/g, '');
   const userAddress = normalizeAddress(payload.userAddress);
-  const header: MoqJwtHeader = { alg: 'HS256', typ: 'JWT', kid: MOQ_JWT_KID };
-  const claims: MoqJwtClaims = {
+  const header: RoomJwtHeader = { alg: 'HS256', typ: 'JWT', kid: ROOM_JWT_KID };
+  const claims: RoomJwtClaims = {
     root: `session/${cleanSongId}`,
     ...(payload.role !== 'viewer' ? { publish: ['**'] } : {}),
     subscribe: ['**'],
@@ -357,6 +375,7 @@ export function signRoomTicket(payload: Omit<RoomTicketPayload, 'exp' | 'jti'>, 
     jti: randomUUID(),
     sub: userAddress,
     iss: `rawchunks:${payload.role}`,
+    ...(payload.peerId && isValidPeerIdString(payload.peerId) ? { pid: payload.peerId } : {}),
   };
   const headerB64 = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
   const claimsB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
@@ -384,10 +403,10 @@ function parseVerifiedRoomTicket(token: string, expectedSongId?: string): RoomTi
     return null;
   }
   try {
-    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Partial<MoqJwtHeader>;
-    if (!header || header.alg !== 'HS256' || header.kid !== MOQ_JWT_KID) return null;
+    const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as Partial<RoomJwtHeader>;
+    if (!header || header.alg !== 'HS256' || header.kid !== ROOM_JWT_KID) return null;
 
-    const claims = JSON.parse(Buffer.from(claimsB64, 'base64url').toString('utf8')) as Partial<MoqJwtClaims>;
+    const claims = JSON.parse(Buffer.from(claimsB64, 'base64url').toString('utf8')) as Partial<RoomJwtClaims>;
     if (!claims || typeof claims.root !== 'string' || !claims.root.startsWith('session/')) return null;
     const songId = claims.root.slice('session/'.length);
     if (!songId || songId.includes('/')) return null;
@@ -403,6 +422,7 @@ function parseVerifiedRoomTicket(token: string, expectedSongId?: string): RoomTi
     if (!Array.isArray(claims.subscribe) || claims.subscribe.length === 0) return null;
     if (role === 'viewer' && claims.publish !== undefined) return null;
     if (role !== 'viewer' && (!Array.isArray(claims.publish) || claims.publish.length === 0)) return null;
+    if (claims.pid !== undefined && (typeof claims.pid !== 'string' || !isValidPeerIdString(claims.pid))) return null;
     if (expectedSongId && songId !== expectedSongId) return null;
     const userAddress = normalizeAddress(claims.sub);
     const tokenIat = typeof claims.iat === 'number' && Number.isFinite(claims.iat) ? claims.iat : undefined;
@@ -410,6 +430,7 @@ function parseVerifiedRoomTicket(token: string, expectedSongId?: string): RoomTi
       songId,
       userAddress,
       role,
+      ...(claims.pid ? { peerId: claims.pid } : {}),
       exp: claims.exp * 1000,
       ...(tokenIat !== undefined ? { iat: tokenIat } : {}),
       jti: claims.jti,
@@ -429,9 +450,225 @@ export function verifyRoomTicket(token: string, expectedSongId?: string): RoomTi
 }
 
 function hasLiveValkey(): boolean {
-  if (process.env.VITEST) return false;
   const uri = process.env.VALKEY_REQUESTS_SERVICE_URI || process.env.VALKEY_REQUESTS_HOST || '';
   return Boolean(uri && !uri.includes('127.0.0.1:1'));
+}
+
+function hasLoroMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 8 &&
+    bytes[0] === LORO_MAGIC_0 &&
+    bytes[1] === LORO_MAGIC_1 &&
+    bytes[2] === LORO_MAGIC_2 &&
+    bytes[3] === LORO_MAGIC_3
+  );
+}
+
+function parseSchemaVersionTag(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const digits = trimmed.startsWith('v') ? trimmed.slice(1) : trimmed;
+  if (!digits) return null;
+  for (let i = 0; i < digits.length; i++) {
+    const code = digits.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+  }
+  const num = Number(digits);
+  return Number.isSafeInteger(num) ? num : null;
+}
+
+function assertSchemaAndStateBounds(probe: LoroDoc, declaredVersion?: string): void {
+  if (declaredVersion !== undefined) {
+    const parsed = parseSchemaVersionTag(declaredVersion);
+    if (parsed !== null && (parsed < 1 || parsed > MAX_SCHEMA_VERSION)) {
+      throw Object.assign(new Error(`Unsupported Loro schema version: ${declaredVersion}`), { statusCode: 422 });
+    }
+  }
+  if (probe.opCount() > MAX_ROOM_TOTAL_OPS) {
+    throw Object.assign(new Error('Loro document exceeds maximum operation count'), { statusCode: 413 });
+  }
+  const state = probe.toJSON() as Record<string, unknown>;
+  if (!state || typeof state !== 'object') return;
+
+  const meta = state.meta as Record<string, unknown> | undefined;
+  const schemaVer =
+    meta && typeof meta === 'object' && 'schemaVersion' in meta
+      ? meta.schemaVersion
+      : 'schemaVersion' in state
+        ? state.schemaVersion
+        : undefined;
+  if (schemaVer !== undefined && schemaVer !== null) {
+    if (typeof schemaVer !== 'number' || !Number.isInteger(schemaVer) || schemaVer < 1 || schemaVer > MAX_SCHEMA_VERSION) {
+      throw Object.assign(new Error('Unsupported Loro document schema version'), { statusCode: 422 });
+    }
+  }
+
+  const tracks = state.tracks;
+  if (Array.isArray(tracks) && tracks.length > MAX_ROOM_TRACKS) {
+    throw Object.assign(new Error('Loro document exceeds maximum track count'), { statusCode: 413 });
+  }
+  if (tracks && typeof tracks === 'object' && !Array.isArray(tracks) && Object.keys(tracks).length > MAX_ROOM_TRACKS) {
+    throw Object.assign(new Error('Loro document exceeds maximum track count'), { statusCode: 413 });
+  }
+
+  for (const textKey of ['strudelCode', 'lyrics']) {
+    const val = state[textKey];
+    if (typeof val === 'string' && val.length > MAX_TEXT_CHARS) {
+      throw Object.assign(new Error(`Loro ${textKey} exceeds maximum length`), { statusCode: 413 });
+    }
+  }
+
+  // Bounded structural walk over materialized state: check per-track text & total serialized size budget.
+  let estimatedBytes = 0;
+  const stack: unknown[] = [state];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === null || current === undefined) continue;
+    if (typeof current === 'string') {
+      if (current.length > MAX_TEXT_CHARS) {
+        throw Object.assign(new Error('Loro text container exceeds maximum length'), { statusCode: 413 });
+      }
+      estimatedBytes += current.length + 2;
+    } else if (typeof current === 'number' || typeof current === 'boolean') {
+      estimatedBytes += 8;
+    } else if (Array.isArray(current)) {
+      if (current.length > MAX_CONTAINER_ITEMS) {
+        throw Object.assign(new Error('Loro list container exceeds maximum item count'), { statusCode: 413 });
+      }
+      estimatedBytes += 2;
+      for (let i = 0; i < current.length; i++) stack.push(current[i]);
+    } else if (typeof current === 'object') {
+      const entries = Object.entries(current as Record<string, unknown>);
+      if (entries.length > MAX_CONTAINER_ITEMS) {
+        throw Object.assign(new Error('Loro map container exceeds maximum key count'), { statusCode: 413 });
+      }
+      estimatedBytes += 2;
+      for (const [k, v] of entries) {
+        estimatedBytes += k.length + 4;
+        if ((k === 'strudelCode' || k === 'lyrics') && typeof v === 'string' && v.length > MAX_TEXT_CHARS) {
+          throw Object.assign(new Error(`Loro ${k} exceeds maximum length`), { statusCode: 413 });
+        }
+        stack.push(v);
+      }
+    }
+    if (estimatedBytes > MAX_ROOM_JSON_BYTES) {
+      throw Object.assign(new Error('Loro document state exceeds maximum room bounds'), { statusCode: 413 });
+    }
+  }
+}
+
+interface ParsedUpdateInspection {
+  authorPeers: string[];
+  deltaOps: number;
+  changeNum: number;
+}
+
+function inspectLoroUpdate(
+  room: RoomState,
+  bytes: Uint8Array,
+  maxBytes = MAX_UPDATE_BYTES,
+): ParsedUpdateInspection {
+  if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) {
+    throw Object.assign(new Error('Invalid or oversized Loro CRDT update payload'), {
+      statusCode: bytes.byteLength > maxBytes ? 413 : 400,
+    });
+  }
+  if (!hasLoroMagic(bytes)) {
+    throw Object.assign(new Error('Invalid Loro CRDT binary header'), { statusCode: 400 });
+  }
+  let meta: ReturnType<typeof decodeImportBlobMeta>;
+  try {
+    meta = decodeImportBlobMeta(bytes, true);
+  } catch {
+    throw Object.assign(new Error('Corrupt Loro CRDT update payload'), { statusCode: 400 });
+  }
+
+  const changeNum = typeof meta.changeNum === 'number' && Number.isFinite(meta.changeNum) ? meta.changeNum : 0;
+  if (changeNum > MAX_CHANGES_PER_UPDATE) {
+    throw Object.assign(new Error('Loro update exceeds change count cap'), { statusCode: 413 });
+  }
+
+  const currentVV = room.doc.version().toJSON();
+  const startVV = meta.partialStartVersionVector.toJSON();
+  const endVV = meta.partialEndVersionVector.toJSON();
+
+  const authorPeers: string[] = [];
+  let deltaOps = 0;
+
+  for (const [peerId, endCounter] of endVV.entries()) {
+    const existingCounter = currentVV.get(peerId) ?? 0;
+    if (endCounter > existingCounter) {
+      authorPeers.push(peerId);
+      const startCounter = Math.max(existingCounter, startVV.get(peerId) ?? 0);
+      deltaOps += Math.max(0, endCounter - startCounter);
+    }
+  }
+
+  if (deltaOps > MAX_OPS_PER_UPDATE) {
+    throw Object.assign(new Error('Loro update exceeds operation count cap'), { statusCode: 413 });
+  }
+
+  return { authorPeers, deltaOps, changeNum };
+}
+
+function validateLoroStateSandbox(room: RoomState, bytes: Uint8Array, declaredVersion?: string): void {
+  const probe = room.doc.fork();
+  try {
+    try {
+      probe.import(bytes);
+    } catch {
+      throw Object.assign(new Error('Corrupt Loro CRDT update payload'), { statusCode: 400 });
+    }
+    assertSchemaAndStateBounds(probe, declaredVersion);
+  } finally {
+    try {
+      probe.free();
+    } catch (err) {
+      warnRooms(`validateLoroStateSandbox.free(${room.songId})`, err);
+    }
+  }
+}
+
+function parseCookieHeader(rawHeader: string | undefined, name: string): string | null {
+  if (!rawHeader || typeof rawHeader !== 'string') return null;
+  const parts = rawHeader.split(';');
+  const prefix = `${name}=`;
+  for (const part of parts) {
+    const trimmed = part.trim();
+    if (trimmed.startsWith(prefix)) {
+      const value = trimmed.slice(prefix.length).trim();
+      if (!value) return null;
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return null;
+}
+
+function parseWsSubprotocolTicket(header: string | string[] | undefined): {
+  hasRoomProtocol: boolean;
+  ticket: string | null;
+} {
+  const raw = Array.isArray(header) ? header.join(',') : header;
+  if (!raw || typeof raw !== 'string') {
+    return { hasRoomProtocol: false, ticket: null };
+  }
+  let hasRoomProtocol = false;
+  let ticket: string | null = null;
+  for (const entry of raw.split(',')) {
+    const token = entry.trim();
+    if (!token) continue;
+    if (token === ROOM_WS_SUBPROTOCOL) {
+      hasRoomProtocol = true;
+    } else if (token.startsWith(WS_TICKET_PROTOCOL_PREFIX) && !ticket) {
+      const candidate = token.slice(WS_TICKET_PROTOCOL_PREFIX.length).trim();
+      if (candidate) ticket = candidate;
+    }
+  }
+  return { hasRoomProtocol, ticket };
 }
 
 export interface RoomTransport {
