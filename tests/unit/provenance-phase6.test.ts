@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import Fastify from 'fastify';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildC2paActions } from '../../editing/c2pa.js';
-import { DDEX_ERN_VERSION, buildDdexDisclosure, renderDdexXml } from '../../editing/ddex.js';
+import { DDEX_ERN_VERSION, buildDisclosure, renderDisclosureXml } from '../../editing/disclosure.js';
 
 const m = vi.hoisted(() => ({
   readSong: vi.fn(),
@@ -22,12 +22,11 @@ const m = vi.hoisted(() => ({
   setTaskContext: vi.fn(),
   persistAudioToR2: vi.fn(),
   waitForInFlightAudio: vi.fn(),
-  getLatestCommitId: vi.fn(),
-  getCommitById: vi.fn(),
+  getLatestSnapshotId: vi.fn(),
+  getSnapshotById: vi.fn(),
   getNextTakeNumber: vi.fn(),
   listTakesByIds: vi.fn(),
   getTakeById: vi.fn(),
-  listCommitsBySong: vi.fn(),
 }));
 
 vi.mock('../../databases/guard.js', () => ({
@@ -38,6 +37,10 @@ vi.mock('../../databases/dag.js', () => ({
   listSnapshots: m.listSnapshots,
   listLanes: m.listLanes,
   getBlob: m.getBlob,
+  getActiveBranch: vi.fn(async () => null),
+  getLatestSnapshotId: m.getLatestSnapshotId,
+  getSnapshotById: m.getSnapshotById,
+  computeSnapshotHash: () => '0'.repeat(64),
   commitSnapshot: vi.fn(),
   createBranch: vi.fn(),
   ensureMainBranch: vi.fn(),
@@ -61,11 +64,6 @@ vi.mock('../../databases/stems.js', () => ({
   listStemsBySong: m.listStemsBySong,
   createStem: vi.fn(),
   createStemsBatch: m.createStemsBatch,
-}));
-vi.mock('../../databases/commits.js', () => ({
-  getLatestCommitId: m.getLatestCommitId,
-  getCommitById: m.getCommitById,
-  listCommitsBySong: m.listCommitsBySong,
 }));
 vi.mock('../../generation/client.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../generation/client.js')>();
@@ -166,9 +164,9 @@ function makePcmWav(sampleRate = 16000, durationSec = 0.25): Buffer {
 beforeEach(() => {
   vi.clearAllMocks();
   m.waitForInFlightAudio.mockResolvedValue(undefined);
-  m.listCommitsBySong.mockResolvedValue([]);
-  m.getLatestCommitId.mockResolvedValue(null);
-  m.getCommitById.mockResolvedValue(null);
+  m.listSnapshots.mockResolvedValue([]);
+  m.getLatestSnapshotId.mockResolvedValue(null);
+  m.getSnapshotById.mockResolvedValue(null);
   m.getNextTakeNumber.mockResolvedValue(1);
   m.listTakesByIds.mockResolvedValue([]);
   m.getTakeById.mockResolvedValue(null);
@@ -298,7 +296,7 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
       expect(jsonRes.statusCode).toBe(200);
       const body = jsonRes.json();
       expect(body).toMatchObject({
-        schema: 'ddex-ern-4.3.2',
+        schema: 'c2pa-2.5+ddex-ern-4.3.2',
         ernVersion: '4.3.2',
         c2paSpecVersion: '2.5',
         songId: 'sng-ern',
@@ -313,22 +311,23 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
         },
         softBinding: { algorithm: 'audioseal.0.2.1', boundStemCount: 1 },
       });
+      expect(body.c2paManifestId).toBeNull();
       expect(Array.isArray(body.c2paActions?.data?.actions)).toBe(true);
 
       const xmlRes = await app.inject('/api/editing/dag/sng-ern/disclosure?format=xml');
       expect(xmlRes.statusCode).toBe(200);
       expect(xmlRes.headers['content-type']).toContain('application/xml');
-      expect(xmlRes.body).toContain('ReleaseProfileVersionId="ERN/4.3.2"');
+      expect(xmlRes.body).toContain('xmlns:ern="http://ddex.net/xml/ern/432"');
+      expect(xmlRes.body).toContain('ReleaseProfileVersionId="SimpleAudioSingle"');
+      expect(xmlRes.body).toContain('AvsVersionId="3"');
       expect(xmlRes.body).toContain('Neon Pulse &amp; Echo');
-      expect(xmlRes.body).toContain('<C2paSpecVersion>2.5</C2paSpecVersion>');
-      expect(xmlRes.body).toContain(`<MerkleRoot>${'e'.repeat(64)}</MerkleRoot>`);
-      expect(xmlRes.body).toContain('<Domain>Vocals</Domain><ContributionType>ai-generated</ContributionType>');
-      expect(xmlRes.body).toContain('<Domain>PostProduction</Domain><ContributionType>ai-assisted</ContributionType>');
+      expect(xmlRes.body).toContain('<ContainsAI>Partly</ContainsAI>');
+      expect(xmlRes.body).not.toContain('<rc:');
     } finally {
       await app.close();
     }
 
-    // Verify Phase 4B C2PA v2.5 Temporal ROI assertion + DDEX ERN 4.3.2 module + deploy.mjs manifest parity
+    // Verify Phase 4B C2PA v2.5 Temporal ROI assertion + DDEX ERN 4.3.2 disclosure module + deploy.mjs manifest parity
     expect(DDEX_ERN_VERSION).toBe('4.3.2');
     const c2pa = buildC2paActions({
       song: { id: 'sng-roi', title: 'ROI Track', creator: '0x1111' },
@@ -352,7 +351,7 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
       end: '24.000s',
     });
 
-    const disclosure432 = buildDdexDisclosure({
+    const disclosure43 = buildDisclosure({
       song: { id: 'sng-roi', title: 'ROI & Track', creator: '0x1111' },
       takes: [
         {
@@ -366,8 +365,9 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
         },
       ],
     });
-    expect(disclosure432.ernVersion).toBe('4.3.2');
-    expect(renderDdexXml(disclosure432)).toContain('ReleaseProfileVersionId="ERN/4.3.2"');
+    expect(disclosure43.ernVersion).toBe('4.3.2');
+    expect(renderDisclosureXml(disclosure43)).toContain('ReleaseProfileVersionId="SimpleAudioSingle"');
+    expect(renderDisclosureXml(disclosure43)).toContain('<ContainsAI>All</ContainsAI>');
 
     const deploySrc = readFileSync(join(process.cwd(), 'deploy.mjs'), 'utf8');
     expect(deploySrc).toContain('video:');
@@ -377,13 +377,64 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
     expect(deploySrc).toContain('ACESTEP_LM_MODEL_PATH');
     expect(deploySrc).toContain('DEFAULT_LM_MODEL');
 
-    // Pure AI disclosure check via canonical editing/ddex.ts (duplicate builder removed from generation/provenance.ts)
-    const pureAi = buildDdexDisclosure({
+    // Pure AI disclosure check via canonical editing/disclosure.ts
+    const pureAi = buildDisclosure({
       song: { id: 'sng-ai', title: 'Pure AI', creator: '0x2222' },
       takes: [{ id: 't1', task: 'text2music', model: 'acestep-v15-xl-turbo', is_active: true }],
     });
     expect(pureAi.c2paDigitalSourceType).toBe(TRAINED_ALGORITHMIC_MEDIA_URI);
-    expect(renderDdexXml(pureAi)).toContain('<ContainsAi>true</ContainsAi>');
+    expect(renderDisclosureXml(pureAi)).toContain('<ContainsAI>All</ContainsAI>');
+
+    // Signed/verified disclosure emits non-null c2paManifestId unlocking Export Modal verified seal (BE-7)
+    const { configureProvenance, generateSelfSignedChain } = await import('../../generation/provenance.js');
+    const chain = await generateSelfSignedChain();
+    configureProvenance(chain);
+    try {
+      const verifiedDisclosure = buildDisclosure({
+        song: { id: 'sng-signed', title: 'Signed Track', creator: '0x2222' },
+        takes: [{ id: 't1', task: 'text2music', model: 'acestep-v15-xl-turbo', is_active: true }],
+      });
+      expect(verifiedDisclosure.verified).toBe(true);
+      expect(verifiedDisclosure.c2paManifestId).toMatch(/^urn:c2pa:rawchunks:/);
+      expect(verifiedDisclosure.c2paSignedAt).toBeTruthy();
+    } finally {
+      configureProvenance(null);
+    }
+
+    // DAG mergeStates merges object arrays with string ids (tracks, devices, automationLanes) by id instead of overwriting
+    const { mergeStates } = await vi.importActual<typeof import('../../databases/dag.js')>('../../databases/dag.js');
+    const mergedState = mergeStates(
+      {
+        tracks: [
+          { id: 'trk-vox', volume: 0.8, mute: false },
+          { id: 'trk-drums', volume: 0.9, mute: false },
+        ],
+        automationLanes: [{ id: 'auto-1', param: 'vol', points: [0, 1] }],
+        devices: [{ id: 'dev-eq', kind: 'eq', bypass: false }],
+      },
+      {
+        tracks: [
+          { id: 'trk-vox', volume: 0.65 },
+          { id: 'trk-bass', volume: 0.85, mute: false },
+        ],
+        automationLanes: [{ id: 'auto-2', param: 'pan', points: [0.5] }],
+        devices: [{ id: 'dev-comp', kind: 'comp', bypass: false }],
+      },
+      'merge',
+    );
+    expect(mergedState.tracks).toEqual([
+      { id: 'trk-vox', volume: 0.65, mute: false },
+      { id: 'trk-drums', volume: 0.9, mute: false },
+      { id: 'trk-bass', volume: 0.85, mute: false },
+    ]);
+    expect(mergedState.automationLanes).toEqual([
+      { id: 'auto-1', param: 'vol', points: [0, 1] },
+      { id: 'auto-2', param: 'pan', points: [0.5] },
+    ]);
+    expect(mergedState.devices).toEqual([
+      { id: 'dev-eq', kind: 'eq', bypass: false },
+      { id: 'dev-comp', kind: 'comp', bypass: false },
+    ]);
   });
 });
 

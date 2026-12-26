@@ -4,7 +4,7 @@ import { sanitizeClientError } from '../broker/errors.js';
 import { DEFAULT_WIP_BRANCH, deleteWipState, getWipState } from '../broker/wip.js';
 import { readSong } from '../databases/guard.js';
 import { listTakesBySong } from '../databases/takes.js';
-import { buildDdexDisclosure, renderDdexXml } from './ddex.js';
+import { buildDisclosure, renderDisclosureJsonLd, renderDisclosureXml } from './disclosure.js';
 import {
   commitSnapshot,
   createBranch,
@@ -411,7 +411,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const query = z
         .object({
-          format: z.enum(['json', 'xml']).default('json'),
+          format: z.enum(['json', 'xml', 'jsonld']).default('json'),
           branchId: z.string().min(1).optional(),
         })
         .parse(request.query ?? {});
@@ -446,7 +446,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
           .map((row) => [row.hash, row]),
       );
 
-      const disclosure = buildDdexDisclosure({
+      const disclosure = buildDisclosure({
         song,
         branch: activeBranch,
         snapshot: headSnapshot,
@@ -457,7 +457,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
       });
 
       if (query.format === 'xml') {
-        const xml = renderDdexXml(disclosure);
+        const xml = renderDisclosureXml(disclosure);
         const safeId = songId
           .split('')
           .map((ch) => {
@@ -477,11 +477,16 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.send(xml);
       }
 
+      if (query.format === 'jsonld') {
+        reply.header('Content-Type', 'application/ld+json; charset=utf-8');
+        return reply.send(renderDisclosureJsonLd(disclosure));
+      }
+
       return reply.send(disclosure);
     } catch (err: any) {
       if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
-        error: sanitizeClientError(err, 'Failed to generate DDEX ERN 4.3.2 disclosure'),
+        error: sanitizeClientError(err, 'Failed to generate provenance disclosure'),
       });
     }
   });
