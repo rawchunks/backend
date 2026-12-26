@@ -2265,6 +2265,51 @@ def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_ove
     ]
     assert any(tok >= 32 for tok in samples), "top_p must not truncate to max_k on flat distributions"
 
+    # 4. apply_audio_repetition_penalty damps both A-A-A monotones and A-B-A-B oscillations, while preserving tail fadeout
+    seq_mono = types.SimpleNamespace(repetition_penalty=1.0)
+    for _ in range(6):
+        nv_mod._record_audio_code_history(seq_mono, 77, 1024)
+    seq_alt = types.SimpleNamespace(repetition_penalty=1.0)
+    for _ in range(5):
+        nv_mod._record_audio_code_history(seq_alt, 11, 1024)
+        nv_mod._record_audio_code_history(seq_alt, 22, 1024)
+    seq_tail = types.SimpleNamespace(repetition_penalty=1.0)
+    for _ in range(6):
+        nv_mod._record_audio_code_history(seq_tail, 99, 1024)
+
+    test_logits = torch.full((3, 1024), 10.0, dtype=torch.float32)
+    nv_mod.apply_audio_repetition_penalty(
+        test_logits,
+        [seq_mono, seq_alt, seq_tail],
+        1024,
+        [600, 600, 600],
+        [200, 200, 590],
+    )
+    assert float(test_logits[0, 77]) < 5.0  # 6x consecutive monotone strongly damped
+    assert float(test_logits[0, 500]) == pytest.approx(10.0)  # unseen codes untouched
+    assert float(test_logits[1, 11]) < 8.0 and float(test_logits[1, 22]) < 8.0  # A-B-A-B oscillation damped
+    assert float(test_logits[2, 99]) == pytest.approx(10.0)  # final fadeout tail untouched
+
+    # 4b. Coarse FSQ-cell alias damping: 8 distinct fine variants of cell 454 damp unseen alias 454+512*10;
+    #     normal musical phrasing within dead zone (<= 6 window hits, <= 3 consecutive) leaves unseen aliases untouched.
+    seq_coarse_drone = types.SimpleNamespace(repetition_penalty=1.0)
+    for k in range(8):
+        nv_mod._record_audio_code_history(seq_coarse_drone, 454 + 512 * k, 64000)
+    seq_healthy = types.SimpleNamespace(repetition_penalty=1.0)
+    for code in (100, 200, 100 + 512, 300, 100 + 1024):
+        nv_mod._record_audio_code_history(seq_healthy, code, 64000)
+    coarse_logits = torch.full((2, 64000), 10.0, dtype=torch.float32)
+    nv_mod.apply_audio_repetition_penalty(
+        coarse_logits,
+        [seq_coarse_drone, seq_healthy],
+        64000,
+        [900, 900],
+        [300, 300],
+    )
+    assert float(coarse_logits[0, 454 + 512 * 10]) < 6.0  # unseen fine alias of stuck coarse cell damped
+    assert float(coarse_logits[0, 500]) == pytest.approx(10.0)  # other coarse cells untouched
+    assert float(coarse_logits[1, 100 + 512 * 10]) == pytest.approx(10.0)  # within dead zone: zero distortion
+
     # 5. inference.py propagates explicit vocal_language into user_metadata for Phase 2 <think>
     inf_src = (OVERLAY_DIR / "acestep" / "inference.py").read_text(encoding="utf-8")
     assert "user_metadata['language'] = lang_clean" in inf_src

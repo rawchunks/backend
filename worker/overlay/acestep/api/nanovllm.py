@@ -1,6 +1,7 @@
 """Fast nanovllm decode acceleration, Blackwell sm_120 FlashAttention-2 & FP8 E4M3 KV cache, and 5Hz LM warmup."""
 from __future__ import annotations
 
+from collections import deque
 import contextvars
 import copy
 import os
@@ -20,6 +21,15 @@ DEFAULT_KV_CACHE_DTYPE = "bf16"
 DEFAULT_KV_MEMORY_UTILIZATION = 0.50
 DEFAULT_CONTINUOUS_BATCH_MAX_SEQS = 32
 FAST_NUCLEUS_TOP_K = 2048
+AUDIO_REPEAT_WINDOW = 32
+AUDIO_FREQUENCY_PENALTY = 0.45
+AUDIO_CONSECUTIVE_PENALTY = 0.65
+AUDIO_COARSE_FSQ_STRIDE = 512
+AUDIO_COARSE_WINDOW_FREE = 6
+AUDIO_COARSE_FREQ_PENALTY = 0.35
+AUDIO_COARSE_CONSEC_FREE = 3
+AUDIO_COARSE_CONSEC_PENALTY = 0.70
+AUDIO_FADEOUT_TAIL_CODES = 20
 _SUPPORTED_ATTENTION_BACKENDS = ("flash_attn_2", "sdpa")
 _FORBIDDEN_ATTENTION_BACKENDS = ("cutile", "cu_tile", "triton_cutile")
 
@@ -514,6 +524,171 @@ def _sync_remaining_fsm_states(seqs: list[Any], out_tokens: Any) -> None:
             if proc_id not in updated_procs:
                 upd(tok)
                 updated_procs.add(proc_id)
+
+
+def apply_audio_repetition_penalty(
+    logits: torch.Tensor,
+    cond_seqs: list[Any],
+    audio_count: int,
+    target_codes_list: list[Optional[int]],
+    codes_counts: list[int],
+    *,
+    window: int = AUDIO_REPEAT_WINDOW,
+    freq_penalty: float = AUDIO_FREQUENCY_PENALTY,
+    consec_penalty: float = AUDIO_CONSECUTIVE_PENALTY,
+    coarse_stride: int = AUDIO_COARSE_FSQ_STRIDE,
+    coarse_window_free: int = AUDIO_COARSE_WINDOW_FREE,
+    coarse_freq_penalty: float = AUDIO_COARSE_FREQ_PENALTY,
+    coarse_consec_free: int = AUDIO_COARSE_CONSEC_FREE,
+    coarse_consec_penalty: float = AUDIO_COARSE_CONSEC_PENALTY,
+    tail_codes: int = AUDIO_FADEOUT_TAIL_CODES,
+) -> None:
+    """Apply GPU-resident sliding-window frequency & consecutive-repeat damping on audio-code logits.
+
+    Breaks exact single-token loops (A A A...), multi-token oscillations (A B A B...), and coarse
+    FSQ-cell alias drones (fine variants sharing `code % 512` in ACE-Step's [8,8,8,5,5,5] codebook)
+    without hardcoding codebook token IDs, while leaving musical phrasing (via dead zones),
+    long-range chorus repetition, and natural end-of-track fadeouts untouched.
+    """
+    if audio_count <= 0 or not cond_seqs:
+        return
+
+    use_coarse = (
+        coarse_stride > 1
+        and audio_count % coarse_stride == 0
+        and (coarse_freq_penalty > 0.0 or coarse_consec_penalty > 0.0)
+    )
+
+    rep_rows: list[int] = []
+    rep_cols: list[int] = []
+    rep_vals: list[float] = []
+    pen_rows: list[int] = []
+    pen_cols: list[int] = []
+    pen_vals: list[float] = []
+    coarse_rows: list[int] = []
+    coarse_cells: list[int] = []
+    coarse_vals: list[float] = []
+
+    for i, (seq, tc, cc) in enumerate(zip(cond_seqs, target_codes_list, codes_counts)):
+        explicit_rep = getattr(seq, "repetition_penalty", None)
+        if explicit_rep is not None and float(explicit_rep) > 1.0:
+            seen = getattr(seq, "_rawchunks_audio_seen", None)
+            if seen:
+                rp = float(explicit_rep)
+                for col in seen:
+                    if 0 <= col < audio_count:
+                        rep_rows.append(i)
+                        rep_cols.append(col)
+                        rep_vals.append(rp)
+
+        in_fadeout_tail = tc is not None and tail_codes > 0 and cc >= max(0, tc - tail_codes)
+        if in_fadeout_tail or (
+            freq_penalty <= 0.0
+            and consec_penalty <= 0.0
+            and not use_coarse
+        ):
+            continue
+
+        hist = getattr(seq, "_rawchunks_audio_hist", None)
+        if not hist:
+            continue
+
+        counts: dict[int, int] = {}
+        cell_counts: dict[int, int] = {}
+        for col in hist:
+            if 0 <= col < audio_count:
+                counts[col] = counts.get(col, 0) + 1
+                if use_coarse:
+                    cell = col % coarse_stride
+                    cell_counts[cell] = cell_counts.get(cell, 0) + 1
+        if not counts:
+            continue
+
+        last_col = hist[-1]
+        consec_run = 0
+        for col in reversed(hist):
+            if col == last_col:
+                consec_run += 1
+            else:
+                break
+
+        for col, cnt in counts.items():
+            pen = freq_penalty * cnt
+            if col == last_col and consec_run >= 3 and consec_penalty > 0.0:
+                pen += consec_penalty * (consec_run - 2)
+            if pen > 0.0:
+                pen_rows.append(i)
+                pen_cols.append(col)
+                pen_vals.append(pen)
+
+        if use_coarse and cell_counts:
+            last_cell = last_col % coarse_stride
+            consec_cell = 0
+            for col in reversed(hist):
+                if 0 <= col < audio_count and (col % coarse_stride) == last_cell:
+                    consec_cell += 1
+                else:
+                    break
+
+            for cell, cnt in cell_counts.items():
+                cpen = 0.0
+                if coarse_freq_penalty > 0.0 and cnt > coarse_window_free:
+                    cpen += coarse_freq_penalty * (cnt - coarse_window_free)
+                if (
+                    cell == last_cell
+                    and coarse_consec_penalty > 0.0
+                    and consec_cell > coarse_consec_free
+                ):
+                    cpen += coarse_consec_penalty * (consec_cell - coarse_consec_free)
+                if cpen > 0.0:
+                    coarse_rows.append(i)
+                    coarse_cells.append(cell)
+                    coarse_vals.append(cpen)
+
+    if rep_rows:
+        r_idx = torch.tensor(rep_rows, device=logits.device, dtype=torch.long)
+        c_idx = torch.tensor(rep_cols, device=logits.device, dtype=torch.long)
+        rp_t = torch.tensor(rep_vals, device=logits.device, dtype=logits.dtype)
+        cur = logits[r_idx, c_idx]
+        logits[r_idx, c_idx] = torch.where(cur > 0, cur / rp_t, cur * rp_t)
+
+    if pen_rows:
+        r_idx = torch.tensor(pen_rows, device=logits.device, dtype=torch.long)
+        c_idx = torch.tensor(pen_cols, device=logits.device, dtype=torch.long)
+        p_t = torch.tensor(pen_vals, device=logits.device, dtype=logits.dtype)
+        logits[r_idx, c_idx] = logits[r_idx, c_idx] - p_t
+
+    if coarse_rows:
+        fine_count = audio_count // coarse_stride
+        cell_delta = torch.zeros((logits.size(0), coarse_stride), device=logits.device, dtype=logits.dtype)
+        cr_idx = torch.tensor(coarse_rows, device=logits.device, dtype=torch.long)
+        cc_idx = torch.tensor(coarse_cells, device=logits.device, dtype=torch.long)
+        cp_t = torch.tensor(coarse_vals, device=logits.device, dtype=logits.dtype)
+        cell_delta[cr_idx, cc_idx] = cp_t
+        logits[:, :audio_count].unflatten(1, (fine_count, coarse_stride)).sub_(cell_delta.unsqueeze(1))
+
+
+def _record_audio_code_history(
+    seq: Any,
+    local_code: int,
+    audio_count: int,
+    *,
+    window: int = AUDIO_REPEAT_WINDOW,
+) -> None:
+    if not (0 <= local_code < audio_count):
+        return
+    hist = getattr(seq, "_rawchunks_audio_hist", None)
+    if hist is None:
+        hist = deque(maxlen=max(1, int(window)))
+        setattr(seq, "_rawchunks_audio_hist", hist)
+    hist.append(local_code)
+    explicit_rep = getattr(seq, "repetition_penalty", None)
+    if explicit_rep is not None and float(explicit_rep) > 1.0:
+        seen = getattr(seq, "_rawchunks_audio_seen", None)
+        if seen is None:
+            seen = set()
+            setattr(seq, "_rawchunks_audio_seen", seen)
+        seen.add(local_code)
 
 
 def fast_nucleus_sample(
@@ -1108,7 +1283,6 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                     and not getattr(s, "is_unconditional", False)
                     and getattr(getattr(s, "logits_processor", None), "enabled", False)
                     and getattr(getattr(s, "logits_processor", None), "state", None) == FSMState.CODES_GENERATION
-                    and (s.repetition_penalty is None or s.repetition_penalty == 1.0)
                     for s in cond_seqs
                 ):
                     procs = [s.logits_processor for s in cond_seqs]
@@ -1157,6 +1331,13 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                         for i, (tc, pe) in enumerate(zip(target_codes_list, proc_eos_list)):
                             if tc is not None or pe is None:
                                 logits_cfg[i, audio_count] = float("-inf")
+                    apply_audio_repetition_penalty(
+                        logits_cfg,
+                        cond_seqs,
+                        audio_count,
+                        target_codes_list,
+                        codes_counts,
+                    )
                     codes_temps = [getattr(p, "codes_temperature", None) for p in procs]
                     use_sampler = any(
                         (s.top_k is not None and s.top_k > 0)
@@ -1206,7 +1387,9 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                         elif any_include_eos and tc is None and picked == audio_count:
                             token_id = pe
                         else:
-                            token_id = audio_start + int(picked)
+                            local_idx = int(picked)
+                            _record_audio_code_history(s, local_idx, audio_count)
+                            token_id = audio_start + local_idx
                         if s.logits_processor_update_state is not None:
                             proc_id = id(s.logits_processor)
                             if proc_id not in updated_procs:
