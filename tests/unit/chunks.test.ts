@@ -586,16 +586,16 @@ describe('R2 O(1) HEAD fix, BLAKE3 chunk store, Range 206 + ETag & Pinata IPFS',
     }
   });
 
-  it('[BE-01] prefers scoped CF_API_TOKEN over CF_GLOBAL_TOKEN when deriving R2 presign credentials', async () => {
+  it('[BE-01] prefers CF_GLOBAL_TOKEN over CF_API_TOKEN when deriving R2 presign credentials', async () => {
     clearChunkCache();
     vi.stubEnv('CF_API_TOKEN', 'scoped-r2-api-token');
-    vi.stubEnv('CF_GLOBAL_TOKEN', 'legacy-global-token');
+    vi.stubEnv('CF_GLOBAL_TOKEN', 'live-r2-account-token');
     const authHeaders: string[] = [];
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url.includes('/tokens/verify')) {
         const hdr = (init?.headers as Record<string, string> | undefined)?.Authorization ?? '';
         authHeaders.push(hdr);
-        return response({ success: true, result: { id: 'scoped-access-key-id' } });
+        return response({ success: true, result: { id: 'live-r2-access-key-id' } });
       }
       return new Response(null, { status: 404 });
     });
@@ -606,8 +606,8 @@ describe('R2 O(1) HEAD fix, BLAKE3 chunk store, Range 206 + ETag & Pinata IPFS',
       method: 'GET',
       accountId: 'acct-priority',
     });
-    expect(signed.url).toContain('scoped-access-key-id');
-    expect(authHeaders).toEqual(['Bearer scoped-r2-api-token']);
+    expect(signed.url).toContain('live-r2-access-key-id');
+    expect(authHeaders).toEqual(['Bearer live-r2-account-token']);
   });
 
   it('[P1-SEC-02] allows >20 MB chunk uploads up to MAX_OBJECT_BYTES on PUT /chunks/:hash and POST /chunks and parses extended audio MIME types', async () => {

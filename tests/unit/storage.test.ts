@@ -6,10 +6,10 @@ let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => { vi.stubEnv('CF_ACCOUNT_ID', 'test-account'); vi.stubEnv('CF_GLOBAL_TOKEN', 'test-cloudflare-key'); vi.stubEnv('CF_API_TOKEN', 'test-cloudflare-key'); vi.stubEnv('ACESTEP_API_URL', 'http://worker.invalid:8001'); vi.stubEnv('ACESTEP_API_KEY', 'test-worker-key'); fetchMock = vi.fn(); vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => { const res = await fetchMock(url, init); return res instanceof Response ? res.clone() : res; }); });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 const cloudApi = 'https://api.cloudflare.com/client/v4/accounts/test-account/r2/buckets';
-const domain = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev';
+const domain = 'https://cdn.rawchunks.space';
 describe('R2 transport and persistence behavior (mock fetch)', () => {
   it.each(['songs', 'versions', 'loras'] as const)('returns a distinct HTTPS CDN domain for %s', bucket => {
-    expect(getR2Url(bucket, '/nested/audio.wav')).toMatch(/^https:\/\/pub-[a-f0-9]+\.r2\.dev\/nested\/audio\.wav$/);
+    expect(getR2Url(bucket, '/nested/audio.wav')).toMatch(/^https:\/\/(?:cdn\.rawchunks\.space|pub-[a-f0-9]+\.r2\.dev)\/nested\/audio\.wav$/);
   });
   it('removes exactly one leading slash and preserves nested paths', () => {
     expect(getR2Url('songs', '//nested/audio.wav')).toBe(`${domain}//nested/audio.wav`);

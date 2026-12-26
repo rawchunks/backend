@@ -212,18 +212,25 @@ describe('Phase 1 & 2 media streaming, CORS direct stream, Range 8MB, and peak p
     const genDest = bucket.getR2Url('songs', `generated/${'4'.repeat(64)}/1.wav`);
     const flacSlice = Buffer.from('fLaC-streamed-direct-stem');
 
-    fetchMock.mockResolvedValueOnce(
-      new Response(flacSlice, {
-        status: 206,
-        headers: {
-          'content-type': 'audio/flac',
-          'content-range': 'bytes 0-24/1024000',
-          'content-length': String(flacSlice.byteLength),
-          'accept-ranges': 'bytes',
-          etag: '"r2-stem-etag"',
-        },
-      }),
-    );
+    fetchMock
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, result: { id: 'tok-id-b1' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(flacSlice, {
+          status: 206,
+          headers: {
+            'content-type': 'audio/flac',
+            'content-range': 'bytes 0-24/1024000',
+            'content-length': String(flacSlice.byteLength),
+            'accept-ranges': 'bytes',
+            etag: '"r2-stem-etag"',
+          },
+        }),
+      );
 
     const server = Fastify({ logger: false });
     server.get('/api/editing/audio/*', (req, reply) => r2.serveMedia(req, reply, stemDest, 'audio/flac'));
@@ -251,7 +258,7 @@ describe('Phase 1 & 2 media streaming, CORS direct stream, Range 8MB, and peak p
     expect(authRes.headers['cache-control']).toBe('private, max-age=300');
     expect(authRes.rawPayload.toString()).toBe('fLaC-streamed-direct-stem');
     expect(fetchMock).toHaveBeenCalledWith(
-      stemDest,
+      expect.stringMatching(/^https:\/\/0123456789abcdef0123456789abcdef\.r2\.cloudflarestorage\.com\/versions\/stems\/sep-abc-0\.flac\?.*X-Amz-Signature=/),
       expect.objectContaining({
         method: 'GET',
         headers: expect.objectContaining({ Range: 'bytes=0-8388607' }),

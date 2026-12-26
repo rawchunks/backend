@@ -1,10 +1,10 @@
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
 import { Readable } from 'node:stream';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { encodeWave, setInMemoryPeaks } from '../editing/audio.js';
 import { assertPublicUrl, isPrivateHost, readBoundedBody } from './http.js';
 import {
+  DEFAULT_READ_PRESIGN_TTL_SEC,
   MAX_OBJECT_BYTES,
   assertUploadInput,
   encodedKey,
@@ -12,8 +12,10 @@ import {
   getR2Url,
   hasR2Object,
   headR2Object,
+  isPrivateR2Bucket,
   objectKey,
   parseR2Url,
+  presignR2GetObject,
   putR2Object,
   request,
   type R2Bucket,
@@ -131,17 +133,18 @@ function internalMediaToken(): string | null {
 
 function detectPodIp(): string | null {
   const explicit = process.env.POD_IP?.trim();
-  if (explicit) return explicit;
-  if (!process.env.KUBERNETES_SERVICE_HOST) return null;
-  const ifaces = networkInterfaces();
-  for (const addrs of Object.values(ifaces)) {
-    for (const addr of addrs ?? []) {
-      if (addr.family === 'IPv4' && !addr.internal && isPrivateHost(addr.address)) {
-        return addr.address;
-      }
-    }
+  return explicit || null;
+}
+
+async function resolveR2ReadUrl(destination: string, method: 'GET' | 'HEAD' = 'GET'): Promise<string> {
+  const owned = parseR2Url(destination);
+  if (owned && isPrivateR2Bucket(owned.bucket)) {
+    return presignR2GetObject(owned.bucket, owned.key, {
+      method,
+      expiresInSec: DEFAULT_READ_PRESIGN_TTL_SEC,
+    });
   }
-  return null;
+  return destination;
 }
 
 function getLocalPodMediaUrl(destination: string): string | null {
@@ -962,11 +965,20 @@ export async function resolveInFlightAudio(
   if (local) return local;
   if (!hasValkeyConfig()) return null;
   try {
+    const blob = await readValkeyBlob(destination);
+    if (blob) {
+      const etag = computeMediaEtag(destination, blob.buffer);
+      cacheMediaEntry(destination, blob.buffer, blob.contentType, 120_000, etag);
+      return { ...blob, etag };
+    }
     const { valkeyWips } = await loadValkey();
-    const [workerSource, uploading] = await valkeyWips.mget(
-      `r2:inflight:${destination}`,
-      `r2:uploading:${destination}`,
-    );
+    const [workerSource, uploading] =
+      typeof valkeyWips.mget === 'function'
+        ? await valkeyWips.mget(`r2:inflight:${destination}`, `r2:uploading:${destination}`)
+        : await Promise.all([
+            valkeyWips.get(`r2:inflight:${destination}`),
+            valkeyWips.get(`r2:uploading:${destination}`),
+          ]);
     if (!workerSource && !uploading) return null;
     if (workerSource && workerSource !== destination) {
       const internalUrl = isInternalPodMediaUrl(workerSource);
@@ -1003,12 +1015,6 @@ export async function resolveInFlightAudio(
         }
         return { ...fetched, etag };
       }
-    }
-    const blob = await readValkeyBlob(destination);
-    if (blob) {
-      const etag = computeMediaEtag(destination, blob.buffer);
-      cacheMediaEntry(destination, blob.buffer, blob.contentType, 120_000, etag);
-      return { ...blob, etag };
     }
     const uploadingKey = `r2:uploading:${destination}`;
     for (let attempt = 0; attempt < 200; attempt++) {
@@ -1080,7 +1086,8 @@ async function streamR2Media(
       headers['If-Range'] = ifRange;
     }
 
-    const res = await fetch(destination, {
+    const upstreamUrl = await resolveR2ReadUrl(destination, 'GET');
+    const res = await fetch(upstreamUrl, {
       method: 'GET',
       headers,
       redirect: 'manual',
@@ -1171,6 +1178,16 @@ async function serveFinishedMedia(
 ): Promise<FastifyReply> {
   if (isAuthenticatedMediaRequest(request)) {
     return streamR2Media(request, reply, destination, defaultContentType);
+  }
+  const owned = parseR2Url(destination);
+  if (owned && isPrivateR2Bucket(owned.bucket)) {
+    const signedUrl = await presignR2GetObject(owned.bucket, owned.key, {
+      method: 'GET',
+      expiresInSec: DEFAULT_READ_PRESIGN_TTL_SEC,
+    });
+    setMediaCrossOriginHeaders(request, reply);
+    reply.header('Cache-Control', 'private, no-store');
+    return reply.redirect(signedUrl, 302);
   }
   setMediaCrossOriginHeaders(request, reply);
   reply.header('Cache-Control', redirectCacheControl);
@@ -1313,7 +1330,13 @@ export async function readAudio(
       const localAfterWait = await readLocalMedia(sourceUrl);
       if (localAfterWait) return localAfterWait;
     }
-    let { url, workerOrigin } = sourceLocation(sourceUrl);
+    const fetchTarget = owned && isPrivateR2Bucket(owned.bucket)
+      ? await presignR2GetObject(owned.bucket, owned.key, {
+          method: 'GET',
+          expiresInSec: DEFAULT_READ_PRESIGN_TTL_SEC,
+        })
+      : sourceUrl;
+    let { url, workerOrigin } = sourceLocation(fetchTarget);
     let redirectCount = 0;
     const download = async (): Promise<{ buffer: Buffer; contentType: string }> => {
       const isOwnedEdge = redirectCount === 0 && Boolean(owned);
@@ -1582,9 +1605,9 @@ export async function readAudioWaveSlice(
   const owned = parseR2Url(sourceUrl);
   if (!owned || !owned.key.toLowerCase().endsWith('.wav')) return null;
 
-  // Always issue HTTP Range reads against the public R2 edge URL: Cloudflare's REST API
-  // endpoint ignores Range headers and returns HTTP 200 with the full object body.
-  const targetUrl = sourceUrl;
+  // Issue HTTP Range reads against short-lived S3 SigV4 presigned GET URLs for private buckets
+  // (`versions`/`loras`) or the public R2 edge URL for `songs` — Cloudflare's REST API ignores Range.
+  const targetUrl = await resolveR2ReadUrl(sourceUrl, 'GET');
 
   try {
     let headBuf: Buffer | null = null;
@@ -1780,7 +1803,7 @@ export async function stageToR2(
       persisted = true;
       return uploaded;
     })
-    .finally(() => {
+    .finally(async () => {
       entry.uploading = false;
       cacheMediaEntry(destination, buf, contentType, persisted ? 180_000 : 600_000, entry.etag);
       setTimeout(() => {
@@ -1789,20 +1812,23 @@ export async function stageToR2(
         }
       }, persisted ? 120_000 : 600_000).unref?.();
       if (hasValkeyConfig()) {
-        void loadValkey()
-          .then(({ valkeyWips, valkeyCache }) =>
-            Promise.all([
-              persisted && inflightSource
-                ? valkeyWips.del(inflightKey, uploadingKey)
-                : !persisted && inflightSource
-                  ? valkeyWips.pipeline().set(inflightKey, inflightSource, 'EX', 600).del(uploadingKey).exec()
-                  : valkeyWips.del(uploadingKey),
-              persisted && hadValkeyBlob ? valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
-            ]),
-          )
-          .catch((err) => {
-            console.warn('[r2] Failed to clean stageToR2 Valkey markers:', destination, formatError(err));
-          });
+        try {
+          const { valkeyWips, valkeyCache } = await loadValkey();
+          const cleanup: Promise<unknown>[] = [
+            persisted && inflightSource
+              ? valkeyWips.del(inflightKey, uploadingKey)
+              : valkeyWips.del(uploadingKey),
+          ];
+          if (!persisted && inflightSource) {
+            cleanup.push(valkeyWips.pipeline().set(inflightKey, inflightSource, 'EX', 600).exec());
+          }
+          if (persisted && hadValkeyBlob) {
+            cleanup.push(valkeyCache.del(blobKey, ctKey, pendingKey));
+          }
+          await Promise.all(cleanup);
+        } catch (err) {
+          console.warn('[r2] Failed to clean stageToR2 Valkey markers:', destination, formatError(err));
+        }
       }
     });
   entry.uploadPromise = uploadPromise;
@@ -1936,25 +1962,32 @@ async function stageWorkerAudioToR2(
       if (hasValkeyConfig()) {
         const hadValkeyBlob = Boolean(valkeyWritePromise);
         const workerBinKey = persisted && localPath ? `worker:audio:bin:${localPath.slice(localPath.lastIndexOf('/') + 1)}` : null;
-        void loadValkey()
-          .then((mod) =>
-            Promise.all([
-              persisted
-                ? mod.valkeyWips.del(inflightKey, uploadingKey)
-                : mod.valkeyWips.pipeline().set(inflightKey, sourceUrl, 'EX', 600).del(uploadingKey).exec(),
-              persisted && hadValkeyBlob ? mod.valkeyCache.del(blobKey, ctKey, pendingKey) : Promise.resolve(),
-              workerBinKey
-                ? Promise.resolve()
-                    .then(() => mod.valkey.expire(workerBinKey, 60))
-                    .catch((err) => {
-                      console.warn('[r2] Failed to expire worker audio cache key:', workerBinKey, formatError(err));
-                    })
-                : Promise.resolve(),
-            ]),
-          )
-          .catch((err) => {
-            console.warn('[r2] Failed to clean worker stage Valkey markers:', destination, formatError(err));
-          });
+        try {
+          const mod = await loadValkey();
+          const cleanup: Promise<unknown>[] = [
+            persisted
+              ? mod.valkeyWips.del(inflightKey, uploadingKey)
+              : mod.valkeyWips.del(uploadingKey),
+          ];
+          if (!persisted) {
+            cleanup.push(mod.valkeyWips.pipeline().set(inflightKey, sourceUrl, 'EX', 600).exec());
+          }
+          if (persisted && hadValkeyBlob) {
+            cleanup.push(mod.valkeyCache.del(blobKey, ctKey, pendingKey));
+          }
+          if (workerBinKey) {
+            cleanup.push(
+              Promise.resolve()
+                .then(() => mod.valkey.expire(workerBinKey, 60))
+                .catch((err) => {
+                  console.warn('[r2] Failed to expire worker audio cache key:', workerBinKey, formatError(err));
+                }),
+            );
+          }
+          await Promise.all(cleanup);
+        } catch (err) {
+          console.warn('[r2] Failed to clean worker stage Valkey markers:', destination, formatError(err));
+        }
       }
     }
   })();

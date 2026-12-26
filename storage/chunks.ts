@@ -1,15 +1,19 @@
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { blake3 } from '@noble/hashes/blake3.js';
 import {
   MAX_OBJECT_BYTES,
+  MAX_READ_PRESIGN_TTL_SEC,
   assertUploadInput,
+  clearR2PresignCache,
   deleteFromR2,
   getR2Object,
   getR2Url,
   headR2Object,
   putR2Object,
   request as r2Request,
+  signR2Url,
+  type PresignCredentials,
   type R2Bucket,
 } from './bucket.js';
 
@@ -32,10 +36,7 @@ export interface ChunkMeta {
   url: string;
 }
 
-export interface S3PresignCredentials {
-  accessKeyId: string;
-  secretAccessKey: string;
-}
+export type S3PresignCredentials = PresignCredentials;
 
 export interface PresignChunkInput {
   hash: string;
@@ -80,7 +81,6 @@ const CHUNK_READ_CACHE_TTL_MS = 10 * 60 * 1000;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const DEFAULT_PRESIGN_TTL_SEC = 300;
 const MAX_STAGING_PRESIGN_TTL_SEC = 300;
-const MAX_PRESIGN_TTL_SEC = 3600;
 const STAGING_CHUNK_PREFIX = 'staging/chunks/';
 const ALLOWED_NON_AUDIO_CHUNK_TYPES = new Set([
   'application/octet-stream',
@@ -93,8 +93,6 @@ const ALLOWED_NON_AUDIO_CHUNK_TYPES = new Set([
 const chunkReadCache = new Map<string, Entry>();
 const chunkReadInFlight = new Map<string, Promise<CachedChunk | null>>();
 let chunkReadCacheBytes = 0;
-const presignCredCache = new Map<string, S3PresignCredentials>();
-const presignCredInFlight = new Map<string, Promise<S3PresignCredentials>>();
 
 function isLowerHexChar(code: number): boolean {
   return (code >= 48 && code <= 57) || (code >= 97 && code <= 102);
@@ -347,8 +345,7 @@ function getCachedChunk(bucket: R2Bucket, hash: string): CachedChunk | null {
 }
 
 export function clearPresignCredentialCache(): void {
-  presignCredCache.clear();
-  presignCredInFlight.clear();
+  clearR2PresignCache();
 }
 
 export function clearChunkCache(): void {
@@ -356,152 +353,6 @@ export function clearChunkCache(): void {
   chunkReadInFlight.clear();
   chunkReadCacheBytes = 0;
   clearPresignCredentialCache();
-}
-
-function getPresignToken(): string {
-  return (process.env.CF_API_TOKEN || process.env.CF_GLOBAL_TOKEN || '').trim();
-}
-
-async function fetchCloudflareTokenId(accountId: string, token: string): Promise<string> {
-  const endpoints = [
-    `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/tokens/verify`,
-    'https://api.cloudflare.com/client/v4/user/tokens/verify',
-  ];
-  let lastError = '';
-  for (const endpoint of endpoints) {
-    try {
-      const id = await r2Request(
-        endpoint,
-        {
-          method: 'GET',
-          headers: { Authorization: `Bearer ${token}` },
-        },
-        async (res) => {
-          if (!res.ok) {
-            lastError = `${res.status} ${res.statusText}`;
-            return null;
-          }
-          const data = (await res.json()) as { success?: boolean; result?: { id?: unknown } };
-          if (data?.success === true && typeof data.result?.id === 'string' && data.result.id.trim()) {
-            return data.result.id.trim();
-          }
-          lastError = 'invalid token verification response';
-          return null;
-        },
-      );
-      if (id) return id;
-    } catch (err: any) {
-      lastError = err?.message || String(err);
-    }
-  }
-  throw Object.assign(
-    new Error(`Failed to derive R2 S3 credentials from Cloudflare API token${lastError ? ` (${lastError})` : ''}`),
-    { statusCode: 503 },
-  );
-}
-
-async function resolvePresignCredentials(accountId: string): Promise<S3PresignCredentials> {
-  const token = getPresignToken();
-  if (!token) {
-    throw Object.assign(new Error('Cloudflare API token is not configured for R2 presigning'), { statusCode: 503 });
-  }
-  const secretAccessKey = createHash('sha256').update(token, 'utf8').digest('hex');
-  const cacheKey = `${accountId}:${secretAccessKey}`;
-  const cached = presignCredCache.get(cacheKey);
-  if (cached) return cached;
-
-  const inflight = presignCredInFlight.get(cacheKey);
-  if (inflight) return inflight;
-
-  const promise = fetchCloudflareTokenId(accountId, token)
-    .then((accessKeyId) => {
-      const creds: S3PresignCredentials = { accessKeyId, secretAccessKey };
-      if (presignCredCache.size >= 32) {
-        const oldest = presignCredCache.keys().next().value;
-        if (oldest !== undefined) presignCredCache.delete(oldest);
-      }
-      presignCredCache.set(cacheKey, creds);
-      return creds;
-    })
-    .finally(() => {
-      presignCredInFlight.delete(cacheKey);
-    });
-  presignCredInFlight.set(cacheKey, promise);
-  return promise;
-}
-
-function encodeRfc3986(value: string): string {
-  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`);
-}
-
-function hmacSha256(key: Buffer | string, data: string): Buffer {
-  return createHmac('sha256', key).update(data, 'utf8').digest();
-}
-
-function signR2PresignedUrl(params: {
-  method: 'PUT' | 'GET';
-  accountId: string;
-  bucket: string;
-  key: string;
-  expiresIn: number;
-  credentials: S3PresignCredentials;
-  signedHeaders?: Record<string, string>;
-  now?: Date;
-}): string {
-  const host = `${params.accountId}.r2.cloudflarestorage.com`;
-  const canonicalUri = `/${encodeRfc3986(params.bucket)}/${params.key.split('/').map(encodeRfc3986).join('/')}`;
-  const amzDate = (params.now ?? new Date()).toISOString().replace(/[:-]|\.\d{3}/g, '');
-  const dateStamp = amzDate.slice(0, 8);
-  const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
-
-  const headerEntries: Array<[string, string]> = (
-    [
-      ['host', host],
-      ...Object.entries(params.signedHeaders ?? {}).map(([k, v]): [string, string] => [
-        k.trim().toLowerCase(),
-        v.trim().replace(/\s+/g, ' '),
-      ]),
-    ] as Array<[string, string]>
-  ).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-
-  const signedHeaderNames = headerEntries.map(([k]) => k).join(';');
-  const canonicalHeaders = headerEntries.map(([k, v]) => `${k}:${v}\n`).join('');
-
-  const queryParams: Array<[string, string]> = [
-    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
-    ['X-Amz-Credential', `${params.credentials.accessKeyId}/${credentialScope}`],
-    ['X-Amz-Date', amzDate],
-    ['X-Amz-Expires', String(params.expiresIn)],
-    ['X-Amz-SignedHeaders', signedHeaderNames],
-  ];
-  const canonicalQuery = queryParams
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .sort()
-    .join('&');
-
-  const canonicalRequest = [
-    params.method,
-    canonicalUri,
-    canonicalQuery,
-    canonicalHeaders,
-    signedHeaderNames,
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    amzDate,
-    credentialScope,
-    createHash('sha256').update(canonicalRequest, 'utf8').digest('hex'),
-  ].join('\n');
-
-  const kDate = hmacSha256(`AWS4${params.credentials.secretAccessKey}`, dateStamp);
-  const kRegion = hmacSha256(kDate, 'auto');
-  const kService = hmacSha256(kRegion, 's3');
-  const kSigning = hmacSha256(kService, 'aws4_request');
-  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
-
-  return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
 }
 
 export async function presignChunkUrl(options: PresignChunkInput): Promise<PresignedChunkUrl> {
@@ -513,7 +364,7 @@ export async function presignChunkUrl(options: PresignChunkInput): Promise<Presi
   const canonicalKey = chunkKey(hash);
   const publicUrl = getR2Url(bucket, canonicalKey);
 
-  const maxTtl = options.method === 'PUT' ? MAX_STAGING_PRESIGN_TTL_SEC : MAX_PRESIGN_TTL_SEC;
+  const maxTtl = options.method === 'PUT' ? MAX_STAGING_PRESIGN_TTL_SEC : MAX_READ_PRESIGN_TTL_SEC;
   const expiresIn = options.expiresInSec ?? DEFAULT_PRESIGN_TTL_SEC;
   if (!Number.isSafeInteger(expiresIn) || expiresIn < 1 || expiresIn > maxTtl) {
     throw Object.assign(new Error(`expiresInSec must be an integer between 1 and ${maxTtl}`), {
@@ -557,23 +408,6 @@ export async function presignChunkUrl(options: PresignChunkInput): Promise<Presi
 
   const checksum = options.sha256 ? normalizeSha256ToBase64(options.sha256) : null;
 
-  const accountId = (options.accountId ?? process.env.CF_ACCOUNT_ID ?? '').trim();
-  if (!accountId) {
-    throw Object.assign(new Error('Cloudflare account ID is not configured for R2 presigning'), { statusCode: 503 });
-  }
-
-  let credentials: S3PresignCredentials;
-  if (options.credentials) {
-    const accessKeyId = options.credentials.accessKeyId?.trim();
-    const secretAccessKey = options.credentials.secretAccessKey?.trim();
-    if (!accessKeyId || !secretAccessKey) {
-      throw Object.assign(new Error('Invalid R2 presigning credentials'), { statusCode: 503 });
-    }
-    credentials = { accessKeyId, secretAccessKey };
-  } else {
-    credentials = await resolvePresignCredentials(accountId);
-  }
-
   if (options.method === 'PUT') {
     const stagedKey = stagingChunkKey(options.songId!);
     const headers: Record<string, string> = {
@@ -582,41 +416,43 @@ export async function presignChunkUrl(options: PresignChunkInput): Promise<Presi
       'If-None-Match': '*',
       ...(checksum ? { 'x-amz-checksum-sha256': checksum.base64 } : {}),
     };
-    const url = signR2PresignedUrl({
+    const signed = await signR2Url({
       method: 'PUT',
-      accountId,
       bucket,
       key: stagedKey,
-      expiresIn,
-      credentials,
+      expiresInSec: expiresIn,
       signedHeaders: headers,
+      credentials: options.credentials,
+      accountId: options.accountId,
+      requestImpl: r2Request,
     });
     return {
       hash,
       key: stagedKey,
       stagingKey: stagedKey,
       method: 'PUT',
-      url,
-      expiresIn,
+      url: signed.url,
+      expiresIn: signed.expiresIn,
       publicUrl: '',
-      headers,
+      headers: signed.headers,
     };
   }
 
-  const url = signR2PresignedUrl({
+  const signed = await signR2Url({
     method: 'GET',
-    accountId,
     bucket,
     key: canonicalKey,
-    expiresIn,
-    credentials,
+    expiresInSec: expiresIn,
+    credentials: options.credentials,
+    accountId: options.accountId,
+    requestImpl: r2Request,
   });
   return {
     hash,
     key: canonicalKey,
     method: 'GET',
-    url,
-    expiresIn,
+    url: signed.url,
+    expiresIn: signed.expiresIn,
     publicUrl,
     headers: {},
   };
@@ -725,25 +561,45 @@ export async function putChunk(
   let repairCorruptedObject = false;
   if (existing) {
     if (existing.size === buf.byteLength) {
-      try {
-        const fetched = await getR2Object(bucket, key);
-        if (blake3Hex(fetched.buffer) === hash) {
-          setCachedChunk(bucket, { buffer: buf, contentType, hash, etag });
-          return {
-            hash,
-            key,
-            size: existing.size,
-            contentType,
-            etag,
-            url,
-            deduplicated: true,
-          };
+      const metaBlake3 = existing.customMetadata?.blake3?.trim().toLowerCase() ?? '';
+      const storedEtag = (existing.etag ?? '').replace(/^W\//i, '').replaceAll('"', '').trim().toLowerCase();
+      const expectedMd5 = storedEtag ? createHash('md5').update(buf).digest('hex') : '';
+      if ((metaBlake3 && metaBlake3 === hash) || (storedEtag && storedEtag === expectedMd5)) {
+        setCachedChunk(bucket, { buffer: buf, contentType, hash, etag });
+        return {
+          hash,
+          key,
+          size: existing.size,
+          contentType,
+          etag,
+          url,
+          deduplicated: true,
+        };
+      }
+      if (storedEtag || metaBlake3) {
+        console.error(`[Chunks] Metadata/ETag mismatch on existing CAS object at "${key}", repairing with verified bytes`);
+        repairCorruptedObject = true;
+      } else {
+        try {
+          const fetched = await getR2Object(bucket, key);
+          if (blake3Hex(fetched.buffer) === hash) {
+            setCachedChunk(bucket, { buffer: buf, contentType, hash, etag });
+            return {
+              hash,
+              key,
+              size: existing.size,
+              contentType,
+              etag,
+              url,
+              deduplicated: true,
+            };
+          }
+          console.error(`[Chunks] Corrupted existing CAS object detected at "${key}", repairing with verified bytes`);
+          repairCorruptedObject = true;
+        } catch (err) {
+          console.warn(`[Chunks] Integrity verification read failed for existing "${key}", repairing:`, err);
+          repairCorruptedObject = true;
         }
-        console.error(`[Chunks] Corrupted existing CAS object detected at "${key}", repairing with verified bytes`);
-        repairCorruptedObject = true;
-      } catch (err) {
-        console.warn(`[Chunks] Integrity verification read failed for existing "${key}", repairing:`, err);
-        repairCorruptedObject = true;
       }
     } else {
       console.error(
