@@ -204,8 +204,8 @@ describe('Public vs private GET /api/editing/peaks caching & authorization', () 
     vi.stubEnv('NETWORK_MODE', 'testnet');
 
     const owner = '0x1111111111111111111111111111111111111111';
-    const publicSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/public-track/1.wav';
-    const privateSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/private-track/1.wav';
+    const publicSongUrl = 'https://cdn.rawchunks.space/generated/public-track/1.wav';
+    const privateSongUrl = 'https://cdn.rawchunks.space/generated/private-track/1.wav';
     const samplePeaks = { mins: [-0.5, -0.3], maxs: [0.6, 0.4], duration: 120 };
 
     const songsById = new Map<string, any>([
@@ -386,7 +386,7 @@ describe('Public vs private GET /api/editing/peaks caching & authorization', () 
     vi.stubEnv('NETWORK_MODE', 'testnet');
 
     const owner = '0x1111111111111111111111111111111111111111';
-    const makeUrl = (n: number) => `https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/cap-track-${n}/1.wav`;
+    const makeUrl = (n: number) => `https://cdn.rawchunks.space/generated/cap-track-${n}/1.wav`;
     const songsById = new Map<string, any>();
     for (let i = 1; i <= 17; i += 1) {
       songsById.set(`cap-song-${i}`, {
@@ -489,10 +489,10 @@ describe('Public vs private GET /api/editing/peaks caching & authorization', () 
     vi.stubEnv('TEST_CACHE_ENABLED', 'true');
 
     const owner = '0x1111111111111111111111111111111111111111';
-    const publicSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/pub-song-id/1.wav';
-    const privateSongUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/priv-song-id/1.wav';
-    const versionsPublicUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/edits/public-master.wav';
-    const versionsPrivateUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/edits/private-master.wav';
+    const publicSongUrl = 'https://cdn.rawchunks.space/generated/pub-song-id/1.wav';
+    const privateSongUrl = 'https://cdn.rawchunks.space/generated/priv-song-id/1.wav';
+    const versionsPublicUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/edits/public-master.wav';
+    const versionsPrivateUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/edits/private-master.wav';
     const samplePeaks = { mins: [-0.45, -0.25], maxs: [0.55, 0.35], duration: 96 };
 
     const songsById = new Map<string, any>([

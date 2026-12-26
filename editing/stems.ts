@@ -1,4 +1,5 @@
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
+import { runtime } from '../config.js';
 import { getSongById } from '../databases/songs.js';
 import { listStemsBySong } from '../databases/stems.js';
 import { DEMUCS_STEMS } from '../options/catalog.js';
@@ -7,6 +8,14 @@ import { getInMemoryPeaks } from './audio.js';
 import { canonicalUrl } from './lineage.js';
 
 const STEM_REFRESH_TTL_MS = 180_000;
+
+export function setBackgroundAutoStems(enabled: boolean): void {
+  runtime.backgroundAutoStemsEnabled = enabled;
+}
+
+export function isBackgroundAutoStemsEnabled(): boolean {
+  return runtime.backgroundAutoStemsEnabled;
+}
 
 export interface Refresh {
   taskId: string;
@@ -26,16 +35,8 @@ export interface Hooks {
     refresh?: boolean;
     refreshMasterUrl?: string;
     separatorMode?: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
-    separatorModel?:
-      | 'htdemucs'
-      | 'bs_roformer'
-      | 'duality_kara2'
-      | 'hybrid'
-      | 'stems_cpp'
-      | '6stem'
-      | 'drum_kit'
-      | 'dereverb'
-      | 'debleed';
+    separatorModel?: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+    quality?: 'fast' | 'studio';
     mimoPasses?: number;
     audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }) => Promise<any>;
@@ -267,7 +268,7 @@ export async function refreshExistingStems(
     return dispatched;
   });
 
-  if (!process.env.VITEST) {
+  if (runtime.backgroundAutoStemsEnabled) {
     for (const entry of tasks) {
       if (entry.status !== 'ready' && entry.status !== 'error') {
         void completeStemRefresh(hooks, songId, entry.taskId, entry.userAddress).catch(() => {});
@@ -283,7 +284,7 @@ export async function awaitSongStems(
   songId: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  if (process.env.VITEST || !songId) return;
+  if (!runtime.backgroundAutoStemsEnabled || !songId) return;
   let pending = inFlightAutoStems.get(songId);
   if (!pending) {
     pending = (async () => {

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { runtime } from '../config.js';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
 import { setCachedPeaks } from '../broker/wip.js';
 import { sanitizeTaskError } from '../broker/errors.js';
@@ -41,6 +42,7 @@ export interface Generate {
   voiceCoverStrength?: number;
   voicePitch?: 'auto' | number;
   voiceHarmony?: boolean;
+  fryCorrection?: number;
   tags?: string[];
   genres?: string[];
   production?: string[];
@@ -194,6 +196,7 @@ interface VoiceSwapSpec {
   blend: number;
   keepHarmonies: boolean;
   space: 'off' | 'front' | 'wide' | 'close';
+  fryCorrection?: number;
   watermarkCode: number;
 }
 
@@ -327,6 +330,10 @@ interface GenerationPrep {
 const generationPrepCache = new WeakMap<object, GenerationPrep>();
 const INTAKE_ORPHAN_ABORT_MS = 7_000;
 
+export function setPostFinalizeBackground(enabled: boolean): void {
+  runtime.postFinalizeBackgroundEnabled = enabled;
+}
+
 export class Service {
   /**
    * Read-only DB & worker readiness preparation that safely overlaps with billing preparation
@@ -450,6 +457,7 @@ export class Service {
             blend: 1.0,
             keepHarmonies: params.voiceHarmony ?? true,
             space: 'off',
+            fryCorrection: params.fryCorrection ?? 0,
             watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
           };
         } else {
@@ -475,6 +483,7 @@ export class Service {
               blend: 1.0,
               keepHarmonies: params.voiceHarmony ?? true,
               space: 'off',
+              fryCorrection: params.fryCorrection ?? 0,
               watermarkCode: resolved.watermarkCode ?? deriveWatermarkCode(resolved.canonicalId),
             };
           } else {
@@ -766,51 +775,109 @@ export class Service {
       if (ctx.voiceSwap && !ctx.swappedUrls) {
         onProgress?.(90);
         const swap = ctx.voiceSwap;
+        const isInstantSwap = swap.kind === 'instant' || (!swap.modelUrl && Boolean(swap.refAudioUrl));
         try {
-          const swapped = await guarded(assertLease, () =>
-            Promise.all(
-              ctx.urls!.map((srcUrl, index) =>
-                swap.kind === 'instant' || (!swap.modelUrl && swap.refAudioUrl)
-                  ? client.voiceInstant(
-                      {
-                        src_audio_path: srcUrl,
-                        ref_audio_path: swap.refAudioUrl!,
-                        ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
-                        ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
-                        pitch: swap.pitch,
-                        blend: swap.blend,
-                        keep_harmonies: swap.keepHarmonies,
-                        space: swap.space,
-                        audio_format: 'wav',
-                        watermark_code: swap.watermarkCode,
-                        wait: true,
-                      },
-                      { idempotencyKey: `${taskId}-instant-${index + 1}` },
-                    )
-                  : client.voiceSwap(
-                      {
-                        src_audio_path: srcUrl,
-                        model_url: swap.modelUrl!,
-                        model_digest: swap.modelDigest,
-                        ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
-                        ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
-                        ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
-                        ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
-                        pitch: swap.pitch,
-                        resemblance: swap.resemblance,
-                        blend: swap.blend,
-                        keep_harmonies: swap.keepHarmonies,
-                        space: swap.space,
-                        audio_format: 'wav',
-                        watermark_code: swap.watermarkCode,
-                        wait: true,
-                      },
-                      { idempotencyKey: `${taskId}-swap-${index + 1}` },
-                    ),
-              ),
-            ),
-          );
-          ctx.swappedUrls = swapped.map((item) => item.audio_url);
+          const sourceUrls = ctx.urls!;
+          const swappedUrls: string[] = [];
+          await guarded(assertLease, async () => {
+            if (sourceUrls.length === 1) {
+              const res = isInstantSwap
+                ? await client.voiceInstant(
+                    {
+                      src_audio_path: sourceUrls[0],
+                      ref_audio_path: swap.refAudioUrl!,
+                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                      pitch: swap.pitch,
+                      blend: swap.blend,
+                      keep_harmonies: swap.keepHarmonies,
+                      space: swap.space,
+                      fry_correction: swap.fryCorrection ?? 0,
+                      audio_format: 'wav',
+                      watermark_code: swap.watermarkCode,
+                      wait: true,
+                    },
+                    { idempotencyKey: `${taskId}-instant-1` },
+                  )
+                : await client.voiceSwap(
+                    {
+                      src_audio_path: sourceUrls[0],
+                      model_url: swap.modelUrl!,
+                      model_digest: swap.modelDigest,
+                      ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
+                      ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
+                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                      pitch: swap.pitch,
+                      resemblance: swap.resemblance,
+                      blend: swap.blend,
+                      keep_harmonies: swap.keepHarmonies,
+                      space: swap.space,
+                      fry_correction: swap.fryCorrection ?? 0,
+                      audio_format: 'wav',
+                      watermark_code: swap.watermarkCode,
+                      wait: true,
+                    },
+                    { idempotencyKey: `${taskId}-swap-1` },
+                  );
+              swappedUrls.push(res.audio_url);
+              return;
+            }
+
+            for (let offset = 0; offset < sourceUrls.length; offset += 2) {
+              const batch = sourceUrls.slice(offset, offset + 2);
+              const batchIdx = Math.floor(offset / 2) + 1;
+              const items = batch.map((srcUrl) => ({ src_audio_path: srcUrl }));
+              const res = isInstantSwap
+                ? await client.voiceInstant(
+                    {
+                      items,
+                      ref_audio_path: swap.refAudioUrl!,
+                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                      pitch: swap.pitch,
+                      blend: swap.blend,
+                      keep_harmonies: swap.keepHarmonies,
+                      space: swap.space,
+                      fry_correction: swap.fryCorrection ?? 0,
+                      audio_format: 'wav',
+                      watermark_code: swap.watermarkCode,
+                      wait: true,
+                    },
+                    { idempotencyKey: `${taskId}-instant-batch-${batchIdx}` },
+                  )
+                : await client.voiceSwap(
+                    {
+                      items,
+                      model_url: swap.modelUrl!,
+                      model_digest: swap.modelDigest,
+                      ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
+                      ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
+                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                      pitch: swap.pitch,
+                      resemblance: swap.resemblance,
+                      blend: swap.blend,
+                      keep_harmonies: swap.keepHarmonies,
+                      space: swap.space,
+                      fry_correction: swap.fryCorrection ?? 0,
+                      audio_format: 'wav',
+                      watermark_code: swap.watermarkCode,
+                      wait: true,
+                    },
+                    { idempotencyKey: `${taskId}-swap-batch-${batchIdx}` },
+                  );
+              const batchUrls = res.items?.length ? res.items.map((item) => item.audio_url) : [res.audio_url];
+              if (batchUrls.length !== batch.length) {
+                throw Object.assign(
+                  new Error(`Batched voice swap returned ${batchUrls.length} of ${batch.length} expected takes`),
+                  { statusCode: 502 },
+                );
+              }
+              swappedUrls.push(...batchUrls);
+            }
+          });
+          ctx.swappedUrls = swappedUrls;
           urlsChanged = true;
           onProgress?.(93);
         } catch (err: any) {
@@ -831,6 +898,9 @@ export class Service {
       const audioUrls = ctx.audioUrls ??= [];
       const identity = createHash('sha256').update(`${ctx.songId}:${taskId}`).digest('hex');
       const shouldSign = isProvenanceConfigured();
+      if (!shouldSign && runtime.requireProvenanceSigning) {
+        throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
+      }
       const persistedBuffers = new Map<number, { buffer: Buffer; contentType: string }>();
       const persistGenerated = async (index: number): Promise<string> => {
         const key = `generated/${identity}/${index + 1}.wav`;
@@ -850,11 +920,15 @@ export class Service {
               attestationId: typeof ctx.voice?.attestation_id === 'string' ? ctx.voice.attestation_id : null,
               watermarkCode: ctx.watermarkCode ?? null,
             });
-            if (signed.signed && signed.buffer.byteLength > 0) {
-              finalBuffer = signed.buffer;
+            if (!signed.signed || signed.buffer.byteLength === 0) {
+              throw Object.assign(new Error('Content provenance signing returned an unsigned audio buffer'), {
+                statusCode: 503,
+              });
             }
+            finalBuffer = signed.buffer;
           } catch (err) {
-            console.warn(`[Provenance] Pre-stage C2PA signing failed for ${key}:`, err instanceof Error ? err.message : err);
+            console.error(`[Provenance] Pre-stage C2PA signing failed for ${key}:`, err instanceof Error ? err.message : err);
+            throw err;
           }
           persistedBuffers.set(index, { buffer: finalBuffer, contentType: audio.contentType });
           // Never pass unsigned workerSource: pod-to-pod /internal/media and R2 must serve identical signed bytes.
@@ -1055,7 +1129,7 @@ export class Service {
         console.warn(`[Generation] Failed to settle completed task payment for ${taskId}:`, err instanceof Error ? err.message : err);
       });
 
-      const shouldIndexAllowlist = !process.env.VITEST;
+      const shouldIndexAllowlist = runtime.postFinalizeBackgroundEnabled;
       for (const item of finalizedTargets) {
         if (!isInstrumental && item.url) {
           void scribeQueue.enqueue(item.id, { priority: 'urgent' }).catch((err) => {
@@ -1074,7 +1148,7 @@ export class Service {
               void extractPeaks(workingBuffer, 512)
                 .then(async (peaks) => {
                   setInMemoryPeaks(item.url, peaks, 512);
-                  if (!process.env.VITEST || typeof (setCachedPeaks as { mock?: unknown }).mock === 'object') {
+                  if (runtime.postFinalizeBackgroundEnabled || typeof (setCachedPeaks as { mock?: unknown }).mock === 'object') {
                     await setCachedPeaks(item.url, peaks, 512);
                   }
                 })

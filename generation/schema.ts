@@ -11,6 +11,7 @@ export const generateSchema = z.object({
   voiceCoverStrength: z.number().finite().min(0).max(1).optional(),
   voicePitch: z.union([z.literal('auto'), z.number().int().min(-12).max(12)]).optional(),
   voiceHarmony: z.boolean().optional(),
+  fryCorrection: z.number().finite().min(0).max(1).optional(),
   tags: z.array(z.string()).optional(),
   genres: z.array(z.string()).optional(), production: z.array(z.string()).optional(), mood: z.array(z.string()).optional(), vocal: z.array(z.string()).optional(), instruments: instrumentTagsSchema.optional(),
   timeSignature: z.enum(['2', '3', '4', '6']).optional(),
