@@ -35,6 +35,9 @@ const m = vi.hoisted(() => ({
   getTaskContext: vi.fn(),
   setTaskContext: vi.fn(),
   subscribeTask: vi.fn(),
+  renderSynth: vi.fn(),
+  putChunk: vi.fn(),
+  recordBlob: vi.fn(),
 }));
 vi.mock('../../databases/stems.js', () => ({
   listStemsBySong: (...args: any[]) => m.listStemsBySong(...args),
@@ -86,6 +89,7 @@ vi.mock('../../databases/songs.js', () => ({
 }));
 vi.mock('../../storage/bucket.js', () => ({
   getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
+  presignPrivateR2UrlsDeep: async (value: unknown) => value,
   parseR2Url: (url: string) => {
     const prefix = 'https://r2.test/';
     if (!url.startsWith(prefix)) return null;
@@ -100,6 +104,13 @@ vi.mock('../../storage/r2.js', () => ({
   stageToR2: m.stageToR2,
   serveMedia: m.serveMedia,
   readAudio: (...args: any[]) => m.readAudio(...args),
+}));
+vi.mock('../../storage/chunks.js', () => ({
+  putChunk: (...args: any[]) => m.putChunk(...args),
+}));
+vi.mock('../../databases/dag.js', async (importOriginal) => ({
+  ...(await importOriginal<any>()),
+  recordBlob: (...args: any[]) => m.recordBlob(...args),
 }));
 const paymentMock = vi.hoisted(() => ({
   requireSessionPayment: vi.fn(() => async () => {}),
@@ -191,11 +202,10 @@ describe('editing Fastify task routes and payload contracts', () => {
     expect(result.statusCode).toBe(201); expect(m.createCommitSnapshot).toHaveBeenCalledWith(payload);
     expect(result.json()).toEqual({ success: true, commit: { id: 'c' } });
   });
-  it('accepts the editor commit endpoint and snapshot field', async () => {
+  it('returns 404 on retired POST /api/edit/commit route', async () => {
     const snapshot = { tracks: [], bpm: 120, duration: 60 };
     const result = await app.inject({ method: 'POST', url: '/api/edit/commit', payload: { ...base, message: 'checkpoint', snapshot } });
-    expect(result.statusCode).toBe(201);
-    expect(m.createCommitSnapshot).toHaveBeenCalledWith({ ...base, message: 'checkpoint', timelineSnapshot: snapshot });
+    expect(result.statusCode).toBe(404);
   });
   it('isolates stems synchronously via /isolate and defaults stemType to all', async () => {
     const resIsolate = await app.inject({ method: 'POST', url: '/api/edit/isolate', payload: base });
@@ -774,7 +784,7 @@ describe('editing Fastify status and track-management routes', () => {
     expect(paymentMock.bindTaskPayment).not.toHaveBeenCalled();
     expect(paymentMock.schedulePostCloseSettlement).toHaveBeenCalledWith(expect.anything(), expect.anything(), false, { reason: 'Worker failed' });
 
-    // 3. Cached /isolate reuses existing separated stems at 0 CR BEFORE requireSessionPayment (never charges or invokes worker)
+    // 3. Cached /isolate reuses existing 6-stem separated stems at 0 CR BEFORE requireSessionPayment (never charges or invokes worker)
     paymentMock.requireSessionPayment.mockClear();
     paymentMock.bindTaskPayment.mockClear();
     m.separateStems.mockClear();
@@ -783,6 +793,8 @@ describe('editing Fastify status and track-management routes', () => {
       { id: 'stm-voc', name: 'vocals', url: 'https://r2.test/versions/stems/vocals.wav' },
       { id: 'stm-drm', name: 'drums', url: 'https://r2.test/versions/stems/drums.wav' },
       { id: 'stm-bas', name: 'bass', url: 'https://r2.test/versions/stems/bass.wav' },
+      { id: 'stm-gtr', name: 'guitar', url: 'https://r2.test/versions/stems/guitar.wav' },
+      { id: 'stm-pno', name: 'piano', url: 'https://r2.test/versions/stems/piano.wav' },
       { id: 'stm-oth', name: 'other', url: 'https://r2.test/versions/stems/other.wav' },
     ]);
     const cachedIso = await app.inject({
@@ -792,7 +804,7 @@ describe('editing Fastify status and track-management routes', () => {
     });
     expect(cachedIso.statusCode).toBe(200);
     expect(cachedIso.json()).toMatchObject({ status: 'ready', cached: true, songId: 'song-1', task: 'extract' });
-    expect(cachedIso.json().stems).toHaveLength(4);
+    expect(cachedIso.json().stems).toHaveLength(6);
     expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
     expect(m.separateStems).not.toHaveBeenCalled();
     expect(paymentMock.bindTaskPayment).not.toHaveBeenCalled();
@@ -833,12 +845,14 @@ describe('editing Fastify status and track-management routes', () => {
     expect(deniedRes.statusCode).toBe(403);
     expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
 
-    // 3. Cached /isolate reuses existing separated stems at 0 CR BEFORE requireSessionPayment
+    // 3. Cached /isolate reuses existing 6-stem separated stems at 0 CR BEFORE requireSessionPayment
     paymentMock.requireSessionPayment.mockClear();
     m.listStemsBySong.mockResolvedValueOnce([
       { id: 'stm-voc', name: 'vocals', url: 'https://r2.test/versions/stems/vocals.wav' },
       { id: 'stm-drm', name: 'drums', url: 'https://r2.test/versions/stems/drums.wav' },
       { id: 'stm-bas', name: 'bass', url: 'https://r2.test/versions/stems/bass.wav' },
+      { id: 'stm-gtr', name: 'guitar', url: 'https://r2.test/versions/stems/guitar.wav' },
+      { id: 'stm-pno', name: 'piano', url: 'https://r2.test/versions/stems/piano.wav' },
       { id: 'stm-oth', name: 'other', url: 'https://r2.test/versions/stems/other.wav' },
     ]);
     const cachedAuthed = await app.inject({
@@ -888,6 +902,16 @@ describe('editing Fastify status and track-management routes', () => {
         fryCorrection: 0.7,
       }),
     );
+
+    // P0-4: boolean fryCorrection is rejected with 400 BEFORE payment admission (strict numeric 0..1)
+    paymentMock.requireSessionPayment.mockClear();
+    const boolFryRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/remix',
+      payload: { ...base, prompt: 'warm soul vocal', fryCorrection: true },
+    });
+    expect(boolFryRes.statusCode).toBe(400);
+    expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
   });
 
   it('bounds cancelEditTask worker ack latency (< 350ms) when Cloud Run stalls while keeping worker cancel in-flight', async () => {
@@ -971,7 +995,6 @@ describe('editing Fastify status and track-management routes', () => {
     for (const url of [
       '/api/edit/slice',
       '/api/edit/activate',
-      '/api/edit/commit',
       '/api/edit/source',
       '/api/edit/reset',
     ]) {
@@ -1162,14 +1185,26 @@ describe('editing Fastify status and track-management routes', () => {
       expect.anything(),
     );
 
-    // 4. Generative non-Demucs stem extract (guitar, balanced x 1 = 30000; master x 1 = 40000)
+    // 4. 6-stem guitar extract bills isolate-6stem (30000); generative non-6-stem extract (strings) bills edit-extract
     paymentMock.requireSessionPayment.mockClear();
-    const genGuitar = await app.inject({
+    const sepGuitar = await app.inject({
       method: 'POST',
       url: '/api/edit/extract',
-      payload: { ...base, trackName: 'guitar', qualityTier: 'fast', batchSize: 1 },
+      payload: { ...base, trackName: 'guitar', qualityTier: 'master', batchSize: 2 },
     });
-    expect(genGuitar.statusCode).toBe(202);
+    expect(sepGuitar.statusCode).toBe(202);
+    expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
+      expect.objectContaining({ amountWei: '30000', action: 'isolate-6stem' }),
+      expect.anything(),
+    );
+
+    paymentMock.requireSessionPayment.mockClear();
+    const genStrings = await app.inject({
+      method: 'POST',
+      url: '/api/edit/extract',
+      payload: { ...base, trackName: 'strings', qualityTier: 'fast', batchSize: 1 },
+    });
+    expect(genStrings.statusCode).toBe(202);
     expect(paymentMock.requireSessionPayment).toHaveBeenLastCalledWith(
       expect.objectContaining({ amountWei: '30000', action: 'edit-extract' }),
       expect.anything(),
@@ -1187,5 +1222,133 @@ describe('editing Fastify status and track-management routes', () => {
       expect.objectContaining({ amountWei: '30000', action: 'edit-voice-swap' }),
       expect.anything(),
     );
+  });
+
+  it('POST /synth/render enforces auth/409/validation/readiness before billing, strips data-URI prefix, meters 2 CR, proxies /v1/synth/render, and persists optional CAS blob', async () => {
+    const { client: workerClient } = await import('../../generation/client.js');
+    const renderSynthSpy = vi.spyOn(workerClient, 'renderSynth').mockImplementation((...args: any[]) => m.renderSynth(...args));
+    const synthReadySpy = vi.spyOn(workerClient, 'isSynthReady').mockResolvedValue(true);
+    try {
+    const makeTinyWavB64 = () => {
+      const buf = Buffer.alloc(44 + 64);
+      buf.write('RIFF', 0, 'ascii');
+      buf.writeUInt32LE(36 + 64, 4);
+      buf.write('WAVE', 8, 'ascii');
+      buf.write('fmt ', 12, 'ascii');
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20);
+      buf.writeUInt16LE(1, 22);
+      buf.writeUInt32LE(48000, 24);
+      buf.writeUInt32LE(96000, 28);
+      buf.writeUInt16LE(2, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write('data', 36, 'ascii');
+      buf.writeUInt32LE(64, 40);
+      return buf.toString('base64');
+    };
+    const wavB64 = makeTinyWavB64();
+    const notes = [{ pitch: 64, startSec: 0, durationSec: 0.5, velocity: 108, bendSemitones: 0.5, pressure: 0.7 }];
+
+    // 1. Validation error (invalid audio magic) returns 400 BEFORE payment admission
+    paymentMock.requireSessionPayment.mockClear();
+    const badAudio = await app.inject({
+      method: 'POST',
+      url: '/api/edit/synth/render',
+      payload: { refAudioB64: Buffer.from('not-an-audio-file-at-all').toString('base64'), notes },
+    });
+    expect(badAudio.statusCode).toBe(400);
+    expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
+
+    // 2. Published song returns 409 BEFORE payment admission
+    m.readSong.mockResolvedValueOnce({ userAddress: '0x1234567890', song: { id: 'song-pub', metadata_cid: 'bafy-pub' } });
+    const pubRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/synth/render',
+      payload: { songId: 'song-pub', refAudioB64: wavB64, notes },
+    });
+    expect(pubRes.statusCode).toBe(409);
+    expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
+
+    // 2b. Unready livesynth checkpoint returns 503 BEFORE payment admission
+    synthReadySpy.mockResolvedValueOnce(false);
+    const unreadyRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/synth/render',
+      payload: { refAudioB64: wavB64, notes },
+    });
+    expect(unreadyRes.statusCode).toBe(503);
+    expect(paymentMock.requireSessionPayment).not.toHaveBeenCalled();
+
+    // 3. Metered success with data-URI prefix & storeInCas=true persists CAS chunk + blob record and settles payment
+    m.renderSynth.mockResolvedValueOnce({
+      audio_b64: wavB64,
+      sample_rate: 48000,
+      duration_sec: 0.85,
+      elapsed_ms: 88.5,
+    });
+    m.putChunk.mockResolvedValueOnce({
+      hash: 'f'.repeat(64),
+      key: `chunks/ff/${'f'.repeat(64)}`,
+      size: 108,
+      contentType: 'audio/wav',
+      etag: `"${'f'.repeat(64)}"`,
+      url: `https://r2.test/versions/chunks/ff/${'f'.repeat(64)}`,
+      deduplicated: false,
+    });
+    m.recordBlob.mockResolvedValueOnce({ hash: 'f'.repeat(64) });
+
+    const okRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/synth/render',
+      payload: {
+        songId: 'song-1',
+        refAudioB64: `data:audio/wav;base64,${wavB64}`,
+        notes,
+        durationSec: 0.85,
+        eulerSteps: 8,
+        storeInCas: true,
+      },
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(paymentMock.requireSessionPayment).toHaveBeenCalledWith(
+      expect.objectContaining({ amountWei: '20000', action: 'synth-render' }),
+      expect.anything(),
+    );
+    expect(m.renderSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ref_audio_b64: wavB64,
+        notes: [{ pitch: 64, start_sec: 0, duration_sec: 0.5, velocity: 108, bend_semitones: 0.5, pressure: 0.7 }],
+        duration_sec: 0.85,
+        euler_steps: 8,
+      }),
+      expect.objectContaining({ idempotencyKey: expect.stringMatching(/^synth-/) }),
+    );
+    expect(m.putChunk).toHaveBeenCalledTimes(1);
+    expect(m.recordBlob).toHaveBeenCalledWith(
+      expect.objectContaining({ hash: 'f'.repeat(64), songId: 'song-1', contentType: 'audio/wav', sampleRate: 48000 }),
+    );
+    expect(paymentMock.schedulePostCloseSettlement).toHaveBeenCalledWith(expect.anything(), expect.anything(), true);
+    expect(okRes.json()).toMatchObject({
+      audioB64: wavB64,
+      sampleRate: 48000,
+      durationSec: 0.85,
+      elapsedMs: 88.5,
+      contentType: 'audio/wav',
+      cas: { hash: 'f'.repeat(64), deduplicated: false },
+    });
+
+    // 4. Worker 503 aborts prepared payment cleanly
+    m.renderSynth.mockRejectedValueOnce(Object.assign(new Error('Checkpoint not staged'), { statusCode: 503 }));
+    const errRes = await app.inject({
+      method: 'POST',
+      url: '/api/edit/synth/render',
+      payload: { refAudioB64: wavB64, notes },
+    });
+    expect(errRes.statusCode).toBe(503);
+    expect(paymentMock.abortPreparedPayment).toHaveBeenCalled();
+    } finally {
+      renderSynthSpy.mockRestore();
+      synthReadySpy.mockRestore();
+    }
   });
 });

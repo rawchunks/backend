@@ -47,6 +47,7 @@ export const PRICING = {
   isolate6Stem: { amountWei: '30000', priceUsd: 0.03, action: 'isolate-6stem' },
   voiceSwap: { amountWei: '30000', priceUsd: 0.03, action: 'edit-voice-swap' },
   voiceTrain: { amountWei: '50000', priceUsd: 0.05, action: 'voice-train' },
+  synthRender: { amountWei: '20000', priceUsd: 0.02, action: 'synth-render' },
 } as const satisfies Record<string, Config>;
 
 export type Tier = 'fast' | 'balanced' | 'master';

@@ -3,6 +3,7 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import type {} from '@fastify/multipart';
 import { and, eq, or } from 'drizzle-orm';
 import { z } from 'zod';
+import { runtime } from '../config.js';
 import { verifyWalletSignature } from '../auth/challenge.js';
 import { getNetworkMode } from '../broker/chains.js';
 import { applyExposedHeaders, PaymentError } from '../broker/compose.js';
@@ -17,6 +18,7 @@ import {
   settleTaskPayment,
 } from '../broker/payment.js';
 import {
+  PRICING,
   priceEdit,
   priceExtract,
   priceIsolate,
@@ -43,7 +45,7 @@ import {
 } from '../checks/samples.js';
 import { onL1Invalidate } from '../databases/cache.js';
 import { songDb } from '../databases/client.js';
-import { getBlob, getMemberRole, listBranches, listLanes, listSnapshots } from '../databases/dag.js';
+import { getBlob, getMemberRole, listBranches, listLanes, listSnapshots, recordBlob } from '../databases/dag.js';
 import * as guard from '../databases/guard.js';
 import { attachScanLicense } from '../databases/scans.js';
 import { blobs } from '../databases/schema/blobs.js';
@@ -57,14 +59,15 @@ import { listTakesBySong } from '../databases/takes.js';
 import { getWalletPair } from '../databases/users.js';
 import { readStoredAlignment } from '../scribe/store.js';
 import * as bucket from '../storage/bucket.js';
+import { putChunk } from '../storage/chunks.js';
 import * as r2 from '../storage/r2.js';
 import { detectWatermark, isVerifyConfigured } from '../voice/client.js';
 import { client as workerClient } from '../generation/client.js';
 import { analyzeRhythm, buildSongScore, peekCachedRhythm } from './analysis.js';
-import { alignEditingRoutes } from './align.js';
 import { decodeWave, extractPeaks, getInMemoryPeaks, readWave, setInMemoryPeaks, sliceWave } from './audio.js';
 import { dagEditingRoutes } from './dag.js';
-import { buildDdexDisclosure } from './ddex.js';
+import { buildDisclosure } from './disclosure.js';
+import { exportSignRoutes } from './verify.js';
 import {
   assertSeparatorModelAvailable,
   assertSeparatorModeReady,
@@ -155,11 +158,23 @@ function writePublicVerdictL1(cache: Media, canonical: string, isPublic: boolean
   cache.publicVerdicts.set(canonical, { isPublic, expiresAt: Date.now() + PUBLIC_VERDICT_L1_TTL_MS });
 }
 
+export function configureEditingRouterRuntime(options: {
+  publicVerdictL2Default?: boolean;
+  dispatchWarmPrefetchEnabled?: boolean;
+}): void {
+  if (options.publicVerdictL2Default !== undefined) {
+    runtime.publicVerdictL2Default = options.publicVerdictL2Default;
+  }
+  if (options.dispatchWarmPrefetchEnabled !== undefined) {
+    runtime.dispatchWarmPrefetchEnabled = options.dispatchWarmPrefetchEnabled;
+  }
+}
+
 function canUsePublicVerdictL2(): boolean {
   if (!valkeyCache || typeof valkeyCache.get !== 'function' || typeof valkeyCache.set !== 'function') {
     return false;
   }
-  if (!process.env.VITEST) return true;
+  if (runtime.publicVerdictL2Default) return true;
   return (
     process.env.TEST_CACHE_ENABLED === 'true' ||
     valkeyCache.status === 'ready' ||
@@ -598,6 +613,34 @@ const branchQuerySchema = z.object({
   branchId: z.string().min(1).max(128).optional(),
 });
 
+const MAX_SYNTH_REF_AUDIO_BYTES = 24 * 1024 * 1024;
+
+const synthNoteSchema = z.object({
+  pitch: z.number().finite().min(0).max(127),
+  startSec: z.number().finite().min(0).max(30),
+  durationSec: z.number().finite().gt(0).max(30),
+  velocity: z.number().finite().min(0).max(127),
+  bendSemitones: z.number().finite().min(-24).max(24).optional(),
+  pressure: z.number().finite().min(0).max(1).optional(),
+  slide: z.number().finite().min(0).max(1).optional(),
+});
+
+const synthRenderSchema = z
+  .object({
+    songId: z.string().min(1).max(128).optional(),
+    refAudioB64: z.string().min(16).optional(),
+    refAudioUrl: z.string().min(1).max(2048).optional(),
+    notes: z.array(synthNoteSchema).min(1).max(2048),
+    durationSec: z.number().finite().min(0.25).max(30).optional(),
+    sampleRate: z.number().int().min(8000).max(192000).optional(),
+    eulerSteps: z.number().int().min(4).max(32).optional(),
+    seed: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    storeInCas: z.boolean().optional(),
+  })
+  .refine((value) => Boolean(value.refAudioB64 || value.refAudioUrl), {
+    message: 'Provide refAudioB64 or refAudioUrl for neural synth rendering',
+  });
+
 function isSupportedSampleMagic(buf: Buffer): boolean {
   if (isWavMagic(buf)) return true;
   if (buf.length >= 3 && buf.toString('ascii', 0, 3) === 'ID3') return true;
@@ -672,7 +715,7 @@ async function promoteStagedSample(scan: Scan): Promise<string> {
 }
 
 const PAID_EDIT_ACTIONS: Record<string, string> = {
-  '/edit': 'edit-section',
+  '/edit': 'edit-edit',
   '/layer': 'edit-layer',
   '/extend': 'edit-extend',
   '/accompany': 'edit-accompany',
@@ -682,7 +725,7 @@ const PAID_EDIT_ACTIONS: Record<string, string> = {
 };
 
 const PAID_EDIT_SCHEMAS: Record<string, z.ZodTypeAny> = {
-  'edit-section': editSectionSchema,
+  'edit-edit': editSectionSchema,
   'edit-layer': layerSchema,
   'edit-extend': extendSchema,
   'edit-accompany': accompanySchema,
@@ -866,7 +909,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
             request.log.warn({ err: prefetchErr, songId }, '[EditingRouter] Stems prefetch failed before cache check');
             return [];
           });
-        } else if (!process.env.VITEST && request.method === 'POST' && DISPATCH_WARM_ROUTES.has(tail)) {
+        } else if (runtime.dispatchWarmPrefetchEnabled && request.method === 'POST' && DISPATCH_WARM_ROUTES.has(tail)) {
           void listStemsBySong(songId).catch((warmErr) => {
             request.log.warn({ err: warmErr, songId }, '[EditingRouter] Non-fatal stems prefetch failed');
           });
@@ -1818,7 +1861,6 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     }
   };
   fastify.post('/commits', handleCommit);
-  fastify.post('/commit', handleCommit);
 
   fastify.get('/wip/:songId', async (request, reply) => {
     try {
@@ -1839,7 +1881,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { branchId: queryBranchId } = branchQuerySchema.parse(request.query ?? {});
-      await guard.readSong(request, songId, { allowRole: 'editor' });
+      const { song } = await guard.readSong(request, songId, { allowRole: 'editor' });
+      if (song?.metadata_cid) {
+        return reply.status(409).send({ error: 'Open an editable version before changing this song' });
+      }
       const rawBody = (request.body ?? {}) as Record<string, any>;
       const candidate = rawBody.wip && typeof rawBody.wip === 'object' ? rawBody.wip : rawBody;
       const payload = wipPayloadSchema.parse(candidate);
@@ -1859,7 +1904,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { branchId } = branchQuerySchema.parse(request.query ?? {});
-      await guard.readSong(request, songId, { allowRole: 'editor' });
+      const { song } = await guard.readSong(request, songId, { allowRole: 'editor' });
+      if (song?.metadata_cid) {
+        return reply.status(409).send({ error: 'Open an editable version before changing this song' });
+      }
       const cleared = await deleteWipState(songId, branchId);
       return reply.send({ success: true, cleared });
     } catch (err: any) {
@@ -2121,6 +2169,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
           userAddress: p.userAddress,
           ...(p.separatorMode ? { separatorMode: p.separatorMode } : {}),
           ...(p.separatorModel ? { separatorModel: p.separatorModel } : {}),
+          ...(p.quality ? { quality: p.quality } : {}),
           ...(p.mimoPasses !== undefined ? { mimoPasses: p.mimoPasses } : {}),
           ...(p.audioFormat ? { audioFormat: p.audioFormat } : {}),
         });
@@ -2153,6 +2202,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         creator?: string;
         params?: { songId?: string; userAddress?: string };
         model?: string;
+        result?: { status?: string; cancelled?: boolean };
       }>(jobId).catch((ctxErr) => {
         request.log.warn({ err: ctxErr, jobId }, '[EditingRouter] Failed to load edit job context during cancel');
         return null;
@@ -2169,11 +2219,16 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       } else {
         return reply.status(404).send({ error: 'Job ownership cannot be verified' });
       }
-      const refundPromise = settleTaskPayment(jobId, false, { reason: 'Cancelled by user' }).catch((refundErr) => {
-        request.log.warn({ err: refundErr, jobId }, '[EditingRouter] Failed to settle refund after edit cancel');
-      });
+      if (ctx.result?.status === 'ready') {
+        return reply.status(200).send({ jobId, status: 'ready', cancelled: false });
+      }
       const cancelled = await service.cancelEditTask(jobId, { model: ctx?.model });
-      void refundPromise;
+      const latestCtx = await getTaskContext<{ result?: { status?: string } }>(jobId).catch(() => null);
+      if (cancelled.cancelled && latestCtx?.result?.status !== 'ready') {
+        await settleTaskPayment(jobId, false, { reason: 'Cancelled by user' }).catch((refundErr) => {
+          request.log.warn({ err: refundErr, jobId }, '[EditingRouter] Failed to settle refund after edit cancel');
+        });
+      }
       return reply.status(200).send(cancelled);
     } catch (err: any) {
       const status = err instanceof z.ZodError ? 400 : err.statusCode || 500;
@@ -2377,6 +2432,146 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
+  fastify.post(
+    '/synth/render',
+    {
+      bodyLimit: Math.ceil((MAX_SYNTH_REF_AUDIO_BYTES * 4) / 3) + 1024 * 1024,
+    },
+    async (request, reply) => {
+    try {
+      const userAddress = guard.readUser(request);
+      const parsed = synthRenderSchema.parse(request.body ?? {});
+      const guardedReq = request as GuardedRequest;
+      const guardedSong =
+        parsed.songId && guardedReq.guardedSongId === parsed.songId ? guardedReq.guardedSong : undefined;
+
+      let refAudioB64: string;
+      if (parsed.refAudioB64) {
+        const trimmed = parsed.refAudioB64.trim();
+        const commaIdx = trimmed.startsWith('data:') ? trimmed.indexOf(',') : -1;
+        const cleaned = commaIdx >= 0 ? trimmed.slice(commaIdx + 1).trim() : trimmed;
+        const estimatedBytes = Math.floor((cleaned.length * 3) / 4);
+        if (estimatedBytes > MAX_SYNTH_REF_AUDIO_BYTES) {
+          return reply.status(413).send({ error: 'Reference audio exceeds maximum size of 24 MB' });
+        }
+        const decoded = Buffer.from(cleaned, 'base64');
+        if (decoded.byteLength === 0 || decoded.byteLength > MAX_SYNTH_REF_AUDIO_BYTES) {
+          return reply.status(decoded.byteLength === 0 ? 400 : 413).send({
+            error: decoded.byteLength === 0 ? 'Reference audio is empty' : 'Reference audio exceeds maximum size of 24 MB',
+          });
+        }
+        if (!isSupportedSampleMagic(decoded)) {
+          return reply.status(400).send({ error: 'Reference audio must be WAV, FLAC, MP3, or OGG' });
+        }
+        refAudioB64 = decoded.toString('base64');
+      } else {
+        const owned = parseOwnedAudioUrl(parsed.refAudioUrl!, parsed.songId);
+        await assertEditingAudioAccess(request, mediaCache, userAddress, owned.url, parsed.songId, guardedSong);
+        const fetched = await r2.readAudio(owned.url);
+        if (fetched.buffer.byteLength === 0) {
+          return reply.status(400).send({ error: 'Reference audio is empty' });
+        }
+        if (fetched.buffer.byteLength > MAX_SYNTH_REF_AUDIO_BYTES) {
+          return reply.status(413).send({ error: 'Reference audio exceeds maximum size of 24 MB' });
+        }
+        if (!isSupportedSampleMagic(fetched.buffer)) {
+          return reply.status(400).send({ error: 'Reference audio must be WAV, FLAC, MP3, or OGG' });
+        }
+        refAudioB64 = fetched.buffer.toString('base64');
+      }
+
+      const synthReady =
+        typeof workerClient.isSynthReady === 'function' ? await workerClient.isSynthReady() : true;
+      if (!synthReady) {
+        return reply.status(503).send({ error: 'Neural synthesizer is temporarily unavailable' });
+      }
+
+      const paymentHandler = requireSessionPayment(PRICING.synthRender, { overlap: true });
+      await paymentHandler(request, reply);
+      if (reply.sent) return;
+      await ensurePaymentPrepared(request, reply);
+
+      const rendered = await workerClient.renderSynth(
+        {
+          ref_audio_b64: refAudioB64,
+          notes: parsed.notes.map((note) => ({
+            pitch: note.pitch,
+            start_sec: note.startSec,
+            duration_sec: note.durationSec,
+            velocity: note.velocity,
+            ...(note.bendSemitones !== undefined ? { bend_semitones: note.bendSemitones } : {}),
+            ...(note.pressure !== undefined ? { pressure: note.pressure } : {}),
+            ...(note.slide !== undefined ? { slide: note.slide } : {}),
+          })),
+          ...(parsed.durationSec !== undefined ? { duration_sec: parsed.durationSec } : {}),
+          ...(parsed.sampleRate !== undefined ? { sample_rate: parsed.sampleRate } : {}),
+          ...(parsed.eulerSteps !== undefined ? { euler_steps: parsed.eulerSteps } : {}),
+          ...(parsed.seed !== undefined ? { seed: parsed.seed } : {}),
+        },
+        { idempotencyKey: `synth-${randomUUID()}` },
+      );
+
+      let cas:
+        | {
+            hash: string;
+            key: string;
+            url: string;
+            size: number;
+            contentType: string;
+            deduplicated: boolean;
+          }
+        | undefined;
+      if (parsed.storeInCas) {
+        const wavBuffer = Buffer.from(rendered.audio_b64, 'base64');
+        if (wavBuffer.byteLength === 0 || !isWavMagic(wavBuffer)) {
+          throw Object.assign(new Error('Neural synth returned invalid WAV output'), { statusCode: 502 });
+        }
+        const chunk = await putChunk(wavBuffer, { contentType: 'audio/wav' });
+        await recordBlob({
+          hash: chunk.hash,
+          songId: parsed.songId ?? null,
+          r2Bucket: 'versions',
+          r2Key: chunk.key,
+          contentType: chunk.contentType,
+          byteSize: chunk.size,
+          durationSec: rendered.duration_sec,
+          sampleRate: rendered.sample_rate,
+          channels: 1,
+          createdBy: userAddress,
+        });
+        cas = {
+          hash: chunk.hash,
+          key: chunk.key,
+          url: chunk.url,
+          size: chunk.size,
+          contentType: chunk.contentType,
+          deduplicated: chunk.deduplicated,
+        };
+      }
+
+      schedulePostCloseSettlement(request, reply, true);
+      return reply.status(200).send({
+        audioB64: rendered.audio_b64,
+        sampleRate: rendered.sample_rate,
+        durationSec: rendered.duration_sec,
+        elapsedMs: rendered.elapsed_ms,
+        contentType: 'audio/wav',
+        ...(cas ? { cas } : {}),
+      });
+    } catch (error: any) {
+      if (error instanceof PaymentError) {
+        applyExposedHeaders(reply, error.headers);
+        return reply.status(error.statusCode).send(error.body);
+      }
+      await abortPreparedPayment(request, error?.message || 'Synth render failed');
+      const status = error instanceof z.ZodError ? 400 : error?.statusCode ?? 500;
+      if (status >= 500) request.log.error(error, '[EditingRouter] Neural synth render failed');
+      return reply.status(status).send({
+        error: sanitizeClientError(error, 'Neural synth render failed'),
+      });
+    }
+  });
+
   fastify.get('/provenance/:songId', async (request, reply) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
@@ -2412,7 +2607,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
           .filter((row): row is NonNullable<typeof row> => Boolean(row))
           .map((row) => [row.hash, row]),
       );
-      const disclosure = buildDdexDisclosure({
+      const disclosure = buildDisclosure({
         song,
         branch: activeBranch,
         snapshot: headSnapshot,
@@ -2424,6 +2619,10 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send({
         songId,
         verified: disclosure.verified,
+        c2paManifestId: disclosure.c2paManifestId,
+        c2paSignedAt: disclosure.c2paSignedAt,
+        audioSha256: disclosure.audioSha256,
+        merkleRoot: disclosure.snapshot?.merkleRoot ?? null,
         schema: disclosure.schema,
         ernVersion: disclosure.ernVersion,
         classification: disclosure.classification,
@@ -2476,7 +2675,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
 
 export const frontierEditingRouter: FastifyPluginAsync = async (fastify) => {
   await fastify.register(dagEditingRoutes);
-  await fastify.register(alignEditingRoutes);
   await fastify.register(transcribeEditingRoutes);
   await fastify.register(exportEditingRoutes);
+  await fastify.register(exportSignRoutes);
 };
