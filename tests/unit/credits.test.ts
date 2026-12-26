@@ -302,28 +302,17 @@ describe('creditsRouter, licensesRouter, extractVerifiedEmail, and auth origin r
     });
     expect(blocked.statusCode).toBe(429);
 
+    // Fail-closed: when Valkey subnet rate limiter is unavailable, refuse promo claims with 503 (zero local Map fallback)
     state.valkeyDown = true;
-    for (let i = 5; i <= 7; i++) {
-      const addr = `0x${String(i).repeat(40)}`;
-      state.identity = { owner: addr, userAddress: addr, addresses: [addr], promoIdentityHash: `hash-local-${i}` };
-      const res = await app.inject({
-        method: 'POST',
-        url: '/api/credits/promo/claim',
-        remoteAddress: `198.51.100.${i}`,
-        headers: { 'x-idempotency-key': `claim-key-local-${i}` },
-      });
-      expect(res.statusCode).toBe(200);
-    }
-
-    const eighthAddr = `0x${'8'.repeat(40)}`;
-    state.identity = { owner: eighthAddr, userAddress: eighthAddr, addresses: [eighthAddr], promoIdentityHash: 'hash-local-8' };
-    const blockedLocal = await app.inject({
+    const addrDown = `0x${'5'.repeat(40)}`;
+    state.identity = { owner: addrDown, userAddress: addrDown, addresses: [addrDown], promoIdentityHash: 'hash-valkey-down' };
+    const downRes = await app.inject({
       method: 'POST',
       url: '/api/credits/promo/claim',
-      remoteAddress: '198.51.100.250',
-      headers: { 'x-idempotency-key': 'claim-key-local-8' },
+      remoteAddress: '198.51.100.5',
+      headers: { 'x-idempotency-key': 'claim-key-valkey-down' },
     });
-    expect(blockedLocal.statusCode).toBe(429);
+    expect(downRes.statusCode).toBe(503);
 
     state.valkeyDown = false;
     for (let i = 1; i <= 3; i++) {
@@ -396,6 +385,20 @@ describe('creditsRouter, licensesRouter, extractVerifiedEmail, and auth origin r
     expect((await app.inject({ method: 'POST', url: '/api/songs/song-soldout/license', payload: {} })).statusCode).toBe(409);
     state.identity = { owner: creator, userAddress: creator, addresses: [creator] };
     expect((await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} })).statusCode).toBe(409);
+
+    // Supply race: if insertLicense rejects with 409 AFTER reserveAuto, credit hold is released with ZERO burn (BE-2)
+    const raceBuyer = `0x${'8'.repeat(40)}`;
+    state.identity = { owner: raceBuyer, userAddress: raceBuyer, addresses: [raceBuyer] };
+    await state.store!.mintLot({ env: 'sandbox', id: 'card-race-1', owner: raceBuyer, captureId: 'card-race-1', amount: 30_000_000n, source: 'card' });
+    const insertSpy = vi.spyOn(licensesStore(), 'insertLicense').mockRejectedValueOnce(
+      Object.assign(new Error('No licenses are available for this song'), { statusCode: 409 }),
+    );
+    const raceRes = await app.inject({ method: 'POST', url: '/api/songs/song-lic-1/license', payload: {} });
+    insertSpy.mockRestore();
+    expect(raceRes.statusCode).toBe(409);
+    const buyerAfterRace = await state.store!.getAccountBalance('sandbox', raceBuyer, 'card');
+    expect(buyerAfterRace.available).toBe(30_000_000n);
+    expect(buyerAfterRace.spent).toBe(0n);
 
     // Checkout grant is idempotent and mints 80% creator royalties
     const otherBuyer = `0x${'9'.repeat(40)}`;

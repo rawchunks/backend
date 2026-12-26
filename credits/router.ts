@@ -8,8 +8,18 @@ import { valkeyCache } from '../broker/valkey.js';
 
 const PROMO_SUBNET_WINDOW_SEC = 24 * 60 * 60;
 const PROMO_SUBNET_MAX_CLAIMS = 3;
-const PROMO_SUBNET_FALLBACK_MAX_KEYS = 2048;
-const promoSubnetClaims = new Map<string, number[]>();
+
+export interface PromoSubnetLimiter {
+  check(subnet: string, maxClaims: number): Promise<void>;
+  record(subnet: string, windowSec: number): Promise<void>;
+}
+
+let customPromoSubnetLimiter: PromoSubnetLimiter | null = null;
+
+/** Clean DI hook for tests to override Valkey promo subnet limiting without local fallbacks. */
+export function setPromoSubnetLimiter(limiter: PromoSubnetLimiter | null): void {
+  customPromoSubnetLimiter = limiter;
+}
 
 function clientSubnetKey(req: { ip?: string }): string {
   const raw = (req.ip || 'unknown').trim().replace(/^::ffff:/i, '');
@@ -25,40 +35,37 @@ function clientSubnetKey(req: { ip?: string }): string {
 }
 
 async function checkPromoSubnetLimit(subnet: string): Promise<void> {
-  const key = `promo:subnet:${subnet}`;
-  try {
-    const current = Number((await valkeyCache.get(key)) ?? '0');
-    if (Number.isFinite(current) && current >= PROMO_SUBNET_MAX_CLAIMS) {
-      throw Object.assign(new Error('Too many campaign claims from this network. Please try again later.'), { statusCode: 429 });
-    }
+  if (customPromoSubnetLimiter) {
+    await customPromoSubnetLimiter.check(subnet, PROMO_SUBNET_MAX_CLAIMS);
     return;
-  } catch (err: any) {
-    if (err?.statusCode === 429) throw err;
-    console.warn('[CreditsRouter] Promo subnet limit lookup degraded to local cache:', err instanceof Error ? err.message : err);
   }
-  const now = Date.now();
-  const active = (promoSubnetClaims.get(subnet) ?? []).filter((ts) => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
-  if (active.length >= PROMO_SUBNET_MAX_CLAIMS) {
+  const key = `promo:subnet:${subnet}`;
+  let raw: string | null;
+  try {
+    raw = await valkeyCache.get(key);
+  } catch (err) {
+    console.error('[CreditsRouter] Promo subnet limit lookup failed:', err instanceof Error ? err.message : err);
+    throw Object.assign(new Error('Campaign rate-limit store unavailable. Please try again shortly.'), { statusCode: 503 });
+  }
+  const current = Number(raw ?? '0');
+  if (Number.isFinite(current) && current >= PROMO_SUBNET_MAX_CLAIMS) {
     throw Object.assign(new Error('Too many campaign claims from this network. Please try again later.'), { statusCode: 429 });
   }
 }
 
 async function recordPromoSubnetClaim(subnet: string): Promise<void> {
+  if (customPromoSubnetLimiter) {
+    await customPromoSubnetLimiter.record(subnet, PROMO_SUBNET_WINDOW_SEC);
+    return;
+  }
   const key = `promo:subnet:${subnet}`;
   try {
     const count = await valkeyCache.incr(key);
     if (count === 1) await valkeyCache.expire(key, PROMO_SUBNET_WINDOW_SEC);
-    return;
   } catch (err) {
-    console.warn('[CreditsRouter] Promo subnet claim counter degraded to local cache:', err instanceof Error ? err.message : err);
+    console.error('[CreditsRouter] Promo subnet claim counter failed:', err instanceof Error ? err.message : err);
+    throw Object.assign(new Error('Campaign rate-limit store unavailable. Please try again shortly.'), { statusCode: 503 });
   }
-  const now = Date.now();
-  const active = (promoSubnetClaims.get(subnet) ?? []).filter((ts) => now - ts < PROMO_SUBNET_WINDOW_SEC * 1000);
-  if (!promoSubnetClaims.has(subnet) && promoSubnetClaims.size >= PROMO_SUBNET_FALLBACK_MAX_KEYS) {
-    const oldest = promoSubnetClaims.keys().next().value;
-    if (oldest !== undefined) promoSubnetClaims.delete(oldest);
-  }
-  promoSubnetClaims.set(subnet, [...active, now]);
 }
 
 function body<T extends z.ZodType>(schema: T, raw: unknown): z.infer<T> {

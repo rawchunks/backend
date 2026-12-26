@@ -4,6 +4,7 @@ import { cacheDel, cacheGet, cacheSet, singleFlight } from '../databases/cache.j
 import { getNetworkMode } from '../broker/chains.js';
 import { computeCreatorShare } from '../broker/pricing.js';
 import { valkey } from '../broker/valkey.js';
+import { runtime } from '../config.js';
 
 export type Environment = 'sandbox' | 'live';
 export type Source = 'promo' | 'card' | 'royalties';
@@ -163,6 +164,10 @@ const SNAPSHOT_L1_TTL_MS = 15_000;
 const PROMO_COUNT_L2_TTL_SEC = 60;
 const PROMO_COUNT_L1_TTL_MS = 15_000;
 
+export function setHotBalanceInvalidation(enabled: boolean): void {
+  runtime.hotBalanceInvalidationEnabled = enabled;
+}
+
 export class CreditStore {
   constructor(public readonly pool: Pool, public readonly environment: Environment) {}
 
@@ -186,7 +191,7 @@ export class CreditStore {
     const keys = [this.ownerSnapKey(owner, env)];
     if (invalidatePromoCount) keys.push(this.promoCountKey(env));
     await cacheDel(...keys);
-    if (!process.env.VITEST && typeof valkey?.del === 'function') {
+    if (runtime.hotBalanceInvalidationEnabled && typeof valkey?.del === 'function') {
       void valkey.del(this.hotAvailKey(owner, env)).catch((err) => {
         console.warn(
           '[CreditStore] Failed to invalidate hot Valkey balance key:',
@@ -1561,6 +1566,202 @@ export class CreditStore {
           [env, buyerOwner, src, String(amt)],
         );
       }
+
+      let creatorRoyaltiesAvail = BigInt(locked.get(`${creatorOwner}:royalties`)?.available ?? '0');
+      if (input.creatorAtomics > 0n) {
+        const royaltyId = `royalty:${input.id}`;
+        if (await this.posting(c, creatorOwner, royaltyId, input.creatorAtomics, 'royalty-mint', env)) {
+          await c.query(
+            `INSERT INTO credit_lots (environment, id, owner, capture_id, source, amount, available)
+             VALUES ($1, $2, $3, $4, 'royalties', $5, $5)
+             ON CONFLICT DO NOTHING`,
+            [env, royaltyId, creatorOwner, royaltyId, String(input.creatorAtomics)],
+          );
+          const updatedCreator = (
+            await c.query(
+              `UPDATE credit_accounts
+               SET available = available + $4
+               WHERE environment=$1 AND owner=$2 AND source=$3
+               RETURNING available`,
+              [env, creatorOwner, 'royalties', String(input.creatorAtomics)],
+            )
+          ).rows[0];
+          creatorRoyaltiesAvail = BigInt(updatedCreator.available);
+        }
+      }
+
+      const fiatSpent = (debitBySource.get('card') ?? 0n) + (debitBySource.get('royalties') ?? 0n);
+      let accruedPlatform = false;
+      if (fiatSpent > 0n) {
+        const fiatCreator = (fiatSpent * input.creatorAtomics) / input.grossAtomics;
+        const fiatPlatform = fiatSpent - fiatCreator;
+        if (fiatPlatform > 0n) {
+          accruedPlatform = await this.accruePlatform(
+            c,
+            env,
+            `license_fee:${input.id}`,
+            'license_fee',
+            fiatPlatform,
+          );
+        }
+      }
+
+      const buyerTotalRes = (
+        await c.query(
+          'SELECT coalesce(sum(available), 0)::text AS avail FROM credit_accounts WHERE environment=$1 AND owner=$2',
+          [env, buyerOwner],
+        )
+      ).rows[0];
+
+      const sourcesUsed: Partial<Record<Source, string>> = {};
+      for (const [src, amt] of debitBySource.entries()) {
+        sourcesUsed[src] = String(amt);
+      }
+
+      return {
+        result: {
+          settled: true,
+          primarySource,
+          sourcesUsed,
+          grossAtomics: String(input.grossAtomics),
+          creatorAtomics: String(input.creatorAtomics),
+          platformAtomics: String(platformAtomics),
+          buyerAvailableAtomics: String(buyerTotalRes?.avail ?? '0'),
+          creatorRoyaltiesAtomics: String(creatorRoyaltiesAvail),
+        },
+        accruedPlatform,
+      };
+    });
+
+    await this.invalidateOwner(buyerOwner, false, env);
+    await this.invalidateOwner(creatorOwner, false, env);
+    if (outcome.accruedPlatform) notifyPlatformRevenue(env);
+    return outcome.result;
+  }
+
+  /**
+   * Captures a previously reserved buyer credit hold and atomically splits settlement
+   * between creator royalties and platform revenue in a single transaction.
+   * Ensures license supply checks can run between reserveAuto() and settlement with
+   * clean hold release (zero irreversible credit burn) on 409/error.
+   */
+  async settleHoldSplit(input: AtomicInput & { holdId: string }): Promise<AtomicResult> {
+    identifier(input.id);
+    identifier(input.holdId);
+    positive(input.grossAtomics);
+    if (input.creatorAtomics < 0n || input.creatorAtomics > input.grossAtomics) {
+      throw fail('Invalid creator royalty share', 400);
+    }
+    const env = input.env ?? this.environment;
+    const buyerOwner = normalizeOwner(input.buyerOwner);
+    const creatorOwner = normalizeOwner(input.creatorOwner);
+    if (buyerOwner === creatorOwner) {
+      throw fail('Cannot settle payment to yourself', 409);
+    }
+
+    const allowedSources: readonly Source[] = AUTO_BURN_ORDER;
+    const platformAtomics = input.grossAtomics - input.creatorAtomics;
+
+    const outcome = await this.tx(async (c) => {
+      const lockTargets: Array<{ owner: string; source: Source }> = allowedSources.map((source) => ({
+        owner: buyerOwner,
+        source,
+      }));
+      lockTargets.push({ owner: creatorOwner, source: 'royalties' });
+      const locked = await this.lockAccountsOrdered(c, lockTargets, env);
+
+      const hold = (
+        await c.query(
+          'SELECT * FROM credit_holds WHERE environment=$1 AND id=$2 AND owner=$3 FOR UPDATE',
+          [env, input.holdId, buyerOwner],
+        )
+      ).rows[0];
+      if (!hold) {
+        throw fail('Credit hold not found', 404);
+      }
+
+      const postingKind = input.kind || 'atomic-settlement';
+      const newlyPosted = await this.posting(c, buyerOwner, `atomic:${input.id}`, input.grossAtomics, postingKind, env);
+      if (!newlyPosted || hold.closed) {
+        let buyerAvail = 0n;
+        for (const src of allowedSources) {
+          buyerAvail += BigInt(locked.get(`${buyerOwner}:${src}`)?.available ?? '0');
+        }
+        const creatorAvail = BigInt(locked.get(`${creatorOwner}:royalties`)?.available ?? '0');
+        return {
+          result: {
+            settled: false,
+            primarySource: allowedSources[0],
+            sourcesUsed: {} as Partial<Record<Source, string>>,
+            grossAtomics: String(input.grossAtomics),
+            creatorAtomics: String(input.creatorAtomics),
+            platformAtomics: String(platformAtomics),
+            buyerAvailableAtomics: String(buyerAvail),
+            creatorRoyaltiesAtomics: String(creatorAvail),
+          },
+          accruedPlatform: false,
+        };
+      }
+
+      const holdLots = await this.loadHoldLotsOrdered(c, input.holdId, env);
+      let remaining = input.grossAtomics;
+      const debitBySource = new Map<Source, bigint>();
+      const releaseBySource = new Map<Source, bigint>();
+      let primarySource: Source = allowedSources[0];
+      let first = true;
+
+      for (const lot of holdLots) {
+        const lotRem = BigInt(lot.remaining);
+        if (lotRem <= 0n) continue;
+        const src = assertSource(lot.source);
+        const take = lotRem < remaining ? lotRem : remaining;
+        const excess = lotRem - take;
+        if (take > 0n) {
+          if (first) {
+            primarySource = src;
+            first = false;
+          }
+          await c.query(
+            'UPDATE credit_lots SET reserved = reserved - $3, spent = spent + $3 WHERE environment=$1 AND id=$2',
+            [env, lot.lot_id, String(take)],
+          );
+          debitBySource.set(src, (debitBySource.get(src) ?? 0n) + take);
+          remaining -= take;
+        }
+        if (excess > 0n) {
+          await c.query(
+            'UPDATE credit_lots SET reserved = reserved - $3, available = available + $3 WHERE environment=$1 AND id=$2',
+            [env, lot.lot_id, String(excess)],
+          );
+          releaseBySource.set(src, (releaseBySource.get(src) ?? 0n) + excess);
+        }
+      }
+
+      if (remaining > 0n) {
+        throw fail('Insufficient reserved credits in hold', 402);
+      }
+
+      await c.query('UPDATE credit_hold_lots SET remaining = 0 WHERE environment=$1 AND hold_id=$2', [
+        env,
+        input.holdId,
+      ]);
+      for (const [src, amt] of debitBySource.entries()) {
+        await c.query(
+          'UPDATE credit_accounts SET spent = spent + $4 WHERE environment=$1 AND owner=$2 AND source=$3',
+          [env, buyerOwner, src, String(amt)],
+        );
+      }
+      for (const [src, amt] of releaseBySource.entries()) {
+        await c.query(
+          'UPDATE credit_accounts SET available = available + $4 WHERE environment=$1 AND owner=$2 AND source=$3',
+          [env, buyerOwner, src, String(amt)],
+        );
+      }
+      await c.query('UPDATE credit_holds SET charged = $3, closed = true WHERE environment=$1 AND id=$2', [
+        env,
+        input.holdId,
+        String(input.grossAtomics),
+      ]);
 
       let creatorRoyaltiesAvail = BigInt(locked.get(`${creatorOwner}:royalties`)?.available ?? '0');
       if (input.creatorAtomics > 0n) {
