@@ -585,3 +585,264 @@ export const provenanceRoutes: FastifyPluginAsync<ProvenanceRouteOptions> = asyn
   );
 };
 
+/**
+ * Authenticated export signing route mounted under `/api/editing`:
+ * - `POST /api/editing/export/sign` (pre-buffer auth + `'owner'|'editor'` RBAC + verified stored song/CAS hash binding + off-thread C2PA v2.5 signing)
+ */
+export const exportSignRoutes: FastifyPluginAsync = async (fastify) => {
+  fastify.post(
+    '/export/sign',
+    {
+      bodyLimit: MAX_EXPORT_SIGN_BYTES,
+      config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    },
+    async (request, reply) => {
+      try {
+        // 1. Authenticate caller strictly BEFORE buffering any multipart or body bytes (zero unauth OOM DoS)
+        readUser(request);
+
+        const contentLen = Number.parseInt(String(request.headers['content-length'] ?? ''), 10);
+        if (Number.isFinite(contentLen) && contentLen > MAX_EXPORT_SIGN_BYTES + 65_536) {
+          return reply.status(413).send({ error: 'Export file exceeds signing size limit' });
+        }
+
+        // If caller provides songId in x-song-id header or query string, enforce owner/editor RBAC BEFORE buffering multipart!
+        const querySongId =
+          request.query && typeof (request.query as Record<string, unknown>).songId === 'string'
+            ? String((request.query as Record<string, unknown>).songId).trim()
+            : '';
+        const headerSongId =
+          typeof request.headers['x-song-id'] === 'string' ? request.headers['x-song-id'].trim() : '';
+        const hintSongId = headerSongId || querySongId;
+        let authorized: Awaited<ReturnType<typeof readSong>> | null = null;
+        if (hintSongId) {
+          authorized = await readSong(request, hintSongId, { allowRole: 'editor' });
+        }
+
+        let audioBuffer: Buffer | null = null;
+        let filename = 'export.wav';
+        let rawMime = '';
+        let songId = hintSongId;
+        let mode: SignMode = 'auto';
+        let titleOverride = '';
+        let formatOverride = '';
+        let requestedBlobHash = '';
+        let requestedSourceUrl = '';
+        let audioFetchedFromVerifiedStore = false;
+
+        if (request.isMultipart()) {
+          const fields: Record<string, string> = {};
+          for await (const part of request.parts({ limits: { files: 1, fileSize: MAX_EXPORT_SIGN_BYTES } })) {
+            if (part.type === 'file') {
+              // If songId was already received before the file part, authorize editor role BEFORE buffering file bytes!
+              const knownSongId = fields.songId || songId;
+              if (knownSongId && !authorized) {
+                authorized = await readSong(request, knownSongId, { allowRole: 'editor' });
+              }
+              audioBuffer = await part.toBuffer();
+              filename = part.filename || filename;
+              rawMime = part.mimetype || '';
+            } else if (typeof part.value === 'string') {
+              fields[part.fieldname] = part.value.trim();
+            }
+          }
+          songId = fields.songId || songId;
+          titleOverride = fields.title || '';
+          formatOverride = fields.format || '';
+          requestedBlobHash = (fields.blobHash || '').toLowerCase();
+          requestedSourceUrl = fields.sourceUrl || '';
+          const rawMode = fields.mode || 'auto';
+          if (rawMode !== 'auto' && rawMode !== 'embedded' && rawMode !== 'sidecar') {
+            return reply.status(400).send({ error: 'Invalid signing mode' });
+          }
+          mode = rawMode;
+        } else {
+          const parsed = signJsonSchema.parse(request.body ?? {});
+          songId = parsed.songId;
+          titleOverride = parsed.title?.trim() || '';
+          formatOverride = parsed.format?.trim() || '';
+          requestedBlobHash = parsed.blobHash?.toLowerCase() || '';
+          requestedSourceUrl = parsed.sourceUrl || '';
+          mode = parsed.mode;
+        }
+
+        if (!songId) {
+          return reply.status(400).send({ error: 'songId is required' });
+        }
+        if (!authorized || authorized.song.id !== songId) {
+          authorized = await readSong(request, songId, { allowRole: 'editor' });
+        }
+        const { song } = authorized;
+
+        const branches = await listBranches(song.id);
+        const activeBranch = branches.find((b) => b.is_active) ?? branches[0] ?? null;
+        const [snapshots, lanes, takes, stems] = await Promise.all([
+          listSnapshots(song.id, { branchId: activeBranch?.id, limit: 30 }),
+          listLanes(song.id, activeBranch?.id),
+          listTakesBySong(song.id),
+          listStemsBySong(song.id),
+        ]);
+        const headSnapshot =
+          (activeBranch?.head_snapshot_id
+            ? snapshots.find((s) => s.id === activeBranch.head_snapshot_id)
+            : null) ??
+          snapshots[0] ??
+          null;
+
+        const { blake3Hashes, sha256Hashes } = extractRecordedHashes(lanes, takes, snapshots);
+        const ownedUrls = new Set<string>(
+          [song.url, ...stems.map((s) => s.url), ...takes.map((t) => t.url)]
+            .filter((u): u is string => typeof u === 'string' && u.length > 0)
+            .map(canonicalUrl),
+        );
+
+        // If no multipart buffer was provided, read verified stored CAS blob or owned song audio directly from R2
+        if (!audioBuffer) {
+          if (requestedBlobHash) {
+            const linked =
+              blake3Hashes.has(requestedBlobHash) ||
+              (await hasSongBlob(song.id, requestedBlobHash));
+            if (!linked) {
+              return reply.status(403).send({ error: 'Requested audio blob does not belong to this song' });
+            }
+            const chunk = await getChunk(requestedBlobHash, 'versions');
+            if (!chunk) {
+              return reply.status(404).send({ error: 'Stored audio blob was not found' });
+            }
+            audioBuffer = chunk.buffer;
+            rawMime = chunk.contentType;
+            filename = `${safeDownloadStem(song.title || song.id)}.wav`;
+            audioFetchedFromVerifiedStore = true;
+          } else {
+            const targetUrl = requestedSourceUrl ? canonicalUrl(requestedSourceUrl) : canonicalUrl(song.url || '');
+            if (!targetUrl || !ownedUrls.has(targetUrl)) {
+              return reply.status(403).send({ error: 'Requested audio source does not belong to this song' });
+            }
+            const stored = await readAudio(targetUrl);
+            audioBuffer = stored.buffer;
+            rawMime = stored.contentType;
+            filename = `${safeDownloadStem(song.title || song.id)}.wav`;
+            audioFetchedFromVerifiedStore = true;
+          }
+        }
+
+        if (!audioBuffer || audioBuffer.byteLength === 0) {
+          return reply.status(400).send({ error: 'Audio file is required' });
+        }
+
+        // Strict anti-oracle binding: uploaded bytes MUST match a verified CAS blob or stored audio hash for this songId
+        if (!audioFetchedFromVerifiedStore) {
+          const uploadedBlake3 = blake3Hex(audioBuffer);
+          const uploadedSha256 = createHash('sha256').update(audioBuffer).digest('hex');
+
+          let hashVerified =
+            blake3Hashes.has(uploadedBlake3) ||
+            sha256Hashes.has(uploadedSha256) ||
+            (await hasSongBlob(song.id, uploadedBlake3));
+
+          if (!hashVerified) {
+            const candidateUrl = requestedSourceUrl ? canonicalUrl(requestedSourceUrl) : canonicalUrl(song.url || '');
+            if (candidateUrl && ownedUrls.has(candidateUrl)) {
+              const stored = await readAudio(candidateUrl).catch(() => null);
+              if (stored?.buffer.byteLength) {
+                const storedSha256 = createHash('sha256').update(stored.buffer).digest('hex');
+                if (storedSha256 === uploadedSha256) {
+                  hashVerified = true;
+                }
+              }
+            }
+          }
+
+          if (!hashVerified) {
+            return reply.status(409).send({
+              error: 'Uploaded audio does not match verified stored audio for this song',
+            });
+          }
+        }
+
+        const detectedContainer = detectAudioContainer(audioBuffer);
+        const mimeType = detectedContainer?.mime ?? inferAudioMime(rawMime, filename);
+        const actualExt = detectedContainer?.ext ?? mimeToExtension(mimeType);
+        void formatOverride;
+        const songOrigin = (song as { origin?: string | null }).origin ?? null;
+        const dag = classifyDagProvenance({
+          songOrigin,
+          merkleRoot: headSnapshot?.merkle_root ?? null,
+          lanes,
+          takes,
+          snapshots,
+        });
+        const regionsOfInterest = collectRegionsForSign({
+          songOrigin,
+          lanes,
+          takes,
+          durationSec: song.duration ?? null,
+        });
+        const exportWatermarkCode =
+          dag.classification === 'human'
+            ? null
+            : dag.ingredients.find((ing) => ing.origin !== 'human' && typeof ing.watermarkCode === 'number')
+                ?.watermarkCode ?? deriveWatermarkCode(song.id);
+
+        const signed = await signExportOffThread(
+          audioBuffer,
+          mimeType,
+          {
+            songId: song.id,
+            title: titleOverride || song.title || song.id,
+            origin: 'exported',
+            watermarkCode: exportWatermarkCode,
+            digitalSourceType: dag.digitalSourceType,
+            merkleRoot: dag.merkleRoot,
+            branchId: activeBranch?.id ?? null,
+            snapshotId: headSnapshot?.id ?? null,
+            ingredients: dag.ingredients,
+            ...(regionsOfInterest.length > 0 ? { regionsOfInterest } : {}),
+            action: 'c2pa.transcoded',
+          },
+          mode,
+        );
+
+        const effectiveMode = signed.mode ?? (isEmbeddableAudioMime(mimeType) && mode !== 'sidecar' ? 'embedded' : 'sidecar');
+        const sha256 = createHash('sha256')
+          .update(effectiveMode === 'embedded' ? signed.buffer : audioBuffer)
+          .digest('hex');
+
+        reply.header('X-Provenance-Signed', 'true');
+        reply.header('X-Provenance-Mode', effectiveMode);
+        reply.header('X-Provenance-SHA256', sha256);
+        reply.header('X-Provenance-Manifest-Bytes', String(signed.manifestBytes ?? 0));
+        reply.header('X-Provenance-Digital-Source-Type', dag.digitalSourceType);
+        reply.header('X-Provenance-Extension', actualExt);
+
+        if (effectiveMode === 'sidecar' && signed.sidecar) {
+          const baseStem = safeDownloadStem(filename.replace(/\.[^.]+$/, '') || song.title || song.id);
+          reply.header('Content-Type', 'application/c2pa');
+          reply.header('X-Provenance-Sidecar-Filename', `${baseStem}.c2pa`);
+          reply.header('Content-Disposition', `attachment; filename="${baseStem}.c2pa"`);
+          return reply.status(200).send(signed.sidecar);
+        }
+
+        reply.header('Content-Type', mimeType);
+        return reply.status(200).send(signed.buffer);
+      } catch (err: unknown) {
+        if (err instanceof z.ZodError) {
+          return reply.status(400).send({ error: err.issues[0]?.message || 'Invalid export signing payload' });
+        }
+        const code = (err as { code?: unknown })?.code;
+        if (code === 'FST_REQ_FILE_TOO_LARGE') {
+          return reply.status(413).send({ error: 'Export file exceeds signing size limit' });
+        }
+        const status = typeof (err as { statusCode?: unknown })?.statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+        if (status >= 500) {
+          request.log.error(err, '[ExportSignRoutes] Export provenance signing failed');
+        }
+        return reply.status(status).send({
+          error: sanitizeClientError(err, 'Export provenance signing failed'),
+        });
+      }
+    },
+  );
+};
