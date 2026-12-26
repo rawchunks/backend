@@ -59,8 +59,40 @@ beforeEach(() => {
   mocks.getAlbumById.mockResolvedValue(null);
   mocks.resolveVoice.mockResolvedValue(null);
   mocks.ensureCleanInstantSample.mockResolvedValue('https://voice.test/clean15.wav');
-  mocks.voiceSwap.mockResolvedValue({ task_id: 'swap-1', status: 'ready', audio_url: 'https://worker.test/swapped.wav', vocal_url: 'https://worker.test/vocal.wav' });
-  mocks.voiceInstant.mockResolvedValue({ task_id: 'inst-1', status: 'ready', audio_url: 'https://worker.test/instant.wav', vocal_url: 'https://worker.test/instant-vocal.wav' });
+  mocks.voiceSwap.mockImplementation(async (req: any) => {
+    if (Array.isArray(req?.items) && req.items.length > 0) {
+      const items = req.items.map((_: unknown, idx: number) => ({
+        index: idx,
+        audio_url: `https://worker.test/swapped-${idx + 1}.wav`,
+        vocal_url: `https://worker.test/vocal-${idx + 1}.wav`,
+      }));
+      return {
+        task_id: 'swap-batch-1',
+        status: 'ready',
+        audio_url: items[0].audio_url,
+        vocal_url: items[0].vocal_url,
+        items,
+      };
+    }
+    return { task_id: 'swap-1', status: 'ready', audio_url: 'https://worker.test/swapped.wav', vocal_url: 'https://worker.test/vocal.wav' };
+  });
+  mocks.voiceInstant.mockImplementation(async (req: any) => {
+    if (Array.isArray(req?.items) && req.items.length > 0) {
+      const items = req.items.map((_: unknown, idx: number) => ({
+        index: idx,
+        audio_url: `https://worker.test/instant-${idx + 1}.wav`,
+        vocal_url: `https://worker.test/instant-vocal-${idx + 1}.wav`,
+      }));
+      return {
+        task_id: 'inst-batch-1',
+        status: 'ready',
+        audio_url: items[0].audio_url,
+        vocal_url: items[0].vocal_url,
+        items,
+      };
+    }
+    return { task_id: 'inst-1', status: 'ready', audio_url: 'https://worker.test/instant.wav', vocal_url: 'https://worker.test/instant-vocal.wav' };
+  });
   mocks.isVoiceOneshotReady.mockResolvedValue(false);
   mocks.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
   mocks.classifyPromptIntake.mockImplementation(async (prompt: string) => ({
@@ -105,7 +137,7 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(mocks.releaseTask.mock.calls[0][0]).toEqual(expect.objectContaining({ lyrics: '  [Verse]\nHello  ', sample_mode: false, sample_query: undefined, instrumental: false }));
     expect(result.lyrics).toBe(base.lyrics);
   });
-  it('removes only exact duplicate headers and [Instrumental]/[Silence] over vocals while preserving unlimited distinct tags', async () => {
+  it('removes only exact duplicate headers while preserving [Instrumental]/[Silence] cues and unlimited distinct tags', async () => {
     contexts.delete('task-1');
     const stackedLyrics = [
       '[Intro]',
@@ -138,6 +170,7 @@ describe('generation Service: model, lyrics and initial song', () => {
     expect(dispatchedLyrics).toBe(
       [
         '[Intro]',
+        '[Instrumental]',
         '[Spoken Word]',
         '[ambient room sound]',
         'Alright, settle down',
@@ -281,18 +314,19 @@ describe('generation Service: HSVC trained voice and clean instant routing', () 
     mocks.getSongById.mockImplementation(async (id) => ({ ...parent, id, title: `Song ${id}` }));
     const finalized = await api.checkStatusAndFinalize('task-1', ctx.songId);
     expect(finalized.status).toBe('ready');
-    expect(mocks.voiceSwap).toHaveBeenCalledTimes(2);
+    expect(mocks.voiceSwap).toHaveBeenCalledTimes(1);
     expect(mocks.voiceSwap).toHaveBeenCalledWith(
       expect.objectContaining({
-        src_audio_path: 'raw-1.wav',
+        items: [{ src_audio_path: 'raw-1.wav' }, { src_audio_path: 'raw-2.wav' }],
         model_url: 'https://voice.test/model.pth',
         index_url: 'https://voice.test/model.index',
         pitch: -2,
         resemblance: 0.75,
         keep_harmonies: false,
+        fry_correction: 0,
         watermark_code: 41234,
       }),
-      expect.anything(),
+      expect.objectContaining({ idempotencyKey: 'task-1-swap-batch-1' }),
     );
   });
 

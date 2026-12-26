@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type {} from '@fastify/multipart';
 import { z } from 'zod';
+import { runtime } from '../config.js';
 import { applyExposedHeaders, extractSessionToken, PaymentError, verifyComposeToken } from '../broker/compose.js';
 import { sanitizeClientError } from '../broker/errors.js';
 import {
@@ -25,6 +26,17 @@ import { service } from './service.js';
 
 const MAX_COVER_GENERATIONS_PER_SONG = 3;
 
+export interface CoverSlotCounter {
+  reserve(songId: string): Promise<boolean>;
+  release(songId: string): Promise<void>;
+}
+
+let customCoverSlotCounter: CoverSlotCounter | null = null;
+
+export function setCoverSlotCounter(counter?: CoverSlotCounter): void {
+  customCoverSlotCounter = counter ?? null;
+}
+
 const generationPricing = (request: any) =>
   priceGeneration({
     modelVariant: request.body?.modelVariant,
@@ -32,52 +44,35 @@ const generationPricing = (request: any) =>
 
 export const generationRouter: FastifyPluginAsync = async (fastify) => {
   const streamState = stateStreams(fastify);
-  const localCoverCounts = new Map<string, number>();
-
-  const canUseValkeyCounter = (): boolean =>
-    Boolean(
-      valkey &&
-        typeof valkey.incr === 'function' &&
-        (!process.env.VITEST || valkey.status === 'ready' || typeof (valkey.incr as { mock?: unknown }).mock === 'object'),
-    );
 
   const reserveCoverSlot = async (songId: string): Promise<boolean> => {
-    const key = `cover:gen:count:${songId}`;
-    if (canUseValkeyCounter()) {
-      try {
-        const count = await valkey.incr(key);
-        if (count > MAX_COVER_GENERATIONS_PER_SONG) {
-          await valkey.decr(key).catch((err) => {
-            fastify.log.warn({ err, songId }, '[GenerationRouter] Failed to roll back cover counter');
-          });
-          return false;
-        }
-        return true;
-      } catch (err) {
-        fastify.log.warn({ err, songId }, '[GenerationRouter] Valkey cover counter unavailable; falling back to local counter');
-      }
+    if (customCoverSlotCounter) {
+      return customCoverSlotCounter.reserve(songId);
     }
-    const next = (localCoverCounts.get(songId) ?? 0) + 1;
-    if (next > MAX_COVER_GENERATIONS_PER_SONG) {
+    if (!valkey || typeof valkey.incr !== 'function') {
+      throw Object.assign(new Error('Cover generation rate limit store is unavailable'), { statusCode: 503 });
+    }
+    const key = `cover:gen:count:${songId}`;
+    const count = await valkey.incr(key);
+    if (count > MAX_COVER_GENERATIONS_PER_SONG) {
+      await valkey.decr(key).catch((err) => {
+        fastify.log.warn({ err, songId }, '[GenerationRouter] Failed to roll back cover counter');
+      });
       return false;
     }
-    localCoverCounts.set(songId, next);
     return true;
   };
 
   const releaseCoverSlot = async (songId: string): Promise<void> => {
-    const key = `cover:gen:count:${songId}`;
-    if (canUseValkeyCounter() && typeof valkey.decr === 'function') {
-      try {
-        await valkey.decr(key);
-        return;
-      } catch (err) {
-        fastify.log.warn({ err, songId }, '[GenerationRouter] Valkey cover counter rollback failed');
-      }
+    if (customCoverSlotCounter) {
+      await customCoverSlotCounter.release(songId);
+      return;
     }
-    const cur = localCoverCounts.get(songId) ?? 0;
-    if (cur > 1) localCoverCounts.set(songId, cur - 1);
-    else localCoverCounts.delete(songId);
+    if (!valkey || typeof valkey.decr !== 'function') return;
+    const key = `cover:gen:count:${songId}`;
+    await valkey.decr(key).catch((err) => {
+      fastify.log.warn({ err, songId }, '[GenerationRouter] Valkey cover counter rollback failed');
+    });
   };
 
   fastify.post('/generate', {
@@ -146,7 +141,7 @@ export const generationRouter: FastifyPluginAsync = async (fastify) => {
       if (
         hasPendingPayment &&
         typeof (service as { prepareOverlap?: unknown }).prepareOverlap === 'function' &&
-        (!process.env.VITEST || Boolean(parsed.albumId || parsed.voiceId))
+        (runtime.generationPrepareOverlapEnabled || Boolean(parsed.albumId || parsed.voiceId))
       ) {
         try {
           await (service as { prepareOverlap: (p: typeof parsed) => Promise<void> }).prepareOverlap(parsed);

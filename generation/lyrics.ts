@@ -1,5 +1,3 @@
-const VOCAL_CONFLICT_TAGS = new Set(['[instrumental]', '[inst]', '[silence]']);
-
 function extractBracketTags(line: string): string[] | null {
   const tags: string[] = [];
   let i = 0;
@@ -22,15 +20,13 @@ function extractBracketTags(line: string): string[] | null {
 }
 
 /**
- * Minimal contradiction-only lyric hygiene before dispatching to ACE-Step 1.5.
+ * Minimal duplicate-header lyric hygiene before dispatching to ACE-Step 1.5.
  *
- * Never caps tag counts, never restricts tag vocabulary, and never rewrites valid
- * stacked or mid-stanza tags. Removes strictly:
- * 1. Exact duplicate bracket tags repeated within the same contiguous header.
- * 2. Mutually contradictory [Instrumental] / [inst] / [Silence] markers attached
- *    directly to a block that contains sung or spoken lyric lines.
+ * Never caps tag counts, never restricts tag vocabulary, and preserves valid
+ * stacked, mid-stanza, [Silence], [Instrumental], and [inst] cues in exact order.
+ * Removes strictly exact duplicate bracket tags repeated within the same contiguous header.
  *
- * Returns `rawLyrics` byte-for-byte unchanged when no contradiction is present.
+ * Returns `rawLyrics` byte-for-byte unchanged when no duplicate header tag is present.
  */
 export function sanitizeLyricsForWorker(rawLyrics: string, instrumental: boolean): string {
   if (instrumental) return '[Instrumental]';
@@ -73,7 +69,6 @@ export function sanitizeLyricsForWorker(rawLyrics: string, instrumental: boolean
   const outLines: string[] = [];
 
   for (const seg of segments) {
-    const hasVocals = seg.body.some((l) => l.trim().length > 0);
     const seen = new Set<string>();
 
     for (const entry of seg.header) {
@@ -81,10 +76,6 @@ export function sanitizeLyricsForWorker(rawLyrics: string, instrumental: boolean
       for (const tag of entry.tags) {
         const key = tag.toLowerCase();
         if (seen.has(key)) {
-          changed = true;
-          continue;
-        }
-        if (hasVocals && VOCAL_CONFLICT_TAGS.has(key)) {
           changed = true;
           continue;
         }

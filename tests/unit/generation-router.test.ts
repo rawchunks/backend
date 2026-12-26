@@ -1,7 +1,18 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import multipart from '@fastify/multipart';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), getTaskContext: vi.fn(), valkeyCounts: new Map<string, number>(), valkeyIncr: vi.fn(), valkeyDecr: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn(), readUser: vi.fn(() => '0x1111111111111111111111111111111111111111') }));
+const m = vi.hoisted(() => ({ subscribeTask: vi.fn(), getTaskContext: vi.fn(), valkeyCounts: new Map<string, number>(), valkeyIncr: vi.fn(), valkeyDecr: vi.fn(), initiateGeneration: vi.fn(), checkStatusAndFinalize: vi.fn(), formatInput: vi.fn(), createSample: vi.fn(), uploadToR2: vi.fn(), resolveInFlightAudio: vi.fn(), getR2Url: vi.fn((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`), getFullSongProject: vi.fn(), readSong: vi.fn(), readUser: vi.fn(() => '0x1111111111111111111111111111111111111111'), songSelectRows: [] as any[] }));
+vi.mock('../../databases/client.js', () => ({
+  songDb: {
+    select: () => ({
+      from: () => ({
+        where: () => ({
+          limit: async () => m.songSelectRows,
+        }),
+      }),
+    }),
+  },
+}));
 vi.mock('../../broker/valkey.js', () => ({
   subscribeTask: m.subscribeTask,
   getTaskContext: m.getTaskContext,
@@ -11,7 +22,10 @@ vi.mock('../../generation/service.js', () => ({ service: { initiateGeneration: m
 vi.mock('../../generation/client.js', () => ({ client: { formatInput: m.formatInput, createSample: m.createSample } }));
 vi.mock('../../databases/songs.js', () => ({ getFullSongProject: m.getFullSongProject }));
 vi.mock('../../databases/guard.js', () => ({ readSong: m.readSong, readUser: m.readUser, checkUserOrPair: vi.fn(async () => {}) }));
-vi.mock('../../storage/bucket.js', () => ({ getR2Url: m.getR2Url }));
+vi.mock('../../storage/bucket.js', () => ({
+  getR2Url: m.getR2Url,
+  presignPrivateR2UrlsDeep: async (value: unknown) => value,
+}));
 vi.mock('../../storage/r2.js', () => ({
   uploadToR2: m.uploadToR2,
   resolveInFlightAudio: m.resolveInFlightAudio,
@@ -68,17 +82,26 @@ beforeEach(async () => {
   m.createSample.mockResolvedValue({ caption: 'song', lyrics: 'words' });
   m.uploadToR2.mockResolvedValue('https://songs.test/covers/image');
   m.resolveInFlightAudio.mockResolvedValue(null);
+  m.songSelectRows = [{ id: 'song-pub', creator: '0x1111111111111111111111111111111111111111', public: true, testnet: null, mainnet: null, chain_song_id: null }];
   m.getR2Url.mockImplementation((bucket: string, key: string) => `https://r2.test/${bucket}/${key}`);
 });
 afterEach(async () => { await app.close(); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 
 describe('cover storage', () => {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const JPEG_SIG = Buffer.from([0xff, 0xd8, 0xff, 0xe0]);
+  const makePng = (size: number, fill = 7) => {
+    const buf = Buffer.alloc(Math.max(size, PNG_SIG.length), fill);
+    PNG_SIG.copy(buf, 0);
+    return buf;
+  };
+  const makeJpeg = (tag: string) => Buffer.concat([JPEG_SIG, Buffer.from(tag)]);
   const boundary = 'cover-upload';
   const cover = (bytes: Buffer, mime = 'image/png') => Buffer.concat([
     Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="cover.png"\r\nContent-Type: ${mime}\r\n\r\n`), bytes, Buffer.from(`\r\n--${boundary}--\r\n`),
   ]);
   it('uploads a cover larger than the JSON limit and generates with its URL', async () => {
-    const bytes = Buffer.alloc(2 * 1024 * 1024, 7);
+    const bytes = makePng(2 * 1024 * 1024, 7);
     const uploaded = await app.inject({ method: 'POST', url: '/api/cover', headers: { 'content-type': `multipart/form-data; boundary=${boundary}` }, payload: cover(bytes) });
     expect(uploaded.statusCode).toBe(200);
     expect(uploaded.json()).toEqual({ imageUrl: 'https://songs.test/covers/image' });
@@ -112,7 +135,7 @@ describe('cover storage', () => {
     vi.stubEnv('FIREWORKS_API_KEY', 'fireworks-test-key');
     vi.stubEnv('VIDEO_API_URL', 'https://video.test/');
     vi.stubEnv('ACESTEP_API_KEY', 'flux-test-key');
-    const bytes = Buffer.alloc(2 * 1024 * 1024, 9);
+    const bytes = makePng(2 * 1024 * 1024, 9);
     const upsampled = 'Studio photograph of a faceted emerald glass prism suspended in deep pitch-black space, edged with hot punk magenta rim light and electric cyan caustics.';
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: `"${upsampled}"` } }] }), {
@@ -166,12 +189,12 @@ describe('cover storage', () => {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }))
-      .mockResolvedValueOnce(new Response(Buffer.from('genre-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }))
+      .mockResolvedValueOnce(new Response(makeJpeg('genre-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: 'Minimal glowing prism in black space.' } }] }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }))
-      .mockResolvedValueOnce(new Response(Buffer.from('album-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
+      .mockResolvedValueOnce(new Response(makeJpeg('album-jpg'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
     vi.stubGlobal('fetch', fetchMock);
 
     const genreRes = await app.inject({
@@ -228,7 +251,7 @@ describe('cover storage', () => {
         status: 200,
         headers: { 'content-type': 'application/json' },
       }))
-      .mockResolvedValueOnce(new Response(Buffer.from('jpeg-bytes'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
+      .mockResolvedValueOnce(new Response(makeJpeg('jpeg-bytes'), { status: 200, headers: { 'content-type': 'image/jpeg' } }));
     vi.stubGlobal('fetch', fetchMock);
     const result = await app.inject({
       method: 'POST',
@@ -303,7 +326,7 @@ describe('cover storage', () => {
           headers: { 'content-type': 'application/json' },
         });
       }
-      return new Response(Buffer.from('cover-png'), { status: 200, headers: { 'content-type': 'image/png' } });
+      return new Response(makePng(32, 3), { status: 200, headers: { 'content-type': 'image/png' } });
     });
     vi.stubGlobal('fetch', fetchMock);
     m.getFullSongProject.mockResolvedValue({ song: { id: 'song-cap', title: 'Capped' }, takes: [] });
@@ -332,7 +355,7 @@ describe('cover storage', () => {
       method: 'POST',
       url: '/api/cover',
       headers: { ...authHeaders, 'content-type': `multipart/form-data; boundary=${boundary}` },
-      payload: cover(Buffer.from('manual-upload-png')),
+      payload: cover(makePng(32, 4)),
     });
     expect(uploadAfterCap.statusCode).toBe(200);
   });
@@ -539,5 +562,14 @@ describe('generated audio instant streaming', () => {
   it('rejects malformed audio identifiers with 400', async () => {
     expect((await app.inject('/api/audio/not-a-hash/1.wav')).statusCode).toBe(400);
     expect((await app.inject(`/api/audio/${identity}/evil.mp3`)).statusCode).toBe(400);
+  });
+  it('streams anonymous <audio crossOrigin="anonymous"> requests without duplicate identity checks', async () => {
+    const wav = Buffer.from('RIFFdemoWAVEdata');
+    m.resolveInFlightAudio.mockResolvedValueOnce({ buffer: wav, contentType: 'audio/wav' });
+    const res = await app.inject(`/api/audio/${identity}/2.wav`);
+    expect(res.statusCode).toBe(200);
+    expect(res.rawPayload.equals(wav)).toBe(true);
+    expect(m.readSong).not.toHaveBeenCalled();
+    expect(m.readUser).not.toHaveBeenCalled();
   });
 });
