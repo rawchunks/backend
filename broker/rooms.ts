@@ -1493,6 +1493,9 @@ export class RoomHub {
     const room = this.getOrCreate(songId);
     this.cancelIdleEviction(room);
     room.peers.set(peer.id, peer);
+    if (peer.peerId && isValidPeerIdString(peer.peerId)) {
+      room.peerOwners.set(peer.peerId, normalizeAddress(peer.userAddress));
+    }
     this.broadcastLocal(
       songId,
       {
@@ -1538,6 +1541,9 @@ export class RoomHub {
     const room = this.rooms.get(songId);
     if (!room) return 0;
     const target = normalizeAddress(userAddress);
+    for (const [peerId, owner] of room.peerOwners.entries()) {
+      if (owner === target) room.peerOwners.delete(peerId);
+    }
     let kicked = 0;
     for (const peer of [...room.peers.values()]) {
       if (normalizeAddress(peer.userAddress) === target) {
@@ -1586,14 +1592,13 @@ export class RoomHub {
     this.recordLocalRevocation(songId, target);
     const store = this.getRevocationStore();
     if (store) {
-      const expiresAtSec = String(Math.floor(Date.now() / 1000) + REVOCATION_TTL_SEC);
-      void Promise.all([
-        store.set(`room:revoked:${songId}:${target}`, '1', 'EX', REVOCATION_TTL_SEC),
-        store.set(`moq:revoked:${songId}:${target}`, expiresAtSec, 'EX', REVOCATION_TTL_SEC),
-      ]).catch((err) => {
-        console.warn(`[Rooms] Failed to persist revocation for ${songId}:${target}:`, err);
-      });
+      void store
+        .set(`room:revoked:${songId}:${target}`, '1', 'EX', REVOCATION_TTL_SEC)
+        .catch((err) => {
+          console.warn(`[Rooms] Failed to persist revocation for ${songId}:${target}:`, err);
+        });
     }
+    void this.leaseStore.revokeUser(songId, target).catch((err) => warnRooms(`kickUser.revokeLease(${songId})`, err));
     this.publishCrossPod(songId, {
       type: 'kick',
       songId,
@@ -1601,14 +1606,12 @@ export class RoomHub {
       ts: Date.now(),
     });
     this.kickLocalPeers(songId, target);
-    void notifyMoqKick(songId, target, this.moqOpts);
   }
 
   async kickUserAsync(
     songId: string,
     userAddress: string,
-    opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-  ): Promise<{ revoked: boolean; moqNotified: boolean; kickedPeers: number }> {
+  ): Promise<{ revoked: boolean; kickedPeers: number }> {
     const target = normalizeAddress(userAddress);
     this.recordLocalRevocation(songId, target);
     const localKicked = this.kickLocalPeers(songId, target);
@@ -1618,16 +1621,14 @@ export class RoomHub {
       userAddress: target,
       ts: Date.now(),
     };
-    const tasks: Array<Promise<unknown>> = [];
+    const tasks: Array<Promise<unknown>> = [
+      this.leaseStore.revokeUser(songId, target).catch((err) => warnRooms(`kickUserAsync.revokeLease(${songId})`, err)),
+    ];
     const store = this.getRevocationStore();
     if (store) {
-      const expiresAtSec = String(Math.floor(Date.now() / 1000) + REVOCATION_TTL_SEC);
       tasks.push(
         store.set(`room:revoked:${songId}:${target}`, '1', 'EX', REVOCATION_TTL_SEC).catch((err) => {
           console.warn(`[Rooms] Failed to persist async revocation for ${songId}:${target}:`, err);
-        }),
-        store.set(`moq:revoked:${songId}:${target}`, expiresAtSec, 'EX', REVOCATION_TTL_SEC).catch((err) => {
-          console.warn(`[Rooms] Failed to persist MoQ revocation for ${songId}:${target}:`, err);
         }),
       );
     }
@@ -1641,20 +1642,15 @@ export class RoomHub {
         }),
       );
     }
-    const moqPromise = notifyMoqKick(songId, target, opts ?? this.moqOpts);
-    const [, moq] = await Promise.all([Promise.all(tasks), moqPromise]);
-    return { revoked: true, moqNotified: moq.notified, kickedPeers: localKicked > 0 ? localKicked : 1 };
+    await Promise.all(tasks);
+    return { revoked: true, kickedPeers: localKicked > 0 ? localKicked : 1 };
   }
 
-  async closeRoomAsync(
-    songId: string,
-    opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-  ): Promise<{
+  async closeRoomAsync(songId: string): Promise<{
     closed: boolean;
     songId: string;
     closedPeers: number;
     revokedUsers: string[];
-    moqNotified: boolean;
   }> {
     const closedAtSec = Math.floor(Date.now() / 1000);
     this.recordLocalRoomClose(songId, closedAtSec);
@@ -1668,17 +1664,15 @@ export class RoomHub {
       closedAt: closedAtSec,
       ts: Date.now(),
     };
-    const tasks: Array<Promise<unknown>> = [];
+    const tasks: Array<Promise<unknown>> = [
+      this.leaseStore.revokeRoom(songId).catch((err) => warnRooms(`closeRoomAsync.revokeLease(${songId})`, err)),
+    ];
     const store = this.getRevocationStore();
     if (store) {
       const closedVal = String(closedAtSec);
-      const expiresAtSec = String(closedAtSec + REVOCATION_TTL_SEC);
       tasks.push(
         store.set(`room:revoked:${songId}:*`, closedVal, 'EX', REVOCATION_TTL_SEC).catch((err) => {
           warnRooms(`closeRoomAsync.roomMarker(${songId})`, err);
-        }),
-        store.set(`moq:revoked:${songId}:*`, closedVal, 'EX', REVOCATION_TTL_SEC).catch((err) => {
-          warnRooms(`closeRoomAsync.moqMarker(${songId})`, err);
         }),
         store.del(`room:presence:${songId}`).catch((err) => {
           warnRooms(`closeRoomAsync.delPresence(${songId})`, err);
@@ -1689,9 +1683,6 @@ export class RoomHub {
           store.set(`room:revoked:${songId}:${addr}`, '1', 'EX', REVOCATION_TTL_SEC).catch((err) => {
             warnRooms(`closeRoomAsync.roomUser(${songId})`, err);
           }),
-          store.set(`moq:revoked:${songId}:${addr}`, expiresAtSec, 'EX', REVOCATION_TTL_SEC).catch((err) => {
-            warnRooms(`closeRoomAsync.moqUser(${songId})`, err);
-          }),
         );
       }
     }
@@ -1701,36 +1692,64 @@ export class RoomHub {
       const pub = this.transport ? this.transport.publish(channel, body) : valkey.publish(channel, body);
       tasks.push(pub.catch((err) => warnRooms(`closeRoomAsync.pub(${songId})`, err)));
     }
-    const moqPromise = notifyMoqClose(songId, activeAddresses, opts ?? this.moqOpts);
-    const [, moq] = await Promise.all([Promise.all(tasks), moqPromise]);
+    await Promise.all(tasks);
     return {
       closed: true,
       songId,
       closedPeers,
       revokedUsers: activeAddresses,
-      moqNotified: moq.notified,
     };
   }
 
-  applyLoroUpdate(params: {
+  private verifySyncPeerOwnership(
+    room: RoomState,
+    userAddress: string,
+    authorPeers: string[],
+    ticketPeerId?: string,
+  ): void {
+    const cleanUser = normalizeAddress(userAddress);
+    if (authorPeers.length > 1) {
+      throw Object.assign(new Error('Loro update cannot author operations for multiple PeerIDs'), { statusCode: 403 });
+    }
+    if (ticketPeerId) {
+      if (authorPeers.length === 1 && authorPeers[0] !== ticketPeerId) {
+        throw Object.assign(new Error('Update PeerID does not match authenticated peer lease'), { statusCode: 403 });
+      }
+      const existingOwner = room.peerOwners.get(ticketPeerId);
+      if (existingOwner && existingOwner !== cleanUser) {
+        throw Object.assign(new Error('PeerID lease belongs to another collaborator'), { statusCode: 403 });
+      }
+      room.peerOwners.set(ticketPeerId, cleanUser);
+      return;
+    }
+    if (authorPeers.length === 1) {
+      const peerId = authorPeers[0];
+      const existingOwner = room.peerOwners.get(peerId);
+      if (existingOwner && existingOwner !== cleanUser) {
+        throw Object.assign(new Error('PeerID lease belongs to another collaborator'), { statusCode: 403 });
+      }
+      room.peerOwners.set(peerId, cleanUser);
+    }
+  }
+
+  private commitAdmittedLoroUpdate(params: {
+    room: RoomState;
+    bytes: Uint8Array;
     songId: string;
     userAddress: string;
-    role: MemberRole;
     clientId: string;
+    peerId?: string;
     updateB64: string;
     version?: string;
     origin?: string;
     excludePeerId?: string;
     seqOverride?: number;
   }): LoroUpdateEnvelope {
-    if (params.role === 'viewer') {
-      throw Object.assign(new Error('Viewers cannot broadcast CRDT document mutations'), { statusCode: 403 });
+    const { room, bytes } = params;
+    // Step 6: ingest into canonical RoomDoc FIRST; drop completely (NEVER seq/ops/XADD/broadcast) if ingest fails!
+    if (!this.ingestLoroBytes(room, bytes)) {
+      throw Object.assign(new Error('Corrupt Loro CRDT update rejected'), { statusCode: 400 });
     }
-    const decoded = Buffer.from(params.updateB64, 'base64');
-    if (decoded.byteLength === 0 || decoded.byteLength > MAX_UPDATE_BYTES) {
-      throw Object.assign(new Error('Invalid or oversized Loro CRDT update payload'), { statusCode: 400 });
-    }
-    const room = this.getOrCreate(params.songId);
     const seq = params.seqOverride !== undefined ? Math.max(room.seq + 1, params.seqOverride) : ++room.seq;
     room.seq = seq;
     const envelope: LoroUpdateEnvelope = {
@@ -1738,42 +1757,92 @@ export class RoomHub {
       songId: params.songId,
       userAddress: normalizeAddress(params.userAddress),
       clientId: params.clientId,
+      ...(params.peerId ? { peerId: params.peerId } : {}),
       updateB64: params.updateB64,
       ...(params.version ? { version: params.version } : {}),
       ...(params.origin ? { origin: params.origin } : {}),
       ts: Date.now(),
     };
     room.ops.push(envelope);
-    this.ingestLoroBytes(room, new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength));
     if (room.ops.length > MAX_ROOM_OPS) {
       room.ops.splice(0, room.ops.length - MAX_ROOM_OPS);
     }
-    if (hasLiveValkey()) {
-      void valkey
+    const stream = this.getStreamStore();
+    if (stream) {
+      void stream
         .xadd(
           `room:ops:${params.songId}`,
           'MAXLEN',
           '~',
           String(MAX_ROOM_OPS),
           '*',
+          'originPod',
+          this.instanceId,
           'payload',
           JSON.stringify(envelope),
         )
         .then(() =>
           Promise.all([
-            valkey.expire(`room:ops:${params.songId}`, ROOM_STATE_TTL_SEC),
-            valkey.expire(`room:seq:${params.songId}`, ROOM_STATE_TTL_SEC),
+            stream.expire(`room:ops:${params.songId}`, ROOM_STATE_TTL_SEC),
+            stream.expire(`room:seq:${params.songId}`, ROOM_STATE_TTL_SEC),
           ]),
         )
         .catch((err) => warnRooms(`applyLoroUpdate.persist(${params.songId})`, err));
     }
     const event = { type: 'loro_update', ...envelope };
     this.broadcastLocal(params.songId, event, params.excludePeerId);
-    this.publishCrossPod(params.songId, event);
+    if (this.transport) {
+      this.publishCrossPod(params.songId, event);
+    }
     if (room.peers.size === 0) {
       this.scheduleIdleEviction(room);
     }
     return envelope;
+  }
+
+  applyLoroUpdate(params: {
+    songId: string;
+    userAddress: string;
+    role: MemberRole;
+    clientId: string;
+    peerId?: string;
+    updateB64: string;
+    version?: string;
+    origin?: string;
+    excludePeerId?: string;
+    seqOverride?: number;
+  }): LoroUpdateEnvelope {
+    // Step 1: Role RBAC
+    if (params.role === 'viewer') {
+      throw Object.assign(new Error('Viewers cannot broadcast CRDT document mutations'), { statusCode: 403 });
+    }
+    const decoded = Buffer.from(params.updateB64, 'base64');
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const room = this.getOrCreate(params.songId);
+
+    // Steps 2 & 3: Binary header validation & op-count cap
+    const inspection = inspectLoroUpdate(room, bytes);
+
+    // Step 4: Authenticated PeerID lease ownership (in-room check for sync path)
+    this.verifySyncPeerOwnership(room, params.userAddress, inspection.authorPeers, params.peerId);
+
+    // Step 5: Sandbox schema version & state bounds validation
+    validateLoroStateSandbox(room, bytes, params.version);
+
+    // Step 6: Atomic ingest + fan-out
+    return this.commitAdmittedLoroUpdate({
+      room,
+      bytes,
+      songId: params.songId,
+      userAddress: params.userAddress,
+      clientId: params.clientId,
+      peerId: params.peerId ?? inspection.authorPeers[0],
+      updateB64: params.updateB64,
+      version: params.version,
+      origin: params.origin,
+      excludePeerId: params.excludePeerId,
+      seqOverride: params.seqOverride,
+    });
   }
 
   async applyLoroUpdateAsync(params: {
@@ -1781,23 +1850,86 @@ export class RoomHub {
     userAddress: string;
     role: MemberRole;
     clientId: string;
+    peerId?: string;
     updateB64: string;
     version?: string;
     origin?: string;
     excludePeerId?: string;
+    maxBytes?: number;
   }): Promise<LoroUpdateEnvelope> {
+    // Step 1: Role RBAC
+    if (params.role === 'viewer') {
+      throw Object.assign(new Error('Viewers cannot broadcast CRDT document mutations'), { statusCode: 403 });
+    }
+    const decoded = Buffer.from(params.updateB64, 'base64');
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    const room = this.getOrCreate(params.songId);
+    await this.hydrateRoomAsync(room);
+
+    // Steps 2 & 3: Binary header validation & op-count cap
+    const maxBytes = params.maxBytes ?? MAX_UPDATE_BYTES;
+    const inspection = inspectLoroUpdate(room, bytes, maxBytes);
+
+    // Step 4: Authenticated PeerID lease ownership (verified against peer_leases store)
+    const cleanUser = normalizeAddress(params.userAddress);
+    if (inspection.authorPeers.length > 1) {
+      throw Object.assign(new Error('Loro update cannot author operations for multiple PeerIDs'), { statusCode: 403 });
+    }
+    const effectivePeerId = params.peerId ?? inspection.authorPeers[0];
+    if (!effectivePeerId) {
+      throw Object.assign(new Error('Authenticated PeerID lease is required for CRDT mutations'), { statusCode: 403 });
+    }
+    if (params.peerId && inspection.authorPeers.length === 1 && inspection.authorPeers[0] !== params.peerId) {
+      throw Object.assign(new Error('Update PeerID does not match authenticated peer lease'), { statusCode: 403 });
+    }
+    const owned = await this.leaseStore.verify({
+      songId: params.songId,
+      peerId: effectivePeerId,
+      userAddress: cleanUser,
+      role: params.role,
+      ttlMs: TICKET_TTL_MS,
+    });
+    if (!owned) {
+      throw Object.assign(new Error('PeerID lease is invalid, expired, or belongs to another collaborator'), {
+        statusCode: 403,
+      });
+    }
+    const knownOwner = room.peerOwners.get(effectivePeerId);
+    if (knownOwner && knownOwner !== cleanUser) {
+      throw Object.assign(new Error('PeerID lease belongs to another collaborator'), { statusCode: 403 });
+    }
+    room.peerOwners.set(effectivePeerId, cleanUser);
+
+    // Step 5: Sandbox schema version & state bounds validation
+    validateLoroStateSandbox(room, bytes, params.version);
+
     let seqOverride: number | undefined;
-    if (hasLiveValkey()) {
+    const stream = this.getStreamStore();
+    if (stream) {
       try {
-        seqOverride = await valkey.incr(`room:seq:${params.songId}`);
-        void valkey
+        seqOverride = await stream.incr(`room:seq:${params.songId}`);
+        void stream
           .expire(`room:seq:${params.songId}`, ROOM_STATE_TTL_SEC)
           .catch((err) => warnRooms(`applyLoroUpdateAsync.expire(${params.songId})`, err));
       } catch (err) {
         warnRooms(`applyLoroUpdateAsync.incr(${params.songId})`, err);
       }
     }
-    return this.applyLoroUpdate({ ...params, seqOverride });
+
+    // Step 6: Atomic ingest + XADD + fan-out
+    return this.commitAdmittedLoroUpdate({
+      room,
+      bytes,
+      songId: params.songId,
+      userAddress: cleanUser,
+      clientId: params.clientId,
+      peerId: effectivePeerId,
+      updateB64: params.updateB64,
+      version: params.version,
+      origin: params.origin,
+      excludePeerId: params.excludePeerId,
+      seqOverride,
+    });
   }
 
   replayUpdates(songId: string, sinceSeq = 0): LoroUpdateEnvelope[] {
@@ -1807,13 +1939,18 @@ export class RoomHub {
   }
 
   async replayUpdatesAsync(songId: string, sinceSeq = 0): Promise<LoroUpdateEnvelope[]> {
+    const existingRoom = this.rooms.get(songId);
+    if (existingRoom) {
+      await this.hydrateRoomAsync(existingRoom);
+    }
     const bySeq = new Map<number, LoroUpdateEnvelope>();
     for (const op of this.replayUpdates(songId, sinceSeq)) {
       bySeq.set(op.seq, op);
     }
-    if (hasLiveValkey()) {
+    const stream = this.getStreamStore();
+    if (stream) {
       try {
-        const entries = await valkey.xrange(`room:ops:${songId}`, '-', '+');
+        const entries = await stream.xrange(`room:ops:${songId}`, '-', '+');
         for (const [, fields] of entries) {
           for (let i = 0; i < fields.length - 1; i += 2) {
             if (fields[i] !== 'payload') continue;
@@ -1919,11 +2056,16 @@ export class RoomHub {
   }
 
   async getRoomSnapshotAsync(songId: string): Promise<RoomSnapshotState | null> {
+    const existingRoom = this.rooms.get(songId);
+    if (existingRoom) {
+      await this.hydrateRoomAsync(existingRoom);
+    }
     const local = this.getRoomSnapshot(songId);
     if (local) return local;
-    if (hasLiveValkey()) {
+    const stream = this.getStreamStore();
+    if (stream) {
       try {
-        const raw = await valkey.get(`room:snapshot:${songId}`);
+        const raw = await stream.get(`room:snapshot:${songId}`);
         if (raw) {
           const parsed = JSON.parse(raw) as RoomSnapshotState;
           if (parsed && typeof parsed.snapshotB64 === 'string' && parsed.snapshotB64.length > 0) {
@@ -1941,7 +2083,7 @@ export class RoomHub {
           try {
             for (const op of replayed) {
               const bytes = Buffer.from(op.updateB64, 'base64');
-              if (bytes.byteLength === 0) continue;
+              if (bytes.byteLength === 0 || !hasLoroMagic(bytes)) continue;
               try {
                 doc.import(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
                 imported = true;
@@ -1977,6 +2119,7 @@ export class RoomHub {
   }
 
   closeAll(): void {
+    this.stopSharedStreamReader();
     for (const room of this.rooms.values()) {
       for (const peer of room.peers.values()) {
         try {
@@ -1987,6 +2130,7 @@ export class RoomHub {
       }
       this.disposeRoom(room);
     }
+    this.activeStreams.clear();
     this.rooms.clear();
     this.localRevocations.clear();
     this.closedRooms.clear();
