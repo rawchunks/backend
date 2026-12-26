@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { getNetworkMode } from '../broker/chains.js';
 import { resolveErrorStatus, sanitizeClientError } from '../broker/errors.js';
 import { computeCreatorShare } from '../broker/pricing.js';
+import { withJobLock } from '../broker/valkey.js';
 import { authenticate, resolveCreditOwner } from '../credits/auth.js';
 import { parseCreditSourceHeader } from '../credits/billing.js';
 import { creditStore } from '../credits/store.js';
@@ -120,21 +121,6 @@ export const licensesRouter: FastifyPluginAsync = async (app) => {
     }
 
     const store = licensesStore();
-    const existingOffChain = await store.getLicense(mode, song.id, identity.addresses);
-    if (existingOffChain) {
-      return reply.status(409).send({ error: 'You already own a license for this song' });
-    }
-
-    const hasOnChain = await verifyOnChainRemixLicense(songNetwork, chainSongId, identity.addresses).catch(() => false);
-    if (hasOnChain) {
-      return reply.status(409).send({ error: 'You already own an on-chain license for this song' });
-    }
-
-    const supply = await store.computeRemaining(song, mode);
-    if (supply.remaining <= 0) {
-      return reply.status(409).send({ error: 'No licenses are available for this song' });
-    }
-
     const creatorPair = await getWalletPair(song.creator).catch(() => null);
     const creatorOwner = creatorPair?.evmAddress
       ? creatorPair.evmAddress.toLowerCase()
@@ -148,29 +134,79 @@ export const licensesRouter: FastifyPluginAsync = async (app) => {
     const licenseId = `lic:${mode}:${song.id}:${identity.owner}`;
     const env = mode === 'mainnet' ? 'live' : 'sandbox';
 
-    const settled = await creditStore().settleAtomic({
-      env,
-      id: licenseId,
-      buyerOwner: identity.owner,
-      creatorOwner,
-      grossAtomics,
-      creatorAtomics,
-      kind: 'license-purchase',
+    const purchaseResult = await withJobLock(`license:supply:${mode}:${song.id}`, async () => {
+      const existingOffChain = await store.getLicense(mode, song.id, identity.addresses);
+      if (existingOffChain) {
+        return { errorStatus: 409 as const, error: 'You already own a license for this song' };
+      }
+
+      const hasOnChain = await verifyOnChainRemixLicense(songNetwork, chainSongId, identity.addresses).catch(() => false);
+      if (hasOnChain) {
+        return { errorStatus: 409 as const, error: 'You already own an on-chain license for this song' };
+      }
+
+      const supply = await store.computeRemaining(song, mode);
+      if (supply.remaining <= 0) {
+        return { errorStatus: 409 as const, error: 'No licenses are available for this song' };
+      }
+
+      const credits = creditStore();
+      const holdId = `hold:${licenseId}`;
+      const hold = await credits.reserveAuto(
+        identity.owner,
+        holdId,
+        grossAtomics,
+        `license:${mode}:${song.id}`,
+        creatorOwner,
+      );
+
+      let license: Awaited<ReturnType<typeof store.insertLicense>>['license'];
+      try {
+        const inserted = await store.insertLicense({
+          id: licenseId,
+          mode,
+          songId: song.id,
+          licenseeOwner: identity.owner,
+          creatorOwner,
+          source: hold.credit_source,
+          holdId,
+          grossAtomics,
+          creatorAtomics,
+          platformAtomics,
+          stripeSessionId: null,
+          maxSupply: supply.onChainRemaining,
+        });
+        license = inserted.license;
+      } catch (insertErr) {
+        await credits.release(identity.owner, holdId).catch((relErr) => {
+          req.log.error({ err: relErr, holdId }, '[LicensesRouter] Failed to release credit hold after license insert failure');
+        });
+        throw insertErr;
+      }
+
+      try {
+        await credits.settleHoldSplit({
+          env,
+          holdId,
+          id: licenseId,
+          buyerOwner: identity.owner,
+          creatorOwner,
+          grossAtomics,
+          creatorAtomics,
+          kind: 'license-purchase',
+        });
+      } catch (settleErr) {
+        req.log.error({ err: settleErr, holdId, licenseId }, '[LicensesRouter] Credit hold settlement failed after license insert');
+        throw settleErr;
+      }
+
+      return { license, remaining: Math.max(0, supply.remaining - 1) };
     });
 
-    const { license } = await store.insertLicense({
-      id: licenseId,
-      mode,
-      songId: song.id,
-      licenseeOwner: identity.owner,
-      creatorOwner,
-      source: settled.primarySource,
-      holdId: null,
-      grossAtomics,
-      creatorAtomics,
-      platformAtomics,
-      stripeSessionId: null,
-    });
+    if (purchaseResult.errorStatus !== undefined) {
+      return reply.status(purchaseResult.errorStatus).send({ error: purchaseResult.error });
+    }
+    const { license, remaining } = purchaseResult;
 
     await recordSongEarning({
       id: `lic:crd:${mode}:${song.id}:${identity.owner}`,
@@ -189,7 +225,7 @@ export const licensesRouter: FastifyPluginAsync = async (app) => {
     return reply.status(201).send({
       licensed: true,
       license,
-      remaining: Math.max(0, supply.remaining - 1),
+      remaining,
     });
   });
 };

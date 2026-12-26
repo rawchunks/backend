@@ -38,6 +38,7 @@ export interface InsertLicenseInput {
   creatorAtomics: bigint;
   platformAtomics: bigint;
   stripeSessionId?: string | null;
+  maxSupply?: number;
 }
 
 export interface CheckoutGrantInput {
@@ -214,32 +215,69 @@ export class LicensesStore {
   async insertLicense(input: InsertLicenseInput): Promise<{ inserted: boolean; license: License }> {
     const licenseeOwner = normalizeAddress(input.licenseeOwner);
     const creatorOwner = normalizeAddress(input.creatorOwner);
-    const rows = await this.sql`
-      INSERT INTO song_licenses (
-        id, mode, song_id, licensee_owner, creator_owner, source, hold_id,
-        gross_atomics, creator_atomics, platform_atomics, stripe_session_id
-      ) VALUES (
-        ${input.id},
-        ${input.mode},
-        ${input.songId},
-        ${licenseeOwner},
-        ${creatorOwner},
-        ${input.source},
-        ${input.holdId ?? null},
-        ${String(input.grossAtomics)}::bigint,
-        ${String(input.creatorAtomics)}::bigint,
-        ${String(input.platformAtomics)}::bigint,
-        ${input.stripeSessionId ?? null}
-      )
-      ON CONFLICT (mode, song_id, licensee_owner) DO NOTHING
-      RETURNING *
-    `;
+    const rows =
+      typeof input.maxSupply === 'number' && Number.isInteger(input.maxSupply) && input.maxSupply >= 0
+        ? await this.sql`
+            WITH locked AS (
+              SELECT id FROM songs WHERE id = ${input.songId} FOR UPDATE
+            ),
+            sold AS (
+              SELECT count(*)::int AS cnt
+              FROM song_licenses
+              WHERE mode = ${input.mode} AND song_id = ${input.songId}
+            )
+            INSERT INTO song_licenses (
+              id, mode, song_id, licensee_owner, creator_owner, source, hold_id,
+              gross_atomics, creator_atomics, platform_atomics, stripe_session_id
+            )
+            SELECT
+              ${input.id},
+              ${input.mode},
+              ${input.songId},
+              ${licenseeOwner},
+              ${creatorOwner},
+              ${input.source},
+              ${input.holdId ?? null},
+              ${String(input.grossAtomics)}::bigint,
+              ${String(input.creatorAtomics)}::bigint,
+              ${String(input.platformAtomics)}::bigint,
+              ${input.stripeSessionId ?? null}
+            FROM locked, sold
+            WHERE sold.cnt < ${input.maxSupply}
+            ON CONFLICT (mode, song_id, licensee_owner) DO NOTHING
+            RETURNING *
+          `
+        : await this.sql`
+            INSERT INTO song_licenses (
+              id, mode, song_id, licensee_owner, creator_owner, source, hold_id,
+              gross_atomics, creator_atomics, platform_atomics, stripe_session_id
+            ) VALUES (
+              ${input.id},
+              ${input.mode},
+              ${input.songId},
+              ${licenseeOwner},
+              ${creatorOwner},
+              ${input.source},
+              ${input.holdId ?? null},
+              ${String(input.grossAtomics)}::bigint,
+              ${String(input.creatorAtomics)}::bigint,
+              ${String(input.platformAtomics)}::bigint,
+              ${input.stripeSessionId ?? null}
+            )
+            ON CONFLICT (mode, song_id, licensee_owner) DO NOTHING
+            RETURNING *
+          `;
     if (rows[0]) {
       return { inserted: true, license: licenseFromRow(rows[0]) };
     }
     const existing = await this.getLicense(input.mode, input.songId, licenseeOwner);
-    if (!existing) throw fail('Failed to record song license', 500);
-    return { inserted: false, license: existing };
+    if (existing) {
+      return { inserted: false, license: existing };
+    }
+    if (typeof input.maxSupply === 'number') {
+      throw fail('No licenses are available for this song', 409);
+    }
+    throw fail('Failed to record song license', 500);
   }
 
   async computeRemaining(song: Pick<Song, 'id' | 'licenses' | 'testnet' | 'mainnet' | 'chain_song_id'>, mode: Mode): Promise<Remaining> {
