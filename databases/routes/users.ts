@@ -19,7 +19,7 @@ import {
   updateProfile,
 } from '../users.js';
 import { getCreatorEarnings } from '../earnings/report.js';
-import { PUBLIC_CACHE_CONTROL, address, failure, text } from './shared.js';
+import { OWNER_CACHE_CONTROL, OWNER_VARY_HEADER, PUBLIC_CACHE_CONTROL, address, failure, text } from './shared.js';
 
 const counterpartProofSchema = z.object({
   address,
@@ -182,6 +182,23 @@ export function assertValidConsentMessage(
   }
 }
 
+async function resolveOptionalOwner(
+  request: FastifyRequest,
+  targetAddress: string,
+): Promise<'owner' | 'anonymous'> {
+  let userAddress: string;
+  try {
+    userAddress = readUser(request);
+  } catch (error) {
+    if (error instanceof RequestError && error.statusCode === 401) {
+      return 'anonymous';
+    }
+    throw error;
+  }
+  await checkUserOrPair(userAddress, targetAddress);
+  return 'owner';
+}
+
 export const userRoutes: FastifyPluginAsync = async (app) => {
   app.put('/user', async (request, reply) => {
     try {
@@ -309,8 +326,19 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { address: raw } = request.params as { address: string };
       address.parse(raw);
+      const access = await resolveOptionalOwner(request, raw);
       const query = consentQuery.parse(request.query);
       const record = await getUserConsent({ address: raw, policyVersion: query.version, disclaimerType: query.type });
+      reply.header('Vary', OWNER_VARY_HEADER);
+      reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+      if (access !== 'owner') {
+        return reply.send({
+          consented: Boolean(record),
+          evmAddress: null,
+          svmAddress: null,
+          record: null,
+        });
+      }
       return reply.send({
         consented: Boolean(record),
         evmAddress: record?.evmAddress ?? null,
@@ -431,6 +459,9 @@ export const userRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { address: raw } = request.params as { address: string };
       address.parse(raw);
+      await resolveOptionalOwner(request, raw);
+      reply.header('Vary', OWNER_VARY_HEADER);
+      reply.header('Cache-Control', OWNER_CACHE_CONTROL);
       return reply.send({ guides: await getUserGuides(raw) });
     } catch (error) {
       return failure(request, reply, error, 'Failed to lookup user guides');

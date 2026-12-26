@@ -201,12 +201,18 @@ export function failure(request: FastifyRequest, reply: FastifyReply, error: unk
   request.log.error(error);
   let cause: any = error;
   while (cause?.cause) cause = cause.cause;
+  const causeMessage = typeof cause?.message === 'string' ? cause.message : '';
+  const invalidAddressMessage =
+    causeMessage.startsWith('Invalid wallet address') ||
+    causeMessage.startsWith('Wallet pair not found') ||
+    causeMessage.startsWith('EVM address must') ||
+    causeMessage.startsWith('SVM address must');
   const invalid =
     error instanceof z.ZodError ||
     cause?.code === '23514' ||
     cause?.code === '23502' ||
     cause?.code === '23503' ||
-    /^(Invalid wallet address|Wallet pair not found|EVM address must|SVM address must)/.test(cause?.message || '');
+    invalidAddressMessage;
   const status = cause?.code === '23505' ? 409 : invalid ? 400 : 500;
   return reply.status(status).send({
     error: status === 409 ? 'Record conflicts with existing data' : invalid ? 'Invalid request' : message,

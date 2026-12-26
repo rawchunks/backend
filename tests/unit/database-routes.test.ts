@@ -567,6 +567,23 @@ describe('song/project/take HTTP route coverage', () => {
       const stemsBody = stemsRes.json();
       expect(stemsBody[0].url).toBe(readyStemUrl);
       expect(stemsBody[1].url).toBe('https://api.test/api/editing/audio/stems/other-3.wav');
+
+      // In-flight versions master URL (post-merge) is NOT rewritten to /api/editing/audio/* so <audio crossOrigin="anonymous">
+      // receives a presigned R2 URL instead of 401, while stems/takes keep /api/editing/audio/* for authenticated DAW fetches.
+      const mergedMasterUrl = getR2Url('versions', 'edits/merged-master.wav');
+      mocks.wipsStore.set(`r2:uploading:${mergedMasterUrl}`, '1');
+      mocks.getSongById.mockResolvedValueOnce({ id: 'song-merged', creator: evm, public: true, url: mergedMasterUrl });
+      mocks.getFullSongProject.mockResolvedValueOnce({
+        song: { id: 'song-merged', creator: evm, public: true, url: mergedMasterUrl },
+        stems: [{ id: 'stem-other', name: 'other', url: stemUrl }],
+        takes: [{ id: 'take-1', url: takeUrl }],
+      });
+      const mergedRes = await app.inject({ method: 'GET', url: '/api/songs/song-merged' });
+      expect(mergedRes.statusCode).toBe(200);
+      const mergedBody = mergedRes.json();
+      expect(mergedBody.song.url).toBe(mergedMasterUrl);
+      expect(mergedBody.stems[0].url).toBe('https://api.test/api/editing/audio/stems/other-3.wav');
+      expect(mergedBody.takes[0].url).toBe('https://api.test/api/editing/audio/edits/take-1.wav');
     } finally {
       if (prevApiBase === undefined) delete process.env.API_BASE_URL;
       else process.env.API_BASE_URL = prevApiBase;

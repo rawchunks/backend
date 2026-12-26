@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const scope = vi.hoisted(() => ({ readTake: vi.fn() }));
 const mocks = vi.hoisted(() => ({
-  getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(),
+  getWalletPair: vi.fn(), putWalletPair: vi.fn(), getUserConsent: vi.fn(), putUserConsent: vi.fn(), checkUserConsent: vi.fn(), getUserGuides: vi.fn(),
   getSongById: vi.fn(), createSong: vi.fn(), copySong: vi.fn(), listSongsByCreator: vi.fn(), listAllSongs: vi.fn(), getFullSongProject: vi.fn(), updateSong: vi.fn(), deleteSong: vi.fn(),
   listStemsBySong: vi.fn(), listTakesBySong: vi.fn(), deleteTake: vi.fn(),
   getAlbumIdsBySongIds: vi.fn(),
@@ -36,6 +36,7 @@ beforeEach(async () => {
   mocks.putWalletPair.mockResolvedValue({ evmAddress: evm, svmAddress: svm }); mocks.putUserConsent.mockResolvedValue({ evmAddress: evm });
   mocks.updateSong.mockResolvedValue({ id: 'victim-song', creator: 'victim' }); mocks.deleteSong.mockResolvedValue(true); mocks.deleteTake.mockResolvedValue(true);
   mocks.getUserConsent.mockResolvedValue(null);
+  mocks.getUserGuides.mockResolvedValue([]);
   mocks.getSongById.mockImplementation(async id => ({ id, creator: evm, public: false }));
   mocks.listAllSongs.mockResolvedValue([]); mocks.listSongsByCreator.mockResolvedValue([]);
   mocks.getAlbumIdsBySongIds.mockResolvedValue(new Map());
@@ -183,11 +184,44 @@ describe('HTTP validation, query semantics and diagnostic hygiene', () => {
     expect(mocks.updateSong).toHaveBeenCalledWith('victim-song', { instruments: [] });
   });
   it('applies requested consent version to the returned consent decision', async () => {
-    const response = await app.inject(`/api/user/consent/${evm}?version=2.0.0`);
+    const response = await app.inject({ method: 'GET', url: `/api/user/consent/${evm}?version=2.0.0`, headers: authHeaders(evm) });
     expect(response.json().consented).toBe(false); expect(mocks.getUserConsent).toHaveBeenCalledWith(expect.objectContaining({ policyVersion: '2.0.0' }));
   });
+  it('redacts private consent fields for unauthenticated callers and blocks foreign callers on consent and guides', async () => {
+    mocks.getUserConsent.mockResolvedValueOnce({
+      evmAddress: evm,
+      svmAddress: svm,
+      policyVersion: '1.0.0',
+      signature: '0xsig',
+      message: 'signed terms',
+      signedAt: '2026-12-27T00:00:00.000Z',
+    });
+    const anonConsent = await app.inject({ method: 'GET', url: `/api/user/consent/${evm}` });
+    expect(anonConsent.statusCode).toBe(200);
+    expect(anonConsent.json()).toEqual({ consented: true, evmAddress: null, svmAddress: null, record: null });
+
+    mocks.getUserConsent.mockResolvedValueOnce({
+      evmAddress: evm,
+      svmAddress: svm,
+      policyVersion: '1.0.0',
+      signature: '0xsig',
+      message: 'signed terms',
+      signedAt: '2026-12-27T00:00:00.000Z',
+    });
+    const ownerConsent = await app.inject({ method: 'GET', url: `/api/user/consent/${evm}`, headers: authHeaders(evm) });
+    expect(ownerConsent.statusCode).toBe(200);
+    expect(ownerConsent.json()).toMatchObject({ consented: true, evmAddress: evm, svmAddress: svm, record: { signature: '0xsig' } });
+
+    const anonGuides = await app.inject({ method: 'GET', url: `/api/user/guides/${evm}` });
+    expect(anonGuides.statusCode).toBe(200);
+    expect(anonGuides.json()).toEqual({ guides: [] });
+
+    const foreign = `0x${'cd'.repeat(20)}`;
+    expect((await app.inject({ method: 'GET', url: `/api/user/consent/${evm}`, headers: authHeaders(foreign) })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'GET', url: `/api/user/guides/${evm}`, headers: authHeaders(foreign) })).statusCode).toBe(403);
+  });
   it('applies requested disclaimer type to the returned consent decision', async () => {
-    const response = await app.inject(`/api/user/consent/${evm}?type=voice-cloning`);
+    const response = await app.inject({ method: 'GET', url: `/api/user/consent/${evm}?type=voice-cloning`, headers: authHeaders(evm) });
     expect(response.json().consented).toBe(false); expect(mocks.getUserConsent).toHaveBeenCalledWith(expect.objectContaining({ disclaimerType: 'voice-cloning' }));
   });
   it('validates malformed creator addresses before database listing', async () => {

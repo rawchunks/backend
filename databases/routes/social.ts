@@ -1,7 +1,9 @@
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { normalizeAddress } from '../address.js';
-import { readUser } from '../guard.js';
+import { readSong, readUser } from '../guard.js';
+import { isPublicInMode } from '../market.js';
+import { getSongById } from '../songs.js';
 import { getWalletPair, getWalletPairsByAddresses } from '../users.js';
 import {
   addSongComment,
@@ -43,6 +45,12 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
   app.get('/songs/:id/comments', async (request, reply) => {
     try {
       const { id } = request.params as { id: string };
+      const song = await getSongById(id);
+      if (!song) return reply.status(404).send({ error: 'Song not found' });
+      const isPublic = isPublicInMode(song);
+      if (!isPublic) {
+        await readSong(request, id, { allowRole: 'viewer' });
+      }
       const rows = await getSongComments(id);
       const authorAddresses = Array.from(new Set(rows.map((r) => r.author)));
       const pairs = authorAddresses.length > 0 ? await getWalletPairsByAddresses(authorAddresses) : [];
@@ -60,7 +68,12 @@ export const socialRoutes: FastifyPluginAsync = async (app) => {
           authorAvatar: prof?.avatar ?? null,
         };
       });
-      reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      if (!isPublic) {
+        reply.header('Vary', OWNER_VARY_HEADER);
+        reply.header('Cache-Control', OWNER_CACHE_CONTROL);
+      } else {
+        reply.header('Cache-Control', PUBLIC_CACHE_CONTROL);
+      }
       return reply.send(enriched);
     } catch (error) {
       return failure(request, reply, error, 'Failed to fetch song comments');

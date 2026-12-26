@@ -550,6 +550,16 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
             ...(project.takes ?? []).map((take) => take.url),
           ])
         : new Set<string>();
+      if (
+        typeof song?.url === 'string' &&
+        inFlight.has(song.url) &&
+        resolveInFlightRoutePrefix(song.url) === '/api/editing/audio'
+      ) {
+        if (typeof waitForInFlightAudio === 'function') {
+          await waitForInFlightAudio(song.url);
+        }
+        inFlight.delete(song.url);
+      }
       if (inFlight.size > 0) {
         return reply.send({
           ...project,
