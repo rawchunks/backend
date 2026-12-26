@@ -74,6 +74,58 @@ export function isCompleteJsonObject(raw: string): boolean {
   }
 }
 
+const FIREWORKS_RETRY_DELAY_MS = 300;
+
+function isRetryableFireworksStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function fetchFireworksWithBoundedRetry(
+  body: Record<string, unknown>,
+  apiKey: string,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<Response> {
+  const payload = JSON.stringify(body);
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) {
+      throw signal.reason ?? Object.assign(new Error('Model request aborted'), { name: 'AbortError', statusCode: 499 });
+    }
+    try {
+      const response = await fetch(FIREWORKS_API_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: payload,
+        signal: resolveSignal(signal, timeoutMs),
+      });
+      if (response.ok || !isRetryableFireworksStatus(response.status) || attempt === 1) {
+        return response;
+      }
+      await response.body?.cancel().catch(() => {});
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      lastErr = err;
+      if (attempt === 1) throw err;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, FIREWORKS_RETRY_DELAY_MS);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal?.reason ?? Object.assign(new Error('Model request aborted'), { name: 'AbortError', statusCode: 499 }));
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+  throw lastErr;
+}
+
 function resolveSignal(signal?: AbortSignal, timeoutMs?: number): AbortSignal | undefined {
   if (signal && timeoutMs) {
     return AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
@@ -112,15 +164,7 @@ export async function streamToolTurn(params: {
   };
   applyOptionalBodyParams(body, params, true);
 
-  const response = await fetch(FIREWORKS_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: resolveSignal(params.signal, params.timeoutMs),
-  });
+  const response = await fetchFireworksWithBoundedRetry(body, apiKey, params.signal, params.timeoutMs);
 
   if (!response.ok || !response.body) {
     const errText = await response.text().catch((readErr) => {
@@ -234,15 +278,7 @@ export async function streamText(params: {
   };
   applyOptionalBodyParams(body, params, true);
 
-  const response = await fetch(FIREWORKS_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: resolveSignal(params.signal, params.timeoutMs),
-  });
+  const response = await fetchFireworksWithBoundedRetry(body, apiKey, params.signal, params.timeoutMs);
 
   if (!response.ok || !response.body) {
     const errText = await response.text().catch((readErr) => {
@@ -322,15 +358,7 @@ export async function completeChat(params: {
   };
   applyOptionalBodyParams(body, params, false);
 
-  const response = await fetch(FIREWORKS_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: resolveSignal(params.signal, params.timeoutMs),
-  });
+  const response = await fetchFireworksWithBoundedRetry(body, apiKey, params.signal, params.timeoutMs);
 
   if (!response.ok) {
     const errText = await response.text().catch((readErr) => {

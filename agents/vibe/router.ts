@@ -87,34 +87,36 @@ function attachRequestAbort(request: { raw: NodeJS.EventEmitter }): {
   };
 }
 
+export type RateLimiter = (
+  action: string,
+  userAddress: string,
+  maxRequests: number,
+  windowSec: number,
+) => Promise<void>;
+
+let customVibeRateLimiter: RateLimiter | null = null;
+
+/** Clean DI hook for tests to supply a rate-limit implementation without production env branches. */
+export function setVibeRateLimiter(limiter: RateLimiter | null): void {
+  customVibeRateLimiter = limiter;
+}
+
 export async function vibeRouter(fastify: FastifyInstance) {
-  const localRateLimits = new Map<string, { count: number; resetAt: number }>();
   const enforceVibeRateLimit = async (action: string, userAddress: string, maxRequests: number, windowSec = 600) => {
-    if (process.env.VITEST) return;
+    if (customVibeRateLimiter) {
+      await customVibeRateLimiter(action, userAddress, maxRequests, windowSec);
+      return;
+    }
     const key = `rl:vibe:${action}:${userAddress.toLowerCase()}`;
+    let count: number;
     try {
-      const count = await valkeyCache.incr(key);
+      count = await valkeyCache.incr(key);
       if (count === 1) await valkeyCache.expire(key, windowSec);
-      if (count > maxRequests) {
-        throw Object.assign(new Error('Rate limit exceeded. Please wait before retrying.'), { statusCode: 429 });
-      }
-      return;
-    } catch (err: any) {
-      if (err?.statusCode === 429) throw err;
-      fastify.log.warn({ err, action }, '[VibeRouter] Valkey rate-limit unavailable; falling back to process window');
+    } catch (err) {
+      fastify.log.error({ err, action }, '[VibeRouter] Valkey rate-limit store unavailable');
+      throw Object.assign(new Error('Rate limit service temporarily unavailable'), { statusCode: 503 });
     }
-    const now = Date.now();
-    const existing = localRateLimits.get(key);
-    if (!existing || existing.resetAt <= now) {
-      if (localRateLimits.size >= 4096) {
-        const oldest = localRateLimits.keys().next().value;
-        if (oldest !== undefined) localRateLimits.delete(oldest);
-      }
-      localRateLimits.set(key, { count: 1, resetAt: now + windowSec * 1000 });
-      return;
-    }
-    existing.count += 1;
-    if (existing.count > maxRequests) {
+    if (count > maxRequests) {
       throw Object.assign(new Error('Rate limit exceeded. Please wait before retrying.'), { statusCode: 429 });
     }
   };
@@ -271,9 +273,12 @@ export async function vibeRouter(fastify: FastifyInstance) {
             return reply.code(413).send({ error: 'audio payload exceeds 20 MB limit' });
           }
         },
+        requireSessionPayment(PRICING.vibe, { overlap: true }),
       ],
     },
     async (request, reply) => {
+      const authErr = await admitPreparedPayment(request, reply);
+      if (reply.sent || authErr) return authErr;
       const audio = request.body.audio.trim();
       const { controller, cleanup } = attachRequestAbort(request);
       try {
@@ -322,9 +327,12 @@ export async function vibeRouter(fastify: FastifyInstance) {
             });
           }
         },
+        requireSessionPayment(PRICING.vibe, { overlap: true }),
       ],
     },
     async (request, reply) => {
+      const authErr = await admitPreparedPayment(request, reply);
+      if (reply.sent || authErr) return authErr;
       const image = request.body.image.trim();
       const { controller, cleanup } = attachRequestAbort(request);
       try {
@@ -347,7 +355,6 @@ export async function vibeRouter(fastify: FastifyInstance) {
 
   fastify.get('/lyrics', async () => ({
     tags: LYRICS_CANVAS_TAGS,
-    systemPrompt: LYRICS_SYSTEM_PROMPT,
   }));
 
   fastify.post<{
@@ -387,6 +394,7 @@ export async function vibeRouter(fastify: FastifyInstance) {
             return reply.code(400).send({ error: 'Prompt is required' });
           }
         },
+        requireSessionPayment(PRICING.vibe, { overlap: true }),
       ],
     },
     async (request, reply) => {
@@ -416,6 +424,8 @@ export async function vibeRouter(fastify: FastifyInstance) {
       };
 
       if (request.body?.stream === false) {
+        const authErr = await admitPreparedPayment(request, reply);
+        if (reply.sent || authErr) return authErr;
         const { controller, cleanup } = attachRequestAbort(request);
         try {
           const lyrics = await streamSongLyrics({
@@ -434,7 +444,15 @@ export async function vibeRouter(fastify: FastifyInstance) {
         }
       }
 
+      deferPayment(request);
+      const authErr = await admitPreparedPayment(request, reply);
+      if (reply.sent || authErr) {
+        return authErr;
+      }
+
       const controller = new AbortController();
+      let streamSucceeded = false;
+      let streamError: string | null = null;
 
       const ndjson = openNdjson(reply, {
         onClose: () => {
@@ -442,23 +460,32 @@ export async function vibeRouter(fastify: FastifyInstance) {
             controller.abort();
           }
         },
+        onFinishError: (err) => {
+          request.log.warn(err, '[VibeRouter] Background lyrics payment finalization failed');
+        },
       });
 
       void (async () => {
+        let emittedChars = 0;
         try {
           await streamSongLyrics({
             ...lyricsOptions,
             signal: controller.signal,
             onDelta: (delta) => {
+              emittedChars += delta.length;
               if (!ndjson.closed) ndjson.send({ type: 'lyrics_delta', delta });
             },
           });
+          streamSucceeded = emittedChars > 0 && !controller.signal.aborted;
           if (!controller.signal.aborted && !ndjson.closed) {
             ndjson.send({ type: 'done' });
           }
         } catch (err: any) {
-          if (!controller.signal.aborted) {
+          if (controller.signal.aborted) {
+            streamError = 'Client disconnected';
+          } else {
             request.log.error(err, '[VibeRouter] Lyrics stream failed');
+            streamError = err?.message || 'Lyrics generation failed';
             if (!ndjson.closed) {
               ndjson.send({
                 type: 'error',
@@ -467,7 +494,13 @@ export async function vibeRouter(fastify: FastifyInstance) {
             }
           }
         } finally {
-          ndjson.close();
+          ndjson.close(async () => {
+            await finalizePayment(
+              request,
+              streamSucceeded,
+              streamError ? { reason: streamError } : undefined,
+            );
+          });
         }
       })();
 
@@ -512,12 +545,16 @@ export async function vibeRouter(fastify: FastifyInstance) {
               error: sanitizeClientError(err, 'Unauthorized'),
             });
           }
+          const pay = requireSessionPayment(PRICING.vibe, { overlap: true });
+          await pay(request, reply);
         },
       ],
     },
     async (request, reply) => {
       const brief = request.body?.prompt?.trim();
       if (brief) {
+        const authErr = await admitPreparedPayment(request, reply);
+        if (reply.sent || authErr) return authErr;
         const { controller, cleanup } = attachRequestAbort(request);
         try {
           const selection = await selectSongTags({

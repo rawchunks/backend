@@ -67,7 +67,7 @@ import { FIREWORKS_API_URL } from '../../agents/llm.js';
 import { CRAFT_INDEX } from '../../agents/vibe/craft.js';
 import { GENRE_INDEX } from '../../agents/vibe/genres.js';
 import { LYRICS_SYSTEM_PROMPT, VERBATIM_LYRICS_SYSTEM_PROMPT } from '../../agents/vibe/lyrics.js';
-import { vibeRouter } from '../../agents/vibe/router.js';
+import { setVibeRateLimiter, vibeRouter } from '../../agents/vibe/router.js';
 import {
   SONGWRITER_MODEL,
   VISION_PROMPT_MODEL,
@@ -155,12 +155,14 @@ describe('Vibe 3-Call Harness DAG', () => {
 
   beforeEach(() => {
     process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
+    setVibeRateLimiter(async () => true);
     vi.clearAllMocks();
     mockCacheStore.clear();
     mockCachedCalls.length = 0;
   });
 
   afterEach(() => {
+    setVibeRateLimiter();
     vi.restoreAllMocks();
     if (prevFireworksKey === undefined) delete process.env.FIREWORKS_API_KEY;
     else process.env.FIREWORKS_API_KEY = prevFireworksKey;
@@ -926,12 +928,14 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
 
   beforeEach(() => {
     process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
+    setVibeRateLimiter(async () => true);
     vi.clearAllMocks();
     mockCacheStore.clear();
     mockCachedCalls.length = 0;
   });
 
   afterEach(() => {
+    setVibeRateLimiter();
     vi.restoreAllMocks();
     if (prevFireworksKey === undefined) delete process.env.FIREWORKS_API_KEY;
     else process.env.FIREWORKS_API_KEY = prevFireworksKey;
@@ -1175,6 +1179,10 @@ describe('Vibe Router Settlement, Abort Propagation & Error Sanitization', () =>
       INSTRUMENT_CATEGORIES[0].tags[0].id,
       INSTRUMENT_CATEGORIES[1].tags[0].id,
     ]);
+
+    const getLyricsRes = await app.inject({ method: 'GET', url: '/api/vibe/lyrics' });
+    expect(getLyricsRes.statusCode).toBe(200);
+    expect(getLyricsRes.json().systemPrompt).toBeUndefined();
 
     const lyricsRes = await app.inject({
       method: 'POST',
