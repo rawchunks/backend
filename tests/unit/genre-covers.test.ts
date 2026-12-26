@@ -111,14 +111,14 @@ describe('Genre Cover Art Pipeline', () => {
     expect(generateFn).toHaveBeenCalledTimes(1);
 
     // 3. Once the agent resolves, subsequent poll returns ready + persisted R2 URL
-    resolveGeneration('https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/covers/dark-synthwave.png');
+    resolveGeneration('https://cdn.rawchunks.space/covers/dark-synthwave.png');
     await new Promise((r) => setTimeout(r, 15));
 
     const afterReady = await ensureGenreCovers(['Dark Synthwave'], { generateFn });
     expect(afterReady['dark-synthwave']).toEqual({
       slug: 'dark-synthwave',
       label: 'Dark Synthwave',
-      imageUrl: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/covers/dark-synthwave.png',
+      imageUrl: 'https://cdn.rawchunks.space/covers/dark-synthwave.png',
       status: 'ready',
     });
     expect(mocks.invalidateMarketSongCache).toHaveBeenCalled();

@@ -23,6 +23,7 @@ vi.mock('../../storage/r2.js', () => ({
   uploadToR2: state.uploadToR2,
 }));
 
+import { setChallengeStore } from '../../auth/challenge.js';
 import { authRouter } from '../../auth/router.js';
 import { resolveEmbeddedWalletToken } from '../../auth/session.js';
 import { blogRouter } from '../../blog/router.js';
@@ -67,7 +68,7 @@ function makePairRow(overrides: Record<string, unknown> = {}) {
     evm_address: evmAddr,
     svm_address: null,
     nickname: 'jabyl',
-    avatar: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/covers/avatar.png',
+    avatar: 'https://cdn.rawchunks.space/covers/avatar.png',
     bio: 'Reality - is yet to be invented.',
     banner: null,
     socials: [],
@@ -113,6 +114,19 @@ function makePostRow(overrides: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  const challenges = new Map<string, string>();
+  setChallengeStore({
+    store: async (nonce, address) => {
+      challenges.set(nonce, address);
+    },
+    consume: async (nonce, expectedAddress) => {
+      const stored = challenges.get(nonce);
+      challenges.delete(nonce);
+      if (!stored || stored !== expectedAddress) {
+        throw Object.assign(new Error('Challenge expired or already used'), { statusCode: 401 });
+      }
+    },
+  });
   process.env.THIRDWEB_WEBHOOK_SECRET = 'test-signing-secret-for-blog-sessions';
   process.env.THIRDWEB_CLIENT_ID = 'test-thirdweb-client-id';
   state.userSql.mockReset().mockResolvedValue([]);
@@ -122,6 +136,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setChallengeStore(null);
   vi.unstubAllGlobals();
 });
 
@@ -327,7 +342,7 @@ describe('cross-subdomain auth & blog RBAC', () => {
     expect(meUnauth.json()).toMatchObject({
       authenticated: false,
       authorized: false,
-      thirdwebClientId: 'test-thirdweb-client-id',
+      walletClientId: 'test-thirdweb-client-id',
     });
 
     const regularAdmin = '0x2222222222222222222222222222222222222222';

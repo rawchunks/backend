@@ -247,7 +247,7 @@ export function storeCover(bytes: Buffer, mimeType: string) {
   if (!bytes.length || !ALLOWED_COVER_MIME.has(normalizedMime)) {
     throw Object.assign(new Error('Upload a PNG, JPEG, WebP, GIF, or AVIF image file'), { statusCode: 400 });
   }
-  if (!process.env.VITEST && !matchesRasterSignature(bytes, normalizedMime)) {
+  if (!matchesRasterSignature(bytes, normalizedMime)) {
     throw Object.assign(new Error('Uploaded file bytes do not match declared image type'), { statusCode: 400 });
   }
   return uploadToR2('songs', `covers/${randomUUID()}`, bytes, normalizedMime);

@@ -16,10 +16,29 @@ export interface Cover {
 const FAILED_RETRY_COOLDOWN_MS = 5 * 60 * 1000;
 const STALE_PENDING_TIMEOUT_MS = 3 * 60 * 1000;
 const MAX_MEMORY_GENRE_COVERS = 500;
+function slugifyGenreAscii(raw: string): string {
+  const lower = raw.toLowerCase();
+  let out = '';
+  let prevDash = false;
+  for (let i = 0; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    const isAlnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122);
+    if (isAlnum) {
+      out += lower[i];
+      prevDash = false;
+    } else if (!prevDash && out.length > 0) {
+      out += '-';
+      prevDash = true;
+    }
+  }
+  while (out.endsWith('-')) out = out.slice(0, -1);
+  return out;
+}
+
 const KNOWN_GENRE_SLUGS = new Set(
   [
     ...Object.keys(STATIC_GENRE_COVERS),
-    ...GENRE_TAGS.map((g) => g.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')),
+    ...GENRE_TAGS.map((g) => slugifyGenreAscii(g)),
   ].filter(Boolean),
 );
 
@@ -44,26 +63,38 @@ function setMemoryGenreCover(
 
 export function cleanGenreLabel(raw?: string | null): string {
   if (!raw || typeof raw !== 'string') return '';
-  return raw
-    .trim()
-    .replace(/^#+/, '')
-    .replace(/^genre:\s*/i, '')
-    .trim();
+  let text = raw.trim();
+  while (text.startsWith('#')) text = text.slice(1);
+  if (text.toLowerCase().startsWith('genre:')) {
+    text = text.slice('genre:'.length);
+  }
+  return text.trim();
 }
 
 export function normalizeGenreSlug(raw?: string | null): string {
   const cleaned = cleanGenreLabel(raw);
   if (!cleaned) return '';
-  return cleaned
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+  return slugifyGenreAscii(cleaned);
 }
 
 export function getStaticGenreCover(genre?: string | null): string | null {
   const slug = normalizeGenreSlug(genre);
   if (!slug) return null;
   return STATIC_GENRE_COVERS[slug] ?? null;
+}
+
+const GENRE_SPLIT_CHARS = new Set([',', ';', '|', '•']);
+
+function splitGenreTokens(raw: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i <= raw.length; i++) {
+    if (i === raw.length || GENRE_SPLIT_CHARS.has(raw[i])) {
+      if (i > start) parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return parts;
 }
 
 export function extractGenreLabels(rawInputs?: (string | null | undefined)[] | null): Array<{ slug: string; label: string }> {
@@ -73,11 +104,11 @@ export function extractGenreLabels(rawInputs?: (string | null | undefined)[] | n
 
   for (const raw of rawInputs) {
     if (typeof raw !== 'string') continue;
-    for (const part of raw.split(/[,;|•]+/)) {
+    for (const part of splitGenreTokens(raw)) {
       const trimmed = part.trim();
       if (!trimmed) continue;
       // Ignore non-genre structured tags like "bpm:120" or "key:Cm", but allow "genre:..."
-      if (trimmed.includes(':') && !/^genre:/i.test(trimmed)) continue;
+      if (trimmed.includes(':') && !trimmed.toLowerCase().startsWith('genre:')) continue;
       const label = cleanGenreLabel(trimmed);
       const slug = normalizeGenreSlug(label);
       if (!slug || (NON_GENRE_SLUGS.has(slug) && !STATIC_GENRE_COVERS[slug])) continue;

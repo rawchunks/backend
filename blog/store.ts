@@ -107,13 +107,48 @@ const RESERVED_SLUGS = new Set([
   'topics',
 ]);
 
+function isAsciiAlphaNum(code: number): boolean {
+  return (code >= 97 && code <= 122) || (code >= 48 && code <= 57);
+}
+
+function isWhitespace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13) || code === 160 || code === 0xfeff;
+}
+
+function collapseSpaces(raw: string): string {
+  let out = '';
+  let inSpace = false;
+  for (let i = 0; i < raw.length; i++) {
+    if (isWhitespace(raw.charCodeAt(i))) {
+      if (!inSpace) {
+        out += ' ';
+        inSpace = true;
+      }
+    } else {
+      out += raw[i];
+      inSpace = false;
+    }
+  }
+  return out;
+}
+
 export function slugify(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 96);
+  const lower = raw.trim().toLowerCase();
+  let out = '';
+  let pendingDash = false;
+  for (let i = 0; i < lower.length && out.length < 96; i++) {
+    const code = lower.charCodeAt(i);
+    if (isAsciiAlphaNum(code)) {
+      if (pendingDash && out.length > 0 && out.length < 96) {
+        out += '-';
+      }
+      pendingDash = false;
+      if (out.length < 96) out += lower[i];
+    } else if (out.length > 0) {
+      pendingDash = true;
+    }
+  }
+  return out;
 }
 
 export function cleanTags(raw?: string[]): string[] {
@@ -122,7 +157,10 @@ export function cleanTags(raw?: string[]): string[] {
   const out: string[] = [];
   for (const item of raw) {
     if (typeof item !== 'string') continue;
-    const label = item.trim().replace(/^#+/, '').replace(/\s+/g, ' ').slice(0, 40);
+    const trimmed = item.trim();
+    let start = 0;
+    while (start < trimmed.length && trimmed.charCodeAt(start) === 35) start++;
+    const label = collapseSpaces(trimmed.slice(start)).trim().slice(0, 40);
     const key = slugify(label);
     if (!label || !key || seen.has(key)) continue;
     seen.add(key);
@@ -191,21 +229,60 @@ export function validateVideo(raw?: string | null): string | null {
 }
 
 export function readingMinutes(body = ''): number {
-  const words = body
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean).length;
+  let words = 0;
+  let inWord = false;
+  let i = 0;
+  while (i < body.length) {
+    if (body.startsWith('```', i)) {
+      const close = body.indexOf('```', i + 3);
+      if (close !== -1) {
+        inWord = false;
+        i = close + 3;
+        continue;
+      }
+    }
+    if (body.charCodeAt(i) === 60) {
+      const close = body.indexOf('>', i + 1);
+      if (close > i + 1) {
+        inWord = false;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (isWhitespace(body.charCodeAt(i))) {
+      inWord = false;
+    } else if (!inWord) {
+      words++;
+      inWord = true;
+    }
+    i++;
+  }
   return Math.max(1, Math.ceil(words / 220));
+}
+
+function isHexString(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (!((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))) return false;
+  }
+  return s.length > 0;
+}
+
+const BASE58_CHARS = new Set('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz');
+
+function isBase58String(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (!BASE58_CHARS.has(s[i])) return false;
+  }
+  return s.length > 0;
 }
 
 function sanitizeNickname(nickname?: string | null, address?: string | null): string | null {
   const n = (nickname || '').trim();
   if (!n) return null;
   if (address && n.toLowerCase() === address.trim().toLowerCase()) return null;
-  if (/^0x[a-fA-F0-9]{14,}$/.test(n)) return null;
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(n)) return null;
+  if (n.startsWith('0x') && n.length >= 16 && isHexString(n.slice(2))) return null;
+  if (n.length >= 32 && n.length <= 44 && isBase58String(n)) return null;
   return n;
 }
 

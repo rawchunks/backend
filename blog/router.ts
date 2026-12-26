@@ -169,13 +169,13 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
 
   app.get('/admin/me', async (request, reply) => {
     try {
-      const thirdwebClientId = (process.env.THIRDWEB_CLIENT_ID || '').trim();
+      const walletClientId = (process.env.THIRDWEB_CLIENT_ID || '').trim();
       const session = await resolveSession(request);
       if (!session) {
         return reply.status(200).send({
           authenticated: false,
           authorized: false,
-          thirdwebClientId,
+          walletClientId,
         });
       }
       const token = setSessionCookies(request, reply, session.pair);
@@ -185,7 +185,7 @@ export const blogRouter: FastifyPluginAsync = async (app) => {
         authorized,
         user: session.pair,
         token,
-        thirdwebClientId,
+        walletClientId,
       });
     } catch (error) {
       return fail(request, reply, error, 'Failed to verify editorial session');
