@@ -107,23 +107,87 @@ function createMemoryCheckoutPool(): CheckoutPool {
 
     if (q.startsWith('INSERT INTO checkout_sessions')) {
       const key = `${values[0]}:${values[1]}`;
-      const row = {
-        environment: values[0],
-        id: values[1],
-        stripe_session_id: values[2],
-        owner: values[3],
-        purpose: values[4],
-        pack_id: values[5],
-        song_id: values[6],
-        credit_atomics: values[7],
-        status: 'open',
-        stripe_payment_intent_id: null,
-        stripe_charge_id: null,
-        created_at: values[8],
-        updated_at: values[8],
-      };
+      const isLiteralLicense = q.includes("'license'");
+      const row = isLiteralLicense
+        ? {
+            environment: values[0],
+            id: values[1],
+            stripe_session_id: values[2],
+            owner: values[3],
+            purpose: 'license',
+            pack_id: null,
+            song_id: values[4],
+            credit_atomics: values[5],
+            status: q.includes("'reserving'") ? 'reserving' : 'open',
+            stripe_payment_intent_id: null,
+            stripe_charge_id: null,
+            created_at: values[6],
+            updated_at: values[6],
+          }
+        : {
+            environment: values[0],
+            id: values[1],
+            stripe_session_id: values[2],
+            owner: values[3],
+            purpose: values[4],
+            pack_id: values[5],
+            song_id: values[6],
+            credit_atomics: values[7],
+            status: 'open',
+            stripe_payment_intent_id: null,
+            stripe_charge_id: null,
+            created_at: values[8],
+            updated_at: values[8],
+          };
       sessions.set(key, row);
       return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.includes("SET status = 'expired', updated_at = $5 WHERE environment=$1 AND purpose='license' AND song_id=$2")) {
+      const openCutoff = (values[2] as Date).getTime();
+      const reservingCutoff = (values[3] as Date).getTime();
+      const expired: Record<string, unknown>[] = [];
+      for (const row of sessions.values()) {
+        if (row.environment === values[0] && row.purpose === 'license' && row.song_id === values[1]) {
+          const ts = (row.created_at as Date).getTime();
+          if ((row.status === 'open' && ts <= openCutoff) || (row.status === 'reserving' && ts <= reservingCutoff)) {
+            row.status = 'expired';
+            row.updated_at = values[4];
+            expired.push({ ...row });
+          }
+        }
+      }
+      return { rows: expired, rowCount: expired.length };
+    }
+
+    if (q.startsWith("UPDATE checkout_sessions SET stripe_session_id = $3, status = 'open', updated_at = $4 WHERE environment=$1 AND id=$2 AND status='reserving'")) {
+      const row = sessions.get(`${values[0]}:${values[1]}`);
+      if (!row || row.status !== 'reserving') return { rows: [], rowCount: 0 };
+      row.stripe_session_id = values[2];
+      row.status = 'open';
+      row.updated_at = values[3];
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith("UPDATE checkout_sessions SET status = 'expired', updated_at = $3 WHERE environment=$1 AND id=$2 AND status='reserving'")) {
+      const row = sessions.get(`${values[0]}:${values[1]}`);
+      if (!row || row.status !== 'reserving') return { rows: [], rowCount: 0 };
+      row.status = 'expired';
+      row.updated_at = values[2];
+      return { rows: [{ ...row }], rowCount: 1 };
+    }
+
+    if (q.startsWith("SELECT id, owner FROM checkout_sessions WHERE environment=$1 AND purpose='license' AND song_id=$2 AND status IN ('open', 'reserving') FOR UPDATE")) {
+      const openRows = [...sessions.values()]
+        .filter(
+          (row) =>
+            row.environment === values[0] &&
+            row.purpose === 'license' &&
+            row.song_id === values[1] &&
+            (row.status === 'open' || row.status === 'reserving'),
+        )
+        .map((row) => ({ id: row.id, owner: row.owner }));
+      return { rows: openRows, rowCount: openRows.length };
     }
 
     if (q.startsWith('SELECT * FROM checkout_sessions WHERE environment=$1 AND id=$2')) {
@@ -388,7 +452,7 @@ const SAMPLE_SONG: Song = {
   public: true,
   testnet: 'eip155:84532',
   mainnet: null,
-  chain_song_id: null,
+  chain_song_id: { testnet: '1' },
   tx_hash: null,
   plays: 0,
   likes: 0,
@@ -933,6 +997,7 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
         }),
         sumActiveCreatorPayouts: async () => 0n,
         getEurUnitCents: async () => 94,
+        withLock: async (_k, _t, fn) => ({ acquired: true, value: await fn() }),
         now: () => clockMs,
       },
       getSong: getSongSpy,
@@ -1012,7 +1077,7 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
     });
 
     const [params, reqOpts] = sessionsCreate.mock.calls[0];
-    expect(reqOpts.idempotencyKey).toMatch(/^[0-9a-f-]{36}$/);
+    expect(reqOpts.idempotencyKey).toMatch(/^checkout:topup:sandbox:/);
     expect(params).toMatchObject({
       ui_mode: 'hosted_page',
       mode: 'payment',
@@ -1614,5 +1679,34 @@ describe('checkout/router.ts — Managed Payments hosted_page sessions, currency
     expect(whPaid.statusCode).toBe(200);
     const listAfterPaid = await platformStore.listPayouts(5);
     expect(listAfterPaid[0]).toMatchObject({ stripePayoutId: 'po_auto_1', status: 'paid' });
+  });
+
+  it('rejects private/unpublished song license checkout with 409 and enforces atomic supply reservation under concurrent sessions', async () => {
+    getSongSpy.mockResolvedValueOnce({ ...SAMPLE_SONG, public: false });
+    const privRes = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id, currency: 'usd' },
+    });
+    expect(privRes.statusCode).toBe(409);
+    expect(privRes.json().code).toBe('not_licensable');
+
+    // Supply cap = 1: first buyer reserves the only slot; second buyer gets 409 sold_out atomically via reserveLicenseSession
+    getSongSpy.mockResolvedValue({ ...SAMPLE_SONG, licenses: 1 });
+    const first = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id, currency: 'usd' },
+    });
+    expect(first.statusCode).toBe(200);
+
+    authState.identity = { owner: OTHER_EVM, userAddress: OTHER_EVM, addresses: [OTHER_EVM], email: null };
+    const second = await app.inject({
+      method: 'POST',
+      url: '/api/checkout/sessions',
+      payload: { purpose: 'license', songId: SAMPLE_SONG.id, currency: 'usd' },
+    });
+    expect(second.statusCode).toBe(409);
+    expect(second.json().code).toBe('sold_out');
   });
 });

@@ -8,6 +8,7 @@ import { PRICING } from '../broker/pricing.js';
 import { resolveCreditOwner } from '../credits/auth.js';
 import { creditStore, DAILY_CARD_CAP_ATOMICS, type Environment as CreditEnv, type Source as CreditSource } from '../credits/store.js';
 import { getSongById } from '../databases/songs.js';
+import { isPublicInMode } from '../databases/market.js';
 import type { Song } from '../databases/schema/songs.js';
 import { getWalletPair, setCreatorVerified } from '../databases/users.js';
 import { licensesStore } from '../licenses/store.js';
@@ -399,7 +400,7 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
             owner,
           },
         },
-        { idempotencyKey: randomUUID() },
+        { idempotencyKey: `checkout:customer:${mode}:${owner}` },
       );
     } catch (err) {
       throw mapStripeError(err, 'Unable to initialize customer profile for checkout.');
@@ -683,7 +684,7 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
               creditAtomics: String(pack.amountAtomics),
             },
           },
-          { idempotencyKey: randomUUID() },
+          { idempotencyKey: `checkout:topup:${mode}:${owner}:${pack.id}:${currency}:${sessionId}` },
         );
       } catch (err) {
         throw mapStripeError(err, 'Unable to initialize card checkout.');
@@ -724,7 +725,7 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
     if (!song) {
       throw new Failure('Track was not found.', 404, 'song_not_found', false);
     }
-    if (!song.public || song.is_remix || song.source) {
+    if (!isPublicInMode(song) || song.is_remix || song.source) {
       throw new Failure('This track is not available for licensing.', 409, 'not_licensable', false);
     }
     if (typeof song.licenses !== 'number' || !Number.isInteger(song.licenses) || song.licenses <= 0) {
@@ -784,67 +785,69 @@ export const checkoutRouter: FastifyPluginAsync<Options> = async (app, opts) => 
     const successUrl = `${returnBase}?checkout=return&session_id=${encodeURIComponent(sessionId)}`;
     const cancelUrl = `${returnBase}?checkout=cancelled`;
 
-    let stripeSession: Stripe.Checkout.Session;
-    try {
-      stripeSession = await stripe.checkout.sessions.create(
-        {
-          ui_mode: 'hosted_page',
-          mode: 'payment',
-          currency,
-          managed_payments: { enabled: true },
-          customer: stripeCustomerId,
-          branding_settings: buildBrandingSettings(iconFileId),
-          success_url: successUrl,
-          cancel_url: cancelUrl,
-          client_reference_id: sessionId,
-          line_items: [
+    let stripeSession!: Stripe.Checkout.Session;
+    await store.reserveLicenseSession({
+      songId: song.id,
+      owner,
+      maxSupply: song.licenses,
+      issuedCount,
+      sessionId,
+      creditAtomics,
+      createStripeSession: async (reservedSessionId) => {
+        try {
+          stripeSession = await stripe.checkout.sessions.create(
             {
-              quantity: 1,
-              price_data: {
-                currency,
-                unit_amount: unitAmountCents,
-                tax_behavior: 'exclusive',
-                product_data: {
-                  name: `${song.title} — Remix License`,
-                  description: 'Non-exclusive remix and commercial usage license',
-                  tax_code: LICENSE_TAX_CODE,
+              ui_mode: 'hosted_page',
+              mode: 'payment',
+              currency,
+              managed_payments: { enabled: true },
+              customer: stripeCustomerId,
+              branding_settings: buildBrandingSettings(iconFileId),
+              success_url: successUrl,
+              cancel_url: cancelUrl,
+              client_reference_id: reservedSessionId,
+              line_items: [
+                {
+                  quantity: 1,
+                  price_data: {
+                    currency,
+                    unit_amount: unitAmountCents,
+                    tax_behavior: 'exclusive',
+                    product_data: {
+                      name: `${song.title} — Remix License`,
+                      description: 'Non-exclusive remix and commercial usage license',
+                      tax_code: LICENSE_TAX_CODE,
+                    },
+                  },
                 },
+              ],
+              metadata: {
+                environment: mode,
+                sessionId: reservedSessionId,
+                owner,
+                purpose: 'license',
+                songId: song.id,
+                currency,
+                creditAtomics: String(creditAtomics),
               },
             },
-          ],
-          metadata: {
-            environment: mode,
-            sessionId,
-            owner,
-            purpose: 'license',
-            songId: song.id,
-            currency,
-            creditAtomics: String(creditAtomics),
-          },
-        },
-        { idempotencyKey: randomUUID() },
-      );
-    } catch (err) {
-      throw mapStripeError(err, 'Unable to initialize license checkout.');
-    }
+            { idempotencyKey: `checkout:license:${mode}:${owner}:${song.id}:${currency}:${reservedSessionId}` },
+          );
+        } catch (err) {
+          throw mapStripeError(err, 'Unable to initialize license checkout.');
+        }
 
-    if (!stripeSession.url) {
-      throw new Failure('Card checkout could not be initialized.', 502, 'checkout_init_failed', true);
-    }
-
-    await store.createSession({
-      id: sessionId,
-      stripeSessionId: stripeSession.id,
-      owner,
-      purpose: 'license',
-      songId: song.id,
-      creditAtomics,
+        if (!stripeSession.url) {
+          throw new Failure('License checkout could not be initialized.', 502, 'checkout_init_failed', true);
+        }
+        return stripeSession.id;
+      },
     });
 
     return {
       id: sessionId,
       stripeSessionId: stripeSession.id,
-      checkoutUrl: stripeSession.url,
+      checkoutUrl: stripeSession.url!,
       status: 'open' as const,
       purpose: 'license' as const,
       songId: song.id,

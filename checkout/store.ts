@@ -4,7 +4,7 @@ import { Failure, normalizeOwner, resolveMode, type Mode } from './stripe.js';
 
 export type Environment = Mode;
 export type Purpose = 'topup' | 'license';
-export type Status = 'open' | 'fulfilled' | 'expired';
+export type Status = 'reserving' | 'open' | 'fulfilled' | 'expired';
 export type Claim = 'claimed' | 'duplicate' | 'in_progress';
 
 export interface Connection {
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS checkout_sessions (
   pack_id text,
   song_id text,
   credit_atomics bigint NOT NULL CHECK (credit_atomics > 0),
-  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'fulfilled', 'expired')),
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('reserving', 'open', 'fulfilled', 'expired')),
   stripe_payment_intent_id text,
   stripe_charge_id text,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -167,10 +167,13 @@ export class Store {
         'CREATE INDEX IF NOT EXISTS checkout_sessions_owner_idx ON checkout_sessions (environment, owner, created_at DESC)',
       );
       await c.query(
-        "CREATE INDEX IF NOT EXISTS checkout_sessions_open_idx ON checkout_sessions (environment, updated_at) WHERE status = 'open'",
+        "CREATE INDEX IF NOT EXISTS checkout_sessions_open_idx ON checkout_sessions (environment, updated_at) WHERE status IN ('open', 'reserving')",
       );
       await c.query(
         "CREATE INDEX IF NOT EXISTS checkout_sessions_open_topup_idx ON checkout_sessions (environment, owner) WHERE purpose = 'topup' AND status = 'open'",
+      );
+      await c.query(
+        "CREATE INDEX IF NOT EXISTS checkout_sessions_open_license_idx ON checkout_sessions (environment, song_id) WHERE purpose = 'license' AND status IN ('open', 'reserving')",
       );
     });
   }
@@ -204,6 +207,104 @@ export class Store {
       throw new Failure('Failed to store checkout customer record.', 500, 'corrupted_state', false);
     }
     return existing;
+  }
+
+  /**
+   * Serializes concurrent license checkout reservations for a song without holding
+   * Postgres locks across external Stripe HTTP calls:
+   * 1. Short PG tx: lock supply, expire stale reservations, verify capacity, insert `'reserving'` slot, commit.
+   * 2. Outside tx: invoke `createStripeSession` over HTTP.
+   * 3. Short PG update: finalize slot to `'open'` with real Stripe session ID, or expire slot on failure.
+   */
+  async reserveLicenseSession(input: {
+    songId: string;
+    owner: string;
+    maxSupply: number;
+    issuedCount: number;
+    staleAfterMs?: number;
+    reservingTimeoutMs?: number;
+    createStripeSession: (sessionId: string) => Promise<string>;
+    sessionId: string;
+    creditAtomics: bigint;
+  }): Promise<Session> {
+    const owner = normalizeOwner(input.owner);
+    const staleMs = input.staleAfterMs ?? DEFAULT_REUSE_WINDOW_MS;
+    const reservingTimeoutMs = input.reservingTimeoutMs ?? 120_000;
+    const placeholderStripeId = `reserving:${input.sessionId}`;
+
+    // Phase 1: Acquire short advisory lock + row lock, reserve capacity slot, and release PG lock immediately
+    await this.tx(async (c) => {
+      const now = new Date(this.nowFn());
+      const openCutoff = new Date(this.nowFn() - staleMs);
+      const reservingCutoff = new Date(this.nowFn() - reservingTimeoutMs);
+
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`lic-supply:${this.environment}:${input.songId}`]);
+      await c.query(
+        `UPDATE checkout_sessions
+         SET status = 'expired', updated_at = $5
+         WHERE environment=$1 AND purpose='license' AND song_id=$2
+           AND ((status='open' AND created_at <= $3) OR (status='reserving' AND created_at <= $4))`,
+        [this.environment, input.songId, openCutoff, reservingCutoff, now],
+      );
+      const locked = await c.query(
+        `SELECT id, owner
+         FROM checkout_sessions
+         WHERE environment=$1 AND purpose='license' AND song_id=$2 AND status IN ('open', 'reserving')
+         FOR UPDATE`,
+        [this.environment, input.songId],
+      );
+
+      const activeByOther = locked.rows.filter((r) => String(r.owner) !== owner).length;
+      if (input.issuedCount + activeByOther >= input.maxSupply) {
+        throw new Failure('All licenses for this track have been claimed.', 409, 'sold_out', false);
+      }
+
+      await c.query(
+        `INSERT INTO checkout_sessions(
+           environment, id, stripe_session_id, owner, purpose, pack_id, song_id,
+           credit_atomics, status, created_at, updated_at
+         ) VALUES($1,$2,$3,$4,'license',NULL,$5,$6,'reserving',$7,$7)
+         RETURNING *`,
+        [
+          this.environment,
+          input.sessionId,
+          placeholderStripeId,
+          owner,
+          input.songId,
+          String(input.creditAtomics),
+          now,
+        ],
+      );
+    });
+
+    // Phase 2: External Stripe HTTP call strictly outside any Postgres transaction/lock
+    let stripeSessionId: string;
+    try {
+      stripeSessionId = await input.createStripeSession(input.sessionId);
+    } catch (err) {
+      const failTime = new Date(this.nowFn());
+      await this.pool.query(
+        `UPDATE checkout_sessions
+         SET status = 'expired', updated_at = $3
+         WHERE environment=$1 AND id=$2 AND status='reserving'`,
+        [this.environment, input.sessionId, failTime],
+      ).catch(() => {});
+      throw err;
+    }
+
+    // Phase 3: Finalize reserved slot with real Stripe session ID
+    const doneTime = new Date(this.nowFn());
+    const finalized = await this.pool.query(
+      `UPDATE checkout_sessions
+       SET stripe_session_id = $3, status = 'open', updated_at = $4
+       WHERE environment=$1 AND id=$2 AND status='reserving'
+       RETURNING *`,
+      [this.environment, input.sessionId, stripeSessionId, doneTime],
+    );
+    if (!finalized.rows[0]) {
+      throw new Failure('License checkout reservation expired before completion.', 409, 'reservation_expired', true);
+    }
+    return mapSessionRow(finalized.rows[0]);
   }
 
   async createSession(input: {
