@@ -1,4 +1,5 @@
 import { getTaskContext, setTaskContext, withJobLock, type JobLease } from '../broker/valkey.js';
+import { runtime } from '../config.js';
 import { sanitizeTaskError } from '../broker/errors.js';
 import { setCachedPeaks } from '../broker/wip.js';
 import { settleTaskPayment } from '../broker/payment.js';
@@ -6,7 +7,7 @@ import { client } from '../generation/client.js';
 import { getSongById } from '../databases/songs.js';
 import * as takesDb from '../databases/takes.js';
 import { createStem, createStemsBatch, listStemsBySong } from '../databases/stems.js';
-import * as commitsDb from '../databases/commits.js';
+import * as dagDb from '../databases/dag.js';
 import { deriveWatermarkCode } from '../voice/service.js';
 import {
   COMPOSITE_WITH_TRAINED_ALGORITHMIC_MEDIA_URI,
@@ -21,6 +22,18 @@ import { encodeAudioToFlac, extractAudioPeaks } from './codec.js';
 import type { Context, Edit } from './dispatch.js';
 import { address, canonicalUrl, failure, guarded, identity, nextTake } from './lineage.js';
 import { clearStemRefreshTask, isSeparatedStem, notifyStemsUpdated, presentAudio, presentItem } from './stems.js';
+
+export function configureFinalizeRuntime(options: {
+  backgroundCache?: boolean;
+  legoFastShot?: boolean;
+}): void {
+  if (options.backgroundCache !== undefined) {
+    runtime.finalizeBackgroundCacheEnabled = options.backgroundCache;
+  }
+  if (options.legoFastShot !== undefined) {
+    runtime.legoFastShotEnabled = options.legoFastShot;
+  }
+}
 
 async function saveWithLease(
   assertLease: JobLease | (() => Promise<void>),
@@ -68,23 +81,30 @@ async function resolveTakeAllocation(
   };
 }
 
-async function resolveCommitParentAndExisting(
+async function resolveSnapshotParentAndExisting(
   songId: string,
-  commitId: string,
-): Promise<{ parentCommitId: string | null; existingCommit: any }> {
-  const getLatestId = optionalExport(commitsDb, 'getLatestCommitId');
-  const getById = optionalExport(commitsDb, 'getCommitById');
+  snapshotId: string,
+): Promise<{ parentSnapshotId: string | null; branchId: string | null; existingSnapshot: any }> {
+  const getLatestId = optionalExport(dagDb, 'getLatestSnapshotId');
+  const getById = optionalExport(dagDb, 'getSnapshotById');
+  const getBranch = optionalExport(dagDb, 'getActiveBranch');
   if (typeof getLatestId === 'function' && typeof getById === 'function') {
-    const [parentCommitId, existingCommit] = await Promise.all([
+    const [parentSnapshotId, existingSnapshot, activeBranch] = await Promise.all([
       getLatestId(songId),
-      getById(commitId),
+      getById(songId, snapshotId),
+      typeof getBranch === 'function' ? getBranch(songId) : Promise.resolve(null),
     ]);
-    return { parentCommitId, existingCommit: existingCommit ?? undefined };
+    return {
+      parentSnapshotId,
+      branchId: activeBranch?.id ?? null,
+      existingSnapshot: existingSnapshot ?? undefined,
+    };
   }
-  const commits = await commitsDb.listCommitsBySong(songId);
+  const snapshots = await dagDb.listSnapshots(songId);
   return {
-    parentCommitId: commits[0]?.id ?? null,
-    existingCommit: commits.find((commit) => commit.id === commitId),
+    parentSnapshotId: snapshots[0]?.id ?? null,
+    branchId: snapshots[0]?.branch_id ?? null,
+    existingSnapshot: snapshots.find((snap) => snap.id === snapshotId),
   };
 }
 
@@ -126,9 +146,15 @@ async function signEditAudioBuffer(
     voiceId?: string | null;
     watermarkCode: number;
     region?: { start: number; end: number } | null;
+    mimeType?: 'audio/wav' | 'audio/flac';
   },
 ): Promise<Buffer> {
-  if (!isProvenanceConfigured()) return buffer;
+  if (!isProvenanceConfigured()) {
+    if (runtime.requireProvenanceSigning) {
+      throw Object.assign(new Error('Content provenance signing is not configured'), { statusCode: 503 });
+    }
+    return buffer;
+  }
   const digitalSourceType =
     params.task === 'complete'
       ? TRAINED_ALGORITHMIC_MEDIA_URI
@@ -154,7 +180,7 @@ async function signEditAudioBuffer(
         ]
       : undefined;
   try {
-    const signed = await signAudioProvenance(buffer, 'audio/wav', {
+    const signed = await signAudioProvenance(buffer, params.mimeType ?? 'audio/wav', {
       songId: params.songId,
       title: params.title ?? params.songId,
       takeId: params.takeId ?? null,
@@ -165,11 +191,15 @@ async function signEditAudioBuffer(
       ...(regionsOfInterest ? { regionsOfInterest } : {}),
       action: 'c2pa.edited',
     });
-    if (!signed.signed) {
+    if (!signed.signed || !signed.buffer.byteLength) {
+      const err = Object.assign(
+        new Error('Content provenance signing returned an unsigned audio buffer'),
+        { statusCode: 503 },
+      );
       console.error(
         `[Finalize] C2PA signing returned unsigned buffer for song=${params.songId} task=${params.task} take=${params.takeId ?? 'unknown'}`,
       );
-      return buffer;
+      throw err;
     }
     return signed.buffer;
   } catch (err) {
@@ -177,7 +207,7 @@ async function signEditAudioBuffer(
       `[Finalize] C2PA signing failed for song=${params.songId} task=${params.task} take=${params.takeId ?? 'unknown'}:`,
       err instanceof Error ? err.message : err,
     );
-    return buffer;
+    throw err;
   }
 }
 
@@ -208,7 +238,7 @@ async function finalizeSeparation(
   ctx: Context,
   id: string,
   assertLease: JobLease | (() => Promise<void>),
-  song?: { url?: string | null } | null,
+  song?: { url?: string | null; title?: string | null } | null,
 ) {
   await assertLease();
   if (ctx.refresh && ctx.refreshMasterUrl) {
@@ -229,6 +259,8 @@ async function finalizeSeparation(
   const expectedTakeIds = needsTakes
     ? entries.map((_, index) => `take-extract-${id}-${index}`).filter((_, index) => !extractedTakes[index])
     : [];
+  const shouldSignStems = isProvenanceConfigured() || runtime.requireProvenanceSigning;
+  const stemWmCode = deriveWatermarkCode(ctx.params.songId);
   const [uploadedUrls, existingStems, takeAlloc, commitMeta] = await Promise.all([
     Promise.all(
       entries.map(async ([stemName, rawUrl], index) => {
@@ -266,11 +298,27 @@ async function finalizeSeparation(
           peaks = computedPeaks;
           flacBuffer = encodedFlac;
         }
-        const destUrl = await stageToR2('versions', `stems/${id}-${index}.flac`, flacBuffer, 'audio/flac', {
-          workerSource: rawUrl,
-        });
+        const finalFlacBuffer = shouldSignStems
+          ? await signEditAudioBuffer(flacBuffer, {
+              songId: ctx.params.songId,
+              title: song?.title ?? ctx.params.songId,
+              task: ctx.params.task,
+              takeId: needsTakes ? `take-extract-${id}-${index}` : null,
+              voiceId: ctx.params.voiceId ?? null,
+              watermarkCode: stemWmCode,
+              region: extractRegion,
+              mimeType: 'audio/flac',
+            })
+          : flacBuffer;
+        const destUrl = await stageToR2(
+          'versions',
+          `stems/${id}-${index}.flac`,
+          finalFlacBuffer,
+          'audio/flac',
+          shouldSignStems ? {} : { workerSource: rawUrl },
+        );
         setInMemoryPeaks(destUrl, peaks, 512);
-        if (!process.env.VITEST) {
+        if (runtime.finalizeBackgroundCacheEnabled) {
           void setCachedPeaks(destUrl, peaks, 512).catch((peaksErr) => {
             console.warn('[Finalize] Failed to cache stem peaks in Valkey:', destUrl, peaksErr instanceof Error ? peaksErr.message : peaksErr);
           });
@@ -286,8 +334,8 @@ async function finalizeSeparation(
       ? resolveTakeAllocation(ctx.params.songId, expectedTakeIds)
       : Promise.resolve({ nextTakeNumber: 1, existingById: new Map<string, any>() }),
     needsCommit
-      ? resolveCommitParentAndExisting(ctx.params.songId, `commit-${id}`)
-      : Promise.resolve({ parentCommitId: null, existingCommit: undefined }),
+      ? resolveSnapshotParentAndExisting(ctx.params.songId, `commit-${id}`)
+      : Promise.resolve({ parentSnapshotId: null, branchId: null, existingSnapshot: undefined }),
   ]);
   let nextTakeNumber = takeAlloc.nextTakeNumber;
   const pendingStems: Array<{ index: number; row: Parameters<typeof createStem>[0] }> = [];
@@ -364,7 +412,7 @@ async function finalizeSeparation(
       }
     }
   }
-  const existingCommit = commitMeta.existingCommit;
+  const existingSnapshot = commitMeta.existingSnapshot;
   const snapshotStems = entries.map(([,], index) => extracted[index] ?? {
     id: resolvedMeta[index].stemId,
     song_id: ctx.params.songId,
@@ -376,22 +424,36 @@ async function finalizeSeparation(
     is_muted: resolvedMeta[index].is_muted,
     is_solo: resolvedMeta[index].is_solo,
   });
-  const pendingCommit = needsCommit && !existingCommit
+  const snapshotState = {
+    stems: snapshotStems,
+    stemsCount: snapshotStems.length,
+    timestamp: new Date().toISOString(),
+  };
+  const pendingSnapshot = needsCommit && !existingSnapshot
     ? {
         id: `commit-${id}`,
         song_id: ctx.params.songId,
-        user_address: address(ctx.params.userAddress),
-        parent_commit_id: commitMeta.parentCommitId,
+        branch_id: commitMeta.branchId,
+        parent_id: commitMeta.parentSnapshotId,
+        merge_parent_id: null,
+        author: address(ctx.params.userAddress),
+        provenance: 'gpu' as const,
         message: `Extracted real multi-track stems (${entries.map(([name]) => name).join(', ')})`,
-        timeline_snapshot: { stems: snapshotStems, stemsCount: snapshotStems.length, timestamp: new Date().toISOString() },
+        merkle_root: dagDb.computeSnapshotHash({
+          songId: ctx.params.songId,
+          parentId: commitMeta.parentSnapshotId,
+          state: snapshotState,
+        }),
+        loro_frontier: [],
+        state: snapshotState,
       }
     : undefined;
-  if (pendingStems.length || pendingTakes.length || pendingCommit) {
+  if (pendingStems.length || pendingTakes.length || pendingSnapshot) {
     const batched = await createStemsBatch(
       ctx.params.songId,
       pendingStems.map((item) => item.row),
       pendingTakes.map((item) => item.row),
-      pendingCommit,
+      pendingSnapshot,
     );
     pendingStems.forEach((item, idx) => {
       extracted[item.index] = batched.stems[idx];
@@ -399,11 +461,11 @@ async function finalizeSeparation(
     pendingTakes.forEach((item) => {
       extractedTakes[item.index] = true;
     });
-    if (!ctx.commit && (batched.commit || existingCommit)) {
-      ctx.commit = batched.commit ?? existingCommit;
+    if (!ctx.commit && (batched.snapshot || existingSnapshot)) {
+      ctx.commit = batched.snapshot ?? existingSnapshot;
     }
-  } else if (!ctx.commit && existingCommit) {
-    ctx.commit = existingCommit;
+  } else if (!ctx.commit && existingSnapshot) {
+    ctx.commit = existingSnapshot;
   }
   const vocalsStem = extracted.find((s: any) => s && typeof s.name === 'string' && s.name.toLowerCase() === 'vocals');
   if (vocalsStem?.url) {
@@ -483,7 +545,7 @@ export async function finalizeEditResult(params: {
     if (ctx.result) {
       if (ctx.result.take) {
         const take = await takesDb.getTakeById(ctx.result.take.id);
-        const committed = !take && (await commitsDb.listCommitsBySong(params.songId)).some((commit) => (commit.timeline_snapshot as any)?.provenance?.candidates?.includes(ctx.result!.take.id));
+        const committed = !take && (await dagDb.listSnapshots(params.songId)).some((snap) => (snap.state as any)?.provenance?.candidates?.includes(ctx.result!.take.id));
         const inFlight = await filterInFlightUrls([take?.url, ctx.result.audioUrl]);
         const presentedTake = take ? presentItem(take, inFlight, params.songId) : null;
         const presentedUrl =
@@ -575,7 +637,7 @@ export async function finalizeEditResult(params: {
       const willFastShot = Boolean(
         ctx.workerLoudnessMatched ||
         willWorkerSpliced ||
-        (!process.env.VITEST && ctx.params.task === 'lego'),
+        (runtime.legoFastShotEnabled && ctx.params.task === 'lego'),
       );
       if (!willFastShot) {
         await save();
@@ -588,67 +650,124 @@ export async function finalizeEditResult(params: {
       const vibeSvcFields = {
         ...(swap.vibratoRate !== undefined ? { vibrato_rate: swap.vibratoRate } : {}),
         ...(swap.vibratoDepth !== undefined ? { vibrato_depth: swap.vibratoDepth } : {}),
-        ...(swap.fryCorrection !== undefined
-          ? {
-              fry_correction:
-                typeof swap.fryCorrection === 'number'
-                  ? swap.fryCorrection > 0
-                  : swap.fryCorrection,
-            }
-          : {}),
+        fry_correction: swap.fryCorrection ?? 0,
       };
       try {
-        const swapped = await guarded(assertLease, () =>
-          Promise.all(
-            sourceRawUrls.map((srcUrl, idx) =>
-              isInstantSwap
-                ? client.voiceInstant(
-                    {
-                      src_audio_path: srcUrl,
-                      ref_audio_path: swap.refAudioUrl!,
-                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
-                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
-                      pitch: swap.pitch,
-                      blend: swap.blend,
-                      keep_harmonies: swap.keepHarmonies,
-                      space: swap.space,
-                      ...vibeSvcFields,
-                      audio_format: 'wav',
-                      watermark_code: swap.watermarkCode,
-                      return_stems: true,
-                      wait: true,
-                    } as Parameters<typeof client.voiceInstant>[0],
-                    { idempotencyKey: `${params.taskId}-instant-${idx + 1}` },
-                  )
-                : client.voiceSwap(
-                    {
-                      src_audio_path: srcUrl,
-                      model_url: swap.modelUrl!,
-                      model_digest: swap.modelDigest,
-                      ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
-                      ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
-                      ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
-                      ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
-                      pitch: swap.pitch,
-                      resemblance: swap.resemblance,
-                      blend: swap.blend,
-                      keep_harmonies: swap.keepHarmonies,
-                      space: swap.space,
-                      ...vibeSvcFields,
-                      audio_format: 'wav',
-                      watermark_code: swap.watermarkCode,
-                      return_stems: true,
-                      wait: true,
-                    } as Parameters<typeof client.voiceSwap>[0],
-                    { idempotencyKey: `${params.taskId}-swap-${idx + 1}` },
-                  ),
-            ),
-          ),
-        );
-        ctx.rawUrls = swapped.map((item) => item.audio_url);
+        const swappedUrls: string[] = [];
+        let firstVocal: string | undefined;
+        await guarded(assertLease, async () => {
+          if (sourceRawUrls.length === 1) {
+            const res = isInstantSwap
+              ? await client.voiceInstant(
+                  {
+                    src_audio_path: sourceRawUrls[0],
+                    ref_audio_path: swap.refAudioUrl!,
+                    ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                    ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                    pitch: swap.pitch,
+                    blend: swap.blend,
+                    keep_harmonies: swap.keepHarmonies,
+                    space: swap.space,
+                    ...vibeSvcFields,
+                    audio_format: 'wav',
+                    watermark_code: swap.watermarkCode,
+                    return_stems: true,
+                    wait: true,
+                  },
+                  { idempotencyKey: `${params.taskId}-instant-1` },
+                )
+              : await client.voiceSwap(
+                  {
+                    src_audio_path: sourceRawUrls[0],
+                    model_url: swap.modelUrl!,
+                    model_digest: swap.modelDigest,
+                    ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
+                    ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
+                    ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                    ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                    pitch: swap.pitch,
+                    resemblance: swap.resemblance,
+                    blend: swap.blend,
+                    keep_harmonies: swap.keepHarmonies,
+                    space: swap.space,
+                    ...vibeSvcFields,
+                    audio_format: 'wav',
+                    watermark_code: swap.watermarkCode,
+                    return_stems: true,
+                    wait: true,
+                  },
+                  { idempotencyKey: `${params.taskId}-swap-1` },
+                );
+            swappedUrls.push(res.audio_url);
+            firstVocal = res.vocal_url ?? res.stems?.vocals;
+            return;
+          }
+
+          for (let offset = 0; offset < sourceRawUrls.length; offset += 2) {
+            const batch = sourceRawUrls.slice(offset, offset + 2);
+            const batchIdx = Math.floor(offset / 2) + 1;
+            const items = batch.map((srcUrl) => ({ src_audio_path: srcUrl }));
+            const res = isInstantSwap
+              ? await client.voiceInstant(
+                  {
+                    items,
+                    ref_audio_path: swap.refAudioUrl!,
+                    ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                    ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                    pitch: swap.pitch,
+                    blend: swap.blend,
+                    keep_harmonies: swap.keepHarmonies,
+                    space: swap.space,
+                    ...vibeSvcFields,
+                    audio_format: 'wav',
+                    watermark_code: swap.watermarkCode,
+                    return_stems: true,
+                    wait: true,
+                  },
+                  { idempotencyKey: `${params.taskId}-instant-batch-${batchIdx}` },
+                )
+              : await client.voiceSwap(
+                  {
+                    items,
+                    model_url: swap.modelUrl!,
+                    model_digest: swap.modelDigest,
+                    ...(swap.indexUrl ? { index_url: swap.indexUrl } : {}),
+                    ...(swap.indexDigest ? { index_digest: swap.indexDigest } : {}),
+                    ...(swap.targetF0Hz !== undefined ? { target_f0_hz: swap.targetF0Hz } : {}),
+                    ...(swap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: swap.targetF0IqrSt } : {}),
+                    pitch: swap.pitch,
+                    resemblance: swap.resemblance,
+                    blend: swap.blend,
+                    keep_harmonies: swap.keepHarmonies,
+                    space: swap.space,
+                    ...vibeSvcFields,
+                    audio_format: 'wav',
+                    watermark_code: swap.watermarkCode,
+                    return_stems: true,
+                    wait: true,
+                  },
+                  { idempotencyKey: `${params.taskId}-swap-batch-${batchIdx}` },
+                );
+            const batchUrls = res.items?.length ? res.items.map((item) => item.audio_url) : [res.audio_url];
+            if (batchUrls.length !== batch.length) {
+              throw Object.assign(
+                new Error(`Batched voice swap returned ${batchUrls.length} of ${batch.length} expected takes`),
+                { statusCode: 502 },
+              );
+            }
+            swappedUrls.push(...batchUrls);
+            if (!firstVocal) {
+              firstVocal =
+                res.items?.[0]?.vocal_url ??
+                res.items?.[0]?.stems?.vocals ??
+                res.vocal_url ??
+                res.stems?.vocals;
+            }
+          }
+        });
+        ctx.rawUrls = swappedUrls;
         ctx.rawUrl = ctx.rawUrls[0];
         ctx.swappedUrls = ctx.rawUrls;
-        const firstVocal = swapped[0]?.vocal_url ?? swapped[0]?.stems?.vocals;
         if (firstVocal) ctx.swappedVocalUrl = firstVocal;
         ctx.workerLoudnessMatched = true;
       } catch (err: any) {
@@ -670,7 +789,7 @@ export async function finalizeEditResult(params: {
     const fastShot = Boolean(
       workerLoudnessMatched ||
       workerBitExactSpliced ||
-      (!process.env.VITEST && ctx.params.task === 'lego'),
+      (runtime.legoFastShotEnabled && ctx.params.task === 'lego'),
     );
     const dispatchObj = ctx.dispatch && typeof ctx.dispatch === 'object' ? (ctx.dispatch as Record<string, unknown>) : null;
     const wmCode =
@@ -693,10 +812,11 @@ export async function finalizeEditResult(params: {
       ctx.params.audioFormat === 'wav32' ||
       (typeof dispatchObj?.audio_format === 'string' && dispatchObj.audio_format === 'wav32');
     const provenanceReady = isProvenanceConfigured();
+    const shouldSign = provenanceReady || runtime.requireProvenanceSigning;
 
     const uploadEditBuffer = async (key: string, audioBuf: Buffer, variantIndex: number): Promise<string> => {
       const takeId = variantIndex === 0 ? `take-${id}` : `take-${id}-${variantIndex}`;
-      const finalBuf = provenanceReady
+      const finalBuf = shouldSign
         ? await signEditAudioBuffer(audioBuf, {
             songId: params.songId,
             title: song.title,
@@ -707,14 +827,14 @@ export async function finalizeEditResult(params: {
             region: ctx.provenance?.region ?? null,
           })
         : audioBuf;
-      if (wantsWav32 || provenanceReady) {
+      if (wantsWav32 || shouldSign) {
         return uploadToR2('versions', key, finalBuf, 'audio/wav');
       }
       return stageToR2('versions', key, finalBuf, 'audio/wav');
     };
 
     const persistRawOrSigned = async (key: string, variantRawUrl: string, variantIndex: number): Promise<string> => {
-      if (provenanceReady) {
+      if (shouldSign) {
         const loaded = await readAudio(variantRawUrl, 'audio/wav');
         return uploadEditBuffer(key, loaded.buffer, variantIndex);
       }
@@ -798,7 +918,7 @@ export async function finalizeEditResult(params: {
         Promise.all(rawUrls.map((u, idx) => persistVariant(u, idx))),
         !ctx.take && fastShot ? resolveTakeAllocation(params.songId, expectedTakeIds) : Promise.resolve(null),
         ctx.swappedVocalUrl && !ctx.vocalUrl
-          ? persistAudioToR2('versions', `edits/${id}-vocal.wav`, ctx.swappedVocalUrl)
+          ? persistRawOrSigned(`edits/${id}-vocal.wav`, ctx.swappedVocalUrl, 0)
           : Promise.resolve(ctx.vocalUrl ?? null),
       ]);
       ctx.audioUrl = persistedUrls[0];
