@@ -31,7 +31,7 @@ import { runMigrations } from '../../databases/migrate.js';
 import { createSong, getSongById } from '../../databases/songs.js';
 import { createStem, listStemsBySong } from '../../databases/stems.js';
 import { createTake, listTakesBySong } from '../../databases/takes.js';
-import { listCommitsBySong } from '../../databases/commits.js';
+import { listSnapshots, setDagLockProvider } from '../../databases/dag.js';
 import { readWave } from '../../editing/audio.js';
 import { Service, type Edit } from '../../editing/service.js';
 
@@ -40,6 +40,7 @@ beforeAll(async () => { await initializePostgres(); await runMigrations(); });
 afterAll(closePostgres);
 beforeEach(async () => {
   await clearPostgres(); resetContexts(); vi.resetAllMocks(); audio.clear();
+  setDagLockProvider((_res, fn) => fn());
   await createSong(f.song);
   await createStem({ ...f.stem, name: 'master', url: f.song.url });
   await createTake({ ...f.take, task: 'text2music', url: f.song.url });
@@ -69,8 +70,8 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     expect(takes.find(t => t.id === second.take.id)?.provenance?.mergedInto).toBeUndefined();
     expect((await getSongById(f.song.id))?.url).toBe(result.take!.url);
     expect((await service.switchActiveTake(f.song.id, null, first.take.id, f.evm, 'merge', composition)).take!.id).toBe(result.take!.id);
-    expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
-    expect((await listCommitsBySong(f.song.id))[0].timeline_snapshot).toMatchObject({
+    expect(await listSnapshots(f.song.id)).toHaveLength(1);
+    expect((await listSnapshots(f.song.id))[0].state).toMatchObject({
       takes: expect.arrayContaining([expect.objectContaining({ id: first.take.id })]),
     });
   });
@@ -88,7 +89,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     audio.set(retryUrl, sourceWave());
     const retry = await service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', { ...merge, srcAudioUrl: retryUrl });
     expect(retry.take!.id).toBe(result.take!.id);
-    expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
+    expect(await listSnapshots(f.song.id)).toHaveLength(1);
   });
   it('does not recreate a consumed worker result on a later status poll', async () => {
     const service = new Service();
@@ -105,15 +106,15 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     const service = new Service();
     const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
     await postgres.song.exec(`CREATE FUNCTION reject_section_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'section commit failure'; END $$;
-      CREATE TRIGGER reject_section_commit BEFORE INSERT ON commits FOR EACH ROW EXECUTE FUNCTION reject_section_commit();`);
+      CREATE TRIGGER reject_section_commit BEFORE INSERT ON snapshots FOR EACH ROW EXECUTE FUNCTION reject_section_commit();`);
     try {
       await expect(service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
         takeIds: [candidate.take.id], region: { start: 10, end: 20 }, original: false, commitId: null, srcAudioUrl: f.song.url,
       })).rejects.toThrow('section commit failure');
       expect((await listTakesBySong(f.song.id)).some(take => take.id === candidate.take.id)).toBe(true);
       expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
-      expect(await listCommitsBySong(f.song.id)).toEqual([]);
-    } finally { await postgres.song.exec('DROP TRIGGER reject_section_commit ON commits; DROP FUNCTION reject_section_commit()'); }
+      expect(await listSnapshots(f.song.id)).toEqual([]);
+    } finally { await postgres.song.exec('DROP TRIGGER reject_section_commit ON snapshots; DROP FUNCTION reject_section_commit()'); }
   });
   it('commits a moved interval and retains unconsumed source regions', async () => {
     const service = new Service();
@@ -162,7 +163,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     expect((await listTakesBySong(f.song.id)).filter(take => take.is_active).map(take => take.id)).toEqual([f.take.id]);
     expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
     expect((await listStemsBySong(f.song.id))[0].url).toBe(f.song.url);
-    expect(await listCommitsBySong(f.song.id)).toEqual([]);
+    expect(await listSnapshots(f.song.id)).toEqual([]);
   });
 
   it('merges through activation, updates the persistent master and records the selected version', async () => {
@@ -172,9 +173,9 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     expect(result).toMatchObject({ success: true, activeTakeId: version.take.id, take: { is_active: true } });
     expect((await getSongById(f.song.id))?.url).toBe(version.take.url);
     expect((await listStemsBySong(f.song.id))[0].url).toBe(version.take.url);
-    const history = await listCommitsBySong(f.song.id);
+    const history = await listSnapshots(f.song.id);
     expect(history).toHaveLength(1);
-    expect(history[0].timeline_snapshot).toMatchObject({ activeTakeId: version.take.id, action: 'base' });
+    expect(history[0].state).toMatchObject({ activeTakeId: version.take.id, action: 'base' });
   });
 
   it('discards an inactive version without changing the original or recreating it on another poll', async () => {
@@ -263,7 +264,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
     const persisted = (await listTakesBySong(f.song.id)).find(take => take.id === versions[1].id)!;
     expect(persisted.url).toBe(song!.url);
     expect((await listStemsBySong(f.song.id))[0].url).toBe(song!.url);
-    expect((await listCommitsBySong(f.song.id))).toHaveLength(2);
+    expect((await listSnapshots(f.song.id))).toHaveLength(2);
   });
 
   it('rolls back master selection and URL when the persistent activation fails', async () => {
@@ -274,7 +275,7 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
       await expect(service.switchActiveTake(f.song.id, null, version.take.id, f.evm)).rejects.toThrow('merge failure');
       expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
       expect((await listTakesBySong(f.song.id)).filter(take => take.is_active).map(take => take.id)).toEqual([f.take.id]);
-      expect(await listCommitsBySong(f.song.id)).toEqual([]);
+      expect(await listSnapshots(f.song.id)).toEqual([]);
     } finally { await postgres.song.exec('DROP TRIGGER reject_edit_merge ON takes; DROP FUNCTION reject_edit_merge()'); }
   });
 

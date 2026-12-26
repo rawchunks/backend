@@ -81,6 +81,13 @@ export function cleanBpm(value: unknown): number | undefined {
   return undefined;
 }
 
+function trimAtLastComma(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const sliced = text.slice(0, maxChars);
+  const commaIdx = sliced.lastIndexOf(',');
+  return (commaIdx >= 0 ? sliced.slice(0, commaIdx) : sliced).trim();
+}
+
 export function buildStyle(parts: Array<string | undefined | null>, maxChars = 180): string {
   const seen = new Set<string>();
   const tokens: string[] = [];
@@ -96,7 +103,7 @@ export function buildStyle(parts: Array<string | undefined | null>, maxChars = 1
     }
   }
   const joined = tokens.join(', ');
-  return joined.length <= maxChars ? joined : joined.slice(0, maxChars).replace(/,\s*[^,]*$/, '').trim();
+  return trimAtLastComma(joined, maxChars);
 }
 
 export function mergePrompt(userPrompt: string, songStyleDNA: string, maxChars = 220): string {
@@ -106,7 +113,7 @@ export function mergePrompt(userPrompt: string, songStyleDNA: string, maxChars =
   if (!cleanDNA) return cleanUser;
   if (cleanUser.toLowerCase().includes(cleanDNA.toLowerCase())) return cleanUser;
   const combined = `${cleanUser}. Style: ${cleanDNA}`;
-  return combined.length <= maxChars ? combined : combined.slice(0, maxChars).replace(/,\s*[^,]*$/, '').trim();
+  return trimAtLastComma(combined, maxChars);
 }
 
 export function sliceLyrics(takes: any[], fullLyrics: string, startSec: number, endSec: number, fullDuration: number): string {
@@ -158,7 +165,7 @@ export async function guarded<T>(assertLease: () => Promise<void>, operation: ()
 }
 
 /** Resolve musical choices through the actual source chain, including consumed take snapshots. */
-export function sourceSettings(source: any, takes: any[], commits: any[], seen = new Set<string>()): Record<string, any> {
+export function sourceSettings(source: any, takes: any[], snapshots: any[], seen = new Set<string>()): Record<string, any> {
   if (!source || seen.has(source.id)) return {};
   seen.add(source.id);
   const parameters = source.provenance?.parameters ?? {};
@@ -174,6 +181,6 @@ export function sourceSettings(source: any, takes: any[], commits: any[], seen =
     voice: parameters.voice && typeof parameters.voice === 'object' ? parameters.voice : undefined,
   };
   const parentId = source.provenance?.sourceTakeId;
-  const saved = takes.find(take => take.id === parentId) ?? commits.flatMap(commit => (commit.timeline_snapshot as any)?.takes ?? []).find(take => take.id === parentId);
-  return { ...sourceSettings(saved, takes, commits, seen), ...Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined && value !== null)) };
+  const saved = takes.find(take => take.id === parentId) ?? snapshots.flatMap(snap => (snap.state as any)?.takes ?? []).find(take => take.id === parentId);
+  return { ...sourceSettings(saved, takes, snapshots, seen), ...Object.fromEntries(Object.entries(own).filter(([, value]) => value !== undefined && value !== null)) };
 }

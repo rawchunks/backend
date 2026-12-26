@@ -7,18 +7,26 @@ vi.mock('../../databases/songs.js', () => ({ getSongById: m.getSongById }));
 vi.mock('../../databases/takes.js', () => ({ createTake: m.createTake, activateTake: m.activateTake, listTakesBySong: m.listTakesBySong, getTakeById: m.getTakeById, deleteTake: m.deleteTake }));
 vi.mock('../../databases/stems.js', () => ({
   createStem: m.createStem,
-  createStemsBatch: async (_songId: string, stems: any[], takes: any[], commit?: any) => {
+  createStemsBatch: async (_songId: string, stems: any[], takes: any[], snapshot?: any) => {
     const savedStems = [];
     for (const stem of stems) savedStems.push(await m.createStem(stem));
     const savedTakes = [];
     for (const take of takes) savedTakes.push(await m.createTake(take));
-    const savedCommit = commit ? await m.createCommit(commit) : undefined;
-    return { stems: savedStems, takes: savedTakes, commit: savedCommit };
+    const savedSnapshot = snapshot ? await m.createCommit(snapshot) : undefined;
+    return { stems: savedStems, takes: savedTakes, snapshot: savedSnapshot };
   },
   updateStemMixer: m.updateStemMixer,
   listStemsBySong: m.listStemsBySong,
 }));
-vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
+vi.mock('../../databases/dag.js', () => ({
+  commitSnapshot: async (input: any) => ({ snapshot: await m.createCommit(input), branch: { id: 'br-main' } }),
+  listSnapshots: (...args: any[]) => m.listCommitsBySong(...args),
+  getActiveBranch: async () => null,
+  getLatestSnapshotId: async (songId: string) => (await m.listCommitsBySong(songId))[0]?.id ?? null,
+  getSnapshotById: async (songId: string, id: string) => (await m.listCommitsBySong(songId)).find((s: any) => s.id === id) ?? null,
+  computeSnapshotHash: () => '0'.repeat(64),
+  getBlob: async () => null,
+}));
 vi.mock('../../storage/bucket.js', () => ({
   getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
 }));
@@ -185,10 +193,10 @@ describe('edit finalization idempotency, atomicity and empty results', () => {
     m.listStemsBySong.mockResolvedValue([{ id: 'vocal', name: 'vocals' }]);
     expect((await api.finalizeEditResult({ ...base, task: 'extract', taskId: 'task-1' })).progress).toBe(100);
   });
-  it('links a new commit to the existing history head', async () => {
+  it('commits a new snapshot through dag.commitSnapshot', async () => {
     m.listCommitsBySong.mockResolvedValue([{ id: 'head-commit' }]);
     await api.createCommitSnapshot({ songId: 'song-1', message: 'checkpoint', userAddress: base.userAddress });
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ parent_commit_id: 'head-commit' }));
+    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ songId: 'song-1', message: 'checkpoint' }));
   });
   it('retries a failed take write without duplicating persisted audio', async () => {
     m.createTake.mockRejectedValueOnce(new Error('take write failed')).mockImplementation(async input => { m.getTakeById.mockResolvedValue(input); return input; });

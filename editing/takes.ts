@@ -7,7 +7,7 @@ import * as takesDb from '../databases/takes.js';
 import { activateTake, createTake, deleteTake as removeTakeRow, getTakeById, listTakesBySong } from '../databases/takes.js';
 import type { TakeProvenance } from '../databases/schema/takes.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../databases/stems.js';
-import { createCommit, listCommitsBySong } from '../databases/commits.js';
+import { commitSnapshot, computeSnapshotHash, getActiveBranch, listSnapshots } from '../databases/dag.js';
 import * as bucket from '../storage/bucket.js';
 import * as r2 from '../storage/r2.js';
 import { filterInFlightUrls, readAudio, stageToR2 } from '../storage/r2.js';
@@ -189,21 +189,21 @@ export async function createCommitSnapshot(params: { songId: string; message: st
   return withJobLock(`song:${params.songId}`, async (assertLease) => {
     const stems = await listStemsBySong(params.songId);
     const takes = await listTakesBySong(params.songId);
-    const commits = await listCommitsBySong(params.songId);
-    const commit = await guarded(assertLease, () => createCommit({
+    const state = params.timelineSnapshot ?? {
+      stems,
+      activeTakeId: takes.find((take) => take.is_active)?.id ?? null,
+      takesCount: takes.length,
+      timestamp: new Date().toISOString(),
+    };
+    const { snapshot } = await guarded(assertLease, () => commitSnapshot({
       id: `commit-${randomUUID()}`,
-      song_id: params.songId,
-      user_address: address(params.userAddress),
-      parent_commit_id: commits[0]?.id ?? null,
+      songId: params.songId,
+      author: address(params.userAddress),
       message: params.message,
-      timeline_snapshot: params.timelineSnapshot ?? {
-        stems,
-        activeTakeId: takes.find((take) => take.is_active)?.id ?? null,
-        takesCount: takes.length,
-        timestamp: new Date().toISOString(),
-      },
+      provenance: 'human',
+      state,
     }));
-    return { success: true, commit };
+    return { success: true, commit: snapshot, snapshot };
   });
 }
 
@@ -216,8 +216,9 @@ async function mergeCandidates(
   const song = await getSongById(songId);
   if (!song?.url) throw failure('Song audio not found', 404);
   const takes = await listTakesBySong(songId);
-  const commits = await listCommitsBySong(songId);
+  const snapshots = await listSnapshots(songId);
   const stems = await listStemsBySong(songId);
+  const activeBranch = await getActiveBranch(songId);
   const hasLayerNames = Boolean(merge.layerNames && merge.layerNames.length > 0);
   const id = `take-merge-${identity(songId, JSON.stringify({
     ...merge,
@@ -229,10 +230,10 @@ async function mergeCandidates(
   if (previous && previous.is_active) {
     return { response: { success: true, take: presentItem(previous), activeTakeId: id, versionState: 'merged' }, refreshPlan: null };
   }
-  const latestCommitId = commits[0]?.id ?? null;
-  const latestMasterIdx = commits.findIndex((c) => Boolean((c.timeline_snapshot as any)?.action));
-  const latestMasterCommitId = latestMasterIdx >= 0 ? commits[latestMasterIdx].id : null;
-  const suppliedIdx = merge.commitId ? commits.findIndex((c) => c.id === merge.commitId) : -1;
+  const latestCommitId = snapshots[0]?.id ?? null;
+  const latestMasterIdx = snapshots.findIndex((s) => Boolean((s.state as any)?.action));
+  const latestMasterCommitId = latestMasterIdx >= 0 ? snapshots[latestMasterIdx].id : null;
+  const suppliedIdx = merge.commitId ? snapshots.findIndex((s) => s.id === merge.commitId) : -1;
   const noMasterChangeSinceSupplied =
     suppliedIdx >= 0 && (latestMasterIdx < 0 || suppliedIdx <= latestMasterIdx);
   if (
@@ -380,13 +381,26 @@ async function mergeCandidates(
     is_active: true,
     provenance,
   };
-  const commit = {
+  const mergeState = {
+    action: 'merge',
+    activeTakeId: id,
+    takes: candidates,
+    provenance,
+    timestamp: new Date().toISOString(),
+  };
+  const parentId = snapshots[0]?.id ?? merge.commitId ?? null;
+  const snapshot = {
     id: `commit-${id}`,
     song_id: songId,
-    user_address: address(userAddress ?? song.creator),
-    parent_commit_id: commits[0]?.id ?? merge.commitId,
+    branch_id: activeBranch?.id ?? snapshots[0]?.branch_id ?? null,
+    parent_id: parentId,
+    merge_parent_id: null,
+    author: address(userAddress ?? song.creator),
+    provenance: 'merge' as const,
     message: 'Merged section',
-    timeline_snapshot: { action: 'merge', activeTakeId: id, takes: candidates, provenance, timestamp: new Date().toISOString() },
+    merkle_root: computeSnapshotHash({ songId, parentId, state: mergeState }),
+    loro_frontier: [],
+    state: mergeState,
   };
   await guarded(assertLease, () => activateTake(songId, master?.id ?? null, id, {
     take,
@@ -395,7 +409,7 @@ async function mergeCandidates(
     master: true,
     url,
     duration: provenance.outputDuration!,
-    commit,
+    snapshot,
   }));
   const refreshUser = userAddress ?? song.creator;
   const hasSeparated = stems.some(isSeparatedStem);
@@ -409,7 +423,7 @@ async function mergeCandidates(
     });
   }
   return {
-    response: { success: true, activeTakeId: id, take: presentItem(take), commit, versionState: 'merged' },
+    response: { success: true, activeTakeId: id, take: presentItem(take), commit: snapshot, snapshot, versionState: 'merged' },
     refreshPlan: hasSeparated && refreshUser ? { masterUrl: url, userAddress: refreshUser, stems, skipCustomLayers } : null,
   };
 }
@@ -445,7 +459,8 @@ export async function switchActiveTake(
     if (take.is_active) return { success: true, activeTakeId: takeId, take: presentItem(take), versionState: 'merged' };
     const stems = await listStemsBySong(songId);
     const takes = await listTakesBySong(songId);
-    const commits = await listCommitsBySong(songId);
+    const snapshots = await listSnapshots(songId);
+    const activeBranch = await getActiveBranch(songId);
     const layerName = (take.provenance?.layerName || (take.provenance?.parameters as any)?.trackName || 'instrument').toLowerCase();
     const existingLayerStem = isLayerTake
       ? ((stemId ? stems.find((stem) => stem.id === stemId) : undefined) ?? stems.find((stem) => stem.name.toLowerCase() === layerName))
@@ -453,7 +468,7 @@ export async function switchActiveTake(
     const currentUrl = isLayerTake
       ? (existingLayerStem?.url ?? null)
       : (take.stem_id ? stems.find((stem) => stem.id === take!.stem_id)?.url : song.url);
-    if (action === 'merge' && !take.provenance?.region && !isLayerTake && !isFullSongVersion) {
+    if (action === 'merge' && (!take.provenance?.region || isFullSongVersion) && !isLayerTake) {
       throw failure('Select a segment to merge');
     }
     const alreadyWorkerSplicedExtend = take.task === 'extend' && Boolean(take.provenance?.workerSpliced) && take.provenance?.sourceUrl === currentUrl;
@@ -533,26 +548,33 @@ export async function switchActiveTake(
     const mergedStems = layer
       ? (existingLayerStem ? stems.map((stem) => stem.id === layer.id ? layer : stem) : [...stems, layer])
       : stems.map((stem) => stem.id === targetStemId ? { ...stem, url: finalTake.url } : stem);
-    const commit = {
+    const switchState = {
+      stems: mergedStems,
+      takes: takes.filter((item) => !consume?.includes(item.id)).map((item) => item.id === takeId ? mergedTake : item.stem_id === targetStemId ? { ...item, is_active: false } : item),
+      activeTakeId: takeId,
+      action,
+      provenance: finalTake.provenance,
+      timestamp: new Date().toISOString(),
+    };
+    const parentId = snapshots[0]?.id ?? null;
+    const snapshot = {
       id: `commit-${randomUUID()}`,
       song_id: songId,
-      user_address: address(userAddress ?? song.creator),
-      parent_commit_id: commits[0]?.id ?? null,
+      branch_id: activeBranch?.id ?? snapshots[0]?.branch_id ?? null,
+      parent_id: parentId,
+      merge_parent_id: null,
+      author: address(userAddress ?? song.creator),
+      provenance: (action === 'merge' ? 'merge' : 'human') as 'merge' | 'human',
       message: `${action === 'merge' ? 'Merged segment' : 'Selected base'} (Take #${finalTake.take_number})`,
-      timeline_snapshot: {
-        stems: mergedStems,
-        takes: takes.filter((item) => !consume?.includes(item.id)).map((item) => item.id === takeId ? mergedTake : item.stem_id === targetStemId ? { ...item, is_active: false } : item),
-        activeTakeId: takeId,
-        action,
-        provenance: finalTake.provenance,
-        timestamp: new Date().toISOString(),
-      },
+      merkle_root: computeSnapshotHash({ songId, parentId, state: switchState }),
+      loro_frontier: [],
+      state: switchState,
     };
     await guarded(assertLease, () => activateTake(songId, targetStemId, takeId, {
       stem: layer,
       consume,
       master,
-      commit,
+      snapshot,
       url: finalTake.url,
       provenance: finalTake.provenance,
       duration: master ? finalTake.provenance?.outputDuration ?? undefined : undefined,
@@ -567,7 +589,7 @@ export async function switchActiveTake(
         });
       }
     }
-    return { success: true, activeTakeId: takeId, take: presentItem(mergedTake), commit, versionState: action === 'merge' ? 'merged' : 'active' };
+    return { success: true, activeTakeId: takeId, take: presentItem(mergedTake), commit: snapshot, snapshot, versionState: action === 'merge' ? 'merged' : 'active' };
   });
   if (refreshPlan) {
     // Do not auto-dispatch unbilled background GPU stem refreshes on master merge;
@@ -646,28 +668,28 @@ async function presentHistory(songId: string, stems: any[], takes: any[], commit
 
 export async function getTimelineHistory(songId: string) {
   const key = `history:${songId}`;
-  const [fastStems, fastTakes, fastCommits, fastContext] = await Promise.all([
+  const [fastStems, fastTakes, fastSnapshots, fastContext] = await Promise.all([
     listStemsBySong(songId),
     listTakesBySong(songId),
-    listCommitsBySong(songId),
+    listSnapshots(songId),
     getTaskContext<any>(key),
   ]);
   if (fastContext?.done || (fastStems.length && !fastContext)) {
-    return presentHistory(songId, fastStems, fastTakes, fastCommits);
+    return presentHistory(songId, fastStems, fastTakes, fastSnapshots);
   }
 
   const initialized = await withJobLock(`song:${songId}`, async (assertLease) => {
-    const [stems, takes, commits, context] = await Promise.all([
+    const [stems, takes, snapshots, context] = await Promise.all([
       listStemsBySong(songId),
       listTakesBySong(songId),
-      listCommitsBySong(songId),
+      listSnapshots(songId),
       getTaskContext<any>(key),
     ]);
     if (context?.done || (stems.length && !context)) {
-      return { stems, takes, commits };
+      return { stems, takes, commits: snapshots };
     }
     const song = await getSongById(songId);
-    if (!song?.url) return { stems, takes, commits, skipPresent: true as const };
+    if (!song?.url) return { stems, takes, commits: snapshots, skipPresent: true as const };
     const ctx = context ?? {};
     const save = async () => { await guarded(assertLease, () => setTaskContext(key, ctx)); };
     await save();
@@ -680,7 +702,21 @@ export async function getTimelineHistory(songId: string) {
       await save();
     }
     if (!ctx.commit) {
-      ctx.commit = commits.find((commit) => commit.id === `commit-init-${songId}`) ?? await guarded(assertLease, () => createCommit({ id: `commit-init-${songId}`, song_id: songId, user_address: song.creator, parent_commit_id: commits[0]?.id ?? null, message: `Initial Master Track (${song.title})`, timeline_snapshot: { stems: [ctx.stem], takes: takes.length ? takes : [ctx.take], activeTakeId: ctx.take.id, takesCount: takes.length + 1, timestamp: new Date().toISOString() } }));
+      const existingInit = snapshots.find((snap) => snap.id === `commit-init-${songId}`);
+      ctx.commit = existingInit ?? (await guarded(assertLease, () => commitSnapshot({
+        id: `commit-init-${songId}`,
+        songId,
+        author: song.creator,
+        message: `Initial Master Track (${song.title})`,
+        provenance: 'human',
+        state: {
+          stems: [ctx.stem],
+          takes: takes.length ? takes : [ctx.take],
+          activeTakeId: ctx.take.id,
+          takesCount: takes.length + 1,
+          timestamp: new Date().toISOString(),
+        },
+      }))).snapshot;
       await save();
     }
     ctx.done = true;
@@ -688,7 +724,7 @@ export async function getTimelineHistory(songId: string) {
     return {
       stems: stems.length ? stems : [ctx.stem],
       takes: takes.length ? takes : [ctx.take],
-      commits: commits.length ? commits : [ctx.commit],
+      commits: snapshots.length ? snapshots : [ctx.commit],
     };
   });
 

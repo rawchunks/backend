@@ -23,13 +23,16 @@ describe('editing API payload fidelity and numerical validation', () => {
     ['POST', '/api/edit/activate', { ...base, takeId: 'take' }, 'switchActiveTake'],
     ['DELETE', '/api/edit/takes/take', undefined, 'deleteTake'],
     ['PATCH', '/api/edit/mixer/stem', { volume: .5 }, 'updateTrackMixer'],
-    ['POST', '/api/edit/commit', { ...base, message: 'Edit' }, 'createCommitSnapshot'],
   ] as const)('rejects %s %s on a pinned version before mutation', async (method, url, payload, handler) => {
     scope.song.metadata_cid = 'metadata';
     const response = await app.inject({ method, url, payload });
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ error: 'Open an editable version before changing this song' });
     expect(m[handler]).not.toHaveBeenCalled();
+  });
+  it('does not mount retired POST /api/edit/commit', async () => {
+    const response = await app.inject({ method: 'POST', url: '/api/edit/commit', payload: { ...base, message: 'Edit' } });
+    expect(response.statusCode).toBe(404);
   });
   it.each([
     ['edit', { start: 0, end: 5 }], ['layer', { prompt: 'bass' }], ['extend', { audioDuration: 120 }], ['remix', { prompt: 'style' }], ['apply', { task: 'remix' }],

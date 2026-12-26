@@ -1,7 +1,7 @@
 import { extractBracketTags } from '../../../scribe/parse.js';
 import { getSongById } from '../../../databases/songs.js';
 import { listTakesBySong } from '../../../databases/takes.js';
-import { listCommitsBySong } from '../../../databases/commits.js';
+import { listSnapshots } from '../../../databases/dag.js';
 import { listStemsBySong } from '../../../databases/stems.js';
 import { canonicalUrl, sourceSettings } from '../../../editing/lineage.js';
 import { peekCachedRhythm } from '../../../editing/analysis.js';
@@ -226,8 +226,8 @@ export async function resolveSongMetadata(
           console.warn('[Composer] listTakesBySong failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
           return [];
         }),
-        listCommitsBySong(songId).catch((err) => {
-          console.warn('[Composer] listCommitsBySong failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
+        listSnapshots(songId).catch((err) => {
+          console.warn('[Composer] listSnapshots failed during metadata resolution:', songId, err instanceof Error ? err.message : err);
           return [];
         }),
         listStemsBySong(songId).catch((err) => {
