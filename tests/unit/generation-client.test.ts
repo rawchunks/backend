@@ -446,4 +446,124 @@ describe('generation Client: HSVC voice swap and clean transport contracts', () 
       metas: [{ duration: 120, bpm: 128 }],
     });
   });
+
+  it('calls POST /v1/synth/render and reads models.livesynth from /health', async () => {
+    const api = new Client('http://worker.test:8001', 'test-key');
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/health')) {
+        return reply({ data: { status: 'ok', models: { livesynth: true, turbo: true } } });
+      }
+      if (url.endsWith('/v1/synth/render')) {
+        const body = JSON.parse(String(init?.body));
+        expect(body.ref_audio_b64).toBe('UklGRg==');
+        expect(body.notes).toHaveLength(1);
+        expect(body.notes[0]).toMatchObject({ pitch: 60, start_sec: 0, duration_sec: 0.5, velocity: 100 });
+        return reply({
+          data: {
+            audio_b64: 'UklGRmZm',
+            sample_rate: 48000,
+            duration_sec: 0.85,
+            elapsed_ms: 94.2,
+          },
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    expect(await api.isSynthReady()).toBe(true);
+    const rendered = await api.renderSynth(
+      {
+        ref_audio_b64: 'UklGRg==',
+        notes: [{ pitch: 60, start_sec: 0, duration_sec: 0.5, velocity: 100 }],
+        duration_sec: 0.85,
+      },
+      { idempotencyKey: 'synth-test-1' },
+    );
+    expect(rendered).toEqual({
+      audio_b64: 'UklGRmZm',
+      sample_rate: 48000,
+      duration_sec: 0.85,
+      elapsed_ms: 94.2,
+    });
+  });
+
+  it('normalizes batched 2-item voiceSwap and voiceInstant items on both sync and /v1/wait responses', async () => {
+    const api = new Client('http://worker.test:8001', 'test-key');
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/v1/voice/swap')) {
+        const body = JSON.parse(String(init?.body));
+        expect(body.items).toEqual([
+          { src_audio_path: 'raw/take1.wav' },
+          { src_audio_path: 'raw/take2.wav' },
+        ]);
+        return reply({
+          data: {
+            task_id: 'swap-batch-sync',
+            status: 'ready',
+            audio_url: '/v1/audio?path=out/item0_master.wav',
+            vocal_url: '/v1/audio?path=out/item0_vocals.wav',
+            items: [
+              {
+                index: 0,
+                audio_url: '/v1/audio?path=out/item0_master.wav',
+                vocal_url: '/v1/audio?path=out/item0_vocals.wav',
+                stems: { master: '/v1/audio?path=out/item0_master.wav', vocals: '/v1/audio?path=out/item0_vocals.wav' },
+              },
+              {
+                index: 1,
+                audio_url: '/v1/audio?path=out/item1_master.wav',
+                vocal_url: '/v1/audio?path=out/item1_vocals.wav',
+                stems: { master: '/v1/audio?path=out/item1_master.wav', vocals: '/v1/audio?path=out/item1_vocals.wav' },
+              },
+            ],
+          },
+        });
+      }
+      if (url.endsWith('/v1/voice/instant')) {
+        return reply({ data: { task_id: 'inst-batch-wait', status: 'processing' } });
+      }
+      if (url.endsWith('/v1/wait')) {
+        return reply({
+          data: {
+            task_id: 'inst-batch-wait',
+            status: 'succeeded',
+            timed_out: false,
+            item: {
+              task_id: 'inst-batch-wait',
+              status: 1,
+              items: [
+                { index: 0, audio_url: '/v1/audio?path=inst/item0.wav', vocal_url: '/v1/audio?path=inst/v0.wav' },
+                { index: 1, audio_url: '/v1/audio?path=inst/item1.wav', vocal_url: '/v1/audio?path=inst/v1.wav' },
+              ],
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+
+    const syncBatch = await api.voiceSwap({
+      items: [
+        { src_audio_path: '/v1/audio?path=raw%2Ftake1.wav' },
+        { src_audio_path: '/v1/audio?path=raw%2Ftake2.wav' },
+      ],
+      model_url: 'https://r2.test/loras/v1/model.pth',
+      model_digest: 'a'.repeat(64),
+    });
+    expect(syncBatch.items).toHaveLength(2);
+    expect(syncBatch.items?.map((i) => i.audio_url)).toEqual([
+      '/api/audio?path=out%2Fitem0_master.wav',
+      '/api/audio?path=out%2Fitem1_master.wav',
+    ]);
+
+    const asyncBatch = await api.voiceInstant({
+      items: [{ src_audio_path: 'a.wav' }, { src_audio_path: 'b.wav' }],
+      ref_audio_path: 'https://r2.test/ref.wav',
+    });
+    expect(asyncBatch.items).toHaveLength(2);
+    expect(asyncBatch.items?.map((i) => i.audio_url)).toEqual([
+      '/api/audio?path=inst%2Fitem0.wav',
+      '/api/audio?path=inst%2Fitem1.wav',
+    ]);
+  });
 });

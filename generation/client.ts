@@ -40,15 +40,12 @@ export interface MidiOnset {
 }
 
 export type WorkerSeparatorModel =
-  | 'htdemucs'
-  | 'bs_roformer'
-  | 'duality_kara2'
-  | 'hybrid'
-  | 'stems_cpp'
   | '6stem'
   | 'drum_kit'
   | 'dereverb'
   | 'debleed';
+
+export type WorkerSeparatorQuality = 'fast' | 'studio';
 
 export interface Release {
   model?: 'acestep-v15-turbo' | 'acestep-v15-xl-turbo' | 'acestep-v15-xl-sft' | 'acestep-v15-xl-base' | string;
@@ -126,11 +123,42 @@ export function refinementShift(model: string): number {
 
 export type VoiceSpace = 'off' | 'front' | 'wide' | 'close';
 
+export interface SwapItemRequest {
+  src_audio_path?: string;
+  vocal_audio_path?: string;
+  backing_audio_path?: string;
+  instrumental_audio_path?: string;
+  pitch?: 'auto' | number;
+  blend?: number;
+  keep_harmonies?: boolean;
+  space?: VoiceSpace;
+  vibrato_rate?: number;
+  vibrato_depth?: number;
+  fry_correction?: number;
+  watermark_code?: number;
+  return_stems?: boolean;
+}
+
+export interface SwapItemResult {
+  index: number;
+  audio_url: string;
+  vocal_url?: string;
+  stems?: {
+    master?: string;
+    vocals?: string;
+    backing?: string;
+    instrumental?: string;
+  };
+  audio_paths?: string[];
+  metas?: Record<string, unknown>;
+}
+
 export interface SwapRequest {
   src_audio_path?: string;
   vocal_audio_path?: string;
   backing_audio_path?: string;
   instrumental_audio_path?: string;
+  items?: SwapItemRequest[];
   model_url: string;
   model_digest?: string;
   index_url?: string;
@@ -142,6 +170,9 @@ export interface SwapRequest {
   blend?: number;
   keep_harmonies?: boolean;
   space?: VoiceSpace;
+  vibrato_rate?: number;
+  vibrato_depth?: number;
+  fry_correction?: number;
   audio_format?: 'wav' | 'wav32' | 'flac' | 'mp3';
   watermark_code?: number;
   return_stems?: boolean;
@@ -153,6 +184,7 @@ export interface InstantSwapRequest {
   vocal_audio_path?: string;
   backing_audio_path?: string;
   instrumental_audio_path?: string;
+  items?: SwapItemRequest[];
   ref_audio_path: string;
   target_f0_hz?: number;
   target_f0_iqr_st?: number;
@@ -160,6 +192,9 @@ export interface InstantSwapRequest {
   blend?: number;
   keep_harmonies?: boolean;
   space?: VoiceSpace;
+  vibrato_rate?: number;
+  vibrato_depth?: number;
+  fry_correction?: number;
   audio_format?: 'wav' | 'wav32' | 'flac' | 'mp3';
   watermark_code?: number;
   return_stems?: boolean;
@@ -171,6 +206,7 @@ export interface SwapResponse {
   status: Item['status'];
   audio_url: string;
   vocal_url?: string;
+  items?: SwapItemResult[];
   stems?: {
     master?: string;
     vocals?: string;
@@ -179,6 +215,9 @@ export interface SwapResponse {
   };
   audio_paths?: string[];
   metas?: {
+    batched?: boolean;
+    batch_size?: number;
+    items?: Record<string, unknown>[];
     pitch_shift_st?: number;
     source_f0_hz?: number;
     target_f0_hz?: number;
@@ -191,6 +230,32 @@ export interface SwapResponse {
     watermarked?: boolean;
     timings_sec?: Record<string, number>;
   };
+}
+
+export interface SynthNote {
+  pitch: number;
+  start_sec: number;
+  duration_sec: number;
+  velocity: number;
+  bend_semitones?: number;
+  pressure?: number;
+  slide?: number;
+}
+
+export interface SynthRequest {
+  ref_audio_b64: string;
+  notes: SynthNote[];
+  duration_sec?: number;
+  sample_rate?: number;
+  euler_steps?: number;
+  seed?: number;
+}
+
+export interface SynthResponse {
+  audio_b64: string;
+  sample_rate: number;
+  duration_sec: number;
+  elapsed_ms: number;
 }
 
 export interface CleanRequest {
@@ -269,6 +334,7 @@ export interface Item {
   status: 'pending' | 'processing' | 'ready' | 'error';
   progress?: number;
   audio_urls?: string[];
+  items?: SwapItemResult[];
   stems?: Record<string, string>;
   peaks?: Record<string, Peaks>;
   metas?: AudioMeta[];
@@ -297,6 +363,21 @@ function transportError(message: string, statusCode = 502) {
 function timeout(value: unknown, fallback: number): number {
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 2_147_483_647 ? parsed : fallback;
+}
+
+import { runtime } from '../config.js';
+
+export function configureGenerationClientDefaults(options: {
+  waitEnabled?: boolean;
+  safetyPollIntervalMs?: number;
+}): void {
+  if (options.waitEnabled !== undefined) {
+    runtime.generationWaitEnabled = options.waitEnabled;
+    client.setWaitEnabled(options.waitEnabled);
+  }
+  if (options.safetyPollIntervalMs !== undefined && Number.isFinite(options.safetyPollIntervalMs) && options.safetyPollIntervalMs > 0) {
+    runtime.generationSafetyPollIntervalMs = options.safetyPollIntervalMs;
+  }
 }
 
 export class Client {
@@ -342,7 +423,11 @@ export class Client {
     this.apiKey = apiKey;
     this.timeoutMs = timeout(options.timeoutMs ?? process.env.ACESTEP_TIMEOUT_MS, 30_000);
     this.separationTimeoutMs = timeout(options.separationTimeoutMs ?? process.env.ACESTEP_SEPARATION_TIMEOUT_MS, 600_000);
-    this.waitEnabled = options.waitEnabled ?? !process.env.VITEST;
+    this.waitEnabled = options.waitEnabled ?? runtime.generationWaitEnabled;
+  }
+
+  public setWaitEnabled(enabled: boolean): void {
+    this.waitEnabled = enabled;
   }
 
   public endpointForModel(model?: string): string {
@@ -434,6 +519,42 @@ export class Client {
     const models = await this.getHealthModels();
     if (!models || typeof models[healthKey] !== 'boolean') return null;
     return models[healthKey];
+  }
+
+  async isSynthReady(): Promise<boolean> {
+    const models = await this.getHealthModels();
+    return Boolean(models && models.livesynth === true);
+  }
+
+  async renderSynth(
+    payload: SynthRequest,
+    options: { idempotencyKey?: string } = {},
+  ): Promise<SynthResponse> {
+    const data = this.unwrap(
+      await this.request('/v1/synth/render', payload, this.separationTimeoutMs, options.idempotencyKey, this.baseUrl),
+    );
+    const audioB64 = typeof data.audio_b64 === 'string' ? data.audio_b64.trim() : '';
+    if (!audioB64) {
+      throw transportError('Neural synth render completed without audio output');
+    }
+    const sampleRate =
+      typeof data.sample_rate === 'number' && Number.isFinite(data.sample_rate) && data.sample_rate > 0
+        ? Math.round(data.sample_rate)
+        : 48_000;
+    const durationSec =
+      typeof data.duration_sec === 'number' && Number.isFinite(data.duration_sec) && data.duration_sec >= 0
+        ? data.duration_sec
+        : 0;
+    const elapsedMs =
+      typeof data.elapsed_ms === 'number' && Number.isFinite(data.elapsed_ms) && data.elapsed_ms >= 0
+        ? data.elapsed_ms
+        : 0;
+    return {
+      audio_b64: audioB64,
+      sample_rate: sampleRate,
+      duration_sec: durationSec,
+      elapsed_ms: elapsedMs,
+    };
   }
 
   async isVoiceOneshotReady(): Promise<boolean> {
@@ -561,7 +682,7 @@ export class Client {
 
     const targetBaseUrl = this.endpointForModel(model);
     const holdTimeoutMs = timeout(process.env.ACESTEP_HOLD_TIMEOUT_MS, 540_000);
-    const safetyPollIntervalMs = process.env.VITEST ? 1 : Client.SAFETY_POLL_INTERVAL_MS;
+    const safetyPollIntervalMs = runtime.generationSafetyPollIntervalMs;
     const deadline = Date.now() + timeoutMs;
     let disconnected = false;
 
@@ -611,6 +732,46 @@ export class Client {
     return out;
   }
 
+  private normalizeSwapItems(rawItems: unknown, targetBaseUrl?: string): SwapItemResult[] {
+    if (!Array.isArray(rawItems)) return [];
+    const out: SwapItemResult[] = [];
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const entry = rawItems[idx];
+      if (!record(entry)) continue;
+      const stems = this.normalizeResolvedStems(entry.stems, targetBaseUrl);
+      const audioUrl = this.resolveAudioUrl(
+        entry.audio_url ?? entry.stems?.master ?? (Array.isArray(entry.audio_paths) ? entry.audio_paths[0] : undefined),
+        targetBaseUrl,
+      );
+      if (!audioUrl) continue;
+      const vocalUrl = this.resolveAudioUrl(entry.vocal_url ?? entry.stems?.vocals, targetBaseUrl);
+      const index =
+        typeof entry.index === 'number' && Number.isInteger(entry.index) && entry.index >= 0
+          ? entry.index
+          : idx;
+      out.push({
+        index,
+        audio_url: audioUrl,
+        ...(vocalUrl ? { vocal_url: vocalUrl } : {}),
+        ...(Object.keys(stems).length ? { stems } : {}),
+        ...(Array.isArray(entry.audio_paths) ? { audio_paths: entry.audio_paths.filter((p): p is string => typeof p === 'string') } : {}),
+        ...(record(entry.metas) ? { metas: entry.metas } : {}),
+      });
+    }
+    return out;
+  }
+
+  private cleanSwapItems(items?: SwapItemRequest[]): SwapItemRequest[] | undefined {
+    if (!Array.isArray(items) || items.length === 0) return undefined;
+    return items.map((item) => ({
+      ...item,
+      ...(item.src_audio_path ? { src_audio_path: cleanAudioPath(item.src_audio_path) } : {}),
+      ...(item.vocal_audio_path ? { vocal_audio_path: cleanAudioPath(item.vocal_audio_path) } : {}),
+      ...(item.backing_audio_path ? { backing_audio_path: cleanAudioPath(item.backing_audio_path) } : {}),
+      ...(item.instrumental_audio_path ? { instrumental_audio_path: cleanAudioPath(item.instrumental_audio_path) } : {}),
+    }));
+  }
+
   private async executeSwapEndpoint(
     endpoint: '/v1/voice/swap' | '/v1/voice/instant',
     body: Record<string, unknown>,
@@ -629,34 +790,46 @@ export class Client {
     if (wait && (status === 'pending' || status === 'processing')) {
       if (!id) throw transportError(`${label} returned pending status without a task identifier`);
       const terminal = await this.waitForTerminal(id, label);
+      const polledItems = this.normalizeSwapItems(terminal.items, this.baseUrl);
       const polledStems = this.normalizeResolvedStems(terminal.stems, this.baseUrl);
       const polledAudio =
-        polledStems.master ?? this.resolveAudioUrl(terminal.audio_urls?.[0], this.baseUrl);
+        polledItems[0]?.audio_url ??
+        polledStems.master ??
+        this.resolveAudioUrl(terminal.audio_urls?.[0], this.baseUrl);
       if (!polledAudio) {
         throw transportError(`${label} completed without audio output`);
       }
       const polledVocal =
-        polledStems.vocals ?? this.resolveAudioUrl(terminal.audio_urls?.[1], this.baseUrl);
+        polledItems[0]?.vocal_url ??
+        polledStems.vocals ??
+        this.resolveAudioUrl(terminal.audio_urls?.[1], this.baseUrl);
       return {
         task_id: id,
         status: 'ready',
         audio_url: polledAudio,
         ...(polledVocal ? { vocal_url: polledVocal } : {}),
+        ...(polledItems.length ? { items: polledItems } : {}),
         ...(Object.keys(polledStems).length ? { stems: polledStems } : {}),
         ...(terminal.metas?.[0] ? { metas: terminal.metas[0] as SwapResponse['metas'] } : {}),
       };
     }
-    const audioUrl = this.resolveAudioUrl(data.audio_url ?? data.stems?.master ?? data.audio_paths?.[0], this.baseUrl);
+    const items = this.normalizeSwapItems(data.items, this.baseUrl);
+    const audioUrl =
+      items[0]?.audio_url ??
+      this.resolveAudioUrl(data.audio_url ?? data.stems?.master ?? data.audio_paths?.[0], this.baseUrl);
     if (status === 'ready' && !audioUrl) {
       throw transportError(`${label} completed without audio output`);
     }
-    const vocalUrl = this.resolveAudioUrl(data.vocal_url ?? data.stems?.vocals, this.baseUrl);
+    const vocalUrl =
+      items[0]?.vocal_url ??
+      this.resolveAudioUrl(data.vocal_url ?? data.stems?.vocals, this.baseUrl);
     const stems = this.normalizeResolvedStems(data.stems, this.baseUrl);
     return {
       task_id: id,
       status,
       audio_url: audioUrl ?? '',
       ...(vocalUrl ? { vocal_url: vocalUrl } : {}),
+      ...(items.length ? { items } : {}),
       ...(Object.keys(stems).length ? { stems } : {}),
       ...(Array.isArray(data.audio_paths) ? { audio_paths: data.audio_paths } : {}),
       ...(record(data.metas) ? { metas: data.metas } : {}),
@@ -665,12 +838,14 @@ export class Client {
 
   async voiceSwap(payload: SwapRequest, options: { idempotencyKey?: string } = {}): Promise<SwapResponse> {
     const wait = payload.wait ?? true;
+    const cleanedItems = this.cleanSwapItems(payload.items);
     const body: SwapRequest = {
       ...payload,
       ...(payload.src_audio_path ? { src_audio_path: cleanAudioPath(payload.src_audio_path) } : {}),
       ...(payload.vocal_audio_path ? { vocal_audio_path: cleanAudioPath(payload.vocal_audio_path) } : {}),
       ...(payload.backing_audio_path ? { backing_audio_path: cleanAudioPath(payload.backing_audio_path) } : {}),
       ...(payload.instrumental_audio_path ? { instrumental_audio_path: cleanAudioPath(payload.instrumental_audio_path) } : {}),
+      ...(cleanedItems ? { items: cleanedItems } : {}),
       wait,
     };
     return this.executeSwapEndpoint('/v1/voice/swap', body as unknown as Record<string, unknown>, 'Voice swap', wait, options);
@@ -678,12 +853,14 @@ export class Client {
 
   async voiceInstant(payload: InstantSwapRequest, options: { idempotencyKey?: string } = {}): Promise<SwapResponse> {
     const wait = payload.wait ?? true;
+    const cleanedItems = this.cleanSwapItems(payload.items);
     const body: InstantSwapRequest = {
       ...payload,
       ...(payload.src_audio_path ? { src_audio_path: cleanAudioPath(payload.src_audio_path) } : {}),
       ...(payload.vocal_audio_path ? { vocal_audio_path: cleanAudioPath(payload.vocal_audio_path) } : {}),
       ...(payload.backing_audio_path ? { backing_audio_path: cleanAudioPath(payload.backing_audio_path) } : {}),
       ...(payload.instrumental_audio_path ? { instrumental_audio_path: cleanAudioPath(payload.instrumental_audio_path) } : {}),
+      ...(cleanedItems ? { items: cleanedItems } : {}),
       ref_audio_path: cleanAudioPath(payload.ref_audio_path) ?? payload.ref_audio_path,
       wait,
     };
@@ -816,6 +993,7 @@ export class Client {
       src_audio_path: string;
       stem_type?: string;
       model?: WorkerSeparatorModel;
+      quality?: WorkerSeparatorQuality;
       mimo_passes?: number;
       wait?: boolean;
       audio_format?: string;
@@ -938,10 +1116,12 @@ export class Client {
       if (status === 'pending' && part.stage && part.stage !== 'queued') status = 'processing';
     }
     const resolvedStems = this.resolveStemMap(item.stems, model ? targetBaseUrl : undefined);
+    const resolvedItems = this.normalizeSwapItems(item.items, model ? targetBaseUrl : this.baseUrl);
     const resolvedPeaks = this.normalizePeakMap(item.peaks ?? metas[0]?.stem_peaks);
     return {
       task_id: id,
       status,
+      ...(resolvedItems.length ? { items: resolvedItems } : {}),
       ...(Object.keys(resolvedStems).length ? { stems: resolvedStems } : {}),
       ...(Object.keys(resolvedPeaks).length ? { peaks: resolvedPeaks } : {}),
       ...(progress === undefined && status !== 'ready' ? {} : { progress: Math.min(100, Math.max(0, progress ?? 100)) }),
