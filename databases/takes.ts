@@ -3,7 +3,8 @@ import { songDb } from './client.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
 import { songs } from './schema/songs.js';
 import { stems, type NewStem } from './schema/stems.js';
-import { commits, type NewCommit } from './schema/commits.js';
+import { branches } from './schema/branches.js';
+import { snapshots, type NewSnapshot } from './schema/snapshots.js';
 import { enqueueSnippet } from '../broker/queues.js';
 import { cached, cacheDel, l1Get } from './cache.js';
 
@@ -130,9 +131,9 @@ export async function listTakesByStem(songId: string, stemId: string): Promise<T
     .where(and(eq(takes.song_id, songId), eq(takes.stem_id, stemId)));
 }
 
-export async function activateTake(songId: string, stemId: string | null, takeId: string, merge?: { stem?: NewStem; take?: NewTake; consume?: string[]; remaining?: { id: string; provenance: Take['provenance'] }[]; commit: NewCommit; master: boolean; duration?: number; url?: string; provenance?: Take['provenance'] }): Promise<void> {
+export async function activateTake(songId: string, stemId: string | null, takeId: string, merge?: { stem?: NewStem; take?: NewTake; consume?: string[]; remaining?: { id: string; provenance: Take['provenance'] }[]; snapshot: NewSnapshot; master: boolean; duration?: number; url?: string; provenance?: Take['provenance'] }): Promise<void> {
   if (merge) {
-    // Persist the lane, selected take, playback URLs and history in one Neon
+    // Persist the lane, selected take, playback URLs and snapshot history in one Neon
     // transaction. A failed write leaves the original arrangement intact.
     const target = and(eq(takes.song_id, songId), eq(takes.id, takeId));
     const scope = merge.master
@@ -153,12 +154,25 @@ export async function activateTake(songId: string, stemId: string | null, takeId
     statements.push(songDb.update(takes).set({ is_active: true, ...(stemId !== null ? { stem_id: stemId } : {}) }).where(target));
     if (stemId !== null) statements.push(songDb.update(stems).set({ url: sql`(select url from takes where id = ${takeId} and song_id = ${songId})` }).where(and(eq(stems.id, stemId), eq(stems.song_id, songId))));
     if (merge.master) statements.push(songDb.update(songs).set({ url: sql`(select url from takes where id = ${takeId} and song_id = ${songId})`, ...(merge.duration === undefined ? {} : { duration: merge.duration }) }).where(eq(songs.id, songId)));
-    statements.push(songDb.insert(commits).values(merge.commit));
+    statements.push(songDb.insert(snapshots).values(merge.snapshot));
+    if (merge.snapshot.branch_id) {
+      statements.push(
+        songDb
+          .update(branches)
+          .set({
+            head_snapshot_id: merge.snapshot.id,
+            base_snapshot_id: sql`COALESCE(${branches.base_snapshot_id}, ${merge.snapshot.id})`,
+            updated_at: sql`NOW()`,
+          })
+          .where(and(eq(branches.id, merge.snapshot.branch_id), eq(branches.song_id, songId))),
+      );
+    }
     await songDb.batch(statements as [any, ...any[]]);
     await cacheDel(
       takesCacheKey(songId),
       `stems:song:${songId}`,
-      `commits:song:${songId}`,
+      `dag:snapshots:${songId}:all`,
+      ...(merge.snapshot.branch_id ? [`dag:snapshots:${songId}:${merge.snapshot.branch_id}`, `dag:branches:${songId}`] : []),
       `songs:id:${songId}`,
       `snippet:card:${songId}`,
       `lyrics:public:${songId}`,

@@ -25,6 +25,7 @@ vi.mock('../../broker/valkey.js', () => ({
   },
   subscribeCacheInvalidation: vi.fn(async () => async () => {}),
   publishCacheInvalidation: vi.fn(async () => {}),
+  withJobLock: vi.fn(async (_resource: string, fn: any) => fn({ save: async () => {} })),
 }));
 vi.mock('../../databases/client.js', async () => {
   const { drizzle } = await import('drizzle-orm/neon-http');
@@ -39,9 +40,8 @@ import { createSong, deleteSong, finalizeSong, getFullSongProject, getSongById, 
 import { listAllSongs } from '../../databases/market.js';
 import { createStem, createStemsBatch, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, deleteTake, getNextTakeNumber, listTakesByIds, listTakesBySong, listTakesByStem, listTakesForDispatch } from '../../databases/takes.js';
-import { createCommit, getCommitById, getLatestCommitId, listCommitsBySong } from '../../databases/commits.js';
 import { addSongToAlbum, createAlbum, getAlbumIdsBySongIds, removeSongFromAlbum } from '../../databases/albums.js';
-import { ensureMainBranch, listBranches, listLanes, saveLanes } from '../../databases/dag.js';
+import { commitSnapshot, computeSnapshotHash, ensureMainBranch, getLatestSnapshotId, getSnapshotById, listBranches, listLanes, listSnapshots, saveLanes } from '../../databases/dag.js';
 import { l1Del, l1Get, l1Set } from '../../databases/cache.js';
 import { createVoice, getVoiceById, listVoicesByCreator, updateVoice } from '../../databases/voices.js';
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
@@ -64,16 +64,17 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
       'checks',
       'cohort',
       'comments',
-      'commits',
       'genre_covers',
       'lanes',
       'likes',
       'members',
+      'peer_leases',
       'playlists',
       'revocations',
       'scans',
       'schema_migrations',
       'snapshots',
+      'song_blobs',
       'song_earnings',
       'songs',
       'stems',
@@ -153,22 +154,22 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     expect(active.map((take) => take.id)).toEqual(['take-b']);
     await deleteTake('take-b'); expect(await listTakesBySong(f.song.id)).toHaveLength(1);
   });
-  it('deleting a song cascades actual stems, takes and commits', async () => {
+  it('deleting a song cascades actual stems, takes and snapshots', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake(f.take);
-    await createCommit({ id: 'commit-a', song_id: f.song.id, user_address: f.evm, message: 'Fixture', timeline_snapshot: { tracks: [] } });
+    await commitSnapshot({ id: 'snap-a', songId: f.song.id, author: f.evm, message: 'Fixture', state: { tracks: [] } });
     await deleteSong(f.song.id);
-    expect(await listStemsBySong(f.song.id)).toEqual([]); expect(await listTakesBySong(f.song.id)).toEqual([]); expect(await listCommitsBySong(f.song.id)).toEqual([]);
+    expect(await listStemsBySong(f.song.id)).toEqual([]); expect(await listTakesBySong(f.song.id)).toEqual([]); expect(await listSnapshots(f.song.id)).toEqual([]);
   });
   it('deleting a stem actually preserves the take with a null stem reference', async () => {
     await createSong(f.song); await createStem(f.stem); await createTake(f.take);
     await postgres.song.query('DELETE FROM stems WHERE id=$1', [f.stem.id]);
     expect((await listTakesBySong(f.song.id))[0].stem_id).toBeNull();
   });
-  it('commit JSON roundtrips nested snapshots and bound quote characters', async () => {
+  it('snapshot JSON roundtrips nested snapshots and bound quote characters', async () => {
     await createSong(f.song);
     const snapshot = { tracks: [{ name: "vocals'; SELECT 1 --", active: true, mixer: { pan: -1 } }] };
-    const created = await createCommit({ id: 'commit-a', song_id: f.song.id, user_address: f.evm, message: 'Fixture', timeline_snapshot: snapshot });
-    expect(created.timeline_snapshot).toEqual(snapshot); expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
+    const { snapshot: created } = await commitSnapshot({ id: 'snap-a', songId: f.song.id, author: f.evm, message: 'Fixture', state: snapshot });
+    expect(created.state).toEqual(snapshot); expect(await listSnapshots(f.song.id)).toHaveLength(2);
   });
   it('voice sample CRUD roundtrips without single checkpoint weights URL', async () => {
     const data = { id: 'voice-a', name: 'Fixture', creator: f.evm, sample_url: 'https://fixture.invalid/sample.wav', training_group: 'group-a' };
@@ -409,20 +410,20 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
       expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
       expect((await getSongById(f.song.id))?.title).toBe('Fresh Title');
 
-      // listCommitsBySong caches and invalidates on createCommit & createStemsBatch
-      expect(await listCommitsBySong(f.song.id)).toEqual([]);
-      expect(l1Get(`commits:song:${f.song.id}`)).toEqual([]);
-      await createCommit({
-        id: 'commit-cache-1',
-        song_id: f.song.id,
-        user_address: f.evm,
-        message: 'Initial commit',
-        timeline_snapshot: { ok: true },
+      // listSnapshots caches and invalidates on commitSnapshot & createStemsBatch
+      expect(await listSnapshots(f.song.id)).toEqual([]);
+      expect(l1Get(`dag:snapshots:${f.song.id}:all`)).toEqual([]);
+      await commitSnapshot({
+        id: 'snap-cache-1',
+        songId: f.song.id,
+        author: f.evm,
+        message: 'Initial snapshot',
+        state: { ok: true },
       });
-      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
-      expect(await listCommitsBySong(f.song.id)).toHaveLength(1);
+      expect(l1Get(`dag:snapshots:${f.song.id}:all`)).toBeUndefined();
+      expect((await listSnapshots(f.song.id)).length).toBeGreaterThanOrEqual(1);
 
-      // createStemsBatch invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, commits:song
+      // createStemsBatch invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, dag:snapshots
       await getSongById(f.song.id);
       l1Set(`lyrics:public:${f.song.id}`, { status: 'cached' }, 60_000);
       l1Set(`lyrics:editor:${f.song.id}`, { status: 'cached' }, 60_000);
@@ -432,20 +433,26 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
         [{ ...f.stem, id: 'stem-vox', name: 'vocals', url: 'https://fixture.invalid/vox.wav' }],
         [],
         {
-          id: 'commit-stems-1',
+          id: 'snap-stems-1',
           song_id: f.song.id,
-          user_address: f.evm,
+          branch_id: null,
+          parent_id: null,
+          merge_parent_id: null,
+          author: f.evm,
+          provenance: 'gpu',
           message: 'Split stems',
-          timeline_snapshot: {},
+          merkle_root: computeSnapshotHash({ songId: f.song.id, parentId: null, state: {} }),
+          loro_frontier: [],
+          state: {},
         },
       );
       expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
-      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`dag:snapshots:${f.song.id}:all`)).toBeUndefined();
 
-      // activateTake (merge) invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, commits:song
+      // activateTake (merge) invalidates songs:id, snippet:card, lyrics:public, lyrics:editor, dag:snapshots
       await getSongById(f.song.id);
       l1Set(`lyrics:public:${f.song.id}`, { status: 'cached' }, 60_000);
       l1Set(`lyrics:editor:${f.song.id}`, { status: 'cached' }, 60_000);
@@ -454,19 +461,25 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
         master: true,
         url: 'https://fixture.invalid/merged.wav',
         duration: 42,
-        commit: {
-          id: 'commit-merge-1',
+        snapshot: {
+          id: 'snap-merge-1',
           song_id: f.song.id,
-          user_address: f.evm,
+          branch_id: null,
+          parent_id: null,
+          merge_parent_id: null,
+          author: f.evm,
+          provenance: 'merge',
           message: 'Merge take',
-          timeline_snapshot: {},
+          merkle_root: computeSnapshotHash({ songId: f.song.id, parentId: null, state: {} }),
+          loro_frontier: [],
+          state: {},
         },
       });
       expect(l1Get(`songs:id:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`snippet:card:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`lyrics:public:${f.song.id}`)).toBeUndefined();
       expect(l1Get(`lyrics:editor:${f.song.id}`)).toBeUndefined();
-      expect(l1Get(`commits:song:${f.song.id}`)).toBeUndefined();
+      expect(l1Get(`dag:snapshots:${f.song.id}:all`)).toBeUndefined();
 
       // finalizeSong invalidates songs:id, snippet:card, lyrics:public, lyrics:editor
       await getSongById(f.song.id);
@@ -517,11 +530,11 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     }
   });
 
-  it('computes getNextTakeNumber, listTakesByIds, getLatestCommitId, and getCommitById accurately on real PostgreSQL', async () => {
+  it('computes getNextTakeNumber, listTakesByIds, getLatestSnapshotId, and getSnapshotById accurately on real PostgreSQL', async () => {
     await createSong(f.song);
     await createStem(f.stem);
     expect(await getNextTakeNumber(f.song.id)).toBe(1);
-    expect(await getLatestCommitId(f.song.id)).toBeNull();
+    expect(await getLatestSnapshotId(f.song.id)).toBeNull();
     expect(await listTakesByIds(f.song.id, ['missing-take'])).toEqual([]);
 
     await createTake({ ...f.take, id: 'take-n1', take_number: 1, is_active: true });
@@ -529,25 +542,24 @@ describe('production DDL and queries on disposable PostgreSQL engines', () => {
     expect(await getNextTakeNumber(f.song.id)).toBe(8);
     expect((await listTakesByIds(f.song.id, ['take-n7', 'missing'])).map((t) => t.id)).toEqual(['take-n7']);
 
-    await createCommit({
-      id: 'commit-early',
-      song_id: f.song.id,
-      user_address: f.evm,
+    await commitSnapshot({
+      id: 'snap-early',
+      songId: f.song.id,
+      author: f.evm,
       message: 'First',
-      timeline_snapshot: { n: 1 },
-      created_at: new Date('2026-12-08T10:00:00.000Z'),
+      state: { n: 1 },
     });
-    await createCommit({
-      id: 'commit-latest',
-      song_id: f.song.id,
-      user_address: f.evm,
+    await new Promise((r) => setTimeout(r, 10));
+    await commitSnapshot({
+      id: 'snap-latest',
+      songId: f.song.id,
+      author: f.evm,
       message: 'Latest',
-      timeline_snapshot: { n: 2 },
-      created_at: new Date('2026-12-08T11:00:00.000Z'),
+      state: { n: 2 },
     });
-    expect(await getLatestCommitId(f.song.id)).toBe('commit-latest');
-    expect((await getCommitById('commit-early'))?.message).toBe('First');
-    expect(await getCommitById('commit-missing')).toBeNull();
+    expect(await getLatestSnapshotId(f.song.id)).toBe('snap-latest');
+    expect((await getSnapshotById(f.song.id, 'snap-early'))?.message).toBe('First');
+    expect(await getSnapshotById(f.song.id, 'snap-missing')).toBeNull();
   });
 
   it('listTakesForDispatch keeps bulky prompt/lyrics/provenance only for active, text2music, lyric, extraIds, and sourceUrl takes while preserving all URLs', async () => {

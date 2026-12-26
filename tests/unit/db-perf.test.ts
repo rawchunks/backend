@@ -70,7 +70,7 @@ const hoisted = vi.hoisted(() => {
   const filterInFlightUrls = vi.fn(async () => new Set<string>());
   const verifyComposeToken = vi.fn(async () => null);
   const readAudio = vi.fn();
-  const uploadToR2 = vi.fn(async () => 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/extracts/test.wav');
+  const uploadToR2 = vi.fn(async () => 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/extracts/test.wav');
   const resolvePublicCard = vi.fn();
   const ensureSnippet = vi.fn(async () => null);
   const getSongComments = vi.fn(async () => []);
@@ -265,7 +265,7 @@ function makeSong(id: string, overrides: Partial<Song> = {}): Song {
     origin: 'generated',
     parent_chain_song_id: null,
     creator: OWNER_EVM,
-    url: `https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/${'a'.repeat(64)}/0.wav`,
+    url: `https://cdn.rawchunks.space/generated/${'a'.repeat(64)}/0.wav`,
     licenses: 0,
     stream_price: 0.02,
     license_price: 25,
@@ -343,7 +343,7 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
     hoisted.filterInFlightUrls.mockReset().mockResolvedValue(new Set());
     hoisted.verifyComposeToken.mockReset().mockResolvedValue(null);
     hoisted.readAudio.mockReset();
-    hoisted.uploadToR2.mockReset().mockResolvedValue('https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/extracts/test.wav');
+    hoisted.uploadToR2.mockReset().mockResolvedValue('https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/extracts/test.wav');
     hoisted.resolvePublicCard.mockReset();
     hoisted.ensureSnippet.mockReset().mockResolvedValue(null);
     hoisted.getSongComments.mockReset().mockResolvedValue([]);
@@ -433,10 +433,10 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
   });
 
   it('resolveInFlightRoutePrefix matches both .wav and .flac editing stems cleanly', () => {
-    const flacStem = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/vocals-1.flac';
-    const wavStem = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/edits/take-1.WAV';
-    const genWav = `https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/${'b'.repeat(64)}/0.wav`;
-    const mp3File = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/vocals-1.mp3';
+    const flacStem = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/vocals-1.flac';
+    const wavStem = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/edits/take-1.WAV';
+    const genWav = `https://cdn.rawchunks.space/generated/${'b'.repeat(64)}/0.wav`;
+    const mp3File = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/vocals-1.mp3';
 
     expect(resolveInFlightRoutePrefix(flacStem)).toBe('/api/editing/audio');
     expect(resolveInFlightRoutePrefix(wavStem)).toBe('/api/editing/audio');
@@ -538,8 +538,8 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
     expect(hoisted.songDbSelect).not.toHaveBeenCalled();
 
     // updateSong invalidates song:instr:<id> AND peaks:pub:<canonicalUrl> (query/hash stripped)
-    const rawUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/abc/0.wav?v=1#frag';
-    const cleanUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/abc/0.wav';
+    const rawUrl = 'https://cdn.rawchunks.space/generated/abc/0.wav?v=1#frag';
+    const cleanUrl = 'https://cdn.rawchunks.space/generated/abc/0.wav';
     const existing = makeSong('sng-instr', { url: rawUrl });
     hoisted.selectQueue.push([existing]);
     hoisted.songDbUpdateReturning.mockResolvedValueOnce([{ ...existing, title: 'Updated' }]);
@@ -628,6 +628,7 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
     await app.register(socialRoutes, { prefix: '/api' });
     await app.ready();
     try {
+      hoisted.selectQueue.push([makeSong('sng-1', { public: true })]);
       const commentsRes = await app.inject({ method: 'GET', url: '/api/songs/sng-1/comments' });
       expect(commentsRes.statusCode).toBe(200);
       expect(commentsRes.headers['cache-control']).toBe('public, max-age=15, stale-while-revalidate=60');
@@ -720,7 +721,7 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
   it('showcase GET /api/showcase/:id/audio returns Accept-Ranges and 206 Partial Content for Range: bytes=0-100', async () => {
     const wav = makeTinyWav(0.2, 8000);
     const pubSong = makeSong('sng-show', {
-      url: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/showcase.wav',
+      url: 'https://cdn.rawchunks.space/generated/showcase.wav',
     });
     hoisted.selectQueue.push([pubSong]);
     hoisted.readAudio.mockResolvedValue({ buffer: wav, contentType: 'audio/wav' });
@@ -762,10 +763,10 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
     const allowedPayload = Buffer.from('0123456789abcdefghijKLMNOPQRST');
     const streamHash = blake3Hex(allowedPayload);
 
-    // 1st select: blobs batch; 2nd select: ONE batched lanes query for all 24 non-owner hashes
+    // 1st select: blobs batch; 2nd select: ONE batched song_blobs query for all 24 non-owner hashes
     hoisted.selectQueue.push(
       hashes.map((h) => ({ hash: h, song_id: null, created_by: OTHER_EVM })),
-      [{ blob_hash: allowedHash, song_id: 'song-pub-lane' }],
+      [{ hash: allowedHash, song_id: 'song-pub-lane' }],
       [makeSong('song-pub-lane', { creator: OTHER_EVM, public: true })],
     );
     hoisted.headR2Object.mockImplementation(async (_bucket: string, key: string) => ({
@@ -876,7 +877,7 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
   });
 
   it('snippets redirects public songs-bucket R2 snippets with 302 + CORS + 1h Cache-Control and raises rate limit to 180/min', async () => {
-    const publicSnippetAudio = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/snippets/sng-pub/abc123.mp3';
+    const publicSnippetAudio = 'https://cdn.rawchunks.space/snippets/sng-pub/abc123.mp3';
     hoisted.resolvePublicCard.mockResolvedValue({
       id: 'sng-pub',
       title: 'Public Hit',

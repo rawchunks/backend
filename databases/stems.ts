@@ -3,7 +3,8 @@ import { songDb } from './client.js';
 import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { songs } from './schema/songs.js';
 import { takes, type NewTake } from './schema/takes.js';
-import { commits, type Commit, type NewCommit } from './schema/commits.js';
+import { branches } from './schema/branches.js';
+import { snapshots, type Snapshot, type NewSnapshot } from './schema/snapshots.js';
 import { cached, cacheDel } from './cache.js';
 
 const STEMS_L2_TTL = 120;
@@ -43,8 +44,8 @@ export async function createStemsBatch(
   songId: string,
   newStems: NewStem[],
   newTakes: NewTake[],
-  commit?: NewCommit,
-): Promise<{ stems: Stem[]; commit?: Commit }> {
+  snapshot?: NewSnapshot,
+): Promise<{ stems: Stem[]; snapshot?: Snapshot }> {
   const statements: any[] = [
     songDb.select({ id: songs.id }).from(songs).where(eq(songs.id, songId)).for('update'),
   ];
@@ -83,16 +84,28 @@ export async function createStemsBatch(
       );
     }
   }
-  let commitIndex = -1;
-  if (commit) {
-    commitIndex = statements.length;
+  let snapshotIndex = -1;
+  if (snapshot) {
+    snapshotIndex = statements.length;
     statements.push(
       songDb
-        .insert(commits)
-        .values(commit)
+        .insert(snapshots)
+        .values(snapshot)
         .onConflictDoNothing()
         .returning()
     );
+    if (snapshot.branch_id) {
+      statements.push(
+        songDb
+          .update(branches)
+          .set({
+            head_snapshot_id: snapshot.id,
+            base_snapshot_id: sql`COALESCE(${branches.base_snapshot_id}, ${snapshot.id})`,
+            updated_at: sql`NOW()`,
+          })
+          .where(and(eq(branches.id, snapshot.branch_id), eq(branches.song_id, songId))),
+      );
+    }
   }
   const results = await songDb.batch(statements as [any, ...any[]]);
   const createdStems: Stem[] = [];
@@ -101,17 +114,18 @@ export async function createStemsBatch(
     if (!row) throw new Error('Stem ID belongs to another song');
     createdStems.push(row);
   }
-  const createdCommit = commitIndex >= 0 ? (results[commitIndex] as Commit[])?.[0] : undefined;
+  const createdSnapshot = snapshotIndex >= 0 ? (results[snapshotIndex] as Snapshot[])?.[0] : undefined;
   await cacheDel(
     stemsCacheKey(songId),
     `takes:song:${songId}`,
-    `commits:song:${songId}`,
+    `dag:snapshots:${songId}:all`,
+    ...(snapshot?.branch_id ? [`dag:snapshots:${songId}:${snapshot.branch_id}`, `dag:branches:${songId}`] : []),
     `songs:id:${songId}`,
     `snippet:card:${songId}`,
     `lyrics:public:${songId}`,
     `lyrics:editor:${songId}`,
   );
-  return { stems: createdStems, ...(createdCommit ? { commit: createdCommit } : {}) };
+  return { stems: createdStems, ...(createdSnapshot ? { snapshot: createdSnapshot } : {}) };
 }
 
 export async function listStemsBySong(songId: string): Promise<Stem[]> {

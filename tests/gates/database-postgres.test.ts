@@ -11,11 +11,11 @@ import { copySong, createSong, deleteSong, finalizeSong, getSongById, getFullSon
 import { listAllSongs } from '../../databases/market.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, listTakesBySong } from '../../databases/takes.js';
-import { createCommit, listCommitsBySong } from '../../databases/commits.js';
+import { commitSnapshot, listSnapshots, setDagLockProvider } from '../../databases/dag.js';
 import { createVoice } from '../../databases/voices.js';
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
-beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; await clearPostgres(); });
-afterAll(closePostgres);
+beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; setDagLockProvider((_res, fn) => fn()); await clearPostgres(); });
+afterAll(async () => { setDagLockProvider(); await closePostgres(); });
 
 describe('production gates exercised on fresh PostgreSQL initialized by production migrations', () => {
   it('creates and copies remixes without license amounts or prices and enforces null draft pricing', async () => {
@@ -72,18 +72,17 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
         { id: 'keys', pianoRollNotes: [{ id: 'note', pitch: 60, start: 2, duration: 1 }], sequencerVoices: [{ steps: [1, 0] }], strudelCode: 'sound("bd")' },
       ], activeTakeId: f.take.id, selection: { start: 10, end: 20 }, selected: { [f.stem.id]: f.take.id }
     };
-    const date = new Date('2026-01-01');
-    await createCommit({ id: 'parent', song_id: f.song.id, user_address: f.evm, message: 'First', timeline_snapshot: snapshot, created_at: date });
-    await createCommit({ id: 'child', song_id: f.song.id, user_address: f.evm, parent_commit_id: 'parent', message: 'Second', timeline_snapshot: snapshot, created_at: date });
-    const draft = await copySong(f.song.id), project = await getFullSongProject(draft.id), history = await listCommitsBySong(draft.id);
+    await commitSnapshot({ id: 'parent', songId: f.song.id, author: f.evm, message: 'First', state: snapshot });
+    await commitSnapshot({ id: 'child', songId: f.song.id, author: f.evm, message: 'Second', state: snapshot });
+    const draft = await copySong(f.song.id), project = await getFullSongProject(draft.id), history = await listSnapshots(draft.id);
     expect(draft).toMatchObject({ family: f.song.id, basis: f.song.id, version: 2, public: false, metadata_cid: null, chain_song_id: null, tx_hash: null, url: f.song.url, licenses: null, license_price: null, stream_price: null, instruments: ['808 Bass', 'Rhodes Piano'] });
-    expect(project.stems).toHaveLength(1); expect(project.takes).toHaveLength(1); expect(history).toHaveLength(2);
-    const lane = project.stems[0], take = project.takes[0], child = history.find(commit => commit.message === 'Second')!, parent = history.find(commit => commit.message === 'First')!;
+    expect(project.stems).toHaveLength(1); expect(project.takes).toHaveLength(1); expect(history).toHaveLength(3);
+    const lane = project.stems[0], take = project.takes[0], child = history.find(snap => snap.message === 'Second')!, parent = history.find(snap => snap.message === 'First')!;
     expect(lane.id).not.toBe(f.stem.id); expect(take.id).not.toBe(f.take.id);
     expect(lane).toMatchObject({ volume: expect.closeTo(.7), pan: expect.closeTo(-.4), is_muted: true, waveform_peaks_url: 'peaks.json' });
     expect(take).toMatchObject({ stem_id: lane.id, provenance: { targetStemId: lane.id, sourceTakeId: take.id } });
-    expect(child.parent_commit_id).toBe(parent.id);
-    expect(child.timeline_snapshot).toEqual({ ...snapshot, songId: draft.id, tracks: [{ ...snapshot.tracks[0], id: lane.id, activeTakeId: take.id }, snapshot.tracks[1]], activeTakeId: take.id, selected: { [lane.id]: take.id } });
+    expect(child.parent_id).toBe(parent.id);
+    expect(child.state).toEqual({ ...snapshot, songId: draft.id, tracks: [{ ...snapshot.tracks[0], id: lane.id, activeTakeId: take.id }, snapshot.tracks[1]], activeTakeId: take.id, selected: { [lane.id]: take.id } });
     expect(await getSongById(f.song.id)).toEqual(original);
     await updateSong(draft.id, { url: 'changed.wav', instruments: ['808 Bass', 'Violin'] });
     expect((await getSongById(draft.id))?.instruments).toEqual(['808 Bass', 'Violin']);
@@ -104,14 +103,16 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
   });
   it('rolls back the song and children when copying history fails', async () => {
     await createSong({ ...f.song, metadata_cid: 'cid', licenses: 0, stream_price: 0.02, license_price: 0 }); await createStem(f.stem); await createTake(f.take);
-    await createCommit({ id: 'parent', song_id: f.song.id, user_address: f.evm, message: 'First', timeline_snapshot: {} });
+    await commitSnapshot({ id: 'parent', songId: f.song.id, author: f.evm, message: 'First', state: {} });
+    const snapshotCountBefore = Number((await postgres.song.query('select count(*)::int as count from snapshots')).rows[0]?.count ?? 0);
     await postgres.song.exec(`CREATE FUNCTION reject_copy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.song_id != 'song-a' THEN RAISE EXCEPTION 'copy failure'; END IF; RETURN NEW; END $$;
-      CREATE TRIGGER reject_copy BEFORE INSERT ON commits FOR EACH ROW EXECUTE FUNCTION reject_copy();`);
+      CREATE TRIGGER reject_copy BEFORE INSERT ON snapshots FOR EACH ROW EXECUTE FUNCTION reject_copy();`);
     try {
       await expect(copySong(f.song.id).catch(error => { throw databaseCause(error); })).rejects.toThrow('copy failure');
       expect(await listSongsByCreator(f.evm)).toHaveLength(1);
-      for (const table of ['stems', 'takes', 'commits']) expect((await postgres.song.query(`select count(*)::int as count from ${table}`)).rows).toEqual([{ count: 1 }]);
-    } finally { await postgres.song.exec('DROP TRIGGER reject_copy ON commits; DROP FUNCTION reject_copy()'); }
+      for (const table of ['stems', 'takes']) expect((await postgres.song.query(`select count(*)::int as count from ${table}`)).rows).toEqual([{ count: 1 }]);
+      expect((await postgres.song.query('select count(*)::int as count from snapshots')).rows).toEqual([{ count: snapshotCountBefore }]);
+    } finally { await postgres.song.exec('DROP TRIGGER reject_copy ON snapshots; DROP FUNCTION reject_copy()'); }
   });
   it('returns all public songs across creators, excludes private songs and honors explicit pages', async () => {
     const records = Array.from({ length: 61 }, (_, i) => ({
@@ -296,9 +297,8 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     await createSong(f.song); await createStem(f.stem);
     await expect(createTake({ ...f.take, editing_start: 20, editing_end: 10 }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });
   });
-  it('database rejects a nonexistent commit parent', async () => {
-    await createSong(f.song);
-    await expect(createCommit({ id: 'commit-a', song_id: f.song.id, user_address: f.evm, parent_commit_id: 'missing', message: 'Fixture', timeline_snapshot: {} }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23503' });
+  it('database rejects a snapshot referencing a nonexistent song', async () => {
+    await expect(commitSnapshot({ id: 'snap-orphan', songId: 'missing-song', author: f.evm, message: 'Fixture', state: {} }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23503' });
   });
   it('database rejects unsupported voice lifecycle status', async () => {
     await expect(createVoice({ id: 'voice-a', name: 'Fixture', creator: f.evm, training_group: 'group-a', status: 'nonexistent' as any }).catch(error => { throw databaseCause(error); })).rejects.toMatchObject({ code: '23514' });

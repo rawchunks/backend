@@ -4,7 +4,8 @@ import { songDb, songSql } from './client.js';
 import { songs, type Song, type NewSong, type Snippet, type SongOrigin, type Modes } from './schema/songs.js';
 import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
-import { commits } from './schema/commits.js';
+import { branches } from './schema/branches.js';
+import { snapshots } from './schema/snapshots.js';
 import { RequestError } from './error.js';
 import { normalizeAddress } from './address.js';
 import { getWalletPair, resolveIdentityAddresses } from './users.js';
@@ -413,12 +414,13 @@ export async function copySong(id: string): Promise<Song> {
   const family = song.family ?? song.id;
   const next = `sng-${randomUUID()}`;
   const mapping: Record<string, string> = { [id]: next };
-  const [lanes, versions, history] = await Promise.all([
+  const [lanes, versions, songBranches, history] = await Promise.all([
     songDb.select().from(stems).where(eq(stems.song_id, id)),
     songDb.select().from(takes).where(eq(takes.song_id, id)),
-    songDb.select().from(commits).where(eq(commits.song_id, id)).orderBy(desc(commits.created_at)),
+    songDb.select().from(branches).where(eq(branches.song_id, id)),
+    songDb.select().from(snapshots).where(eq(snapshots.song_id, id)).orderBy(desc(snapshots.created_at)),
   ]);
-  for (const row of [...lanes, ...versions, ...history]) mapping[row.id] = randomUUID();
+  for (const row of [...lanes, ...versions, ...songBranches, ...history]) mapping[row.id] = randomUUID();
   const draft = sql`select id from songs where basis = ${id} and metadata_cid is null order by version desc limit 1`;
   const destination = sql`coalesce((${draft}), ${next})`;
   const inserted = sql`exists (select 1 from songs where id = ${next})`;
@@ -457,10 +459,17 @@ export async function copySong(id: string): Promise<Song> {
     where ${inserted}
   `));
   if (history.length) statements.push(songDb.execute(sql`
-    insert into commits (id, song_id, user_address, parent_commit_id, message, timeline_snapshot, created_at)
-    select copied.id, ${next}, copied.user_address, copied.parent_commit_id, copied.message, copied.timeline_snapshot, copied.created_at
-    from (values ${sql.join(history.map((commit) => sql`(${mapping[commit.id]}::text, ${commit.user_address}::text, ${commit.parent_commit_id ? mapping[commit.parent_commit_id] : null}::text, ${commit.message}::text, ${JSON.stringify(remapIds(commit.timeline_snapshot, mapping))}::jsonb, ${commit.created_at.toISOString()}::timestamptz)`), sql`, `)})
-      as copied(id, user_address, parent_commit_id, message, timeline_snapshot, created_at)
+    insert into snapshots (id, song_id, branch_id, parent_id, merge_parent_id, author, provenance, message, merkle_root, loro_frontier, loro_snapshot_b64, state, created_at)
+    select copied.id, ${next}, copied.branch_id, copied.parent_id, copied.merge_parent_id, copied.author, copied.provenance, copied.message, copied.merkle_root, copied.loro_frontier, copied.loro_snapshot_b64, copied.state, copied.created_at
+    from (values ${sql.join(history.map((snap) => sql`(${mapping[snap.id]}::text, ${snap.branch_id ? (mapping[snap.branch_id] ?? null) : null}::text, ${snap.parent_id ? (mapping[snap.parent_id] ?? null) : null}::text, ${snap.merge_parent_id ? (mapping[snap.merge_parent_id] ?? null) : null}::text, ${snap.author}::text, ${snap.provenance}::text, ${snap.message}::text, ${snap.merkle_root}::text, ${JSON.stringify(snap.loro_frontier ?? [])}::jsonb, ${snap.loro_snapshot_b64 ?? null}::text, ${JSON.stringify(remapIds(snap.state, mapping))}::jsonb, ${snap.created_at.toISOString()}::timestamptz)`), sql`, `)})
+      as copied(id, branch_id, parent_id, merge_parent_id, author, provenance, message, merkle_root, loro_frontier, loro_snapshot_b64, state, created_at)
+    where ${inserted}
+  `));
+  if (songBranches.length) statements.push(songDb.execute(sql`
+    insert into branches (id, song_id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by, created_at, updated_at)
+    select copied.id, ${next}, copied.name, copied.head_snapshot_id, copied.base_snapshot_id, copied.is_default, copied.is_active, copied.is_preview, copied.created_by, copied.created_at, copied.updated_at
+    from (values ${sql.join(songBranches.map((br) => sql`(${mapping[br.id]}::text, ${br.name}::text, ${br.head_snapshot_id ? (mapping[br.head_snapshot_id] ?? null) : null}::text, ${br.base_snapshot_id ? (mapping[br.base_snapshot_id] ?? null) : null}::text, ${br.is_default}::boolean, ${br.is_active}::boolean, ${br.is_preview}::boolean, ${br.created_by}::text, ${br.created_at.toISOString()}::timestamptz, ${br.updated_at.toISOString()}::timestamptz)`), sql`, `)})
+      as copied(id, name, head_snapshot_id, base_snapshot_id, is_default, is_active, is_preview, created_by, created_at, updated_at)
     where ${inserted}
   `));
   statements.push(songDb.select().from(songs).where(sql`${songs.id} = ${destination}`));
@@ -927,7 +936,7 @@ export async function deleteSong(id: string, licensees?: string[]): Promise<bool
         `lyrics:editor:${id}`,
         `stems:song:${id}`,
         `takes:song:${id}`,
-        `commits:song:${id}`,
+        `dag:snapshots:${id}:all`,
         `dag:branches:${id}`,
         ...peakPublicCacheKeys([existing?.url, existing?.snippet?.url]),
       ),

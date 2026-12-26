@@ -70,7 +70,7 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
 
     const stems = await songSql`SELECT * FROM stems WHERE song_id = ${STARTER_SONG_ID} ORDER BY created_at ASC`;
     const takes = await songSql`SELECT * FROM takes WHERE song_id = ${STARTER_SONG_ID} ORDER BY created_at ASC`;
-    const commits = await songSql`SELECT * FROM commits WHERE song_id = ${STARTER_SONG_ID} ORDER BY created_at ASC`;
+    const latestSnapshots = await songSql`SELECT state FROM snapshots WHERE song_id = ${STARTER_SONG_ID} ORDER BY created_at DESC LIMIT 1`;
 
     const idMap: Record<string, string> = {
       [STARTER_SONG_ID]: newSongId,
@@ -80,16 +80,13 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
 
     const stemRows = Array.isArray(stems) ? stems : [];
     const takeRows = Array.isArray(takes) ? takes : [];
-    const commitRows = Array.isArray(commits) ? commits : [];
+    const templateSnapshot = Array.isArray(latestSnapshots) ? latestSnapshots[0] : null;
 
     for (const stem of stemRows) {
       idMap[String(stem.id)] = `stm-${stem.name ?? 'master'}-${randomUUID()}`;
     }
     for (const take of takeRows) {
       idMap[String(take.id)] = `take-${randomUUID()}`;
-    }
-    for (const commit of commitRows) {
-      idMap[String(commit.id)] = `cmt-${randomUUID()}`;
     }
 
     for (const stem of stemRows) {
@@ -142,28 +139,11 @@ export async function seedStarterSongForNewUser(rawAddress: string): Promise<voi
     }
 
     let latestMappedSnapshot: Record<string, unknown> | null = null;
-    for (const commit of commitRows) {
-      const newCommitId = idMap[String(commit.id)];
-      const mappedParentCommitId = commit.parent_commit_id
-        ? (idMap[String(commit.parent_commit_id)] ?? null)
-        : null;
-      const mappedObj = remapIds(commit.timeline_snapshot ?? {}, idMap);
+    if (templateSnapshot?.state && typeof templateSnapshot.state === 'object' && !Array.isArray(templateSnapshot.state)) {
+      const mappedObj = remapIds(templateSnapshot.state, idMap);
       if (mappedObj && typeof mappedObj === 'object' && !Array.isArray(mappedObj)) {
         latestMappedSnapshot = mappedObj as Record<string, unknown>;
       }
-      const mappedSnapshot = JSON.stringify(mappedObj);
-      await songSql`
-        INSERT INTO commits (
-          id, song_id, user_address, parent_commit_id, message, timeline_snapshot
-        ) VALUES (
-          ${newCommitId},
-          ${newSongId},
-          ${normalized},
-          ${mappedParentCommitId},
-          ${commit.message ?? 'Initial playground state'},
-          ${mappedSnapshot}::jsonb
-        )
-      `;
     }
 
     // Best-effort DAG bootstrap: seed initial main branch, root snapshot, and lanes if DAG tables exist.

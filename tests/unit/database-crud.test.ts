@@ -11,8 +11,7 @@ import { listAllSongs } from '../../databases/market.js';
 import { createVoice, getVoiceById, listVoicesByCreator, updateVoice } from '../../databases/voices.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, deleteTake, listTakesBySong, listTakesByStem } from '../../databases/takes.js';
-import { createCommit, listCommitsBySong } from '../../databases/commits.js';
-import { songs, voices, stems, takes, commits } from '../../databases/schema/index.js';
+import { songs, voices, stems, takes } from '../../databases/schema/index.js';
 
 const evm = `0x${'AB'.repeat(20)}`;
 const svm = 'So11111111111111111111111111111111111111112';
@@ -21,9 +20,8 @@ const song = { id: 'song-1', title: 'Fixture', creator: evm.toLowerCase(), url: 
 const stem = { id: 'stem-1', song_id: song.id, name: 'vocals', url: song.url, volume: 1, pan: 0, is_muted: false, is_solo: false, created_at: date };
 const take = { id: 'take-1', song_id: song.id, stem_id: stem.id, take_number: 1, model: 'fixture-model', task: 'edit', url: song.url, is_active: false, seed: '123', created_at: date };
 const voice = { id: 'voice-1', name: 'Fixture', creator: evm.toLowerCase(), url: null, sample_url: song.url, status: 'ready', created_at: date };
-const commit = { id: 'commit-1', song_id: song.id, user_address: evm, message: 'Fixture', timeline_snapshot: { tracks: [stem] }, created_at: date };
 function result(table: any, record: Record<string, unknown>) {
-  return { rows: [Object.keys(getTableColumns(table)).map((key) => key === 'tags' || key === 'instruments' || key === 'timeline_snapshot' ? JSON.stringify(record[key] ?? null) : record[key] instanceof Date ? (record[key] as Date).toISOString() : record[key] ?? null)] };
+  return { rows: [Object.keys(getTableColumns(table)).map((key) => key === 'tags' || key === 'instruments' ? JSON.stringify(record[key] ?? null) : record[key] instanceof Date ? (record[key] as Date).toISOString() : record[key] ?? null)] };
 }
 const query = (index = 0) => mocks.driver.mock.calls[index][0] as string;
 const params = (index = 0) => mocks.driver.mock.calls[index][1] as unknown[];
@@ -36,7 +34,7 @@ beforeEach(() => {
 describe('real Drizzle inserts and row decoding with a stubbed Neon HTTP transport', () => {
   it.each([
     ['songs', songs, createSong, song], ['voices', voices, createVoice, voice],
-    ['stems', stems, createStem, stem], ['takes', takes, createTake, take], ['commits', commits, createCommit, commit],
+    ['stems', stems, createStem, stem], ['takes', takes, createTake, take],
   ])('creates %s, binds all user values and decodes timestamp columns', async (tableName, table, create, fixture) => {
     mocks.driver.mockResolvedValueOnce(result(table, fixture));
     const created = await (create as any)(fixture);
@@ -51,10 +49,6 @@ describe('real Drizzle inserts and row decoding with a stubbed Neon HTTP transpo
   it('decodes song JSON tags', async () => {
     mocks.driver.mockResolvedValueOnce(result(songs, song));
     expect((await createSong(song as any)).tags).toEqual(['fixture']);
-  });
-  it('decodes commit JSON snapshots', async () => {
-    mocks.driver.mockResolvedValueOnce(result(commits, commit));
-    expect((await createCommit(commit as any)).timeline_snapshot).toEqual(JSON.parse(JSON.stringify(commit.timeline_snapshot)));
   });
   it('decodes take bigint seed in the schema number mode', async () => {
     mocks.driver.mockResolvedValueOnce(result(takes, take));
@@ -72,9 +66,9 @@ describe('real Drizzle inserts and row decoding with a stubbed Neon HTTP transpo
     expect(query()).toMatch(/on conflict \("id"\) do update set "url" = \$\d+, "is_active" = \$\d+/);
     expect(query().split('do update set')[1].split(' where')[0]).not.toContain('"song_id"');
   });
-  it.each([createSong, createVoice, createStem, createTake, createCommit])('propagates insert transport failures for %s', async (create) => {
+  it.each([createSong, createVoice, createStem, createTake])('propagates insert transport failures for %s', async (create) => {
     mocks.driver.mockRejectedValueOnce(new Error('fixture driver failure'));
-    await expect((create as any)({ ...song, ...stem, ...take, ...voice, ...commit }).catch(error => { throw databaseCause(error); })).rejects.toThrow('fixture driver failure');
+    await expect((create as any)({ ...song, ...stem, ...take, ...voice }).catch(error => { throw databaseCause(error); })).rejects.toThrow('fixture driver failure');
   });
 });
 
@@ -160,12 +154,11 @@ describe('song and voice read/filter/update behavior', () => {
   });
 });
 
-describe('stem, take and commit query semantics', () => {
-  it.each([[listStemsBySong, 'stems'], [listTakesBySong, 'takes'], [listCommitsBySong, 'commits']])('scopes %s to the song ID', async (list, tableName) => {
+describe('stem and take query semantics', () => {
+  it.each([[listStemsBySong, 'stems'], [listTakesBySong, 'takes']])('scopes %s to the song ID', async (list, tableName) => {
     await list(song.id);
     expect(query()).toContain(`"${tableName}"."song_id" = $1`);
     expect(params()).toEqual([song.id]);
-    if (tableName === 'commits') expect(query()).toContain('"created_at" desc');
   });
   it('scopes take listing to both song and stem', async () => {
     await listTakesByStem(song.id, stem.id);
