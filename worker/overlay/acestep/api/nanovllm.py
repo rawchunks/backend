@@ -19,7 +19,7 @@ FP8_E4M3_MAX = 448.0
 DEFAULT_KV_CACHE_DTYPE = "bf16"
 DEFAULT_KV_MEMORY_UTILIZATION = 0.50
 DEFAULT_CONTINUOUS_BATCH_MAX_SEQS = 32
-FAST_NUCLEUS_TOP_K = 256
+FAST_NUCLEUS_TOP_K = 2048
 _SUPPORTED_ATTENTION_BACKENDS = ("flash_attn_2", "sdpa")
 _FORBIDDEN_ATTENTION_BACKENDS = ("cutile", "cu_tile", "triton_cutile")
 
@@ -524,7 +524,7 @@ def fast_nucleus_sample(
     top_ps: Optional[torch.Tensor] = None,
     max_k: int = FAST_NUCLEUS_TOP_K,
 ) -> torch.Tensor:
-    """GPU-resident top-k/top-p nucleus sampling with exact full-vocab Z and zero CPU .item() sync stalls."""
+    """GPU-resident exact top-k/top-p nucleus sampling with fast top-k probe and full-vocab fallback."""
     logits_f = logits.float()
     if temperatures is not None:
         t = temperatures.to(device=logits_f.device, dtype=logits_f.dtype).clamp_min(1e-6)
@@ -537,6 +537,18 @@ def fast_nucleus_sample(
         probs = torch.softmax(logits_f, dim=-1)
         return probs.div_(torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)).argmax(dim=-1)
 
+    tk_tensor: Optional[torch.Tensor] = None
+    if top_ks is not None:
+        tk_tensor = top_ks.to(device=logits_f.device, dtype=torch.long)
+        if tk_tensor.ndim == 1:
+            tk_tensor = tk_tensor.unsqueeze(-1)
+
+    tp_tensor: Optional[torch.Tensor] = None
+    if top_ps is not None:
+        tp_tensor = top_ps.to(device=logits_f.device, dtype=logits_f.dtype)
+        if tp_tensor.ndim == 1:
+            tp_tensor = tp_tensor.unsqueeze(-1)
+
     k = min(vocab, max(1, int(max_k)))
     top_vals, top_idx = torch.topk(logits_f, k=k, dim=-1, largest=True, sorted=True)
     log_z = torch.logsumexp(logits_f, dim=-1, keepdim=True)
@@ -546,22 +558,30 @@ def fast_nucleus_sample(
         torch.zeros_like(top_vals),
     )
 
+    if tp_tensor is not None and k < vocab:
+        # Never truncate nucleus mass on flat-entropy steps where top-k hasn't reached top_p.
+        needs_wider = (tp_tensor < 1.0) & (top_probs.sum(dim=-1, keepdim=True) < tp_tensor)
+        if tk_tensor is not None:
+            needs_wider = needs_wider & ((tk_tensor <= 0) | (tk_tensor > k))
+        if bool(needs_wider.any()):
+            k = vocab
+            top_vals, top_idx = torch.sort(logits_f, dim=-1, descending=True)
+            top_probs = torch.where(
+                torch.isfinite(top_vals),
+                torch.exp(top_vals - log_z),
+                torch.zeros_like(top_vals),
+            )
+
     ranks = torch.arange(k, device=logits_f.device, dtype=torch.long).unsqueeze(0)
     keep = torch.ones_like(top_probs, dtype=torch.bool)
 
-    if top_ks is not None:
-        tk = top_ks.to(device=logits_f.device, dtype=torch.long)
-        if tk.ndim == 1:
-            tk = tk.unsqueeze(-1)
-        tk_eff = torch.where(tk > 0, tk, torch.full_like(tk, k))
+    if tk_tensor is not None:
+        tk_eff = torch.where(tk_tensor > 0, tk_tensor, torch.full_like(tk_tensor, k))
         keep = keep & (ranks < tk_eff)
 
-    if top_ps is not None:
-        tp = top_ps.to(device=logits_f.device, dtype=logits_f.dtype)
-        if tp.ndim == 1:
-            tp = tp.unsqueeze(-1)
+    if tp_tensor is not None:
         cum_before = torch.cumsum(top_probs, dim=-1) - top_probs
-        keep = keep & ((tp >= 1.0) | (cum_before < tp))
+        keep = keep & ((tp_tensor >= 1.0) | (cum_before < tp_tensor))
 
     keep[:, 0] = True
     masked_probs = torch.where(keep, top_probs, torch.zeros_like(top_probs))

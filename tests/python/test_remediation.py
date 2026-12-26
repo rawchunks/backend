@@ -2230,10 +2230,10 @@ def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_ove
     assert "timeout=0.25" not in gpu_src
     assert "timeout=0.05" in gpu_src
 
-    # 3. fast_nucleus_sample enforces top_k and top_p cleanly without .item() sync stalls
-    assert nv_mod.FAST_NUCLEUS_TOP_K == 256
+    # 3. fast_nucleus_sample enforces top_k and exact full-vocab top_p fallback cleanly
+    assert nv_mod.FAST_NUCLEUS_TOP_K == 2048
     torch.manual_seed(7)
-    vocab = 2048
+    vocab = 4096
     logits = torch.full((4, vocab), -20.0, dtype=torch.float32)
     # Place 95% probability mass on token 10, 4% on token 20, 1% on token 30
     logits[:, 10] = 5.0
@@ -2248,6 +2248,22 @@ def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_ove
     assert picked.shape == (4,)
     assert int(picked[3].item()) == 10  # top_k=1 strictly selects argmax
     assert all(int(x) in (10, 20) for x in picked.tolist())
+
+    # 3b. Flat-entropy distribution wider than max_k must widen to full vocab instead of truncating top_p
+    flat_logits = torch.zeros((1, 1024), dtype=torch.float32)
+    torch.manual_seed(42)
+    samples = [
+        int(
+            nv_mod.fast_nucleus_sample(
+                flat_logits,
+                temperatures=torch.ones(1),
+                top_ps=torch.tensor([0.95]),
+                max_k=32,
+            )[0].item()
+        )
+        for _ in range(32)
+    ]
+    assert any(tok >= 32 for tok in samples), "top_p must not truncate to max_k on flat distributions"
 
     # 5. inference.py propagates explicit vocal_language into user_metadata for Phase 2 <think>
     inf_src = (OVERLAY_DIR / "acestep" / "inference.py").read_text(encoding="utf-8")
