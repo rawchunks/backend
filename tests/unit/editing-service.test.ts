@@ -2,24 +2,31 @@ import { broker, contexts, resetContexts, generationContext, editContext } from 
 vi.mock('../../broker/valkey.js', () => broker);
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodePcm } from '../../editing/codec.js';
-const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), separate: vi.fn(), voiceSwap: vi.fn(), getSongById: vi.fn(), createTake: vi.fn(), activateTake: vi.fn(), listTakesBySong: vi.fn(), listTakesForDispatch: vi.fn(), getTakeById: vi.fn(), deleteTake: vi.fn(), createStem: vi.fn(), updateStemMixer: vi.fn(), listStemsBySong: vi.fn(), createCommit: vi.fn(), listCommitsBySong: vi.fn(), persistAudioToR2: vi.fn(), waitForInFlightAudio: vi.fn(), peekWorkerLocalPath: vi.fn(), resolveVoice: vi.fn(), ensureCleanInstantSample: vi.fn(), peekCachedRhythm: vi.fn(), readStoredAlignment: vi.fn(), readAudio: vi.fn() }));
+const m = vi.hoisted(() => ({ releaseTask: vi.fn(), queryResult: vi.fn(), separate: vi.fn(), voiceSwap: vi.fn(), getSongById: vi.fn(), createTake: vi.fn(), activateTake: vi.fn(), listTakesBySong: vi.fn(), listTakesForDispatch: vi.fn(), getTakeById: vi.fn(), deleteTake: vi.fn(), createStem: vi.fn(), updateStemMixer: vi.fn(), listStemsBySong: vi.fn(), commitSnapshot: vi.fn(), listSnapshots: vi.fn(), getActiveBranch: vi.fn(), getLatestSnapshotId: vi.fn(), getSnapshotById: vi.fn(), persistAudioToR2: vi.fn(), waitForInFlightAudio: vi.fn(), peekWorkerLocalPath: vi.fn(), resolveVoice: vi.fn(), ensureCleanInstantSample: vi.fn(), peekCachedRhythm: vi.fn(), readStoredAlignment: vi.fn(), readAudio: vi.fn() }));
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: { releaseTask: m.releaseTask, queryResult: m.queryResult, separate: m.separate, voiceSwap: m.voiceSwap } }));
 vi.mock('../../databases/songs.js', () => ({ getSongById: m.getSongById }));
 vi.mock('../../databases/takes.js', () => ({ createTake: m.createTake, activateTake: m.activateTake, listTakesBySong: m.listTakesBySong, listTakesForDispatch: m.listTakesForDispatch, getTakeById: m.getTakeById, deleteTake: m.deleteTake }));
 vi.mock('../../databases/stems.js', () => ({
   createStem: m.createStem,
-  createStemsBatch: async (_songId: string, stems: any[], takes: any[], commit?: any) => {
+  createStemsBatch: async (_songId: string, stems: any[], takes: any[], snapshot?: any) => {
     const savedStems = [];
     for (const stem of stems) savedStems.push(await m.createStem(stem));
     const savedTakes = [];
     for (const take of takes) savedTakes.push(await m.createTake(take));
-    const savedCommit = commit ? await m.createCommit(commit) : undefined;
-    return { stems: savedStems, takes: savedTakes, commit: savedCommit };
+    const savedSnapshot = snapshot ? ((await m.commitSnapshot(snapshot))?.snapshot ?? snapshot) : undefined;
+    return { stems: savedStems, takes: savedTakes, snapshot: savedSnapshot };
   },
   updateStemMixer: m.updateStemMixer,
   listStemsBySong: m.listStemsBySong,
 }));
-vi.mock('../../databases/commits.js', () => ({ createCommit: m.createCommit, listCommitsBySong: m.listCommitsBySong }));
+vi.mock('../../databases/dag.js', () => ({
+  commitSnapshot: m.commitSnapshot,
+  listSnapshots: m.listSnapshots,
+  getActiveBranch: m.getActiveBranch,
+  getLatestSnapshotId: m.getLatestSnapshotId,
+  getSnapshotById: m.getSnapshotById,
+  computeSnapshotHash: (input: unknown) => `hash-${JSON.stringify(input).length}`,
+}));
 vi.mock('../../storage/bucket.js', () => ({
   getR2Url: (bucket: string, key: string) => `https://r2.test/${bucket}/${key}`,
 }));
@@ -56,6 +63,8 @@ vi.mock('../../voice/service.js', async () => {
     ensureCleanInstantSample: m.ensureCleanInstantSample,
   };
 });
+import { runtime } from '../../config.js';
+import { configureProvenance, generateSelfSignedChain, readProvenance } from '../../generation/provenance.js';
 import { Service, service } from '../../editing/service.js';
 
 const base = { songId: 'song-1', userAddress: '0xABCDEF0123', task: 'remix' as const, prompt: 'new style', remixStrength: 0.6 };
@@ -66,9 +75,9 @@ beforeEach(() => {
   vi.resetAllMocks(); resetContexts(); editContext(); api = new Service(); vi.spyOn(Date, 'now').mockReturnValue(1728000000000);
   m.getSongById.mockResolvedValue(parent); m.releaseTask.mockResolvedValue({ task_id: 'task-1', status: 'pending' });
   m.queryResult.mockResolvedValue({ results: {} }); m.separate.mockResolvedValue({ task_id: 'sep-1', status: 'ready', stems: { vocals: 'v.wav' } });
-  m.getTakeById.mockResolvedValue(null); m.listStemsBySong.mockResolvedValue([]); m.deleteTake.mockResolvedValue(true); m.listTakesBySong.mockResolvedValue([]); m.listTakesForDispatch.mockImplementation((songId: string) => m.listTakesBySong(songId)); m.listCommitsBySong.mockResolvedValue([]);
+  m.getTakeById.mockResolvedValue(null); m.listStemsBySong.mockResolvedValue([]); m.deleteTake.mockResolvedValue(true); m.listTakesBySong.mockResolvedValue([]); m.listTakesForDispatch.mockImplementation((songId: string) => m.listTakesBySong(songId)); m.listSnapshots.mockResolvedValue([]); m.getActiveBranch.mockResolvedValue(null); m.getLatestSnapshotId.mockResolvedValue(null); m.getSnapshotById.mockResolvedValue(null);
   m.peekWorkerLocalPath.mockResolvedValue(null);
-  m.createStem.mockImplementation(async input => input); m.createTake.mockImplementation(async input => { m.getTakeById.mockResolvedValue(input); return input; }); m.createCommit.mockImplementation(async input => input);
+  m.createStem.mockImplementation(async input => input); m.createTake.mockImplementation(async input => { m.getTakeById.mockResolvedValue(input); return input; }); m.commitSnapshot.mockImplementation(async input => ({ snapshot: input, branch: null }));
   m.persistAudioToR2.mockImplementation(async (bucket, key) => `https://r2.test/${bucket}/${key}`);
   m.peekCachedRhythm.mockResolvedValue(null);
   m.readStoredAlignment.mockReturnValue(null);
@@ -194,7 +203,7 @@ describe('editing Service: dispatch and model routing', () => {
   it('inherits source metadata through a consumed source snapshot and removes silent-tail reinjection', async () => {
     contexts.delete('task-1');
     m.listTakesBySong.mockResolvedValue([{ id: 'merged', url: parent.url, stem_id: null, is_active: true, provenance: { sourceTakeId: 'original', parameters: {} } }]);
-    m.listCommitsBySong.mockResolvedValue([{ timeline_snapshot: { takes: [{ id: 'original', lyrics: '[Verse]\n[whispered]\nHello', provenance: { parameters: { submitted: { bpm: 100, keyScale: 'C major', vocalLanguage: 'en' } } } }] } }]);
+    m.listSnapshots.mockResolvedValue([{ state: { takes: [{ id: 'original', lyrics: '[Verse]\n[whispered]\nHello', provenance: { parameters: { submitted: { bpm: 100, keyScale: 'C major', vocalLanguage: 'en' } } } }] } }]);
     await api.dispatchEditTask({ ...base, task: 'extend', audioDuration: 75, seed: 7301 });
     expect(m.releaseTask.mock.calls[0][0]).toMatchObject({ lyrics: '[Verse]\n[whispered]\nHello', bpm: 100, key_scale: 'C major', vocal_language: 'en', seed: 7301, use_random_seed: false, use_format: false, repaint_mode: 'balanced', repaint_strength: 0.5, shift: 3 });
     expect(contexts.get('task-1').provenance.parameters).toMatchObject({ submitted: { seed: 7301 }, resolved: { bpm: 100 } });
@@ -239,18 +248,19 @@ describe('editing Service: dispatch and model routing', () => {
       repainting_end: 15,
     }), expect.anything());
   });
-  it('routes extract with an ACE-Step instrument (e.g. guitar) to acestep-v15-xl-base with empty prompt/lyrics', async () => {
+  it('routes extract with a non-6-stem ACE-Step instrument (e.g. strings) to acestep-v15-xl-base with empty prompt/lyrics and skip_watermark=true', async () => {
     contexts.delete('task-1');
-    const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'guitar', modelQuality: 'base' });
+    const result = await api.dispatchEditTask({ ...base, task: 'extract', trackName: 'strings', modelQuality: 'base' });
     expect(result).toMatchObject({ task: 'extract', taskId: 'task-1', status: 'pending' });
     expect(m.separate).not.toHaveBeenCalled();
     expect(m.releaseTask).toHaveBeenCalledWith(expect.objectContaining({
       task: 'extract',
       task_type: 'extract',
-      track_name: 'guitar',
+      track_name: 'strings',
       model: 'acestep-v15-xl-base',
       prompt: '',
       lyrics: '',
+      skip_watermark: true,
     }), expect.anything());
     expect(m.releaseTask.mock.calls[0][0].reference_audio_path).toBeUndefined();
   });
@@ -281,7 +291,7 @@ describe('editing Service: real separation and snapshots', () => {
     expect((m.persistAudioToR2.mock.calls[1][2] as Buffer).toString('ascii', 0, 4)).toBe('fLaC');
     expect(m.createStem.mock.calls.map(([stem]) => stem.name)).toEqual(['vocals', 'drums']);
     expect(m.createTake.mock.calls.map(([take]) => [take.model, take.task, take.is_active])).toEqual([['msst-mimo-6stem', 'extract', true], ['msst-mimo-6stem', 'extract', true]]);
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ user_address: '0xabc', timeline_snapshot: expect.objectContaining({ stemsCount: 2 }) }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ author: '0xabc', state: expect.objectContaining({ stemsCount: 2 }) }));
     expect(result).toMatchObject({ taskId: 'sep-1', task: 'extract', status: 'ready', stems: expect.any(Array) });
     expect(result.stems[0].peaks?.mins?.length).toBe(512);
     expect(result.stems[0].peaks?.maxs?.length).toBe(512);
@@ -347,7 +357,7 @@ describe('editing Service: real separation and snapshots', () => {
   });
   it('uses the song creator when an explicit separation address is omitted', async () => {
     await api.separateStems({ songId: 'song-1' });
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ user_address: '0xcreator' }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ author: '0xcreator' }));
   });
   it('reuses existing separated stems at 0 CR when !refresh, bypasses cache on refresh, and preserves worker cached flag', async () => {
     m.listStemsBySong.mockResolvedValueOnce([
@@ -371,9 +381,9 @@ describe('editing Service: real separation and snapshots', () => {
   it('propagates separation worker failures before DB writes', async () => {
     m.separate.mockRejectedValue(new Error('demucs failed'));
     await expect(api.separateStems({ songId: 'song-1' })).rejects.toThrow('demucs failed');
-    expect(m.createStem).not.toHaveBeenCalled(); expect(m.createCommit).not.toHaveBeenCalled();
+    expect(m.createStem).not.toHaveBeenCalled(); expect(m.commitSnapshot).not.toHaveBeenCalled();
   });
-  it.each(['persistAudioToR2', 'createStem', 'createTake', 'createCommit'])('propagates separation %s failure rather than returning ready', async method => {
+  it.each(['persistAudioToR2', 'createStem', 'createTake', 'commitSnapshot'])('propagates separation %s failure rather than returning ready', async method => {
     m.separate.mockResolvedValue({ task_id: 'sep-1', status: 'ready', stems: { vocals: 'v.wav' } });
     m[method as 'createStem'].mockRejectedValue(new Error(`${method} failed`));
     await expect(api.separateStems({ songId: 'song-1' })).rejects.toThrow(`${method} failed`);
@@ -382,17 +392,17 @@ describe('editing Service: real separation and snapshots', () => {
     m.listStemsBySong.mockResolvedValue([{ id: 'stem-1', name: 'vocals' }]);
     m.listTakesBySong.mockResolvedValue([{ id: 'inactive', is_active: false }, { id: 'active', is_active: true }]);
     const result = await api.createCommitSnapshot({ songId: 'song-1', message: 'checkpoint', userAddress: '0xABCDEF' });
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ message: 'checkpoint', user_address: '0xabcdef', timeline_snapshot: expect.objectContaining({ stems: [{ id: 'stem-1', name: 'vocals' }], activeTakeId: 'active', takesCount: 2 }) }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ message: 'checkpoint', author: '0xabcdef', state: expect.objectContaining({ stems: [{ id: 'stem-1', name: 'vocals' }], activeTakeId: 'active', takesCount: 2 }) }));
     expect(result.success).toBe(true);
   });
   it('preserves a caller-provided timeline snapshot', async () => {
     const timelineSnapshot = { tracks: [], layout: 'custom' };
     await api.createCommitSnapshot({ songId: 'song-1', message: 'checkpoint', userAddress: '0xABCDEF', timelineSnapshot });
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ timeline_snapshot: timelineSnapshot }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ state: timelineSnapshot }));
   });
   it('sets null activeTakeId for an empty project', async () => {
     await api.createCommitSnapshot({ songId: 'song-1', message: 'checkpoint', userAddress: '0xABCDEF' });
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ timeline_snapshot: expect.objectContaining({ activeTakeId: null, takesCount: 0 }) }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ state: expect.objectContaining({ activeTakeId: null, takesCount: 0 }) }));
   });
 });
 
@@ -414,7 +424,7 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     expect(m.persistAudioToR2).toHaveBeenCalledWith('versions', expect.stringMatching(/^edits\/[a-f0-9]+\.wav$/), 'generated.wav');
     expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ song_id: 'song-1', stem_id: 'stem-1', take_number: 2, editing_start: 3, editing_end: 6, is_active: false }));
     expect(m.activateTake).not.toHaveBeenCalled();
-    expect(m.createCommit).not.toHaveBeenCalled();
+    expect(m.commitSnapshot).not.toHaveBeenCalled();
     expect(result).toMatchObject({ status: 'ready', progress: 100, audioUrl: expect.stringMatching(/^https:\/\/r2\.test\/versions\/edits\/[a-f0-9]+\.wav$/) });
   });
   it('keeps a LEGO take pending without creating an audible lane', async () => {
@@ -428,13 +438,13 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.queryResult.mockResolvedValue({ results: { 'task-1': { status: 'ready', audio_urls: ['generated.wav'] } } });
     m.persistAudioToR2.mockRejectedValue(new Error('R2 failed'));
     await expect(api.finalizeEditResult({ ...base, taskId: 'task-1' })).rejects.toThrow('R2 failed');
-    expect(m.createTake).not.toHaveBeenCalled(); expect(m.activateTake).not.toHaveBeenCalled(); expect(m.createCommit).not.toHaveBeenCalled();
+    expect(m.createTake).not.toHaveBeenCalled(); expect(m.activateTake).not.toHaveBeenCalled(); expect(m.commitSnapshot).not.toHaveBeenCalled();
   });
   it('stops before committing if active take insertion fails', async () => {
     m.queryResult.mockResolvedValue({ results: { 'task-1': { status: 'ready', audio_urls: ['generated.wav'] } } });
     m.createTake.mockRejectedValue(new Error('activation failed'));
     await expect(api.finalizeEditResult({ ...base, taskId: 'task-1' })).rejects.toThrow('activation failed');
-    expect(m.createCommit).not.toHaveBeenCalled();
+    expect(m.commitSnapshot).not.toHaveBeenCalled();
   });
   it.each(['createTake', 'listTakesBySong'])('propagates ready finalization %s failure', async method => {
     m.queryResult.mockResolvedValue({ results: { 'task-1': { status: 'ready', audio_urls: ['generated.wav'] } } });
@@ -462,9 +472,9 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'edit-1', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'edit', model: 'acestep-v15-xl-sft', is_active: false, url: 'edit.wav', provenance: { target: 'master', region: { start, end }, audioOffset: start, outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-sep-1', timeline_snapshot: { stemsCount: 4 } },
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-sep-1', state: { stemsCount: 4 } },
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     const res = await api.switchActiveTake('song-1', null, 'edit-1', '0xABCDEF0123', 'merge', {
       takeIds: ['edit-1'],
@@ -491,8 +501,8 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'take-1', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'text2music', model: 'acestep-v15-xl-base', is_active: true, url: 'original.wav', provenance: { target: 'master', outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     const res = await api.switchActiveTake('song-1', null, 'synth-strudel', '0xABCDEF0123', 'merge', {
       takeIds: [],
@@ -529,8 +539,8 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'edit-mid', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'edit', model: 'acestep-v15-xl-sft', is_active: false, url: 'edit-mid.wav', provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     const trimmedSliceUrl = 'https://r2.test/versions/sources/song-1/trimmed-slice.wav';
     m.readAudio.mockImplementation(async (url: string) => ({
@@ -555,8 +565,8 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'ext-1', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'extend', model: 'acestep-v15-xl-base', is_active: false, url: 'ext.wav', provenance: { target: 'master', region: { start: 25, end: 30 }, outputDuration: 35 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     // 10s trimmed slice covering [25..35] from a 30s original extended by 5s (10 <= 30, so only duration - offset > end - start detects the tail)
     const trimmedExtendUrl = 'https://r2.test/versions/sources/song-1/trimmed-extend.wav';
@@ -585,8 +595,8 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'edit-1', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'edit', model: 'acestep-v15-xl-sft', is_active: false, url: 'edit.wav', provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     const trimmedSliceUrl = 'https://r2.test/versions/sources/song-1/trimmed-slice.wav';
     m.readAudio.mockImplementation(async (url: string) => ({
@@ -631,7 +641,7 @@ describe('editing Service: finalize, activation, mixer and history', () => {
         },
       },
     });
-    m.createCommit.mockClear();
+    m.commitSnapshot.mockClear();
     m.createStem.mockClear();
     const finalized = await api.finalizeEditResult({
       taskId: 'sep-refresh-1',
@@ -640,7 +650,7 @@ describe('editing Service: finalize, activation, mixer and history', () => {
       task: 'extract',
     });
     expect(finalized.status).toBe('ready');
-    expect(m.createCommit).not.toHaveBeenCalled();
+    expect(m.commitSnapshot).not.toHaveBeenCalled();
     expect(m.createStem).toHaveBeenCalledWith(expect.objectContaining({ id: 'stm-vocals-cloned', name: 'vocals', volume: 0.85, pan: -0.2, is_muted: true }));
     expect(m.createStem).toHaveBeenCalledWith(expect.objectContaining({ id: 'stm-drums-cloned', name: 'drums', volume: 1.0, pan: 0.1, is_muted: false }));
 
@@ -685,13 +695,13 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     m.listTakesBySong.mockResolvedValue([
       { id: 'rmx-1', song_id: 'song-1', stem_id: 'stm-master-song-1', task: 'remix', model: 'acestep-v15-xl-sft', is_active: false, url: remixUrl, provenance: { target: 'master', outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([]);
+    m.listSnapshots.mockResolvedValue([]);
     const res: any = await api.switchActiveTake('song-1', null, 'rmx-1', '0xABCDEF0123', 'base');
     expect(res).toMatchObject({ success: true, activeTakeId: 'rmx-1' });
     expect(res.stemRefreshTasks).toBeUndefined();
     expect(m.separate).not.toHaveBeenCalled();
   });
-  it.each(['remix', 'complete'] as const)('commits full-song %s take on Master with action=merge and consumes sibling full-song takes', async (taskKind) => {
+  it.each(['remix', 'complete'] as const)('rejects action=merge on full-song %s take and commits with action=base consuming sibling full-song takes', async (taskKind) => {
     const remixUrl = `https://r2.test/versions/edits/${taskKind}-1.wav`;
     m.listStemsBySong.mockResolvedValue([
       { id: 'stm-master-song-1', name: 'Master', url: 'original.wav' },
@@ -701,9 +711,12 @@ describe('editing Service: finalize, activation, mixer and history', () => {
       { id: `${taskKind}-1`, song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 2, task: taskKind, model: 'acestep-v15-xl-sft', is_active: false, url: remixUrl, provenance: { target: 'master', outputDuration: 60 } },
       { id: `${taskKind}-2`, song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 3, task: taskKind, model: 'acestep-v15-xl-sft', is_active: false, url: 'other.wav', provenance: { target: 'master', outputDuration: 60 } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([]);
-    const res: any = await api.switchActiveTake('song-1', 'stm-master-song-1', `${taskKind}-1`, '0xABCDEF0123', 'merge');
-    expect(res).toMatchObject({ success: true, activeTakeId: `${taskKind}-1`, versionState: 'merged' });
+    m.listSnapshots.mockResolvedValue([]);
+    await expect(
+      api.switchActiveTake('song-1', 'stm-master-song-1', `${taskKind}-1`, '0xABCDEF0123', 'merge'),
+    ).rejects.toThrow('Select a segment to merge');
+    const res: any = await api.switchActiveTake('song-1', 'stm-master-song-1', `${taskKind}-1`, '0xABCDEF0123', 'base');
+    expect(res).toMatchObject({ success: true, activeTakeId: `${taskKind}-1`, versionState: 'active' });
     expect(m.activateTake).toHaveBeenCalledWith(
       'song-1',
       'stm-master-song-1',
@@ -723,10 +736,10 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     const tk2 = { id: 'tk-2', song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 3, task: 'edit', model: 'acestep-v15-xl-base', is_active: false, url: 'tk2.wav', editing_start: 78, editing_end: 94, provenance: { target: 'master', region: { start: 78, end: 94 }, audioOffset: 78, outputDuration: 120 } };
     const tkOther = { id: 'tk-other', song_id: 'song-1', stem_id: 'stm-master-song-1', take_number: 4, task: 'edit', model: 'acestep-v15-xl-base', is_active: false, url: 'other.wav', editing_start: 10, editing_end: 20, provenance: { target: 'master', region: { start: 10, end: 20 }, audioOffset: 10, outputDuration: 120 } };
     m.listTakesBySong.mockResolvedValue([tk1, tk2, tkOther]);
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-snap-2', timeline_snapshot: { tracks: [] } },
-      { id: 'commit-sep-1', timeline_snapshot: { stemsCount: 6 } },
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-snap-2', state: { tracks: [] } },
+      { id: 'commit-sep-1', state: { stemsCount: 6 } },
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     const sliceUrl = 'https://r2.test/versions/sources/song-1/slice-78-94.wav';
     m.readAudio.mockImplementation(async (url: string) => ({
@@ -757,9 +770,9 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     );
 
     // Real concurrent master change (commit-master-2 arrived after commit-master-1) MUST still reject 409
-    m.listCommitsBySong.mockResolvedValue([
-      { id: 'commit-master-2', timeline_snapshot: { action: 'merge', activeTakeId: 'take-merge-x' } },
-      { id: 'commit-master-1', timeline_snapshot: { action: 'init', activeTakeId: 'take-1' } },
+    m.listSnapshots.mockResolvedValue([
+      { id: 'commit-master-2', state: { action: 'merge', activeTakeId: 'take-merge-x' } },
+      { id: 'commit-master-1', state: { action: 'init', activeTakeId: 'take-1' } },
     ]);
     await expect(
       api.switchActiveTake('song-1', null, 'tk-1', '0xABCDEF0123', 'merge', {
@@ -774,15 +787,15 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     ).rejects.toThrow('The master changed. Reload its current version before merging.');
   });
   it('returns existing history without initializing a master track', async () => {
-    m.listStemsBySong.mockResolvedValue([{ id: 's' }]); m.listTakesBySong.mockResolvedValue([{ id: 't' }]); m.listCommitsBySong.mockResolvedValue([{ id: 'c' }]);
+    m.listStemsBySong.mockResolvedValue([{ id: 's' }]); m.listTakesBySong.mockResolvedValue([{ id: 't' }]); m.listSnapshots.mockResolvedValue([{ id: 'c' }]);
     expect(await api.getTimelineHistory('song-1')).toEqual({ stems: [{ id: 's' }], takes: [{ id: 't' }], commits: [{ id: 'c' }] });
     expect(m.getSongById).not.toHaveBeenCalled(); expect(m.createStem).not.toHaveBeenCalled();
   });
-  it('initializes master stem, take and commit for a song missing a timeline', async () => {
+  it('initializes master stem, take and snapshot for a song missing a timeline', async () => {
     const result = await api.getTimelineHistory('song-1');
     expect(m.createStem).toHaveBeenCalledWith(expect.objectContaining({ id: 'stem-master-song-1', name: 'Master', url: 'original.wav' }));
     expect(m.createTake).toHaveBeenCalledWith(expect.objectContaining({ id: 'take-1-song-1', stem_id: 'stem-master-song-1', take_number: 1, is_active: true }));
-    expect(m.createCommit).toHaveBeenCalledWith(expect.objectContaining({ id: 'commit-init-song-1', message: 'Initial Master Track (Song)' }));
+    expect(m.commitSnapshot).toHaveBeenCalledWith(expect.objectContaining({ id: 'commit-init-song-1', message: 'Initial Master Track (Song)' }));
     expect(result.stems).toHaveLength(1); expect(result.takes).toHaveLength(1); expect(result.commits).toHaveLength(1);
   });
   it.each([null, { ...parent, url: '' }])('returns empty history when the song has no playable source', async song => {
@@ -796,7 +809,7 @@ describe('editing Service: finalize, activation, mixer and history', () => {
     const operation = method === 'activateTake' ? api.switchActiveTake('s', null, 't') : method === 'deleteTake' ? api.deleteTake('t') : api.updateTrackMixer('s', { volume: 1 });
     await expect(operation).rejects.toThrow(`${method} failed`);
   });
-  it.each(['listStemsBySong', 'listTakesBySong', 'listCommitsBySong', 'getSongById', 'createStem', 'createTake', 'createCommit'])('propagates history %s failure', async method => {
+  it.each(['listStemsBySong', 'listTakesBySong', 'listSnapshots', 'getSongById', 'createStem', 'createTake', 'commitSnapshot'])('propagates history %s failure', async method => {
     m[method as 'createStem'].mockRejectedValue(new Error(`${method} failed`));
     await expect(api.getTimelineHistory('song-1')).rejects.toThrow(`${method} failed`);
   });
@@ -1086,7 +1099,7 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     m.getSongById.mockResolvedValue({ ...parent, url: mergedUrl });
     m.listStemsBySong.mockResolvedValue(stems);
     m.listTakesBySong.mockResolvedValue(takes);
-    m.listCommitsBySong.mockResolvedValue([{ id: 'commit-1' }]);
+    m.listSnapshots.mockResolvedValue([{ id: 'commit-1' }]);
 
     // Even when separated stems are older than the merged Master, read-only history NEVER dispatches GPU separation
     const readOnlyHistory: any = await api.getTimelineHistory('song-1');
@@ -1153,7 +1166,7 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
       { id: 'take-1', song_id: 'song-1', stem_id: 'stm-master-1', task: 'text2music', url: 'original.wav', is_active: true, created_at: '2026-11-30T10:00:00Z' },
       { id: 'take-extract-0', song_id: 'song-1', stem_id: 'stem-song-1-vocals', task: 'extract', url: 'v.wav', is_active: true, created_at: '2026-12-01T17:00:00Z', provenance: { sourceUrl: 'v.wav', target: 'stem', parameters: { lyricsAlignmentSource: 'vocals' } } },
     ]);
-    m.listCommitsBySong.mockResolvedValue([{ id: 'commit-1' }]);
+    m.listSnapshots.mockResolvedValue([{ id: 'commit-1' }]);
     const history: any = await api.getTimelineHistory('song-1');
     expect(history.stemRefreshTasks).toBeUndefined();
     expect(m.separate).not.toHaveBeenCalled();
@@ -1458,23 +1471,23 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     }
   });
 
-  it('uses listTakesForDispatch, skips listCommitsBySong when self-contained, and fetches commits lazily when sourceTakeId is missing', async () => {
+  it('uses listTakesForDispatch, skips listSnapshots when self-contained, and fetches snapshots lazily when sourceTakeId is missing', async () => {
     contexts.delete('task-1');
     m.listTakesBySong.mockResolvedValue([
       { id: 'take-root', url: parent.url, stem_id: null, task: 'text2music', is_active: true, lyrics: '[Verse]\nSelf-contained', provenance: { sourceTakeId: null, parameters: { submitted: { bpm: 118 } } } },
     ]);
     await api.dispatchEditTask({ ...base, task: 'edit', editStart: 2, editEnd: 8, sourceTakeId: 'take-root' });
     expect(m.listTakesForDispatch).toHaveBeenCalledWith('song-1', ['take-root'], undefined);
-    expect(m.listCommitsBySong).not.toHaveBeenCalled();
+    expect(m.listSnapshots).not.toHaveBeenCalled();
 
-    // Missing sourceTakeId triggers lazy listCommitsBySong
+    // Missing sourceTakeId triggers lazy listSnapshots
     contexts.delete('task-1');
-    m.listCommitsBySong.mockClear();
-    m.listCommitsBySong.mockResolvedValue([
-      { timeline_snapshot: { takes: [{ id: 'archived-take', url: parent.url, lyrics: '[Verse]\nArchived', provenance: { parameters: { submitted: { bpm: 96 } } } }] } },
+    m.listSnapshots.mockClear();
+    m.listSnapshots.mockResolvedValue([
+      { state: { takes: [{ id: 'archived-take', url: parent.url, lyrics: '[Verse]\nArchived', provenance: { parameters: { submitted: { bpm: 96 } } } }] } },
     ]);
     await api.dispatchEditTask({ ...base, task: 'edit', editStart: 2, editEnd: 8, sourceTakeId: 'archived-take' });
-    expect(m.listCommitsBySong).toHaveBeenCalledTimes(1);
+    expect(m.listSnapshots).toHaveBeenCalledTimes(1);
     expect(m.releaseTask).toHaveBeenLastCalledWith(expect.objectContaining({ bpm: 96, lyrics: '[Verse]\nArchived' }), expect.anything());
   });
 
@@ -1552,16 +1565,303 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
     await api.dispatchEditTask({
       ...base,
       task: 'extract',
-      trackName: 'guitar',
+      trackName: 'strings',
       qualityTier: 'master',
     });
     expect(m.releaseTask).toHaveBeenLastCalledWith(
       expect.objectContaining({
         task: 'extract',
         model: 'acestep-v15-xl-sft',
-        track_name: 'guitar',
+        track_name: 'strings',
+        skip_watermark: true,
       }),
       expect.anything(),
     );
+  });
+
+  it('dispatches paired 2-take voice-swap remix as a single batched /v1/voice/swap items request', async () => {
+    m.voiceSwap.mockClear();
+    m.resolveVoice.mockResolvedValue({
+      voiceId: 'voice-batch',
+      canonicalId: 'voice-batch',
+      mode: 'trained',
+      artifactUrl: 'https://r2.test/loras/voice-batch/model.pth',
+      artifactDigest: 'c'.repeat(64),
+      watermarkCode: 44556,
+      provenance: { voice_id: 'voice-batch', voice_mode: 'trained', watermark_code: 44556 },
+    });
+    m.getSongById.mockResolvedValue({ ...parent, url: 'https://r2.test/songs/pair-a.wav' });
+    m.listTakesBySong.mockResolvedValue([
+      { id: 'take-a', task_id: 'gen-pair-1', task: 'text2music', url: 'https://r2.test/songs/pair-a.wav', is_active: true },
+      { id: 'take-b', task_id: 'gen-pair-1', task: 'text2music', url: 'https://r2.test/songs/pair-b.wav', is_active: false },
+    ]);
+    m.voiceSwap.mockResolvedValueOnce({
+      task_id: 'swap-batch-edit',
+      status: 'ready',
+      audio_url: '/api/audio?path=swap-a.wav',
+      vocal_url: '/api/audio?path=vocal-a.wav',
+      items: [
+        { index: 0, audio_url: '/api/audio?path=swap-a.wav', vocal_url: '/api/audio?path=vocal-a.wav' },
+        { index: 1, audio_url: '/api/audio?path=swap-b.wav', vocal_url: '/api/audio?path=vocal-b.wav' },
+      ],
+    });
+
+    const dispatched = await api.dispatchEditTask({
+      ...base,
+      task: 'remix',
+      remixMode: 'voice',
+      voiceId: 'voice-batch',
+      voiceMode: 'trained',
+      batchSize: 2,
+    });
+
+    expect(m.voiceSwap).toHaveBeenCalledTimes(1);
+    expect(m.voiceSwap).toHaveBeenCalledWith(
+      expect.objectContaining({
+        items: [
+          { src_audio_path: 'https://r2.test/songs/pair-a.wav' },
+          { src_audio_path: 'https://r2.test/songs/pair-b.wav' },
+        ],
+        model_url: 'https://r2.test/loras/voice-batch/model.pth',
+        fry_correction: 0,
+      }),
+      expect.anything(),
+    );
+    expect(contexts.get(dispatched.taskId).rawUrls).toEqual([
+      '/api/audio?path=swap-a.wav',
+      '/api/audio?path=swap-b.wav',
+    ]);
+  });
+
+  it('fails closed with HTTP 503 during edit finalization when requireProvenanceSigning is true and C2PA secrets are absent', async () => {
+    const prevRequire = runtime.requireProvenanceSigning;
+    configureProvenance(null);
+    runtime.requireProvenanceSigning = true;
+    try {
+      // 1. persistRawOrSigned path (lego fast-shot without regional compose)
+      editContext('task-c2pa-lego', { task: 'lego', trackName: 'drums' });
+      m.queryResult.mockResolvedValueOnce({
+        results: { 'task-c2pa-lego': { status: 'ready', progress: 100, audio_urls: ['https://worker.test/lego.wav'] } },
+      });
+      await expect(
+        api.finalizeEditResult({
+          taskId: 'task-c2pa-lego',
+          songId: 'song-1',
+          userAddress: base.userAddress,
+          task: 'lego',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        message: 'Content provenance signing is not configured',
+      });
+      expect(m.persistAudioToR2).not.toHaveBeenCalled();
+      expect(m.createTake).not.toHaveBeenCalled();
+
+      // 2. direct uploadEditBuffer path (regional edit compose)
+      editContext(
+        'task-c2pa-edit',
+        { task: 'edit', editStart: 1, editEnd: 3 },
+        { provenance: { sourceUrl: 'original.wav', region: { start: 1, end: 3 } } },
+      );
+      m.queryResult.mockResolvedValueOnce({
+        results: { 'task-c2pa-edit': { status: 'ready', progress: 100, audio_urls: ['https://worker.test/edit.wav'] } },
+      });
+      await expect(
+        api.finalizeEditResult({
+          taskId: 'task-c2pa-edit',
+          songId: 'song-1',
+          userAddress: base.userAddress,
+          task: 'edit',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        message: 'Content provenance signing is not configured',
+      });
+      expect(m.persistAudioToR2).not.toHaveBeenCalled();
+      expect(m.createTake).not.toHaveBeenCalled();
+
+      // 3. auxiliary swappedVocalUrl fails closed with HTTP 503 identically to main edit outputs
+      editContext('task-c2pa-swapped-vocal', { task: 'remix', remixMode: 'voice', voiceId: 'voice-1' });
+      contexts.set('task-c2pa-swapped-vocal', {
+        ...contexts.get('task-c2pa-swapped-vocal'),
+        rawUrl: 'https://worker.test/master-swapped.wav',
+        rawUrls: ['https://worker.test/master-swapped.wav'],
+        swappedVocalUrl: 'https://worker.test/vocal-swapped.wav',
+        workerLoudnessMatched: true,
+      });
+      await expect(
+        api.finalizeEditResult({
+          taskId: 'task-c2pa-swapped-vocal',
+          songId: 'song-1',
+          userAddress: base.userAddress,
+          task: 'remix',
+        }),
+      ).rejects.toMatchObject({
+        statusCode: 503,
+        message: 'Content provenance signing is not configured',
+      });
+      expect(m.persistAudioToR2).not.toHaveBeenCalled();
+      expect(m.createTake).not.toHaveBeenCalled();
+    } finally {
+      runtime.requireProvenanceSigning = prevRequire;
+    }
+  });
+
+  it('signs auxiliary swappedVocalUrl with C2PA without clobbering primary provenance outputDuration and fails closed if auxiliary signing fails', async () => {
+    const prevRequire = runtime.requireProvenanceSigning;
+    const chain = await generateSelfSignedChain({ organization: 'RawChunks Finalize Test' });
+    configureProvenance(chain);
+    runtime.requireProvenanceSigning = true;
+    try {
+      const mainWav = fixtureWave(10);
+      const vocalWav = fixtureWave(3);
+      m.readAudio.mockImplementation(async (url: string) => {
+        if (url === 'https://worker.test/vocal-swapped.wav') {
+          return { buffer: vocalWav, contentType: 'audio/wav' };
+        }
+        return { buffer: mainWav, contentType: 'audio/wav' };
+      });
+      const uploadedBuffers = new Map<string, Buffer>();
+      m.persistAudioToR2.mockImplementation(async (bucket: string, key: string, payload: unknown) => {
+        if (Buffer.isBuffer(payload)) uploadedBuffers.set(key, payload);
+        return `https://r2.test/${bucket}/${key}`;
+      });
+
+      editContext('task-c2pa-vocal-ok', { task: 'edit', editStart: 1, editEnd: 3, voiceId: 'voice-1' });
+      contexts.set('task-c2pa-vocal-ok', {
+        ...contexts.get('task-c2pa-vocal-ok'),
+        rawUrl: 'https://worker.test/master-swapped.wav',
+        rawUrls: ['https://worker.test/master-swapped.wav'],
+        swappedVocalUrl: 'https://worker.test/vocal-swapped.wav',
+        provenance: { sourceUrl: 'original.wav', region: { start: 1, end: 3 }, parameters: {} },
+      });
+
+      const ready = await api.finalizeEditResult({
+        taskId: 'task-c2pa-vocal-ok',
+        songId: 'song-1',
+        userAddress: base.userAddress,
+        task: 'edit',
+      });
+      expect(ready.status).toBe('ready');
+      expect(ready.vocalUrl).toMatch(/^https:\/\/r2\.test\/versions\/edits\/.+-vocal\.wav$/);
+
+      const mainEntry = [...uploadedBuffers.entries()].find(([k]) => !k.endsWith('-vocal.wav'));
+      const vocalEntry = [...uploadedBuffers.entries()].find(([k]) => k.endsWith('-vocal.wav'));
+      expect(mainEntry).toBeDefined();
+      expect(vocalEntry).toBeDefined();
+
+      const savedTake = m.createTake.mock.calls[0][0];
+      const mainManifest = await readProvenance(mainEntry![1], 'audio/wav', chain.rootCertPem);
+      const vocalManifest = await readProvenance(vocalEntry![1], 'audio/wav', chain.rootCertPem);
+      expect(mainManifest).toMatchObject({ verified: true, songId: 'song-1', takeId: savedTake.id });
+      expect(vocalManifest).toMatchObject({ verified: true, songId: 'song-1', takeId: savedTake.id });
+
+      // Primary outputDuration must reflect the 10s master edit, never clobbered by the 3s auxiliary vocal
+      expect(savedTake.provenance?.outputDuration).toBeCloseTo(10, 1);
+
+      // If the auxiliary vocal fails to load/sign, finalization fails closed without writing takes
+      m.createTake.mockClear();
+      m.readAudio.mockImplementation(async (url: string) => {
+        if (url === 'https://worker.test/vocal-bad.wav') {
+          throw Object.assign(new Error('Auxiliary vocal audio unreadable'), { statusCode: 503 });
+        }
+        return { buffer: mainWav, contentType: 'audio/wav' };
+      });
+      editContext('task-c2pa-vocal-fail', { task: 'remix', remixMode: 'voice', voiceId: 'voice-1' });
+      contexts.set('task-c2pa-vocal-fail', {
+        ...contexts.get('task-c2pa-vocal-fail'),
+        rawUrl: 'https://worker.test/master-ok.wav',
+        rawUrls: ['https://worker.test/master-ok.wav'],
+        swappedVocalUrl: 'https://worker.test/vocal-bad.wav',
+        workerLoudnessMatched: true,
+      });
+      await expect(
+        api.finalizeEditResult({
+          taskId: 'task-c2pa-vocal-fail',
+          songId: 'song-1',
+          userAddress: base.userAddress,
+          task: 'remix',
+        }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+      expect(m.createTake).not.toHaveBeenCalled();
+    } finally {
+      configureProvenance(null);
+      runtime.requireProvenanceSigning = prevRequire;
+    }
+  });
+
+  it('signs separated FLAC stems with embedded C2PA provenance and fails closed when signing is required but unconfigured', async () => {
+    const prevRequire = runtime.requireProvenanceSigning;
+    const { encodeAudioToFlac } = await import('../../editing/codec.js');
+    // Build a valid 48 kHz 16-bit stereo 0.1s WAV and encode to real RFC 9639 FLAC
+    const frames = 4800;
+    const wav = Buffer.alloc(44 + frames * 4);
+    wav.write('RIFF', 0);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.write('WAVE', 8);
+    wav.write('fmt ', 12);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(2, 22);
+    wav.writeUInt32LE(48000, 24);
+    wav.writeUInt32LE(192000, 28);
+    wav.writeUInt16LE(4, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write('data', 36);
+    wav.writeUInt32LE(frames * 4, 40);
+    for (let i = 0; i < frames; i++) {
+      const s = Math.round(Math.sin((2 * Math.PI * 440 * i) / 48000) * 12000);
+      wav.writeInt16LE(s, 44 + i * 4);
+      wav.writeInt16LE(s, 44 + i * 4 + 2);
+    }
+    const realFlac = await encodeAudioToFlac(wav, 16);
+
+    try {
+      // 1. Fail-closed when signing is required and provenance is unconfigured
+      configureProvenance(null);
+      runtime.requireProvenanceSigning = true;
+      m.readAudio.mockResolvedValue({ buffer: realFlac, contentType: 'audio/flac' });
+      m.separate.mockResolvedValue({
+        task_id: 'task-sep-c2pa-fail',
+        status: 'ready',
+        stems: { vocals: 'https://worker.test/vocals.flac', drums: 'https://worker.test/drums.flac' },
+      });
+      await expect(
+        api.separateStems({
+          songId: 'song-1',
+          userAddress: base.userAddress,
+        }),
+      ).rejects.toMatchObject({ statusCode: 503 });
+      expect(m.createStem).not.toHaveBeenCalled();
+
+      // 2. When configured, signs all separated FLAC stems concurrently and strips workerSource
+      const chain = await generateSelfSignedChain({ organization: 'RawChunks Stem Signing Test' });
+      configureProvenance(chain);
+      const uploadedStems: Array<{ key: string; buffer: Buffer; options?: Record<string, unknown> }> = [];
+      m.persistAudioToR2.mockImplementation(async (bucket: string, key: string, data: Buffer, _ct?: string, opts?: Record<string, unknown>) => {
+        uploadedStems.push({ key, buffer: Buffer.from(data), options: opts });
+        return `https://r2.test/${bucket}/${key}`;
+      });
+      m.separate.mockResolvedValue({
+        task_id: 'task-sep-c2pa-ok',
+        status: 'ready',
+        stems: { vocals: 'https://worker.test/vocals.flac', drums: 'https://worker.test/drums.flac' },
+      });
+      const ready = await api.separateStems({
+        songId: 'song-1',
+        userAddress: base.userAddress,
+      });
+      expect(ready.status).toBe('ready');
+      expect(uploadedStems).toHaveLength(2);
+      for (const item of uploadedStems) {
+        expect(item.key).toMatch(/^stems\/.+\.flac$/);
+        expect(item.options?.workerSource).toBeUndefined();
+        const manifest = await readProvenance(item.buffer, 'audio/flac', chain.rootCertPem);
+        expect(manifest).toMatchObject({ verified: true, songId: 'song-1' });
+      }
+    } finally {
+      configureProvenance(null);
+      runtime.requireProvenanceSigning = prevRequire;
+    }
   });
 });
