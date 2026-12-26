@@ -707,6 +707,11 @@ def generate_music(
                 except (ValueError, TypeError) as parse_exc:
                     logger.debug("[inference] Ignoring non-numeric user duration {!r}: {}", audio_duration, parse_exc)
 
+            if not params.instrumental and dit_input_vocal_language:
+                lang_clean = str(dit_input_vocal_language).strip()
+                if lang_clean and lang_clean.lower() not in ("unknown", "n/a"):
+                    user_metadata['language'] = lang_clean
+
             user_metadata_to_pass = user_metadata if user_metadata else None
 
             # Determine infer_type based on whether we need audio codes

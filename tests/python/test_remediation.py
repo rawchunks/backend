@@ -2249,6 +2249,10 @@ def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_ove
     assert int(picked[3].item()) == 10  # top_k=1 strictly selects argmax
     assert all(int(x) in (10, 20) for x in picked.tolist())
 
+    # 5. inference.py propagates explicit vocal_language into user_metadata for Phase 2 <think>
+    inf_src = (OVERLAY_DIR / "acestep" / "inference.py").read_text(encoding="utf-8")
+    assert "user_metadata['language'] = lang_clean" in inf_src
+
 
 def test_slice22_verify_onnx_messages_and_speaker_train_only(tmp_path, monkeypatch):
     """BE-07 + #486 guard: ReDimNet2Onnx keeps 'Speaker ONNX', ONLY SpectraAasist3Onnx uses 'Spectra-AASIST3 ONNX', redimnet2_clean.onnx loads first, and speaker.py spk_to_id is train_items-only."""
