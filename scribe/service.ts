@@ -96,7 +96,10 @@ function getLyricsUpdatedListeners(): Set<Listener> {
 
 export function registerQueueWake(fn: () => void): void {
   queueWake = fn;
-  void queueWake;
+}
+
+export function wakeScribeQueue(): void {
+  queueWake?.();
 }
 
 export function onLyricsUpdated(listener: Listener): () => void {
@@ -168,7 +171,8 @@ export async function processSongLyrics(songId: string, options: Options = {}): 
   const activeJob = inFlightJobs.get(jobKey);
   if (activeJob) return activeJob;
 
-  const jobPromise = withJobLock(`scribe:${songId}`, async () => {
+  const jobPromise = withJobLock(`scribe:${songId}`, async (assertLease) => {
+    await assertLease();
     const [takes, stems] = await Promise.all([listTakesBySong(songId), listStemsBySong(songId)]);
     const stored = readStoredState(takes, options.languageCode);
     const resolved = await resolveAudioTarget(songId, stems, takes, options.audioUrl);
@@ -223,6 +227,7 @@ export async function processSongLyrics(songId: string, options: Options = {}): 
     const takesToUpdate = targets.length > 0 ? targets : takes.slice(0, 1);
 
     if (stored.isInstrumental && !referenceLyrics && mode !== 'extract') {
+      await assertLease();
       await Promise.all(
         takesToUpdate.map((take) =>
           updateTakeLyrics(
@@ -296,6 +301,7 @@ export async function processSongLyrics(songId: string, options: Options = {}): 
 
     const recordStatus: Status = alignment ? 'ready' : 'empty';
 
+    await assertLease();
     await Promise.all(
       takesToUpdate.map((take) => {
         const nextLyrics =
@@ -365,8 +371,7 @@ export async function getPublicLyrics(
     const publicAlignment = toPublicAlignment(stored.alignment);
 
     const hasVocalsStem = stems.some((s) => s.name.toLowerCase() === 'vocals' && Boolean(s.url));
-    const canIsolate = Boolean(process.env.ACESTEP_API_URL?.trim());
-    const needsVocalsUpgrade = (hasVocalsStem || canIsolate) && stored.alignmentSource !== 'vocals';
+    const needsVocalsUpgrade = hasVocalsStem && stored.alignmentSource !== 'vocals';
 
     if (stored.recordStatus === 'ready' && publicAlignment && !needsVocalsUpgrade) {
       await writePublicCache(songId, publicAlignment);
@@ -383,6 +388,7 @@ export async function getPublicLyrics(
     }
 
     if (pending) {
+      queueWake?.();
       return { alignment: publicAlignment, status: 'transcribing' };
     }
 
@@ -426,8 +432,7 @@ export async function getEditorLyrics(
     const vocalLanguage = stored.vocalLanguage ?? cleanLanguageCode(preferredLanguage) ?? 'en';
 
     const hasVocalsStem = stems.some((s) => s.name.toLowerCase() === 'vocals' && Boolean(s.url));
-    const canIsolate = Boolean(process.env.ACESTEP_API_URL?.trim());
-    const needsVocalsUpgrade = (hasVocalsStem || canIsolate) && stored.alignmentSource !== 'vocals';
+    const needsVocalsUpgrade = hasVocalsStem && stored.alignmentSource !== 'vocals';
 
     if (stored.recordStatus === 'ready' && stored.alignment && !needsVocalsUpgrade) {
       const result: CachedEditor = {
@@ -459,6 +464,7 @@ export async function getEditorLyrics(
 
     const pendingStatus = stored.referenceLyrics ? 'aligning' : 'transcribing';
     if (pending) {
+      queueWake?.();
       return { lyrics: stored.referenceLyrics, vocalLanguage, alignment: stored.alignment, status: pendingStatus };
     }
 

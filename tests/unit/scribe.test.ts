@@ -880,7 +880,7 @@ test('Cue align handles newline-stripped character spans with word loss, disable
   assert.equal(aligned.lines[2].words.map((w) => w.text).join(' '), 'Falls tonight');
   assert.equal(aligned.lines[2].words[1].loss, 0.12);
 
-  // Verify callScribe sends diarize='false' and timestamps_granularity='character'
+  // Verify callScribe sends diarize='false' and timestamps_granularity='word'
   process.env.ELEVENLABS_API_KEY = 'el-test-key';
   let capturedForm: FormData | null = null;
   globalThis.fetch = (async (_input: any, init?: RequestInit) => {
@@ -891,10 +891,10 @@ test('Cue align handles newline-stripped character spans with word loss, disable
     });
   }) as any;
   const wavBuf = makePcm16Wav(16000, 1, 0.5);
-  await callScribe(wavBuf);
+  await callScribe('el-test-key', wavBuf, 'audio/wav');
   assert.ok(capturedForm);
   assert.equal((capturedForm as FormData).get('diarize'), 'false');
-  assert.equal((capturedForm as FormData).get('timestamps_granularity'), 'character');
+  assert.equal((capturedForm as FormData).get('timestamps_granularity'), 'word');
 
   // Verify POST /api/lyrics/:id/align is mounted and handles alignment requests
   const songId = 'song-align-route';

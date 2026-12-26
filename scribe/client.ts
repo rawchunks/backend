@@ -3,8 +3,11 @@ import { runDspTask } from '../editing/pool.js';
 import type { Char, Payload, Token } from './align.js';
 
 const ELEVENLABS_BASE = 'https://api.elevenlabs.io';
+const CARTESIA_STT_URL = 'https://api.cartesia.ai/stt';
+const CARTESIA_VERSION = '2025-04-16';
 const SCRIBE_MODEL = 'scribe_v3';
 const MAX_KEYTERMS = 1000;
+const RETRY_DELAY_MS = 200;
 
 export class ScribeTransientError extends Error {
   readonly transient = true;
@@ -155,44 +158,107 @@ export async function callForcedAlignment(
   contentType: string,
   plainText: string,
 ): Promise<{ characters?: Char[]; words?: Token[]; loss?: number } | null> {
-  const form = new FormData();
-  form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: contentType }), 'vocals.wav');
-  form.append('text', plainText);
+  let lastTransient: ScribeTransientError | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: contentType }), 'vocals.wav');
+    form.append('text', plainText);
 
-  let response: Response;
-  try {
-    response = await fetch(`${ELEVENLABS_BASE}/v1/forced-alignment`, {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey },
-      body: form,
-      signal: AbortSignal.timeout(120_000),
-    });
-  } catch (err) {
-    throw toTransientFetchError('forced-alignment', err);
-  }
-
-  if (!response.ok) {
-    let errBody = '';
+    let response: Response;
     try {
-      errBody = await response.text();
-    } catch (readErr) {
-      console.warn('[Scribe] Failed to read forced-alignment error body:', readErr);
+      response = await fetch(`${ELEVENLABS_BASE}/v1/forced-alignment`, {
+        method: 'POST',
+        headers: { 'xi-api-key': apiKey },
+        body: form,
+        signal: AbortSignal.timeout(120_000),
+      });
+    } catch (err) {
+      lastTransient = toTransientFetchError('forced-alignment', err);
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
+      throw lastTransient;
     }
-    console.warn(`[Scribe] ElevenLabs forced-alignment returned ${response.status}: ${errBody}`);
-    if (isTransientStatus(response.status)) {
-      throw new ScribeTransientError(
-        `ElevenLabs forced-alignment returned ${response.status}`,
-        response.status,
-        parseRetryAfter(response.headers.get('retry-after')),
-      );
-    }
-    return null;
-  }
 
-  return (await response.json()) as {
-    characters?: Char[];
-    words?: Token[];
-    loss?: number;
+    if (!response.ok) {
+      let errBody = '';
+      try {
+        errBody = await response.text();
+      } catch (readErr) {
+        console.warn('[Scribe] Failed to read forced-alignment error body:', readErr);
+      }
+      console.warn(`[Scribe] ElevenLabs forced-alignment returned ${response.status}: ${errBody}`);
+      if (isTransientStatus(response.status)) {
+        lastTransient = new ScribeTransientError(
+          `ElevenLabs forced-alignment returned ${response.status}`,
+          response.status,
+          parseRetryAfter(response.headers.get('retry-after')),
+        );
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+          continue;
+        }
+        throw lastTransient;
+      }
+      return null;
+    }
+
+    return (await response.json()) as {
+      characters?: Char[];
+      words?: Token[];
+      loss?: number;
+    };
+  }
+  if (lastTransient) throw lastTransient;
+  return null;
+}
+
+async function failoverToCartesiaInkWhisper(
+  wavBuffer: Buffer,
+  contentType: string,
+  options: { languageCode?: string; fileName?: string; signal?: AbortSignal },
+): Promise<Payload | null> {
+  const cartesiaKey = (process.env.CARTESIA_API_KEY || '').trim();
+  if (!cartesiaKey) return null;
+  const form = new FormData();
+  form.append('model', 'ink-whisper');
+  form.append('timestamp_granularities[]', 'word');
+  if (options.languageCode) {
+    form.append('language', options.languageCode);
+  }
+  form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: contentType }), options.fileName ?? 'vocals.wav');
+
+  const res = await fetch(CARTESIA_STT_URL, {
+    method: 'POST',
+    headers: {
+      'X-API-Key': cartesiaKey,
+      'Cartesia-Version': CARTESIA_VERSION,
+    },
+    body: form,
+    signal: options.signal ?? AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as {
+    text?: unknown;
+    language?: unknown;
+    words?: Array<{ word?: unknown; text?: unknown; start?: unknown; end?: unknown }>;
+  };
+  if (!data || typeof data.text !== 'string') return null;
+  const words: Token[] = Array.isArray(data.words)
+    ? data.words
+        .map((w) => ({
+          text: typeof w.word === 'string' ? w.word : typeof w.text === 'string' ? w.text : '',
+          start: typeof w.start === 'number' ? w.start : undefined,
+          end: typeof w.end === 'number' ? w.end : undefined,
+          type: 'word',
+        }))
+        .filter((w) => w.text.length > 0)
+    : [];
+  return {
+    text: data.text,
+    ...(typeof data.language === 'string' ? { language_code: data.language } : {}),
+    words,
   };
 }
 
@@ -207,69 +273,98 @@ export async function callScribe(
     segmented?: boolean;
     fileName?: string;
     signal?: AbortSignal;
+    allowCartesiaFailover?: boolean;
   } = {},
 ): Promise<Payload | null> {
-  const form = new FormData();
-  form.append('model_id', SCRIBE_MODEL);
-  if (options.segmented !== false) {
-    form.append('timestamps_granularity', 'character');
-    form.append('diarize', 'false');
-    form.append('tag_audio_events', options.tagAudioEvents ? 'true' : 'false');
-    form.append(
-      'additional_formats',
-      JSON.stringify([
-        {
-          format: 'segmented_json',
-          include_speakers: false,
-          include_timestamps: true,
-          segment_on_silence_longer_than_s: 0.7,
-          max_segment_chars: 72,
-        },
-      ]),
-    );
-  } else {
-    form.append('tag_audio_events', options.tagAudioEvents ? 'true' : 'false');
-  }
-  if (options.languageCode) {
-    form.append('language_code', options.languageCode);
-  }
-  if (options.keyterms && options.keyterms.length > 0) {
-    for (const term of options.keyterms.slice(0, MAX_KEYTERMS)) {
-      form.append('keyterms', term);
-    }
-  }
-  form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: contentType }), options.fileName ?? 'vocals.wav');
-
-  let response: Response;
-  try {
-    response = await fetch(`${ELEVENLABS_BASE}/v1/speech-to-text`, {
-      method: 'POST',
-      headers: { 'xi-api-key': apiKey },
-      body: form,
-      signal: options.signal ?? AbortSignal.timeout(120_000),
-    });
-  } catch (err) {
-    if (options.signal?.aborted) throw err;
-    throw toTransientFetchError('speech-to-text', err);
-  }
-
-  if (!response.ok) {
-    let errBody = '';
-    try {
-      errBody = await response.text();
-    } catch (readErr) {
-      console.warn('[Scribe] Failed to read speech-to-text error body:', readErr);
-    }
-    console.warn(`[Scribe] ElevenLabs speech-to-text returned ${response.status}: ${errBody}`);
-    if (isTransientStatus(response.status)) {
-      throw new ScribeTransientError(
-        `ElevenLabs speech-to-text returned ${response.status}`,
-        response.status,
-        parseRetryAfter(response.headers.get('retry-after')),
+  const buildForm = () => {
+    const form = new FormData();
+    form.append('model_id', SCRIBE_MODEL);
+    if (options.segmented !== false) {
+      form.append('timestamps_granularity', 'word');
+      form.append('diarize', 'false');
+      form.append('tag_audio_events', options.tagAudioEvents ? 'true' : 'false');
+      form.append(
+        'additional_formats',
+        JSON.stringify([
+          {
+            format: 'segmented_json',
+            include_speakers: false,
+            include_timestamps: true,
+            segment_on_silence_longer_than_s: 0.7,
+            max_segment_chars: 72,
+          },
+        ]),
       );
+    } else {
+      form.append('tag_audio_events', options.tagAudioEvents ? 'true' : 'false');
     }
-    return null;
+    if (options.languageCode) {
+      form.append('language_code', options.languageCode);
+    }
+    if (options.keyterms && options.keyterms.length > 0) {
+      for (const term of options.keyterms.slice(0, MAX_KEYTERMS)) {
+        form.append('keyterms', term);
+      }
+    }
+    form.append('file', new Blob([new Uint8Array(wavBuffer)], { type: contentType }), options.fileName ?? 'vocals.wav');
+    return form;
+  };
+
+  let lastTransient: ScribeTransientError | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response: Response;
+    try {
+      response = await fetch(`${ELEVENLABS_BASE}/v1/speech-to-text`, {
+        method: 'POST',
+        headers: { 'xi-api-key': apiKey },
+        body: buildForm(),
+        signal: options.signal ?? AbortSignal.timeout(120_000),
+      });
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      lastTransient = toTransientFetchError('speech-to-text', err);
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+        continue;
+      }
+      break;
+    }
+
+    if (!response.ok) {
+      let errBody = '';
+      try {
+        errBody = await response.text();
+      } catch (readErr) {
+        console.warn('[Scribe] Failed to read speech-to-text error body:', readErr);
+      }
+      console.warn(`[Scribe] ElevenLabs speech-to-text returned ${response.status}: ${errBody}`);
+      if (isTransientStatus(response.status)) {
+        lastTransient = new ScribeTransientError(
+          `ElevenLabs speech-to-text returned ${response.status}`,
+          response.status,
+          parseRetryAfter(response.headers.get('retry-after')),
+        );
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+          continue;
+        }
+        break;
+      }
+      return null;
+    }
+
+    return (await response.json()) as Payload;
   }
 
-  return (await response.json()) as Payload;
+  // Bounded 1x failover from ElevenLabs scribe_v3 to Cartesia ink-whisper
+  if (lastTransient && options.allowCartesiaFailover !== false) {
+    try {
+      const failover = await failoverToCartesiaInkWhisper(wavBuffer, contentType, options);
+      if (failover) return failover;
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+    }
+  }
+  if (lastTransient) throw lastTransient;
+  return null;
 }
