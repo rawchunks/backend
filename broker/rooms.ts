@@ -690,21 +690,62 @@ export class RoomHub {
   private readonly instanceId: string;
   private readonly transport?: RoomTransport;
   private readonly store?: Store;
-  private readonly moqOpts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number };
+  private readonly streamStore?: StreamStore;
+  private leaseStore: PeerLeaseStore;
   private rooms = new Map<string, RoomState>();
   private localRevocations = new Map<string, number>();
   private closedRooms = new Map<string, { closedAtSec: number; expiresAtMs: number }>();
+  private activeStreams = new Map<string, ActiveStreamEntry>();
+  private sharedStreamReader: (StreamStore & {
+    quit?: () => Promise<unknown>;
+    disconnect?: () => void;
+    on?: (event: string, listener: (err: unknown) => void) => void;
+  }) | null = null;
+  private sharedStreamLoop: Promise<void> | null = null;
+  private sharedStreamStopping = false;
 
   constructor(options?: {
     instanceId?: string;
     transport?: RoomTransport;
     store?: Store;
-    moq?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number };
+    streamStore?: StreamStore;
+    leaseStore?: PeerLeaseStore;
   }) {
     this.instanceId = options?.instanceId || ROOM_INSTANCE_ID;
     this.transport = options?.transport;
     this.store = options?.store;
-    this.moqOpts = options?.moq;
+    this.streamStore = options?.streamStore;
+    this.leaseStore = options?.leaseStore ?? createPostgresPeerLeaseStore();
+  }
+
+  private getStreamStore(): StreamStore | null {
+    if (this.streamStore) return this.streamStore;
+    return hasLiveValkey() ? (valkey as unknown as StreamStore) : null;
+  }
+
+  setLeaseStore(leaseStore?: PeerLeaseStore): void {
+    this.leaseStore = leaseStore ?? createPostgresPeerLeaseStore();
+  }
+
+  async mintPeerLease(params: {
+    songId: string;
+    userAddress: string;
+    role: MemberRole;
+    clientId?: string;
+    ttlMs?: number;
+  }): Promise<PeerLease> {
+    const lease = await this.leaseStore.mint({
+      songId: params.songId,
+      userAddress: params.userAddress,
+      role: params.role,
+      clientId: params.clientId,
+      ttlMs: params.ttlMs ?? TICKET_TTL_MS,
+    });
+    const room = this.rooms.get(params.songId);
+    if (room) {
+      room.peerOwners.set(lease.peerId, normalizeAddress(lease.userAddress));
+    }
+    return lease;
   }
 
   private getRevocationStore(): Store | null {
@@ -776,21 +817,16 @@ export class RoomHub {
       try {
         const keys =
           tokenIatSec !== undefined
-            ? [
-                `room:revoked:${songId}:${target}`,
-                `moq:revoked:${songId}:${target}`,
-                `room:revoked:${songId}:*`,
-                `moq:revoked:${songId}:*`,
-              ]
-            : [`room:revoked:${songId}:${target}`, `moq:revoked:${songId}:${target}`];
+            ? [`room:revoked:${songId}:${target}`, `room:revoked:${songId}:*`]
+            : [`room:revoked:${songId}:${target}`];
         const values = await store.mget(...keys);
-        if (values[0] || values[1]) {
+        if (values[0]) {
           this.recordLocalRevocation(songId, target);
           return true;
         }
         this.clearLocalRevocation(songId, target);
         if (tokenIatSec !== undefined) {
-          const closedRaw = values[2] || values[3];
+          const closedRaw = values[1];
           if (closedRaw) {
             const closedAt = Number.parseInt(closedRaw, 10);
             if (Number.isFinite(closedAt)) {
@@ -817,7 +853,7 @@ export class RoomHub {
     const store = this.getRevocationStore();
     if (store) {
       void store
-        .del(`room:revoked:${songId}:${target}`, `moq:revoked:${songId}:${target}`)
+        .del(`room:revoked:${songId}:${target}`)
         .catch((err) => warnRooms(`unrevokeUser(${songId})`, err));
     }
     this.publishCrossPod(songId, {
@@ -826,14 +862,12 @@ export class RoomHub {
       userAddress: target,
       ts: Date.now(),
     });
-    void notifyMoqUnrevoke(songId, target, this.moqOpts);
   }
 
   async unrevokeUserAsync(
     songId: string,
     userAddress: string,
-    opts?: { relayUrl?: string; fetchImpl?: typeof fetch; timeoutMs?: number },
-  ): Promise<{ unrevoked: boolean; moqNotified: boolean }> {
+  ): Promise<{ unrevoked: boolean }> {
     const target = normalizeAddress(userAddress);
     this.clearLocalRevocation(songId, target);
     const event = {
@@ -847,7 +881,7 @@ export class RoomHub {
     if (store) {
       tasks.push(
         store
-          .del(`room:revoked:${songId}:${target}`, `moq:revoked:${songId}:${target}`)
+          .del(`room:revoked:${songId}:${target}`)
           .catch((err) => warnRooms(`unrevokeUserAsync.del(${songId})`, err)),
       );
     }
@@ -857,10 +891,8 @@ export class RoomHub {
       const pub = this.transport ? this.transport.publish(channel, body) : valkey.publish(channel, body);
       tasks.push(pub.catch((err) => warnRooms(`unrevokeUserAsync.pub(${songId})`, err)));
     }
-    const moqPromise = notifyMoqUnrevoke(songId, target, opts ?? this.moqOpts);
     await Promise.all(tasks);
-    const moq = await moqPromise;
-    return { unrevoked: true, moqNotified: moq.notified };
+    return { unrevoked: true };
   }
 
   private cancelIdleEviction(room: RoomState): void {
@@ -872,6 +904,7 @@ export class RoomHub {
 
   private disposeRoom(room: RoomState): void {
     this.cancelIdleEviction(room);
+    this.unregisterRoomStream(room.songId, room);
     void room.stopValkeySub?.().catch((err) => warnRooms(`disposeRoom.stopSub(${room.songId})`, err));
     try {
       room.doc.free();
@@ -894,8 +927,9 @@ export class RoomHub {
     }
     room.doc = fresh;
     room.opsSinceCompact = 0;
-    if (hasLiveValkey()) {
-      void valkey
+    const stream = this.getStreamStore();
+    if (stream && room.hydrated) {
+      void stream
         .set(
           `room:snapshot:${room.songId}`,
           JSON.stringify({ snapshotB64, frontier, seq: room.seq }),
@@ -908,7 +942,7 @@ export class RoomHub {
   }
 
   private ingestLoroBytes(room: RoomState, bytes: Uint8Array): boolean {
-    if (bytes.byteLength === 0) return false;
+    if (bytes.byteLength === 0 || !hasLoroMagic(bytes)) return false;
     try {
       room.doc.import(bytes);
       room.hasLoroState = true;
@@ -936,9 +970,9 @@ export class RoomHub {
     room.idleTimer.unref?.();
   }
 
-  private ingestCrossPodUpdate(songId: string, event: Record<string, unknown>): void {
+  private ingestCrossPodUpdate(songId: string, event: Record<string, unknown>): boolean {
     const room = this.rooms.get(songId);
-    if (!room) return;
+    if (!room) return false;
     if (
       typeof event.seq !== 'number' ||
       !Number.isFinite(event.seq) ||
@@ -946,51 +980,386 @@ export class RoomHub {
       typeof event.userAddress !== 'string' ||
       typeof event.clientId !== 'string'
     ) {
-      return;
+      return false;
+    }
+    if (room.ops.some((op) => op.seq === event.seq)) {
+      return false;
+    }
+    const decoded = Buffer.from(event.updateB64, 'base64');
+    const bytes = new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
+    try {
+      inspectLoroUpdate(room, bytes, WS_LORO_CHUNK_MAX_TOTAL_BYTES);
+      validateLoroStateSandbox(room, bytes, typeof event.version === 'string' ? event.version : undefined);
+    } catch (err) {
+      warnRooms(`ingestCrossPodUpdate.reject(${songId})`, err);
+      return false;
+    }
+    if (!this.ingestLoroBytes(room, bytes)) {
+      return false;
     }
     if (event.seq > room.seq) {
       room.seq = event.seq;
     }
-    if (room.ops.some((op) => op.seq === event.seq)) {
-      return;
+    if (typeof event.peerId === 'string' && event.peerId) {
+      room.peerOwners.set(event.peerId, normalizeAddress(event.userAddress));
     }
     const envelope: LoroUpdateEnvelope = {
       seq: event.seq,
       songId,
       userAddress: normalizeAddress(event.userAddress),
       clientId: event.clientId,
+      ...(typeof event.peerId === 'string' && event.peerId ? { peerId: event.peerId } : {}),
       updateB64: event.updateB64,
       ...(typeof event.version === 'string' && event.version ? { version: event.version } : {}),
       ...(typeof event.origin === 'string' && event.origin ? { origin: event.origin } : {}),
       ts: typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : Date.now(),
     };
     room.ops.push(envelope);
-    const decoded = Buffer.from(event.updateB64, 'base64');
-    if (decoded.byteLength > 0 && decoded.byteLength <= MAX_UPDATE_BYTES) {
-      this.ingestLoroBytes(room, new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength));
-    }
     if (room.ops.length > 1 && room.ops[room.ops.length - 2].seq > envelope.seq) {
       room.ops.sort((a, b) => a.seq - b.seq);
     }
     if (room.ops.length > MAX_ROOM_OPS) {
       room.ops.splice(0, room.ops.length - MAX_ROOM_OPS);
     }
+    return true;
+  }
+
+  private registerRoomStream(songId: string, room: RoomState, startId = '0-0'): void {
+    const stream = this.getStreamStore();
+    if (!stream || this.transport) return;
+    if (this.rooms.get(songId) !== room) return;
+    const streamKey = `room:ops:${songId}`;
+    const groupName = `pod-${this.instanceId}`;
+    this.activeStreams.set(streamKey, {
+      songId,
+      room,
+      streamKey,
+      groupName,
+      startId: startId || '0-0',
+      groupReady: false,
+      drainPending: false,
+    });
+    this.sharedStreamStopping = false;
+    this.ensureSharedStreamLoop();
+  }
+
+  private unregisterRoomStream(songId: string, room: RoomState): void {
+    const streamKey = `room:ops:${songId}`;
+    const existing = this.activeStreams.get(streamKey);
+    if (!existing || existing.room !== room) return;
+    this.activeStreams.delete(streamKey);
+    const stream = this.getStreamStore();
+    if (stream) {
+      void stream.xgroup('DESTROY', streamKey, existing.groupName).catch((err) => {
+        warnRooms(`streamConsumer.destroyGroup(${songId})`, err);
+      });
+    }
+    if (this.activeStreams.size === 0) {
+      this.stopSharedStreamReader();
+    }
+  }
+
+  private stopSharedStreamReader(): void {
+    this.sharedStreamStopping = true;
+    const reader = this.sharedStreamReader;
+    this.sharedStreamReader = null;
+    if (reader) {
+      try {
+        reader.disconnect?.();
+      } catch {
+        // ignore disconnect errors during teardown
+      }
+    }
+  }
+
+  private ensureSharedStreamLoop(): void {
+    if (this.sharedStreamLoop) return;
+    const baseStream = this.getStreamStore();
+    if (!baseStream) return;
+
+    this.sharedStreamLoop = (async () => {
+      let backoffMs = STREAM_RECONNECT_BASE_MS;
+      const consumerName = this.instanceId;
+      const groupName = `pod-${this.instanceId}`;
+
+      try {
+        while (!this.sharedStreamStopping && this.activeStreams.size > 0) {
+          try {
+            if (!this.sharedStreamReader) {
+              if (typeof baseStream.duplicate === 'function') {
+                const dup = baseStream.duplicate({
+                  maxRetriesPerRequest: null,
+                  commandTimeout: undefined,
+                  socketTimeout: undefined,
+                  enableOfflineQueue: true,
+                  keepAlive: 10000,
+                });
+                dup.on?.('error', (err) => warnRooms('sharedStreamReader', err));
+                this.sharedStreamReader = dup;
+              } else {
+                this.sharedStreamReader = baseStream;
+              }
+            }
+            const reader = this.sharedStreamReader;
+            const entries = [...this.activeStreams.values()].filter((e) => this.rooms.get(e.songId) === e.room);
+            if (entries.length === 0) break;
+
+            for (const entry of entries) {
+              if (entry.groupReady) continue;
+              try {
+                await reader.xgroup('CREATE', entry.streamKey, entry.groupName, entry.startId, 'MKSTREAM');
+              } catch (err: any) {
+                if (!String(err?.message || '').includes('BUSYGROUP')) {
+                  throw err;
+                }
+              }
+              entry.groupReady = true;
+            }
+
+            const processStreamMessages = async (
+              reply: Array<[string, Array<[string, string[]]>]> | null,
+            ): Promise<number> => {
+              if (!reply || this.sharedStreamStopping) return 0;
+              let processed = 0;
+              for (const [streamKey, messages] of reply) {
+                const target = this.activeStreams.get(streamKey);
+                if (!target || this.rooms.get(target.songId) !== target.room) continue;
+                for (const [entryId, fields] of messages) {
+                  processed += 1;
+                  let originPod = '';
+                  let payloadRaw = '';
+                  for (let i = 0; i < fields.length - 1; i += 2) {
+                    if (fields[i] === 'originPod') originPod = fields[i + 1];
+                    else if (fields[i] === 'payload') payloadRaw = fields[i + 1];
+                  }
+                  target.startId = entryId;
+                  if (originPod !== this.instanceId && payloadRaw) {
+                    try {
+                      const envelope = JSON.parse(payloadRaw) as Record<string, unknown>;
+                      const event = { type: 'loro_update', ...envelope };
+                      if (this.ingestCrossPodUpdate(target.songId, event)) {
+                        this.broadcastLocal(target.songId, event);
+                      }
+                    } catch (err) {
+                      warnRooms(`streamConsumer.parse(${target.songId})`, err);
+                    }
+                  }
+                  await reader.xack(streamKey, target.groupName, entryId).catch((ackErr) => {
+                    warnRooms(`streamConsumer.xack(${target.songId})`, ackErr);
+                  });
+                }
+              }
+              return processed;
+            };
+
+            // On reconnect, drain un-ACKed PEL messages ('0') before resuming live '>' reads.
+            for (const entry of entries) {
+              if (!entry.drainPending || this.sharedStreamStopping) continue;
+              while (!this.sharedStreamStopping && this.rooms.get(entry.songId) === entry.room) {
+                const pelReply = await reader.xreadgroup(
+                  'GROUP',
+                  entry.groupName,
+                  consumerName,
+                  'COUNT',
+                  64,
+                  'STREAMS',
+                  entry.streamKey,
+                  '0',
+                );
+                const count = await processStreamMessages(pelReply);
+                if (count === 0) {
+                  entry.drainPending = false;
+                  break;
+                }
+              }
+            }
+
+            const streamKeys = entries.map((e) => e.streamKey);
+            const streamIds = entries.map(() => '>');
+            const reply = await reader.xreadgroup(
+              'GROUP',
+              groupName,
+              consumerName,
+              'COUNT',
+              64,
+              'BLOCK',
+              STREAM_READ_BLOCK_MS,
+              'STREAMS',
+              ...streamKeys,
+              ...streamIds,
+            );
+
+            backoffMs = STREAM_RECONNECT_BASE_MS;
+            await processStreamMessages(reply);
+          } catch (err) {
+            if (this.sharedStreamStopping || this.activeStreams.size === 0) break;
+            warnRooms('sharedStreamConsumer.reconnect', err);
+            for (const entry of this.activeStreams.values()) {
+              entry.groupReady = false;
+              entry.drainPending = true;
+            }
+            if (this.sharedStreamReader && this.sharedStreamReader !== baseStream) {
+              const failed = this.sharedStreamReader;
+              this.sharedStreamReader = null;
+              try {
+                failed.disconnect?.();
+              } catch {
+                // ignore disconnect errors during reconnect
+              }
+            }
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+            backoffMs = Math.min(STREAM_RECONNECT_MAX_MS, backoffMs * 2);
+          }
+        }
+      } finally {
+        const reader = this.sharedStreamReader;
+        this.sharedStreamReader = null;
+        if (reader && reader !== baseStream) {
+          await reader.quit?.().catch(() => {
+            reader.disconnect?.();
+          });
+        }
+        this.sharedStreamLoop = null;
+        if (!this.sharedStreamStopping && this.activeStreams.size > 0) {
+          this.ensureSharedStreamLoop();
+        }
+      }
+    })();
+  }
+
+  private async hydrateRoomAsync(room: RoomState): Promise<void> {
+    if (room.hydrated) return;
+    if (room.hydrationPromise) return room.hydrationPromise;
+
+    const stream = this.getStreamStore();
+    if (!stream) {
+      room.hydrated = true;
+      return;
+    }
+
+    const songId = room.songId;
+    const promise = (async () => {
+      let lastStreamId = '0-0';
+      let succeeded = false;
+      try {
+        const rawSnap = await stream.get(`room:snapshot:${songId}`);
+        if (rawSnap) {
+          try {
+            const parsed = JSON.parse(rawSnap) as RoomSnapshotState;
+            if (parsed && typeof parsed.snapshotB64 === 'string' && parsed.snapshotB64.length > 0) {
+              const snapBuf = Buffer.from(parsed.snapshotB64, 'base64');
+              const snapBytes = new Uint8Array(snapBuf.buffer, snapBuf.byteOffset, snapBuf.byteLength);
+              if (snapBytes.byteLength > 0 && hasLoroMagic(snapBytes)) {
+                room.doc.import(snapBytes);
+                room.hasLoroState = true;
+                if (typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) && parsed.seq > room.seq) {
+                  room.seq = parsed.seq;
+                }
+              }
+            }
+          } catch (snapErr) {
+            warnRooms(`hydrateRoom.snapshot(${songId})`, snapErr);
+          }
+        }
+
+        const entries = await stream.xrange(`room:ops:${songId}`, '-', '+');
+        if (Array.isArray(entries) && entries.length > 0) {
+          const seenSeqs = new Set(room.ops.map((op) => op.seq));
+          for (const [entryId, fields] of entries) {
+            lastStreamId = entryId;
+            let payloadRaw = '';
+            for (let i = 0; i < fields.length - 1; i += 2) {
+              if (fields[i] === 'payload') {
+                payloadRaw = fields[i + 1];
+                break;
+              }
+            }
+            if (!payloadRaw) continue;
+            try {
+              const envelope = JSON.parse(payloadRaw) as LoroUpdateEnvelope;
+              if (
+                !envelope ||
+                typeof envelope.seq !== 'number' ||
+                !Number.isFinite(envelope.seq) ||
+                typeof envelope.updateB64 !== 'string'
+              ) {
+                continue;
+              }
+              const buf = Buffer.from(envelope.updateB64, 'base64');
+              const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+              if (bytes.byteLength > 0 && hasLoroMagic(bytes)) {
+                try {
+                  room.doc.import(bytes);
+                  room.hasLoroState = true;
+                } catch (impErr) {
+                  warnRooms(`hydrateRoom.import(${songId}:${envelope.seq})`, impErr);
+                  continue;
+                }
+              }
+              if (envelope.seq > room.seq) {
+                room.seq = envelope.seq;
+              }
+              if (envelope.peerId && envelope.userAddress) {
+                room.peerOwners.set(envelope.peerId, normalizeAddress(envelope.userAddress));
+              }
+              if (!seenSeqs.has(envelope.seq)) {
+                seenSeqs.add(envelope.seq);
+                room.ops.push(envelope);
+              }
+            } catch (parseErr) {
+              warnRooms(`hydrateRoom.parse(${songId})`, parseErr);
+            }
+          }
+          if (room.ops.length > 1) {
+            room.ops.sort((a, b) => a.seq - b.seq);
+          }
+          if (room.ops.length > MAX_ROOM_OPS) {
+            room.ops.splice(0, room.ops.length - MAX_ROOM_OPS);
+          }
+        }
+        succeeded = true;
+      } catch (err) {
+        warnRooms(`hydrateRoom(${songId})`, err);
+      } finally {
+        room.hydrationPromise = undefined;
+        if (succeeded) {
+          room.hydrated = true;
+          if (this.rooms.get(songId) === room) {
+            this.registerRoomStream(songId, room, lastStreamId);
+          }
+        }
+      }
+    })();
+
+    room.hydrationPromise = promise;
+    return promise;
+  }
+
+  async ensureRoomHydrated(songId: string): Promise<void> {
+    const room = this.getOrCreate(songId);
+    await this.hydrateRoomAsync(room);
   }
 
   private getOrCreate(songId: string): RoomState {
     let room = this.rooms.get(songId);
     if (!room) {
+      const hasBackingStream = Boolean(this.getStreamStore());
       room = {
         songId,
         seq: 0,
         ops: [],
         doc: new LoroDoc(),
         hasLoroState: false,
+        hydrated: !hasBackingStream,
         opsSinceCompact: 0,
         peers: new Map(),
         presence: new Map(),
+        peerOwners: new Map(),
       };
       this.rooms.set(songId, room);
+      if (hasBackingStream && !this.transport) {
+        void this.hydrateRoomAsync(room);
+      }
       if (this.hasPubSub()) {
         const createdRoom = room;
         const onMessage = (raw: string) => {
@@ -1029,7 +1398,9 @@ export class RoomHub {
               return;
             }
             if (event.type === 'loro_update') {
-              this.ingestCrossPodUpdate(songId, event);
+              if (!this.ingestCrossPodUpdate(songId, event)) {
+                return;
+              }
             } else if (event.type === 'presence' && event.presence && typeof event.presence === 'object') {
               const currentRoom = this.rooms.get(songId);
               const p = event.presence as CursorPresence;
