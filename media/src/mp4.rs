@@ -1296,8 +1296,8 @@ fn build_avcc_payload(sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, String> {
     p.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     p.extend_from_slice(pps);
     if matches!(profile_idc, 100 | 110 | 122 | 244) {
-        // ISO/IEC 14496-15 High profile chroma_format=1 (4:2:0), 8-bit luma/chroma, 0 SPS ext
-        p.extend_from_slice(&[0xFC, 0xF8, 0xF8, 0x00]);
+        // ISO/IEC 14496-15 High profile chroma_format=1 (4:2:0 -> 0xFD), 8-bit luma/chroma, 0 SPS ext
+        p.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0x00]);
     }
     Ok(p)
 }
@@ -1467,5 +1467,45 @@ fn build_chunk_offsets(rel_offsets: &[u64], base: u64, use_co64: bool) -> Vec<u8
             p.extend_from_slice(&((base + rel) as u32).to_be_bytes());
         }
         wrap_box(b"stco", &p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_avcc_payload;
+
+    #[test]
+    fn avcc_high_profile_encodes_420_chroma_bitfields() {
+        // High Profile (profile_idc = 100 = 0x64), compat = 0x00, level 3.1 (0x1F)
+        let sps = [0x67, 0x64, 0x00, 0x1F, 0xAC, 0xD9];
+        let pps = [0x68, 0xEB, 0xEF, 0x20];
+        let avcc = build_avcc_payload(&sps, &pps).expect("high profile avcC");
+
+        // Header(6) + sps_len(2) + sps(6) + num_pps(1) + pps_len(2) + pps(4) + high_ext(4) = 25
+        assert_eq!(avcc.len(), 25);
+        assert_eq!(avcc[0], 1); // configurationVersion
+        assert_eq!(avcc[1], 100); // High profile_idc
+        assert_eq!(avcc[4] & 0x03, 0x03); // lengthSizeMinusOne = 3 (4-byte NAL length)
+        assert_eq!(avcc[5] & 0x1F, 1); // numOfSequenceParameterSets = 1
+
+        let ext = &avcc[avcc.len() - 4..];
+        assert_eq!(ext, &[0xFD, 0xF8, 0xF8, 0x00]);
+        assert_eq!(ext[0] & 0xFC, 0xFC); // reserved 6 bits all 1
+        assert_eq!(ext[0] & 0x03, 0x01); // chroma_format = 1 (YUV 4:2:0, NOT 0 monochrome)
+        assert_eq!(ext[1] & 0xF8, 0xF8); // reserved 5 bits all 1
+        assert_eq!(ext[1] & 0x07, 0x00); // bit_depth_luma_minus8 = 0 (8-bit)
+        assert_eq!(ext[2] & 0xF8, 0xF8); // reserved 5 bits all 1
+        assert_eq!(ext[2] & 0x07, 0x00); // bit_depth_chroma_minus8 = 0 (8-bit)
+        assert_eq!(ext[3], 0x00); // numOfSequenceParameterSetExt = 0
+    }
+
+    #[test]
+    fn avcc_baseline_profile_omits_high_profile_extension() {
+        let sps = [0x67, 0x42, 0xC0, 0x1E, 0xDA];
+        let pps = [0x68, 0xCE, 0x38, 0x80];
+        let avcc = build_avcc_payload(&sps, &pps).expect("baseline avcC");
+        // Header(6) + sps_len(2) + sps(5) + num_pps(1) + pps_len(2) + pps(4) = 20 (no 4-byte ext)
+        assert_eq!(avcc.len(), 20);
+        assert_eq!(avcc[1], 0x42);
     }
 }

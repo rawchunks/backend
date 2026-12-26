@@ -441,16 +441,16 @@ def test_runner_spawn_isolation_acyclic_dag_and_dockerfile_parity():
         if state.get(mod, 0) == 0:
             _dfs(mod)
 
-    # Dockerfile copies & smoke-imports every module, installs official Cisco OpenH264 2.6.0 + MIT dsp==${DSP_VERSION}, zero GPL
+    # Dockerfile copies & smoke-imports every module, installs official Cisco OpenH264 2.7.0 + MIT dsp==${DSP_VERSION}, zero GPL
     dockerfile = (VIDEO_DIR / "Dockerfile").read_text()
     for mod in VIDEO_MODULES:
         assert f"COPY {mod}.py /app/{mod}.py" in dockerfile
         assert mod in dockerfile.splitlines()[-4]
     for required in (
         "bzip2",
-        "http://ciscobinary.openh264.org/libopenh264-2.6.0-linux64.8.so.bz2",
-        "27ab53323c110b76214c1c72222f459d17febbcd1e252136cadc292b0308d75b",
-        "2f0cde7c6a6abcf5cae76942894ea42897fa677bce4ed6c91a24dd1b041d5f04",
+        "https://ciscobinary.openh264.org/libopenh264-2.7.0-linux64.8.so.bz2",
+        "44ad0dd2c5af2bac84d26f89f2eb4e268708b8739323d15d33837f7221ce4980",
+        "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3",
         "/usr/local/lib/libopenh264.so.8",
         "ldconfig",
         "ARG DSP_VERSION",
