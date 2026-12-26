@@ -8,10 +8,10 @@ const isEntrypoint =
   process.argv[1].length > 0 &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 
-if (isEntrypoint && !process.env.VITEST) {
+if (isEntrypoint) {
   const port = Number(process.env.PORT) || 8004;
   const host = process.env.HOST || '0.0.0.0';
-  const app = createExportServer();
+  const app = createExportServer({ logger: true });
   app.listen({ port, host }).catch((err) => {
     app.log.error(err, '[Export] Failed to start spatial export server');
     process.exit(1);

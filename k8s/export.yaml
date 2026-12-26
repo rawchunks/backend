@@ -7,6 +7,11 @@ metadata:
     app: export
 spec:
   replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: export
@@ -19,7 +24,7 @@ spec:
         role: system
       containers:
         - name: export
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/export@sha256:d77017b11ea1ffaab4d28f6fb90344a13e666d96b540f3b81f6edd775143a582
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/export@sha256:800b5e8acaa8533c9b0ef2c05c10dce31fa1455989825d0fb9045705cc1aaa10
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8004
@@ -90,6 +95,15 @@ spec:
         runAsGroup: 1000
         seccompProfile:
           type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys:
+            - pod-template-hash
+          labelSelector:
+            matchLabels:
+              app: export
 ---
 apiVersion: v1
 kind: Service

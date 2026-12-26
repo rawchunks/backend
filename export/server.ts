@@ -16,6 +16,48 @@ import {
 } from './iamf.js';
 
 const MAX_ENCODE_BODY_BYTES = 512 * 1024 * 1024;
+const DEFAULT_MAX_CONCURRENT_EXPORTS = 2;
+
+function resolveExportConcurrency(override?: number): number {
+  if (typeof override === 'number' && Number.isInteger(override) && override >= 1) {
+    return override;
+  }
+  const parsed = Number.parseInt(process.env.EXPORT_MAX_CONCURRENCY || '', 10);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 16
+    ? parsed
+    : DEFAULT_MAX_CONCURRENT_EXPORTS;
+}
+
+class Semaphore {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(
+    private readonly limit: number,
+    private readonly maxQueue = limit * 4,
+  ) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      if (this.queue.length >= this.maxQueue) {
+        throw Object.assign(new Error('Export service is temporarily at capacity; retry shortly'), {
+          statusCode: 503,
+        });
+      }
+      await new Promise<void>((resolve) => {
+        this.queue.push(resolve);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.queue.shift();
+      if (next) next();
+    }
+  }
+}
 
 function verifyBearerSecret(
   authHeader: string | undefined,
@@ -48,7 +90,7 @@ function errorStatus(err: unknown): number {
   return 422;
 }
 
-async function handleIamf(request: FastifyRequest, reply: FastifyReply) {
+async function handleIamf(request: FastifyRequest, reply: FastifyReply, limiter: Semaphore) {
   const auth = verifyBearerSecret(request.headers.authorization);
   if (!auth.ok) {
     return reply.status(auth.statusCode).send({ error: auth.error });
@@ -62,7 +104,7 @@ async function handleIamf(request: FastifyRequest, reply: FastifyReply) {
   }
 
   try {
-    const encoded = await encodeIamfAsync(parsed.data);
+    const encoded = await limiter.run(() => encodeIamfAsync(parsed.data));
     reply.header('Content-Type', 'audio/mp4');
     reply.header('Content-Length', String(encoded.bytes));
     reply.header('X-IAMF-Version', IAMF_VERSION);
@@ -81,7 +123,7 @@ async function handleIamf(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
-async function handleAdm(request: FastifyRequest, reply: FastifyReply) {
+async function handleAdm(request: FastifyRequest, reply: FastifyReply, limiter: Semaphore) {
   const auth = verifyBearerSecret(request.headers.authorization);
   if (!auth.ok) {
     return reply.status(auth.statusCode).send({ error: auth.error });
@@ -95,7 +137,7 @@ async function handleAdm(request: FastifyRequest, reply: FastifyReply) {
   }
 
   try {
-    const encoded = await encodeAdmAsync(parsed.data);
+    const encoded = await limiter.run(() => encodeAdmAsync(parsed.data));
     reply.header('Content-Type', 'audio/wav');
     reply.header('Content-Length', String(encoded.bytes));
     reply.header('X-ADM-Format', encoded.format);
@@ -116,7 +158,7 @@ async function handleAdm(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
-async function handleBinaural(request: FastifyRequest, reply: FastifyReply) {
+async function handleBinaural(request: FastifyRequest, reply: FastifyReply, limiter: Semaphore) {
   const auth = verifyBearerSecret(request.headers.authorization);
   if (!auth.ok) {
     return reply.status(auth.statusCode).send({ error: auth.error });
@@ -130,7 +172,7 @@ async function handleBinaural(request: FastifyRequest, reply: FastifyReply) {
   }
 
   try {
-    const rendered = await renderBinauralAsync(parsed.data);
+    const rendered = await limiter.run(() => renderBinauralAsync(parsed.data));
     reply.header('Content-Type', 'audio/wav');
     reply.header('Content-Length', String(rendered.bytes));
     reply.header('X-Binaural-Channels', '2');
@@ -148,11 +190,12 @@ async function handleBinaural(request: FastifyRequest, reply: FastifyReply) {
   }
 }
 
-export function createExportServer(options?: { logger?: boolean }): FastifyInstance {
+export function createExportServer(options?: { logger?: boolean; maxConcurrency?: number }): FastifyInstance {
   const fastify = Fastify({
-    logger: options?.logger ?? !process.env.VITEST,
+    logger: options?.logger ?? false,
     bodyLimit: MAX_ENCODE_BODY_BYTES,
   });
+  const limiter = new Semaphore(resolveExportConcurrency(options?.maxConcurrency));
 
   fastify.get('/health', async () => ({
     status: 'ok',
@@ -164,10 +207,9 @@ export function createExportServer(options?: { logger?: boolean }): FastifyInsta
     formats: EXPORT_FORMATS,
   }));
 
-  fastify.post('/encode', handleIamf);
-  fastify.post('/v1/export/iamf', handleIamf);
-  fastify.post('/v1/export/adm', handleAdm);
-  fastify.post('/v1/export/binaural', handleBinaural);
+  fastify.post('/v1/export/iamf', (req, reply) => handleIamf(req, reply, limiter));
+  fastify.post('/v1/export/adm', (req, reply) => handleAdm(req, reply, limiter));
+  fastify.post('/v1/export/binaural', (req, reply) => handleBinaural(req, reply, limiter));
 
   return fastify;
 }
