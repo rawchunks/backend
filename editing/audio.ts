@@ -1,6 +1,6 @@
 import { isMainThread } from 'node:worker_threads';
 import { decodeToWave, extractAudioPeaks, type Target } from './codec.js';
-import { resolveCompiledWorkerPath } from './pool.js';
+import { isDspPoolInline, resolveCompiledWorkerPath } from './pool.js';
 
 export interface Wave {
   format: number;
@@ -760,7 +760,7 @@ export async function extractPeaks(
   data: Buffer,
   numBins = 512,
 ): Promise<{ mins: number[]; maxs: number[]; duration: number }> {
-  if (isMainThread && !process.env.VITEST && resolveCompiledWorkerPath()) {
+  if (isMainThread && !isDspPoolInline() && resolveCompiledWorkerPath()) {
     return extractAudioPeaks(data, numBins);
   }
   const wav = await decodeWave(data);

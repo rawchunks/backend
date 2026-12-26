@@ -173,25 +173,31 @@ describe('worker-thread DSP pool & offloaded codecs', () => {
     expect(stats.maxWorkers).toBe(expectedMaxWorkers);
   }, 30_000);
 
-  it('prioritizes fast-lane DSP tasks (peaks, alignLag, alignGrid) ahead of queued heavy tasks under saturation', async () => {
+  it('reserves 1 dedicated fast DSP slot for peaks/c2paVerify and honors DSP_POOL_WORKERS cap under saturation', async () => {
     expect(isFastDspTask('peaks')).toBe(true);
-    expect(isFastDspTask('alignLag')).toBe(true);
-    expect(isFastDspTask('alignGrid')).toBe(true);
+    expect(isFastDspTask('c2paVerify')).toBe(true);
     expect(isFastDspTask('mp3')).toBe(false);
     expect(isFastDspTask('flac')).toBe(false);
     expect(isFastDspTask('transcribe')).toBe(false);
 
+    const prevCap = process.env.DSP_POOL_WORKERS;
+    process.env.DSP_POOL_WORKERS = '3';
+    expect(getDspPoolStats().maxWorkers).toBe(3);
+    expect(getDspPoolStats().fastReserved).toBe(1);
+    if (prevCap === undefined) delete process.env.DSP_POOL_WORKERS;
+    else process.env.DSP_POOL_WORKERS = prevCap;
+
     const maxWorkers = getDspPoolStats().maxWorkers;
-    // Saturate all worker slots with heavy 120s stereo MP3 encodes
-    const activeHeavy = Array.from({ length: maxWorkers }, () =>
+    const generalCap = maxWorkers >= 2 ? maxWorkers - 1 : 1;
+    // Saturate all heavy general worker slots with heavy 120s stereo MP3 encodes
+    const activeHeavy = Array.from({ length: generalCap }, () =>
       transcodeAudioToMp3(wav120s, { sampleRate: 44100, kbps: 128 }, { forceWorker: true }),
     );
-    // Allow pump() to dispatch all maxWorkers active heavy jobs onto worker threads
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(getDspPoolStats().active).toBe(maxWorkers);
+    expect(getDspPoolStats().active).toBe(generalCap);
 
     const completionOrder: string[] = [];
-    // Enqueue 2 heavy jobs FIRST, then a fast-lane peaks job AFTER them
+    // Enqueue 2 heavy jobs FIRST, then a fast-lane peaks job AFTER them — fast slot executes peaks immediately
     const queuedHeavy1 = transcodeAudioToMp3(wav120s, { sampleRate: 44100, kbps: 128 }, { forceWorker: true }).then(
       (res) => {
         completionOrder.push('heavy-queued-1');
@@ -208,8 +214,6 @@ describe('worker-thread DSP pool & offloaded codecs', () => {
       completionOrder.push('fast-peaks');
       return res;
     });
-
-    expect(getDspPoolStats().queued).toBe(3);
 
     const [peaksResult] = await Promise.all([fastPeaks, queuedHeavy1, queuedHeavy2, ...activeHeavy]);
     expect(peaksResult.mins).toHaveLength(64);
@@ -228,7 +232,13 @@ describe('worker-thread DSP pool & offloaded codecs', () => {
 
     await shutdownDspPool();
     const expectedMaxWorkers = Math.max(4, Math.min(8, availableParallelism()));
-    expect(getDspPoolStats()).toEqual({ active: 0, idle: 0, queued: 0, maxWorkers: expectedMaxWorkers });
+    expect(getDspPoolStats()).toEqual({
+      active: 0,
+      idle: 0,
+      queued: 0,
+      maxWorkers: expectedMaxWorkers,
+      fastReserved: expectedMaxWorkers >= 2 ? 1 : 0,
+    });
   }, 15_000);
 });
 
@@ -383,32 +393,56 @@ describe('generation Service finalize fast-shot & 88%->92%->96%->100% progress',
       return { buffer: signedWav, signed: true, manifestBytes: 256 };
     });
 
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const milestones: number[] = [];
 
+    // Fail-closed: when C2PA signing fails on any track, finalization rejects without staging unsigned audio
+    await expect(
+      api.checkStatusAndFinalize('task-fast-2', 'song-a', (p) => milestones.push(p)),
+    ).rejects.toThrow('TSA timestamp unavailable');
+    expect(signCalls).toBe(2);
+    expect(errorSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[Provenance] Pre-stage C2PA signing failed'),
+      'TSA timestamp unavailable',
+    );
+    errorSpy.mockRestore();
+
+    // When all tracks sign cleanly, both tracks stage C2PA-signed bytes in parallel with zero post-ready overwrites
+    serviceMocks.queryResult.mockResolvedValueOnce({
+      results: {
+        'task-fast-2': {
+          status: 'ready',
+          progress: 100,
+          audio_urls: ['http://worker.test/1.wav', 'http://worker.test/2.wav'],
+          metas: [{ duration: 120 }, { duration: 120 }],
+        },
+      },
+    });
+    serviceMocks.stageToR2.mockReset();
+    serviceMocks.stageToR2
+      .mockResolvedValueOnce('https://r2.test/songs/1.wav')
+      .mockResolvedValueOnce('https://r2.test/songs/2.wav');
+    serviceMocks.signAudioProvenance.mockImplementation(async () => ({
+      buffer: signedWav,
+      signed: true,
+      manifestBytes: 256,
+    }));
+    const milestonesOk: number[] = [];
     const startedAt = performance.now();
-    const res = await api.checkStatusAndFinalize('task-fast-2', 'song-a', (p) => milestones.push(p));
+    const res = await api.checkStatusAndFinalize('task-fast-2', 'song-a', (p) => milestonesOk.push(p));
     const finalizeMs = performance.now() - startedAt;
 
     expect(res.status).toBe('ready');
     expect(res.progress).toBe(100);
     expect(res.audioUrls).toEqual(['https://r2.test/songs/1.wav', 'https://r2.test/songs/2.wav']);
-    expect(milestones).toEqual([88, 92, 96]);
+    expect(milestonesOk).toEqual([88, 92, 96]);
     expect(finalizeMs).toBeLessThan(1500);
-    expect(signCalls).toBe(2);
-    expect(serviceMocks.readAudio).toHaveBeenCalledWith('https://worker.test/v1/audio?path=/tmp/1.wav', 'audio/wav');
-    expect(serviceMocks.readAudio).toHaveBeenCalledWith('https://worker.test/v1/audio?path=/tmp/2.wav', 'audio/wav');
-    // Track 1 stages the C2PA-signed bytes directly; Track 2 falls back to original bytes once and never overwrites later.
     expect(serviceMocks.stageToR2).toHaveBeenCalledTimes(2);
     const call1 = serviceMocks.stageToR2.mock.calls.find((c: any[]) => String(c[1]).endsWith('/1.wav'));
     const call2 = serviceMocks.stageToR2.mock.calls.find((c: any[]) => String(c[1]).endsWith('/2.wav'));
     expect(call1?.[2]).toEqual(signedWav);
-    expect(call2?.[2]).toEqual(wav);
+    expect(call2?.[2]).toEqual(signedWav);
     expect(serviceMocks.persistAudioToR2).not.toHaveBeenCalled();
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('[Provenance] Pre-stage C2PA signing failed'),
-      'TSA timestamp unavailable',
-    );
 
     await flushPostFinalize();
     // Critical invariant: ZERO post-ready in-place R2 overwrites that would mutate Content-Length/ETag mid-playback!

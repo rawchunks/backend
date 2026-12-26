@@ -3,13 +3,24 @@ import { availableParallelism } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isMainThread, Worker } from 'node:worker_threads';
+import { runtime } from '../config.js';
 
-const MAX_CONCURRENT_WORKERS = Math.max(4, Math.min(8, availableParallelism()));
 const DEFAULT_TIMEOUT_MS = 10_000;
 const IDLE_WORKER_TTL_MS = 30_000;
 const IDLE_ONNX_TTL_MS = 30 * 60_000;
-const FAST_TASKS = new Set<Task>(['peaks', 'alignLag', 'alignGrid']);
+const FAST_TASKS = new Set<Task>(['peaks', 'c2paVerify']);
 const ONNX_TASKS = new Set<Task>(['transcribe', 'polyphony', 'polyphonyGrid']);
+
+export function resolveDspPoolMaxWorkers(): number {
+  const raw = process.env.DSP_POOL_WORKERS?.trim();
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isInteger(parsed) && parsed >= 1) {
+      return Math.max(1, Math.min(16, parsed));
+    }
+  }
+  return Math.max(4, Math.min(8, availableParallelism()));
+}
 
 export type Task =
   | 'transcribe'
@@ -25,11 +36,11 @@ export type Task =
   | 'resample'
   | 'peaks'
   | 'c2pa'
-  | 'alignLag'
-  | 'alignGrid';
+  | 'c2paVerify';
 
 export interface Options {
   forceWorker?: boolean;
+  inline?: boolean;
 }
 
 export interface Stats {
@@ -37,6 +48,7 @@ export interface Stats {
   idle: number;
   queued: number;
   maxWorkers: number;
+  fastReserved: number;
 }
 
 interface Job {
@@ -57,7 +69,7 @@ interface Active {
 interface Slot {
   worker: Worker;
   workerPath: string;
-  onnx: boolean;
+  kind: 'onnx' | 'fast' | 'general';
   busy: boolean;
   disposed: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
@@ -74,6 +86,16 @@ const queue: Job[] = [];
 const onnxQueue: Job[] = [];
 let nextJobId = 0;
 let pumpScheduled = false;
+let inlineModeOverride: boolean | null = null;
+
+/** Clean DI hook so unit tests can execute DSP tasks inline unless `options.forceWorker` is set. */
+export function setDspPoolInline(enabled: boolean): void {
+  inlineModeOverride = enabled;
+}
+
+export function isDspPoolInline(): boolean {
+  return inlineModeOverride ?? runtime.dspPoolInline;
+}
 
 export function isFastDspTask(task: Task): boolean {
   return FAST_TASKS.has(task);
@@ -81,14 +103,6 @@ export function isFastDspTask(task: Task): boolean {
 
 function pendingCount(): number {
   return fastQueue.length + queue.length + onnxQueue.length;
-}
-
-function peekNextGeneralJob(): Job | undefined {
-  return fastQueue[0] ?? queue[0];
-}
-
-function shiftNextGeneralJob(): Job | undefined {
-  return fastQueue.length > 0 ? fastQueue.shift() : queue.shift();
 }
 
 export function resolveCompiledWorkerPath(): string | null {
@@ -123,7 +137,7 @@ function scheduleIdle(slot: Slot): void {
     if (!slot.busy && !slot.disposed) {
       disposeSlot(slot);
     }
-  }, slot.onnx ? IDLE_ONNX_TTL_MS : IDLE_WORKER_TTL_MS);
+  }, slot.kind === 'onnx' ? IDLE_ONNX_TTL_MS : IDLE_WORKER_TTL_MS);
   slot.idleTimer.unref?.();
 }
 
@@ -136,12 +150,12 @@ function failActive(slot: Slot, err: Error): void {
   active.job.reject(err);
 }
 
-function spawnSlot(workerPath: string, onnx: boolean): Slot {
+function spawnSlot(workerPath: string, kind: Slot['kind']): Slot {
   const worker = new Worker(pathToFileURL(workerPath));
   const slot: Slot = {
     worker,
     workerPath,
-    onnx,
+    kind,
     busy: false,
     disposed: false,
     idleTimer: null,
@@ -192,29 +206,71 @@ function spawnSlot(workerPath: string, onnx: boolean): Slot {
 function acquireOnnxSlot(workerPath: string): Slot | null {
   let hasOnnx = false;
   for (const slot of pool) {
-    if (slot.disposed || !slot.onnx) continue;
+    if (slot.disposed || slot.kind !== 'onnx') continue;
     hasOnnx = true;
     if (!slot.busy && slot.workerPath === workerPath) {
       return slot;
     }
   }
   if (!hasOnnx) {
-    return spawnSlot(workerPath, true);
+    return spawnSlot(workerPath, 'onnx');
+  }
+  return null;
+}
+
+/**
+ * Reserves 1 dedicated fast DSP slot whenever `maxWorkers >= 2` so fast tasks (`peaks`,
+ * `c2paVerify`) never suffer head-of-line blocking behind saturated heavy MP3/FLAC encodes.
+ * Fast tasks prefer the dedicated fast slot and can also spill into any idle general slot.
+ */
+function acquireFastSlot(workerPath: string): Slot | null {
+  const maxWorkers = resolveDspPoolMaxWorkers();
+  let hasFastSlot = false;
+  let generalCount = 0;
+  let idleGeneral: Slot | null = null;
+
+  for (const slot of pool) {
+    if (slot.disposed || slot.kind === 'onnx') continue;
+    if (slot.kind === 'fast') {
+      hasFastSlot = true;
+      if (!slot.busy && slot.workerPath === workerPath) {
+        return slot;
+      }
+    } else {
+      generalCount += 1;
+      if (!slot.busy && !idleGeneral && slot.workerPath === workerPath) {
+        idleGeneral = slot;
+      }
+    }
+  }
+
+  if (!hasFastSlot && generalCount < maxWorkers) {
+    return spawnSlot(workerPath, 'fast');
+  }
+  if (idleGeneral) {
+    return idleGeneral;
+  }
+  const totalNonOnnx = generalCount + (hasFastSlot ? 1 : 0);
+  if (totalNonOnnx < maxWorkers) {
+    return spawnSlot(workerPath, 'general');
   }
   return null;
 }
 
 function acquireGeneralSlot(workerPath: string): Slot | null {
+  const maxWorkers = resolveDspPoolMaxWorkers();
+  const fastReserve = maxWorkers >= 2 ? 1 : 0;
+  const maxGeneralSlots = Math.max(1, maxWorkers - fastReserve);
   let generalCount = 0;
   for (const slot of pool) {
-    if (slot.disposed || slot.onnx) continue;
+    if (slot.disposed || slot.kind !== 'general') continue;
     generalCount += 1;
     if (!slot.busy && slot.workerPath === workerPath) {
       return slot;
     }
   }
-  if (generalCount < MAX_CONCURRENT_WORKERS) {
-    return spawnSlot(workerPath, false);
+  if (generalCount < maxGeneralSlots) {
+    return spawnSlot(workerPath, 'general');
   }
   return null;
 }
@@ -261,11 +317,18 @@ function pump(): void {
     onnxQueue.shift();
     dispatchToSlot(slot, next);
   }
-  while (fastQueue.length + queue.length > 0) {
-    const next = peekNextGeneralJob()!;
+  while (fastQueue.length > 0) {
+    const next = fastQueue[0]!;
+    const slot = acquireFastSlot(next.workerPath);
+    if (!slot) break;
+    fastQueue.shift();
+    dispatchToSlot(slot, next);
+  }
+  while (queue.length > 0) {
+    const next = queue[0]!;
     const slot = acquireGeneralSlot(next.workerPath);
-    if (!slot) return;
-    shiftNextGeneralJob();
+    if (!slot) break;
+    queue.shift();
     dispatchToSlot(slot, next);
   }
 }
@@ -278,11 +341,13 @@ export function getDspPoolStats(): Stats {
     if (slot.busy) active += 1;
     else idle += 1;
   }
+  const maxWorkers = resolveDspPoolMaxWorkers();
   return {
     active,
     idle,
     queued: pendingCount(),
-    maxWorkers: MAX_CONCURRENT_WORKERS,
+    maxWorkers,
+    fastReserved: maxWorkers >= 2 ? 1 : 0,
   };
 }
 
@@ -291,8 +356,12 @@ export async function shutdownDspPool(): Promise<void> {
     const pending = onnxQueue.shift()!;
     pending.reject(new Error(`Audio processing pool shut down before running '${pending.task}'`));
   }
-  while (fastQueue.length + queue.length > 0) {
-    const pending = shiftNextGeneralJob()!;
+  while (fastQueue.length > 0) {
+    const pending = fastQueue.shift()!;
+    pending.reject(new Error(`Audio processing pool shut down before running '${pending.task}'`));
+  }
+  while (queue.length > 0) {
+    const pending = queue.shift()!;
     pending.reject(new Error(`Audio processing pool shut down before running '${pending.task}'`));
   }
   const slots = Array.from(pool);
@@ -321,7 +390,8 @@ export function runDspTask<T>(
   timeoutMs = DEFAULT_TIMEOUT_MS,
   options?: Options,
 ): Promise<T> {
-  const shouldUseWorker = isMainThread && (Boolean(options?.forceWorker) || !process.env.VITEST);
+  const forceInline = Boolean(options?.inline) || (isDspPoolInline() && !options?.forceWorker);
+  const shouldUseWorker = isMainThread && !forceInline;
   const workerPath = shouldUseWorker ? resolveCompiledWorkerPath() : null;
   if (!workerPath) {
     return Promise.resolve().then(fallback);

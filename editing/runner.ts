@@ -17,7 +17,6 @@ import {
   sliceAndFadePcm,
   tilePcmToDuration,
 } from './codec.js';
-import { alignVocalEnvelope, estimateCoherentBeatGrid } from './envelope.js';
 import type { Task } from './pool.js';
 
 interface Request {
@@ -130,38 +129,22 @@ function collectTransferList(value: unknown): ArrayBuffer[] {
     }
     return [];
   }
-  if (value && typeof value === 'object' && 'buffer' in value) {
-    const inner = (value as { buffer?: unknown }).buffer;
-    if (
-      inner instanceof Uint8Array &&
-      inner.byteOffset === 0 &&
-      inner.byteLength === inner.buffer.byteLength &&
-      inner.buffer instanceof ArrayBuffer
-    ) {
-      return [inner.buffer];
+  if (value && typeof value === 'object') {
+    const list: ArrayBuffer[] = [];
+    for (const key of ['buffer', 'sidecar', 'frameProbs'] as const) {
+      if (key in value) {
+        const inner = (value as Record<string, unknown>)[key];
+        if (
+          (inner instanceof Uint8Array || inner instanceof Float32Array) &&
+          inner.byteOffset === 0 &&
+          inner.byteLength === inner.buffer.byteLength &&
+          inner.buffer instanceof ArrayBuffer
+        ) {
+          list.push(inner.buffer);
+        }
+      }
     }
-  }
-  if (value && typeof value === 'object' && 'alignedWav' in value) {
-    const inner = (value as { alignedWav?: unknown }).alignedWav;
-    if (
-      inner instanceof Uint8Array &&
-      inner.byteOffset === 0 &&
-      inner.byteLength === inner.buffer.byteLength &&
-      inner.buffer instanceof ArrayBuffer
-    ) {
-      return [inner.buffer];
-    }
-  }
-  if (value && typeof value === 'object' && 'frameProbs' in value) {
-    const inner = (value as { frameProbs?: unknown }).frameProbs;
-    if (
-      inner instanceof Float32Array &&
-      inner.byteOffset === 0 &&
-      inner.byteLength === inner.buffer.byteLength &&
-      inner.buffer instanceof ArrayBuffer
-    ) {
-      return [inner.buffer];
-    }
+    return list;
   }
   return [];
 }
@@ -270,18 +253,21 @@ async function executeTask(task: Task, payload: any): Promise<unknown> {
       payload.mimeType,
       payload.meta,
       materials,
+      payload.mode ? { mode: payload.mode } : undefined,
     );
     return {
       buffer: signed.buffer,
       signed: signed.signed,
+      ...(signed.mode ? { mode: signed.mode } : {}),
+      ...(signed.sidecar ? { sidecar: signed.sidecar } : {}),
       ...(signed.manifestBytes !== undefined ? { manifestBytes: signed.manifestBytes } : {}),
     };
   }
-  if (task === 'alignLag') {
-    return alignVocalEnvelope(toBuffer(payload.referenceWav), toBuffer(payload.targetWav), payload.options);
-  }
-  if (task === 'alignGrid') {
-    return estimateCoherentBeatGrid(toBuffer(payload.wav), payload.options);
+  if (task === 'c2paVerify') {
+    const { readProvenance } = await import('../generation/provenance.js');
+    const rootCert = payload.rootCertPem ? toBuffer(payload.rootCertPem) : null;
+    const sidecar = payload.sidecar ? toBuffer(payload.sidecar) : null;
+    return readProvenance(toBuffer(payload.audio), payload.mimeType, rootCert, sidecar);
   }
   throw new Error(`Unsupported audio processing task: ${String(task)}`);
 }
