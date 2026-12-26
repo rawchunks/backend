@@ -15,10 +15,50 @@ const CONTAINER_NAME = 'checks';
 const SAMPLES_CONTAINER_NAME = 'samples';
 const ALLOWLIST_BUCKET_NAME = 'allowlist';
 const CONTAINER_REGION = 'us-west-2';
-const CALLBACK_URL = 'https://api.rawchunks.space/api/checks/webhook';
+const DEFAULT_API_BASE_URL = 'https://api.rawchunks.space';
 const REQUEST_TIMEOUT_MS = 30_000;
+const UPLOAD_RETRY_DELAY_MS = 400;
 const CREATE_PUT_RETRY_DELAYS_MS = [500, 1000, 2000] as const;
 const VALID_REGIONS = new Set(['eu-west-1', 'us-west-2', 'ap-southeast-1']);
+
+function resolveCallbackUrl(): string {
+  const base = (process.env.API_BASE_URL || DEFAULT_API_BASE_URL).trim().replace(/\/+$/, '');
+  return `${base}/api/checks/webhook`;
+}
+
+function isRetryableUploadStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function postUploadWithBoundedRetry(
+  fetchFn: typeof fetch,
+  url: string,
+  token: string,
+  buildForm: () => FormData,
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+        },
+        body: buildForm(),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (res.ok || !isRetryableUploadStatus(res.status) || attempt === 1) {
+        return res;
+      }
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 1) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, UPLOAD_RETRY_DELAY_MS));
+  }
+  throw lastErr;
+}
 
 export interface Container {
   id: number;
@@ -176,9 +216,10 @@ export async function resolveContainer(fetchFn: typeof fetch = fetch): Promise<C
     const listJson = (await listRes.json().catch(() => null)) as { data?: Raw[] } | null;
     const rows = Array.isArray(listJson?.data) ? listJson.data : [];
     const checkRows = rows.filter((row) => cleanText(row?.name) !== SAMPLES_CONTAINER_NAME);
+    const callbackUrl = resolveCallbackUrl();
     const matched =
       checkRows.find((row) => cleanText(row?.name) === CONTAINER_NAME) ??
-      checkRows.find((row) => cleanText(row?.callback_url) === CALLBACK_URL) ??
+      checkRows.find((row) => cleanText(row?.callback_url) === callbackUrl) ??
       checkRows.find((row) => finiteNumber(row?.engine) === 3);
 
     let resolved = parseContainerRecord(matched, callbackSecret);
@@ -193,7 +234,7 @@ export async function resolveContainer(fetchFn: typeof fetch = fetch): Promise<C
           audio_type: 'linein',
           engine: 3,
           policy: { type: 'traverse', interval: 0, rec_length: 10 },
-          callback_url: CALLBACK_URL,
+          callback_url: callbackUrl,
           deepright: 0,
         }),
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -216,7 +257,7 @@ export async function resolveContainer(fetchFn: typeof fetch = fetch): Promise<C
           audio_type: 'linein',
           engine: 3,
           policy: { type: 'traverse', interval: 0, rec_length: 10 },
-          callback_url: CALLBACK_URL,
+          callback_url: callbackUrl,
           callback_sign_secret: { kid: CONTAINER_NAME, secret: callbackSecret },
           deepright: 0,
         },
@@ -312,7 +353,7 @@ export function samplesContainerDrifted(raw: Raw, allowlistBucketId: number): bo
   if (!deepright) return true;
   if (finiteNumber(raw.engine) !== 3) return true;
   if (cleanText(raw.audio_type) !== 'linein') return true;
-  if (cleanText(raw.callback_url) !== CALLBACK_URL) return true;
+  if (cleanText(raw.callback_url) !== resolveCallbackUrl()) return true;
 
   if (
     !policy ||
@@ -368,7 +409,7 @@ export async function resolveSamplesContainer(fetchFn: typeof fetch = fetch): Pr
       audio_type: 'linein',
       engine: 3,
       policy: { type: 'traverse', interval: 0, rec_length: 10 },
-      callback_url: CALLBACK_URL,
+      callback_url: resolveCallbackUrl(),
       callback_sign_secret: { kid: CONTAINER_NAME, secret: callbackSecret },
       deepright: 1,
     };
@@ -448,21 +489,14 @@ export async function submitAudio(
   const container = await resolveContainer(fetchFn);
   const mp3 = await transcode(buffer, contentType, checkId);
 
-  const form = new FormData();
   const filename = `${checkId}.mp3`;
-  form.append('data_type', 'audio');
-  form.append('name', filename);
-  form.append('file', new Blob([new Uint8Array(mp3)], { type: 'audio/mpeg' }), filename);
-
   const url = `https://api-${container.region}.acrcloud.com/api/fs-containers/${container.id}/files`;
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    },
-    body: form,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  const res = await postUploadWithBoundedRetry(fetchFn, url, token, () => {
+    const form = new FormData();
+    form.append('data_type', 'audio');
+    form.append('name', filename);
+    form.append('file', new Blob([new Uint8Array(mp3)], { type: 'audio/mpeg' }), filename);
+    return form;
   });
   if (!res.ok) {
     throw Object.assign(new Error(`Scan submission failed (${res.status})`), { statusCode: 502 });
@@ -512,21 +546,14 @@ export async function submitSampleAudio(
   const token = readPat();
   const container = await resolveSamplesContainer(fetchFn);
 
-  const form = new FormData();
   const filename = `${scanId}.mp3`;
-  form.append('data_type', 'audio');
-  form.append('name', filename);
-  form.append('file', new Blob([new Uint8Array(mp3Buffer)], { type: 'audio/mpeg' }), filename);
-
   const url = `https://api-${container.region}.acrcloud.com/api/fs-containers/${container.id}/files`;
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    },
-    body: form,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  const res = await postUploadWithBoundedRetry(fetchFn, url, token, () => {
+    const form = new FormData();
+    form.append('data_type', 'audio');
+    form.append('name', filename);
+    form.append('file', new Blob([new Uint8Array(mp3Buffer)], { type: 'audio/mpeg' }), filename);
+    return form;
   });
   if (!res.ok) {
     throw Object.assign(new Error(`Sample scan submission failed (${res.status})`), { statusCode: 502 });
@@ -590,21 +617,14 @@ export async function uploadToAllowlistBucket(
   const ext = extensionForMime(contentType);
   const fileName = `allowlist-${randomUUID()}.${ext}`;
 
-  const form = new FormData();
-  form.append('data_type', 'audio');
-  form.append('title', input.title);
-  form.append('user_defined', JSON.stringify(input.metadata));
-  form.append('file', new Blob([new Uint8Array(input.buffer)], { type: contentType }), fileName);
-
   const url = `https://api-${bucket.region}.acrcloud.com/api/buckets/${bucket.id}/files`;
-  const res = await fetchFn(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      Accept: 'application/json',
-    },
-    body: form,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  const res = await postUploadWithBoundedRetry(fetchFn, url, token, () => {
+    const form = new FormData();
+    form.append('data_type', 'audio');
+    form.append('title', input.title);
+    form.append('user_defined', JSON.stringify(input.metadata));
+    form.append('file', new Blob([new Uint8Array(input.buffer)], { type: contentType }), fileName);
+    return form;
   });
   if (!res.ok) {
     throw Object.assign(new Error(`Allowlist upload failed (${res.status})`), { statusCode: 502 });

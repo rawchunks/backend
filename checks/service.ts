@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
 import { bindTaskPayment, finalizePayment, settleTaskPayment } from '../broker/payment.js';
 import { publishCheck, withJobLock } from '../broker/valkey.js';
-import { getBlob } from '../databases/dag.js';
+import { getBlob, hasSongBlob } from '../databases/dag.js';
 import type { Check, Scope } from '../databases/schema/checks.js';
 import type { Song } from '../databases/schema/songs.js';
 import { listStemsBySong } from '../databases/stems.js';
@@ -147,6 +147,9 @@ export class ChecksService {
         return verifiedUrl;
       }
       if (owned.chunkHash) {
+        if (await hasSongBlob(song.id, owned.chunkHash)) {
+          return verifiedUrl;
+        }
         const blob = await getBlob(owned.chunkHash);
         if (blob && blob.song_id === song.id) {
           return verifiedUrl;

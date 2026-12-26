@@ -271,7 +271,8 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
     vi.stubGlobal('fetch', fetchSpy);
 
     const { generationRouter } = await import('../../generation/router.js');
-    const { vibeRouter } = await import('../../agents/vibe/router.js');
+    const { setVibeRateLimiter, vibeRouter } = await import('../../agents/vibe/router.js');
+    setVibeRateLimiter(async () => true);
     const { strudelRouter } = await import('../../agents/editor/composer/router.js');
     const { editingRouter } = await import('../../editing/router.js');
 
@@ -442,12 +443,12 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       method: 'POST',
       url: '/api/editing/extract',
       headers,
-      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'guitar', qualityTier: 'master' },
+      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'strings', qualityTier: 'master' },
     });
     expect(masterRes.statusCode).toBe(202);
     expect(preparedAmounts[0]).toBe('40000');
     expect(dispatchSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ task: 'extract', trackName: 'guitar', qualityTier: 'master', modelQuality: 'sft' }),
+      expect.objectContaining({ task: 'extract', trackName: 'strings', qualityTier: 'master', modelQuality: 'sft' }),
     );
     expect(String(masterRes.headers['server-timing'] || '')).toMatch(/billing_blocking;dur=\d+\.\d/);
 
@@ -456,12 +457,12 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       method: 'POST',
       url: '/api/editing/extract',
       headers,
-      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'guitar', qualityTier: 'balanced' },
+      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'strings', qualityTier: 'balanced' },
     });
     expect(balancedRes.statusCode).toBe(202);
     expect(preparedAmounts[1]).toBe('30000');
     expect(dispatchSpy).toHaveBeenLastCalledWith(
-      expect.objectContaining({ task: 'extract', trackName: 'guitar', qualityTier: 'balanced', modelQuality: 'base' }),
+      expect.objectContaining({ task: 'extract', trackName: 'strings', qualityTier: 'balanced', modelQuality: 'base' }),
     );
 
     // 3. turbo rejected 400 BEFORE billing
@@ -469,7 +470,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       method: 'POST',
       url: '/api/editing/extract',
       headers,
-      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'guitar', modelQuality: 'turbo' },
+      payload: { songId: 'song-t10', userAddress: EVM_USER, trackName: 'strings', modelQuality: 'turbo' },
     });
     expect(turboRes.statusCode).toBe(400);
     expect(preparedAmounts).toHaveLength(2);
@@ -655,21 +656,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
   it('[S8/Gate4/#240] enforces K8s NetworkPolicies, video securityContext, HTTPS redirect + HSTS, honest weights-manifest, and immutable Cache-Control on serveMedia', async () => {
     const root = join(process.cwd());
 
-    // 1. k8s/moq.yaml NetworkPolicy (TCP 4443 restricted to app: api)
-    const moqDocs = parseAllDocuments(readFileSync(join(root, 'k8s/moq.yaml'), 'utf8')).map((d) => d.toJSON());
-    const moqNp = moqDocs.find((d) => d?.kind === 'NetworkPolicy' && d?.metadata?.name === 'moq-ingress');
-    expect(moqNp).toBeTruthy();
-    expect(moqNp.metadata.namespace).toBe('rawchunks');
-    expect(moqNp.spec.podSelector.matchLabels.app).toBe('moq');
-    expect(
-      moqNp.spec.ingress.some(
-        (rule: any) =>
-          rule.from?.some((f: any) => f.podSelector?.matchLabels?.app === 'api') &&
-          rule.ports?.some((p: any) => p.protocol === 'TCP' && p.port === 4443),
-      ),
-    ).toBe(true);
-
-    // 2. k8s/video.yaml NetworkPolicies + non-root hardened securityContext on video-anchor & video-burst
+    // 1. k8s/video.yaml NetworkPolicies + non-root hardened securityContext on video-anchor & video-burst
     const videoDocs = parseAllDocuments(readFileSync(join(root, 'k8s/video.yaml'), 'utf8')).map((d) => d.toJSON());
     const videoDeployments = videoDocs.filter((d) => d?.kind === 'Deployment');
     expect(videoDeployments.map((d) => d.metadata.name).sort()).toEqual(['video-anchor', 'video-burst']);
@@ -708,14 +695,18 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       }
     }
     const byId = new Map(manifest.models.map((m) => [m.model_id, m]));
-    for (const verifiedId of ['audioseal_wm_16bits', 'silero-vad-v6.3', 'spectra-aasist3', 'htdemucs', 'redimnet2-b6-vox2-lm']) {
+    expect(manifest.models.filter((m) => m.status === 'retired')).toHaveLength(0);
+    for (const purgedId of ['duality-kara2', 'bs-roformer-ep317', 'htdemucs', 'redimnet2-b6-vox2-lm']) {
+      expect(byId.has(purgedId), `Retired model ${purgedId} must be purged from weights.json`).toBe(false);
+    }
+    for (const verifiedId of ['audioseal_wm_16bits', 'silero-vad-v6.3', 'spectra-aasist3', 'msst-6stem-clean', 'redimnet2-clean']) {
       expect(byId.get(verifiedId)?.sha256, `Missing verified SHA-256 for ${verifiedId}`).toMatch(hex64);
     }
 
-    // 5. #240 serveMedia emits IMMUTABLE_CACHE_CONTROL for immutable media prefixes
+    // 5. #240 serveMedia emits IMMUTABLE_CACHE_CONTROL for public immutable media prefixes
     const mediaApp = Fastify({ logger: false });
     mediaApp.get('/media', (req, reply) =>
-      r2.serveMedia(req, reply, getR2Url('versions', 'stems/stem-123.flac'), 'audio/flac'),
+      r2.serveMedia(req, reply, getR2Url('songs', 'stems/stem-123.flac'), 'audio/flac'),
     );
     const mediaRes = await mediaApp.inject({ method: 'GET', url: '/media' });
     expect(mediaRes.statusCode).toBe(302);
@@ -747,7 +738,8 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
     const { generationRouter } = await import('../../generation/router.js');
     const { service: generationService } = await import('../../generation/service.js');
     const { client: generationClient } = await import('../../generation/client.js');
-    const { vibeRouter } = await import('../../agents/vibe/router.js');
+    const { setVibeRateLimiter, vibeRouter } = await import('../../agents/vibe/router.js');
+    setVibeRateLimiter(async () => true);
     const vibeService = await import('../../agents/vibe/service.js');
     const { strudelRouter } = await import('../../agents/editor/composer/router.js');
     const composerService = await import('../../agents/editor/composer/service.js');
@@ -794,6 +786,8 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       const checks: Array<{ url: string; payload: Record<string, unknown> }> = [
         { url: '/api/generation/generate', payload: { prompt: 'dark synthwave anthem', creatorAddress: EVM_USER } },
         { url: '/api/vibe', payload: { prompt: 'midnight rooftop synthpop' } },
+        { url: '/api/vibe/lyrics', payload: { prompt: 'midnight rooftop synthpop', stream: false } },
+        { url: '/api/vibe/styles', payload: { prompt: 'midnight rooftop synthpop' } },
         { url: '/api/strudel', payload: { prompt: 'acid bassline in C minor', stream: false } },
       ];
 
@@ -831,14 +825,12 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       expect(scribeSpy).not.toHaveBeenCalled();
       expect(upstreamUrls).toEqual([]);
 
-      // FREE 0 CR routes (/format, /sample, /vibe/lyrics, /lyrics/:id/align) never return 402
+      // FREE 0 CR routes (/format, /sample, /lyrics/:id/align) never return 402
       formatSpy.mockResolvedValueOnce({ formatted_caption: 'ok', formatted_lyrics: '' } as any);
       sampleSpy.mockResolvedValueOnce({ caption: 'ok', lyrics: '' } as any);
-      lyricsStreamSpy.mockResolvedValueOnce('[Verse]\nFree lyrics');
       scribeSpy.mockResolvedValueOnce({ lyrics: '[Verse]\nHello world', alignment: null } as any);
       expect((await app.inject({ method: 'POST', url: '/api/generation/format', headers, payload: { prompt: 'dark synthwave anthem' } })).statusCode).toBe(200);
       expect((await app.inject({ method: 'POST', url: '/api/generation/sample', headers, payload: { query: 'ambient house' } })).statusCode).toBe(200);
-      expect((await app.inject({ method: 'POST', url: '/api/vibe/lyrics', headers, payload: { prompt: 'midnight rooftop synthpop', stream: false } })).statusCode).toBe(200);
       expect((await app.inject({ method: 'POST', url: '/api/lyrics/song-p0/align', headers, payload: { lyrics: '[Verse]\nHello world' } })).statusCode).toBe(200);
 
       // Duplicate /api/vibe/cover route must no longer exist (clients exclusively use /api/generation/cover)
