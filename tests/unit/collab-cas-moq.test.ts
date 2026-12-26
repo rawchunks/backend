@@ -48,12 +48,6 @@ import {
   RoomHub,
   WS_FRAME_LORO,
   WS_FRAME_OPUS,
-  clearMoqCertHashCache,
-  fetchMoqCertHash,
-  notifyMoqClose,
-  notifyMoqKick,
-  notifyMoqUnrevoke,
-  resolveMoqRelayUrl,
   roomHub,
   roomsRouter,
   signRoomTicket,
@@ -71,7 +65,6 @@ const savedEnv: Record<string, string | undefined> = {};
 beforeEach(() => {
   vi.clearAllMocks();
   clearChunkCache();
-  clearMoqCertHashCache();
   savedEnv.CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
   savedEnv.CF_API_TOKEN = process.env.CF_API_TOKEN;
   savedEnv.CF_GLOBAL_TOKEN = process.env.CF_GLOBAL_TOKEN;
@@ -119,33 +112,13 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     verifyDoc.free();
   });
 
-  it('issues strict kixelated/moq HS256 JWTs verified by both moq-relay and RoomHub and fetches live cert hash', async () => {
-    process.env.THIRDWEB_WEBHOOK_SECRET = 'moq-parity-secret-2026';
+  it('issues strict room HS256 JWTs verified by RoomHub and enforces viewer read-only permissions', async () => {
+    process.env.THIRDWEB_WEBHOOK_SECRET = 'room-parity-secret-2026';
 
-    // Cloudflare Workers shim must be gone; GKE kixelated/moq manifests & endpoint must be active
+    // Standalone MoQ relay and edge shim must be retired
     expect(existsSync(new URL('../../edge/moq', import.meta.url))).toBe(false);
-    const moqYaml = readFileSync(new URL('../../k8s/moq.yaml', import.meta.url), 'utf8');
-    expect(moqYaml).toContain('role: system');
-    expect(moqYaml).toContain('runAsNonRoot: true');
-    expect(moqYaml).toContain('readOnlyRootFilesystem: true');
-    expect(moqYaml).toContain('THIRDWEB_WEBHOOK_SECRET');
-    expect(moqYaml).not.toContain('ROOM_TICKET_SECRET');
-    expect(moqYaml).not.toContain('MOQ_RELAY_URL');
-    expect(moqYaml).toContain('name: moq-quic');
-    expect(moqYaml).toContain('type: LoadBalancer');
-    expect(moqYaml).toContain('protocol: UDP');
-    expect(moqYaml).toContain('sessionAffinity: ClientIP');
-    expect(moqYaml).toContain('defaultMode: 0400');
-
-    const startSh = readFileSync(new URL('../../moq/start.sh', import.meta.url), 'utf8');
-    expect(startSh).toContain('--internal-listen 127.0.0.1:4441');
-    expect(startSh).toContain('--internal-upstream http://127.0.0.1:4441');
-    expect(startSh).toContain('--revalidate 15s');
-    expect(startSh).toContain('--expires 10m');
-
-    const relayUrl = resolveMoqRelayUrl();
-    expect(relayUrl).toMatch(/^https:\/\/.+:4443$/);
-    expect(relayUrl).not.toContain('workers.dev');
+    expect(existsSync(new URL('../../k8s/moq.yaml', import.meta.url))).toBe(false);
+    expect(existsSync(new URL('../../moq/Dockerfile', import.meta.url))).toBe(false);
 
     const editorTicket = signRoomTicket({
       songId: 'sng-live-1',
@@ -159,10 +132,6 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     expect(header).toEqual({ alg: 'HS256', typ: 'JWT', kid: 'rawchunks' });
 
     const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-    const allowedMoqAuthKeys = new Set(['root', 'publish', 'subscribe', 'exp', 'iat', 'nbf', 'jti', 'iss', 'sub']);
-    for (const k of Object.keys(claims)) {
-      expect(allowedMoqAuthKeys.has(k)).toBe(true);
-    }
     expect(claims).toMatchObject({
       root: 'session/sng-live-1',
       publish: ['**'],
@@ -171,57 +140,9 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
       iss: 'rawchunks:editor',
     });
 
-    // Byte-exact JWK HS256 parity with backend/moq/start.sh (unversioned domain tag)
-    const derivedKey = createHmac('sha256', 'moq-parity-secret-2026').update('room-ticket').digest();
+    const derivedKey = createHmac('sha256', 'room-parity-secret-2026').update('room-ticket').digest();
     const expectedSig = createHmac('sha256', derivedKey).update(`${parts[0]}.${parts[1]}`).digest('base64url');
     expect(parts[2]).toBe(expectedSig);
-
-    // Signed MoQ /kick notification carries valid HMAC over kick:songId:target:ts
-    const kickFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ kicked: true }), { status: 200 }));
-    const kickResult = await notifyMoqKick('sng-live-1', '0x1111111111111111111111111111111111111111', {
-      relayUrl: 'http://moq:4443',
-      fetchImpl: kickFetch as unknown as typeof fetch,
-    });
-    expect(kickResult).toEqual({ notified: true, status: 200 });
-    expect(kickFetch).toHaveBeenCalledWith(
-      'http://moq:4443/session/sng-live-1/kick',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    const kickHeaders = (kickFetch.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
-    const expectedKickSig = createHmac('sha256', derivedKey)
-      .update(`kick:sng-live-1:0x1111111111111111111111111111111111111111:${kickHeaders['x-room-kick-ts']}`)
-      .digest('hex');
-    expect(kickHeaders['x-room-kick-sig']).toBe(expectedKickSig);
-
-    // Signed MoQ /unrevoke notification carries valid HMAC over unrevoke:songId:target:ts
-    const unrevokeFetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ unrevoked: true }), { status: 200 }));
-    const unrevokeResult = await notifyMoqUnrevoke('sng-live-1', '0x1111111111111111111111111111111111111111', {
-      relayUrl: 'http://moq:4443',
-      fetchImpl: unrevokeFetch as unknown as typeof fetch,
-    });
-    expect(unrevokeResult).toEqual({ notified: true, status: 200 });
-    expect(unrevokeFetch).toHaveBeenCalledWith(
-      'http://moq:4443/session/sng-live-1/unrevoke',
-      expect.objectContaining({ method: 'POST' }),
-    );
-    const unrevokeHeaders = (unrevokeFetch.mock.calls[0][1] as RequestInit).headers as Record<string, string>;
-    const expectedUnrevokeSig = createHmac('sha256', derivedKey)
-      .update(`unrevoke:sng-live-1:0x1111111111111111111111111111111111111111:${unrevokeHeaders['x-room-unrevoke-ts']}`)
-      .digest('hex');
-    expect(unrevokeHeaders['x-room-unrevoke-sig']).toBe(expectedUnrevokeSig);
-
-    // RoomHub.unrevokeUserAsync clears local revocation and notifies MoQ /unrevoke
-    const unrevokeHub = new RoomHub();
-    unrevokeHub.kickUser('sng-live-1', '0x1111111111111111111111111111111111111111');
-    expect(unrevokeHub.isLocallyRevoked('sng-live-1', '0x1111111111111111111111111111111111111111')).toBe(true);
-    const hubUnrevoke = await unrevokeHub.unrevokeUserAsync(
-      'sng-live-1',
-      '0x1111111111111111111111111111111111111111',
-      { relayUrl: 'http://moq:4443', fetchImpl: unrevokeFetch as unknown as typeof fetch },
-    );
-    expect(hubUnrevoke).toEqual({ unrevoked: true, moqNotified: true });
-    expect(unrevokeHub.isLocallyRevoked('sng-live-1', '0x1111111111111111111111111111111111111111')).toBe(false);
-    unrevokeHub.closeAll();
 
     expect(verifyRoomTicket(editorTicket, 'sng-live-1')).toMatchObject({
       songId: 'sng-live-1',
@@ -230,7 +151,7 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     });
     expect(verifyRoomTicket(editorTicket, 'other-song')).toBeNull();
 
-    // Viewer ticket must omit `publish` (subscribe-only enforced by moq-relay!)
+    // Viewer ticket must omit `publish`
     const viewerTicket = signRoomTicket({
       songId: 'sng-live-1',
       userAddress: '0x2222222222222222222222222222222222222222',
@@ -248,19 +169,7 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     // Wrong signing secret rejects ticket
     process.env.THIRDWEB_WEBHOOK_SECRET = 'wrong-secret';
     expect(verifyRoomTicket(editorTicket, 'sng-live-1')).toBeNull();
-    process.env.THIRDWEB_WEBHOOK_SECRET = 'moq-parity-secret-2026';
-
-    // Internal /certificate.sha256 fetch validates 64-char hex SHA-256 hash
-    const validHash = 'a1'.repeat(32);
-    const okFetch = vi.fn().mockResolvedValue(new Response(`${validHash.toUpperCase()}\n`, { status: 200 }));
-    expect(await fetchMoqCertHash(okFetch as unknown as typeof fetch)).toBe(validHash);
-    expect(okFetch).toHaveBeenCalledWith('http://moq:4443/certificate.sha256', expect.objectContaining({ method: 'GET' }));
-
-    const badFetch = vi.fn().mockResolvedValue(new Response('not-a-sha256', { status: 200 }));
-    expect(await fetchMoqCertHash(badFetch as unknown as typeof fetch)).toBeUndefined();
-
-    const downFetch = vi.fn().mockRejectedValue(new Error('ECONNREFUSED'));
-    expect(await fetchMoqCertHash(downFetch as unknown as typeof fetch)).toBeUndefined();
+    process.env.THIRDWEB_WEBHOOK_SECRET = 'room-parity-secret-2026';
   });
 
   it('issues real S3v4 presigned PUT/GET URLs using canonical R2 public domains and deduplicates on POST /chunks/presign', async () => {
@@ -325,7 +234,7 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
       }),
     ).rejects.toMatchObject({ statusCode: 400 });
 
-    // Token credential resolution prefers CF_API_TOKEN (least-privilege) over CF_GLOBAL_TOKEN
+    // Token credential resolution prefers CF_GLOBAL_TOKEN (R2 Account API token) over CF_API_TOKEN
     process.env.CF_ACCOUNT_ID = 'acc-live-1';
     process.env.CF_GLOBAL_TOKEN = 'global-r2-token-secret';
     process.env.CF_API_TOKEN = 'user-only-token-secret';
@@ -334,7 +243,7 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     expect(m.r2Request).toHaveBeenCalledWith(
       'https://api.cloudflare.com/client/v4/accounts/acc-live-1/tokens/verify',
       expect.objectContaining({
-        headers: { Authorization: 'Bearer user-only-token-secret' },
+        headers: { Authorization: 'Bearer global-r2-token-secret' },
       }),
       expect.any(Function),
     );
@@ -419,10 +328,9 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
       await app.close();
     }
 
-    // Verify MoQ relay hostname derivation (never raw IP 35.193.189.238) and WS binary frame constants
-    process.env.PROJECT_DOMAIN = 'rawchunks.space';
-    expect(resolveMoqRelayUrl()).toBe('https://moq.rawchunks.space:4443');
-    expect(resolveMoqRelayUrl()).not.toContain('35.193.189.238');
+    // Verify WS binary frame constants (standalone MoQ relay retired)
+    expect(existsSync(new URL('../../k8s/moq.yaml', import.meta.url))).toBe(false);
+    expect(existsSync(new URL('../../moq/Dockerfile', import.meta.url))).toBe(false);
     expect(WS_FRAME_LORO).toBe(0x01);
     expect(WS_FRAME_OPUS).toBe(0x02);
 
@@ -534,45 +442,9 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     podB.leave('sng-cross-pod', 'peer-b-listener');
   });
 
-  it('[Slice 2.3] upgrades moq-relay to 0.22.2, wires VALKEY_REQUESTS_SERVICE_URI, and bridges RoomHub kick/unrevoke/close with MoQ gate', async () => {
-    process.env.THIRDWEB_WEBHOOK_SECRET = 'moq-slice23-secret-2026';
-    const derivedKey = createHmac('sha256', 'moq-slice23-secret-2026').update('room-ticket').digest();
+  it('[Slice 2.3] synchronizes RoomHub kick/unrevoke/close across pods and guards /kick and /close routes', async () => {
+    process.env.THIRDWEB_WEBHOOK_SECRET = 'room-slice23-secret-2026';
 
-    // 1. moq/Dockerfile pins moq-relay 0.22.2 + exact verified SHA-256; moq/start.sh forwards VALKEY_REQUESTS_SERVICE_URI
-    const moqDockerfile = readFileSync(new URL('../../moq/Dockerfile', import.meta.url), 'utf8');
-    expect(moqDockerfile).toContain('ARG MOQ_RELAY_VERSION=0.22.2');
-    expect(moqDockerfile).toContain('ARG MOQ_RELAY_SHA256=c5a9cf6a24ea9f14ad96fa892c9e83b64cbe4cd3650a27671db5f8066a83c705');
-    expect(moqDockerfile).not.toContain('0.22.1');
-    const startSh = readFileSync(new URL('../../moq/start.sh', import.meta.url), 'utf8');
-    expect(startSh).toContain('VALKEY_REQUESTS_SERVICE_URI="${VALKEY_REQUESTS_SERVICE_URI:-}"');
-
-    // 2. notifyMoqClose signs close:<songId>:*:<ts> and sends active userAddresses
-    const closeCalls: Array<{ url: string; headers: Record<string, string>; body: any }> = [];
-    const moqFetch = vi.fn(async (url: string, init?: RequestInit) => {
-      closeCalls.push({
-        url,
-        headers: (init?.headers ?? {}) as Record<string, string>,
-        body: init?.body ? JSON.parse(String(init.body)) : {},
-      });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    });
-
-    const closeRes = await notifyMoqClose(
-      'sng-close-1',
-      ['0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'],
-      { relayUrl: 'http://moq:4443', fetchImpl: moqFetch as unknown as typeof fetch },
-    );
-    expect(closeRes).toEqual({ notified: true, status: 200 });
-    expect(closeCalls).toHaveLength(1);
-    expect(closeCalls[0].url).toBe('http://moq:4443/session/sng-close-1/close');
-    const closeTs = closeCalls[0].headers['x-room-close-ts'];
-    const expectedCloseSig = createHmac('sha256', derivedKey)
-      .update(`close:sng-close-1:*:${closeTs}`)
-      .digest('hex');
-    expect(closeCalls[0].headers['x-room-close-sig']).toBe(expectedCloseSig);
-    expect(closeCalls[0].body.userAddresses).toEqual(['0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']);
-
-    // 3. Authoritative RoomHub <-> MoQ bridge on kickUserAsync, unrevokeUserAsync, and closeRoomAsync across pods
     const subscribers = new Map<string, Set<(message: string) => void>>();
     const transport = {
       publish: async (channel: string, message: string) => {
@@ -592,17 +464,7 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
       },
     };
 
-    const bridgeCalls: string[] = [];
-    const bridgeFetch = vi.fn(async (url: string) => {
-      bridgeCalls.push(url);
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
-    });
-
-    const podA = new RoomHub({
-      instanceId: 'pod-a',
-      transport,
-      moq: { relayUrl: 'http://moq:4443', fetchImpl: bridgeFetch as unknown as typeof fetch },
-    });
+    const podA = new RoomHub({ instanceId: 'pod-a', transport });
     const podB = new RoomHub({ instanceId: 'pod-b', transport });
 
     const peerASent: Array<Record<string, unknown>> = [];
@@ -626,30 +488,25 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
     });
     await Promise.resolve();
 
-    // Kick -> syncs MoQ /kick + revokes across pods
-    const kicked = await podA.kickUserAsync('sng-bridge-1', '0x1111111111111111111111111111111111111111');
-    expect(kicked.moqNotified).toBe(true);
+    // Kick -> revokes across pods
+    await podA.kickUserAsync('sng-bridge-1', '0x1111111111111111111111111111111111111111');
     expect(peerAClosed).toHaveBeenCalledTimes(1);
     expect(podB.isLocallyRevoked('sng-bridge-1', '0x1111111111111111111111111111111111111111')).toBe(true);
-    expect(bridgeCalls).toContain('http://moq:4443/session/sng-bridge-1/kick');
 
-    // Member re-add (unrevoke) -> syncs MoQ /unrevoke + clears revocation across pods
+    // Member re-add (unrevoke) -> clears revocation across pods
     const unrevoked = await podA.unrevokeUserAsync('sng-bridge-1', '0x1111111111111111111111111111111111111111');
-    expect(unrevoked).toEqual({ unrevoked: true, moqNotified: true });
+    expect(unrevoked.unrevoked).toBe(true);
     expect(podB.isLocallyRevoked('sng-bridge-1', '0x1111111111111111111111111111111111111111')).toBe(false);
-    expect(bridgeCalls).toContain('http://moq:4443/session/sng-bridge-1/unrevoke');
 
-    // Room close -> notifies MoQ /close + closes peers across podA and podB + blocks pre-close tickets
+    // Room close -> closes peers across podA and podB + blocks pre-close tickets
     const closed = await podA.closeRoomAsync('sng-bridge-1');
     expect(closed.closed).toBe(true);
-    expect(closed.moqNotified).toBe(true);
     expect(peerBClosed).toHaveBeenCalledTimes(1);
     expect(peerBSent.some((m) => m.type === 'room_closed')).toBe(true);
-    expect(bridgeCalls).toContain('http://moq:4443/session/sng-bridge-1/close');
     expect(podA.isRoomClosedLocally('sng-bridge-1', Math.floor(Date.now() / 1000) - 10)).toBe(true);
     expect(podB.isRoomClosedLocally('sng-bridge-1', Math.floor(Date.now() / 1000) - 10)).toBe(true);
 
-    // 4. Verify POST /:songId/kick and POST /:songId/close routes exist and reject non-owners with 403
+    // Verify POST /:songId/kick and POST /:songId/close routes exist and reject non-owners with 403
     const app = Fastify({ logger: false });
     await app.register(roomsRouter, { prefix: '/api/rooms' });
     await app.ready();
@@ -686,7 +543,6 @@ describe('Phase 5 Real Loro 1.18 CRDT, GKE kixelated/moq Relay & Presigned R2 CA
       });
       expect(closeAllowed.statusCode).toBe(200);
       expect(closeAllowed.json()).toMatchObject({ closed: true, songId: 'sng-route-1' });
-      // Pre-close ticket is now rejected by verifyRoomTicket
       expect(verifyRoomTicket(viewerTicket, 'sng-route-1')).toBeNull();
     } finally {
       roomHub.closeAll();

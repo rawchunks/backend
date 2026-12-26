@@ -2193,18 +2193,33 @@ function readSessionPairedAddresses(request: FastifyRequest): string[] {
 async function resolveRoomIdentity(
   request: FastifyRequest,
   songId: string,
-): Promise<{ userAddress: string; role: MemberRole }> {
+): Promise<{ userAddress: string; role: MemberRole; peerId?: string }> {
   const query = (request.query ?? {}) as Record<string, unknown>;
-  const headerTicket = typeof request.headers['x-room-ticket'] === 'string' ? request.headers['x-room-ticket'] : undefined;
-  const queryTicket = typeof query.ticket === 'string' ? query.ticket : undefined;
-  const rawTicket = headerTicket || queryTicket;
+  if (typeof query.ticket === 'string' && query.ticket.trim().length > 0) {
+    throw Object.assign(new Error('Room ticket must not be passed in URL query parameters'), { statusCode: 401 });
+  }
+
+  const headerTicket = typeof request.headers['x-room-ticket'] === 'string' ? request.headers['x-room-ticket'].trim() : '';
+  const authHeader = typeof request.headers.authorization === 'string' ? request.headers.authorization.trim() : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const bearerRoomTicket = bearerToken && bearerToken.split('.').length === 3 ? bearerToken : '';
+  const cookieTicket = parseCookieHeader(
+    typeof request.headers.cookie === 'string' ? request.headers.cookie : undefined,
+    ROOM_TICKET_COOKIE,
+  );
+
+  const rawTicket = headerTicket || bearerRoomTicket || cookieTicket || '';
 
   if (rawTicket) {
     const verified = parseVerifiedRoomTicket(rawTicket, songId);
     if (!verified || (await roomHub.isRevokedAsync(songId, verified.userAddress, verified.iat))) {
-      throw Object.assign(new Error('Invalid or expired room ticket'), { statusCode: 401 });
+      if (headerTicket || cookieTicket) {
+        throw Object.assign(new Error('Invalid or expired room ticket'), { statusCode: 401 });
+      }
+      // If Authorization Bearer was a normal session JWT rather than a room ticket, fall through to session auth.
+    } else {
+      return { userAddress: verified.userAddress, role: verified.role, peerId: verified.peerId };
     }
-    return { userAddress: verified.userAddress, role: verified.role };
   }
 
   const userAddress = readUser(request);
@@ -2216,10 +2231,49 @@ async function resolveRoomIdentity(
   return { userAddress, role };
 }
 
-export const roomsRouter: FastifyPluginAsync = async (fastify) => {
-  const wss = new WebSocketServer({ noServer: true });
+export interface RoomsRouterOptions {
+  wsHeartbeatMs?: number;
+  wsRateLimitMax?: number;
+  wsRateLimitWindowMs?: number;
+  wsChunkRateLimitMax?: number;
+  wsChunkTtlMs?: number;
+}
+
+interface PendingChunkTransfer {
+  transferId: number;
+  chunkCount: number;
+  chunks: Array<Buffer | undefined>;
+  receivedCount: number;
+  totalBytes: number;
+  startedAt: number;
+}
+
+function extractWsSongId(pathname: string, prefix: string): string | null {
+  const start = `${prefix}/`;
+  const end = '/ws';
+  if (!pathname.startsWith(start) || !pathname.endsWith(end)) return null;
+  const rawSegment = pathname.slice(start.length, pathname.length - end.length);
+  if (!rawSegment || rawSegment.includes('/')) return null;
+  try {
+    return decodeURIComponent(rawSegment);
+  } catch {
+    return null;
+  }
+}
+
+export const roomsRouter: FastifyPluginAsync<RoomsRouterOptions> = async (fastify, opts) => {
+  const wsHeartbeatMs = opts?.wsHeartbeatMs ?? WS_HEARTBEAT_INTERVAL_MS;
+  const wsRateLimitMax = opts?.wsRateLimitMax ?? WS_RATE_LIMIT_MAX_MESSAGES;
+  const wsRateLimitWindowMs = opts?.wsRateLimitWindowMs ?? WS_RATE_LIMIT_WINDOW_MS;
+  const wsChunkRateLimitMax = opts?.wsChunkRateLimitMax ?? WS_RATE_LIMIT_MAX_CHUNKS;
+  const wsChunkTtlMs = opts?.wsChunkTtlMs ?? WS_LORO_CHUNK_TTL_MS;
+
+  const wss = new WebSocketServer({
+    noServer: true,
+    maxPayload: MAX_UPDATE_BYTES + 64 * 1024,
+    handleProtocols: (protocols) => (protocols.has(ROOM_WS_SUBPROTOCOL) ? ROOM_WS_SUBPROTOCOL : false),
+  });
   const prefix = (fastify.prefix || '/api/rooms').replace(/\/+$/, '');
-  const wsPathPattern = new RegExp(`^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/([^/]+)/ws$`);
 
   const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     let url: URL;
@@ -2229,10 +2283,23 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       warnRooms('handleUpgrade.parseUrl', err);
       return;
     }
-    const match = wsPathPattern.exec(url.pathname);
-    if (!match) return;
-    const songId = decodeURIComponent(match[1]);
-    const ticket = url.searchParams.get('ticket') || '';
+    const songId = extractWsSongId(url.pathname, prefix);
+    if (!songId) return;
+
+    // Never accept tickets in URL query parameters (prevents credential leakage into proxy/CDN/browser logs).
+    if (url.searchParams.has('ticket')) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const { hasRoomProtocol, ticket } = parseWsSubprotocolTicket(req.headers['sec-websocket-protocol']);
+    if (!hasRoomProtocol || !ticket) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     const verified = hasLiveValkey()
       ? parseVerifiedRoomTicket(ticket, songId)
       : verifyRoomTicket(ticket, songId);
@@ -2257,10 +2324,113 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
             ws.send(payload, { binary: true });
           }
         };
+
+        const pendingChunks = new Map<number, PendingChunkTransfer>();
+        const evictStaleChunks = (now: number) => {
+          for (const [tid, transfer] of pendingChunks.entries()) {
+            if (now - transfer.startedAt >= wsChunkTtlMs) {
+              pendingChunks.delete(tid);
+            }
+          }
+        };
+
+        // Per-socket sliding-window rate limiters (general JSON/Loro, 0x03 chunks, 0x02 Opus).
+        const generalTimestamps: number[] = [];
+        const chunkTimestamps: number[] = [];
+        const opusTimestamps: number[] = [];
+        let rateViolations = 0;
+
+        const consumeRateSlot = (timestamps: number[], maxCount: number, windowMs: number, now: number): boolean => {
+          const cutoff = now - windowMs;
+          while (timestamps.length > 0 && timestamps[0] <= cutoff) {
+            timestamps.shift();
+          }
+          if (timestamps.length >= maxCount) {
+            rateViolations += 1;
+            sendJson({ type: 'error', code: 429, error: 'WebSocket rate limit exceeded' });
+            if (rateViolations >= WS_RATE_LIMIT_MAX_VIOLATIONS) {
+              ws.close(1008, 'Rate limit exceeded');
+            }
+            return false;
+          }
+          timestamps.push(now);
+          rateViolations = 0;
+          return true;
+        };
+
+        const enforceTicketExpiry = (now: number): boolean => {
+          if (now >= verified.exp) {
+            sendJson({ type: 'error', code: 401, error: 'Room ticket expired' });
+            ws.close(4001, 'Ticket expired');
+            return false;
+          }
+          return true;
+        };
+
+        let isAlive = true;
+        let cleanedUp = false;
+        let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+        let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+
+        const cleanupSocket = () => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          if (expiryTimer) {
+            clearTimeout(expiryTimer);
+            expiryTimer = undefined;
+          }
+          pendingChunks.clear();
+          roomHub.leave(songId, clientId);
+        };
+
+        ws.on('pong', () => {
+          isAlive = true;
+        });
+
+        if (wsHeartbeatMs > 0) {
+          heartbeatTimer = setInterval(() => {
+            if (ws.readyState !== ws.OPEN) {
+              cleanupSocket();
+              return;
+            }
+            const now = Date.now();
+            evictStaleChunks(now);
+            if (!enforceTicketExpiry(now)) {
+              return;
+            }
+            if (!isAlive) {
+              ws.terminate();
+              cleanupSocket();
+              return;
+            }
+            isAlive = false;
+            try {
+              ws.ping();
+            } catch {
+              ws.terminate();
+              cleanupSocket();
+            }
+          }, wsHeartbeatMs);
+          heartbeatTimer.unref?.();
+        }
+
+        const remainingMs = Math.max(0, verified.exp - Date.now());
+        expiryTimer = setTimeout(() => {
+          if (ws.readyState === ws.OPEN) {
+            enforceTicketExpiry(Date.now());
+          }
+        }, Math.min(remainingMs, 0x7fff_ffff));
+        expiryTimer.unref?.();
+
         const peer: RoomPeer = {
           id: clientId,
           userAddress: verified.userAddress,
           role: verified.role,
+          peerId: verified.peerId,
           send: sendJson,
           sendBinary,
           close: () => {
@@ -2272,10 +2442,9 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
           },
         };
         const joined = roomHub.join(songId, peer);
-        void Promise.all([
-          roomHub.getPresenceAsync(songId),
-          roomHub.replayUpdatesAsync(songId, sinceSeq),
-        ])
+        void roomHub
+          .ensureRoomHydrated(songId)
+          .then(() => Promise.all([roomHub.getPresenceAsync(songId), roomHub.replayUpdatesAsync(songId, sinceSeq)]))
           .then(([presence, missed]) => {
             const latestSeq =
               missed.length > 0 ? Math.max(joined.latestSeq, missed[missed.length - 1].seq) : joined.latestSeq;
@@ -2285,6 +2454,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
               clientId,
               userAddress: verified.userAddress,
               role: verified.role,
+              ...(verified.peerId ? { peerId: verified.peerId } : {}),
               latestSeq,
               presence,
             });
@@ -2300,6 +2470,11 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         ws.on('message', (raw, isBinary) => {
           void (async () => {
             try {
+              const now = Date.now();
+              isAlive = true;
+              if (!enforceTicketExpiry(now)) {
+                return;
+              }
               if (isBinary) {
                 const bytes = Buffer.isBuffer(raw)
                   ? raw
@@ -2313,18 +2488,96 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
                 }
                 const frameType = bytes[0];
                 if (frameType === WS_FRAME_LORO) {
+                  if (!consumeRateSlot(generalTimestamps, wsRateLimitMax, wsRateLimitWindowMs, now)) {
+                    return;
+                  }
                   const env = await roomHub.applyLoroUpdateAsync({
                     songId,
                     userAddress: verified.userAddress,
                     role: verified.role,
                     clientId,
+                    peerId: verified.peerId,
                     updateB64: bytes.subarray(1).toString('base64'),
                     excludePeerId: clientId,
                   });
                   sendJson({ type: 'ack', seq: env.seq });
                   return;
                 }
+                if (frameType === WS_FRAME_LORO_CHUNK) {
+                  if (!consumeRateSlot(chunkTimestamps, wsChunkRateLimitMax, wsRateLimitWindowMs, now)) {
+                    return;
+                  }
+                  if (verified.role === 'viewer') {
+                    sendJson({ type: 'error', code: 403, error: 'Viewers cannot broadcast CRDT document mutations' });
+                    return;
+                  }
+                  evictStaleChunks(now);
+                  if (bytes.byteLength <= WS_LORO_CHUNK_HEADER_BYTES) {
+                    sendJson({ type: 'error', code: 400, error: 'Malformed chunked Loro frame header' });
+                    return;
+                  }
+                  const transferId = bytes.readUInt32BE(1);
+                  const chunkIndex = bytes.readUInt16BE(5);
+                  const chunkCount = bytes.readUInt16BE(7);
+                  if (chunkCount < 1 || chunkCount > WS_LORO_CHUNK_MAX_COUNT || chunkIndex >= chunkCount) {
+                    sendJson({ type: 'error', code: 400, error: 'Invalid chunked Loro frame bounds' });
+                    return;
+                  }
+                  const chunkPayload = bytes.subarray(WS_LORO_CHUNK_HEADER_BYTES);
+                  let transfer = pendingChunks.get(transferId);
+                  if (!transfer) {
+                    if (pendingChunks.size >= WS_LORO_CHUNK_MAX_CONCURRENT) {
+                      sendJson({ type: 'error', code: 429, error: 'Too many concurrent chunked Loro transfers' });
+                      return;
+                    }
+                    transfer = {
+                      transferId,
+                      chunkCount,
+                      chunks: new Array<Buffer | undefined>(chunkCount),
+                      receivedCount: 0,
+                      totalBytes: 0,
+                      startedAt: now,
+                    };
+                    pendingChunks.set(transferId, transfer);
+                  } else if (transfer.chunkCount !== chunkCount) {
+                    pendingChunks.delete(transferId);
+                    sendJson({ type: 'error', code: 400, error: 'Mismatched chunk count for transfer' });
+                    return;
+                  } else if (transfer.chunks[chunkIndex] !== undefined) {
+                    pendingChunks.delete(transferId);
+                    sendJson({ type: 'error', code: 400, error: 'Duplicate chunk index in transfer' });
+                    return;
+                  }
+                  if (transfer.totalBytes + chunkPayload.byteLength > WS_LORO_CHUNK_MAX_TOTAL_BYTES) {
+                    pendingChunks.delete(transferId);
+                    sendJson({ type: 'error', code: 413, error: 'Chunked Loro update exceeds 16 MiB limit' });
+                    return;
+                  }
+                  transfer.chunks[chunkIndex] = Buffer.from(chunkPayload);
+                  transfer.receivedCount += 1;
+                  transfer.totalBytes += chunkPayload.byteLength;
+
+                  if (transfer.receivedCount === transfer.chunkCount) {
+                    pendingChunks.delete(transferId);
+                    const full = Buffer.concat(transfer.chunks as Buffer[], transfer.totalBytes);
+                    const env = await roomHub.applyLoroUpdateAsync({
+                      songId,
+                      userAddress: verified.userAddress,
+                      role: verified.role,
+                      clientId,
+                      peerId: verified.peerId,
+                      updateB64: full.toString('base64'),
+                      excludePeerId: clientId,
+                      maxBytes: WS_LORO_CHUNK_MAX_TOTAL_BYTES,
+                    });
+                    sendJson({ type: 'ack', seq: env.seq, transferId });
+                  }
+                  return;
+                }
                 if (frameType === WS_FRAME_OPUS) {
+                  if (!consumeRateSlot(opusTimestamps, WS_OPUS_RATE_LIMIT_MAX_FRAMES, WS_OPUS_RATE_LIMIT_WINDOW_MS, now)) {
+                    return;
+                  }
                   if (verified.role === 'viewer') {
                     sendJson({ type: 'error', code: 403, error: 'Viewers cannot publish audio frames' });
                     return;
@@ -2338,6 +2591,9 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
                 }
                 sendJson({ type: 'error', code: 400, error: 'Unsupported binary frame type' });
                 ws.close(1003, 'Unsupported binary frame type');
+                return;
+              }
+              if (!consumeRateSlot(generalTimestamps, wsRateLimitMax, wsRateLimitWindowMs, now)) {
                 return;
               }
               const msg = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -2363,6 +2619,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
                   userAddress: verified.userAddress,
                   role: verified.role,
                   clientId,
+                  peerId: verified.peerId,
                   updateB64: parsed.updateB64,
                   version: parsed.version,
                   origin: parsed.origin,
@@ -2400,8 +2657,8 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
           })();
         });
 
-        ws.on('close', () => roomHub.leave(songId, clientId));
-        ws.on('error', () => roomHub.leave(songId, clientId));
+        ws.on('close', cleanupSocket);
+        ws.on('error', cleanupSocket);
       });
     };
 
@@ -2458,28 +2715,42 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
           return reply.status(403).send({ error: 'Your access to this studio room has been revoked' });
         }
       }
-      const expiresAt = Date.now() + TICKET_TTL_MS;
-      const ticket = signRoomTicket({ songId, userAddress, role }, TICKET_TTL_MS);
-      const wsPath = `${prefix}/${encodeURIComponent(songId)}/ws?ticket=${encodeURIComponent(ticket)}`;
-      const apiBase = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
-      const wsUrl = apiBase ? `${apiBase.replace(/^http/i, 'ws')}${wsPath}` : wsPath;
-      const moqUrl = resolveMoqRelayUrl();
-      const moqNamespace = `session/${songId}`;
-      const moqCertHash = await fetchMoqCertHash();
-      return reply.status(201).send({
-        ticket,
-        wsUrl,
-        moqUrl,
-        ...(moqCertHash ? { moqCertHash } : {}),
-        moqNamespace,
+      const lease = await roomHub.mintPeerLease({
         songId,
         userAddress,
         role,
+        ttlMs: TICKET_TTL_MS,
+      });
+      const expiresAt = lease.expiresAt;
+      const ticket = signRoomTicket({ songId, userAddress, role, peerId: lease.peerId }, TICKET_TTL_MS);
+      const wsPath = `${prefix}/${encodeURIComponent(songId)}/ws`;
+      const apiBase = (process.env.API_BASE_URL || '').trim().replace(/\/+$/, '');
+      const wsUrl = apiBase ? `${apiBase.replace(/^http/i, 'ws')}${wsPath}` : wsPath;
+      const secureCookie =
+        apiBase.startsWith('https://') ||
+        String(request.headers['x-forwarded-proto'] || '').toLowerCase() === 'https';
+      const cookieAttrs = [
+        `${ROOM_TICKET_COOKIE}=${encodeURIComponent(ticket)}`,
+        `Path=${prefix}/${encodeURIComponent(songId)}`,
+        'HttpOnly',
+        'SameSite=Lax',
+        `Max-Age=${Math.floor(TICKET_TTL_MS / 1000)}`,
+        ...(secureCookie ? ['Secure'] : []),
+      ];
+      reply.header('Set-Cookie', cookieAttrs.join('; '));
+      reply.header('Cache-Control', 'no-store');
+      return reply.status(201).send({
+        ticket,
+        wsUrl,
+        songId,
+        userAddress,
+        role,
+        peerId: lease.peerId,
+        subprotocol: ROOM_WS_SUBPROTOCOL,
         expiresAt,
         endpoints: {
-          sse: `${prefix}/${encodeURIComponent(songId)}/events?ticket=${encodeURIComponent(ticket)}`,
+          sse: `${prefix}/${encodeURIComponent(songId)}/events`,
           ws: wsPath,
-          moq: `${moqUrl}/${moqNamespace}?jwt=${encodeURIComponent(ticket)}`,
           updates: `${prefix}/${encodeURIComponent(songId)}/updates`,
           snapshot: `${prefix}/${encodeURIComponent(songId)}/snapshot`,
           presence: `${prefix}/${encodeURIComponent(songId)}/presence`,
@@ -2549,14 +2820,13 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         role: parsed.role,
         invitedBy: actor.userAddress,
       });
-      const unrevokeResult = await roomHub.unrevokeUserAsync(songId, target.userAddress);
+      await roomHub.unrevokeUserAsync(songId, target.userAddress);
       return reply.status(201).send({
         member: {
           ...member,
           nickname: target.pair?.nickname ?? null,
           avatar: target.pair?.avatar ?? null,
         },
-        moqUnrevoked: unrevokeResult.moqNotified,
       });
     } catch (err: any) {
       return reply.status(err instanceof z.ZodError ? 400 : err.statusCode || 500).send({
@@ -2591,7 +2861,6 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       return reply.send({
         removed,
         userAddress: targetAddress,
-        moqRevoked: kickResult.moqNotified,
         kickedPeers: kickResult.revoked ? kickResult.kickedPeers : 0,
       });
     } catch (err: any) {
@@ -2618,7 +2887,6 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         kicked: true,
         songId,
         userAddress: target.userAddress,
-        moqRevoked: kickResult.moqNotified,
         kickedPeers: kickResult.kickedPeers,
       });
     } catch (err: any) {
@@ -2654,6 +2922,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
         userAddress: identity.userAddress,
         role: identity.role,
         clientId: parsed.clientId || randomUUID(),
+        peerId: identity.peerId,
         updateB64: parsed.updateB64,
         version: parsed.version,
         origin: parsed.origin,
@@ -2750,7 +3019,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
 
   fastify.get('/:songId/events', async (request, reply: FastifyReply) => {
     let songId: string;
-    let identity: { userAddress: string; role: MemberRole };
+    let identity: { userAddress: string; role: MemberRole; peerId?: string };
     let since: number;
     let clientId: string;
     try {
@@ -2786,6 +3055,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       id: clientId,
       userAddress: identity.userAddress,
       role: identity.role,
+      peerId: identity.peerId,
       send: writeEvent,
       close: () => {
         if (!stream.destroyed && !stream.writableEnded) {
@@ -2806,6 +3076,7 @@ export const roomsRouter: FastifyPluginAsync = async (fastify) => {
       clientId,
       userAddress: identity.userAddress,
       role: identity.role,
+      ...(identity.peerId ? { peerId: identity.peerId } : {}),
       latestSeq,
       presence,
     });

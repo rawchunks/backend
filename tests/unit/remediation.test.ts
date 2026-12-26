@@ -64,7 +64,10 @@ vi.mock('../../databases/dag.js', async (importOriginal) => {
     removeMember: (...args: unknown[]) => mocks.removeMember(...args),
     listMembers: vi.fn().mockResolvedValue([]),
     listBranches: vi.fn().mockResolvedValue([]),
-    listSnapshots: vi.fn().mockResolvedValue([]),
+    listSnapshots: (...args: unknown[]) => mocks.listCommitsBySong(...args),
+    getLatestSnapshotId: vi.fn().mockResolvedValue(null),
+    getSnapshotById: vi.fn().mockResolvedValue(null),
+    getActiveBranch: vi.fn().mockResolvedValue(null),
     listLanes: vi.fn().mockResolvedValue([]),
     getBlob: vi.fn().mockResolvedValue(null),
   };
@@ -73,10 +76,10 @@ vi.mock('../../databases/dag.js', async (importOriginal) => {
 vi.mock('../../databases/stems.js', () => ({
   listStemsBySong: (...args: unknown[]) => mocks.listStemsBySong(...args),
   createStem: vi.fn(),
-  createStemsBatch: vi.fn(async (_songId: string, stems: any[], takes: any[], commit?: any) => ({
+  createStemsBatch: vi.fn(async (_songId: string, stems: any[], takes: any[], snapshot?: any) => ({
     stems,
     takes,
-    commit: commit ?? null,
+    snapshot: snapshot ?? null,
   })),
   updateStemMixer: vi.fn(),
 }));
@@ -87,12 +90,6 @@ vi.mock('../../databases/takes.js', () => ({
   getNextTakeNumber: (...args: unknown[]) => mocks.getNextTakeNumber(...args),
   getTakeById: (...args: unknown[]) => mocks.getTakeById(...args),
   createTake: (...args: unknown[]) => mocks.createTake(...args),
-}));
-
-vi.mock('../../databases/commits.js', () => ({
-  listCommitsBySong: (...args: unknown[]) => mocks.listCommitsBySong(...args),
-  getLatestCommitId: vi.fn().mockResolvedValue(null),
-  getCommitById: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock('../../broker/valkey.js', async (importOriginal) => {
@@ -153,10 +150,10 @@ import { createSessionToken } from '../../auth/token.js';
 import { editorRouter } from '../../agents/editor/router.js';
 import {
   buildStudioMessages,
-  clearLocalAuditTokens,
   consumeAuditToken,
   mintAuditToken,
   runStudioTurnStream,
+  setAuditTokenStore,
 } from '../../agents/editor/service.js';
 import { STUDIO_TOOLS } from '../../agents/editor/tools.js';
 import { turnSchema } from '../../agents/editor/schema.js';
@@ -167,10 +164,10 @@ import { editingRouter } from '../../editing/router.js';
 import { extractSection } from '../../editing/takes.js';
 import { buildPaymentResponseHeader } from '../../broker/compose.js';
 import { requireSessionPayment } from '../../broker/payment.js';
-import { resolveMoqRelayUrl, roomsRouter, signRoomTicket } from '../../broker/rooms.js';
+import { roomsRouter, signRoomTicket } from '../../broker/rooms.js';
 import { composeEdit, readWave, spliceWave } from '../../editing/audio.js';
 import { buildC2paActions } from '../../editing/c2pa.js';
-import { buildDdexDisclosure } from '../../editing/ddex.js';
+import { buildDisclosure } from '../../editing/disclosure.js';
 import {
   cancelEditTask,
   dispatchEditTask,
@@ -249,7 +246,21 @@ const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
   vi.clearAllMocks();
-  clearLocalAuditTokens();
+  const auditTokens = new Map<string, any>();
+  setAuditTokenStore({
+    write: async (turnId, record) => {
+      auditTokens.set(turnId, { ...record });
+    },
+    consume: async (turnId, normalizedUser, songId) => {
+      const data = auditTokens.get(turnId);
+      if (!data) throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
+      if (data.userAddress !== normalizedUser) throw Object.assign(new Error('Audit token does not belong to this user'), { statusCode: 403 });
+      if (songId && data.songId && data.songId !== songId) throw Object.assign(new Error('Audit token does not belong to this song'), { statusCode: 403 });
+      if (data.consumed) throw Object.assign(new Error('Audit token has already been used'), { statusCode: 403 });
+      data.consumed = true;
+      return { ...data };
+    },
+  });
   savedEnv.PROJECT_DOMAIN = process.env.PROJECT_DOMAIN;
   savedEnv.THIRDWEB_WEBHOOK_SECRET = process.env.THIRDWEB_WEBHOOK_SECRET;
   savedEnv.API_BASE_URL = process.env.API_BASE_URL;
@@ -281,6 +292,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setAuditTokenStore(null);
   for (const [key, val] of Object.entries(savedEnv)) {
     if (val === undefined) delete process.env[key];
     else process.env[key] = val;
@@ -300,8 +312,15 @@ describe('Backend Pass 2 Remediations', () => {
     });
 
     const app = Fastify({ logger: false });
+    const createBranchSpy = vi.fn(async (p: { name: string }) => ({
+      branch: { id: 'br-rem-1', name: p.name },
+    }));
     await app.register(editorRouter, {
       prefix: '/api/editor',
+      branchStore: {
+        listBranches: vi.fn(async () => []),
+        createBranch: createBranchSpy,
+      },
       liveClient: {
         live: {
           connect: vi.fn(async (params) => {
@@ -447,16 +466,7 @@ describe('Backend Pass 2 Remediations', () => {
     }
   });
 
-  it('[SC2-02 / SC2-05] strips quotes and validates RFC-1123 hostnames in resolveMoqRelayUrl and returns moqRevoked + kickedPeers on member kick', async () => {
-    process.env.PROJECT_DOMAIN = "'rawchunks.space'";
-    expect(resolveMoqRelayUrl()).toBe('https://moq.rawchunks.space:4443');
-
-    process.env.PROJECT_DOMAIN = '"https://rawchunks.space/studio"';
-    expect(resolveMoqRelayUrl()).toBe('https://moq.rawchunks.space:4443');
-
-    process.env.PROJECT_DOMAIN = "'invalid host!?'";
-    expect(resolveMoqRelayUrl()).toBe('https://moq.rawchunks.space:4443');
-
+  it('[SC2-05] returns kickedPeers on member kick after standalone MoQ relay retirement', async () => {
     const app = Fastify({ logger: false });
     await app.register(roomsRouter, { prefix: '/api/rooms' });
     await app.ready();
@@ -471,7 +481,6 @@ describe('Backend Pass 2 Remediations', () => {
       expect(res.json()).toMatchObject({
         removed: true,
         userAddress: FOREIGN,
-        moqRevoked: false,
         kickedPeers: 1,
       });
     } finally {
@@ -782,7 +791,7 @@ describe('Backend Pass 2 Remediations', () => {
       verified: true,
     });
 
-    // Failure path logs explicit console.error (never silently dropped)
+    // Failure path logs explicit console.error and fails closed (never stages unsigned edit)
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     mocks.signAudioProvenance.mockRejectedValueOnce(new Error('signer down'));
     const errCtx = {
@@ -802,12 +811,14 @@ describe('Backend Pass 2 Remediations', () => {
         },
       },
     });
-    await finalizeEditResult({
-      taskId: 'task-wav32-err',
-      songId: 'song-wav32',
-      userAddress: OWNER,
-      task: 'remix',
-    });
+    await expect(
+      finalizeEditResult({
+        taskId: 'task-wav32-err',
+        songId: 'song-wav32',
+        userAddress: OWNER,
+        task: 'remix',
+      }),
+    ).rejects.toThrow('signer down');
     expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('C2PA signing failed'), 'signer down');
   });
 
@@ -861,7 +872,7 @@ describe('Backend Pass 2 Remediations', () => {
 
   it('[DEF-16] classifies extract/layer/accompany/extend/remix as AI with AudioSeal softBinding while keeping slice & human songs human', () => {
     for (const task of ['extract', 'layer', 'accompany', 'extend', 'remix'] as const) {
-      const disclosure = buildDdexDisclosure({
+      const disclosure = buildDisclosure({
         song: { id: `song-${task}`, title: `Track ${task}`, creator: OWNER, origin: 'uploaded', duration: 30 },
         takes: [
           {
@@ -897,7 +908,7 @@ describe('Backend Pass 2 Remediations', () => {
     }
 
     // Pure-CPU slice on an uploaded human song stays human with softBinding: null
-    const humanSlice = buildDdexDisclosure({
+    const humanSlice = buildDisclosure({
       song: { id: 'song-human-slice', title: 'Acoustic Cut', creator: OWNER, origin: 'uploaded', duration: 20 },
       takes: [
         {
@@ -1094,8 +1105,9 @@ describe('Backend Pass 2 Remediations', () => {
       expect(provRes.statusCode).toBe(200);
       const body = provRes.json();
       expect(body.verified).toBe(true);
-      expect(body.schema).toBe('ddex-ern-4.3.2');
+      expect(body.schema).toBe('c2pa-2.5+ddex-ern-4.3.2');
       expect(body.ernVersion).toBe('4.3.2');
+      expect(body.c2paManifestId).toMatch(/^urn:c2pa:rawchunks:/);
       expect(body.classification).toBe('ai');
       expect(body.aiDisclosure?.containsAi).toBe(true);
       expect(body.softBinding).toEqual({ algorithm: 'audioseal.0.2.1', boundStemCount: 1 });
@@ -1348,10 +1360,12 @@ describe('Backend Pass 2 Remediations', () => {
       // Unauthenticated -> 401 (#451 regression guards on status, events, and missing-songId routes)
       expect((await app.inject({ method: 'GET', url: '/api/editing/status/task-unauth' })).statusCode).toBe(401);
       expect((await app.inject({ method: 'GET', url: '/api/editing/events/task-unauth' })).statusCode).toBe(401);
+      // Deleted /api/editing/commit route returns 404
+      expect((await app.inject({ method: 'POST', url: '/api/editing/commit', payload: {} })).statusCode).toBe(404);
+
       for (const missingSongRoute of [
         '/api/editing/slice',
         '/api/editing/activate',
-        '/api/editing/commit',
         '/api/editing/source',
         '/api/editing/reset',
       ]) {
@@ -1385,7 +1399,13 @@ describe('Backend Pass 2 Remediations', () => {
     expect(warmWavHeaderCache(wavUrl, toneWav)).toBe(true);
 
     const rangeCalls: string[] = [];
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      if (String(url).includes('/tokens/verify')) {
+        return new Response(JSON.stringify({ success: true, result: { id: 'tok-test' } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
       const rangeHeader = new Headers(init?.headers).get('range') || '';
       rangeCalls.push(rangeHeader);
       const match = rangeHeader.replace('bytes=', '').split('-');
