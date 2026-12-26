@@ -1,4 +1,4 @@
-import { pgTable, text, integer, real, boolean, timestamp, index, check } from 'drizzle-orm/pg-core';
+import { pgTable, text, integer, real, boolean, timestamp, index, check, primaryKey } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { songs } from './songs.js';
 import { scans } from './scans.js';
@@ -26,5 +26,16 @@ export const blobs = pgTable('blobs', {
   check('blobs_scan_status_check', sql`${table.scan_status} in ('pending', 'clear', 'caution', 'match', 'exempt')`),
 ]);
 
+export const songBlobs = pgTable('song_blobs', {
+  song_id: text('song_id').notNull().references(() => songs.id, { onDelete: 'cascade' }),
+  hash: text('hash').notNull().references(() => blobs.hash, { onDelete: 'cascade' }),
+  created_at: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.song_id, table.hash] }),
+  index('song_blobs_hash_idx').on(table.hash),
+]);
+
 export type BlobRecord = typeof blobs.$inferSelect;
 export type NewBlobRecord = typeof blobs.$inferInsert;
+export type SongBlob = typeof songBlobs.$inferSelect;
+export type NewSongBlob = typeof songBlobs.$inferInsert;

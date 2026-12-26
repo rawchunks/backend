@@ -119,7 +119,7 @@ async function migrateUsers(): Promise<void> {
 }
 
 async function migrateCatalog(): Promise<void> {
-  console.log('Migrating Song Database (songs, stems, takes, commits)...');
+  console.log('Migrating Song Database (songs, stems, takes)...');
   await songSql`
     CREATE TABLE IF NOT EXISTS albums (
       id TEXT PRIMARY KEY,
@@ -630,18 +630,6 @@ async function migrateStudio(): Promise<void> {
   await songSql`ALTER TABLE takes ADD COLUMN IF NOT EXISTS provenance JSONB;`;
 
   await songSql`
-    CREATE TABLE IF NOT EXISTS commits (
-      id TEXT PRIMARY KEY,
-      song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
-      user_address TEXT NOT NULL,
-      parent_commit_id TEXT,
-      message TEXT NOT NULL,
-      timeline_snapshot JSONB NOT NULL,
-      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
-    );
-  `;
-
-  await songSql`
     CREATE TABLE IF NOT EXISTS voices (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -766,9 +754,7 @@ async function migrateStudio(): Promise<void> {
   await songSql`CREATE INDEX IF NOT EXISTS idx_takes_url ON takes (url);`;
   await songSql`CREATE INDEX IF NOT EXISTS idx_songs_metadata_cid ON songs (metadata_cid) WHERE metadata_cid IS NOT NULL;`;
   await songSql`CREATE INDEX IF NOT EXISTS idx_songs_public_published ON songs (COALESCE(published_at, created_at) DESC) WHERE public = true;`;
-  await songSql`CREATE INDEX IF NOT EXISTS commits_song_created_idx ON commits (song_id, created_at DESC);`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS stems_song_id_id_unique ON stems (song_id, id);`;
-  await songSql`CREATE UNIQUE INDEX IF NOT EXISTS commits_song_id_id_unique ON commits (song_id, id);`;
   await songSql`
     DO $$ BEGIN
       IF EXISTS (
@@ -797,9 +783,6 @@ async function migrateStudio(): Promise<void> {
     DO $$ BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'takes_song_stem_fk' AND conrelid = 'takes'::regclass) THEN
         ALTER TABLE takes ADD CONSTRAINT takes_song_stem_fk FOREIGN KEY (song_id, stem_id) REFERENCES stems (song_id, id);
-      END IF;
-      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'commits_song_parent_fk' AND conrelid = 'commits'::regclass) THEN
-        ALTER TABLE commits ADD CONSTRAINT commits_song_parent_fk FOREIGN KEY (song_id, parent_commit_id) REFERENCES commits (song_id, id);
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'stems_mixer_check' AND conrelid = 'stems'::regclass) THEN
         ALTER TABLE stems ADD CONSTRAINT stems_mixer_check CHECK (volume >= 0 AND volume < 'Infinity'::real AND pan BETWEEN -1 AND 1);
@@ -834,7 +817,7 @@ async function migrateStudio(): Promise<void> {
   await songSql`CREATE INDEX IF NOT EXISTS checks_song_created_idx ON checks (song_id, created_at DESC);`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_song_hash_scope_active_idx ON checks (song_id, audio_hash, scope) WHERE status IN ('pending', 'processing', 'ready');`;
   await songSql`CREATE UNIQUE INDEX IF NOT EXISTS checks_provider_job_idx ON checks (provider_job_id) WHERE provider_job_id IS NOT NULL;`;
-  console.log('✓ Song database schema verified (songs, stems, takes, commits, voices, checks).');
+  console.log('✓ Song database schema verified (songs, stems, takes, voices, checks).');
 }
 
 export async function ensureDagSchema(): Promise<void> {
@@ -867,6 +850,23 @@ export async function ensureDagSchema(): Promise<void> {
   await songSql`CREATE INDEX IF NOT EXISTS blobs_song_idx ON blobs (song_id);`;
   await songSql`CREATE INDEX IF NOT EXISTS blobs_scan_idx ON blobs (scan_id);`;
   await songSql`CREATE INDEX IF NOT EXISTS idx_blobs_bucket_key ON blobs (r2_bucket, r2_key);`;
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS song_blobs (
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      hash TEXT NOT NULL REFERENCES blobs(hash) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      PRIMARY KEY (song_id, hash)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS song_blobs_hash_idx ON song_blobs (hash);`;
+  await songSql`
+    INSERT INTO song_blobs (song_id, hash)
+    SELECT song_id, hash
+    FROM blobs
+    WHERE song_id IS NOT NULL
+    ON CONFLICT DO NOTHING;
+  `;
 
   await songSql`
     CREATE TABLE IF NOT EXISTS snapshots (
@@ -943,7 +943,23 @@ export async function ensureDagSchema(): Promise<void> {
     );
   `;
   await songSql`CREATE INDEX IF NOT EXISTS members_user_idx ON members (user_address);`;
-  console.log('✓ DAG schema verified (blobs, snapshots, branches, lanes, members).');
+
+  await songSql`
+    CREATE TABLE IF NOT EXISTS peer_leases (
+      song_id TEXT NOT NULL REFERENCES public.songs(id) ON DELETE CASCADE,
+      peer_id BIGINT NOT NULL,
+      user_address TEXT NOT NULL,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'editor', 'viewer')),
+      client_id TEXT,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+      PRIMARY KEY (song_id, peer_id)
+    );
+  `;
+  await songSql`CREATE INDEX IF NOT EXISTS peer_leases_song_user_idx ON peer_leases (song_id, user_address);`;
+  await songSql`CREATE INDEX IF NOT EXISTS peer_leases_expires_idx ON peer_leases (expires_at);`;
+  console.log('✓ DAG schema verified (blobs, song_blobs, snapshots, branches, lanes, members, peer_leases).');
 }
 
 async function migrateVerification(): Promise<void> {
@@ -1251,21 +1267,25 @@ export async function consolidateLegacyToDag(): Promise<DagConsolidationSummary>
     }
 
     const songIds = unmigratedSongs.map((row) => String(row.id));
-    const [stemRows, latestCommitRows] = await Promise.all([
+    const [stemRows, commitsRelRows] = await Promise.all([
       songSql`
         SELECT id, song_id, name, url, waveform_peaks_url, volume, pan, is_muted, is_solo, created_at
         FROM stems
         WHERE song_id = ANY(${songIds})
         ORDER BY created_at ASC, id ASC;
       `,
-      songSql`
-        SELECT DISTINCT ON (song_id)
-          id, song_id, user_address, message, timeline_snapshot, created_at
-        FROM commits
-        WHERE song_id = ANY(${songIds})
-        ORDER BY song_id, created_at DESC, id DESC;
-      `,
+      songSql`SELECT to_regclass('public.commits') AS rel;`,
     ]);
+    const hasLegacyCommits = Array.isArray(commitsRelRows) && Boolean(commitsRelRows[0]?.rel);
+    const latestCommitRows = hasLegacyCommits
+      ? await songSql`
+          SELECT DISTINCT ON (song_id)
+            id, song_id, user_address, message, timeline_snapshot, created_at
+          FROM commits
+          WHERE song_id = ANY(${songIds})
+          ORDER BY song_id, created_at DESC, id DESC;
+        `
+      : [];
 
     const stemsBySong = new Map<string, Array<Record<string, unknown>>>();
     if (Array.isArray(stemRows)) {

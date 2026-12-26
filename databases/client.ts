@@ -5,7 +5,10 @@ import { resolve } from 'path';
 import * as songSchema from './schema/songs.js';
 import * as stemSchema from './schema/stems.js';
 import * as takeSchema from './schema/takes.js';
-import * as commitSchema from './schema/commits.js';
+import * as branchSchema from './schema/branches.js';
+import * as snapshotSchema from './schema/snapshots.js';
+import * as laneSchema from './schema/lanes.js';
+import * as memberSchema from './schema/members.js';
 import * as albumSchema from './schema/albums.js';
 import * as playlistSchema from './schema/playlists.js';
 import * as genreSchema from './schema/genres.js';
@@ -35,14 +38,17 @@ if (!songDbUrl) {
 // User Neon Database Client
 const userSql = neon(userDbUrl);
 
-// Song Neon Database Client & Drizzle Instance (includes stems, takes, commits, albums, playlists, genres, checks, and voices)
+// Song Neon Database Client & Drizzle Instance (includes stems, takes, branches, snapshots, lanes, members, albums, playlists, genres, checks, and voices)
 const songSql = neon(songDbUrl);
 export const songDb = drizzle(songSql, {
   schema: {
     ...songSchema,
     ...stemSchema,
     ...takeSchema,
-    ...commitSchema,
+    ...branchSchema,
+    ...snapshotSchema,
+    ...laneSchema,
+    ...memberSchema,
     ...albumSchema,
     ...playlistSchema,
     ...genreSchema,

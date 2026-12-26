@@ -23,7 +23,7 @@ export async function closePostgres() {
 export async function clearPostgres() {
   await postgres.user.exec('TRUNCATE public.wallet_pairs, public.follows, public.blog_posts CASCADE');
   await postgres.song.exec(
-    'TRUNCATE albums, album_songs, songs, stems, takes, commits, voices, voice_adapters, song_earnings, comments, likes, playlists, checks, scans, verifications, attestations, revocations, artists, voiceprints, cohort, blobs, snapshots, branches, lanes, members CASCADE',
+    'TRUNCATE albums, album_songs, songs, stems, takes, voices, voice_adapters, song_earnings, comments, likes, playlists, checks, scans, verifications, attestations, revocations, artists, voiceprints, cohort, blobs, snapshots, branches, lanes, members CASCADE',
   );
 }
 export function sqlTag(database: 'user' | 'song') {

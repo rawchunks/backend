@@ -30,7 +30,7 @@ describe('database client bootstrap without network or real credentials', () => 
   });
   it('registers the expected song and voice relational schemas', async () => {
     await import('../../databases/client.js');
-    expect(Object.keys(mocks.drizzle.mock.calls[0][1].schema)).toEqual(expect.arrayContaining(['songs', 'stems', 'takes', 'commits', 'voices', 'voiceAdapters']));
+    expect(Object.keys(mocks.drizzle.mock.calls[0][1].schema)).toEqual(expect.arrayContaining(['songs', 'stems', 'takes', 'snapshots', 'branches', 'voices', 'voiceAdapters']));
   });
   it('propagates malformed driver bootstrap errors', async () => {
     mocks.neon.mockImplementationOnce(() => { throw new Error('invalid fixture connection URL'); });
