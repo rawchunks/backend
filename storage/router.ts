@@ -9,7 +9,7 @@ import { songDb } from '../databases/client.js';
 import { getMemberRole } from '../databases/dag.js';
 import { RequestError } from '../databases/error.js';
 import * as guard from '../databases/guard.js';
-import { blobs } from '../databases/schema/blobs.js';
+import { blobs, songBlobs } from '../databases/schema/blobs.js';
 import { lanes } from '../databases/schema/lanes.js';
 import { scans } from '../databases/schema/scans.js';
 import { songs } from '../databases/schema/songs.js';
@@ -147,12 +147,20 @@ async function lookupBlobRow(hash: string): Promise<{
   return rows[0] ?? null;
 }
 
-async function hasLaneReference(songId: string, hash: string): Promise<boolean> {
+async function linkSongBlobRow(songId: string, hash: string): Promise<void> {
+  if (typeof songDb?.insert !== 'function') return;
+  await songDb
+    .insert(songBlobs)
+    .values({ song_id: songId, hash })
+    .onConflictDoNothing();
+}
+
+async function hasSongBlobReference(songId: string, hash: string): Promise<boolean> {
   if (typeof songDb?.select !== 'function') return false;
   const rows = await songDb
-    .select({ id: lanes.id })
-    .from(lanes)
-    .where(and(eq(lanes.song_id, songId), eq(lanes.blob_hash, hash)))
+    .select({ song_id: songBlobs.song_id })
+    .from(songBlobs)
+    .where(and(eq(songBlobs.song_id, songId), eq(songBlobs.hash, hash)))
     .limit(1);
   return rows.length > 0;
 }
@@ -165,7 +173,7 @@ async function isBlobAccessibleForPresign(
 ): Promise<boolean> {
   // Fast-path: caller already authorized as editor on songId.
   if (blob.song_id === songId) return true;
-  if (await hasLaneReference(songId, blob.hash)) return true;
+  if (await hasSongBlobReference(songId, blob.hash)) return true;
 
   let isAdmin = false;
   try {
@@ -215,12 +223,12 @@ async function isBlobAccessibleForPresign(
   }
 
   if (typeof songDb?.select === 'function') {
-    const refLanes = await songDb
-      .select({ song_id: lanes.song_id })
-      .from(lanes)
-      .where(eq(lanes.blob_hash, blob.hash))
+    const refSongBlobs = await songDb
+      .select({ song_id: songBlobs.song_id })
+      .from(songBlobs)
+      .where(eq(songBlobs.hash, blob.hash))
       .limit(10);
-    for (const ref of refLanes) {
+    for (const ref of refSongBlobs) {
       if (ref.song_id && (await canAccessSong(ref.song_id))) {
         return true;
       }
@@ -339,14 +347,14 @@ async function filterAccessibleCheckHashes(
       }
     }
     if (needsLaneCheck.length > 0) {
-      const matchedLanes = await songDb
-        .select({ blob_hash: lanes.blob_hash })
-        .from(lanes)
-        .where(and(eq(lanes.song_id, requestedSongId), inArray(lanes.blob_hash, needsLaneCheck)))
+      const matchedSongBlobs = await songDb
+        .select({ hash: songBlobs.hash })
+        .from(songBlobs)
+        .where(and(eq(songBlobs.song_id, requestedSongId), inArray(songBlobs.hash, needsLaneCheck)))
         .limit(needsLaneCheck.length);
-      for (const row of matchedLanes) {
-        if (row && typeof row.blob_hash === 'string') {
-          accessibleSet.add(row.blob_hash);
+      for (const row of matchedSongBlobs) {
+        if (row && typeof row.hash === 'string') {
+          accessibleSet.add(row.hash);
         }
       }
     }
@@ -440,15 +448,15 @@ async function filterAccessibleCheckHashes(
   }
 
   if (needsLaneCheck.length > 0) {
-    const refLanes = await songDb
-      .select({ blob_hash: lanes.blob_hash, song_id: lanes.song_id })
-      .from(lanes)
-      .where(inArray(lanes.blob_hash, needsLaneCheck))
+    const refSongBlobs = await songDb
+      .select({ hash: songBlobs.hash, song_id: songBlobs.song_id })
+      .from(songBlobs)
+      .where(inArray(songBlobs.hash, needsLaneCheck))
       .limit(needsLaneCheck.length * 10);
 
     const extraSongIds = Array.from(
       new Set(
-        refLanes
+        refSongBlobs
           .map((ref) => ref?.song_id)
           .filter((sid): sid is string => typeof sid === 'string' && sid.length > 0 && !songAccessCache.has(sid)),
       ),
@@ -458,9 +466,9 @@ async function filterAccessibleCheckHashes(
         await canAccessSong(songId);
       });
     }
-    for (const ref of refLanes) {
-      if (ref && typeof ref.blob_hash === 'string' && ref.song_id && songAccessCache.get(ref.song_id) === true) {
-        accessibleSet.add(ref.blob_hash);
+    for (const ref of refSongBlobs) {
+      if (ref && typeof ref.hash === 'string' && ref.song_id && songAccessCache.get(ref.song_id) === true) {
+        accessibleSet.add(ref.hash);
       }
     }
   }
@@ -495,7 +503,7 @@ async function assertChunkReadAccess(
     if (!blob) {
       throw new RequestError('Chunk not found for this song', 404);
     }
-    if (blob.song_id === requestedSongId || (await hasLaneReference(requestedSongId, hash))) {
+    if (blob.song_id === requestedSongId || (await hasSongBlobReference(requestedSongId, hash))) {
       rememberChunkAuthz(authzKey);
       return hash;
     }
@@ -544,12 +552,12 @@ async function assertChunkReadAccess(
   }
 
   if (typeof songDb?.select === 'function') {
-    const refLanes = await songDb
-      .select({ song_id: lanes.song_id })
-      .from(lanes)
-      .where(eq(lanes.blob_hash, hash))
+    const refSongBlobs = await songDb
+      .select({ song_id: songBlobs.song_id })
+      .from(songBlobs)
+      .where(eq(songBlobs.hash, hash))
       .limit(10);
-    for (const ref of refLanes) {
+    for (const ref of refSongBlobs) {
       if (ref.song_id && (await canAccessSong(ref.song_id))) {
         rememberChunkAuthz(authzKey);
         return hash;
@@ -617,6 +625,7 @@ async function persistChunkWithGate(
           created_by: normalizeAddress(userAddress),
         })
         .onConflictDoNothing();
+      await linkSongBlobRow(input.songId, record.hash);
     }
     reply.header('ETag', record.etag);
     return reply.status(record.deduplicated ? 200 : 201).send(record);
@@ -677,7 +686,7 @@ async function persistChunkWithGate(
     }
   }
 
-  // Never overwrite existing blobs.song_id on content-hash conflict (prevents cross-tenant ownership hijack).
+  // Never overwrite existing blobs.song_id on content-hash conflict; bind multi-song CAS membership in song_blobs.
   await songDb
     .insert(blobs)
     .values({
@@ -696,6 +705,7 @@ async function persistChunkWithGate(
       created_by: normalizeAddress(userAddress),
     })
     .onConflictDoNothing();
+  await linkSongBlobRow(input.songId, record.hash);
 
   reply.header('ETag', record.etag);
   return reply.status(record.deduplicated ? 200 : 201).send({
@@ -780,7 +790,7 @@ async function assertR2HeadAccess(
   }
 
   const matchedBlobs = await songDb
-    .select({ song_id: blobs.song_id, created_by: blobs.created_by })
+    .select({ hash: blobs.hash, song_id: blobs.song_id, created_by: blobs.created_by })
     .from(blobs)
     .where(and(eq(blobs.r2_bucket, 'versions'), eq(blobs.r2_key, key)))
     .limit(5);
@@ -788,6 +798,15 @@ async function assertR2HeadAccess(
     if (blob.created_by && (await isOwnedByUser(blob.created_by))) return;
     if (blob.song_id) {
       const song = await getSongById(blob.song_id);
+      if (song && (await canAccessSong(song))) return;
+    }
+    const linkedSongs = await songDb
+      .select({ song_id: songBlobs.song_id })
+      .from(songBlobs)
+      .where(eq(songBlobs.hash, blob.hash))
+      .limit(10);
+    for (const linked of linkedSongs) {
+      const song = await getSongById(linked.song_id);
       if (song && (await canAccessSong(song))) return;
     }
   }
@@ -947,6 +966,7 @@ export const storageRouter: FastifyPluginAsync = async (fastify) => {
           existing = null;
         }
         if (existing && existing.size === parsed.contentLength) {
+          await linkSongBlobRow(songId, hash);
           return reply.status(200).send({
             hash: existing.hash,
             key: existing.key,
@@ -1208,19 +1228,31 @@ export const ipfsRouter: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  fastify.get('/:cid', async (request, reply) => {
-    try {
-      const { cid } = request.params as { cid: string };
-      if (!isValidCid(cid)) return reply.status(400).send({ error: 'Invalid IPFS CID' });
-      const status = await getIpfsStatus(cid);
-      return reply.send(status);
-    } catch (err: any) {
-      if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
-      return reply.status(err.statusCode || 500).send({
-        error: sanitizeClientError(err, 'Failed to inspect pin status'),
-      });
-    }
-  });
+  fastify.get(
+    '/:cid',
+    {
+      config: {
+        rateLimit: {
+          max: 60,
+          timeWindow: '1 minute',
+        },
+      },
+    },
+    async (request, reply) => {
+      try {
+        guard.readUser(request);
+        const { cid } = request.params as { cid: string };
+        if (!isValidCid(cid)) return reply.status(400).send({ error: 'Invalid IPFS CID' });
+        const status = await getIpfsStatus(cid);
+        return reply.send(status);
+      } catch (err: any) {
+        if ((err?.statusCode ?? 500) >= 500) request.log.error(err);
+        return reply.status(err.statusCode || 500).send({
+          error: sanitizeClientError(err, 'Failed to inspect pin status'),
+        });
+      }
+    },
+  );
 
   fastify.delete('/:cid', async (request, reply) => {
     try {

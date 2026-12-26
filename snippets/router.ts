@@ -2,7 +2,12 @@ import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { FastifyPluginAsync } from 'fastify';
 import { renderEmbedHtml } from './player.js';
-import { parseR2Url } from '../storage/bucket.js';
+import {
+  DEFAULT_READ_PRESIGN_TTL_SEC,
+  isPrivateR2Bucket,
+  parseR2Url,
+  presignR2GetObject,
+} from '../storage/bucket.js';
 import { resolvePublicCard, type Card } from './service.js';
 import {
   escapeHtml,
@@ -136,11 +141,18 @@ export const snippetRouter: FastifyPluginAsync = async (app) => {
       return reply.redirect(r2Url, 302);
     }
     const isHead = request.method === 'HEAD';
+    const upstreamUrl =
+      parsed && isPrivateR2Bucket(parsed.bucket)
+        ? await presignR2GetObject(parsed.bucket, parsed.key, {
+            method: isHead ? 'HEAD' : 'GET',
+            expiresInSec: DEFAULT_READ_PRESIGN_TTL_SEC,
+          })
+        : r2Url;
     const reqHeaders: Record<string, string> = {};
     if (typeof request.headers?.range === 'string' && request.headers.range.trim()) {
       reqHeaders.Range = request.headers.range.trim();
     }
-    const upstream = await fetch(r2Url, {
+    const upstream = await fetch(upstreamUrl, {
       method: isHead ? 'HEAD' : 'GET',
       headers: reqHeaders,
       signal: AbortSignal.timeout(20_000),

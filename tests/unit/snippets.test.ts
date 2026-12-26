@@ -312,7 +312,7 @@ describe('snippetRouter public API, iframe embed, oEmbed 1.0, and bot unfurl mat
     try {
       const apiRes = await app.inject('/api/snippets/sng-test-42');
       expect(apiRes.statusCode).toBe(200);
-      expect(apiRes.body).not.toContain('pub-62c17ba4ea004db3bee5152452c65d61.r2.dev');
+      expect(apiRes.body).not.toContain('cdn.rawchunks.space');
       expect(apiRes.json().snippet.url).toBe(SAMPLE_CARD.snippet.url);
 
       const embedRes = await app.inject('/embed/sng-test-42');
@@ -324,7 +324,7 @@ describe('snippetRouter public API, iframe embed, oEmbed 1.0, and bot unfurl mat
       expect(embedRes.body).toContain('Listen to the full song on Rawchunks');
       expect(embedRes.body).toContain('https://api.rawchunks.space/api/snippets/sng-test-42/abc123def456.mp3');
       expect(embedRes.body).toContain(SAMPLE_CARD.songUrl);
-      expect(embedRes.body).not.toContain('pub-62c17ba4ea004db3bee5152452c65d61.r2.dev');
+      expect(embedRes.body).not.toContain('cdn.rawchunks.space');
     } finally {
       await app.close();
     }

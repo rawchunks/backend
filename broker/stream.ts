@@ -1,5 +1,6 @@
 import { PassThrough, Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { presignPrivateR2UrlsDeep } from '../storage/bucket.js';
 import { sanitizeClientError, sanitizeTaskError } from './errors.js';
 
 type Subscription = (message: (value: string) => void, error: (cause: Error) => void) => Promise<() => Promise<void>>;
@@ -35,7 +36,9 @@ export function stateStreams(app: FastifyInstance) {
         while (dirty && !closed && !ended) {
           dirty = false;
           const result = await options.read(send);
-          if (!options.shouldSend || options.shouldSend(result)) send(result);
+          if (!options.shouldSend || options.shouldSend(result)) {
+            send(await presignPrivateR2UrlsDeep(result));
+          }
           if (options.terminal(result)) { finish(); break; }
         }
       } catch (error: any) { fail(error); }
