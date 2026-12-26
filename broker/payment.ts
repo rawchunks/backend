@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { runtime } from '../config.js';
 import { getActiveNetworkSet, getCachedChainAsset, getPlatformTreasury } from './chains.js';
 import {
   PaymentError,
@@ -606,6 +607,18 @@ export async function finalizeDirectorPayment(
   });
 }
 
+export function configurePaymentRuntime(options: {
+  deferSettlementToFinish?: boolean;
+  allowUnauthenticatedBypass?: boolean;
+}): void {
+  if (options.deferSettlementToFinish !== undefined) {
+    runtime.deferSettlementToFinish = options.deferSettlementToFinish;
+  }
+  if (options.allowUnauthenticatedBypass !== undefined) {
+    runtime.allowUnauthenticatedPaymentBypass = options.allowUnauthenticatedBypass;
+  }
+}
+
 export function installPaymentLifecycle(app: FastifyInstance): void {
   app.addHook('onSend', async (request, reply, payload) => {
     const pending = (request as any).sessionPaymentPending as Promise<State> | undefined;
@@ -632,7 +645,7 @@ export function installPaymentLifecycle(app: FastifyInstance): void {
     if (!state || state.finalized) return payload;
     if (reply.statusCode >= 400) {
       state.finalized = true;
-      if (!process.env.VITEST) {
+      if (runtime.deferSettlementToFinish) {
         reply.raw.once('finish', () => {
           void abortPreparedPayment(state, `Handler returned status ${reply.statusCode}`).catch((err) => {
             request.log.error({ err, statusCode: reply.statusCode }, '[Payment] Post-finish abort failed');
@@ -646,7 +659,7 @@ export function installPaymentLifecycle(app: FastifyInstance): void {
     }
     if (state.deferred) return payload;
     state.finalized = true;
-    if (!process.env.VITEST) {
+    if (runtime.deferSettlementToFinish) {
       applyPaymentResponseHeader(reply, {
         paymentIntentId: state.paymentIntentId,
         action: state.action,
@@ -721,9 +734,8 @@ export function requireSessionPayment(
     const token = extractSessionToken(request);
     const rawHeaderNetwork = typeof request.headers['x-network-id'] === 'string' ? request.headers['x-network-id'].trim() : '';
     const rawPaymentSig = request.headers['payment-signature'] ?? request.headers['x-payment'];
-    const isTestMode = process.env.NODE_ENV === 'test' || process.env.VITEST === 'true';
     if (
-      isTestMode &&
+      runtime.allowUnauthenticatedPaymentBypass &&
       !options?.metered &&
       !request.headers['x-test-require-session'] &&
       !token &&
@@ -792,7 +804,7 @@ export function requireSessionPayment(
       }
 
       if (!token) {
-        if (isTestMode && !request.headers['x-test-require-session']) {
+        if (runtime.allowUnauthenticatedPaymentBypass && !request.headers['x-test-require-session']) {
           recordBillingTiming();
           return;
         }
@@ -822,13 +834,13 @@ export function requireSessionPayment(
       const payload = parseComposeToken(token);
       if (!payload) {
         recordBillingTiming();
-        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Invalid Compose session token' });
+        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Invalid session token' });
       }
 
       const now = Math.floor(Date.now() / 1000);
       if (payload.exp && payload.exp < now) {
         recordBillingTiming();
-        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Compose session has expired' });
+        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Session has expired' });
       }
 
       const requestedNetwork = request.headers['x-network-id'];
@@ -838,7 +850,7 @@ export function requireSessionPayment(
         requestedNetwork !== payload.network
       ) {
         recordBillingTiming();
-        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'The Compose session belongs to another network' });
+        return reply.status(401).header('x-session-invalid', 'true').send({ error: 'Session belongs to another network' });
       }
 
       const resolvedNetwork = payload.network || (request.headers['x-network-id'] as string);

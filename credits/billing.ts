@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { runtime } from '../config.js';
 import { authenticate, resolveCreditOwner } from './auth.js';
 import { creditStore } from './store.js';
 import {
@@ -581,6 +582,10 @@ export async function settleCreditHoldByTaskId(
   }
 }
 
+export function setDeferCreditSettlementToFinish(enabled: boolean): void {
+  runtime.deferCreditSettlementToFinish = enabled;
+}
+
 export function installCreditBilling(app: FastifyInstance) {
   app.addHook('onRoute', (route) => {
     const original = route.handler;
@@ -635,7 +640,7 @@ export function installCreditBilling(app: FastifyInstance) {
       return payload;
     }
     const succeeded = reply.statusCode < 400;
-    if (!process.env.VITEST) {
+    if (runtime.deferCreditSettlementToFinish) {
       (req as any).creditFinalized = true;
       reply.raw.once('finish', () => {
         void (async () => {

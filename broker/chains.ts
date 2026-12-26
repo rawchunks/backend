@@ -82,7 +82,7 @@ export async function getFacilitatorChain(network: string): Promise<FacilitatorC
   const chains = await getFacilitatorChains();
   const match = chains.find((chain) => chain.network === network);
   if (!match) {
-    throw Object.assign(new Error(`Compose facilitator does not advertise network: ${network}`), { statusCode: 502 });
+    throw Object.assign(new Error(`Payment facilitator does not advertise network: ${network}`), { statusCode: 502 });
   }
   return match;
 }

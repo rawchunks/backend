@@ -1,4 +1,28 @@
 import { vi } from 'vitest';
+import { configureRuntime } from '../../config.js';
+
+configureRuntime({
+  dspPoolInline: true,
+  deferSettlementToFinish: false,
+  allowUnauthenticatedPaymentBypass: true,
+  stylePriorsQueryEnabled: false,
+  companionLoggingEnabled: false,
+  backgroundAutoStemsEnabled: false,
+  publicVerdictL2Default: false,
+  dispatchWarmPrefetchEnabled: false,
+  finalizeBackgroundCacheEnabled: false,
+  legoFastShotEnabled: false,
+  analysisCrossPodLockDefault: false,
+  voicePrewarmEnabled: false,
+  defaultRateLimitMax: 10_000,
+  deferCreditSettlementToFinish: false,
+  hotBalanceInvalidationEnabled: false,
+  generationWaitEnabled: false,
+  generationSafetyPollIntervalMs: 1,
+  generationPrepareOverlapEnabled: false,
+  postFinalizeBackgroundEnabled: false,
+  requireProvenanceSigning: false,
+});
 
 // Unit tests never load real .env secrets or contact providers by accident.
 // Live tests explicitly opt in and load only what each probe needs.

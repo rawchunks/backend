@@ -433,7 +433,7 @@ describe('Session Gate (Synchronous Compose SDK Payment Wrapper)', () => {
     expect(res.statusCode).toBe(401);
     expect(handler).not.toHaveBeenCalled();
     expect(spy).not.toHaveBeenCalled();
-    expect(JSON.parse(res.body).error).toBe('Compose session has expired');
+    expect(JSON.parse(res.body).error).toBe('Session has expired');
     await app.close();
   });
 
