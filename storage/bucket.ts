@@ -6,10 +6,20 @@ dotenv.config({ path: resolve(process.cwd(), '.env') });
 
 export type R2Bucket = 'songs' | 'versions' | 'loras';
 
+export const PRIVATE_R2_BUCKETS: ReadonlySet<R2Bucket> = new Set(['versions', 'loras']);
+
+export function isPrivateR2Bucket(bucket: R2Bucket): boolean {
+  return PRIVATE_R2_BUCKETS.has(bucket);
+}
+
 export const R2_PUBLIC_DOMAINS: Record<R2Bucket, string> = {
-  songs: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev',
-  versions: 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev',
-  loras: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev',
+  songs: 'https://cdn.rawchunks.space',
+  versions: 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev',
+  loras: 'https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev',
+};
+
+const R2_ALT_ORIGINS: Partial<Record<string, R2Bucket>> = {
+  'https://pub-b60ad387d9b6489c864d7040c92cef3b.r2.dev': 'songs',
 };
 
 // Cloudflare's REST object upload endpoint supports at most 300 MB.
@@ -20,6 +30,7 @@ export interface R2ObjectInfo {
   size: number;
   lastModified: string;
   etag?: string;
+  customMetadata?: Record<string, string>;
 }
 
 export function cfAccountId(): string {
@@ -31,7 +42,7 @@ export function cfToken(): string | undefined {
 }
 
 export function useAuthenticatedR2Read(): boolean {
-  return !process.env.VITEST && /^[0-9a-f]{32}$/i.test(cfAccountId() || '') && Boolean(cfToken());
+  return /^[0-9a-f]{32}$/i.test(cfAccountId() || '') && Boolean(cfToken());
 }
 
 function bucketDomain(bucket: R2Bucket): string {
@@ -115,7 +126,7 @@ export function getR2Url(bucket: R2Bucket, key: string): string {
   return `${bucketDomain(bucket)}/${encodedKey(objectKey(key))}`;
 }
 
-/** Returns the raw bucket/key for one of this application's exact public origins. */
+/** Returns the raw bucket/key for one of this application's exact public or S3 origins. */
 export function parseR2Url(source: string): { bucket: R2Bucket; key: string } | null {
   let url: URL;
   try {
@@ -123,16 +134,150 @@ export function parseR2Url(source: string): { bucket: R2Bucket; key: string } | 
   } catch {
     return null;
   }
-  const bucket = (Object.keys(R2_PUBLIC_DOMAINS) as R2Bucket[]).find(
-    (b) => url.origin === R2_PUBLIC_DOMAINS[b],
-  );
-  if (!bucket || url.username || url.password) return null;
-  const key = decodeURIComponent(url.pathname.slice(1));
-  objectKey(`/${key}`);
-  return { bucket, key };
+  if (url.username || url.password) return null;
+  const bucket =
+    R2_ALT_ORIGINS[url.origin] ??
+    (Object.keys(R2_PUBLIC_DOMAINS) as R2Bucket[]).find((b) => url.origin === R2_PUBLIC_DOMAINS[b]);
+  if (bucket) {
+    const key = decodeURIComponent(url.pathname.slice(1));
+    objectKey(`/${key}`);
+    return { bucket, key };
+  }
+  const accountId = (cfAccountId() || '').trim();
+  if (accountId && url.origin === `https://${accountId}.r2.cloudflarestorage.com`) {
+    const trimmed = url.pathname.slice(1);
+    const slash = trimmed.indexOf('/');
+    if (slash <= 0) return null;
+    const candidate = trimmed.slice(0, slash) as R2Bucket;
+    if (!Object.hasOwn(R2_PUBLIC_DOMAINS, candidate)) return null;
+    const key = decodeURIComponent(trimmed.slice(slash + 1));
+    objectKey(`/${key}`);
+    return { bucket: candidate, key };
+  }
+  return null;
 }
 
-const MAX_CONCURRENT_UPLOADS = 12;
+const PRIVATE_R2_PREFIXES: ReadonlyArray<string> = [
+  `${R2_PUBLIC_DOMAINS.versions}/`,
+  `${R2_PUBLIC_DOMAINS.loras}/`,
+];
+
+function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value) || value instanceof Uint8Array || value instanceof Date || value instanceof ReadableStream) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Strips ephemeral SigV4 presigned query params from private R2 S3 URLs back to their
+ * canonical bucket URL so databases, WIP caches, and Merkle snapshots never persist expiring links.
+ */
+export function canonicalizePrivateR2Url(value: string): string {
+  if (!value.startsWith('https://') || !value.includes('.r2.cloudflarestorage.com/')) {
+    return value;
+  }
+  const parsed = parseR2Url(value);
+  if (!parsed || !isPrivateR2Bucket(parsed.bucket)) {
+    return value;
+  }
+  return getR2Url(parsed.bucket, parsed.key);
+}
+
+export function canonicalizePrivateR2UrlsDeep<T>(value: T, depth = 0): T {
+  if (depth > 16 || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return canonicalizePrivateR2Url(value) as T;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const next = canonicalizePrivateR2UrlsDeep(value[i], depth + 1);
+      if (next !== value[i]) changed = true;
+      out[i] = next;
+    }
+    return (changed ? out : value) as T;
+  }
+  if (isPlainJsonObject(value)) {
+    let changed = false;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const next = canonicalizePrivateR2UrlsDeep(v, depth + 1);
+      if (next !== v) changed = true;
+      out[k] = next;
+    }
+    return (changed ? out : value) as T;
+  }
+  return value;
+}
+
+/**
+ * Signs private `versions`/`loras` R2 URLs inside an authorized API payload with short-lived
+ * (<= 15m) SigV4 GET URLs so browsers stream private stems/takes directly with CORS + HTTP Range.
+ */
+export async function presignPrivateR2UrlsDeep<T>(
+  value: T,
+  expiresInSec = DEFAULT_READ_PRESIGN_TTL_SEC,
+): Promise<T> {
+  if (value === null || value === undefined) return value;
+  if (!useAuthenticatedR2Read()) return value;
+  if (process.env.VITEST && process.env.TEST_PRESIGN_R2 !== 'true') return value;
+
+  const cache = new Map<string, Promise<string>>();
+
+  const signOne = (raw: string): Promise<string> | null => {
+    if (!PRIVATE_R2_PREFIXES.some((prefix) => raw.startsWith(prefix))) return null;
+    const existing = cache.get(raw);
+    if (existing) return existing;
+    const parsed = parseR2Url(raw);
+    if (!parsed || !isPrivateR2Bucket(parsed.bucket)) return null;
+    const p = presignR2GetObject(parsed.bucket, parsed.key, { expiresInSec }).catch(() => raw);
+    cache.set(raw, p);
+    return p;
+  };
+
+  const walk = async (node: unknown, depth: number): Promise<unknown> => {
+    if (depth > 16 || node === null || node === undefined) return node;
+    if (typeof node === 'string') {
+      const signed = signOne(node);
+      return signed ? await signed : node;
+    }
+    if (Array.isArray(node)) {
+      let changed = false;
+      const out = await Promise.all(
+        node.map(async (item) => {
+          const next = await walk(item, depth + 1);
+          if (next !== item) changed = true;
+          return next;
+        }),
+      );
+      return changed ? out : node;
+    }
+    if (isPlainJsonObject(node)) {
+      let changed = false;
+      const entries = Object.entries(node);
+      const mapped = await Promise.all(
+        entries.map(async ([k, v]): Promise<[string, unknown]> => {
+          const next = await walk(v, depth + 1);
+          if (next !== v) changed = true;
+          return [k, next];
+        }),
+      );
+      if (!changed) return node;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of mapped) out[k] = v;
+      return out;
+    }
+    return node;
+  };
+
+  return (await walk(value, 0)) as T;
+}
+
+const MAX_CONCURRENT_UPLOADS = 6;
 let activeUploads = 0;
 const uploadWaiters: Array<() => void> = [];
 
@@ -172,16 +317,30 @@ const RETRYABLE_UPLOAD_CODES = new Set([
   'UND_ERR_ABORTED',
 ]);
 
+const RETRYABLE_UPLOAD_SUBSTRINGS = [
+  'internal server error',
+  'bad gateway',
+  'service unavailable',
+  'gateway timeout',
+  'too many requests',
+  'timed out',
+  'fetch failed',
+  'nghttp2',
+  'goaway',
+  'socket hang up',
+  '10001',
+] as const;
+
 function isRetryableUploadError(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth++) {
     const entry = current as { code?: unknown; message?: unknown; cause?: unknown };
     if (typeof entry.code === 'string' && RETRYABLE_UPLOAD_CODES.has(entry.code)) return true;
-    if (
-      typeof entry.message === 'string' &&
-      /Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Too Many Requests|timed out|fetch failed|NGHTTP2|GOAWAY|socket hang up|10001/i.test(entry.message)
-    ) {
-      return true;
+    if (typeof entry.message === 'string') {
+      const lower = entry.message.toLowerCase();
+      if (RETRYABLE_UPLOAD_SUBSTRINGS.some((needle) => lower.includes(needle))) {
+        return true;
+      }
     }
     current = entry.cause;
   }
@@ -338,11 +497,21 @@ export async function headR2Object(bucket: R2Bucket, key: string): Promise<R2Obj
       ) {
         throw new Error('Invalid R2 object metadata');
       }
+      const rawMeta = matched.custom_metadata;
+      const customMetadata =
+        rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta)
+          ? Object.fromEntries(
+              Object.entries(rawMeta as Record<string, unknown>)
+                .filter(([, v]) => typeof v === 'string')
+                .map(([k, v]) => [k.toLowerCase(), String(v)]),
+            )
+          : undefined;
       return {
         key: cleanKey,
         size: (matched.size as number | undefined) ?? 0,
         lastModified: (matched.last_modified as string | undefined) ?? '',
         etag: matched.etag as string | undefined,
+        ...(customMetadata && Object.keys(customMetadata).length > 0 ? { customMetadata } : {}),
       };
     }
     const info = data.result_info;
@@ -370,11 +539,25 @@ export interface Presign {
   expiresIn: number;
 }
 
-interface PresignCredentials {
+export interface PresignCredentials {
   accessKeyId: string;
   secretAccessKey: string;
 }
 
+export interface SignR2UrlParams {
+  method: 'GET' | 'HEAD' | 'PUT';
+  bucket: R2Bucket;
+  key: string;
+  expiresInSec?: number;
+  signedHeaders?: Record<string, string>;
+  credentials?: PresignCredentials;
+  accountId?: string;
+  now?: Date;
+  requestImpl?: typeof request;
+}
+
+export const DEFAULT_READ_PRESIGN_TTL_SEC = 300;
+export const MAX_READ_PRESIGN_TTL_SEC = 900;
 const DEFAULT_PUT_PRESIGN_TTL_SEC = 600;
 const MAX_PUT_PRESIGN_TTL_SEC = 3600;
 const r2PresignCredCache = new Map<string, PresignCredentials>();
@@ -420,7 +603,7 @@ function formatAmzDate(date: Date): string {
 function normalizeHeaderValue(raw: string): string {
   return raw
     .trim()
-    .split(' ')
+    .split(/\s+/)
     .filter((part) => part.length > 0)
     .join(' ');
 }
@@ -429,7 +612,10 @@ function hmacSha256(key: Buffer | string, data: string): Buffer {
   return createHmac('sha256', key).update(data, 'utf8').digest();
 }
 
-async function resolveR2PresignCredentials(accountId: string): Promise<PresignCredentials> {
+async function resolveR2PresignCredentials(
+  accountId: string,
+  requestImpl: typeof request = request,
+): Promise<PresignCredentials> {
   const token = (cfToken() || '').trim();
   if (!token) {
     throw Object.assign(new Error('Cloudflare API token is not configured for R2 presigning'), { statusCode: 503 });
@@ -451,7 +637,7 @@ async function resolveR2PresignCredentials(accountId: string): Promise<PresignCr
     let lastError = '';
     for (const endpoint of endpoints) {
       try {
-        const id = await request(
+        const id = await requestImpl(
           endpoint,
           { method: 'GET', headers: { Authorization: `Bearer ${token}` } },
           async (res) => {
@@ -493,6 +679,132 @@ async function resolveR2PresignCredentials(accountId: string): Promise<PresignCr
 }
 
 /**
+ * Canonical AWS SigV4 pre-signed URL generator against Cloudflare R2 S3.
+ * Enforces <= 15 minute TTL on GET/HEAD reads so private `versions` and `loras` objects
+ * stream with full HTTP Range support without exposing public `.r2.dev` origins.
+ */
+export async function signR2Url(params: SignR2UrlParams): Promise<{
+  url: string;
+  key: string;
+  expiresIn: number;
+  headers: Record<string, string>;
+}> {
+  if (params.method !== 'GET' && params.method !== 'HEAD' && params.method !== 'PUT') {
+    throw Object.assign(new Error('Presign method must be GET, HEAD, or PUT'), { statusCode: 400 });
+  }
+  bucketDomain(params.bucket);
+  const cleanKey = objectKey(params.key);
+  const maxTtl = params.method === 'PUT' ? MAX_PUT_PRESIGN_TTL_SEC : MAX_READ_PRESIGN_TTL_SEC;
+  const defaultTtl = params.method === 'PUT' ? DEFAULT_PUT_PRESIGN_TTL_SEC : DEFAULT_READ_PRESIGN_TTL_SEC;
+  const expiresIn = params.expiresInSec ?? defaultTtl;
+  if (!Number.isSafeInteger(expiresIn) || expiresIn < 1 || expiresIn > maxTtl) {
+    throw Object.assign(new Error(`expiresInSec must be an integer between 1 and ${maxTtl}`), {
+      statusCode: 400,
+    });
+  }
+
+  const accountId = (params.accountId ?? cfAccountId() ?? '').trim();
+  if (!accountId) {
+    throw Object.assign(new Error('Cloudflare account ID is not configured for R2 presigning'), { statusCode: 503 });
+  }
+
+  const credentials = params.credentials
+    ? {
+        accessKeyId: params.credentials.accessKeyId.trim(),
+        secretAccessKey: params.credentials.secretAccessKey.trim(),
+      }
+    : await resolveR2PresignCredentials(accountId, params.requestImpl ?? request);
+  if (!credentials.accessKeyId || !credentials.secretAccessKey) {
+    throw Object.assign(new Error('Invalid R2 presigning credentials'), { statusCode: 503 });
+  }
+
+  const signedHeaders = params.signedHeaders ? { ...params.signedHeaders } : {};
+  const host = `${accountId}.r2.cloudflarestorage.com`;
+  const canonicalUri = `/${encodeRfc3986(params.bucket)}/${cleanKey.split('/').map(encodeRfc3986).join('/')}`;
+  const amzDate = formatAmzDate(params.now ?? new Date());
+  const dateStamp = amzDate.slice(0, 8);
+  const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
+
+  const headerEntries: Array<[string, string]> = (
+    [
+      ['host', host],
+      ...Object.entries(signedHeaders).map(([k, v]): [string, string] => [k.trim().toLowerCase(), normalizeHeaderValue(v)]),
+    ] as Array<[string, string]>
+  ).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const signedHeaderNames = headerEntries.map(([k]) => k).join(';');
+  const canonicalHeaders = headerEntries.map(([k, v]) => `${k}:${v}\n`).join('');
+
+  const queryParams: Array<[string, string]> = [
+    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
+    ['X-Amz-Credential', `${credentials.accessKeyId}/${credentialScope}`],
+    ['X-Amz-Date', amzDate],
+    ['X-Amz-Expires', String(expiresIn)],
+    ['X-Amz-SignedHeaders', signedHeaderNames],
+  ];
+  const canonicalQuery = queryParams
+    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
+    .sort()
+    .join('&');
+
+  const canonicalRequest = [
+    params.method,
+    canonicalUri,
+    canonicalQuery,
+    canonicalHeaders,
+    signedHeaderNames,
+    'UNSIGNED-PAYLOAD',
+  ].join('\n');
+
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    createHash('sha256').update(canonicalRequest, 'utf8').digest('hex'),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${credentials.secretAccessKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, 'auto');
+  const kService = hmacSha256(kRegion, 's3');
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+  return {
+    url: `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`,
+    key: cleanKey,
+    expiresIn,
+    headers: signedHeaders,
+  };
+}
+
+/**
+ * Generates a short-lived (<= 15m) AWS SigV4 pre-signed GET/HEAD URL against Cloudflare R2 S3,
+ * signing only `host` so browsers and services retain full HTTP `Range` / `If-Range` / `If-None-Match` support.
+ */
+export async function presignR2GetObject(
+  bucket: R2Bucket,
+  key: string,
+  options: {
+    method?: 'GET' | 'HEAD';
+    expiresInSec?: number;
+    credentials?: PresignCredentials;
+    accountId?: string;
+    now?: Date;
+  } = {},
+): Promise<string> {
+  const signed = await signR2Url({
+    method: options.method ?? 'GET',
+    bucket,
+    key,
+    expiresInSec: options.expiresInSec ?? DEFAULT_READ_PRESIGN_TTL_SEC,
+    credentials: options.credentials,
+    accountId: options.accountId,
+    now: options.now,
+  });
+  return signed.url;
+}
+
+/**
  * Generates a short-lived AWS SigV4 pre-signed PUT URL directly against Cloudflare R2 S3,
  * cryptographically binding Content-Type, Content-Length, and x-amz-checksum-sha256.
  */
@@ -525,27 +837,6 @@ export async function presignR2PutObject(params: {
   if (!contentType || contentType.includes('\r') || contentType.includes('\n') || !contentType.includes('/')) {
     throw Object.assign(new Error('Invalid contentType for R2 PUT presigning'), { statusCode: 400 });
   }
-  const expiresIn = params.expiresInSec ?? DEFAULT_PUT_PRESIGN_TTL_SEC;
-  if (!Number.isSafeInteger(expiresIn) || expiresIn < 1 || expiresIn > MAX_PUT_PRESIGN_TTL_SEC) {
-    throw Object.assign(new Error(`expiresInSec must be an integer between 1 and ${MAX_PUT_PRESIGN_TTL_SEC}`), {
-      statusCode: 400,
-    });
-  }
-
-  const accountId = (params.accountId ?? cfAccountId() ?? '').trim();
-  if (!accountId) {
-    throw Object.assign(new Error('Cloudflare account ID is not configured for R2 presigning'), { statusCode: 503 });
-  }
-
-  const credentials = params.credentials
-    ? {
-        accessKeyId: params.credentials.accessKeyId.trim(),
-        secretAccessKey: params.credentials.secretAccessKey.trim(),
-      }
-    : await resolveR2PresignCredentials(accountId);
-  if (!credentials.accessKeyId || !credentials.secretAccessKey) {
-    throw Object.assign(new Error('Invalid R2 presigning credentials'), { statusCode: 503 });
-  }
 
   const sha256Base64 = Buffer.from(sha256, 'hex').toString('base64');
   const headers: Record<string, string> = {
@@ -554,61 +845,22 @@ export async function presignR2PutObject(params: {
     'x-amz-checksum-sha256': sha256Base64,
   };
 
-  const host = `${accountId}.r2.cloudflarestorage.com`;
-  const canonicalUri = `/${encodeRfc3986(params.bucket)}/${cleanKey.split('/').map(encodeRfc3986).join('/')}`;
-  const amzDate = formatAmzDate(params.now ?? new Date());
-  const dateStamp = amzDate.slice(0, 8);
-  const credentialScope = `${dateStamp}/auto/s3/aws4_request`;
-
-  const headerEntries: Array<[string, string]> = (
-    [
-      ['host', host],
-      ...Object.entries(headers).map(([k, v]): [string, string] => [k.trim().toLowerCase(), normalizeHeaderValue(v)]),
-    ] as Array<[string, string]>
-  ).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-
-  const signedHeaderNames = headerEntries.map(([k]) => k).join(';');
-  const canonicalHeaders = headerEntries.map(([k, v]) => `${k}:${v}\n`).join('');
-
-  const queryParams: Array<[string, string]> = [
-    ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
-    ['X-Amz-Credential', `${credentials.accessKeyId}/${credentialScope}`],
-    ['X-Amz-Date', amzDate],
-    ['X-Amz-Expires', String(expiresIn)],
-    ['X-Amz-SignedHeaders', signedHeaderNames],
-  ];
-  const canonicalQuery = queryParams
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .sort()
-    .join('&');
-
-  const canonicalRequest = [
-    'PUT',
-    canonicalUri,
-    canonicalQuery,
-    canonicalHeaders,
-    signedHeaderNames,
-    'UNSIGNED-PAYLOAD',
-  ].join('\n');
-
-  const stringToSign = [
-    'AWS4-HMAC-SHA256',
-    amzDate,
-    credentialScope,
-    createHash('sha256').update(canonicalRequest, 'utf8').digest('hex'),
-  ].join('\n');
-
-  const kDate = hmacSha256(`AWS4${credentials.secretAccessKey}`, dateStamp);
-  const kRegion = hmacSha256(kDate, 'auto');
-  const kService = hmacSha256(kRegion, 's3');
-  const kSigning = hmacSha256(kService, 'aws4_request');
-  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+  const signed = await signR2Url({
+    method: 'PUT',
+    bucket: params.bucket,
+    key: cleanKey,
+    expiresInSec: params.expiresInSec ?? DEFAULT_PUT_PRESIGN_TTL_SEC,
+    signedHeaders: headers,
+    credentials: params.credentials,
+    accountId: params.accountId,
+    now: params.now,
+  });
 
   return {
-    url: `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`,
-    key: cleanKey,
+    url: signed.url,
+    key: signed.key,
     publicUrl,
-    headers,
-    expiresIn,
+    headers: signed.headers,
+    expiresIn: signed.expiresIn,
   };
 }
