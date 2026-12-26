@@ -3,6 +3,7 @@ import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import type Stripe from 'stripe';
 import { z } from 'zod';
 import { containsInternalErrorDetail } from '../broker/errors.js';
+import { withJobLock } from '../broker/valkey.js';
 import { checkoutStore, type Store as CheckoutStore } from '../checkout/store.js';
 import {
   ATOMICS_PER_CENT,
@@ -60,12 +61,6 @@ export interface CreditClient {
   ): Promise<{ available: bigint }>;
 }
 
-export interface IbanDirectoryResult {
-  valid: boolean;
-  bankName: string | null;
-  bic: string | null;
-}
-
 export interface Options {
   store?: Store;
   checkout?: CheckoutStore;
@@ -75,7 +70,7 @@ export interface Options {
   platform?: PlatformDeps;
   getWalletPair?: (address: string) => Promise<{ nickname?: string | null; isAdmin?: boolean | null } | null>;
   setCreatorVerified?: (owner: string, verified: boolean) => Promise<void>;
-  fetchIban?: (cleanIban: string) => Promise<IbanDirectoryResult | null>;
+  withOnboardLock?: <T>(resource: string, fn: () => Promise<T>) => Promise<T>;
   now?: () => number;
 }
 
@@ -120,9 +115,6 @@ const IBAN_SPECS: Readonly<Record<string, IbanSpec>> = {
   SK: { length: 24, currency: 'eur', bankStart: 4, bankEnd: 8 },
 };
 
-const IBAN_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
-const IBAN_CACHE_MAX = 2_000;
-const IBAN_FETCH_TIMEOUT_MS = 3_000;
 const MAX_DOCUMENT_BYTES = 8 * 1024 * 1024;
 
 const ALLOWED_DOCUMENT_MIMES: ReadonlyMap<string, string> = new Map([
@@ -130,17 +122,6 @@ const ALLOWED_DOCUMENT_MIMES: ReadonlyMap<string, string> = new Map([
   ['image/png', 'png'],
   ['application/pdf', 'pdf'],
 ]);
-
-interface IbanCacheEntry {
-  value: IbanDirectoryResult;
-  expiresAt: number;
-}
-
-const ibanBankCache = new Map<string, IbanCacheEntry>();
-
-export function resetIbanCache(): void {
-  ibanBankCache.clear();
-}
 
 export function cleanIban(raw: string): string {
   let out = '';
@@ -208,34 +189,6 @@ export function validateIbanChecksum(clean: string): {
     currency: spec.currency,
     spec,
   };
-}
-
-async function defaultFetchOpenIban(clean: string): Promise<IbanDirectoryResult | null> {
-  const url = `https://openiban.com/validate/${encodeURIComponent(clean)}?getBIC=true&validateBankCode=true`;
-  try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(IBAN_FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) return null;
-    const data = (await res.json()) as {
-      valid?: unknown;
-      bankData?: { name?: unknown; bic?: unknown } | null;
-    };
-    const valid = data?.valid === true;
-    const bankName =
-      typeof data?.bankData?.name === 'string' && data.bankData.name.trim()
-        ? data.bankData.name.trim()
-        : null;
-    const bic =
-      typeof data?.bankData?.bic === 'string' && data.bankData.bic.trim()
-        ? data.bankData.bic.trim().toUpperCase()
-        : null;
-    return { valid, bankName, bic };
-  } catch {
-    return null;
-  }
 }
 
 function isEmailShape(value: string): boolean {
@@ -535,16 +488,15 @@ function sanitizeError(err: unknown): { statusCode: number; code: string; messag
 }
 
 export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
-  const nowFn = opts.now ?? (() => Date.now());
   const getStore = () => opts.store ?? payoutsStore();
   const getCheckoutStore = () => opts.checkout ?? checkoutStore();
   const getRail = () => opts.rail ?? createStripePayoutRail(opts.stripe);
   const getCredits = (): CreditClient => opts.credits ?? creditStore();
   const lookupWalletPair = opts.getWalletPair ?? getWalletPair;
   const syncCreatorVerified = opts.setCreatorVerified ?? setCreatorVerified;
-  const fetchIbanDir = opts.fetchIban ?? defaultFetchOpenIban;
-
-  const inflightOnboards = new Map<string, Promise<Record<string, unknown>>>();
+  const runWithOnboardLock =
+    opts.withOnboardLock ??
+    (<T>(resource: string, fn: () => Promise<T>) => withJobLock(resource, () => fn()));
 
   app.setErrorHandler((error, req, reply) => {
     const mapped = sanitizeError(error);
@@ -674,50 +626,9 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
     const clean = cleanIban(params.iban);
     const check = validateIbanChecksum(clean);
 
-    if (!check.valid || !check.country || !check.spec) {
-      return {
-        valid: false,
-        country: check.country,
-        currency: check.currency,
-        bankName: null,
-        bic: null,
-      };
-    }
-
-    const cacheKey = `${check.country}:${clean.slice(check.spec.bankStart, check.spec.bankEnd)}`;
-    const now = nowFn();
-    const cached = ibanBankCache.get(cacheKey);
-    if (cached && cached.expiresAt > now) {
-      return {
-        valid: cached.value.valid,
-        country: check.country,
-        currency: check.currency,
-        bankName: cached.value.bankName,
-        bic: cached.value.bic,
-      };
-    }
-
-    const lookedUp = await fetchIbanDir(clean);
-    if (lookedUp) {
-      if (ibanBankCache.size >= IBAN_CACHE_MAX) {
-        const oldestKey = ibanBankCache.keys().next().value;
-        if (oldestKey !== undefined) ibanBankCache.delete(oldestKey);
-      }
-      ibanBankCache.set(cacheKey, {
-        value: lookedUp,
-        expiresAt: now + IBAN_CACHE_TTL_MS,
-      });
-      return {
-        valid: lookedUp.valid,
-        country: check.country,
-        currency: check.currency,
-        bankName: lookedUp.bankName,
-        bic: lookedUp.bic,
-      };
-    }
-
+    // Pure local ISO 13616 MOD-97 checksum & country-length validation — zero external PII exfiltration.
     return {
-      valid: true,
+      valid: check.valid,
       country: check.country,
       currency: check.currency,
       bankName: null,
@@ -742,13 +653,7 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
       throw new Failure('Selected payout country is not supported.', 400, 'unsupported_country', false);
     }
 
-    const flightKey = `${mode}:${owner}`;
-    const inFlight = inflightOnboards.get(flightKey);
-    if (inFlight) {
-      return inFlight;
-    }
-
-    const task = (async () => {
+    return runWithOnboardLock(`payouts:onboard:${mode}:${owner}`, async () => {
       const existing = await store.getAccount(owner);
       const token = body.externalAccountToken?.trim() || null;
       if (!existing && !token) {
@@ -835,14 +740,7 @@ export const payoutsRouter: FastifyPluginAsync<Options> = async (app, opts) => {
           payouts,
         }),
       };
-    })().finally(() => {
-      if (inflightOnboards.get(flightKey) === task) {
-        inflightOnboards.delete(flightKey);
-      }
     });
-
-    inflightOnboards.set(flightKey, task);
-    return task;
   });
 
   app.post('/payouts/method', async (req) => {

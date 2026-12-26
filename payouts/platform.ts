@@ -94,6 +94,7 @@ export interface PlatformDeps {
   getMetrics?: (env: Environment) => Promise<PlatformMetrics>;
   sumActiveCreatorPayouts?: () => Promise<bigint>;
   getEurUnitCents?: (mode: Mode) => Promise<number | null>;
+  withLock?: <T>(key: string, ttlMs: number, fn: () => Promise<T>) => Promise<{ acquired: boolean; value?: T }>;
   now?: () => number;
 }
 
@@ -340,18 +341,37 @@ export function platformPayoutStore(): PlatformStore {
   return cachedPlatformStore;
 }
 
-const localLocks = new Set<string>();
+export type LockProvider = <T>(
+  key: string,
+  ttlMs: number,
+  fn: () => Promise<T>,
+) => Promise<{ acquired: boolean; value?: T }>;
 
-async function withPayoutLock<T>(mode: Mode, fn: () => Promise<T>): Promise<{ acquired: boolean; value?: T }> {
+let customPlatformLockProvider: LockProvider | null = null;
+let autoScheduleEnabled = true;
+
+/** Clean DI hook for tests to supply a lock provider without process-local fallbacks. */
+export function setPlatformPayoutLockProvider(provider: LockProvider | null): void {
+  customPlatformLockProvider = provider;
+}
+
+/** Clean DI hook for tests to disable background coalesced payout timers when no deps are injected. */
+export function setPlatformPayoutAutoSchedule(enabled: boolean): void {
+  autoScheduleEnabled = enabled;
+}
+
+async function withPayoutLock<T>(
+  mode: Mode,
+  fn: () => Promise<T>,
+  deps?: PlatformDeps,
+): Promise<{ acquired: boolean; value?: T }> {
   const key = `lock:platform-payout:${mode}`;
-  if (process.env.VITEST || typeof valkey?.set !== 'function') {
-    if (localLocks.has(key)) return { acquired: false };
-    localLocks.add(key);
-    try {
-      return { acquired: true, value: await fn() };
-    } finally {
-      localLocks.delete(key);
-    }
+  const provider = deps?.withLock ?? customPlatformLockProvider;
+  if (provider) {
+    return provider(key, LOCK_TTL_MS, fn);
+  }
+  if (typeof valkey?.set !== 'function') {
+    throw new Failure('Distributed payout lock store is unavailable.', 503, 'lock_unavailable', true);
   }
 
   const token = randomUUID();
@@ -559,7 +579,7 @@ export async function executePlatformPayout(
       payouts: createdPayouts,
       summary: refreshed,
     };
-  });
+  }, deps);
 
   if (!lockResult.acquired || !lockResult.value) {
     return {
@@ -575,7 +595,7 @@ export async function executePlatformPayout(
 const coalescedTimers = new Map<Mode, ReturnType<typeof setTimeout>>();
 
 export function scheduleImmediatePlatformPayout(mode: Mode = resolveMode(), deps?: PlatformDeps): void {
-  if (process.env.VITEST && !deps) return;
+  if (!autoScheduleEnabled && !deps) return;
   if (coalescedTimers.has(mode)) return;
   const timer = setTimeout(() => {
     coalescedTimers.delete(mode);

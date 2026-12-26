@@ -53,7 +53,6 @@ import { Store as PayoutStore, type Pool as PayoutPool } from '../../payouts/sto
 import {
   cleanIban,
   payoutsRouter,
-  resetIbanCache,
   validateIbanChecksum,
   type CreditClient,
 } from '../../payouts/router.js';
@@ -421,7 +420,30 @@ describe('payouts/stripe.ts — application-collected Connect v1 onboarding, FC,
       expect.objectContaining({ idempotencyKey: expect.any(String) }),
     );
 
-    // 4. Existing account update calls accounts.update (no country/controller)
+    // 4. BE-4: accounts.create idempotencyKey includes identityDigest so fixing a DOB typo never collides
+    const itKey1 = accountsCreate.mock.calls[0][1]?.idempotencyKey as string;
+    await onboardConnectAccount({
+      mode: 'sandbox',
+      owner: CREATOR_EVM,
+      identity: {
+        firstName: 'Mario',
+        lastName: 'Rossi',
+        email: 'mario@rawchunks.space',
+        country: 'IT',
+        dob: { day: 16, month: 5, year: 1994 },
+        address: { line1: 'Via Roma 1', city: 'Milano', postalCode: '20121' },
+        phone: '+390212345678',
+      },
+      externalAccountToken: 'btok_it_1234',
+      clientIp: '203.0.113.5',
+      stripe: stripeMock,
+    });
+    const itKey2 = accountsCreate.mock.calls[3][1]?.idempotencyKey as string;
+    expect(itKey1).toMatch(/^connect:create:sandbox:/);
+    expect(itKey2).toMatch(/^connect:create:sandbox:/);
+    expect(itKey2).not.toBe(itKey1);
+
+    // 5. Existing account update calls accounts.update (no country/controller)
     await onboardConnectAccount({
       mode: 'sandbox',
       owner: CREATOR_EVM,
@@ -631,7 +653,6 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     networkBackup = process.env.NETWORK_MODE;
     process.env.NETWORK_MODE = 'testnet';
     clockMs = 1_790_000_000_000;
-    resetIbanCache();
 
     authState.identity = {
       owner: CREATOR_EVM,
@@ -646,11 +667,7 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     checkoutStoreInstance = new CheckoutStore(createMemoryCheckoutPool(), 'sandbox', { now: () => clockMs });
     await checkoutStoreInstance.migrate();
 
-    fetchIbanSpy = vi.fn(async () => ({
-      valid: true,
-      bankName: 'INTESA SANPAOLO S.P.A.',
-      bic: 'BCITITMM',
-    }));
+    fetchIbanSpy = vi.fn();
 
     railMock = {
       onboardAccount: vi.fn(async ({ identity }) => ({
@@ -729,14 +746,13 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
       credits: creditsMock,
       getWalletPair: async () => ({ nickname: 'malysh' }),
       setCreatorVerified: setCreatorVerifiedSpy,
-      fetchIban: fetchIbanSpy,
+      withOnboardLock: async (_resource, fn) => fn(),
       now: () => clockMs,
     });
   });
 
   afterEach(async () => {
     await app.close();
-    resetIbanCache();
     if (networkBackup === undefined) delete process.env.NETWORK_MODE;
     else process.env.NETWORK_MODE = networkBackup;
   });
@@ -825,12 +841,13 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
     expect(badCountry.json().code).toBe('unsupported_bank_session_country');
   });
 
-  it('GET /api/payouts/iban/:iban validates ISO-13616 Mod-97 checksum and caches OpenIBAN bank/BIC by bank-code prefix', async () => {
+  it('GET /api/payouts/iban/:iban validates ISO-13616 Mod-97 checksum locally with zero outbound HTTP / PII exfiltration', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
     expect(validateIbanChecksum(cleanIban('IT60 X054 2811 1010 0000 0123 456')).valid).toBe(true);
     expect(validateIbanChecksum(cleanIban('DE89 3704 0044 0532 0130 00')).valid).toBe(true);
     expect(validateIbanChecksum(cleanIban('IT61 X054 2811 1010 0000 0123 456')).valid).toBe(false);
 
-    // Invalid checksum -> 200 { valid: false } without hitting OpenIBAN
+    // Invalid checksum -> 200 { valid: false } with zero outbound HTTP calls
     const badRes = await app.inject({
       method: 'GET',
       url: '/api/payouts/iban/IT61X0542811101000000123456',
@@ -843,9 +860,9 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
       bankName: null,
       bic: null,
     });
-    expect(fetchIbanSpy).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
 
-    // Valid IBAN -> queries OpenIBAN once
+    // Valid IBAN -> validated purely locally without calling openiban.com
     const okRes = await app.inject({
       method: 'GET',
       url: '/api/payouts/iban/IT60%20X054%202811%201010%200000%200123%20456',
@@ -855,35 +872,24 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
       valid: true,
       country: 'IT',
       currency: 'eur',
-      bankName: 'INTESA SANPAOLO S.P.A.',
-      bic: 'BCITITMM',
+      bankName: null,
+      bic: null,
     });
-    expect(fetchIbanSpy).toHaveBeenCalledTimes(1);
 
-    // Repeat call hits 24h bank-code prefix cache
-    const cachedRes = await app.inject({
-      method: 'GET',
-      url: '/api/payouts/iban/IT60X0542811101000000123456',
-    });
-    expect(cachedRes.statusCode).toBe(200);
-    expect(cachedRes.json().bic).toBe('BCITITMM');
-    expect(fetchIbanSpy).toHaveBeenCalledTimes(1);
-
-    // OpenIBAN unavailable -> still returns valid: true from Mod-97 checksum with null bankName/bic
-    resetIbanCache();
-    fetchIbanSpy.mockResolvedValueOnce(null);
-    const degradedRes = await app.inject({
+    const deRes = await app.inject({
       method: 'GET',
       url: '/api/payouts/iban/DE89370400440532013000',
     });
-    expect(degradedRes.statusCode).toBe(200);
-    expect(degradedRes.json()).toEqual({
+    expect(deRes.statusCode).toBe(200);
+    expect(deRes.json()).toEqual({
       valid: true,
       country: 'DE',
       currency: 'eur',
       bankName: null,
       bic: null,
     });
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 
   it('POST /api/payouts/onboard validates ToS/token/DOB, forwards XFF client IP, persists account, and syncs creator verification', async () => {
@@ -1199,6 +1205,7 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
         }),
         sumActiveCreatorPayouts: async () => 5_000_000n, // +$5 -> total reserve $25 = 2350 EUR cents
         getEurUnitCents: async () => 94,
+        withLock: async (_k, _t, fn) => ({ acquired: true, value: await fn() }),
         now: () => clockMs,
       },
       getWalletPair: async () => ({ nickname: 'admin', isAdmin: true }),
@@ -1275,6 +1282,7 @@ describe('payouts/router.ts — IBAN Mod-97 + OpenIBAN cache, bank-session, onbo
         }),
         sumActiveCreatorPayouts: async () => 5_000_000n,
         getEurUnitCents: async () => 94,
+        withLock: async (_k, _t, fn) => ({ acquired: true, value: await fn() }),
       },
     });
     expect(clamped.executed).toBe(false);

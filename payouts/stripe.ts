@@ -1,5 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type Stripe from 'stripe';
+
+function deterministicKey(prefix: string, parts: ReadonlyArray<string | number | null | undefined>): string {
+  const digest = createHash('sha256')
+    .update(parts.map((part) => (part == null ? '' : String(part))).join('|'), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  return `${prefix}:${digest}`;
+}
 import {
   Failure,
   getStripeClient,
@@ -347,6 +355,20 @@ export async function onboardConnectAccount(
 
   try {
     let account: Stripe.Account;
+    const identityDigest = deterministicKey('onboard', [
+      input.mode,
+      input.owner,
+      upperCountry,
+      identity.email.trim().toLowerCase(),
+      identity.firstName.trim(),
+      identity.lastName.trim(),
+      identity.dob.year,
+      identity.dob.month,
+      identity.dob.day,
+      identity.address.line1.trim(),
+      identity.address.postalCode.trim(),
+      input.externalAccountToken ?? '',
+    ]);
     if (input.existingAccountId) {
       account = await stripe.accounts.update(
         input.existingAccountId,
@@ -360,7 +382,7 @@ export async function onboardConnectAccount(
           tos_acceptance: tosAcceptance,
           metadata,
         },
-        { idempotencyKey: randomUUID() },
+        { idempotencyKey: `connect:update:${input.existingAccountId}:${identityDigest}` },
       );
     } else {
       account = await stripe.accounts.create(
@@ -381,7 +403,7 @@ export async function onboardConnectAccount(
           tos_acceptance: tosAcceptance,
           metadata,
         },
-        { idempotencyKey: randomUUID() },
+        { idempotencyKey: `connect:create:${input.mode}:${input.owner}:${upperCountry}:${identityDigest}` },
       );
     }
 
@@ -391,7 +413,7 @@ export async function onboardConnectAccount(
         account.id,
         account.individual.id,
         { nationality: requestedNationality },
-        { idempotencyKey: randomUUID() },
+        { idempotencyKey: `connect:person:${account.id}:${account.individual.id}:${requestedNationality}` },
       );
       account = await stripe.accounts.retrieve(account.id, {
         expand: ['external_accounts'],
@@ -443,7 +465,7 @@ export async function createCustomerForPayout(input: {
           owner: input.owner,
         },
       },
-      { idempotencyKey: randomUUID() },
+      { idempotencyKey: `connect:customer:${input.mode}:${input.owner}` },
     );
     return created.id;
   } catch (err) {
@@ -471,7 +493,14 @@ export async function createFinancialConnectionsSession(input: {
         permissions: ['payment_method'],
         ...(fcCountry ? { filters: { country: fcCountry } } : {}),
       },
-      { idempotencyKey: randomUUID() },
+      {
+        idempotencyKey: deterministicKey('connect:fc', [
+          input.mode,
+          input.stripeCustomerId,
+          fcCountry ?? '',
+          Math.floor(Date.now() / 60_000),
+        ]),
+      },
     );
     if (!session.client_secret) {
       throw new Failure('Unable to initialize instant bank connection.', 502, 'bank_session_failed', true);
@@ -499,7 +528,13 @@ export async function replaceExternalAccount(input: {
         external_account: input.externalAccountToken,
         default_for_currency: true,
       },
-      { idempotencyKey: randomUUID() },
+      {
+        idempotencyKey: deterministicKey('connect:ext', [
+          input.mode,
+          input.stripeAccountId,
+          input.externalAccountToken,
+        ]),
+      },
     );
     return await getConnectAccountSnapshot({
       mode: input.mode,
@@ -519,6 +554,10 @@ export async function uploadVerificationDocument(input: {
   stripe?: Stripe;
 }): Promise<Snapshot> {
   const stripe = input.stripe ?? getStripeClient(input.mode);
+  const frontDigest = createHash('sha256').update(input.front.data).digest('hex').slice(0, 24);
+  const backDigest = input.back
+    ? createHash('sha256').update(input.back.data).digest('hex').slice(0, 24)
+    : '';
   try {
     const frontFile = await stripe.files.create(
       {
@@ -529,7 +568,7 @@ export async function uploadVerificationDocument(input: {
           type: input.front.type,
         },
       },
-      { idempotencyKey: randomUUID() },
+      { idempotencyKey: `connect:doc:front:${input.stripeAccountId}:${frontDigest}` },
     );
 
     let backFileId: string | undefined;
@@ -543,7 +582,7 @@ export async function uploadVerificationDocument(input: {
             type: input.back.type,
           },
         },
-        { idempotencyKey: randomUUID() },
+        { idempotencyKey: `connect:doc:back:${input.stripeAccountId}:${backDigest}` },
       );
       backFileId = backFile.id;
     }
@@ -560,7 +599,7 @@ export async function uploadVerificationDocument(input: {
           },
         },
       },
-      { idempotencyKey: randomUUID() },
+      { idempotencyKey: `connect:doc:attach:${input.stripeAccountId}:${frontDigest}:${backDigest}` },
     );
 
     return await getConnectAccountSnapshot({
