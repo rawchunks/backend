@@ -1,9 +1,11 @@
 import { randomInt } from 'node:crypto';
 import { RequestError } from '../databases/error.js';
+import { callScribe } from '../scribe/client.js';
 
 const CARTESIA_STT_URL = 'https://api.cartesia.ai/stt';
 const CARTESIA_VERSION = '2025-04-16';
 const STT_TIMEOUT_MS = 15_000;
+const STT_RETRY_DELAY_MS = 200;
 
 export const VOICE_POLICY = {
   minActiveSec: 4.0,
@@ -162,57 +164,109 @@ function normalizeIsoLanguage(raw: unknown): string | undefined {
   return primary || undefined;
 }
 
+function isRetryableSttStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function callCartesiaInkWhisper(
+  apiKey: string,
+  buffer: Buffer,
+  options: { filename?: string; mimeType?: string; signal?: AbortSignal; timeoutMs?: number },
+): Promise<Transcript> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const form = new FormData();
+    form.append('model', 'ink-whisper');
+    form.append(
+      'file',
+      new Blob([new Uint8Array(buffer)], { type: options.mimeType || 'audio/wav' }),
+      options.filename || 'audio.wav',
+    );
+    try {
+      const res = await fetch(CARTESIA_STT_URL, {
+        method: 'POST',
+        headers: {
+          'X-API-Key': apiKey,
+          'Cartesia-Version': CARTESIA_VERSION,
+        },
+        body: form,
+        signal: resolveSignal(options.signal, options.timeoutMs),
+      });
+      if (!res.ok) {
+        if (isRetryableSttStatus(res.status) && attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, STT_RETRY_DELAY_MS));
+          continue;
+        }
+        throw new RequestError('Voice transcription service is temporarily unavailable', 503);
+      }
+      let data: unknown;
+      try {
+        data = await res.json();
+      } catch {
+        throw new RequestError('Voice transcription service returned an invalid response', 503);
+      }
+      if (!data || typeof data !== 'object' || typeof (data as { text?: unknown }).text !== 'string') {
+        throw new RequestError('Voice transcription service returned an invalid response', 503);
+      }
+      const text = (data as { text: string }).text.trim();
+      const language = normalizeIsoLanguage((data as { language?: unknown }).language);
+      return language ? { text, language } : { text };
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      lastErr = err;
+      if (attempt === 0 && !(err instanceof RequestError && err.statusCode < 500)) {
+        await new Promise((resolve) => setTimeout(resolve, STT_RETRY_DELAY_MS));
+        continue;
+      }
+      break;
+    }
+  }
+  if (lastErr instanceof RequestError) throw lastErr;
+  throw new RequestError('Voice transcription service is temporarily unavailable', 503);
+}
+
 export async function transcribeAudio(
   buffer: Buffer,
   options: { filename?: string; mimeType?: string; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<Transcript> {
-  const apiKey = (process.env.CARTESIA_API_KEY || '').trim();
-  if (!apiKey) {
+  const cartesiaKey = (process.env.CARTESIA_API_KEY || '').trim();
+  const elevenKey = (process.env.ELEVENLABS_API_KEY || '').trim();
+  if (!cartesiaKey && !elevenKey) {
     throw new RequestError('Voice transcription service is unavailable', 503);
   }
 
-  const form = new FormData();
-  form.append('model', 'ink-whisper');
-  form.append(
-    'file',
-    new Blob([new Uint8Array(buffer)], { type: options.mimeType || 'audio/wav' }),
-    options.filename || 'audio.wav',
-  );
-
-  let res: Response;
-  try {
-    res = await fetch(CARTESIA_STT_URL, {
-      method: 'POST',
-      headers: {
-        'X-API-Key': apiKey,
-        'Cartesia-Version': CARTESIA_VERSION,
-      },
-      body: form,
-      signal: resolveSignal(options.signal, options.timeoutMs),
-    });
-  } catch (err) {
-    if (options.signal?.aborted) throw err;
-    throw new RequestError('Voice transcription service is temporarily unavailable', 503);
+  let primaryErr: unknown;
+  if (cartesiaKey) {
+    try {
+      return await callCartesiaInkWhisper(cartesiaKey, buffer, options);
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      primaryErr = err;
+    }
   }
 
-  if (!res.ok) {
-    throw new RequestError('Voice transcription service is temporarily unavailable', 503);
+  // Bounded 1x failover from Cartesia ink-whisper to ElevenLabs scribe_v3
+  if (elevenKey) {
+    try {
+      const payload = await callScribe(elevenKey, buffer, options.mimeType || 'audio/wav', {
+        segmented: false,
+        fileName: options.filename || 'audio.wav',
+        signal: options.signal,
+        allowCartesiaFailover: false,
+      });
+      if (payload && typeof payload.text === 'string') {
+        const text = payload.text.trim();
+        const language = normalizeIsoLanguage(payload.language_code);
+        return language ? { text, language } : { text };
+      }
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      primaryErr ??= err;
+    }
   }
 
-  let data: unknown;
-  try {
-    data = await res.json();
-  } catch {
-    throw new RequestError('Voice transcription service returned an invalid response', 503);
-  }
-
-  if (!data || typeof data !== 'object' || typeof (data as { text?: unknown }).text !== 'string') {
-    throw new RequestError('Voice transcription service returned an invalid response', 503);
-  }
-
-  const text = (data as { text: string }).text.trim();
-  const language = normalizeIsoLanguage((data as { language?: unknown }).language);
-  return language ? { text, language } : { text };
+  if (primaryErr instanceof RequestError) throw primaryErr;
+  throw new RequestError('Voice transcription service is temporarily unavailable', 503);
 }
 
 export async function transcribeChallenge(

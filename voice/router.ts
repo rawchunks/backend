@@ -81,6 +81,20 @@ const completeBodySchema = z.object({
   error: z.string().max(1000).optional(),
 });
 
+const MULTIPART_MALFORMED_CODES = new Set([
+  'FST_INVALID_MULTIPART_CONTENT_TYPE',
+  'FST_PARTS_LIMIT',
+  'FST_FIELDS_LIMIT',
+  'FST_PROTO_VIOLATION',
+]);
+
+const MULTIPART_MALFORMED_PHRASES = [
+  'multipart',
+  'boundary',
+  'unexpected end',
+  'premature close',
+] as const;
+
 function errorReply(reply: any, error: any, fallback: string) {
   if (error instanceof RequestError) {
     return reply.status(error.statusCode).send({ error: sanitizeClientError(error, fallback) });
@@ -90,10 +104,12 @@ function errorReply(reply: any, error: any, fallback: string) {
   }
   const oversized = error?.code === 'FST_REQ_FILE_TOO_LARGE';
   if (error?.code === 'FST_FILES_LIMIT') return reply.status(400).send({ error: 'Too many uploaded audio files' });
+  const errMsg = typeof error?.message === 'string' ? error.message.toLowerCase() : '';
   const malformed =
     error instanceof VoiceInputError ||
     error?.statusCode === 400 ||
-    /multipart|boundary|unexpected end|premature close/i.test(error?.message || '');
+    (typeof error?.code === 'string' && MULTIPART_MALFORMED_CODES.has(error.code)) ||
+    MULTIPART_MALFORMED_PHRASES.some((phrase) => errMsg.includes(phrase));
   return reply.status(oversized ? 413 : malformed ? 400 : 500).send({
     error: oversized
       ? 'Audio file exceeds upload limit'

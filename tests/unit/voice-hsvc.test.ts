@@ -154,12 +154,12 @@ describe('voice/takedown.ts: live Cloud Run cancellation, HSVC R2 purge, and ref
       id: 'voi-live-1',
       creator: '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       training_group: 'vg-live-1',
-      sample_url: 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/uploads/voi-live-1.wav',
+      sample_url: 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/uploads/voi-live-1.wav',
       verification_id: null,
       attestation_id: null,
       metadata: {
-        clean_sample_url: 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/vocals/voi-live-1-clean15.wav',
-        clips: [{ url: 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/uploads/voi-live-1-clip-1.wav' }],
+        clean_sample_url: 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/vocals/voi-live-1-clean15.wav',
+        clips: [{ url: 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/uploads/voi-live-1-clip-1.wav' }],
       },
     };
     const adapter = {
@@ -281,7 +281,7 @@ describe('voice/router.ts: HMAC internal training callbacks & paid /:id/train ro
             'x-amz-checksum-sha256': b64(pthSha),
           },
           key: 'voices/va-1/model.pth',
-          public_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/voices/va-1/model.pth',
+          public_url: 'https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev/voices/va-1/model.pth',
         },
         'model.index': {
           url: 'https://acct.r2.cloudflarestorage.com/loras/voices/va-1/model.index?X-Amz-Signature=sig2',
@@ -291,7 +291,7 @@ describe('voice/router.ts: HMAC internal training callbacks & paid /:id/train ro
             'x-amz-checksum-sha256': b64(idxSha),
           },
           key: 'voices/va-1/model.index',
-          public_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/voices/va-1/model.index',
+          public_url: 'https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev/voices/va-1/model.index',
         },
         'manifest.json': {
           url: 'https://acct.r2.cloudflarestorage.com/loras/voices/va-1/manifest.json?X-Amz-Signature=sig3',
@@ -301,7 +301,7 @@ describe('voice/router.ts: HMAC internal training callbacks & paid /:id/train ro
             'x-amz-checksum-sha256': b64(manifestSha),
           },
           key: 'voices/va-1/manifest.json',
-          public_url: 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/voices/va-1/manifest.json',
+          public_url: 'https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev/voices/va-1/manifest.json',
         },
       },
     });
@@ -510,7 +510,7 @@ describe('editing Flow 4b: remixMode voice direct vocal swap fast path', () => {
     const songsDb = await import('../../databases/songs.js');
     const stemsDb = await import('../../databases/stems.js');
     const takesDb = await import('../../databases/takes.js');
-    const commitsDb = await import('../../databases/commits.js');
+    const dagDb = await import('../../databases/dag.js');
     const r2Mod = await import('../../storage/r2.js');
     const valkeyMod = await import('../../broker/valkey.js');
     const voiceMod = await import('../../voice/service.js');
@@ -519,9 +519,9 @@ describe('editing Flow 4b: remixMode voice direct vocal swap fast path', () => {
     vi.spyOn(valkeyMod, 'setTaskContext').mockImplementation(broker.setTaskContext as any);
     vi.spyOn(valkeyMod, 'withJobLock').mockImplementation(broker.withJobLock as any);
 
-    const vocalsUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/vocals.wav';
-    const instUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/instrumental.wav';
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s1/1.wav';
+    const vocalsUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/vocals.wav';
+    const instUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/instrumental.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s1/1.wav';
 
     vi.spyOn(songsDb, 'getSongById').mockResolvedValue({
       id: 'song-4b',
@@ -541,7 +541,7 @@ describe('editing Flow 4b: remixMode voice direct vocal swap fast path', () => {
     vi.spyOn(takesDb, 'getNextTakeNumber').mockResolvedValue(2 as any);
     vi.spyOn(takesDb, 'getTakeById').mockResolvedValue(null as any);
     vi.spyOn(takesDb, 'createTake').mockImplementation(async (row: any) => row);
-    vi.spyOn(commitsDb, 'listCommitsBySong').mockResolvedValue([] as any);
+    vi.spyOn(dagDb, 'listSnapshots').mockResolvedValue([] as any);
     vi.spyOn(r2Mod, 'waitForInFlightAudio').mockResolvedValue(undefined as any);
     vi.spyOn(r2Mod, 'persistAudioToR2').mockImplementation(async (b: string, k: string) => `https://r2.test/${b}/${k}`);
     const testWav60s = (() => {
@@ -649,10 +649,10 @@ describe('editing Flow 4b: remixMode voice direct vocal swap fast path', () => {
     const songsDb = await import('../../databases/songs.js');
     const stemsDb = await import('../../databases/stems.js');
     const takesDb = await import('../../databases/takes.js');
-    const commitsDb = await import('../../databases/commits.js');
+    const dagDb = await import('../../databases/dag.js');
     const voiceMod = await import('../../voice/service.js');
 
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s4b/1.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s4b/1.wav';
     vi.spyOn(songsDb, 'getSongById').mockResolvedValue({
       id: 'song-4b-inst',
       title: 'Pop Track',
@@ -666,7 +666,7 @@ describe('editing Flow 4b: remixMode voice direct vocal swap fast path', () => {
     ] as any);
     vi.spyOn(takesDb, 'listTakesForDispatch').mockResolvedValue([] as any);
     vi.spyOn(takesDb, 'listTakesBySong').mockResolvedValue([] as any);
-    vi.spyOn(commitsDb, 'listCommitsBySong').mockResolvedValue([] as any);
+    vi.spyOn(dagDb, 'listSnapshots').mockResolvedValue([] as any);
     const resolveSpy = vi.spyOn(voiceMod.voiceService, 'resolveVoice');
     const swapSpy = vi.spyOn(client, 'voiceSwap');
     const releaseSpy = vi.spyOn(client, 'releaseTask');
@@ -866,7 +866,7 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
     const voiceMod = await import('../../voice/service.js');
     const { client } = await import('../../generation/client.js');
 
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s4a/1.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s4a/1.wav';
     const wav = makePcmWav(10);
 
     vi.spyOn(guard, 'readSong').mockResolvedValue({
@@ -879,7 +879,7 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
     ] as any);
     vi.spyOn(takesDb, 'listTakesBySong').mockResolvedValue([] as any);
     vi.spyOn(r2Mod, 'readAudio').mockResolvedValue({ buffer: wav, contentType: 'audio/wav' });
-    vi.spyOn(r2Mod, 'uploadToR2').mockResolvedValue('https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/staging/voices/slice-1.wav');
+    vi.spyOn(r2Mod, 'uploadToR2').mockResolvedValue('https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/staging/voices/slice-1.wav');
     vi.spyOn(bucketMod, 'deleteFromR2').mockResolvedValue(true);
     const cleanSpy = vi.spyOn(client, 'voiceClean').mockResolvedValue({
       task_id: 'clean-4a',
@@ -916,7 +916,7 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
     const r2Mod = await import('../../storage/r2.js');
     const voiceMod = await import('../../voice/service.js');
 
-    const vocalsUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/vocals-uploaded.wav';
+    const vocalsUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/vocals-uploaded.wav';
     const wav = makePcmWav(8);
 
     vi.spyOn(guard, 'readSong').mockResolvedValue({
@@ -953,9 +953,9 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
     const r2Mod = await import('../../storage/r2.js');
     const voiceMod = await import('../../voice/service.js');
 
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/song-ext-take/1.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/song-ext-take/1.wav';
     const sampleHash = 'a'.repeat(64);
-    const sampleTakeUrl = `https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/samples/song-ext-take/${sampleHash}.wav`;
+    const sampleTakeUrl = `https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/samples/song-ext-take/${sampleHash}.wav`;
     const wav = makePcmWav(8);
 
     vi.spyOn(scansDb, 'findActiveScanForSong').mockResolvedValue({
@@ -1098,7 +1098,7 @@ describe('QA #1 voice latency prewarm & legacy queued voice projection', () => {
       id: 'song-gen-1',
       title: 'Synth Track',
       creator,
-      url: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/song-gen-1/1.wav',
+      url: 'https://cdn.rawchunks.space/generated/song-gen-1/1.wav',
       origin: 'generated',
       is_remix: false,
       source: null,
@@ -1108,7 +1108,7 @@ describe('QA #1 voice latency prewarm & legacy queued voice projection', () => {
         id: 'tak-root',
         task: 'text2music',
         model: 'acestep-v15-xl-turbo',
-        url: 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/song-gen-1/1.wav',
+        url: 'https://cdn.rawchunks.space/generated/song-gen-1/1.wav',
         provenance: { taskId: 'gen-1', parameters: {} },
       },
     ]);
@@ -1336,7 +1336,7 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     const songsDb = await import('../../databases/songs.js');
     const stemsDb = await import('../../databases/stems.js');
     const takesDb = await import('../../databases/takes.js');
-    const commitsDb = await import('../../databases/commits.js');
+    const dagDb = await import('../../databases/dag.js');
     const r2Mod = await import('../../storage/r2.js');
     const valkeyMod = await import('../../broker/valkey.js');
     const voiceMod = await import('../../voice/service.js');
@@ -1345,9 +1345,9 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     vi.spyOn(valkeyMod, 'setTaskContext').mockImplementation(broker.setTaskContext as any);
     vi.spyOn(valkeyMod, 'withJobLock').mockImplementation(broker.withJobLock as any);
 
-    const vocalsUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/vocals.wav';
-    const instUrl = 'https://pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev/stems/instrumental.wav';
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s4b-inst/1.wav';
+    const vocalsUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/vocals.wav';
+    const instUrl = 'https://pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev/stems/instrumental.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s4b-inst/1.wav';
 
     vi.spyOn(songsDb, 'getSongById').mockResolvedValue({
       id: 'song-4b-2b',
@@ -1367,7 +1367,7 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     vi.spyOn(takesDb, 'getNextTakeNumber').mockResolvedValue(2 as any);
     vi.spyOn(takesDb, 'getTakeById').mockResolvedValue(null as any);
     vi.spyOn(takesDb, 'createTake').mockImplementation(async (row: any) => row);
-    vi.spyOn(commitsDb, 'listCommitsBySong').mockResolvedValue([] as any);
+    vi.spyOn(dagDb, 'listSnapshots').mockResolvedValue([] as any);
     vi.spyOn(r2Mod, 'waitForInFlightAudio').mockResolvedValue(undefined as any);
     vi.spyOn(r2Mod, 'persistAudioToR2').mockImplementation(async (b: string, k: string) => `https://r2.test/${b}/${k}`);
     const testWav60s = (() => {
@@ -1475,7 +1475,7 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     const songsDb = await import('../../databases/songs.js');
     const stemsDb = await import('../../databases/stems.js');
     const takesDb = await import('../../databases/takes.js');
-    const commitsDb = await import('../../databases/commits.js');
+    const dagDb = await import('../../databases/dag.js');
     const r2Mod = await import('../../storage/r2.js');
     const valkeyMod = await import('../../broker/valkey.js');
     const voiceMod = await import('../../voice/service.js');
@@ -1484,7 +1484,7 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     vi.spyOn(valkeyMod, 'setTaskContext').mockImplementation(broker.setTaskContext as any);
     vi.spyOn(valkeyMod, 'withJobLock').mockImplementation(broker.withJobLock as any);
 
-    const masterUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/s-edit-2b/1.wav';
+    const masterUrl = 'https://cdn.rawchunks.space/generated/s-edit-2b/1.wav';
     vi.spyOn(songsDb, 'getSongById').mockResolvedValue({
       id: 'song-edit-2b',
       title: 'Synth Pop',
@@ -1501,7 +1501,7 @@ describe('Phase 2B: f0_iqr_st propagation, isVoiceOneshotReady(), voiceInstant()
     vi.spyOn(takesDb, 'getNextTakeNumber').mockResolvedValue(2 as any);
     vi.spyOn(takesDb, 'getTakeById').mockResolvedValue(null as any);
     vi.spyOn(takesDb, 'createTake').mockImplementation(async (row: any) => row);
-    vi.spyOn(commitsDb, 'listCommitsBySong').mockResolvedValue([] as any);
+    vi.spyOn(dagDb, 'listSnapshots').mockResolvedValue([] as any);
     vi.spyOn(r2Mod, 'waitForInFlightAudio').mockResolvedValue(undefined as any);
     vi.spyOn(r2Mod, 'persistAudioToR2').mockImplementation(async (b: string, k: string) => `https://r2.test/${b}/${k}`);
     const testWav60s = (() => {

@@ -275,20 +275,43 @@ describe('vibe/audio.ts analyzeAudioVibe (Cartesia-only + Valkey L1/L2 cache)', 
     expect(Math.abs(res.features!.bpm - 118)).toBeLessThanOrEqual(4);
   });
 
-  it('throws 503 when CARTESIA_API_KEY is missing or Cartesia fails (never falls back to ElevenLabs)', async () => {
+  it('throws 503 when both STT keys are missing and retries Cartesia 1x before optional ElevenLabs failover', async () => {
     const wav = makeMelodyWav([261.63, 329.63, 392.0, 523.25], 120);
     const dataUrl = `data:audio/wav;base64,${wav.toString('base64')}`;
 
     delete process.env.CARTESIA_API_KEY;
+    delete process.env.ELEVENLABS_API_KEY;
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
     await expect(analyzeAudioVibe(dataUrl)).rejects.toMatchObject({ statusCode: 503 });
     expect(fetchSpy).not.toHaveBeenCalled();
 
+    // Cartesia fails twice with 502 and no ElevenLabs key -> bounded 1x retry then 503
     process.env.CARTESIA_API_KEY = 'cartesia-test-key';
-    fetchSpy.mockResolvedValueOnce(new Response('upstream error', { status: 502 }));
+    fetchSpy
+      .mockResolvedValueOnce(new Response('upstream error', { status: 502 }))
+      .mockResolvedValueOnce(new Response('upstream error', { status: 502 }));
     await expect(analyzeAudioVibe(dataUrl)).rejects.toMatchObject({ statusCode: 503 });
-    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(fetchSpy.mock.calls[0][0]).toBe('https://api.cartesia.ai/stt');
+    expect(fetchSpy.mock.calls[1][0]).toBe('https://api.cartesia.ai/stt');
+
+    // When ELEVENLABS_API_KEY is configured, Cartesia 502 retries 1x then fails over 1x to ElevenLabs scribe_v3
+    fetchSpy.mockClear();
+    process.env.ELEVENLABS_API_KEY = 'eleven-failover-key';
+    fetchSpy
+      .mockResolvedValueOnce(new Response('upstream error', { status: 502 }))
+      .mockResolvedValueOnce(new Response('upstream error', { status: 502 }))
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ text: 'fallback lyrics', language_code: 'en' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    const res = await analyzeAudioVibe(dataUrl);
+    expect(res.transcript).toBe('fallback lyrics');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    expect(String(fetchSpy.mock.calls[2][0])).toContain('elevenlabs.io');
+    delete process.env.ELEVENLABS_API_KEY;
   });
 
   it('propagates AbortSignal immediately before and during transcription', async () => {

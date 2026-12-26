@@ -25,7 +25,7 @@ export function makeAudibleWav(durationSec = 2.5, sampleRate = 8000, amplitude =
   return buf;
 }
 export const audio = { audioBuffer: makeAudibleWav(2.5), fileName: 'voice.wav', mimeType: 'audio/wav', creator, origin: 'self' as const, verificationId: 'ver-fixture' };
-export const songUrl = 'https://pub-62c17ba4ea004db3bee5152452c65d61.r2.dev/generated/fixture/1.wav';
+export const songUrl = 'https://cdn.rawchunks.space/generated/fixture/1.wav';
 export const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 export function voiceFixture() {
   const rows = new Map<string, any>();

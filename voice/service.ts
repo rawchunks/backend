@@ -20,7 +20,7 @@ import {
 import { getActiveRevocation } from '../databases/attestations.js';
 import { getSongById } from '../databases/songs.js';
 import { listTakesBySong } from '../databases/takes.js';
-import { listCommitsBySong } from '../databases/commits.js';
+import { listSnapshots } from '../databases/dag.js';
 import { analyzeWaveActivity, decodeWave, type Activity } from '../editing/audio.js';
 import { sourceSettings } from '../editing/lineage.js';
 import { readStoredAlignment } from '../scribe/store.js';
@@ -33,6 +33,11 @@ import { validateVoiceFormat, validateVoiceCreator, VoiceInputError } from './fo
 import { RequestError } from '../databases/error.js';
 import { checkUserOrPair } from '../databases/guard.js';
 import { getWalletPair } from '../databases/users.js';
+import { runtime } from '../config.js';
+
+export function setVoicePrewarmEnabled(enabled: boolean): void {
+  runtime.voicePrewarmEnabled = enabled;
+}
 import {
   DEFAULT_F0_METHOD,
   DEFAULT_MIN_STEPS,
@@ -445,22 +450,22 @@ export class VoiceService {
           ...(storedSong?.source && storedSong.source !== song.id ? [storedSong.source] : []),
         ];
         const takeSets = await Promise.all(sourceIds.map((id) => listTakesBySong(id)));
-        const commitSets = await Promise.all(sourceIds.map((id) => listCommitsBySong(id)));
+        const snapshotSets = await Promise.all(sourceIds.map((id) => listSnapshots(id)));
         const takes = takeSets.flat();
-        const commits = commitSets.flat();
-        const snapshots = commits.flatMap((commit) =>
-          object(commit.timeline_snapshot) && Array.isArray(commit.timeline_snapshot.takes)
-            ? commit.timeline_snapshot.takes
+        const snapshots = snapshotSets.flat();
+        const archivedTakes = snapshots.flatMap((snap) =>
+          object(snap.state) && Array.isArray(snap.state.takes)
+            ? snap.state.takes
             : [],
         );
-        const matching = [...snapshots, ...takes].filter((take) => take.url === song.url);
+        const matching = [...archivedTakes, ...takes].filter((take) => take.url === song.url);
         const unique = [...new Map(matching.map((take) => [take.id, take])).values()];
         const active = unique.filter((take) => take.is_active);
         if (active.length > 1 || (!active.length && unique.length > 1)) {
           throw new VoiceInputError('Saved song audio has ambiguous take metadata');
         }
         const source = active[0] ?? unique[0];
-        const settings = sourceSettings(source, takes, commits);
+        const settings = sourceSettings(source, takes, snapshots);
         const parameters = object(source?.provenance?.parameters) ? source.provenance.parameters : {};
         const submitted = object(parameters.submitted) ? parameters.submitted : parameters;
         const resolved = object(parameters.resolved) ? parameters.resolved : {};
@@ -1116,7 +1121,7 @@ export class VoiceService {
   }
 
   prewarmCleanInstantSample(voiceId: string, options?: { force?: boolean }): void {
-    if (!voiceId || (process.env.VITEST && !options?.force)) return;
+    if (!voiceId || (!runtime.voicePrewarmEnabled && !options?.force)) return;
     void this.ensureCleanInstantSample(voiceId).catch((err) => {
       console.warn(
         `[Voice] Background instant-sample prewarm skipped for ${voiceId}:`,
