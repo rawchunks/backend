@@ -1,7 +1,7 @@
 import type { Song } from '../databases/schema/songs.js';
 import { cancelEditTask, dispatchEditTask, separateStems, type Edit } from './dispatch.js';
 import { finalizeEditResult } from './finalize.js';
-import { awaitSongStems, type Hooks } from './stems.js';
+import { awaitSongStems, isBackgroundAutoStemsEnabled, type Hooks } from './stems.js';
 import {
   createCommitSnapshot,
   deleteTake,
@@ -47,16 +47,8 @@ export class Service {
     refresh?: boolean;
     refreshMasterUrl?: string;
     separatorMode?: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
-    separatorModel?:
-      | 'htdemucs'
-      | 'bs_roformer'
-      | 'duality_kara2'
-      | 'hybrid'
-      | 'stems_cpp'
-      | '6stem'
-      | 'drum_kit'
-      | 'dereverb'
-      | 'debleed';
+    separatorModel?: '6stem' | 'drum_kit' | 'dereverb' | 'debleed';
+    quality?: 'fast' | 'studio';
     mimoPasses?: number;
     audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   }): Promise<any> {
@@ -85,7 +77,7 @@ export class Service {
   }
 
   ensureSongStems(songId: string): void {
-    if (process.env.VITEST || !songId) return;
+    if (!isBackgroundAutoStemsEnabled() || !songId) return;
     void this.awaitSongStems(songId);
   }
 

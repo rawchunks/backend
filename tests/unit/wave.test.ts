@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   listStemsBySong: vi.fn(),
   listTakesBySong: vi.fn(),
   getTakeById: vi.fn(),
-  listCommitsBySong: vi.fn(),
+  listSnapshots: vi.fn(),
   getWalletPair: vi.fn(),
   putUserConsent: vi.fn(),
   getUserConsent: vi.fn(),
@@ -79,11 +79,6 @@ vi.mock('../../databases/takes.js', async (importOriginal) => ({
   getTakeById: (...args: unknown[]) => mocks.getTakeById(...args),
 }));
 
-vi.mock('../../databases/commits.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../databases/commits.js')>()),
-  listCommitsBySong: (...args: unknown[]) => mocks.listCommitsBySong(...args),
-}));
-
 vi.mock('../../databases/users.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../databases/users.js')>()),
   getWalletPair: (...args: unknown[]) => mocks.getWalletPair(...args),
@@ -94,6 +89,7 @@ vi.mock('../../databases/users.js', async (importOriginal) => ({
 vi.mock('../../databases/dag.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../databases/dag.js')>()),
   getMemberRole: (...args: unknown[]) => mocks.getMemberRole(...args),
+  listSnapshots: (...args: unknown[]) => mocks.listSnapshots(...args),
 }));
 
 vi.mock('../../databases/client.js', () => ({
@@ -314,7 +310,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     mocks.getMemberRole.mockResolvedValue(null);
     mocks.listStemsBySong.mockResolvedValue([]);
     mocks.listTakesBySong.mockResolvedValue([]);
-    mocks.listCommitsBySong.mockResolvedValue([]);
+    mocks.listSnapshots.mockResolvedValue([]);
     mocks.songDbSelect.mockResolvedValue([]);
     mocks.songDbInsert.mockResolvedValue(undefined);
     mocks.settleTaskPayment.mockResolvedValue(undefined);
@@ -674,6 +670,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
         payload: buildMultipart(boundary, [
           { name: 'mode', value: 'other' },
           { name: 'name', value: 'Multi Clip Test' },
+          { name: 'biometricConsent', value: 'true' },
           { name: 'file', filename: 'primary.wav', mime: 'audio/wav', buffer: primaryWav },
           { name: 'file', filename: 'extra-artist.wav', mime: 'audio/wav', buffer: extraWav },
         ]),
@@ -706,6 +703,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
         payload: buildMultipart(boundary, [
           { name: 'mode', value: 'other' },
           { name: 'name', value: 'Speaker Mismatch Test' },
+          { name: 'biometricConsent', value: 'true' },
           { name: 'file', filename: 'primary.wav', mime: 'audio/wav', buffer: primaryWav },
           { name: 'file', filename: 'extra-other-speaker.wav', mime: 'audio/wav', buffer: extraWav },
         ]),
@@ -1022,11 +1020,11 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
       }
     }
 
-    // #339 + BE-01: backend.yaml wires VIDEO_API_URL, CREDITS_IDENTITY_RPC_URL, STRIPE_* via secretKeyRef, purges dead PAYPAL_*, and mounts c2pa-signing required
+    // #339 + BE-01: backend.yaml wires VIDEO_API_URL, STRIPE_* via secretKeyRef, purges dead PAYPAL_* / CREDITS_IDENTITY_RPC_URL, and mounts c2pa-signing required
     const k8sBackend = read('k8s/backend.yaml');
     expect(k8sBackend).not.toContain('http://10.128.0.97');
     expect(k8sBackend).toContain('key: VIDEO_API_URL');
-    expect(k8sBackend).toContain('key: CREDITS_IDENTITY_RPC_URL');
+    expect(k8sBackend).not.toContain('CREDITS_IDENTITY_RPC_URL');
     expect(k8sBackend).toContain('key: STRIPE_SECRET_KEY');
     expect(k8sBackend).not.toContain('PAYPAL_');
     expect(k8sBackend).not.toContain('COINFLOW_SANDBOX_API_KEY');
@@ -1041,25 +1039,14 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     expect(k8sVideo).toContain('flux-3-image-klein');
     expect(k8sVideo).toContain('KLEIN_ENABLED');
 
-    // Fix #15: k8s/export.yaml, moq/Dockerfile, k8s/moq.yaml, deploy/gpu.yaml, deploy/retrain.yaml
+    // Fix #15: k8s/export.yaml & deploy/gpu.yaml (moq & retrain retired)
     const k8sExport = read('k8s/export.yaml');
     expect(k8sExport).toContain('replicas: 2');
     expect(k8sExport).toContain('minReplicas: 2');
     expect(k8sExport).toContain('minAvailable: 1');
 
-    const moqDocker = read('moq/Dockerfile');
-    expect(moqDocker).toContain('FROM --platform=linux/amd64 debian:bookworm-slim@sha256:');
-
-    const k8sMoq = read('k8s/moq.yaml');
-    expect(k8sMoq).toContain('name: PROJECT_DOMAIN');
-    expect(k8sMoq).toContain('key: PROJECT_DOMAIN');
-    expect(k8sMoq).toContain('THIRDWEB_WEBHOOK_SECRET');
-    expect(k8sMoq).not.toContain('ROOM_TICKET_SECRET');
-
     const crGpu = read('deploy/gpu.yaml');
     expect(crGpu).toContain('name: ACESTEP_LM_KV_DTYPE');
-    expect(crGpu).toContain('value: bf16');
-    expect(crGpu).toContain('name: ACESTEP_ROFORMER_FP16');
     expect(crGpu).toContain('name: PYTORCH_CUDA_ALLOC_CONF');
     expect(crGpu).toContain('expandable_segments:True');
     expect(crGpu).toContain('name: ACESTEP_CLEAN_ROOM_ONLY');
@@ -1073,12 +1060,6 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     ]) {
       expect(crGpu).toContain(`secretKeyRef:\n                  name: ${secretName}\n                  key: latest`);
     }
-
-    const crRetrain = read('deploy/retrain.yaml');
-    expect(crRetrain).toContain(
-      'us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/clean-retrain@sha256:8659804885ea79ec1d6de001cbb1cd28e4cd6d88f424ea602b54b50eb580028a',
-    );
-    expect(crRetrain).not.toContain('GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS');
   });
 
   it('[Fix #1-#4] verifies worker Python fixes in overlay, train, retrain, and video', () => {
@@ -1099,7 +1080,7 @@ describe('Wave 2 Backend Security, AI, Companion, Sanitizer & Infra Regressions'
     expect(setupPy).not.toContain('def build_layout_conditioning_tensor');
 
     const nanovllmPy = read('worker/overlay/acestep/api/nanovllm.py');
-    expect(nanovllmPy).toContain('DEFAULT_KV_CACHE_DTYPE = "bf16"');
+    expect(nanovllmPy).toContain('DEFAULT_KV_CACHE_DTYPE = "fp8_e4m3"');
 
     const refencPy = read('worker/train/refenc.py');
     expect(refencPy).toContain('import os');

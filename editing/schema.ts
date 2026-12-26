@@ -251,16 +251,12 @@ export const separatorModeSchema = z.enum([
   'debleed',
 ]);
 export const separatorModelSchema = z.enum([
-  'htdemucs',
-  'bs_roformer',
-  'duality_kara2',
-  'hybrid',
-  'stems_cpp',
   '6stem',
   'drum_kit',
   'dereverb',
   'debleed',
 ]);
+export const separatorQualitySchema = z.enum(['fast', 'studio']);
 export const audioFormatSchema = z.enum(['wav', 'wav32', 'flac', 'mp3', 'opus']);
 export const voiceModeSchema = z.enum(['instant', 'trained']);
 export const voicePitchSchema = z.union([z.literal('auto'), z.number().int().min(-12).max(12)]);
@@ -291,7 +287,7 @@ export const baseSchema = {
   voiceSpace: voiceSpaceSchema.optional(),
   vibratoRate: z.number().finite().min(0).max(12).optional(),
   vibratoDepth: z.number().finite().min(0).max(150).optional(),
-  fryCorrection: z.union([z.number().finite().min(0).max(1), z.boolean()]).optional(),
+  fryCorrection: z.number().finite().min(0).max(1).optional(),
   batchSize: z.number().int().min(1).max(2).optional(),
   variations: z.number().int().min(1).max(2).optional(),
   audioFormat: audioFormatSchema.optional(),
@@ -353,7 +349,7 @@ export const editSchema = z.object({
   voiceSpace: voiceSpaceSchema.optional(),
   vibratoRate: z.number().finite().min(0).max(12).optional(),
   vibratoDepth: z.number().finite().min(0).max(150).optional(),
-  fryCorrection: z.union([z.number().finite().min(0).max(1), z.boolean()]).optional(),
+  fryCorrection: z.number().finite().min(0).max(1).optional(),
   batchSize: z.number().int().min(1).max(2).optional(),
   variations: z.number().int().min(1).max(2).optional(),
   audioFormat: audioFormatSchema.optional(),
@@ -376,6 +372,7 @@ export const editSchema = z.object({
   sourceRepaintLatents: latentsUrlSchema.optional(),
   separatorMode: separatorModeSchema.optional(),
   separatorModel: separatorModelSchema.optional(),
+  quality: separatorQualitySchema.optional(),
   mimoPasses: z.number().int().min(1).max(3).optional(),
   composition: compositionSchema.optional(),
 });
@@ -494,6 +491,7 @@ export const separateSchema = z.object({
   stemType: z.string().optional(),
   separatorMode: separatorModeSchema.optional(),
   separatorModel: separatorModelSchema.optional(),
+  quality: separatorQualitySchema.optional(),
   mimoPasses: z.number().int().min(1).max(3).optional(),
   audioFormat: z.enum(['wav', 'wav32', 'flac', 'mp3']).optional(),
 });
@@ -520,6 +518,7 @@ export const applySchema = z.object({
   stemType: z.string().optional(),
   separatorMode: separatorModeSchema.optional(),
   separatorModel: separatorModelSchema.optional(),
+  quality: separatorQualitySchema.optional(),
   mimoPasses: z.number().int().min(1).max(3).optional(),
   srcAudioUrl: audioUrlSchema.optional(),
   composition: compositionSchema.optional(),
@@ -540,6 +539,7 @@ export const extractAiSchema = z.object({
   stemType: z.string().optional(),
   separatorMode: separatorModeSchema.optional(),
   separatorModel: separatorModelSchema.optional(),
+  quality: separatorQualitySchema.optional(),
   mimoPasses: z.number().int().min(1).max(3).optional(),
   prompt: z.string().optional(),
   lyrics: z.string().optional(),

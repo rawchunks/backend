@@ -13,13 +13,12 @@ import {
   type WorkerSection,
   type WorkerSeparatorModel,
 } from '../generation/client.js';
-import { getBlob } from '../databases/dag.js';
+import { getBlob, listSnapshots } from '../databases/dag.js';
 import { findActiveScanForSong } from '../databases/scans.js';
 import { getSongById } from '../databases/songs.js';
 import * as takesDb from '../databases/takes.js';
 import type { TakeProvenance } from '../databases/schema/takes.js';
 import { listStemsBySong } from '../databases/stems.js';
-import { listCommitsBySong } from '../databases/commits.js';
 import * as r2 from '../storage/r2.js';
 import { readAudio, uploadToR2, waitForInFlightAudio } from '../storage/r2.js';
 import { composeEdit, decodeWave, getInMemoryPeaks, insertGapWave, mixWaves, muteWaveRanges, padWave, readWave, silentWave } from './audio.js';
@@ -139,7 +138,7 @@ export interface Edit {
   voiceSpace?: VoiceSpace;
   vibratoRate?: number;
   vibratoDepth?: number;
-  fryCorrection?: number | boolean;
+  fryCorrection?: number;
   modelQuality?: 'turbo' | 'sft' | 'base';
   modelVariant?: 'turbo' | 'sft' | 'base';
   qualityTier?: QualityTier;
@@ -165,6 +164,7 @@ export interface Edit {
   sourceRepaintLatents?: string;
   separatorMode?: SeparatorMode;
   separatorModel?: SeparatorModel;
+  quality?: 'fast' | 'studio';
   mimoPasses?: number;
   composition?: Composition;
 }
@@ -266,7 +266,7 @@ export interface EditVoiceSwap {
   space: VoiceSpace;
   vibratoRate?: number;
   vibratoDepth?: number;
-  fryCorrection?: number | boolean;
+  fryCorrection?: number;
   watermarkCode: number;
 }
 
@@ -274,7 +274,7 @@ export interface Context {
   kind: 'edit';
   dispatch?:
     | WorkerRelease
-    | { src_audio_path: string; stem_type: string; model?: SeparatorModel; mimo_passes?: number; audio_format?: string };
+    | { src_audio_path: string; stem_type: string; model?: SeparatorModel; quality?: 'fast' | 'studio'; mimo_passes?: number; audio_format?: string };
   dispatched?: boolean;
   workerTaskId?: string;
   params: Edit;
@@ -672,10 +672,10 @@ export async function findCachedSeparatedStems(
 
   const mode = (options?.separatorMode || '').toLowerCase();
   const model = (options?.separatorModel || '').toLowerCase();
-  const wantsSixStem = mode.includes('6-stem') || mode.includes('6stem') || model.includes('6stem');
   const wantsDrumKit = mode.includes('drum') || model.includes('drum_kit') || DRUM_PIECE_STEMS.has(requestedStem);
   const wantsDereverb = mode === 'dereverb' || model === 'dereverb' || DEREVERB_STEM_NAMES.has(requestedStem);
   const wantsDebleed = mode === 'debleed' || model === 'debleed' || DEBLEED_STEM_NAMES.has(requestedStem);
+  const wantsSixStem = !wantsDrumKit && !wantsDereverb && !wantsDebleed;
   if (wantsDrumKit || wantsDereverb || wantsDebleed) return null;
 
   let selected: Array<(typeof existing)[number]>;
@@ -825,6 +825,7 @@ export async function separateStems(
     refreshMasterUrl?: string;
     separatorMode?: SeparatorMode;
     separatorModel?: SeparatorModel;
+    quality?: 'fast' | 'studio';
     mimoPasses?: number;
     audioFormat?: 'wav' | 'wav32' | 'flac' | 'mp3';
   },
@@ -927,12 +928,14 @@ export async function separateStems(
     src_audio_path: string;
     stem_type: string;
     model: SeparatorModel;
+    quality?: 'fast' | 'studio';
     mimo_passes?: number;
     audio_format?: string;
   } = {
     src_audio_path: workerSrcAudio,
     stem_type: workerStemType,
     model: workerModel,
+    ...(params.quality ? { quality: params.quality } : {}),
     ...(params.mimoPasses !== undefined ? { mimo_passes: params.mimoPasses } : {}),
     ...(params.audioFormat && params.audioFormat !== 'wav' ? { audio_format: params.audioFormat } : {}),
   };
@@ -945,6 +948,7 @@ export async function separateStems(
       srcAudioUrl: workerSrcAudio,
       ...(effectiveSeparatorMode ? { separatorMode: effectiveSeparatorMode } : {}),
       ...(params.separatorModel ? { separatorModel: params.separatorModel } : {}),
+      ...(params.quality ? { quality: params.quality } : {}),
       ...(params.mimoPasses !== undefined ? { mimoPasses: params.mimoPasses } : {}),
       ...(params.audioFormat ? { audioFormat: params.audioFormat } : {}),
     },
@@ -1204,17 +1208,17 @@ export async function dispatchEditTask(
   const candidateInitialGenTake = takes.find(
     (take) => take.task === 'text2music' && (take.provenance?.parameters || take.prompt || take.lyrics),
   );
-  const needsCommits =
+  const needsSnapshots =
     (Boolean(params.sourceTakeId) && !takeById.has(params.sourceTakeId!)) ||
     (params.composition?.overlayTakeIds ?? []).some((id) => !takeById.has(id)) ||
     (isBareRawSrc && !initialKnownUrls.has(canonicalRawSrc)) ||
     missingParentInChain(candidateSourceTake) ||
     missingParentInChain(candidateInitialGenTake);
-  const commits = needsCommits ? await listCommitsBySong(params.songId) : [];
-  const allTakes = commits.length > 0
-    ? [...takes, ...commits.flatMap((commit) => (commit.timeline_snapshot as any)?.takes ?? [])]
+  const snapshots = needsSnapshots ? await listSnapshots(params.songId) : [];
+  const allTakes = snapshots.length > 0
+    ? [...takes, ...snapshots.flatMap((snap) => (snap.state as any)?.takes ?? [])]
     : takes;
-  const knownUrls = commits.length > 0
+  const knownUrls = snapshots.length > 0
     ? new Set<string>(
         [song.url, ...stems.map((stem) => stem.url), ...allTakes.map((take) => take.url)]
           .filter((u): u is string => typeof u === 'string' && u.length > 0)
@@ -1248,9 +1252,9 @@ export async function dispatchEditTask(
     : undefined;
   const anyTakeWithLyrics = vocalsTakeWithLyrics
     ?? allTakes.find((take) => typeof take.lyrics === 'string' && take.lyrics.trim() && take.lyrics.trim().toLowerCase() !== '[instrumental]');
-  const rootSettings = sourceSettings(initialGenTake, takes, commits);
-  const activeSettings = sourceSettings(sourceTake, takes, commits);
-  const lyricsSettings = anyTakeWithLyrics ? sourceSettings(anyTakeWithLyrics, takes, commits) : {};
+  const rootSettings = sourceSettings(initialGenTake, takes, snapshots);
+  const activeSettings = sourceSettings(sourceTake, takes, snapshots);
+  const lyricsSettings = anyTakeWithLyrics ? sourceSettings(anyTakeWithLyrics, takes, snapshots) : {};
   const inherited: Record<string, any> = {
     prompt: rootSettings.prompt ?? (sourceTake?.task !== 'edit' ? activeSettings.prompt : undefined),
     lyrics: activeSettings.lyrics ?? lyricsSettings.lyrics ?? rootSettings.lyrics,
@@ -1277,8 +1281,7 @@ export async function dispatchEditTask(
     ...partitioned.allConditioningTags,
     ...(Array.isArray(song.tags) ? song.tags : []),
   ]);
-  const rawTrack = (params.trackName || '').replace(/[\[\]()]/g, '').trim().toLowerCase();
-  const normalizedTrack = VALID_TRACK_NAMES.has(rawTrack) ? rawTrack : TRACK_ALIASES[rawTrack];
+  const normalizedTrack = normalizeTrackName(params.trackName);
   if (params.task === 'lego' || params.task === 'extract') {
     if (!normalizedTrack) {
       throw failure(`Unsupported track '${params.trackName}'. Choose one of: ${[...VALID_TRACK_NAMES].join(', ')}`, 400);
@@ -1529,7 +1532,7 @@ export async function dispatchEditTask(
         space: params.voiceSpace ?? 'off',
         ...(params.vibratoRate !== undefined ? { vibratoRate: params.vibratoRate } : {}),
         ...(params.vibratoDepth !== undefined ? { vibratoDepth: params.vibratoDepth } : {}),
-        ...(params.fryCorrection !== undefined ? { fryCorrection: params.fryCorrection } : {}),
+        fryCorrection: params.fryCorrection ?? 0,
         watermarkCode: wmCode,
       };
       payload.skip_watermark = true;
@@ -1554,7 +1557,7 @@ export async function dispatchEditTask(
           space: params.voiceSpace ?? 'off',
           ...(params.vibratoRate !== undefined ? { vibratoRate: params.vibratoRate } : {}),
           ...(params.vibratoDepth !== undefined ? { vibratoDepth: params.vibratoDepth } : {}),
-          ...(params.fryCorrection !== undefined ? { fryCorrection: params.fryCorrection } : {}),
+          fryCorrection: params.fryCorrection ?? 0,
           watermarkCode: wmCode,
         };
         payload.skip_watermark = true;
@@ -1721,6 +1724,7 @@ export async function dispatchEditTask(
     payload.track_name = params.trackName;
     payload.prompt = '';
     payload.lyrics = '';
+    payload.skip_watermark = true;
     payload.instruction = `Extract the ${normalizedTrack!.toUpperCase()} track from the audio:`;
     if (params.editStart !== undefined && params.editEnd !== undefined && params.editEnd > params.editStart) {
       Object.assign(payload, {
@@ -1784,20 +1788,45 @@ export async function dispatchEditTask(
     const vibeSvcFields = {
       ...(editVoiceSwap.vibratoRate !== undefined ? { vibrato_rate: editVoiceSwap.vibratoRate } : {}),
       ...(editVoiceSwap.vibratoDepth !== undefined ? { vibrato_depth: editVoiceSwap.vibratoDepth } : {}),
-      ...(editVoiceSwap.fryCorrection !== undefined
-        ? {
-            fry_correction:
-              typeof editVoiceSwap.fryCorrection === 'number'
-                ? editVoiceSwap.fryCorrection > 0
-                : editVoiceSwap.fryCorrection,
-          }
-        : {}),
+      fry_correction: editVoiceSwap.fryCorrection ?? 0,
     };
     const isInstantSwap = editVoiceSwap.kind === 'instant' || (!editVoiceSwap.modelUrl && Boolean(editVoiceSwap.refAudioUrl));
+    const pairedSiblingTake =
+      batchSize === 2 && sourceTake?.task_id && canReuseStems
+        ? allTakes.find(
+            (candidate) =>
+              candidate.id !== sourceTake.id &&
+              candidate.task_id === sourceTake.task_id &&
+              Boolean(candidate.url) &&
+              canonicalUrl(candidate.url) !== canonicalUrl(sourceTake.url),
+          )
+        : undefined;
+    if (pairedSiblingTake?.url && !skipSrcInFlightWait) {
+      await waitForInFlightAudio(canonicalUrl(pairedSiblingTake.url));
+    }
+    const batchItems =
+      batchSize === 2
+        ? pairedSiblingTake?.url
+          ? [swapSource, { src_audio_path: canonicalUrl(pairedSiblingTake.url) }]
+          : [
+              { ...swapSource, blend: editVoiceSwap.blend, space: editVoiceSwap.space },
+              {
+                ...swapSource,
+                blend: Number(
+                  Math.max(
+                    0.25,
+                    Math.min(1.0, editVoiceSwap.blend >= 0.85 ? editVoiceSwap.blend - 0.15 : editVoiceSwap.blend + 0.15),
+                  ).toFixed(2),
+                ),
+                space: editVoiceSwap.space === 'off' ? 'front' : editVoiceSwap.space,
+              },
+            ]
+        : undefined;
+    const swapTarget = batchItems ? { items: batchItems } : swapSource;
     const swapped = isInstantSwap
       ? await client.voiceInstant(
           {
-            ...swapSource,
+            ...swapTarget,
             ref_audio_path: editVoiceSwap.refAudioUrl!,
             ...(editVoiceSwap.targetF0Hz !== undefined ? { target_f0_hz: editVoiceSwap.targetF0Hz } : {}),
             ...(editVoiceSwap.targetF0IqrSt !== undefined ? { target_f0_iqr_st: editVoiceSwap.targetF0IqrSt } : {}),
@@ -1810,12 +1839,12 @@ export async function dispatchEditTask(
             watermark_code: editVoiceSwap.watermarkCode,
             return_stems: true,
             wait: true,
-          } as Parameters<typeof client.voiceInstant>[0],
+          },
           { idempotencyKey: intentId },
         )
       : await client.voiceSwap(
           {
-            ...swapSource,
+            ...swapTarget,
             model_url: editVoiceSwap.modelUrl!,
             model_digest: editVoiceSwap.modelDigest,
             ...(editVoiceSwap.indexUrl ? { index_url: editVoiceSwap.indexUrl } : {}),
@@ -1832,19 +1861,29 @@ export async function dispatchEditTask(
             watermark_code: editVoiceSwap.watermarkCode,
             return_stems: true,
             wait: true,
-          } as Parameters<typeof client.voiceSwap>[0],
+          },
           { idempotencyKey: intentId },
         );
+    const swappedUrls =
+      batchItems && swapped.items?.length
+        ? swapped.items.map((item) => item.audio_url)
+        : [swapped.audio_url];
+    if (batchItems && swappedUrls.length < batchItems.length) {
+      throw failure(`Batched voice swap returned ${swappedUrls.length} of ${batchItems.length} expected takes`, 502);
+    }
+    const primaryVocalUrl =
+      swapped.items?.[0]?.vocal_url ??
+      swapped.items?.[0]?.stems?.vocals ??
+      swapped.vocal_url ??
+      swapped.stems?.vocals;
     const swapCtx: Context = {
       kind: 'edit',
       params: { ...params },
       model: 'hsvc-48k',
       dispatched: true,
-      rawUrl: swapped.audio_url,
-      rawUrls: [swapped.audio_url],
-      ...(swapped.vocal_url || swapped.stems?.vocals
-        ? { swappedVocalUrl: swapped.vocal_url ?? swapped.stems?.vocals }
-        : {}),
+      rawUrl: swappedUrls[0],
+      rawUrls: swappedUrls,
+      ...(primaryVocalUrl ? { swappedVocalUrl: primaryVocalUrl } : {}),
       workerLoudnessMatched: true,
       provenance: {
         taskId: intentId,
@@ -1869,7 +1908,7 @@ export async function dispatchEditTask(
             space: editVoiceSwap.space,
             ...(editVoiceSwap.vibratoRate !== undefined ? { vibratoRate: editVoiceSwap.vibratoRate } : {}),
             ...(editVoiceSwap.vibratoDepth !== undefined ? { vibratoDepth: editVoiceSwap.vibratoDepth } : {}),
-            ...(editVoiceSwap.fryCorrection !== undefined ? { fryCorrection: editVoiceSwap.fryCorrection } : {}),
+            fryCorrection: editVoiceSwap.fryCorrection ?? 0,
             skippedSeparation: usePreIsolated,
           },
         },
@@ -1982,6 +2021,14 @@ export async function cancelEditTask(
   });
   const resolvedId = ctx?.workerTaskId || cleanId;
   const targetModel = options.model ?? ctx?.model;
+
+  if (ctx?.result?.status === 'ready') {
+    return {
+      jobId: resolvedId,
+      status: 'ready',
+      cancelled: false,
+    };
+  }
 
   // Record terminal cancelled state immediately in Valkey before waiting on remote worker ack.
   const markCancelledPromise =

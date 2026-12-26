@@ -27,7 +27,7 @@ export const TRACK_OPTIONS = [
   { id: 'woodwinds', label: 'Woodwinds' },
 ];
 
-export const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'other', 'instrumental']);
+export const DEMUCS_STEMS = new Set(['all', 'vocals', 'drums', 'bass', 'guitar', 'piano', 'other', 'instrumental']);
 
 export const ISOLATE_STEMS = new Set([
   'all',
