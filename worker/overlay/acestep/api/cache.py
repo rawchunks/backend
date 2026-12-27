@@ -154,7 +154,7 @@ def publish_compile_cache_to_gcs(compile_root: str, *, save_megacache: bool = Tr
             save_megacache_artifacts(compile_root)
 
         with tarfile.open(tar_path, "w") as tf:
-            for name in ("inductor", "triton", "megacache.bin"):
+            for name in ("inductor", "triton", "megacache.bin", ".cache/flashinfer"):
                 sub = os.path.join(compile_root, name)
                 if os.path.exists(sub):
                     tf.add(sub, arcname=name)
@@ -213,7 +213,9 @@ def configure_compile_cache(
         or (os.path.join(persistent_compile_root, "inductor") if persistent_compile_root else os.path.join(cache_root, "inductor"))
     ).strip()
 
-    for path in (cache_root, tmp_root, triton_cache_root, inductor_cache_root):
+    compile_parent = os.path.dirname(inductor_cache_root)
+    flashinfer_cache_dir = os.path.join(compile_parent, ".cache", "flashinfer")
+    for path in (cache_root, tmp_root, triton_cache_root, inductor_cache_root, flashinfer_cache_dir):
         try:
             os.makedirs(path, exist_ok=True)
         except Exception:
@@ -221,6 +223,7 @@ def configure_compile_cache(
 
     os.environ["TRITON_CACHE_DIR"] = triton_cache_root
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache_root
+    os.environ.setdefault("FLASHINFER_WORKSPACE_BASE", compile_parent)
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
     os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
     os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_REMOTE_CACHE", "0")
@@ -263,7 +266,6 @@ def configure_compile_cache(
     except Exception:
         pass
 
-    compile_parent = os.path.dirname(inductor_cache_root)
     app.state._compile_cache_hydrated = hydrate_compile_cache_from_gcs(compile_parent)
     app.state._megacache_hydrated = load_megacache_artifacts(compile_parent)
     app.state._compile_cache_root = compile_parent

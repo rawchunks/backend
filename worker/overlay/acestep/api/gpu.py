@@ -20,7 +20,7 @@ _exclusive_owner = None
 _exclusive_depth = 0
 _exclusive_waiting = 0
 _tainted_recycle_scheduled = False
-_LLM_LOCK = RLock()
+_LLM_LIFECYCLE_LOCK = RLock()
 _TOKENIZER_LOCK = RLock()
 _VAE_LOCK = RLock()
 _WRAP_LOCK = RLock()
@@ -28,6 +28,7 @@ _HANDLER_LOCKS_GUARD = RLock()
 _HANDLER_LOCKS: dict[int, RLock] = {}
 _DIFFUSION_LOCKS: dict[int, RLock] = {}
 _SLOT_RWLOCKS: dict[int, "_SlotRWLock"] = {}
+_LLM_BATCHERS: dict[int, "AsyncLLMBatcher"] = {}
 _PENDING_DIFFUSION_LORA: ContextVar[Optional[tuple[Any, Any, Any]]] = ContextVar(
     "acestep_pending_diffusion_lora",
     default=None,
@@ -42,6 +43,68 @@ _LLM_ALWAYS_LOCKED_METHODS = frozenset(
         "get_hf_model_for_scoring",
     }
 )
+
+
+class AsyncLLMBatcher:
+    """Lock-free concurrent LLM request batcher feeding nanovllm's ContinuousBatchScheduler.
+
+    Replaces coarse ``_LLM_LOCK`` serialization so concurrent ``gen_lane`` workers
+    (up to ``max_batch_seqs=32``) prepare prompts, run isolated thread-local FSMs,
+    and decode together inside ``ContinuousBatchScheduler`` instead of queueing
+    sequentially. Only non-vllm (``pt``/``mlx``) or lifecycle methods acquire
+    ``_LLM_LIFECYCLE_LOCK``.
+    """
+
+    def __init__(self, llm_handler: Any, *, max_batch_seqs: int = 32) -> None:
+        self._handler = llm_handler
+        self.max_batch_seqs = max(1, int(max_batch_seqs))
+        self._slots = threading.BoundedSemaphore(self.max_batch_seqs)
+
+    def _can_batch_concurrently(self) -> bool:
+        return (
+            getattr(self._handler, "llm_backend", "vllm") == "vllm"
+            and (
+                getattr(self._handler, "_rawchunks_continuous_batch", False)
+                or getattr(getattr(self._handler, "llm", None), "_rawchunks_batch_scheduler", None) is not None
+            )
+        )
+
+    def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        _check_cancel()
+        if self._can_batch_concurrently():
+            while not self._slots.acquire(timeout=0.05):
+                _check_cancel()
+            try:
+                _check_cancel()
+                return fn(*args, **kwargs)
+            finally:
+                self._slots.release()
+        with _cancellable_lock(_LLM_LIFECYCLE_LOCK):
+            return fn(*args, **kwargs)
+
+    async def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Async entry point submitting an LLM operation into the concurrent batcher."""
+        return await asyncio.to_thread(self.run_sync, fn, *args, **kwargs)
+
+
+def llm_batcher(llm_handler: Any) -> AsyncLLMBatcher:
+    """Return the per-handler AsyncLLMBatcher feeding ContinuousBatchScheduler."""
+    existing = getattr(llm_handler, "_rawchunks_llm_batcher", None)
+    if isinstance(existing, AsyncLLMBatcher):
+        return existing
+    with _HANDLER_LOCKS_GUARD:
+        existing = getattr(llm_handler, "_rawchunks_llm_batcher", None)
+        if isinstance(existing, AsyncLLMBatcher):
+            return existing
+        key = id(llm_handler)
+        batcher = _LLM_BATCHERS.get(key)
+        if batcher is None:
+            batcher = AsyncLLMBatcher(llm_handler)
+            try:
+                setattr(llm_handler, "_rawchunks_llm_batcher", batcher)
+            except Exception:
+                _LLM_BATCHERS[key] = batcher
+        return batcher
 
 
 def _check_cancel() -> None:
@@ -311,23 +374,20 @@ def _wrap_method_with_lock(obj: Any, name: str, lock: RLock) -> None:
     setattr(obj, name, wrapped)
 
 
-def _wrap_llm_method_with_batch_bypass(obj: Any, name: str, lock: RLock) -> None:
-    """Serialize LLM methods under _LLM_LOCK unless ContinuousBatchScheduler is active on vllm."""
+def _wrap_llm_method_with_batcher(obj: Any, name: str, batcher: AsyncLLMBatcher) -> None:
+    """Route concurrent vLLM methods through AsyncLLMBatcher; keep lifecycle/PT calls under _LLM_LIFECYCLE_LOCK."""
     fn = getattr(obj, name, None)
     if not callable(fn) or getattr(fn, "_rawchunks_locked", False):
         return
     always_lock = name in _LLM_ALWAYS_LOCKED_METHODS
 
-    def wrapped(*args, **kwargs):
-        if (
-            not always_lock
-            and getattr(obj, "_rawchunks_continuous_batch", False)
-            and getattr(obj, "llm_backend", "vllm") == "vllm"
-        ):
-            _check_cancel()
-            return fn(*args, **kwargs)
-        with _cancellable_lock(lock):
-            return fn(*args, **kwargs)
+    if always_lock:
+        def wrapped(*args, **kwargs):
+            with _cancellable_lock(_LLM_LIFECYCLE_LOCK):
+                return fn(*args, **kwargs)
+    else:
+        def wrapped(*args, **kwargs):
+            return batcher.run_sync(fn, *args, **kwargs)
 
     wrapped._rawchunks_locked = True
     setattr(obj, name, wrapped)
@@ -417,8 +477,9 @@ def ensure_threadsafe_handlers(app_state: Any, selected_handler: Any) -> None:
     with _WRAP_LOCK:
         llm_handler = getattr(app_state, "llm_handler", None)
         if llm_handler is not None and not getattr(llm_handler, "_rawchunks_threadsafe", False):
+            batcher = llm_batcher(llm_handler)
             for method_name in _LLM_LOCKED_METHODS:
-                _wrap_llm_method_with_batch_bypass(llm_handler, method_name, _LLM_LOCK)
+                _wrap_llm_method_with_batcher(llm_handler, method_name, batcher)
             clear_llm_cache = getattr(llm_handler, "_clear_accelerator_cache", None)
             if callable(clear_llm_cache) and not getattr(clear_llm_cache, "_rawchunks_locked", False):
                 def safe_clear_llm_cache(*args, **kwargs):

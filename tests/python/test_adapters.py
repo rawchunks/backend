@@ -27,7 +27,7 @@ def artifact(tmp_path, monkeypatch):
         files['manifest.json']=content
         digest=hashlib.sha256(content).hexdigest()
         monkeypatch.setattr(module,'_download',lambda url,target,maximum:Path(target).write_bytes(files[Path(url).name]))
-        return module.materialize_adapter(state, 'https://pub-1b122472089542a8826ac7f695328c46.r2.dev/voice/manifest.json', digest, model)
+        return module.materialize_adapter(state, 'https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev/voice/manifest.json', digest, model)
     return SimpleNamespace(materialize=materialize,files=files,manifest=manifest)
 
 def test_validated_artifact_is_immutable_digest_keyed_cache(artifact):
@@ -57,7 +57,7 @@ def test_outside_object_store_rejected_without_request(tmp_path):
 
 def test_max_adapter_bytes_and_r2_authenticated_request(monkeypatch):
     assert module.MAX_ADAPTER_BYTES == 175_000_000
-    assert module.r2_public_host('loras') == 'pub-1b122472089542a8826ac7f695328c46.r2.dev'
+    assert module.r2_public_host('loras') == 'pub-796827af14b64d42be0e0357d5d42ce8.r2.dev'
     url = f"https://{module.r2_public_host('loras')}/voices/v1/adapter_model.safetensors"
     monkeypatch.delenv('PYTEST_CURRENT_TEST', raising=False)
     monkeypatch.setenv('CF_ACCOUNT_ID', '0123456789abcdef0123456789abcdef')

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Lock
 import time
 import traceback
 from typing import Any, Awaitable, Callable
@@ -13,6 +15,8 @@ from acestep.api.http.cancel import (
     clear_cancelled,
     is_cancelled,
 )
+from acestep.api.media import cache_audio_file, cache_audio_files
+from acestep.inference import audio_saved_hook_context
 
 
 async def run_one_job_runtime(
@@ -80,6 +84,37 @@ async def run_one_job_runtime(
     # Fallback for the finally-block below; _blocking_generate replaces it.
     selected_handler = getattr(app_state, "handler", None)
 
+    # Overlap per-take GCS/Valkey audio staging with remaining WAV encodes in inference.py.
+    upload_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix=f"job-upload-{job_id[:8]}")
+    upload_lock = Lock()
+    submitted_uploads: set[str] = set()
+    upload_futures: list[Future[Any]] = []
+
+    def _on_audio_saved(saved_path: str) -> None:
+        if not saved_path:
+            return
+        with upload_lock:
+            if saved_path in submitted_uploads:
+                return
+            submitted_uploads.add(saved_path)
+            upload_futures.append(upload_pool.submit(cache_audio_file, job_store, saved_path))
+
+    def _drain_pending_uploads(raw_paths: list[Any]) -> None:
+        remaining = []
+        with upload_lock:
+            pending_futs = list(upload_futures)
+            already = set(submitted_uploads)
+        for path in raw_paths:
+            if path and str(path) not in already:
+                remaining.append(path)
+        if remaining:
+            cache_audio_files(job_store, remaining)
+        for fut in pending_futs:
+            try:
+                fut.result()
+            except Exception as upload_exc:
+                log_fn(f"[API Server] Warning: Async audio upload failed for {job_id}: {upload_exc}")
+
     def _blocking_generate() -> dict[str, Any]:
         # Selection may load a model on demand (download + init, blocking for
         # seconds to minutes), so it runs here in the executor thread — never
@@ -111,14 +146,15 @@ async def run_one_job_runtime(
             raise JobCancelledError("Cancelled by user")
         with cancel_context(job_store, job_id):
             with lora_job_context(selected_handler, req, app_state=app_state, defer_to_diffusion=True):
-                try:
-                    result = build_blocking_result_fn(selected_handler, selected_model_name)
-                except JobCancelledError:
-                    raise
-                except Exception:
-                    if is_cancelled(job_store, job_id):
-                        raise JobCancelledError("Cancelled by user")
-                    raise
+                with audio_saved_hook_context(_on_audio_saved):
+                    try:
+                        result = build_blocking_result_fn(selected_handler, selected_model_name)
+                    except JobCancelledError:
+                        raise
+                    except Exception:
+                        if is_cancelled(job_store, job_id):
+                            raise JobCancelledError("Cancelled by user")
+                        raise
         if is_cancelled(job_store, job_id):
             raise JobCancelledError("Cancelled by user")
         return result
@@ -138,10 +174,8 @@ async def run_one_job_runtime(
         result = await run_gpu(app_state, _blocking_generate, shared=True)
         if await asyncio.to_thread(is_cancelled, job_store, job_id):
             raise JobCancelledError("Cancelled by user")
-        from acestep.api.media import cache_audio_files
         raw_paths = (result.get("raw_audio_paths") or []) if isinstance(result, dict) else []
-        if raw_paths:
-            await asyncio.to_thread(cache_audio_files, job_store, raw_paths)
+        await asyncio.to_thread(_drain_pending_uploads, raw_paths)
         await asyncio.to_thread(job_store.mark_succeeded, job_id, result)
         update_terminal_job_cache_fn(
             app_state=app_state,
@@ -182,6 +216,7 @@ async def run_one_job_runtime(
             result_expire_seconds=result_expire_seconds,
         )
     finally:
+        upload_pool.shutdown(wait=False)
         clear_cancelled(job_id)
         try:
             if getattr(selected_handler, "offload_to_cpu", False) and hasattr(selected_handler, "_empty_cache"):

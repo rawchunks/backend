@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -11,15 +12,15 @@ import shutil
 import tempfile
 from pathlib import Path
 from threading import RLock
-from typing import Optional, Tuple
+from typing import Iterator, Optional, Tuple
 import urllib.parse
 from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 _R2_HOST_BUCKETS = {
-    "pub-62c17ba4ea004db3bee5152452c65d61.r2.dev": "songs",
-    "pub-fe479ba223594154bafa46e42d2fc7c6.r2.dev": "versions",
-    "pub-1b122472089542a8826ac7f695328c46.r2.dev": "loras",
+    "cdn.rawchunks.space": "songs",
+    "pub-3a179a8c0e6548aabadd91de1caee2cf.r2.dev": "versions",
+    "pub-796827af14b64d42be0e0357d5d42ce8.r2.dev": "loras",
 }
 _R2_BUCKET_HOSTS = {bucket: host for host, bucket in _R2_HOST_BUCKETS.items()}
 
@@ -98,7 +99,9 @@ def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
     if not (re.fullmatch(r"[0-9a-fA-F]{32}", acct) and token and bucket):
         return src_url, headers
     raw_path = parsed.path.lstrip("/")
-    if not raw_path or not (host.endswith(".r2.dev") or host.endswith(".r2.cloudflarestorage.com")):
+    if not raw_path or not (
+        host in _R2_HOST_BUCKETS or host.endswith(".r2.dev") or host.endswith(".r2.cloudflarestorage.com")
+    ):
         return src_url, headers
     segments = [urllib.parse.unquote(seg) for seg in raw_path.split("/") if seg]
     if host.endswith(".r2.cloudflarestorage.com") and segments and segments[0] == bucket:
@@ -109,8 +112,32 @@ def r2_authenticated_request(src_url: str) -> Tuple[str, dict[str, str]]:
     return api_url, {**headers, "Authorization": f"Bearer {token}"}
 
 _LOCK = RLock()
+_DIGEST_LOCKS_GUARD = RLock()
+_DIGEST_LOCKS: dict[str, list[object]] = {}
 _FINGERPRINTS: dict[tuple[str, tuple[tuple[str, int, int], ...]], str] = {}
 _VERIFIED_FILES: dict[tuple[str, int, int], str] = {}
+
+
+@contextmanager
+def _adapter_digest_lock(digest: str) -> Iterator[None]:
+    """Per-digest refcounted lock so distinct adapter downloads run concurrently without blocking."""
+    with _DIGEST_LOCKS_GUARD:
+        entry = _DIGEST_LOCKS.get(digest)
+        if entry is None:
+            entry = [RLock(), 0]
+            _DIGEST_LOCKS[digest] = entry
+        entry[1] = int(entry[1]) + 1
+        lock: RLock = entry[0]  # type: ignore[assignment]
+    try:
+        with lock:
+            yield
+    finally:
+        with _DIGEST_LOCKS_GUARD:
+            cur = _DIGEST_LOCKS.get(digest)
+            if cur is entry:
+                cur[1] = int(cur[1]) - 1
+                if int(cur[1]) <= 0:
+                    _DIGEST_LOCKS.pop(digest, None)
 
 MAX_ADAPTER_BYTES = 175_000_000
 MAX_ADAPTER_CACHE_BYTES = 4 * 1024 * 1024 * 1024  # 4 GiB atomic LRU disk cap
@@ -226,10 +253,13 @@ def _evict_adapter_cache_lru(root: Path, *, keep: Path, max_bytes: int = MAX_ADA
         if candidate.resolve(strict=False) == keep_resolved:
             continue
         evict_tmp = root / f".evict-{candidate.name}-{os.getpid()}"
-        try:
-            os.replace(candidate, evict_tmp)
-        except OSError:
-            continue
+        with _DIGEST_LOCKS_GUARD:
+            if candidate.name in _DIGEST_LOCKS:
+                continue
+            try:
+                os.replace(candidate, evict_tmp)
+            except OSError:
+                continue
         shutil.rmtree(evict_tmp, ignore_errors=True)
         total -= size
 
@@ -305,25 +335,31 @@ def materialize_adapter(state, url: str, digest: str, model: str) -> str:
     root.mkdir(parents=True, exist_ok=True)
     max_cache_bytes = int(os.getenv("ACESTEP_ADAPTER_CACHE_MAX_BYTES", str(MAX_ADAPTER_CACHE_BYTES)))
     destination = root / digest
-    with _LOCK:
-        if destination.is_dir():
-            manifest_path = destination / "manifest.json"
-            if not manifest_path.is_file() or _hash(manifest_path) != digest:
-                raise ValueError("Adapter manifest checksum mismatch")
-            manifest = json.loads(manifest_path.read_text())
-            pairs = _validate_manifest_and_files(manifest, state, model)
-            for name, checksum in pairs:
-                path = destination / name
-                if not path.is_file() or _hash(path) != checksum:
-                    raise ValueError(f"Adapter file checksum mismatch: {name}")
-            config_path = destination / "adapter_config.json"
-            if not isinstance(json.loads(config_path.read_text()), dict):
-                raise ValueError("Invalid adapter configuration")
-            try:
-                os.utime(destination, None)
-            except OSError:
-                pass
-            return str(destination)
+    def _verify_cached_dir() -> Optional[str]:
+        if not destination.is_dir():
+            return None
+        manifest_path = destination / "manifest.json"
+        if not manifest_path.is_file() or _hash(manifest_path) != digest:
+            raise ValueError("Adapter manifest checksum mismatch")
+        manifest = json.loads(manifest_path.read_text())
+        pairs = _validate_manifest_and_files(manifest, state, model)
+        for name, checksum in pairs:
+            path = destination / name
+            if not path.is_file() or _hash(path) != checksum:
+                raise ValueError(f"Adapter file checksum mismatch: {name}")
+        config_path = destination / "adapter_config.json"
+        if not isinstance(json.loads(config_path.read_text()), dict):
+            raise ValueError("Invalid adapter configuration")
+        try:
+            os.utime(destination, None)
+        except OSError:
+            pass
+        return str(destination)
+
+    with _adapter_digest_lock(digest):
+        cached = _verify_cached_dir()
+        if cached is not None:
+            return cached
         temporary = Path(tempfile.mkdtemp(prefix="adapter-", dir=root))
         try:
             _download(url, temporary / "manifest.json", 1024 * 1024)
@@ -339,8 +375,10 @@ def materialize_adapter(state, url: str, digest: str, model: str) -> str:
             config_path = temporary / "adapter_config.json"
             if not isinstance(json.loads(config_path.read_text()), dict):
                 raise ValueError("Invalid adapter configuration")
-            os.replace(temporary, destination)
-            _evict_adapter_cache_lru(root, keep=destination, max_bytes=max_cache_bytes)
+            with _LOCK:
+                if not destination.is_dir():
+                    os.replace(temporary, destination)
+                    _evict_adapter_cache_lru(root, keep=destination, max_bytes=max_cache_bytes)
             return str(destination)
         finally:
             if temporary.exists():
