@@ -1,43 +1,31 @@
-"""Durable queued Demucs and BS-RoFormer separation through the shared GPU executor."""
+"""Durable queued clean-room MIT MSST/MIMO stem separation through the shared GPU executor."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import contextvars
-from fractions import Fraction
 import hashlib
-import inspect
 import json
 import math
-from numbers import Real
 import os
 from pathlib import Path
-import shutil
-import struct
-import subprocess
 import sys
-import tempfile
 from threading import RLock
 import time
 from typing import Any, Callable, Iterator, Literal, Optional
 import urllib.error
 import urllib.parse
 
-try:
-    import demucs.api  # type: ignore[import-not-found]
-except ImportError:
-    demucs = None  # type: ignore[assignment]
 from fastapi import Depends, Header, HTTPException, Request
 try:
     import numpy as np
 except ImportError:
     np = None  # type: ignore[assignment]
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 import torch
 
-from acestep.api.gpu import is_shared_gpu_busy, run_gpu
+from acestep.api.gpu import run_gpu
 from acestep.api.http.cancel import (
     JobCancelledError,
     cancel_context,
@@ -56,25 +44,64 @@ from acestep.api.media import (
 from acestep.api.net import DownloadError, MAX_AUDIO_BYTES, public_url
 from acestep.api.worker_runtime import run_job_http_wait
 
-_DEMUCS_LOCK = RLock()
-_ROFORMER_LOCK = RLock()
 _MSST_LOCKS_GUARD = RLock()
 _MSST_LOCKS: dict[str, RLock] = {}
 _SEP_STREAMS: dict[str, Any] = {}
 _WIPS_CLIENT_LOCK = RLock()
-_demucs_separator = None
-_roformer_separator = None
-_roformer_model_key = None
 _msst_models: dict[str, Any] = {}
 _wips_client: Any = None
 _wips_client_uri: str = ""
 _ISOLATE_404_RETRY_DELAYS = (0.4, 0.8, 1.6)
 
-
 _QUALITY_MIMO_PASSES: dict[str, int] = {
     "fast": 1,    # 1-pass MIMO (<7s on 180s stereo 6stem BF16 compiled)
     "studio": 2,  # 2-pass iterative MIMO (<9.5s on 180s stereo 6stem BF16 compiled)
 }
+
+_MSST_MODE_CONFIG: dict[str, dict[str, Any]] = {
+    "6stem": {
+        "model_id": "msst-6stem-clean",
+        "filename": "msst_6stem_clean.safetensors",
+        "stems": ("vocals", "drums", "bass", "guitar", "piano", "other"),
+        "residual_stem": None,
+    },
+    "drum_kit": {
+        "model_id": "msst-drumkit-5piece-clean",
+        "filename": "msst_drumkit_5piece_clean.safetensors",
+        "stems": ("kick", "snare", "toms", "hihat", "cymbals"),
+        "residual_stem": "room_residual",
+    },
+    "dereverb": {
+        "model_id": "msst-dereverb-clean",
+        "filename": "msst_dereverb_clean.safetensors",
+        "stems": ("dry",),
+        "residual_stem": "reverb",
+    },
+    "debleed": {
+        "model_id": "msst-debleed-clean",
+        "filename": "msst_debleed_clean.safetensors",
+        "stems": ("clean",),
+        "residual_stem": "bleed",
+    },
+}
+
+_DRUM_MIDI_NOTES: dict[str, int] = {
+    "kick": 36,
+    "snare": 38,
+    "toms": 45,
+    "hihat": 42,
+    "cymbals": 49,
+}
+
+_DRUM_MIN_GAP_SEC: dict[str, float] = {
+    "kick": 0.065,
+    "snare": 0.065,
+    "toms": 0.070,
+    "hihat": 0.040,
+    "cymbals": 0.090,
+}
+
+_FORBIDDEN_LICENSE_TOKENS = ("gpl", "lgpl", "agpl", "cc-by-nc", "noncommercial")
 
 
 def _msst_lock(mode: str) -> RLock:
@@ -90,15 +117,15 @@ def _msst_lock(mode: str) -> RLock:
         return lock
 
 
-def _get_sep_stream(engine: str = "roformer") -> Any:
-    """Return a dedicated lock-guarded non-blocking CUDA stream per separator engine/mode."""
+def _get_sep_stream(engine: str = "6stem") -> Any:
+    """Return a dedicated lock-guarded non-blocking CUDA stream per separator mode."""
     if not (
         torch.cuda.is_available()
         and hasattr(torch.cuda, "Stream")
         and hasattr(torch.cuda, "stream")
     ):
         return None
-    key = str(engine or "roformer").strip() or "roformer"
+    key = str(engine or "6stem").strip() or "6stem"
     stream = _SEP_STREAMS.get(key)
     if stream is None:
         with _MSST_LOCKS_GUARD:
@@ -119,10 +146,6 @@ def _wait_current_stream(stream: Any) -> None:
         stream.wait_stream(torch.cuda.current_stream())
 
 
-def _is_offline_mode() -> bool:
-    return os.getenv("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
-
-
 @contextlib.contextmanager
 def _cancellable_lock(lock: RLock, poll_sec: float = 0.05) -> Iterator[None]:
     """Acquire *lock* while polling active job cancellation every ``poll_sec`` (<1s abort)."""
@@ -134,6 +157,7 @@ def _cancellable_lock(lock: RLock, poll_sec: float = 0.05) -> Iterator[None]:
         yield
     finally:
         lock.release()
+
 
 def resolve_quality_and_passes(
     quality: Optional[str] = None,
@@ -264,52 +288,6 @@ def execute_vocal_isolation(
     )
 
 
-_MSST_MODE_CONFIG: dict[str, dict[str, Any]] = {
-    "6stem": {
-        "model_id": "msst-6stem-clean",
-        "filename": "msst_6stem_clean.safetensors",
-        "stems": ("vocals", "drums", "bass", "guitar", "piano", "other"),
-        "residual_stem": None,
-    },
-    "drum_kit": {
-        "model_id": "msst-drumkit-5piece-clean",
-        "filename": "msst_drumkit_5piece_clean.safetensors",
-        "stems": ("kick", "snare", "toms", "hihat", "cymbals"),
-        "residual_stem": "room_residual",
-    },
-    "dereverb": {
-        "model_id": "msst-dereverb-clean",
-        "filename": "msst_dereverb_clean.safetensors",
-        "stems": ("dry",),
-        "residual_stem": "reverb",
-    },
-    "debleed": {
-        "model_id": "msst-debleed-clean",
-        "filename": "msst_debleed_clean.safetensors",
-        "stems": ("clean",),
-        "residual_stem": "bleed",
-    },
-}
-
-_DRUM_MIDI_NOTES: dict[str, int] = {
-    "kick": 36,
-    "snare": 38,
-    "toms": 45,
-    "hihat": 42,
-    "cymbals": 49,
-}
-
-_DRUM_MIN_GAP_SEC: dict[str, float] = {
-    "kick": 0.065,
-    "snare": 0.065,
-    "toms": 0.070,
-    "hihat": 0.040,
-    "cymbals": 0.090,
-}
-
-_FORBIDDEN_LICENSE_TOKENS = ("gpl", "lgpl", "agpl", "cc-by-nc", "noncommercial")
-
-
 def _default_msst_dir() -> Path:
     explicit = os.getenv("ACESTEP_MSST_DIR", "").strip()
     if explicit:
@@ -412,21 +390,7 @@ def mimo_iterative_project(
     refine_fn: Optional[Callable[[dict[str, Any], Any, int], dict[str, Any]]] = None,
     cancel_check: Optional[Callable[[], None]] = None,
 ) -> tuple[dict[str, Any], float]:
-    """Iterative Sony MIMO mixture-consistent projection enforcing Σ stems == mix (< -90 dBFS null).
-
-    Args:
-        mix: Stereo mixture array of shape [2, T].
-        initial_stems: Mapping of stem name -> [2, T] initial neural estimate.
-        passes: Number of MIMO consistency iterations (1 = fast single-pass, 2 = iterative MIMO).
-        residual_stem: Optional explicit residual stem name (e.g. ``"room_residual"`` for drum_kit,
-            ``"reverb"`` for dereverb, ``"bleed"`` for debleed). When None, residual is redistributed
-            across active stems via Wiener energy weights.
-        refine_fn: Optional neural 2nd-pass MIMO refinement callback ``(stems, residual, pass_idx) -> stems``.
-        cancel_check: Optional cooperative cancellation callback invoked between passes.
-
-    Returns:
-        Tuple of ``(projected_stems_float32, residual_null_db)`` where ``residual_null_db < -90.0``.
-    """
+    """Iterative Sony MIMO mixture-consistent projection enforcing Σ stems == mix (< -90 dBFS null)."""
     mix64 = np.ascontiguousarray(mix, dtype=np.float64)
     if mix64.ndim == 1:
         mix64 = np.stack([mix64, mix64], axis=0)
@@ -470,7 +434,6 @@ def mimo_iterative_project(
             residual = mix64 - summed
         if residual_stem is not None:
             continue
-        # Energy-weighted MIMO mixture projection guaranteeing Σ stems == mix at every sample
         energy_sum = np.full_like(mix64, eps * float(len(stem_names)))
         energies: dict[str, Any] = {}
         for name in stem_names:
@@ -489,7 +452,6 @@ def mimo_iterative_project(
             sum_f64 += out_f32[name].astype(np.float64)
         out_f32[residual_stem] = np.ascontiguousarray(mix64 - sum_f64, dtype=np.float32)
     else:
-        # Absorb any final float32 quantization residual into the strongest stem per sample
         sum_f64 = np.zeros_like(mix64)
         for name in stem_names:
             sum_f64 += out_f32[name].astype(np.float64)
@@ -506,9 +468,7 @@ def mimo_iterative_project(
     diff = mix64 - recon
     mix_rms = float(np.sqrt(np.mean(mix64 * mix64))) if mix64.size else 0.0
     diff_rms = float(np.sqrt(np.mean(diff * diff))) if diff.size else 0.0
-    if mix_rms <= 1e-12:
-        null_db = -140.0
-    elif diff_rms <= 1e-12:
+    if mix_rms <= 1e-12 or diff_rms <= 1e-12:
         null_db = -140.0
     else:
         null_db = round(20.0 * math.log10(diff_rms / mix_rms), 2)
@@ -523,11 +483,7 @@ def extract_separated_stem_drum_onsets(
     hop_length: int = 512,
     n_frames: int = 0,
 ) -> tuple[Any, Any]:
-    """Derive frame-aligned `[K, Tf]` onset probabilities and velocities from separated 5-piece drum stems.
-
-    Uses exact cumulative-sum windowed RMS and positive attack flux with a sliding local median floor,
-    fusing seamlessly with the neural Separate-and-Detect onset head on non-SoundFont real-world drum timbres.
-    """
+    """Derive frame-aligned `[K, Tf]` onset probabilities and velocities from separated 5-piece drum stems."""
     if np is None or sample_rate <= 0 or hop_length <= 0 or n_frames <= 0:
         return None, None
     probs = np.zeros((len(stem_names), n_frames), dtype=np.float32)
@@ -653,26 +609,6 @@ def decode_neural_drum_onsets(
     return events
 
 
-def _resolve_stems_cpp() -> tuple[Optional[Path], Optional[Path]]:
-    """Locate optional stems.cpp native GGML/GGUF binary and checkpoint on the worker."""
-    explicit_bin = os.getenv("ACESTEP_STEMS_CPP_BIN", "").strip()
-    binary = Path(explicit_bin) if explicit_bin else None
-    if binary is None or not binary.is_file():
-        discovered = shutil.which("stems-cli") or shutil.which("stems")
-        binary = Path(discovered) if discovered else None
-    if binary is None or not binary.is_file():
-        return None, None
-    explicit_model = os.getenv("ACESTEP_STEMS_CPP_MODEL", "").strip()
-    model_path = Path(explicit_model) if explicit_model else None
-    if model_path is None or not model_path.is_file():
-        ckpt_dir = _default_roformer_dir()
-        ggufs = sorted(ckpt_dir.glob("*.gguf")) if ckpt_dir.is_dir() else []
-        model_path = ggufs[0] if ggufs else None
-    if model_path is None or not model_path.is_file():
-        return None, None
-    return binary, model_path
-
-
 def _write_stem_audio(
     out_path: Path,
     data,
@@ -726,7 +662,6 @@ def _compute_stem_peaks(
         duration = round(frames / float(sr), 4)
         if frames <= 0 or channels <= 0:
             return {"mins": [0.0] * count, "maxs": [0.0] * count, "duration": duration}
-        # Vectorized block reduction matching [start, end) bin bounds with <= 64 strided frames per bin.
         starts = (np.arange(count, dtype=np.int64) * frames) // count
         ends = np.maximum(starts + 1, np.minimum(frames, ((np.arange(1, count + 1, dtype=np.int64)) * frames) // count))
         spans = ends - starts
@@ -760,7 +695,6 @@ def _compute_stem_peaks(
                 maxs_out.append(round(float(max(0.0, float(blk.max()))), 4))
         return {"mins": mins_out, "maxs": maxs_out, "duration": duration}
 
-    # Pure-Python fallback when NumPy is absent
     data = audio
     if channels_first and len(data) > 0 and isinstance(data[0], (list, tuple)):
         ch_count = len(data)
@@ -997,7 +931,6 @@ def _extract_vocal_contour(
             "dominantRegister": None,
         }
 
-    # 1. Vocal activity spans at 50 ms resolution, merging pauses < 0.35s
     sub_hop = max(1, int(round(0.05 * sr_low)))
     n_sub = len(y_low) // sub_hop
     activity: list[dict[str, float]] = []
@@ -1039,7 +972,6 @@ def _extract_vocal_contour(
                 "energy": round(float(np.mean(sub_norm[s_i:e_i])), 3),
             })
 
-    # 2. Batched FFT autocorrelation F0 + singer's formant belt contour per 0.5s hop
     win = 512
     n_fft = 1024
     sub_per_hop = 5
@@ -1070,7 +1002,6 @@ def _extract_vocal_contour(
 
     ac0 = np.maximum(ac[:, :1], 1e-12)
     ac_slice = ac[:, min_lag : max_lag + 1] / ac0
-    # Vectorized interior local-maximum mask in lag range
     if ac_slice.shape[1] >= 3:
         local_max = np.zeros_like(ac_slice, dtype=bool)
         local_max[:, 1:-1] = (ac_slice[:, 1:-1] >= ac_slice[:, :-2]) & (ac_slice[:, 1:-1] > ac_slice[:, 2:])
@@ -1302,16 +1233,24 @@ class _RMSNorm(_TorchModule):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         norm = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * norm).to(x.dtype) * self.weight
+        return (x.float() * norm).to(self.weight.dtype) * self.weight
 
 
-def _apply_rope_1d(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    seq_len, head_dim = int(q.shape[-2]), int(q.shape[-1])
+def _apply_rope_1d(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    *,
+    head_dim: int,
+    inv_freq: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     half = head_dim // 2
     if half == 0:
         return q, k
-    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / float(half)))
-    pos = torch.arange(seq_len, device=q.device, dtype=torch.float32)
+    if inv_freq is None:
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / float(half)))
+    else:
+        inv_freq = inv_freq.to(device=q.device, dtype=torch.float32)
+    pos = torch.arange(q.shape[-2], device=q.device, dtype=torch.float32)
     freqs = torch.outer(pos, inv_freq)
     cos = freqs.cos().to(q.dtype)[None, None, :, :]
     sin = freqs.sin().to(q.dtype)[None, None, :, :]
@@ -1330,6 +1269,12 @@ class _RoFormerBlock(_TorchModule):
         super().__init__()
         self.heads = int(heads)
         self.head_dim = dim // self.heads
+        half = self.head_dim // 2
+        if half > 0:
+            inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, dtype=torch.float32) / float(half)))
+        else:
+            inv_freq = torch.empty(0, dtype=torch.float32)
+        self.register_buffer("rope_inv_freq", inv_freq, persistent=False)
         self.norm1 = _RMSNorm(dim)
         self.qkv = torch.nn.Linear(dim, dim * 3, bias=False)
         self.proj = torch.nn.Linear(dim, dim, bias=False)
@@ -1341,7 +1286,7 @@ class _RoFormerBlock(_TorchModule):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         n, seq_len, dim = x.shape
         qkv = self.qkv(self.norm1(x)).reshape(n, seq_len, 3, self.heads, self.head_dim).permute(2, 0, 3, 1, 4)
-        q, k = _apply_rope_1d(qkv[0], qkv[1])
+        q, k = _apply_rope_1d(qkv[0], qkv[1], head_dim=self.head_dim, inv_freq=self.rope_inv_freq)
         attn = torch.nn.functional.scaled_dot_product_attention(q, k, qkv[2], is_causal=False)
         x = x + self.proj(attn.transpose(1, 2).reshape(n, seq_len, dim))
         u, gate = self.ff_in(self.norm2(x)).chunk(2, dim=-1)
@@ -1377,7 +1322,7 @@ class _BandMaskEstimator(_TorchModule):
 
 
 class BSRoFormerSeparator(_TorchModule):
-    """Commercial-clean MIT Band-Split RoFormer separator (1:1 architecture match with worker/retrain/msst.py)."""
+    """Commercial-clean MIT Band-Split RoFormer separator (native BF16 + torch.compile backbone)."""
 
     supports_mimo_refine = True
 
@@ -1424,6 +1369,7 @@ class BSRoFormerSeparator(_TorchModule):
                 for bw in self.band_widths
             ]
         )
+        self._compiled_backbone: Optional[Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]] = None
         if self.enable_onset_head:
             self.onset_conv = torch.nn.Sequential(
                 torch.nn.Conv1d(self.dim, self.dim, kernel_size=3, padding=1),
@@ -1462,22 +1408,9 @@ class BSRoFormerSeparator(_TorchModule):
         )
         return torch.cat([log_e, spec_flux, e_jump], dim=1).to(dtype=dtype)
 
-    def forward_with_onsets(
-        self,
-        wav: torch.Tensor,
-    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        b, c, t_len = wav.shape
-        flat = wav.reshape(b * c, t_len).float()
-        spec = torch.stft(
-            flat,
-            n_fft=self.n_fft,
-            hop_length=self.hop_length,
-            window=self.window.to(device=wav.device, dtype=torch.float32),
-            return_complex=True,
-        )
-        f_bins, tf = int(spec.shape[-2]), int(spec.shape[-1])
-        ri = torch.view_as_real(spec).reshape(b, c, f_bins, tf, 2).permute(0, 3, 2, 1, 4).to(wav.dtype)
-        ri_flat = ri.reshape(b, tf, f_bins, 4)
+    def _forward_backbone(self, ri_flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Pure real-valued BF16/FP32 transformer + band-mask backbone compiled with TorchInductor."""
+        b, tf = ri_flat.shape[0], ri_flat.shape[1]
         band_tokens = []
         offset = 0
         for bw, proj in zip(self.band_widths, self.band_in):
@@ -1492,6 +1425,35 @@ class BSRoFormerSeparator(_TorchModule):
             for bi, (bw, est) in enumerate(zip(self.band_widths, self.mask_estimators))
         ]
         masks = torch.cat(mask_bands, dim=3)
+        return h, masks
+
+    def forward_with_onsets(
+        self,
+        wav: torch.Tensor,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        b, c, t_len = wav.shape
+        flat = wav.reshape(b * c, t_len).float()
+        win_f32 = self.window.to(device=wav.device, dtype=torch.float32)
+        spec = torch.stft(
+            flat,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            window=win_f32,
+            return_complex=True,
+        )
+        f_bins, tf = int(spec.shape[-2]), int(spec.shape[-1])
+        param_dtype = self.final_norm.weight.dtype
+        ri = torch.view_as_real(spec).reshape(b, c, f_bins, tf, 2).permute(0, 3, 2, 1, 4).to(param_dtype)
+        ri_flat = ri.reshape(b, tf, f_bins, 4)
+        if self._compiled_backbone is not None:
+            if b == 1:
+                # Reuse the single s0 >= 2 dynamic compiled graph for b=1 (bit-identical, halves boot compile time).
+                h_pad, masks_pad = self._compiled_backbone(torch.cat((ri_flat, ri_flat), dim=0))
+                h, masks = h_pad[:1], masks_pad[:1]
+            else:
+                h, masks = self._compiled_backbone(ri_flat)
+        else:
+            h, masks = self._forward_backbone(ri_flat)
         src = ri.unsqueeze(2)
         mr, mi = masks[..., 0], masks[..., 1]
         sr_t, si_t = src[..., 0], src[..., 1]
@@ -1502,7 +1464,7 @@ class BSRoFormerSeparator(_TorchModule):
             out_c,
             n_fft=self.n_fft,
             hop_length=self.hop_length,
-            window=self.window.to(device=wav.device, dtype=torch.float32),
+            window=win_f32,
             length=t_len,
         ).reshape(b, self.n_stems, 2, t_len)
         if not self.enable_onset_head or self.onset_conv is None:
@@ -1532,8 +1494,16 @@ def resolve_msst_checkpoint_path(mode: str, *, model_dir: Optional[Path] = None)
     return resolved_dir / mode / "latest" / cfg["filename"]
 
 
+def _keep_fp32_aux_buffers(model: BSRoFormerSeparator, device: Any) -> None:
+    """Keep STFT Hann window and RoPE inverse frequencies in FP32 even when weights are native BF16."""
+    model.window = model.window.to(device=device, dtype=torch.float32)
+    for mod in model.modules():
+        if isinstance(mod, _RoFormerBlock) and hasattr(mod, "rope_inv_freq"):
+            mod.rope_inv_freq = mod.rope_inv_freq.to(device=device, dtype=torch.float32)
+
+
 def get_msst_separator(mode: str, *, model_dir: Optional[Path] = None, manifest_path: Optional[Path] = None) -> Any:
-    """Load and cache a Gate-4-verified clean-room MIT BSRoFormer MSST/MIMO separator checkpoint."""
+    """Load and cache a Gate-4-verified clean-room MIT BSRoFormer MSST/MIMO separator in native BF16 + torch.compile."""
     if mode not in _MSST_MODE_CONFIG:
         raise ValueError(f"Unsupported MSST/MIMO mode: {mode}")
     cfg = _MSST_MODE_CONFIG[mode]
@@ -1550,6 +1520,12 @@ def get_msst_separator(mode: str, *, model_dir: Optional[Path] = None, manifest_
         arch_cfg = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
         n_stems = len(cfg["stems"])
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        use_bf16 = (
+            device == "cuda"
+            and hasattr(torch.cuda, "is_bf16_supported")
+            and bool(torch.cuda.is_bf16_supported())
+        )
+        param_dtype = torch.bfloat16 if use_bf16 else torch.float32
         model = BSRoFormerSeparator(
             n_stems=n_stems,
             n_fft=int(arch_cfg.get("n_fft", 2048)),
@@ -1562,14 +1538,46 @@ def get_msst_separator(mode: str, *, model_dir: Optional[Path] = None, manifest_
             ff_mult=int(arch_cfg.get("ff_mult", 4)),
             mask_glu=bool(arch_cfg.get("mask_glu", True)),
             chunk_samples=int(arch_cfg.get("chunk_samples", 48000 * 8)),
-        ).to(device).eval()
+        )
         model.load_state_dict(state, strict=True)
+        del state
+        model = model.to(device=device, dtype=param_dtype).eval()
+        _keep_fp32_aux_buffers(model, device)
+        for param in model.parameters():
+            param.requires_grad_(False)
+
+        compiled = False
+        compile_enabled = os.getenv("ACESTEP_COMPILE_MODEL", "true").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        if device == "cuda" and compile_enabled and hasattr(torch, "compile"):
+            try:
+                from acestep.api.kernels import install_fx_trace_thread_safety
+
+                install_fx_trace_thread_safety()
+            except Exception:
+                pass
+            model._compiled_backbone = torch.compile(
+                model._forward_backbone,
+                mode="default",
+                dynamic=True,
+            )
+            compiled = True
+
+        print(
+            f"[Separate] Loaded clean-room MSST '{mode}' on {device} "
+            f"(dtype={'bf16' if use_bf16 else 'fp32'}, compiled={compiled})",
+            flush=True,
+        )
         _msst_models[mode] = model
         return model
 
 
 def warmup_msst_separator(mode: str) -> None:
-    """Load and run a 2s stereo dummy pass through clean-room MSST so weights & CUDA kernels are hot at boot."""
+    """Load and warm up production chunk shapes through native-BF16 compiled MSST so kernels cache at boot."""
     if mode not in _MSST_MODE_CONFIG:
         raise ValueError(f"Unsupported MSST/MIMO mode: {mode}")
     with _msst_lock(mode):
@@ -1583,37 +1591,42 @@ def warmup_msst_separator(mode: str) -> None:
         )
         if device is None:
             device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+        param_dtype = getattr(first_param, "dtype", torch.float32) if first_param is not None else torch.float32
         is_cuda = getattr(device, "type", str(device)) == "cuda"
         msst_stream = _get_sep_stream(mode) if is_cuda else None
         stream_ctx = torch.cuda.stream(msst_stream) if msst_stream is not None else contextlib.nullcontext()
-        use_amp = is_cuda and hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
-        use_bf16 = (
-            use_amp
-            and hasattr(torch.cuda, "is_bf16_supported")
-            and bool(torch.cuda.is_bf16_supported())
+        # Only wrap FP32 test-double models in autocast; native BF16 weights run directly.
+        use_amp = (
+            is_cuda
+            and param_dtype == torch.float32
+            and hasattr(torch, "amp")
+            and hasattr(torch.amp, "autocast")
         )
-        amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
-        dummy_len = 48000 * 2
+        amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_amp else contextlib.nullcontext()
+        chunk_len = int(getattr(model, "chunk_samples", 48000 * 8))
+        # Warm bsz=2 (establishes single dynamic batch dim for B>=2; b=1 pads into the same graph).
+        warm_batches = (2,) if is_cuda else (1,)
         _wait_current_stream(msst_stream)
         with torch.inference_mode(), stream_ctx, amp_ctx:
-            dummy = torch.zeros((1, 2, dummy_len), dtype=torch.float32, device=device)
-            if (
-                mode == "drum_kit"
-                and bool(getattr(model, "enable_onset_head", False))
-                and callable(getattr(model, "forward_with_onsets", None))
-            ):
-                _ = model.forward_with_onsets(dummy)
-            else:
-                _ = model(dummy)
-            del dummy
+            for bsz in warm_batches:
+                dummy = torch.zeros((bsz, 2, chunk_len), dtype=torch.float32, device=device)
+                if (
+                    mode == "drum_kit"
+                    and bool(getattr(model, "enable_onset_head", False))
+                    and callable(getattr(model, "forward_with_onsets", None))
+                ):
+                    _ = model.forward_with_onsets(dummy)
+                else:
+                    _ = model(dummy)
+                del dummy
         if msst_stream is not None:
             msst_stream.synchronize()
         elif is_cuda and hasattr(torch.cuda, "synchronize"):
             torch.cuda.synchronize()
+        compiled = getattr(model, "_compiled_backbone", None) is not None
         print(
             f"[Separate] Clean-room MSST '{mode}' warmed up on {device} "
-            f"(amp={'bf16' if use_bf16 else ('fp16' if use_amp else 'fp32')})",
+            f"(dtype={param_dtype}, compiled={compiled}, chunk={chunk_len})",
             flush=True,
         )
 
@@ -2136,8 +2149,6 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
     temp_dir.mkdir(parents=True, exist_ok=True)
     src = req["src_audio_path"]
     remote = urllib.parse.urlsplit(src).scheme in ("http", "https")
-    # Raw task IDs never form filesystem names; caller idempotency keys are
-    # accepted by the queue only when safe for public task identifiers.
     shm_dir = (
         Path("/dev/shm")
         if remote and not os.getenv("K_SERVICE") and os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK)
@@ -2156,6 +2167,12 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
 
         def _execute_cancellable():
             with cancel_context(store, job_id):
+                raw_passes = req.get("mimo_passes")
+                raw_quality = req.get("quality")
+                resolved_quality, resolved_passes = resolve_quality_and_passes(
+                    quality=raw_quality,
+                    mimo_passes=int(raw_passes) if raw_passes is not None else None,
+                )
                 return _execute(
                     temp_dir,
                     source,
@@ -2163,7 +2180,8 @@ async def execute_separation_job(state, store, job_id: str, req: dict):
                     req.get("stem_type", "all"),
                     req.get("model") or "6stem",
                     req.get("audio_format") or "flac",
-                    mimo_passes=int(req.get("mimo_passes", 2) or 2),
+                    mimo_passes=resolved_passes,
+                    quality=resolved_quality,
                 )
 
         result = await run_gpu(

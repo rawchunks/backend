@@ -276,10 +276,10 @@ def test_verify_clean_room_checkpoint_enforces_manifest_and_sha256(overlay_env):
         with pytest.raises(RuntimeError, match="missing from weights.json"):
             sep_mod.verify_clean_room_checkpoint("nonexistent-model", fake_weights, manifest_path=real_manifest)
 
-        # Non-commercial-clean legacy checkpoint rejected
-        with pytest.raises(RuntimeError, match="not cleared as commercial_clean"):
+        # Purged legacy checkpoints are absent from weights.json and fail closed
+        with pytest.raises(RuntimeError, match="missing from weights.json"):
             sep_mod.verify_clean_room_checkpoint("bs-roformer-ep317", fake_weights, manifest_path=real_manifest)
-        with pytest.raises(RuntimeError, match="not cleared as commercial_clean"):
+        with pytest.raises(RuntimeError, match="missing from weights.json"):
             sep_mod.verify_clean_room_checkpoint("htdemucs", fake_weights, manifest_path=real_manifest)
 
         # Graduated 12/12 clean-room MSST models in real manifest are commercial_clean with verified 64-hex SHA-256 -> rejects mismatched bytes
@@ -662,7 +662,9 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     assert by_id["beat-this-live-clean"]["repo_url"] == "https://github.com/CPJKU/beat_this_live"
     assert by_id["redimnet2-clean"]["repo_url"] == "https://github.com/PalabraAI/redimnet2"
     assert by_id["tidyvoice-nap-clean"]["repo_url"] == "https://github.com/PalabraAI/redimnet2"
-    assert by_id["duality-kara2"]["repo_url"] == "https://github.com/musetric/musetric"
+    assert [m for m in manifest["models"] if m.get("status") == "retired"] == []
+    for purged_id in ("duality-kara2", "bs-roformer-ep317", "htdemucs", "redimnet2-b6-vox2-lm"):
+        assert purged_id not in by_id, f"Retired model {purged_id} must be purged from weights.json"
 
     # 2. worker/retrain/Dockerfile pinned & zero-LGPL
     retrain_df = (RETRAIN_DIR / "Dockerfile").read_text(encoding="utf-8")
@@ -689,48 +691,13 @@ def test_phase6_manifests_dockerfile_and_deploy_retrain_contracts():
     assert "--secret id=ar_token,src=/workspace/.ar_token" in cb_yaml
     assert "rawchunks/clean-retrain:latest" in cb_yaml
 
-    # 4. deploy/retrain.yaml mirrors HSVC RTX PRO 6000 GCS FUSE Cloud Run Job with aligned env vars
-    cr_retrain = (BACKEND_ROOT / "deploy" / "retrain.yaml").read_text(encoding="utf-8")
-    for required in (
-        "kind: Job",
-        "name: clean-retrain",
-        "nvidia-rtx-pro-6000",
-        "clean-retrain@sha256:8659804885ea79ec1d6de001cbb1cd28e4cd6d88f424ea602b54b50eb580028a",
-        "gcsfuse.run.googleapis.com",
-        "mountPath: /mnt/gcs",
-        "name: nvme-scratch",
-        "mountPath: /mnt/nvme",
-        "NVME_SCRATCH_DIR",
-        "value: /mnt/nvme",
-        "RETRAIN_WORK_DIR",
-        "value: /mnt/nvme/work",
-        "PYTORCH_CUDA_ALLOC_CONF",
-        "ACESTEP_GCS_BUCKET",
-        "RETRAIN_PUBLISH_PREFIX",
-        "MILESTONE_SYNC_SEC",
-        'value: "15"',
-        "PRETRAIN_MAX_WALL_SEC",
-        '"41400"',
-        "flash_attn_2",
-        "ACESTEP_GCS_TRANSPORT",
-        "value: https",
-        "maxRetries: 10",
-    ):
-        assert required in cr_retrain, f"Missing {required} in deploy/retrain.yaml"
-    assert "GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS" not in cr_retrain
-    assert ":latest" not in cr_retrain
-    assert "value: grpc" not in cr_retrain
+    # 4. deploy/retrain.yaml retired in Phase 0.3
+    assert not (BACKEND_ROOT / "deploy" / "retrain.yaml").exists()
 
-    # 5. deploy.mjs wires --target=retrain & sets regional ACESTEP_GCS_TRANSPORT=https
+    # 5. deploy.mjs sets regional ACESTEP_GCS_TRANSPORT=https and removes retired retrain target
     deploy_src = (BACKEND_ROOT / "deploy.mjs").read_text(encoding="utf-8")
-    for required in (
-        "ACESTEP_GCS_TRANSPORT=https",
-        "retrain:",
-        "name: 'clean-retrain'",
-        "config: 'worker/retrain/cloudbuild.yaml'",
-        "manifest: 'deploy/retrain.yaml'",
-    ):
-        assert required in deploy_src, f"Missing {required} in deploy.mjs"
+    assert "ACESTEP_GCS_TRANSPORT=https" in deploy_src
+    assert "deploy/retrain.yaml" not in deploy_src
     assert "GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS" not in deploy_src
 
 
@@ -739,7 +706,7 @@ def test_cleanroom_12of12_6stem_defaults_instrumental_reconstruction_and_warmup(
     import contextlib
     import inspect
     import numpy as np
-    import torch
+    torch = pytest.importorskip("torch")
 
     for pkg, path in [
         ("acestep", OVERLAY_DIR / "acestep"),
@@ -898,6 +865,7 @@ def test_drum_kit_separated_stem_onset_fusion_detects_real_hits_and_rejects_sile
     monkeypatch.setitem(sys.modules, "demucs", demucs)
     monkeypatch.setitem(sys.modules, "demucs.api", demucs_api)
 
+    pytest.importorskip("torch")
     from acestep.api.http import separate as sep_mod
     sr = 48000
     hop = 512
