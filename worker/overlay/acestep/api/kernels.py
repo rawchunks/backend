@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
+from dataclasses import dataclass
 from functools import update_wrapper
+import math
 import os
 import sys
 from threading import RLock, get_ident
 import types
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 _FX_WRAP_LOCK = RLock()
 _FX_TRACE_LOCK: RLock | None = None
@@ -183,6 +186,45 @@ def normalize_cfg_interval_end(shift: Any, cfg_interval_end: Any) -> float:
     return cfg_end
 
 
+def _build_cfg_t_schedule(
+    *,
+    infer_steps: Any,
+    shift: float,
+    timesteps: Any,
+    cover_noise_strength: float = 0.0,
+    sampler_mode: str = "euler",
+    is_turbo: bool = False,
+) -> Optional[list[float]]:
+    """Build CPU float timestep schedule matching AceStepConditionGenerationModel.generate_audio.
+
+    Returns ``None`` whenever the step sequence cannot be determined statically with 100% certainty
+    (e.g. Heun 2-eval predictor-corrector, non-zero cover_noise_strength truncation, turbo discrete
+    tables, or omitted infer_steps) so ``_fast_decoder_forward`` reads ``timestep`` directly.
+    """
+    if str(sampler_mode or "euler").lower() != "euler":
+        return None
+    if float(cover_noise_strength or 0.0) > 0.0:
+        return None
+    if timesteps is not None:
+        raw = timesteps.detach().cpu().tolist() if torch is not None and torch.is_tensor(timesteps) else list(timesteps)
+        vals = [float(v) for v in raw]
+        if len(vals) >= 2 and vals[-1] == 0.0:
+            vals = vals[:-1]
+        return vals if vals else None
+    if is_turbo or infer_steps is None:
+        return None
+    steps = int(infer_steps)
+    if steps < 1:
+        return None
+    alpha = max(1e-3, float(shift or 1.0))
+    sched: list[float] = []
+    for i in range(steps):
+        lin = 1.0 - (float(i) / float(steps))
+        t_val = (alpha * lin) / (1.0 + (alpha - 1.0) * lin) if abs(alpha - 1.0) > 1e-6 else lin
+        sched.append(float(t_val))
+    return sched
+
+
 def _prepopulate_cross_attn_cache(
     decoder: Any,
     past_key_values: Any,
@@ -248,11 +290,26 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
         from transformers.cache_utils import DynamicCache, EncoderDecoderCache
 
         _check_cancel()
+        cfg_t_val = kwargs.pop("cfg_t_val", None)
+        t_sched = getattr(self_decoder, "_cfg_t_schedule", None)
+        step_idx = int(getattr(self_decoder, "_cfg_step_idx", 0))
+        sched_t_val: Optional[float] = None
+        if t_sched is not None and step_idx < len(t_sched):
+            sched_t_val = float(t_sched[step_idx])
+            self_decoder._cfg_step_idx = step_idx + 1
+
         effective_use_cache = use_cache if use_cache is not None else getattr(self_decoder.config, "use_cache", True)
         cfg_window = getattr(self_decoder, "_cfg_window", None)
         if cfg_window is not None and hidden_states.shape[0] >= 2 and hidden_states.shape[0] % 2 == 0:
             cfg_start, cfg_end = cfg_window
-            t_val = float(timestep[0].item()) if torch.is_tensor(timestep) else float(timestep)
+            if cfg_t_val is not None:
+                t_val = float(cfg_t_val)
+            elif not torch.is_tensor(timestep):
+                t_val = float(timestep)
+            elif sched_t_val is not None:
+                t_val = sched_t_val
+            else:
+                t_val = float(timestep.reshape(-1)[0].item())
             if t_val < cfg_start or t_val > cfg_end:
                 half = hidden_states.shape[0] // 2
                 if effective_use_cache:
@@ -301,6 +358,7 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
         )
 
     def _fast_generate_audio(self_model: Any, *args: Any, **kwargs: Any) -> Any:
+        explicit_t_sched = kwargs.pop("cfg_t_schedule", None)
         cfg_start = float(kwargs.get("cfg_interval_start", 0.0))
         shift = float(kwargs.get("shift", 1.0) or 1.0)
         cfg_end = normalize_cfg_interval_end(shift, kwargs.get("cfg_interval_end", 1.0))
@@ -309,14 +367,31 @@ def install_windowed_cfg_acceleration(model: Any) -> None:
         guidance = float(kwargs.get("diffusion_guidance_scale", kwargs.get("diffusion_guidance_sale", 7.0)))
         if guidance > 1.0 and (cfg_start > 0.0 or cfg_end < 1.0):
             self_model.decoder._cfg_window = (cfg_start, cfg_end)
+            if explicit_t_sched is not None:
+                self_model.decoder._cfg_t_schedule = [float(v) for v in explicit_t_sched]
+            else:
+                is_turbo = bool(getattr(getattr(self_model, "config", None), "is_turbo", False))
+                self_model.decoder._cfg_t_schedule = _build_cfg_t_schedule(
+                    infer_steps=kwargs.get("infer_steps"),
+                    shift=shift,
+                    timesteps=kwargs.get("timesteps"),
+                    cover_noise_strength=float(kwargs.get("cover_noise_strength", 0.0) or 0.0),
+                    sampler_mode=str(kwargs.get("sampler_mode", "euler") or "euler"),
+                    is_turbo=is_turbo,
+                )
+            self_model.decoder._cfg_step_idx = 0
             self_model.decoder._cond_kv_cache = None
             self_model.decoder._last_main_kv_id = None
         else:
             self_model.decoder._cfg_window = None
+            self_model.decoder._cfg_t_schedule = None
+            self_model.decoder._cfg_step_idx = 0
         try:
             return orig_generate_audio(*args, **kwargs)
         finally:
             self_model.decoder._cfg_window = None
+            self_model.decoder._cfg_t_schedule = None
+            self_model.decoder._cfg_step_idx = 0
             self_model.decoder._cond_kv_cache = None
             self_model.decoder._last_main_kv_id = None
 
@@ -421,6 +496,7 @@ def install_fused_dit_kernels(model: Any) -> None:
 
         for layer in layers:
             if not getattr(layer, "_layer_compiled", False):
+                layer._rawchunks_orig_forward = layer.forward
                 layer.forward = torch.compile(layer.forward, dynamic=True)
                 layer._layer_compiled = True
         if hasattr(decoder, "norm_out") and getattr(decoder.norm_out, "weight", None) is not None:
@@ -430,6 +506,413 @@ def install_fused_dit_kernels(model: Any) -> None:
         print("[API Server] Whole-layer DiT Triton kernels installed (dynamic=True)")
     except Exception as exc:
         print(f"[API Server] Warning: DiT fused kernel compilation skipped: {exc}")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+@dataclass
+class AVCacheConfig:
+    """Clean-room AVCache (arXiv:2612.11383) residual-error-gated DiT block delta cache settings."""
+
+    enabled: bool = True
+    threshold: float = 0.085
+    max_consecutive_skips: int = 2
+    min_steps: int = 12
+    warmup_steps: int = 2
+    tail_steps: int = 2
+
+    @classmethod
+    def from_env(cls) -> "AVCacheConfig":
+        enabled = _env_flag("ACESTEP_AVCACHE_ENABLED", True)
+        try:
+            thr = float(os.getenv("ACESTEP_AVCACHE_THRESHOLD", "0.085"))
+        except ValueError:
+            thr = 0.085
+        try:
+            max_skip = int(os.getenv("ACESTEP_AVCACHE_MAX_SKIP", "2"))
+        except ValueError:
+            max_skip = 2
+        return cls(
+            enabled=enabled,
+            threshold=max(0.01, min(0.35, thr)),
+            max_consecutive_skips=max(1, min(4, max_skip)),
+        )
+
+
+@dataclass
+class AVCacheStats:
+    total_steps: int = 0
+    full_steps: int = 0
+    cached_steps: int = 0
+    skipped_layer_calls: int = 0
+    executed_layer_calls: int = 0
+    last_rel_l1: float = 0.0
+
+
+class AVCacheSession:
+    """Per-generation adaptive feature cache reusing middle-stack DiT block deltas on low-drift steps."""
+
+    def __init__(self, *, total_steps: int, config: AVCacheConfig) -> None:
+        self.total_steps = max(0, int(total_steps))
+        self.config = config
+        self.stats = AVCacheStats()
+        self.step_index = 0
+        self.h_pre_by_key: dict[tuple[int, ...], torch.Tensor] = {}
+        self.mid_delta_by_key: dict[tuple[int, ...], torch.Tensor] = {}
+        self.acc_error_by_key: dict[tuple[int, ...], float] = {}
+        self.consecutive_skips_by_key: dict[tuple[int, ...], int] = {}
+        self._skip_active = False
+        self._cur_h_pre: Optional[torch.Tensor] = None
+        self._cur_key: Optional[tuple[int, ...]] = None
+
+    def begin_middle_stack(self, hidden_states: torch.Tensor) -> tuple[bool, Optional[torch.Tensor]]:
+        key = tuple(int(s) for s in hidden_states.shape)
+        step = self.step_index
+        self.step_index += 1
+        self.stats.total_steps += 1
+
+        in_window = (
+            step >= self.config.warmup_steps
+            and (self.total_steps <= 0 or step < self.total_steps - self.config.tail_steps)
+        )
+        prev_h = self.h_pre_by_key.get(key)
+        cached_delta = self.mid_delta_by_key.get(key)
+        consec = self.consecutive_skips_by_key.get(key, 0)
+
+        if in_window and prev_h is not None and cached_delta is not None and consec < self.config.max_consecutive_skips:
+            cur_f = hidden_states.detach().float()
+            prev_f = prev_h.float()
+            diff_l1 = (cur_f - prev_f).abs().mean()
+            ref_l1 = prev_f.abs().mean().clamp_min(1e-6)
+            rel_l1 = float((diff_l1 / ref_l1).item())
+            self.stats.last_rel_l1 = rel_l1
+            acc = self.acc_error_by_key.get(key, 0.0) + rel_l1
+            if math.isfinite(acc) and acc < self.config.threshold:
+                self.acc_error_by_key[key] = acc
+                self.consecutive_skips_by_key[key] = consec + 1
+                self.stats.cached_steps += 1
+                self._skip_active = True
+                self._cur_h_pre = None
+                self._cur_key = key
+                out = hidden_states + cached_delta.to(device=hidden_states.device, dtype=hidden_states.dtype)
+                return True, out
+
+        self._skip_active = False
+        self._cur_h_pre = hidden_states.detach()
+        self._cur_key = key
+        self.acc_error_by_key[key] = 0.0
+        self.consecutive_skips_by_key[key] = 0
+        self.stats.full_steps += 1
+        return False, None
+
+    def end_middle_stack(self, hidden_states: torch.Tensor) -> None:
+        if not self._skip_active and self._cur_h_pre is not None and self._cur_key is not None:
+            self.h_pre_by_key[self._cur_key] = self._cur_h_pre
+            self.mid_delta_by_key[self._cur_key] = (hidden_states.detach() - self._cur_h_pre).detach()
+        self._cur_h_pre = None
+        self._skip_active = False
+
+
+def _extract_layer_hidden(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Optional[torch.Tensor]:
+    if args and isinstance(args[0], torch.Tensor):
+        return args[0]
+    h = kwargs.get("hidden_states")
+    return h if isinstance(h, torch.Tensor) else None
+
+
+def _replace_layer_hidden_in_output(orig_out: Any, new_hidden: torch.Tensor) -> Any:
+    if isinstance(orig_out, tuple):
+        return (new_hidden,) + orig_out[1:]
+    return new_hidden
+
+
+@contextlib.contextmanager
+def avcache_context(
+    decoder: Any,
+    *,
+    total_steps: int,
+    config: Optional[AVCacheConfig] = None,
+) -> Iterator[Optional[AVCacheSession]]:
+    """Activate clean-room AVCache adaptive feature caching on a decoder for one generation run."""
+    cfg = config if config is not None else AVCacheConfig.from_env()
+    if (
+        decoder is None
+        or not cfg.enabled
+        or int(total_steps) < int(cfg.min_steps)
+        or not getattr(decoder, "_avcache_installed", False)
+    ):
+        yield None
+        return
+    session = AVCacheSession(total_steps=int(total_steps), config=cfg)
+    prev_session = getattr(decoder, "_avcache_session", None)
+    decoder._avcache_session = session
+    try:
+        yield session
+    finally:
+        decoder._avcache_session = prev_session
+        decoder._avcache_last_stats = session.stats
+
+
+def install_avcache_acceleration(model: Any) -> bool:
+    """Install zero-weight clean-room AVCache (arXiv:2612.11383) block delta reuse on non-turbo DiT decoders."""
+    if torch is None:
+        return False
+    decoder = getattr(model, "decoder", None)
+    if decoder is None or getattr(decoder, "_avcache_installed", False):
+        return bool(getattr(decoder, "_avcache_installed", False))
+    layers = getattr(decoder, "layers", None)
+    if not layers or len(layers) < 4:
+        return False
+
+    n_layers = len(layers)
+    k_pre = max(1, n_layers // 8)
+    k_post = max(1, n_layers // 8)
+    mid_end = n_layers - k_post
+    if mid_end <= k_pre:
+        return False
+
+    def _wrap_mid_layer(layer_obj: Any, layer_idx: int) -> None:
+        inner_forward = layer_obj.forward
+
+        def _avcache_layer_forward(*args: Any, **kwargs: Any) -> Any:
+            session: Optional[AVCacheSession] = getattr(decoder, "_avcache_session", None)
+            if session is None:
+                return inner_forward(*args, **kwargs)
+            h_in = _extract_layer_hidden(args, kwargs)
+            if h_in is None:
+                return inner_forward(*args, **kwargs)
+
+            if layer_idx == k_pre:
+                hit, cached_out = session.begin_middle_stack(h_in)
+                if hit and cached_out is not None:
+                    session.stats.skipped_layer_calls += 1
+                    sample_tail = getattr(decoder, "_avcache_sample_tail", None)
+                    return (cached_out,) + sample_tail if sample_tail is not None else cached_out
+                out = inner_forward(*args, **kwargs)
+                session.stats.executed_layer_calls += 1
+                decoder._avcache_sample_tail = out[1:] if isinstance(out, tuple) else None
+                if layer_idx == mid_end - 1:
+                    h_out = out[0] if isinstance(out, tuple) else out
+                    if isinstance(h_out, torch.Tensor):
+                        session.end_middle_stack(h_out)
+                return out
+
+            if session._skip_active:
+                session.stats.skipped_layer_calls += 1
+                if layer_idx == mid_end - 1:
+                    session._skip_active = False
+                sample_tail = getattr(decoder, "_avcache_sample_tail", None)
+                return (h_in,) + sample_tail if sample_tail is not None else h_in
+
+            out = inner_forward(*args, **kwargs)
+            session.stats.executed_layer_calls += 1
+            if layer_idx == mid_end - 1:
+                h_out = out[0] if isinstance(out, tuple) else out
+                if isinstance(h_out, torch.Tensor):
+                    session.end_middle_stack(h_out)
+            return out
+
+        layer_obj._avcache_inner_forward = inner_forward
+        layer_obj.forward = _avcache_layer_forward
+
+    for idx in range(k_pre, mid_end):
+        _wrap_mid_layer(layers[idx], idx)
+
+    decoder._avcache_installed = True
+    decoder._avcache_span = (k_pre, mid_end)
+
+    is_turbo = bool(getattr(getattr(model, "config", None), "is_turbo", False))
+    if not is_turbo and hasattr(model, "generate_audio") and not getattr(model, "_avcache_generate_wrapped", False):
+        orig_gen = model.generate_audio
+
+        def _avcache_generate_audio(self_m: Any, *args: Any, **kwargs: Any) -> Any:
+            steps = int(kwargs.get("infer_steps") or 0)
+            if steps <= 0 and kwargs.get("timesteps") is not None:
+                ts = kwargs["timesteps"]
+                steps = max(0, len(ts) - 1) if hasattr(ts, "__len__") else 0
+            # Do not activate AVCache if DirectAudioEdit KV preservation is active for exact seam attention.
+            if getattr(self_m.decoder, "_dae_kv_active", False):
+                return orig_gen(*args, **kwargs)
+            with avcache_context(self_m.decoder, total_steps=steps):
+                return orig_gen(*args, **kwargs)
+
+        model.generate_audio = types.MethodType(_avcache_generate_audio, model)
+        model._avcache_generate_wrapped = True
+    print(
+        f"[API Server] Clean-room AVCache installed on DiT middle stack "
+        f"(layers[{k_pre}:{mid_end}]/{n_layers}, enabled={AVCacheConfig.from_env().enabled})",
+        flush=True,
+    )
+    return True
+
+
+def _find_self_attn_kv_modules(decoder: Any) -> list[tuple[int, Any, Any]]:
+    """Locate per-layer self-attention (k_proj, v_proj) modules without touching cross-attention."""
+    layers = getattr(decoder, "layers", None)
+    if not layers:
+        return []
+    found: list[tuple[int, Any, Any]] = []
+    for idx, layer in enumerate(layers):
+        attn = getattr(layer, "self_attn", None) or getattr(layer, "attn", None) or getattr(layer, "attn1", None)
+        if attn is None:
+            continue
+        k_mod = getattr(attn, "k_proj", None) or getattr(attn, "to_k", None)
+        v_mod = getattr(attn, "v_proj", None) or getattr(attn, "to_v", None)
+        if isinstance(k_mod, torch.nn.Module) and isinstance(v_mod, torch.nn.Module):
+            found.append((idx, k_mod, v_mod))
+    return found
+
+
+class DirectAudioEditKVPreserver:
+    """Clean-room DirectAudioEdit (arXiv:2606.07356) inversion-free source K/V preserver for section repaint.
+
+    Preserves exact source self-attention Keys & Values on untouched temporal positions
+    (``preserve_mask = 1 - edit_mask``) in either paired-batch ``[src, tar]`` or sequential
+    ``source -> target`` diffusion passes with zero inversion overhead.
+    """
+
+    def __init__(self, decoder: Any, edit_mask: torch.Tensor) -> None:
+        self.decoder = decoder
+        m = edit_mask.detach().float()
+        while m.ndim < 3:
+            m = m.unsqueeze(-1)
+        # preserve_mask: [1_or_B, T, 1], 1.0 on untouched source bars, 0.0 inside edited span.
+        self.preserve_mask = (1.0 - m.clamp(0.0, 1.0)).contiguous()
+        self.mode: str = "off"
+        self._cache: dict[tuple[int, str], torch.Tensor] = {}
+        self._handles: list[Any] = []
+        self._saved_forwards: list[tuple[Any, Any]] = []
+        self.stats: dict[str, int] = {"paired_blends": 0, "source_captures": 0, "target_blends": 0}
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("off", "paired", "source", "target"):
+            raise ValueError(f"Unsupported DirectAudioEditKVPreserver mode: {mode}")
+        self.mode = mode
+        if mode == "source":
+            self._cache.clear()
+
+    def _aligned_mask(self, y: torch.Tensor) -> Optional[torch.Tensor]:
+        if y.ndim < 3:
+            return None
+        t_len = int(y.shape[1])
+        pm = self.preserve_mask
+        if int(pm.shape[1]) != t_len:
+            return None
+        pm = pm.to(device=y.device, dtype=y.dtype)
+        while pm.ndim < y.ndim:
+            pm = pm.unsqueeze(-1)
+        return pm
+
+    def _make_hook(self, layer_idx: int, kind: str) -> Callable[[Any, Any, Any], Any]:
+        def _hook(_mod: Any, _inp: Any, out: Any) -> Any:
+            if self.mode == "off" or not isinstance(out, torch.Tensor) or out.ndim < 3:
+                return out
+            if self.mode == "paired":
+                if int(out.shape[0]) < 2 or int(out.shape[0]) % 2 != 0:
+                    return out
+                pm = self._aligned_mask(out)
+                if pm is None:
+                    return out
+                y_src, y_tar = out.chunk(2, dim=0)
+                pm_b = int(pm.shape[0])
+                tar_b = int(y_tar.shape[0])
+                if pm_b not in (1, tar_b):
+                    if pm_b > 0 and tar_b % pm_b == 0:
+                        pm = pm.repeat(tar_b // pm_b, *([1] * (pm.ndim - 1)))
+                    else:
+                        pm = pm[:1]
+                y_tar_new = pm * y_src.detach() + (1.0 - pm) * y_tar
+                self.stats["paired_blends"] += 1
+                return torch.cat([y_src, y_tar_new], dim=0)
+
+            if self.mode == "source":
+                pm = self._aligned_mask(out)
+                if pm is not None:
+                    self._cache[(layer_idx, kind)] = out.detach()
+                    self.stats["source_captures"] += 1
+                return out
+
+            if self.mode == "target":
+                y_src = self._cache.get((layer_idx, kind))
+                if y_src is None or y_src.shape[1:] != out.shape[1:]:
+                    return out
+                pm = self._aligned_mask(out)
+                if pm is None:
+                    return out
+                bsz_out = int(out.shape[0])
+                bsz_src = int(y_src.shape[0])
+                if bsz_src != bsz_out:
+                    if bsz_src > 0 and bsz_out % bsz_src == 0:
+                        reps = bsz_out // bsz_src
+                        y_src = y_src.repeat(reps, *([1] * (y_src.ndim - 1)))
+                    else:
+                        return out
+                pm_b = int(pm.shape[0])
+                if pm_b not in (1, bsz_out):
+                    if pm_b > 0 and bsz_out % pm_b == 0:
+                        pm = pm.repeat(bsz_out // pm_b, *([1] * (pm.ndim - 1)))
+                    else:
+                        pm = pm[:1]
+                self.stats["target_blends"] += 1
+                return pm * y_src.to(device=out.device, dtype=out.dtype) + (1.0 - pm) * out
+            return out
+
+        return _hook
+
+    def attach(self) -> None:
+        layers = getattr(self.decoder, "layers", None) or ()
+        # Temporarily bypass torch.compile layer wrappers so K/V hooks execute with zero Dynamo recompiles.
+        for layer in layers:
+            orig_fwd = getattr(layer, "_rawchunks_orig_forward", None)
+            if callable(orig_fwd) and layer.forward is not orig_fwd:
+                self._saved_forwards.append((layer, layer.forward))
+                layer.forward = orig_fwd
+        for layer_idx, k_mod, v_mod in _find_self_attn_kv_modules(self.decoder):
+            self._handles.append(k_mod.register_forward_hook(self._make_hook(layer_idx, "k")))
+            self._handles.append(v_mod.register_forward_hook(self._make_hook(layer_idx, "v")))
+        self.decoder._dae_kv_active = True
+
+    def detach(self) -> None:
+        for h in self._handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._handles.clear()
+        for layer, prev_fwd in reversed(self._saved_forwards):
+            layer.forward = prev_fwd
+        self._saved_forwards.clear()
+        self._cache.clear()
+        self.mode = "off"
+        self.decoder._dae_kv_active = False
+
+
+@contextlib.contextmanager
+def direct_audio_edit_kv_context(
+    decoder: Any,
+    *,
+    edit_mask: Optional[torch.Tensor],
+    enabled: Optional[bool] = None,
+) -> Iterator[Optional[DirectAudioEditKVPreserver]]:
+    """Attach clean-room DirectAudioEdit source K/V preservation hooks for the duration of a repaint pass."""
+    is_enabled = _env_flag("ACESTEP_DIRECT_AUDIO_EDIT_KV", True) if enabled is None else bool(enabled)
+    if decoder is None or edit_mask is None or not is_enabled:
+        yield None
+        return
+    if not _find_self_attn_kv_modules(decoder):
+        yield None
+        return
+    preserver = DirectAudioEditKVPreserver(decoder, edit_mask)
+    preserver.attach()
+    try:
+        yield preserver
+    finally:
+        preserver.detach()
 
 
 def _build_warmup_kwargs(
@@ -493,28 +976,13 @@ def warmup_handler_pipeline(slot_handler: Any) -> None:
         device, dtype = param.device, param.dtype
         text_dim = int(getattr(model.config, "text_hidden_dim", 1024))
         is_turbo = bool(getattr(model.config, "is_turbo", False))
-        # Cover both seq_len > sliding_window (128 -> t_len > 256) and seq_len <= 128
-        # (t_len=250, 10s clip) so FlashAttention-2's sliding-window branch never recompiles at runtime.
+        # Cover all dynamic=True branches (bsz==1 vs bsz>=2, seq>128 vs seq<=128,
+        # LM hints True vs False) plus exact 180s b=2 SLA shape without redundant passes.
         warmup_shapes = (
-            (
-                (1, 4500, 128, 512, True),
-                (2, 4500, 128, 512, True),
-                (1, 1500, 128, 512, True),
-                (2, 1500, 128, 512, True),
-                (1, 1500, 64, 32, False),
-                (2, 1500, 64, 32, False),
-                (1, 250, 64, 32, False),
-                (2, 250, 64, 32, False),
-            )
-            if is_turbo
-            else (
-                (1, 4500, 128, 512, True),
-                (2, 4500, 128, 512, True),
-                (1, 1500, 128, 512, True),
-                (2, 1500, 128, 512, True),
-                (1, 1500, 64, 32, False),
-                (1, 250, 64, 32, False),
-            )
+            (2, 4500, 128, 512, True),
+            (1, 1500, 128, 512, True),
+            (2, 1500, 64, 32, False),
+            (1, 250, 64, 32, False),
         )
         with torch.inference_mode():
             for bsz, t_len, text_len, lyric_len, with_lm_hints in warmup_shapes:
@@ -536,7 +1004,7 @@ def warmup_handler_pipeline(slot_handler: Any) -> None:
             if slot is not None and not is_turbo:
                 slot.warm_active()
                 try:
-                    for bsz, t_len in ((1, 1500), (2, 1500), (1, 250)):
+                    for bsz, t_len in ((2, 1500), (1, 250)):
                         lora_kwargs = _build_warmup_kwargs(
                             silence_latent=silence_latent,
                             bsz=bsz,
@@ -589,11 +1057,10 @@ def compile_and_warmup_vae_decoder(slot_handler: Any) -> None:
         else:
             chunk_size = int(os.getenv("ACESTEP_VAE_DECODE_CHUNK_SIZE", "768"))
         with torch.inference_mode():
-            for latent_len in (chunk_size, 1500):
-                for bsz in (1, 2):
-                    dummy = torch.zeros((bsz, 64, latent_len), device=vae_param.device, dtype=vae_param.dtype)
-                    _ = vae.decode(dummy)
-                    del dummy
+            for bsz in (1, 2):
+                dummy = torch.zeros((bsz, 64, chunk_size), device=vae_param.device, dtype=vae_param.dtype)
+                _ = vae.decode(dummy)
+                del dummy
             if hasattr(slot_handler, "tiled_decode"):
                 for latent_len in (1500, 4500):
                     for bsz in (1, 2):
