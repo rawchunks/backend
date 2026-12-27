@@ -24,7 +24,7 @@ spec:
         role: system
       containers:
         - name: analyze
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:13898fe4c1c2d9108f883916fef64ffc660b68e28d4600dcbb01a66ae47a9444
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/analyze@sha256:b7e9b1a81ec967ae85bd892ca6e47701497cfdc9a1c13e9820ee14bdeb426979
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8002
@@ -44,10 +44,10 @@ spec:
           resources:
             requests:
               cpu: "500m"
-              memory: "1Gi"
+              memory: "2Gi"
             limits:
               cpu: "3500m"
-              memory: "4Gi"
+              memory: "6Gi"
           startupProbe:
             httpGet:
               path: /health
@@ -94,7 +94,9 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               app: analyze

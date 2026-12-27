@@ -1185,6 +1185,22 @@ class TestCleanRoomOnnxAndHardening(unittest.TestCase):
                     analyze.verify_model_sha256(skey_path)
                 self.assertIn("SHA-256 mismatch", str(ctx.exception))
 
+                # Missing SHA-256 manifest MUST fail closed with ValueError (BE-10)
+                sha_path.unlink()
+                with self.assertRaises(ValueError) as missing_ctx:
+                    analyze.verify_model_sha256(skey_path)
+                self.assertIn("Missing SHA-256 manifest", str(missing_ctx.exception))
+                sha_path.write_text(
+                    json.dumps(
+                        {
+                            "files": {
+                                "skey-clean.onnx": {"sha256": good_sha, "bytes": skey_path.stat().st_size},
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
                 with self.assertRaises(ValueError):
                     analyze.get_model_readiness()
 
@@ -1426,7 +1442,11 @@ class TestCleanRoomOnnxAndHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="analyze-par-") as tmp:
             mdir = Path(tmp)
             model_path = mdir / "beat-live.onnx"
-            _write_synthetic_beat_onnx(model_path, dual_output=False)
+            beat_sha = _write_synthetic_beat_onnx(model_path, dual_output=False)
+            (mdir / "sha256.json").write_text(
+                json.dumps({"files": {"beat-live.onnx": {"sha256": beat_sha}}}),
+                encoding="utf-8",
+            )
             seen_arena: list[bool] = []
             orig_sess = onnxruntime.InferenceSession
 

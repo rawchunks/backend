@@ -10,6 +10,11 @@ import { withJobLock } from '../broker/valkey.js';
 import { cached, cacheGet, cacheSet } from '../databases/cache.js';
 import { encodeMono16Wave, readSample, readWave } from './audio.js';
 import { runDspTask } from './pool.js';
+import { runtime } from '../config.js';
+
+export function setAnalysisCrossPodLock(enabled: boolean): void {
+  runtime.analysisCrossPodLockDefault = enabled;
+}
 
 export interface Beat {
   index: number;
@@ -413,7 +418,7 @@ export async function analyzeRhythm(
       });
     }
   };
-  const useCrossPodLock = !process.env.VITEST || process.env.TEST_CACHE_ENABLED === 'true';
+  const useCrossPodLock = runtime.analysisCrossPodLockDefault || process.env.TEST_CACHE_ENABLED === 'true';
   const result = await cached<Rhythm>(key, ANALYSIS_CACHE_TTL_SEC, ANALYSIS_L1_TTL_MS, async () => {
     if (!useCrossPodLock) {
       return computeRhythm();

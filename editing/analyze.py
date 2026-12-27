@@ -281,7 +281,9 @@ def verify_model_sha256(
     shared = path.parent / "sha256.json"
     manifest_path = sidecar if sidecar.is_file() else (shared if shared.is_file() else None)
     if manifest_path is None:
-        return False, actual
+        raise ValueError(
+            f"Missing SHA-256 manifest for {path.name}: expected {sidecar.name} or {shared.name}"
+        )
 
     try:
         parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
