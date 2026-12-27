@@ -42,7 +42,7 @@ describe('Algorithmic Composer agent', () => {
     expect(DRUMS_LIBRARY.categories.length).toBeGreaterThanOrEqual(5);
     expect(HARMONY_LIBRARY.modes).toContain('dorian');
     expect(SYNTHS_LIBRARY.oscillators).toEqual(['sawtooth', 'square', 'triangle', 'sine']);
-    expect(STRUDEL_ARCHETYPES_LIBRARY).toHaveLength(10);
+    expect(STRUDEL_ARCHETYPES_LIBRARY).toHaveLength(15);
 
     // 1. Drums-only request: mounts ONLY drums + archetypes (prunes harmony voicings & synth oscillator tables)
     const drumGraph = resolveComposerGraph(

@@ -10,7 +10,12 @@ export type ArchetypeId =
   | 'trap_halftime'
   | 'synthwave_arp'
   | 'ambient_cinematic'
-  | 'funk_syncopated';
+  | 'funk_syncopated'
+  | 'hardcore_gabber'
+  | 'neuro_dnb'
+  | 'psy_trance'
+  | 'hyperpop_glitch'
+  | 'breakcore_jungle';
 
 export interface StrudelArchetype {
   id: ArchetypeId;
@@ -59,7 +64,7 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     label: 'UK Garage / 2-Step Skippy Pocket',
     bpmRange: [126, 138],
     keywords: ['ukg', 'garage', '2-step', '2step', 'skippy', 'shuffle', 'ghost', 'burial', 'speed garage'],
-    description: 'Skipped kick on beat 2/4, swung ghost snares and rims, warm sub-bass, and lush Rhodes seventh chords.',
+    description: 'Skipped kick on beat 2/4, swung ghost snares and rims, warm sub-bass, and lush electric piano seventh chords.',
     drumCell: 's("<[bd ~ [~ bd] ~] [bd [~ rim] ~ bd]>, [~ sd]*2, hh(5,8,1), [~ oh]*4, rim(3,16,2)").gain(0.85)',
     bassCell: (t) => {
       const [r0, , r2, r3, r4, r5, r6] = t.bassRoots;
@@ -72,7 +77,7 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     id: 'boombap_lofi',
     label: 'Boom-Bap / Lo-Fi Jazz Hop',
     bpmRange: [76, 98],
-    keywords: ['boom bap', 'boombap', 'lofi', 'lo-fi', 'hip hop', 'hip-hop', 'jazz', 'chill', 'dusty', 'dilla', 'rhodes'],
+    keywords: ['boom bap', 'boombap', 'lofi', 'lo-fi', 'hip hop', 'hip-hop', 'jazz', 'chill', 'dusty', 'dilla', 'tine'],
     description: 'Punchy swung kick-snare pocket, warm jazz 7th voicings, mellow walking sub-bass.',
     drumCell: 's("<[bd [~ bd] sd [~ bd]] [bd ~ sd [bd rim]]>, hh*8, <~ ~ ~ [~ oh]>").lpf(5500).room(0.2).gain(0.85)',
     bassCell: (t) => {
@@ -166,21 +171,102 @@ export const STRUDEL_ARCHETYPES_LIBRARY: readonly StrudelArchetype[] = [
     harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("square").lpf(1750).room(0.25).delay(0.15).gain(0.45)`,
     arpCell: (t) => `n("0 ~ 2 4 ~ 6 4 2").scale("${t.strudelScaleName}").s("triangle").fast(2).hpf(850).pan(-0.2).gain(0.5)`,
   },
+  {
+    id: 'hardcore_gabber',
+    label: 'Hardcore / Gabber / Industrial Rave',
+    bpmRange: [160, 200],
+    keywords: ['gabber', 'hardcore', 'uptempo', 'frenchcore', 'hardstyle', 'speedcore', 'rotterdam', 'rave kick', 'distorted kick'],
+    description: 'Relentless 4/4 clipped gabber kick, frantic offbeat rave claps and hats, aggressive hoover/acid sawtooth stabs built for Acid/Clipper/Glitch processing.',
+    drumCell: 's("bd*4, [~ cp]*2, [~ oh]*4, ch*16, <~ ~ [sd*4] [bd*2 cp*2]>").gain(0.95)',
+    bassCell: (t) => {
+      const [r0, r1, , , r4, r5] = t.bassRoots;
+      return `note("<[${r0}*4] [${r0}*2 ${r1}*2] [${r5}*4] [${r4}*2 ${r1} ${r0}]>").s("sawtooth").lpf(1350).gain(0.85)`;
+    },
+    harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("sawtooth").lpf(2200).room(0.25).gain(0.5)`,
+    arpCell: (t) => `n("0 1 0 4 0 1 7 4").scale("${t.strudelScaleName}").s("sawtooth").fast(2).hpf(650).delay(0.2).pan(0.15).gain(0.55)`,
+  },
+  {
+    id: 'neuro_dnb',
+    label: 'Neurofunk / Techstep Drum & Bass',
+    bpmRange: [170, 178],
+    keywords: ['neurofunk', 'neuro dnb', 'neuro', 'techstep', 'reese', 'dark dnb', 'roller', 'neurobass', 'cybernetic'],
+    description: 'Surgical high-impact two-step neuro break, twisting modulated sawtooth Reese bassline, tense modal stab pads, and razor hi-hat rolls.',
+    drumCell: 's("<[bd ~ sd [~ rim] ~ [~ bd] sd ~] [bd [~ hh] sd ~ [~ bd] sd [rim perc] ~]>, hh*16, [~ oh]*2").gain(0.9)',
+    bassCell: (t) => {
+      const [r0, r1, r2, , r4, r5] = t.bassRoots;
+      return `note("<[${r0} ~ [${r0} ${r1}] ~] [${r5} [${r4} ${r1}] ~ ${r0}] [${r2} ~ [${r1} ${r0}] ${r4}] [${r1} ${r0} ~ [${r4} ${r0}]]>").s("sawtooth").lpf(920).delay(0.12).gain(0.82)`;
+    },
+    harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("triangle").lpf(1400).room(0.45).delay(0.25).gain(0.42)`,
+    arpCell: (t) => `n("0 1 4 7 6 4 1 ~").scale("${t.strudelScaleName}").s("square").fast(2).hpf(1100).delay(0.25).pan(-0.25).gain(0.46)`,
+  },
+  {
+    id: 'psy_trance',
+    label: 'Psytrance / Full-On Rolling Gallop',
+    bpmRange: [136, 148],
+    keywords: ['psytrance', 'psy', 'psychedelic', 'goa', 'full-on', 'gallop', 'trance', 'rolling bass', 'acid lead'],
+    description: 'Tight 4/4 kick locked to relentless 16th-note offbeat rolling bass gallop, hypnotic fast acid/modal lead sequences, and shimmering stereo pads.',
+    drumCell: 's("bd*4, [~ oh]*4, ch*16, [~ ~ sd ~], <~ ~ [rim perc] [perc*4]>").gain(0.88)',
+    bassCell: (t) => {
+      const [r0, r1, r2, , , r5] = t.bassRoots;
+      return `note("<[~ ${r0} ${r0} ${r0}]*4 [~ ${r0} ${r0} ${r1}]*4 [~ ${r5} ${r5} ${r5}]*4 [~ ${r2} ${r1} ${r0}]*4>").s("sawtooth").lpf(880).gain(0.8)`;
+    },
+    harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("sawtooth").lpf(1650).room(0.55).delay(0.35).gain(0.42)`,
+    arpCell: (t) => `n("0 1 4 7 4 1 7 8").scale("${t.strudelScaleName}").s("sawtooth").fast(2).lpf(2800).hpf(600).delay(0.35).pan(0.3).gain(0.52)`,
+  },
+  {
+    id: 'hyperpop_glitch',
+    label: 'Hyperpop / PC Glitch & Stutter',
+    bpmRange: [140, 172],
+    keywords: ['hyperpop', 'glitch', 'pc music', 'bubblegum', 'digicore', 'stutter', 'metallic', 'chip', 'chaotic'],
+    description: 'Stuttered glitch drum bursts, bouncy octave-leaping square/saw bass, bright shimmering chord stabs, and wide sparkling arpeggios built for Glitch/Modal/Shift FX.',
+    drumCell: 's("<[bd [~ bd] [sd cp] [~ rim]] [bd*2 sd [cp*2 ~] [hh*4 oh]]>, hh*8, <~ [perc*4] ~ [sd*4]>").gain(0.9)',
+    bassCell: (t) => {
+      const [r0, , r2, , r4, r5, r6] = t.bassRoots;
+      const [u0, , u2, , u4] = t.scaleNotes;
+      return `note("<[${r0} ${u0} ~ ${r4}] [${r5} ${u2} ${r2} ~] [${r6} ${u4} ~ ${r4}] [${r2} ${u0} ${r4} ${r0}]>").s("square").lpf(1250).gain(0.8)`;
+    },
+    harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("sawtooth").lpf(2600).room(0.3).delay(0.2).gain(0.5)`,
+    arpCell: (t) => `n("0 4 7 9 7 4 11 7").scale("${t.strudelScaleName}").s("triangle").fast(2).hpf(850).delay(0.3).pan(0.35).gain(0.54)`,
+  },
+  {
+    id: 'breakcore_jungle',
+    label: 'Breakcore / Chopped Ragga Jungle',
+    bpmRange: [172, 210],
+    keywords: ['breakcore', 'ragga', 'chopped', 'snare rush', 'drill n bass', 'jungle chops', 'amens', 'glitch break'],
+    description: 'Hyper-chopped multi-bar breakbeat snare rushes and kick stutters, deep rolling sine sub-bass drops, dark vintage pad swells, and frantic chopped synth runs.',
+    drumCell: 's("<[bd ~ sd [bd*2 ~] [~ sd] [sd*4] [rim bd] sd] [bd [~ bd] [sd*2] [~ rim] bd [sd*8] ~ [oh cp]]>, hh*16").gain(0.9)',
+    bassCell: (t) => {
+      const [r0, r1, , , r4, r5] = t.bassRoots;
+      return `note("<[${r0} ~ ~ [~ ${r0}]] [${r5} ~ ${r4} ~] [${r0} ~ [~ ${r1}] ~] [${r4} ~ ${r1} ${r0}]>").s("sine").lpf(520).gain(0.86)`;
+    },
+    harmonyCell: (t) => `note("${t.defaultVoicings4Bar}").s("triangle").lpf(1500).room(0.6).delay(0.3).gain(0.44)`,
+    arpCell: (t) => `n("0 2 4 7 9 7 4 2").scale("${t.strudelScaleName}").s("square").fast(4).hpf(1000).delay(0.28).pan(-0.3).gain(0.44)`,
+  },
 ] as const;
 
-const KEYWORD_PATTERNS = new Map<string, RegExp>();
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function isAlphaNumCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122)
+  );
 }
 
 function matchesKeyword(text: string, keyword: string): boolean {
-  let pattern = KEYWORD_PATTERNS.get(keyword);
-  if (!pattern) {
-    pattern = new RegExp(`(?<![a-z0-9])${escapeRegex(keyword.toLowerCase())}(?![a-z0-9])`, 'i');
-    KEYWORD_PATTERNS.set(keyword, pattern);
+  const haystack = text.toLowerCase();
+  const needle = keyword.toLowerCase();
+  if (!needle) return false;
+  let pos = 0;
+  while (pos <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, pos);
+    if (idx < 0) return false;
+    const beforeOk = idx === 0 || !isAlphaNumCode(haystack.charCodeAt(idx - 1));
+    const afterIdx = idx + needle.length;
+    const afterOk = afterIdx >= haystack.length || !isAlphaNumCode(haystack.charCodeAt(afterIdx));
+    if (beforeOk && afterOk) return true;
+    pos = idx + 1;
   }
-  return pattern.test(text);
+  return false;
 }
 
 /**

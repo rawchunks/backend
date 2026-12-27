@@ -5,7 +5,11 @@ import {
   type HarmonyTargetMode,
   type StrudelTheoryReference,
 } from './harmony.js';
-import { getSynthsLibraryContext, type SynthTargetRole } from './synths.js';
+import {
+  extractStrudelRootGenerators,
+  getSynthsLibraryContext,
+  type SynthTargetRole,
+} from './synths.js';
 import {
   getArchetypeContext,
   matchStrudelArchetype,
@@ -56,12 +60,99 @@ export interface ComposerGraphResolution {
   estimatedTokens: number;
 }
 
-const DRUM_KEYWORDS = /\b(drum|drums|kick|bd|snare|sd|clap|cp|hat|hats|hi-hat|hihat|hh|oh|perc|percussion|break|breakbeat|tom|toms|rim|shaker|cymbal|ride|crash|groove|kit|2-step|2step|boom-?bap)\b/i;
-const BASS_KEYWORDS = /\b(bass|bassline|sub|sub-bass|303|tb-303|808|reece|acid|low-end|root)\b/i;
-const CHORD_KEYWORDS = /\b(chord|chords|pad|pads|voicing|voicings|harmony|harmonic|rhodes|keys|keyboard|piano|organ|stab|stabs|progression)\b/i;
-const ARP_KEYWORDS = /\b(arp|arpeggio|arpeggiator|lead|melody|melodic|counter-melody|hook|pluck|bell|synth\s+line|motif|riff)\b/i;
-const FULL_STACK_KEYWORDS = /\b(full|stack|arrangement|all\s+layers|complete|orchestrat|multi-layer|entire|everything)\b/i;
-const TRANSFORM_ONLY_KEYWORDS = /\b(faster|slower|double\s+time|half\s+time|filter|lpf|hpf|cutoff|reverb|room|delay|echo|pan|louder|quieter|gain|reverse|rev|tweak|adjust|open\s+up|darken|brighten)\b/i;
+const DRUM_TOKEN_SET = new Set([
+  'drum', 'drums', 'kick', 'bd', 'snare', 'sd', 'clap', 'cp', 'hat', 'hats', 'hi-hat', 'hihat',
+  'hh', 'oh', 'perc', 'percussion', 'break', 'breakbeat', 'tom', 'toms', 'rim', 'shaker',
+  'cymbal', 'ride', 'crash', 'groove', 'kit', '2-step', '2step', 'boombap', 'boom-bap',
+]);
+const BASS_TOKEN_SET = new Set([
+  'bass', 'bassline', 'sub', 'sub-bass', '303', 'tb-303', '808', 'reece', 'acid', 'low-end', 'root',
+]);
+const CHORD_TOKEN_SET = new Set([
+  'chord', 'chords', 'pad', 'pads', 'voicing', 'voicings', 'harmony', 'harmonic', 'rhodes',
+  'keys', 'keyboard', 'piano', 'organ', 'stab', 'stabs', 'progression',
+]);
+const ARP_TOKEN_SET = new Set([
+  'arp', 'arpeggio', 'arpeggiator', 'lead', 'melody', 'melodic', 'counter-melody', 'hook',
+  'pluck', 'bell', 'motif', 'riff',
+]);
+const FULL_STACK_TOKENS = new Set([
+  'full', 'stack', 'arrangement', 'complete', 'multi-layer', 'entire', 'everything',
+]);
+const TRANSFORM_TOKENS = new Set([
+  'faster', 'slower', 'filter', 'lpf', 'hpf', 'cutoff', 'reverb', 'room', 'delay', 'echo',
+  'pan', 'louder', 'quieter', 'gain', 'reverse', 'rev', 'tweak', 'adjust', 'darken', 'brighten',
+]);
+const RELATIONAL_PREPOSITIONS = new Set([
+  'around', 'over', 'against', 'under', 'complement', 'complementing', 'complements',
+]);
+const LOCK_VERBS = new Set(['lock', 'locking', 'locked']);
+const LOCK_PREPS = new Set(['to', 'with', 'into']);
+const RELATIONAL_TARGET_NOUNS = new Set([
+  'kick', 'drum', 'drums', 'beat', 'bass', 'bassline', 'vocal', 'vocals', 'keys', 'chord', 'chords',
+]);
+
+function tokenizePrompt(raw: string): string[] {
+  const tokens: string[] = [];
+  let start = -1;
+  for (let i = 0; i <= raw.length; i++) {
+    const code = i < raw.length ? raw.charCodeAt(i) : 0;
+    const isWord =
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 45; // hyphenated tokens like sub-bass, hi-hat, 2-step, tb-303
+    if (isWord) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      let tok = raw.slice(start, i).toLowerCase();
+      while (tok.startsWith('-')) tok = tok.slice(1);
+      while (tok.endsWith('-')) tok = tok.slice(0, -1);
+      if (tok) tokens.push(tok);
+      start = -1;
+    }
+  }
+  return tokens;
+}
+
+/** Strips relational reference clauses ("locked to the kick", "around the vocals") via structured token window. */
+function stripRelationalReferenceTokens(tokens: readonly string[]): string[] {
+  const kept: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (LOCK_VERBS.has(tok) && i + 1 < tokens.length && LOCK_PREPS.has(tokens[i + 1])) {
+      let next = i + 2;
+      if (next < tokens.length && tokens[next] === 'the') next++;
+      if (next < tokens.length && RELATIONAL_TARGET_NOUNS.has(tokens[next])) {
+        i = next + 1;
+        continue;
+      }
+    }
+    if (RELATIONAL_PREPOSITIONS.has(tok)) {
+      let next = i + 1;
+      if (next < tokens.length && tokens[next] === 'the') next++;
+      if (next < tokens.length && RELATIONAL_TARGET_NOUNS.has(tokens[next])) {
+        i = next + 1;
+        continue;
+      }
+    }
+    kept.push(tok);
+    i++;
+  }
+  return kept;
+}
+
+function hasAnyToken(tokens: readonly string[], vocab: ReadonlySet<string>): boolean {
+  return tokens.some((tok) => vocab.has(tok));
+}
+
+function hasBigram(tokens: readonly string[], first: string, second: string): boolean {
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    if (tokens[i] === first && tokens[i + 1] === second) return true;
+  }
+  return false;
+}
 
 export function classifyReferenceRoleEdge(selectedTrack?: string): ReferenceRoleEdge {
   const clean = (selectedTrack || 'Master').toLowerCase();
@@ -123,18 +214,24 @@ export function resolveComposerGraph(
   const sectionNode = classifySectionEnergyNode(activeSection);
   const archetype = matchStrudelArchetype({ prompt, stylePrompt, tags, bpm });
 
-  const layerPrompt = prompt.replace(
-    /\b(?:lock(?:ing|ed)?\s+(?:to|with|into)|around|over|against|under|complement(?:ing)?)\s+(?:the\s+)?(?:kick|drums?|beat|bass|bassline|vocals?|keys|chords?)\b/gi,
-    ''
-  );
-  const hasDrums = DRUM_KEYWORDS.test(layerPrompt);
-  const hasBass = BASS_KEYWORDS.test(layerPrompt);
-  const hasChords = CHORD_KEYWORDS.test(layerPrompt);
-  const hasArp = ARP_KEYWORDS.test(layerPrompt);
-  const wantsFullStack = FULL_STACK_KEYWORDS.test(layerPrompt);
+  const allPromptTokens = tokenizePrompt(prompt);
+  const layerTokens = stripRelationalReferenceTokens(allPromptTokens);
+  const hasDrums = hasAnyToken(layerTokens, DRUM_TOKEN_SET);
+  const hasBass = hasAnyToken(layerTokens, BASS_TOKEN_SET);
+  const hasChords = hasAnyToken(layerTokens, CHORD_TOKEN_SET);
+  const hasArp = hasAnyToken(layerTokens, ARP_TOKEN_SET) || hasBigram(layerTokens, 'synth', 'line');
+  const wantsFullStack =
+    hasAnyToken(layerTokens, FULL_STACK_TOKENS) ||
+    hasBigram(layerTokens, 'all', 'layers') ||
+    layerTokens.some((tok) => tok.startsWith('orchestrat'));
+  const hasTransformCue =
+    hasAnyToken(allPromptTokens, TRANSFORM_TOKENS) ||
+    hasBigram(allPromptTokens, 'double', 'time') ||
+    hasBigram(allPromptTokens, 'half', 'time') ||
+    hasBigram(allPromptTokens, 'open', 'up');
   const isPureTransform =
     Boolean(currentCode) &&
-    TRANSFORM_ONLY_KEYWORDS.test(prompt) &&
+    hasTransformCue &&
     !hasDrums &&
     !hasBass &&
     !hasChords &&
@@ -143,9 +240,10 @@ export function resolveComposerGraph(
 
   const layers = new Set<StrudelLayerType>();
   if (isPureTransform) {
-    if (/\b(?:s|sound)\s*\(/.test(currentCode)) layers.add('drums');
-    if (/\bnote\s*\(/.test(currentCode)) layers.add('bass');
-    if (/\bn\s*\(/.test(currentCode)) layers.add('arp');
+    const roots = extractStrudelRootGenerators(currentCode);
+    if (roots.has('s') || roots.has('sound')) layers.add('drums');
+    if (roots.has('note') || roots.has('chord')) layers.add('bass');
+    if (roots.has('n')) layers.add('arp');
     if (layers.size === 0) layers.add('bass');
   } else if (wantsFullStack || (!hasDrums && !hasBass && !hasChords && !hasArp)) {
     layers.add('drums');

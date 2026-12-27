@@ -43,11 +43,40 @@ export interface StrudelTheoryReference {
   defaultBass4Bar: string;
 }
 
+function normalizeModeToken(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (!lower) return 'minor';
+  let out = '';
+  let prevUnderscore = false;
+  for (let i = 0; i < lower.length; i++) {
+    const ch = lower[i];
+    const isSep = ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '-';
+    if (isSep) {
+      if (!prevUnderscore && out.length > 0) {
+        out += '_';
+        prevUnderscore = true;
+      }
+    } else {
+      out += ch;
+      prevUnderscore = false;
+    }
+  }
+  return out || 'minor';
+}
+
 export function computeStrudelTheoryReference(rawKeyScale?: string): StrudelTheoryReference {
   const clean = (rawKeyScale || 'C minor').trim();
-  const match = clean.match(/^([A-Ga-g][#b]?)\s*(.*)$/);
-  const rootToken = match ? match[1].toLowerCase() : 'c';
-  const rawMode = match && match[2] ? match[2].trim().toLowerCase().replace(/[\s-]+/g, '_') : 'minor';
+  const firstUpper = clean.length > 0 ? clean[0].toUpperCase() : '';
+  const validLetter = firstUpper >= 'A' && firstUpper <= 'G';
+  let rootToken = 'c';
+  let modeRest = '';
+  if (validLetter) {
+    const hasAccidental = clean.length > 1 && (clean[1] === '#' || clean[1] === 'b');
+    const rootLen = hasAccidental ? 2 : 1;
+    rootToken = clean.slice(0, rootLen).toLowerCase();
+    modeRest = clean.slice(rootLen).trim();
+  }
+  const rawMode = normalizeModeToken(modeRest);
   const modeKey =
     rawMode.includes('locrian') ? 'locrian' :
       rawMode.includes('dorian') ? 'dorian' :

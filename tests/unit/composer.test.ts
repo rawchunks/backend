@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getSongById: vi.fn(),
   listTakesBySong: vi.fn(),
-  listCommitsBySong: vi.fn(),
+  listSnapshots: vi.fn(),
   listStemsBySong: vi.fn(),
   peekCachedRhythm: vi.fn(),
   deferPayment: vi.fn(),
@@ -23,9 +23,9 @@ vi.mock('../../databases/takes.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   listTakesBySong: (...args: any[]) => mocks.listTakesBySong(...args),
 }));
-vi.mock('../../databases/commits.js', async (importOriginal) => ({
+vi.mock('../../databases/dag.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
-  listCommitsBySong: (...args: any[]) => mocks.listCommitsBySong(...args),
+  listSnapshots: (...args: any[]) => mocks.listSnapshots(...args),
 }));
 vi.mock('../../databases/stems.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
@@ -123,7 +123,13 @@ function makeToolCallChunks(
 }
 
 describe('Algorithmic Composer — Strict Validator, Theory, Graph & Archetypes', () => {
-  it('validates all 10 genre archetypes across multiple keys and modes', () => {
+  it('validates all 15 genre archetypes across multiple keys and modes', () => {
+    expect(STRUDEL_ARCHETYPES_LIBRARY).toHaveLength(15);
+    const ids = STRUDEL_ARCHETYPES_LIBRARY.map((a) => a.id);
+    for (const required of ['hardcore_gabber', 'neuro_dnb', 'psy_trance', 'hyperpop_glitch', 'breakcore_jungle']) {
+      expect(ids).toContain(required);
+    }
+    expect(JSON.stringify(STRUDEL_ARCHETYPES_LIBRARY).toLowerCase()).not.toContain('rhodes');
     const keys = ['C minor', 'F minor', 'B locrian', 'G major', 'D dorian'];
     for (const key of keys) {
       const theory = computeStrudelTheoryReference(key);
@@ -271,7 +277,7 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     mocks.getSongById.mockResolvedValue(null);
     mocks.listTakesBySong.mockResolvedValue([]);
-    mocks.listCommitsBySong.mockResolvedValue([]);
+    mocks.listSnapshots.mockResolvedValue([]);
     mocks.listStemsBySong.mockResolvedValue([]);
     mocks.peekCachedRhythm.mockResolvedValue(null);
   });
@@ -533,7 +539,7 @@ describe('Algorithmic Composer — Metadata Enrichment, ReAct Stream & Router Se
       expect(harm.statusCode).toBe(200);
       expect(harm.json().reference.strudelScaleName).toBe('B:locrian');
       expect((await app.inject({ method: 'GET', url: '/api/strudel/synths?role=bass' })).statusCode).toBe(200);
-      expect((await app.inject({ method: 'GET', url: '/api/strudel/archetypes' })).json().archetypes).toHaveLength(10);
+      expect((await app.inject({ method: 'GET', url: '/api/strudel/archetypes' })).json().archetypes).toHaveLength(15);
 
       const valBad = await app.inject({
         method: 'POST',
