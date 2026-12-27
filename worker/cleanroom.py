@@ -124,7 +124,7 @@ def _patch_site_packages(site_dir: Path) -> dict[str, int]:
             src = py_file.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        if "soundfile" not in src and "soxr" not in src and "check_ffmpeg_installed" not in src:
+        if "soundfile" not in src and "soxr" not in src:
             continue
 
         lines = src.splitlines(keepends=False)
@@ -135,12 +135,6 @@ def _patch_site_packages(site_dir: Path) -> dict[str, int]:
 
         for line in lines:
             updated = _rewrite_import_line(line)
-            if (
-                top_pkg == "audio_separator"
-                and py_file.name == "separator.py"
-                and updated == "        self.check_ffmpeg_installed()"
-            ):
-                updated = "        pass  # Zero-GPL: audio I/O handled by MIT dsp"
             if updated != line:
                 changed = True
             new_lines.append(updated)

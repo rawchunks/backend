@@ -16,7 +16,6 @@ const k8sTargets = {
   analyze: { manifest: 'k8s/analyze.yaml', source: 'editing', config: 'editing/cloudbuild.yaml' },
   verify: { manifest: 'k8s/verify.yaml', source: 'verify' },
   export: { manifest: 'k8s/export.yaml', source: 'export' },
-  moq: { manifest: 'k8s/moq.yaml', source: 'moq' },
   video: {
     manifest: 'k8s/video.yaml',
     source: 'video',
@@ -47,10 +46,8 @@ const cloudRunGpuRequiredEnv = [
   'ACESTEP_VAE_DECODE_CHUNK_SIZE=1536',
   'TORCH_CUDA_ARCH_LIST=12.0',
   'ACESTEP_ATTENTION_BACKEND=flash_attn_2',
-  'ACESTEP_ROFORMER_BATCH_SIZE=16',
   'ACESTEP_MSST_BATCH_SIZE=8',
-  'ACESTEP_ROFORMER_FP16=false',
-  'ACESTEP_LM_KV_DTYPE=bf16',
+  'ACESTEP_LM_KV_DTYPE=fp8_e4m3',
   'PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True',
   'ACESTEP_CLEAN_ROOM_ONLY=true',
   'ACESTEP_LEASE_MS=180000',
@@ -90,9 +87,41 @@ export function readCloudRunServiceConfig(manifestRelPath = 'deploy/gpu.yaml') {
   }
   const envEntries = Object.entries(envMap).map(([k, v]) => `${k}=${v}`);
   const secretEntries = Object.entries(secretMap).map(([k, v]) => `${k}=${v}`);
+  const annotations = doc?.spec?.template?.metadata?.annotations ?? {};
+  const minScale = annotations['autoscaling.knative.dev/minScale'] !== undefined
+    ? Number(annotations['autoscaling.knative.dev/minScale'])
+    : undefined;
+  const maxScale = annotations['autoscaling.knative.dev/maxScale'] !== undefined
+    ? Number(annotations['autoscaling.knative.dev/maxScale'])
+    : undefined;
+  const startupProbe = container.startupProbe ?? undefined;
+  const livenessProbe = container.livenessProbe ?? undefined;
   const concurrency = podSpec.containerConcurrency !== undefined ? Number(podSpec.containerConcurrency) : undefined;
   const timeoutSeconds = podSpec.timeoutSeconds !== undefined ? Number(podSpec.timeoutSeconds) : undefined;
-  return { envMap, secretMap, envEntries, secretEntries, concurrency, timeoutSeconds };
+  return {
+    envMap,
+    secretMap,
+    envEntries,
+    secretEntries,
+    concurrency,
+    timeoutSeconds,
+    minScale,
+    maxScale,
+    startupProbe,
+    livenessProbe,
+  };
+}
+
+function formatCloudRunProbeFlag(probe) {
+  if (!probe || typeof probe !== 'object') return null;
+  const parts = [];
+  if (probe.httpGet?.path) parts.push(`httpGet.path=${probe.httpGet.path}`);
+  if (probe.httpGet?.port) parts.push(`httpGet.port=${probe.httpGet.port}`);
+  if (Number.isInteger(probe.initialDelaySeconds)) parts.push(`initialDelaySeconds=${probe.initialDelaySeconds}`);
+  if (Number.isInteger(probe.periodSeconds)) parts.push(`periodSeconds=${probe.periodSeconds}`);
+  if (Number.isInteger(probe.failureThreshold)) parts.push(`failureThreshold=${probe.failureThreshold}`);
+  if (Number.isInteger(probe.timeoutSeconds)) parts.push(`timeoutSeconds=${probe.timeoutSeconds}`);
+  return parts.length > 0 ? parts.join(',') : null;
 }
 
 export function buildCloudRunServiceUpdateArgs({ name, image, manifest, projectId = project, regionName = region }) {
@@ -137,6 +166,20 @@ export function buildCloudRunServiceUpdateArgs({ name, image, manifest, projectI
   if (Number.isInteger(cfg.timeoutSeconds) && cfg.timeoutSeconds > 0) {
     args.push('--timeout', `${cfg.timeoutSeconds}s`);
   }
+  if (Number.isInteger(cfg.minScale) && cfg.minScale >= 0) {
+    args.push('--min-instances', String(cfg.minScale));
+  }
+  if (Number.isInteger(cfg.maxScale) && cfg.maxScale > 0) {
+    args.push('--max-instances', String(cfg.maxScale));
+  }
+  const startupSpec = formatCloudRunProbeFlag(cfg.startupProbe);
+  if (startupSpec) {
+    args.push('--startup-probe', startupSpec);
+  }
+  const livenessSpec = formatCloudRunProbeFlag(cfg.livenessProbe);
+  if (livenessSpec) {
+    args.push('--liveness-probe', livenessSpec);
+  }
   return args;
 }
 
@@ -158,16 +201,6 @@ const cloudRunTargets = {
     config: 'worker/train/cloudbuild.yaml',
     taskTimeout: '900s',
     repository: `${region}-docker.pkg.dev/${project}/rawchunks/voice-train`,
-    beta: true,
-    dsp: true,
-  },
-  retrain: {
-    kind: 'job',
-    name: 'clean-retrain',
-    source: 'worker/retrain',
-    config: 'worker/retrain/cloudbuild.yaml',
-    manifest: 'deploy/retrain.yaml',
-    repository: `${region}-docker.pkg.dev/${project}/rawchunks/clean-retrain`,
     beta: true,
     dsp: true,
   },
@@ -440,7 +473,7 @@ function main() {
   }
 
   const target = k8sTargets[targetName];
-  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, moq, video, acestep, train, retrain, or wheel');
+  if (!target) throw new Error('Expected deployment target: api, verify, export, analyze, video, acestep, train, or wheel');
   const context = process.env.RAWCHUNKS_CONTEXT ?? target.context ?? run('kubectl', ['config', 'current-context'], true).trim();
   const kubectl = (args, capture = false) => run('kubectl', ['--context', context, ...args], capture);
   const resources = kubectl(['create', '--dry-run=client', '-f', target.manifest, '-o',

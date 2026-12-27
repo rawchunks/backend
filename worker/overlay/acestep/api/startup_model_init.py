@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import contextlib
 import gc
 import os
 from pathlib import Path
 import threading
+import time
 from typing import Any, Callable
 
 try:
@@ -115,68 +116,112 @@ def do_model_initialization(
         )
         if slot_config
     ]
+    boot_t0 = time.monotonic()
     staged_models: set[str] = set()
     vae_checkpoint = (os.getenv("ACESTEP_VAE_CHECKPOINT") or "").strip()
     use_custom_vae = bool(vae_checkpoint and vae_checkpoint.lower() not in ("official", "vae"))
     lm_name = _resolve_lm_model_name(get_model_name, gpu_memory_gb)
-    clean_room_only = env_bool("ACESTEP_CLEAN_ROOM_ONLY", True)
-    if gcs_bucket:
-        os.makedirs(checkpoint_dir, exist_ok=True)
-        vae_prefixes = (
-            [vae_checkpoint]
-            if (use_custom_vae and not os.path.isabs(vae_checkpoint))
-            else ([] if use_custom_vae else ["vae"])
-        )
-        msst_latest_prefixes = [
-            "msst/6stem/latest",
-            "msst/drum_kit/latest",
-            "msst/dereverb/latest",
-            "msst/debleed/latest",
-        ]
-        # F6/H3: When ACESTEP_CLEAN_ROOM_ONLY=true, never stage non-clean-room separator prefixes.
-        shared_prefixes = (
-            [*vae_prefixes, "Qwen3-Embedding-0.6B", lm_name, *msst_latest_prefixes, "voice"]
-            if clean_room_only
-            else [*vae_prefixes, "Qwen3-Embedding-0.6B", lm_name, "roformer", *msst_latest_prefixes, "demucs", "modules", "hub", "voice"]
-        )
-        first_model = active_slots[0][3] if active_slots else ""
-        if first_model and first_model not in shared_prefixes:
-            shared_prefixes.append(first_model)
-            staged_models.add(first_model)
-        gcs.stage_gcs_prefixes(
-            gcs_bucket,
-            shared_prefixes,
-            checkpoint_dir,
-            exclude_prefixes=("voice/duality-kara2/",),
-        )
-        # Fail closed when configured LM weights are missing from GCS (zero silent quality downgrade).
-        if not os.path.isdir(os.path.join(checkpoint_dir, lm_name)):
-            raise FileNotFoundError(
-                f"Configured 5Hz LM checkpoint '{lm_name}' not found in gs://{gcs_bucket}/{lm_name}/ "
-                "(stage weights via backend/worker/stage.py before deploying)."
-            )
     if not (os.getenv("ACESTEP_LM_MODEL_PATH") or "").strip():
         os.environ["ACESTEP_LM_MODEL_PATH"] = lm_name
-    if gcs_bucket:
-        for uri_env, default_uri, local_sub in (
-            ("HSVC_BASE_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/checkpoints/latest/", "voice/hsvc-base"),
-            ("HSVC_REF_ENC_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/ref_enc/latest/", "voice/ref_enc"),
-        ):
-            parsed = gcs._parse_gcs_uri(os.getenv(uri_env, default_uri))
-            if parsed is not None:
-                bucket_name, prefix_path = parsed
-                if prefix_path.endswith(".pth"):
-                    prefix_path = os.path.dirname(prefix_path)
-                if prefix_path:
-                    try:
-                        gcs.stage_gcs_prefixes(bucket_name, [prefix_path], os.path.join(checkpoint_dir, local_sub))
-                    except Exception as exc:
-                        print(f"[API Server] Optional voice artifact {uri_env} not staged yet: {exc}", flush=True)
 
-    prefetch_pool = ThreadPoolExecutor(max_workers=1) if (gcs_bucket and len(active_slots) > 1) else None
-    prefetch_future = None
-    prefetch_model = ""
+    # Keep strictly ONE active stage_gcs_prefixes call at a time (max_workers=1) so
+    # Cloud Run VPC egress (~188 MB/s aggregate) is never starved by 150+ competing TLS
+    # streams. Stage only Slot 1's minimal prerequisites synchronously (~10.7 GiB vs
+    # 20.87 GiB), then stream Slot 2 -> Slot 3 -> LM/MSST/voice -> HSVC serially in the
+    # background while the GPU loads & warms each DiT slot.
+    prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gcs-prefetch") if gcs_bucket else None
+    dit_futures: dict[str, Future[Any]] = {}
+    deferred_shared_future: Future[Any] | None = None
+    hsvc_future: Future[Any] | None = None
+    tokenizer_thread: threading.Thread | None = None
+
+    def _start_tokenizer_preload() -> None:
+        nonlocal tokenizer_thread
+        if (
+            tokenizer_thread is None
+            and llm_handler is not None
+            and callable(getattr(llm_handler, "preload_tokenizer", None))
+            and os.path.isdir(os.path.join(checkpoint_dir, lm_name))
+        ):
+            tokenizer_thread = threading.Thread(
+                target=llm_handler.preload_tokenizer,
+                args=(checkpoint_dir, lm_name),
+                kwargs={"max_duration": int(getattr(gpu_config, "max_duration_with_lm", 240))},
+                name="lm-tokenizer-preload",
+                daemon=True,
+            )
+            tokenizer_thread.start()
+
     try:
+        if gcs_bucket and prefetch_pool is not None:
+            os.makedirs(checkpoint_dir, exist_ok=True)
+            vae_prefixes = (
+                [vae_checkpoint]
+                if (use_custom_vae and not os.path.isabs(vae_checkpoint))
+                else ([] if use_custom_vae else ["vae"])
+            )
+            msst_latest_prefixes = [
+                "msst/6stem/latest",
+                "msst/drum_kit/latest",
+                "msst/dereverb/latest",
+                "msst/debleed/latest",
+            ]
+            first_model = active_slots[0][3] if active_slots else ""
+            slot1_prefixes = [*vae_prefixes, "Qwen3-Embedding-0.6B"]
+            if first_model and first_model not in slot1_prefixes:
+                slot1_prefixes.append(first_model)
+                staged_models.add(first_model)
+            gcs.stage_gcs_prefixes(
+                gcs_bucket,
+                slot1_prefixes,
+                checkpoint_dir,
+                exclude_prefixes=("voice/duality-kara2/",),
+            )
+
+            # Enqueue Slot 2 -> Slot 3 -> LM/MSST/voice -> HSVC strictly serially on 1 worker.
+            for _, _, _, m_name in active_slots[1:]:
+                if m_name and m_name not in staged_models and m_name not in dit_futures:
+                    dit_futures[m_name] = prefetch_pool.submit(
+                        gcs.stage_gcs_prefixes,
+                        gcs_bucket,
+                        [m_name],
+                        checkpoint_dir,
+                    )
+
+            deferred_prefixes = [lm_name, *msst_latest_prefixes, "cleanroom/livesynth/latest", "voice"]
+
+            def _stage_deferred_and_preload_tokenizer() -> None:
+                gcs.stage_gcs_prefixes(
+                    gcs_bucket,
+                    deferred_prefixes,
+                    checkpoint_dir,
+                    exclude_prefixes=("voice/duality-kara2/",),
+                )
+                # Overlap ~31s pure-CPU 5Hz LM tokenizer + FSM build with remaining DiT warmup.
+                _start_tokenizer_preload()
+
+            deferred_shared_future = prefetch_pool.submit(_stage_deferred_and_preload_tokenizer)
+
+            def _stage_hsvc_artifacts() -> None:
+                for uri_env, default_uri, local_sub in (
+                    ("HSVC_BASE_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/checkpoints/latest/", "voice/hsvc-base"),
+                    ("HSVC_REF_ENC_GCS", "gs://rawchunks-acestep-us-central1/hsvc-clean/ref_enc/latest/", "voice/ref_enc"),
+                ):
+                    parsed = gcs._parse_gcs_uri(os.getenv(uri_env, default_uri))
+                    if parsed is not None:
+                        bucket_name, prefix_path = parsed
+                        if prefix_path.endswith(".pth"):
+                            prefix_path = os.path.dirname(prefix_path)
+                        if prefix_path:
+                            try:
+                                gcs.stage_gcs_prefixes(bucket_name, [prefix_path], os.path.join(checkpoint_dir, local_sub))
+                            except Exception as exc:
+                                print(f"[API Server] Optional voice artifact {uri_env} not staged yet: {exc}", flush=True)
+
+            hsvc_future = prefetch_pool.submit(_stage_hsvc_artifacts)
+        else:
+            _start_tokenizer_preload()
+
         for idx, (slot_handler, slot_config, suffix, model_name) in enumerate(active_slots):
             initialized_attr = f"_initialized{suffix}"
             error_attr = f"_init_error{suffix}"
@@ -186,11 +231,9 @@ def do_model_initialization(
             try:
                 if slot_handler is None:
                     raise RuntimeError(f"No handler for configured model {slot_config}")
-                if prefetch_future is not None and prefetch_model == model_name:
-                    prefetch_future.result()
+                if model_name and model_name in dit_futures:
+                    dit_futures.pop(model_name).result()
                     staged_models.add(model_name)
-                    prefetch_future = None
-                    prefetch_model = ""
                 elif gcs_bucket and model_name and model_name not in staged_models:
                     gcs.stage_gcs_prefixes(gcs_bucket, [model_name], checkpoint_dir)
                     staged_models.add(model_name)
@@ -221,14 +264,6 @@ def do_model_initialization(
                     fps[model_name] = fp
                     gcs.evict_staged_weights(os.path.join(checkpoint_dir, model_name))
                     staged_models.discard(model_name)
-                # Overlap GCS download of Slot N+1 with Slot N warmup now that Slot N's 18.58 GiB shards are evicted.
-                if prefetch_pool is not None and idx + 1 < len(active_slots):
-                    next_model = active_slots[idx + 1][3]
-                    if next_model and next_model not in staged_models:
-                        prefetch_model = next_model
-                        prefetch_future = prefetch_pool.submit(
-                            gcs.stage_gcs_prefixes, gcs_bucket, [next_model], checkpoint_dir
-                        )
                 slot_handler._lora_hot_cache_enabled = env_bool("ACESTEP_LORA_HOT_CACHE", True)
                 if getattr(slot_handler, "gpu_config", None) is not None:
                     slot_handler.gpu_config.save_memory_mode = env_bool("ACESTEP_SAVE_MEMORY", True)
@@ -263,6 +298,8 @@ def do_model_initialization(
                     kernels.install_windowed_cfg_acceleration(slot_handler.model)
                     if env_bool("ACESTEP_COMPILE_MODEL", True):
                         kernels.install_fused_dit_kernels(slot_handler.model)
+                    if not bool(getattr(getattr(slot_handler.model, "config", None), "is_turbo", False)):
+                        kernels.install_avcache_acceleration(slot_handler.model)
                     kernels.warmup_handler_pipeline(slot_handler)
                 if suffix == "3" and gpu_memory_gb < 64.0:
                     kernels.install_cpu_parked_decoder(slot_handler)
@@ -276,6 +313,16 @@ def do_model_initialization(
                 raise
             setattr(app.state, initialized_attr, True)
             print(f"[API Server] DiT slot {suffix or '1'} loaded: {model_name}", flush=True)
+
+        if deferred_shared_future is not None:
+            deferred_shared_future.result()
+            if not os.path.isdir(os.path.join(checkpoint_dir, lm_name)):
+                raise FileNotFoundError(
+                    f"Configured 5Hz LM checkpoint '{lm_name}' not found in gs://{gcs_bucket}/{lm_name}/ "
+                    "(stage weights via backend/worker/stage.py before deploying)."
+                )
+        if hsvc_future is not None:
+            hsvc_future.result()
     finally:
         if prefetch_pool is not None:
             prefetch_pool.shutdown(wait=True, cancel_futures=True)
@@ -283,6 +330,9 @@ def do_model_initialization(
     app.state._service_init_kwargs = init_kwargs
     app.state._checkpoint_dir = checkpoint_dir
     app.state._ensure_model_downloaded = ensure_model_downloaded
+
+    if tokenizer_thread is not None and tokenizer_thread.is_alive():
+        tokenizer_thread.join()
 
     nanovllm.configure_kv_memory_utilization(llm_handler)
     initialize_llm_at_startup(
@@ -329,17 +379,22 @@ def do_model_initialization(
                 dummy_wm = torch.zeros((2, 48000 * wm_warmup_sec), device=wm_dev, dtype=torch.float32)
                 _ = watermark_mod.watermark_waveform(dummy_wm, sample_rate=48000, generator=gen)
                 del dummy_wm
+                # Warm batched b=2 60s chunk shape (exact 180s b=2 VAE chunk pipeline shape)
+                # so cuDNN conv plans and cached GPU resamplers never JIT on the first request.
                 if torch.cuda.is_available():
+                    dummy_wm_b2 = torch.zeros((2, 2, 48000 * wm_warmup_sec), device=wm_dev, dtype=torch.float32)
+                    _ = watermark_mod.watermark_batch(dummy_wm_b2, sample_rate=48000, generator=gen)
+                    del dummy_wm_b2
                     torch.cuda.synchronize()
-            print(f"[API Server] AudioSeal 0.2.1 watermark generator warm-loaded on GPU ({wm_warmup_sec}s chunk)")
+            print(f"[API Server] AudioSeal 0.2.1 watermark generator warm-loaded on GPU ({wm_warmup_sec}s chunk, b=1,2)")
     except Exception as exc:
         print(f"[API Server] Warning: AudioSeal warm-load skipped: {exc}")
 
-    if clean_room_only and env_bool("ACESTEP_INIT_MSST", True):
+    if env_bool("ACESTEP_INIT_MSST", True):
         try:
             from acestep.api.http import separate as separate_mod
 
-            for msst_mode in ("6stem", "drum_kit"):
+            for msst_mode in ("6stem", "drum_kit", "dereverb", "debleed"):
                 if separate_mod.is_msst_ready(msst_mode):
                     try:
                         separate_mod.warmup_msst_separator(msst_mode)
@@ -360,31 +415,23 @@ def do_model_initialization(
         except Exception as exc:
             print(f"[API Server] Warning: Clean-room MSST warm-load skipped: {exc}", flush=True)
 
-    if not clean_room_only and env_bool("ACESTEP_INIT_DEMUCS", True):
+    if env_bool("ACESTEP_INIT_LIVESYNTH", True):
         try:
-            from acestep.api.http.separate import get_separator, warmup_demucs_separator
+            from acestep.api.http import synth as synth_mod
 
-            demucs_sep = get_separator()
-            warmup_demucs_separator(demucs_sep)
-            print("[API Server] Demucs htdemucs separator warm-loaded and warmed up on GPU")
+            if synth_mod.is_livesynth_ready():
+                synth_mod.warmup_livesynth()
+                print(
+                    "[API Server] Clean-room LiveSynth 'livesynth-clean' warm-loaded in BF16 on GPU",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[API Server] Clean-room LiveSynth checkpoint not staged; skipping startup warmup",
+                    flush=True,
+                )
         except Exception as exc:
-            print(f"[API Server] Warning: Demucs warm-load skipped: {exc}")
-
-    if not clean_room_only and env_bool("ACESTEP_INIT_ROFORMER", True):
-        roformer_dir = os.getenv("ACESTEP_ROFORMER_DIR", "").strip() or os.path.join(checkpoint_dir, "roformer")
-        roformer_model = os.getenv("ACESTEP_ROFORMER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
-        if os.path.isfile(os.path.join(roformer_dir, roformer_model)):
-            try:
-                from acestep.api.http.separate import get_roformer_separator, warmup_roformer_separator
-
-                os.environ.setdefault("ACESTEP_ROFORMER_DIR", roformer_dir)
-                sep = get_roformer_separator(model_dir=Path(roformer_dir), model_file=roformer_model)
-                warmup_roformer_separator(sep)
-                print("[API Server] BS-RoFormer ep.317 separator warm-loaded and warmed up on GPU")
-            except Exception as exc:
-                print(f"[API Server] Warning: BS-RoFormer warm-load skipped: {exc}")
-
-    # H3: duality-kara2 is permanently hard-blocked regardless of ACESTEP_CLEAN_ROOM_ONLY.
+            print(f"[API Server] Warning: Clean-room LiveSynth warm-load skipped: {exc}", flush=True)
 
     if env_bool("ACESTEP_INIT_SWAPPER", True):
         try:
@@ -472,9 +519,9 @@ def do_model_initialization(
     except Exception as exc:
         print(f"[API Server] Warning: Handler thread-safety wrapper skipped: {exc}")
 
-    # Final post-init tiled_decode warmup AFTER AudioSeal, Demucs, BS-RoFormer, and
+    # Final post-init tiled_decode warmup AFTER AudioSeal, MSST, and
     # ensure_all_handlers_threadsafe(), executed on app.state.executor so the compiled
-    # VAE graph is verified on the exact same worker thread & torch state as live jobs.
+    # VAE + pipelined AudioSeal graph is verified on the exact worker thread as live jobs.
     if (
         torch is not None
         and torch.cuda.is_available()
@@ -486,6 +533,14 @@ def do_model_initialization(
             vae_dtype = getattr(handler.vae, "dtype", vae_param.dtype)
             load_ctx_fn = getattr(handler, "_load_model_context", None)
             load_ctx = load_ctx_fn("vae") if callable(load_ctx_fn) else contextlib.nullcontext()
+            wm_pipe_ctx = contextlib.nullcontext
+            try:
+                from acestep.api.http import watermark as wm_mod
+
+                if wm_mod.is_watermark_enabled() and hasattr(wm_mod, "chunk_watermark_pipeline_context"):
+                    wm_pipe_ctx = lambda: wm_mod.chunk_watermark_pipeline_context(sample_rate=48000)
+            except Exception:
+                pass
             with torch.inference_mode():
                 with load_ctx:
                     for bsz in (1, 2):
@@ -494,6 +549,11 @@ def do_model_initialization(
                             _ = handler.vae.decode(z_1500)
                         _ = handler.tiled_decode(z_1500, offload_wav_to_cpu=False)
                         del z_1500
+                    # Warm exact 180s b=2 SLA shape with chunk-pipelined AudioSeal active.
+                    z_4500_b2 = torch.zeros((2, 64, 4500), device=vae_param.device, dtype=vae_dtype)
+                    with wm_pipe_ctx():
+                        _ = handler.tiled_decode(z_4500_b2, offload_wav_to_cpu=False)
+                    del z_4500_b2
                     pred_latents = torch.zeros((1, 5250, 64), device=vae_param.device, dtype=torch.float32)
                     pred_latents_for_decode = pred_latents.transpose(1, 2).contiguous().to(vae_dtype)
                     del pred_latents
@@ -508,11 +568,14 @@ def do_model_initialization(
                 executor.submit(_final_vae_executor_warmup).result()
             else:
                 _final_vae_executor_warmup()
-            print("[API Server] Final post-init executor VAE warmup verified ([1,64,1500], [2,64,1500], [1,64,5250])")
+            print(
+                "[API Server] Final post-init executor VAE warmup verified "
+                "([1,64,1500], [2,64,1500], [2,64,4500]+AudioSeal, [1,64,5250])"
+            )
         except Exception as exc:
             print(f"[API Server] Warning: Final post-init executor VAE warmup skipped: {exc}")
 
-    print("[API Server] All models initialized successfully!")
+    print(f"[API Server] All models initialized successfully in {time.monotonic() - boot_t0:.1f}s!", flush=True)
     if compile_root and os.getenv("ACESTEP_COMPILE_CACHE_GCS"):
         compile_files_after = (
             sum(len(f) for _, _, f in os.walk(compile_root)) if os.path.isdir(compile_root) else 0

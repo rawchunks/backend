@@ -22,6 +22,17 @@ describe('Deployment configuration', () => {
   it('gives slow model initialization a startup probe', () => {
     for (const { deployment, container } of containers.filter(x => x.deployment.metadata.name.startsWith('acestep'))) expect(container.startupProbe, deployment.sourceFile).toBeTruthy();
   });
+  it('sets matchLabelKeys: [pod-template-hash] on every deployment topologySpreadConstraint to prevent rolling-update deadlocks', () => {
+    const spreadDeployments = deployments.filter(
+      (d) => Array.isArray(d.spec?.template?.spec?.topologySpreadConstraints) && d.spec.template.spec.topologySpreadConstraints.length > 0,
+    );
+    expect(spreadDeployments.length).toBeGreaterThanOrEqual(5);
+    for (const dep of spreadDeployments) {
+      for (const constraint of dep.spec.template.spec.topologySpreadConstraints) {
+        expect(constraint.matchLabelKeys, dep.sourceFile).toContain('pod-template-hash');
+      }
+    }
+  });
   it('removes stale GKE acestep deployments and syncs live Cloud Run RTX PRO 6000 env and secret refs', () => {
     expect(existsSync(fileURLToPath(new URL('../../k8s/acestep-xl-15.yaml', import.meta.url)))).toBe(false);
     expect(deployments.find(x => x.metadata.name === 'acestep-xl-15')).toBeUndefined();
@@ -38,7 +49,7 @@ describe('Deployment configuration', () => {
     const secrets = Object.fromEntries(
       envEntries.filter(e => e.valueFrom?.secretKeyRef).map(e => [e.name, e.valueFrom.secretKeyRef]),
     );
-    expect(env.ACESTEP_ROFORMER_FP16).toBe('false');
+    expect(env.ACESTEP_ROFORMER_FP16).toBeUndefined();
     expect(env.ACESTEP_MSST_BATCH_SIZE).toBe('8');
     expect(env.ACESTEP_COMPILE_CACHE_GCS).toBe('gs://rawchunks-acestep-us-central1/cache/sm_120_compile.tar');
     expect(env.ACESTEP_COMPILE_MODEL).toBe('true');
@@ -146,22 +157,9 @@ describe('Deployment configuration', () => {
       resource: { name: 'cpu', target: { type: 'Utilization', averageUtilization: 75 } },
     });
   });
-  it('runs MoQ single-replica (preventing unclustered TLS/relay split-brain) with Valkey secret wiring and synced deploy.mjs/worker env parity', () => {
-    const moq = deployments.find((d) => d.metadata.name === 'moq')!;
-    expect(moq).toBeTruthy();
-    expect(moq.spec.replicas).toBe(1);
-    const moqContainer = moq.spec.template.spec.containers[0];
-    const moqSecrets = Object.fromEntries(
-      (moqContainer.env ?? [])
-        .filter((e: any) => e?.valueFrom?.secretKeyRef)
-        .map((e: any) => [e.name, e.valueFrom.secretKeyRef]),
-    );
-    expect(moqSecrets.VALKEY_REQUESTS_SERVICE_URI).toEqual({
-      name: 'backend-secrets',
-      key: 'VALKEY_REQUESTS_SERVICE_URI',
-    });
-    const moqPdb = resources.find((x) => x.kind === 'PodDisruptionBudget' && x.metadata.name === 'moq');
-    expect(moqPdb).toBeUndefined();
+  it('retires standalone MoQ deployment and keeps deploy.mjs/worker env parity', () => {
+    expect(deployments.find((d) => d.metadata.name === 'moq')).toBeUndefined();
+    expect(existsSync(fileURLToPath(new URL('../../k8s/moq.yaml', import.meta.url)))).toBe(false);
 
     const deployMjs = readFileSync(new URL('../../deploy.mjs', import.meta.url), 'utf8');
     expect(deployMjs).toContain('ACESTEP_VAE_CHECKPOINT=scragvae');
