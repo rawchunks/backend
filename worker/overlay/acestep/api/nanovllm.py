@@ -17,9 +17,10 @@ except ImportError:
     F = None  # type: ignore[assignment]
 
 FP8_E4M3_MAX = 448.0
-DEFAULT_KV_CACHE_DTYPE = "bf16"
+DEFAULT_KV_CACHE_DTYPE = "fp8_e4m3"
 DEFAULT_KV_MEMORY_UTILIZATION = 0.50
 DEFAULT_CONTINUOUS_BATCH_MAX_SEQS = 32
+DEFAULT_BATCH_COALESCE_WINDOW_SEC = 0.002
 FAST_NUCLEUS_TOP_K = 2048
 AUDIO_REPEAT_WINDOW = 32
 AUDIO_FREQUENCY_PENALTY = 0.45
@@ -213,6 +214,7 @@ class ContinuousBatchScheduler:
         cancel_check_fn: Optional[Callable[[], None]] = None,
         cancel_error_cls: type[BaseException] = RuntimeError,
         max_batch_seqs: int = DEFAULT_CONTINUOUS_BATCH_MAX_SEQS,
+        coalesce_window_sec: float = DEFAULT_BATCH_COALESCE_WINDOW_SEC,
     ) -> None:
         self.llm = llm
         self._reset_context = reset_context_fn
@@ -221,6 +223,7 @@ class ContinuousBatchScheduler:
         cfg_max = getattr(getattr(llm, "scheduler", None), "max_num_seqs", None)
         cap = int(cfg_max) if isinstance(cfg_max, int) and cfg_max > 0 else max_batch_seqs
         self.max_batch_seqs = max(2, min(int(max_batch_seqs), cap))
+        self.coalesce_window_sec = max(0.0, float(coalesce_window_sec))
         self._cond = threading.Condition(threading.Lock())
         self._pending: list[_BatchRequest] = []
         self._stop = False
@@ -345,6 +348,10 @@ class ContinuousBatchScheduler:
                     active_cohort = None
                 if self._pending:
                     starting_fresh = not active_reqs
+                    if starting_fresh and self.coalesce_window_sec > 0.0:
+                        pending_slots = sum(r.slot_cost for r in self._pending)
+                        if pending_slots < self.max_batch_seqs:
+                            self._cond.wait(timeout=self.coalesce_window_sec)
                     if active_cohort is None:
                         if last_cohort is not None and any(r.is_cfg != last_cohort for r in self._pending):
                             active_cohort = not last_cohort
@@ -494,6 +501,24 @@ class ContinuousBatchScheduler:
         if req.error is not None:
             raise req.error
         return req.result or []
+
+    async def generate_async(
+        self,
+        prompts: Any,
+        sampling_params: Any,
+        use_tqdm: bool = False,
+        unconditional_prompts: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Async entry point allowing coroutine callers to feed ContinuousBatchScheduler without blocking the event loop."""
+        import asyncio
+
+        return await asyncio.to_thread(
+            self.generate_impl,
+            prompts,
+            sampling_params,
+            use_tqdm=use_tqdm,
+            unconditional_prompts=unconditional_prompts,
+        )
 
 
 def _sync_remaining_fsm_states(seqs: list[Any], out_tokens: Any) -> None:
@@ -783,22 +808,80 @@ def resolve_attention_backend(explicit: Optional[str] = None) -> str:
 
 
 def resolve_kv_cache_dtype(explicit: Optional[str] = None) -> Any:
-    """Resolve KV-cache storage dtype from ACESTEP_LM_KV_DTYPE (default bf16 for CUDA Graph capture)."""
+    """Resolve KV-cache storage dtype from ACESTEP_LM_KV_DTYPE (default fp8_e4m3 for CUDA-graph FlashInfer decode)."""
     if torch is None:
         return None
     raw = (
         explicit if explicit is not None else os.getenv("ACESTEP_LM_KV_DTYPE", DEFAULT_KV_CACHE_DTYPE)
     ).strip().lower()
-    if not raw or raw in ("bf16", "bfloat16"):
-        return torch.bfloat16
-    if raw in ("fp16", "float16"):
-        return torch.float16
-    if raw in ("fp8", "fp8_e4m3", "float8_e4m3fn"):
+    if not raw or raw in ("fp8", "fp8_e4m3", "float8_e4m3fn"):
         fp8_dtype = getattr(torch, "float8_e4m3fn", None)
         if fp8_dtype is None:
             raise RuntimeError("ACESTEP_LM_KV_DTYPE=fp8_e4m3 requested but torch.float8_e4m3fn is unavailable")
         return fp8_dtype
-    raise ValueError(f"Unsupported ACESTEP_LM_KV_DTYPE '{raw}'; expected bf16, fp16, or fp8_e4m3")
+    if raw in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if raw in ("fp16", "float16"):
+        return torch.float16
+    raise ValueError(f"Unsupported ACESTEP_LM_KV_DTYPE '{raw}'; expected fp8_e4m3, bf16, or fp16")
+
+
+_STORE_FP8_KVCACHE_KERNEL: Any = None
+
+
+def _get_store_fp8_kvcache_kernel() -> Any:
+    """Lazily compile the CUDA-graph-safe Triton FP8 E4M3FN paged KV store kernel."""
+    global _STORE_FP8_KVCACHE_KERNEL
+    if _STORE_FP8_KVCACHE_KERNEL is not None:
+        return _STORE_FP8_KVCACHE_KERNEL
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+
+    @triton.jit
+    def _store_fp8_kvcache_kernel(
+        k_ptr,
+        v_ptr,
+        k_cache_ptr,
+        v_cache_ptr,
+        k_scale_ptr,
+        v_scale_ptr,
+        slot_mapping_ptr,
+        stride_k_tok,
+        stride_k_head,
+        stride_v_tok,
+        stride_v_head,
+        stride_c_slot,
+        stride_c_head,
+        stride_s_slot,
+        stride_s_head,
+        head_dim: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        tok_idx = tl.program_id(0)
+        head_idx = tl.program_id(1)
+        slot = tl.load(slot_mapping_ptr + tok_idx)
+        if slot < 0:
+            return
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < head_dim
+        k_row = tl.load(k_ptr + tok_idx * stride_k_tok + head_idx * stride_k_head + offs, mask=mask, other=0.0).to(tl.float32)
+        v_row = tl.load(v_ptr + tok_idx * stride_v_tok + head_idx * stride_v_head + offs, mask=mask, other=0.0).to(tl.float32)
+        k_scale = tl.maximum(tl.max(tl.abs(k_row), axis=0), 1e-6) / 448.0
+        v_scale = tl.maximum(tl.max(tl.abs(v_row), axis=0), 1e-6) / 448.0
+        k_q = tl.clamp(k_row / k_scale, -448.0, 448.0).to(tl.float8e4nv)
+        v_q = tl.clamp(v_row / v_scale, -448.0, 448.0).to(tl.float8e4nv)
+        c_base = slot * stride_c_slot + head_idx * stride_c_head + offs
+        tl.store(k_cache_ptr + c_base, k_q, mask=mask)
+        tl.store(v_cache_ptr + c_base, v_q, mask=mask)
+        s_off = slot * stride_s_slot + head_idx * stride_s_head
+        tl.store(k_scale_ptr + s_off, k_scale)
+        tl.store(v_scale_ptr + s_off, v_scale)
+
+    _STORE_FP8_KVCACHE_KERNEL = _store_fp8_kvcache_kernel
+    return _STORE_FP8_KVCACHE_KERNEL
 
 
 class KvQuantizer:
@@ -835,24 +918,56 @@ class KvQuantizer:
         v_scale: torch.Tensor,
         slot_mapping: torch.Tensor,
     ) -> None:
-        """Quantize incoming K/V [N, H_kv, D] to FP8 E4M3 and scatter into paged KV cache slots."""
-        num_kv_heads, head_dim = int(key.shape[1]), int(key.shape[2])
-        valid_mask = slot_mapping != -1
-        if not bool(valid_mask.any()):
+        """Quantize incoming K/V [N, H_kv, D] to FP8 E4M3 and scatter into paged KV cache slots (CUDA-graph safe)."""
+        num_tokens, num_kv_heads, head_dim = int(key.shape[0]), int(key.shape[1]), int(key.shape[2])
+        if num_tokens <= 0:
             return
-        valid_slots = slot_mapping[valid_mask].long()
-        k_valid = key[valid_mask]
-        v_valid = value[valid_mask]
-        k_q, k_s = self.quantize(k_valid)
-        v_q, v_s = self.quantize(v_valid)
         k_flat = k_cache.reshape(-1, num_kv_heads, head_dim)
         v_flat = v_cache.reshape(-1, num_kv_heads, head_dim)
         ks_flat = k_scale.reshape(-1, num_kv_heads)
         vs_flat = v_scale.reshape(-1, num_kv_heads)
-        k_flat[valid_slots] = k_q
-        v_flat[valid_slots] = v_q
-        ks_flat[valid_slots] = k_s
-        vs_flat[valid_slots] = v_s
+
+        if key.is_cuda:
+            kernel = _get_store_fp8_kvcache_kernel()
+            if kernel is not None:
+                import triton
+
+                k_c = key.contiguous()
+                v_c = value.contiguous()
+                slots = slot_mapping.contiguous()
+                block_d = triton.next_power_of_2(head_dim)
+                kernel[(num_tokens, num_kv_heads)](
+                    k_c,
+                    v_c,
+                    k_flat,
+                    v_flat,
+                    ks_flat,
+                    vs_flat,
+                    slots,
+                    k_c.stride(0),
+                    k_c.stride(1),
+                    v_c.stride(0),
+                    v_c.stride(1),
+                    k_flat.stride(0),
+                    k_flat.stride(1),
+                    ks_flat.stride(0),
+                    ks_flat.stride(1),
+                    head_dim=head_dim,
+                    BLOCK_D=block_d,
+                )
+                return
+
+        # Static-shape CPU path (unit tests on non-CUDA hosts).
+        valid = slot_mapping >= 0
+        valid_slots = slot_mapping.clamp_min(0).long()
+        k_q, k_s = self.quantize(key)
+        v_q, v_s = self.quantize(value)
+        mask_kv = valid[:, None, None]
+        mask_s = valid[:, None]
+        k_flat[valid_slots] = torch.where(mask_kv, k_q, k_flat[valid_slots])
+        v_flat[valid_slots] = torch.where(mask_kv, v_q, v_flat[valid_slots])
+        ks_flat[valid_slots] = torch.where(mask_s, k_s, ks_flat[valid_slots])
+        vs_flat[valid_slots] = torch.where(mask_s, v_s, vs_flat[valid_slots])
 
     def gather_dequantized(
         self,
@@ -876,6 +991,534 @@ class KvQuantizer:
             self.dequantize(kq, ks, dtype=dtype),
             self.dequantize(vq, vs, dtype=dtype),
         )
+
+
+_QUANTIZE_PAD16_FP8_KERNEL: Any = None
+
+
+def _get_quantize_pad16_fp8_kernel() -> Any:
+    """Lazily compile fused single-CTA Triton BF16/FP16 -> FP8 E4M3FN + 16-row pad kernel for CUDA-graph decode."""
+    global _QUANTIZE_PAD16_FP8_KERNEL
+    if _QUANTIZE_PAD16_FP8_KERNEL is not None:
+        return _QUANTIZE_PAD16_FP8_KERNEL
+    try:
+        import triton
+        import triton.language as tl
+    except ImportError:
+        return None
+
+    @triton.jit
+    def _quantize_pad16_fp8_kernel(
+        x_ptr,
+        xq_ptr,
+        scale_ptr,
+        m_orig,
+        K,
+        stride_xm,
+        stride_xk,
+        stride_qm,
+        stride_qk,
+        BLOCK_K: tl.constexpr,
+    ):
+        rows = tl.arange(0, 16)
+        row_valid = rows < m_orig
+        row_all = rows < 16
+        absmax = tl.full([], 0.0, tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            cols = k0 + tl.arange(0, BLOCK_K)
+            mask = row_valid[:, None] & (cols[None, :] < K)
+            vals = tl.load(
+                x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xk,
+                mask=mask,
+                other=0.0,
+            ).to(tl.float32)
+            absmax = tl.maximum(absmax, tl.max(tl.abs(vals)))
+        absmax = tl.maximum(absmax, 1e-6)
+        scale = absmax / 448.0
+        inv_scale = 448.0 / absmax
+        tl.store(scale_ptr, scale)
+        for k0 in range(0, K, BLOCK_K):
+            cols = k0 + tl.arange(0, BLOCK_K)
+            in_k = cols[None, :] < K
+            mask_in = row_valid[:, None] & in_k
+            mask_out = row_all[:, None] & in_k
+            vals = tl.load(
+                x_ptr + rows[:, None] * stride_xm + cols[None, :] * stride_xk,
+                mask=mask_in,
+                other=0.0,
+            ).to(tl.float32)
+            q = tl.clamp(vals * inv_scale, -448.0, 448.0).to(tl.float8e4nv)
+            tl.store(
+                xq_ptr + rows[:, None] * stride_qm + cols[None, :] * stride_qk,
+                q,
+                mask=mask_out,
+            )
+
+    _QUANTIZE_PAD16_FP8_KERNEL = _quantize_pad16_fp8_kernel
+    return _QUANTIZE_PAD16_FP8_KERNEL
+
+
+def _fp8_w8a8_forward(self_m: Any, x: torch.Tensor) -> torch.Tensor:
+    """Blackwell sm_120 CUDA-graph-safe FP8 E4M3FN W8A8 linear projection (fused Triton quant+pad16 on decode)."""
+    orig_shape = x.shape
+    k_dim = int(orig_shape[-1])
+    x2d = x.reshape(-1, k_dim)
+    m_orig = int(x2d.shape[0])
+    out_dtype = x.dtype if x.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16
+    scale_b = self_m._fp8_weight_scale
+
+    if x.is_cuda:
+        if 0 < m_orig <= 16:
+            q_kernel = _get_quantize_pad16_fp8_kernel()
+            if q_kernel is not None:
+                x_c = x2d.contiguous()
+                x_q = torch.empty((16, k_dim), device=x.device, dtype=torch.float8_e4m3fn)
+                scale_a = torch.empty((1,), device=x.device, dtype=torch.float32)
+                q_kernel[(1,)](
+                    x_c,
+                    x_q,
+                    scale_a,
+                    m_orig,
+                    k_dim,
+                    x_c.stride(0),
+                    x_c.stride(1),
+                    x_q.stride(0),
+                    x_q.stride(1),
+                    BLOCK_K=256,
+                )
+                out = torch._scaled_mm(
+                    x_q,
+                    self_m.weight.t(),
+                    scale_a=scale_a,
+                    scale_b=scale_b,
+                    out_dtype=out_dtype,
+                    use_fast_accum=True,
+                )
+                if m_orig < 16:
+                    out = out[:m_orig]
+                bias = getattr(self_m, "bias", None)
+                if bias is not None:
+                    out = out + bias
+                return out.reshape(*orig_shape[:-1], int(out.shape[-1]))
+
+        x_f32 = x2d.float()
+        x_absmax = x_f32.abs().amax().clamp_min(1e-6)
+        scale_a = (x_absmax / FP8_E4M3_MAX).to(dtype=torch.float32).reshape(1)
+        x_q = (x_f32 * (FP8_E4M3_MAX / x_absmax)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        pad_m = (16 - (m_orig % 16)) % 16
+        if pad_m:
+            x_q = F.pad(x_q, (0, 0, 0, pad_m))
+        out = torch._scaled_mm(
+            x_q.contiguous(),
+            self_m.weight.t(),
+            scale_a=scale_a,
+            scale_b=scale_b,
+            out_dtype=out_dtype,
+            use_fast_accum=True,
+        )
+        if pad_m:
+            out = out[:m_orig]
+    else:
+        # CPU host execution for unit tests (torch._scaled_mm is CUDA-only).
+        x_f32 = x2d.float()
+        x_absmax = x_f32.abs().amax().clamp_min(1e-6)
+        scale_a = (x_absmax / FP8_E4M3_MAX).to(dtype=torch.float32).reshape(1)
+        x_q = (x_f32 * (FP8_E4M3_MAX / x_absmax)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+        w_deq = self_m.weight.float() * scale_b
+        out = F.linear(x_q.float() * scale_a, w_deq).to(dtype=x.dtype)
+
+    bias = getattr(self_m, "bias", None)
+    if bias is not None:
+        out = out + bias
+    return out.reshape(*orig_shape[:-1], int(out.shape[-1]))
+
+
+def install_fp8_w8a8_lm_weights(
+    runner: Any,
+    *,
+    enabled: Optional[bool] = None,
+) -> dict[str, Any]:
+    """Quantize 5Hz LM transformer block linear weights to FP8 E4M3FN W8A8 for Blackwell sm_120.
+
+    Keeps ``embed_tokens`` and ``lm_head`` in native BF16 for exact audio-code logit fidelity while
+    halving HBM weight bandwidth and VRAM footprint across all transformer QKV/O/MLP projections.
+    """
+    if torch is None or getattr(torch, "float8_e4m3fn", None) is None:
+        return {"enabled": False, "quantized_modules": 0, "bytes_reclaimed": 0}
+    model = getattr(runner, "model", None)
+    if model is None:
+        return {"enabled": False, "quantized_modules": 0, "bytes_reclaimed": 0}
+
+    if enabled is None:
+        if not torch.cuda.is_available():
+            return {"enabled": False, "quantized_modules": 0, "bytes_reclaimed": 0}
+        major, minor = torch.cuda.get_device_capability(0)
+        enabled = (major, minor) >= (8, 9)
+    if not enabled:
+        return {"enabled": False, "quantized_modules": 0, "bytes_reclaimed": 0}
+
+    inner = getattr(model, "model", model)
+    layers = getattr(inner, "layers", None)
+    if layers is None:
+        return {"enabled": False, "quantized_modules": 0, "bytes_reclaimed": 0}
+
+    quantized = 0
+    bytes_reclaimed = 0
+    with torch.no_grad():
+        for layer in layers:
+            for name, mod in layer.named_modules():
+                if mod is layer or getattr(mod, "_rawchunks_fp8_w8a8", False):
+                    continue
+                if "norm" in name.lower() or "embed" in name.lower():
+                    continue
+                if isinstance(mod, torch.nn.Embedding):
+                    continue
+                weight = getattr(mod, "weight", None)
+                if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+                    continue
+                if weight.dtype == torch.float8_e4m3fn:
+                    continue
+                if not weight.is_floating_point():
+                    continue
+                if int(getattr(mod, "tp_size", 1)) != 1:
+                    continue
+                out_f, in_f = int(weight.shape[0]), int(weight.shape[1])
+                if out_f % 16 != 0 or in_f % 16 != 0:
+                    continue
+
+                orig_bytes = weight.numel() * weight.element_size()
+                dev = weight.device
+                w_f32 = weight.detach().float()
+                w_absmax = w_f32.abs().amax().clamp_min(1e-6)
+                scale_b = (w_absmax / FP8_E4M3_MAX).to(device=dev, dtype=torch.float32).reshape(1)
+                w_fp8 = (
+                    (w_f32 * (FP8_E4M3_MAX / w_absmax))
+                    .clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX)
+                    .to(torch.float8_e4m3fn)
+                    .contiguous()
+                )
+                del w_f32
+                mod.weight = torch.nn.Parameter(w_fp8, requires_grad=False)
+                if hasattr(mod, "register_buffer"):
+                    mod.register_buffer("_fp8_weight_scale", scale_b, persistent=False)
+                else:
+                    mod._fp8_weight_scale = scale_b
+                mod.forward = types.MethodType(_fp8_w8a8_forward, mod)
+                mod._rawchunks_fp8_w8a8 = True
+                quantized += 1
+                bytes_reclaimed += max(0, orig_bytes - (w_fp8.numel() * w_fp8.element_size()))
+
+    if quantized > 0 and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return {
+        "enabled": quantized > 0,
+        "quantized_modules": quantized,
+        "bytes_reclaimed": bytes_reclaimed,
+    }
+
+
+def _build_flashinfer_decode_metadata(
+    block_tables: torch.Tensor,
+    context_lens: torch.Tensor,
+    bs: int,
+    padded_bs: int,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build host int32 (indptr, indices, last_page_len) for FlashInfer paged decode with ONE bulk H2D/D2H."""
+    ctx_list = context_lens[:bs].to("cpu", non_blocking=False).tolist()
+    bt_rows = block_tables[:bs].to("cpu", non_blocking=False).tolist()
+    indptr = [0]
+    indices: list[int] = []
+    last_page_len: list[int] = []
+    for i in range(bs):
+        ctx_len = max(1, int(ctx_list[i]))
+        n_pages = (ctx_len + block_size - 1) // block_size
+        row = bt_rows[i]
+        for p in range(n_pages):
+            blk = int(row[p]) if p < len(row) else 0
+            indices.append(blk if blk >= 0 else 0)
+        indptr.append(len(indices))
+        last_page_len.append(((ctx_len - 1) % block_size) + 1)
+    for _ in range(bs, padded_bs):
+        indices.append(0)
+        indptr.append(len(indices))
+        last_page_len.append(1)
+    return (
+        torch.tensor(indptr, dtype=torch.int32),
+        torch.tensor(indices, dtype=torch.int32),
+        torch.tensor(last_page_len, dtype=torch.int32),
+    )
+
+
+def _build_flashinfer_prefill_metadata(
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    block_tables: torch.Tensor,
+    block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Build host int32 (qo_indptr, kv_indptr, kv_indices, kv_last_page_len) for paged prefill."""
+    qo_list = [int(v) for v in cu_seqlens_q.to("cpu", non_blocking=False).tolist()]
+    k_list = [int(v) for v in cu_seqlens_k.to("cpu", non_blocking=False).tolist()]
+    bt_rows = block_tables.to("cpu", non_blocking=False).tolist()
+    num_seqs = max(0, len(qo_list) - 1)
+    kv_indptr = [0]
+    kv_indices: list[int] = []
+    kv_last_page_len: list[int] = []
+    for i in range(num_seqs):
+        k_len = max(1, k_list[i + 1] - k_list[i])
+        n_pages = (k_len + block_size - 1) // block_size
+        row = bt_rows[i]
+        for p in range(n_pages):
+            blk = int(row[p]) if p < len(row) else 0
+            kv_indices.append(blk if blk >= 0 else 0)
+        kv_indptr.append(len(kv_indices))
+        kv_last_page_len.append(((k_len - 1) % block_size) + 1)
+    return (
+        torch.tensor(qo_list, dtype=torch.int32),
+        torch.tensor(kv_indptr, dtype=torch.int32),
+        torch.tensor(kv_indices, dtype=torch.int32),
+        torch.tensor(kv_last_page_len, dtype=torch.int32),
+    )
+
+
+class _FlashInferFp8PagedManager:
+    """CUDA-graph-safe FlashInfer v0.7.8 FA2 FP8 E4M3FN paged KV decode & prefill manager.
+
+    Strictly pins ``backend="fa2"`` (NEVER CuTile) with ``use_token_head_sf=True`` so FlashInfer
+    dequantizes our per-(token, head) FP32 scales in-kernel inside captured CUDA graphs.
+    """
+
+    def __init__(
+        self,
+        *,
+        device: Any,
+        num_qo_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        block_size: int,
+        scale: float,
+        graph_bs: list[int],
+        max_num_blocks_per_seq: int,
+        workspace_bytes: int = 128 * 1024 * 1024,
+    ) -> None:
+        import flashinfer
+
+        self.device = device
+        self.num_qo_heads = int(num_qo_heads)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_dim = int(head_dim)
+        self.block_size = int(block_size)
+        self.scale = float(scale)
+        self.max_num_blocks_per_seq = max(1, int(max_num_blocks_per_seq))
+        self.workspace = torch.zeros(workspace_bytes, dtype=torch.uint8, device=device)
+
+        self.graph_wrappers: dict[int, Any] = {}
+        for g_bs in graph_bs:
+            bs_i = int(g_bs)
+            indptr_buf = torch.zeros(bs_i + 1, dtype=torch.int32, device=device)
+            indices_buf = torch.zeros(bs_i * self.max_num_blocks_per_seq, dtype=torch.int32, device=device)
+            last_len_buf = torch.ones(bs_i, dtype=torch.int32, device=device)
+            self.graph_wrappers[bs_i] = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+                self.workspace,
+                kv_layout="NHD",
+                use_cuda_graph=True,
+                use_tensor_cores=True,
+                paged_kv_indptr_buffer=indptr_buf,
+                paged_kv_indices_buffer=indices_buf,
+                paged_kv_last_page_len_buffer=last_len_buf,
+                backend="fa2",
+            )
+
+        self.eager_decode_wrapper = flashinfer.BatchDecodeWithPagedKVCacheWrapper(
+            self.workspace,
+            kv_layout="NHD",
+            use_cuda_graph=False,
+            use_tensor_cores=True,
+            backend="fa2",
+        )
+        self.prefill_wrapper = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+            self.workspace,
+            kv_layout="NHD",
+            backend="fa2",
+        )
+        self.active_decode_wrapper: Any = self.eager_decode_wrapper
+        self._last_prefill_context_id: int = -1
+
+    def plan_decode(
+        self,
+        g_bs: Optional[int],
+        block_tables: torch.Tensor,
+        context_lens: torch.Tensor,
+        bs: int,
+        *,
+        q_dtype: Any,
+    ) -> Any:
+        padded_bs = int(g_bs) if (g_bs is not None and int(g_bs) in self.graph_wrappers) else int(bs)
+        wrapper = self.graph_wrappers[padded_bs] if (g_bs is not None and padded_bs in self.graph_wrappers) else self.eager_decode_wrapper
+        indptr, indices, last_page_len = _build_flashinfer_decode_metadata(
+            block_tables, context_lens, int(bs), padded_bs, self.block_size
+        )
+        wrapper.plan(
+            indptr,
+            indices,
+            last_page_len,
+            num_qo_heads=self.num_qo_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            page_size=self.block_size,
+            pos_encoding_mode="NONE",
+            q_data_type=q_dtype,
+            kv_data_type=torch.float8_e4m3fn,
+            sm_scale=self.scale,
+            use_token_head_sf=True,
+        )
+        self.active_decode_wrapper = wrapper
+        return wrapper
+
+    def ensure_prefill_planned(self, context: Any, *, q_dtype: Any) -> Any:
+        ctx_key = id(context)
+        if self._last_prefill_context_id != ctx_key:
+            qo_indptr, kv_indptr, kv_indices, kv_last_page_len = _build_flashinfer_prefill_metadata(
+                context.cu_seqlens_q,
+                context.cu_seqlens_k,
+                context.block_tables,
+                self.block_size,
+            )
+            self.prefill_wrapper.plan(
+                qo_indptr,
+                kv_indptr,
+                kv_indices,
+                kv_last_page_len,
+                num_qo_heads=self.num_qo_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim_qk=self.head_dim,
+                page_size=self.block_size,
+                causal=True,
+                pos_encoding_mode="NONE",
+                q_data_type=q_dtype,
+                kv_data_type=torch.float8_e4m3fn,
+                sm_scale=self.scale,
+                use_token_head_sf=True,
+            )
+            self._last_prefill_context_id = ctx_key
+        return self.prefill_wrapper
+
+    def reset_step_cache(self) -> None:
+        self._last_prefill_context_id = -1
+
+    def run_decode(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        squeeze_4d = q.ndim == 4
+        q_3d = q.squeeze(1) if squeeze_4d else q
+        out = self.active_decode_wrapper.run(
+            q_3d,
+            (k_cache, v_cache),
+            kv_cache_sf=(k_scale, v_scale),
+        )
+        return out.unsqueeze(1) if squeeze_4d else out
+
+    def run_prefill(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        k_scale: torch.Tensor,
+        v_scale: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.prefill_wrapper.run(
+            q,
+            (k_cache, v_cache),
+            kv_cache_sf=(k_scale, v_scale),
+        )
+
+
+def _recapture_fp8_cudagraphs(
+    runner: Any,
+    fi_mgr: _FlashInferFp8PagedManager,
+    *,
+    q_dtype: Any,
+) -> int:
+    """Re-capture nanovllm CUDA graphs with FP8 KV FlashInfer decode + FP8 W8A8 linear weights active."""
+    if not torch.cuda.is_available() or getattr(runner, "enforce_eager", False):
+        return 0
+    graph_bs = list(getattr(runner, "graph_bs", None) or ())
+    graph_vars = getattr(runner, "graph_vars", None)
+    if not graph_bs or not isinstance(graph_vars, dict):
+        return 0
+    from nanovllm.utils.context import reset_context, set_context
+
+    input_ids = graph_vars["input_ids"]
+    positions = graph_vars["positions"]
+    slot_mapping = graph_vars["slot_mapping"]
+    context_lens = graph_vars["context_lens"]
+    block_tables = graph_vars["block_tables"]
+    outputs = graph_vars["outputs"]
+
+    sorted_bs = list(reversed(sorted(int(x) for x in graph_bs)))
+    new_graphs: dict[int, Any] = {}
+    graph_pool = None
+    try:
+        # Pre-flight the largest batch size (loads prebuilt FlashInfer AOT .so + cuBLASLt FP8)
+        # BEFORE clearing runner.graphs so any kernel load error never leaves runner.graphs empty.
+        max_bs = sorted_bs[0]
+        with torch.inference_mode():
+            slot_mapping[:max_bs].fill_(-1)
+            context_lens[:max_bs].fill_(1)
+            block_tables[:max_bs].fill_(-1)
+            block_tables[:max_bs, 0].zero_()
+            fi_mgr.plan_decode(max_bs, block_tables[:max_bs], context_lens[:max_bs], max_bs, q_dtype=q_dtype)
+            set_context(
+                False,
+                slot_mapping=slot_mapping[:max_bs],
+                context_lens=context_lens[:max_bs],
+                block_tables=block_tables[:max_bs],
+            )
+            outputs[:max_bs] = runner.model(input_ids[:max_bs], positions[:max_bs])
+            reset_context()
+            torch.cuda.synchronize()
+
+        runner.graphs = {}
+        torch.cuda.empty_cache()
+
+        with torch.inference_mode():
+            for bs in sorted_bs:
+                slot_mapping[:bs].fill_(-1)
+                context_lens[:bs].fill_(1)
+                block_tables[:bs].fill_(-1)
+                block_tables[:bs, 0].zero_()
+                fi_mgr.plan_decode(bs, block_tables[:bs], context_lens[:bs], bs, q_dtype=q_dtype)
+                set_context(
+                    False,
+                    slot_mapping=slot_mapping[:bs],
+                    context_lens=context_lens[:bs],
+                    block_tables=block_tables[:bs],
+                )
+                # Warmup ensures cuBLASLt FP8 & FlashInfer plan buffers are settled before capture.
+                outputs[:bs] = runner.model(input_ids[:bs], positions[:bs])
+                torch.cuda.synchronize()
+
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, pool=graph_pool):
+                    outputs[:bs] = runner.model(input_ids[:bs], positions[:bs])
+                if graph_pool is None:
+                    graph_pool = graph.pool()
+                new_graphs[bs] = graph
+                reset_context()
+                torch.cuda.synchronize()
+
+        runner.graphs = new_graphs
+        runner.graph_pool = graph_pool
+        runner.enforce_eager = False
+        return len(new_graphs)
+    except Exception:
+        reset_context()
+        raise
 
 
 def _run_sdpa_attention(
@@ -907,14 +1550,16 @@ def install_attention_and_kv_cache(
     attention_backend: Optional[str] = None,
     kv_dtype: Optional[str] = None,
     get_context_fn: Any = None,
+    enable_fp8_weights: Optional[bool] = None,
 ) -> dict[str, Any]:
-    """Wire Blackwell sm_120 FlashAttention-2 dispatch and active FP8 E4M3 KV-cache hooks into nanovllm Attention layers.
+    """Wire Blackwell sm_120 FlashInfer FA2 FP8 E4M3 paged KV cache, FP8 W8A8 weights, and CUDA graphs into nanovllm.
 
-    Every patched Attention layer actively invokes ``KvQuantizer.store_paged`` on KV writes and
-    ``KvQuantizer.gather_dequantized`` on KV reads when ``fp8_e4m3`` is selected (halving KV-cache bytes).
+    Replaces the eager per-sequence Python ``.item()`` FP8 decode loop with CUDA-graph-safe
+    FlashInfer v0.7.8 ``BatchDecodeWithPagedKVCacheWrapper`` (``backend="fa2"``, ``use_token_head_sf=True``)
+    and re-captures CUDA graphs so Blackwell decode stays 100% graph-accelerated.
     """
     if torch is None:
-        return {"backend": "none", "kv_dtype": "none", "layers": 0}
+        return {"backend": "none", "kv_dtype": "none", "layers": 0, "fp8_w8a8": False, "cudagraphs": 0}
     backend = resolve_attention_backend(attention_backend)
     target_dtype = resolve_kv_cache_dtype(kv_dtype)
     if get_context_fn is None:
@@ -926,7 +1571,7 @@ def install_attention_and_kv_cache(
         if hasattr(m, "k_cache") and hasattr(m, "v_cache") and callable(getattr(m, "forward", None))
     ]
     if not attn_modules:
-        return {"backend": backend, "kv_dtype": str(target_dtype), "layers": 0}
+        return {"backend": backend, "kv_dtype": str(target_dtype), "layers": 0, "fp8_w8a8": False, "cudagraphs": 0}
 
     flash_varlen_fn = None
     if backend == "flash_attn_2":
@@ -940,7 +1585,13 @@ def install_attention_and_kv_cache(
     use_fp8 = target_dtype == getattr(torch, "float8_e4m3fn", None)
     if use_fp8:
         quantizer = KvQuantizer()
-        first_k = attn_modules[0].k_cache
+        first_mod = attn_modules[0]
+        first_k = first_mod.k_cache
+        first_param = next(iter(runner.model.parameters()), None)
+        q_dtype = first_param.dtype if (first_param is not None and first_param.is_floating_point()) else torch.bfloat16
+        w8a8_info = install_fp8_w8a8_lm_weights(runner, enabled=enable_fp8_weights)
+
+        fi_mgr: Optional[_FlashInferFp8PagedManager] = None
         if isinstance(first_k, torch.Tensor) and first_k.numel() > 0:
             num_layers = len(attn_modules)
             num_blocks, block_size, num_kv_heads, head_dim = (
@@ -970,7 +1621,28 @@ def install_attention_and_kv_cache(
                 mod.k_scale = fp8_kv_scales[0, layer_idx]
                 mod.v_scale = fp8_kv_scales[1, layer_idx]
 
-        def _make_fp8_forward(prefer_flash: bool):
+            if cache_dev.type == "cuda":
+                graph_bs = [int(x) for x in (getattr(runner, "graph_bs", None) or ())]
+                g_vars = getattr(runner, "graph_vars", None)
+                max_blocks_seq = (
+                    int(g_vars["block_tables"].size(1))
+                    if isinstance(g_vars, dict) and "block_tables" in g_vars
+                    else max(1, (4096 + block_size - 1) // block_size)
+                )
+                fi_mgr = _FlashInferFp8PagedManager(
+                    device=cache_dev,
+                    num_qo_heads=int(first_mod.num_heads),
+                    num_kv_heads=num_kv_heads,
+                    head_dim=head_dim,
+                    block_size=block_size,
+                    scale=float(first_mod.scale),
+                    graph_bs=graph_bs,
+                    max_num_blocks_per_seq=max_blocks_seq,
+                )
+                runner._rawchunks_fp8_fi_mgr = fi_mgr
+                runner._rawchunks_fp8_q_dtype = q_dtype
+
+        def _make_fp8_forward(prefer_flash: bool, mgr: Optional[_FlashInferFp8PagedManager]):
             def _fp8_forward(self_m: Any, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
                 context = get_context_fn()
                 k_cache, v_cache = self_m.k_cache, self_m.v_cache
@@ -1021,6 +1693,10 @@ def install_attention_and_kv_cache(
                             outputs.append(oi.transpose(1, 2).squeeze(0))
                         return torch.cat(outputs, dim=0)
 
+                    if mgr is not None and q.is_cuda:
+                        mgr.ensure_prefill_planned(context, q_dtype=q.dtype)
+                        return mgr.run_prefill(q, k_cache, v_cache, k_scale, v_scale)
+
                     block_sz = int(k_cache.shape[1])
                     num_seqs = int(context.cu_seqlens_q.shape[0]) - 1
                     outputs = []
@@ -1046,7 +1722,15 @@ def install_attention_and_kv_cache(
                         outputs.append(oi.transpose(1, 2).squeeze(0))
                     return torch.cat(outputs, dim=0)
 
-                # Decode: dequantize paged FP8 KV blocks for each sequence and attend with query token.
+                # Decode: fused CUDA-graph-safe FlashInfer FA2 FP8 E4M3FN kernel on CUDA.
+                if mgr is not None and q.is_cuda:
+                    return mgr.run_decode(q, k_cache, v_cache, k_scale, v_scale)
+                if q.is_cuda:
+                    raise RuntimeError(
+                        "CUDA FP8 KV decode requires FlashInfer FA2 paged manager (eager Python .item() loop is forbidden)"
+                    )
+
+                # Non-CUDA CPU path (unit tests only).
                 q_dec = q.unsqueeze(1) if q.ndim == 3 else q
                 batch_size = int(q_dec.shape[0])
                 block_sz = int(k_cache.shape[1])
@@ -1073,20 +1757,27 @@ def install_attention_and_kv_cache(
 
             return _fp8_forward
 
-        fp8_fn = _make_fp8_forward(backend == "flash_attn_2")
+        fp8_fn = _make_fp8_forward(backend == "flash_attn_2", fi_mgr)
         for mod in attn_modules:
             mod.forward = types.MethodType(fp8_fn, mod)
 
-        # Invalidate pre-captured BF16 CUDA graphs only when explicitly switching cache tensors to FP8.
-        if hasattr(runner, "graphs") and getattr(runner, "graphs", None):
-            print("[API Server] Warning: ACESTEP_LM_KV_DTYPE=fp8_e4m3 disables CUDA Graphs; use bf16 (default) for fastest Blackwell decode.")
-            runner.graphs = {}
-            runner.enforce_eager = True
-        if torch.cuda.is_available():
+        cudagraph_count = 0
+        if fi_mgr is not None and hasattr(runner, "graphs") and getattr(runner, "graph_bs", None):
+            cudagraph_count = _recapture_fp8_cudagraphs(runner, fi_mgr, q_dtype=q_dtype)
+        elif torch.cuda.is_available():
             torch.cuda.empty_cache()
-        return {"backend": backend, "kv_dtype": "fp8_e4m3", "layers": len(attn_modules)}
 
-    # Default BF16/FP16 native KV path: keep Blackwell CUDA Graphs active with 0 .item() stalls/token.
+        return {
+            "backend": "flashinfer_fa2" if fi_mgr is not None else backend,
+            "kv_dtype": "fp8_e4m3",
+            "layers": len(attn_modules),
+            "fp8_w8a8": bool(w8a8_info["enabled"]),
+            "fp8_w8a8_modules": int(w8a8_info["quantized_modules"]),
+            "fp8_w8a8_reclaimed_mb": round(w8a8_info["bytes_reclaimed"] / (1024 * 1024), 1),
+            "cudagraphs": cudagraph_count,
+        }
+
+    # Explicit BF16/FP16 native KV path: keep Blackwell CUDA Graphs active with 0 .item() stalls/token.
     if backend == "sdpa":
         for mod in attn_modules:
             sdpa_method = getattr(mod, "_forward_sdpa", None)
@@ -1101,7 +1792,13 @@ def install_attention_and_kv_cache(
 
                 mod.forward = types.MethodType(_sdpa_only_forward, mod)
 
-    return {"backend": backend, "kv_dtype": str(target_dtype).replace("torch.", ""), "layers": len(attn_modules)}
+    return {
+        "backend": backend,
+        "kv_dtype": str(target_dtype).replace("torch.", ""),
+        "layers": len(attn_modules),
+        "fp8_w8a8": False,
+        "cudagraphs": len(getattr(runner, "graphs", None) or ()),
+    }
 
 
 def install_fast_nanovllm(llm_handler: Any) -> None:
@@ -1216,10 +1913,18 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
 
         @torch.inference_mode()
         def _run_model_hidden(self_r: Any, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool) -> torch.Tensor:
-            if is_prefill or self_r.enforce_eager or input_ids.size(0) > 512:
+            fi_mgr = getattr(self_r, "_rawchunks_fp8_fi_mgr", None)
+            q_dt = getattr(self_r, "_rawchunks_fp8_q_dtype", torch.bfloat16)
+            if is_prefill:
+                if fi_mgr is not None:
+                    fi_mgr.reset_step_cache()
                 return self_r.model(input_ids, positions)
             bs = input_ids.size(0)
             context = get_context()
+            if self_r.enforce_eager or bs > 512 or not getattr(self_r, "graphs", None):
+                if fi_mgr is not None and context.block_tables is not None and context.context_lens is not None:
+                    fi_mgr.plan_decode(None, context.block_tables, context.context_lens, bs, q_dtype=q_dt)
+                return self_r.model(input_ids, positions)
             max_num_blocks = self_r.graph_vars["block_tables"].size(1)
             if (
                 context.block_tables.size(1) > max_num_blocks
@@ -1227,8 +1932,15 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
                 or context.slot_mapping.size(0) != bs
                 or context.context_lens.size(0) != bs
             ):
+                if fi_mgr is not None and context.block_tables is not None and context.context_lens is not None:
+                    fi_mgr.plan_decode(None, context.block_tables, context.context_lens, bs, q_dtype=q_dt)
                 return self_r.model(input_ids, positions)
-            graph = self_r.graphs[next(x for x in self_r.graph_bs if x >= bs)]
+            g_bs = next((x for x in self_r.graph_bs if x >= bs and x in self_r.graphs), None)
+            if g_bs is None:
+                if fi_mgr is not None and context.block_tables is not None and context.context_lens is not None:
+                    fi_mgr.plan_decode(None, context.block_tables, context.context_lens, bs, q_dtype=q_dt)
+                return self_r.model(input_ids, positions)
+            graph = self_r.graphs[g_bs]
             graph_vars = self_r.graph_vars
             graph_vars["input_ids"][:bs] = input_ids
             graph_vars["positions"][:bs] = positions
@@ -1238,6 +1950,8 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
             graph_vars["context_lens"][:bs] = context.context_lens
             graph_vars["block_tables"][:bs].fill_(-1)
             graph_vars["block_tables"][:bs, : context.block_tables.size(1)] = context.block_tables
+            if fi_mgr is not None:
+                fi_mgr.plan_decode(g_bs, context.block_tables, context.context_lens, bs, q_dtype=q_dt)
             graph.replay()
             return graph_vars["outputs"][:bs]
 
@@ -1482,11 +2196,13 @@ def install_fast_nanovllm(llm_handler: Any) -> None:
         print(
             f"[API Server] Fast nanovllm decode installed "
             f"(backend={kv_info['backend']}, kv_dtype={kv_info['kv_dtype']}, layers={kv_info['layers']}, "
+            f"fp8_w8a8={kv_info.get('fp8_w8a8', False)}, cudagraphs={kv_info.get('cudagraphs', 0)}, "
             f"audio_lm_head={audio_count}@{audio_start}, sampler_eager={sampler_unwrapped}, "
             f"continuous_batch={supports_continuous_batch})"
         )
     except Exception as exc:
-        print(f"[API Server] Warning: Fast nanovllm acceleration skipped: {exc}")
+        print(f"[API Server] Error: Fast nanovllm acceleration failed: {exc}", flush=True)
+        raise
 
 
 def warmup_llm_pipeline(llm_handler: Any) -> None:
