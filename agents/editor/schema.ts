@@ -1,21 +1,47 @@
+import { DEVICE_KIND_MAP } from '@rawchunks/dsp/params';
 import { z } from 'zod';
 import { telemetrySchema, trackTelemetrySchema } from '../mix/schema.js';
 
-export const DEVICES = [
-  'eq',
-  'comp',
-  'limiter',
-  'reverb',
-  'delay',
-  'saturator',
-  'pitch',
-  'modulator',
-  'sculpt',
-  'filter',
-  'exciter',
-] as const;
+const EXCLUDED_STOCK_KIND_IDS = new Set([0, 16]);
+
+function discoverStockDevices(): readonly [string, ...string[]] {
+  const seenKindIds = new Set<number>();
+  const discovered: string[] = [];
+  for (const [key, kindId] of Object.entries(DEVICE_KIND_MAP)) {
+    if (typeof kindId !== 'number' || EXCLUDED_STOCK_KIND_IDS.has(kindId) || seenKindIds.has(kindId)) {
+      continue;
+    }
+    seenKindIds.add(kindId);
+    discovered.push(key);
+  }
+  if (!discovered.includes('clipper')) {
+    discovered.push('clipper');
+  }
+  return discovered as unknown as readonly [string, ...string[]];
+}
+
+export const DEVICES = discoverStockDevices();
 
 export const MAX_LIVE_SESSION_SEC = 180;
+
+export const MAX_MOD_ROUTES = 64;
+export const MAX_MOD_SOURCES = 64;
+
+export const MOD_SOURCE_KINDS = [
+  'lfo',
+  'env',
+  'snh',
+  'macro',
+  'mpe',
+  'sidechain',
+  'chaos',
+  'physics',
+  'gesture',
+] as const;
+export type ModSourceKind = (typeof MOD_SOURCE_KINDS)[number];
+
+export const MOD_ROUTE_ACTIONS = ['upsert', 'remove', 'replace', 'clear'] as const;
+export type ModRouteAction = (typeof MOD_ROUTE_ACTIONS)[number];
 
 export const GROUP_BUS_IDS = ['group1', 'group2', 'group3', 'group4'] as const;
 export type GroupBusId = (typeof GROUP_BUS_IDS)[number];
@@ -243,6 +269,56 @@ export const setControlRoomOpSchema = z.object({
   summary: z.string().max(200).optional(),
 });
 
+export const modSourceSchema = z.object({
+  id: z.number().int().min(0).max(MAX_MOD_SOURCES - 1),
+  kind: z.enum(MOD_SOURCE_KINDS),
+  p0: z.number().finite().default(0),
+  p1: z.number().finite().default(0),
+  p2: z.number().finite().default(0),
+  p3: z.number().finite().default(0),
+});
+
+export type ModSource = z.infer<typeof modSourceSchema>;
+
+export const modRouteSchema = z
+  .object({
+    id: z.string().min(1).max(64),
+    slot: z.number().int().min(0).max(MAX_MOD_ROUTES - 1).optional(),
+    srcId: z.number().int().min(0).max(MAX_MOD_SOURCES - 1).optional(),
+    sourceTrackId: z.string().min(1).optional(),
+    sourceId: z.string().min(1).max(64).optional(),
+    sourceKind: z.enum(MOD_SOURCE_KINDS).optional(),
+    targetTrackId: z.string().min(1),
+    targetDeviceId: z.string().min(1).max(64),
+    targetParam: z.union([z.string().min(1).max(64), z.number().int().min(0).max(255)]),
+    depth: z.number().finite().min(-1).max(1),
+    bipolar: z.boolean().optional(),
+    curve: z.number().int().min(0).max(3).optional(),
+    deviceName: z.string().max(64).optional(),
+    deviceKind: z.enum(DEVICES).optional(),
+  })
+  .refine(
+    (r) =>
+      r.srcId !== undefined ||
+      (typeof r.sourceTrackId === 'string' && typeof r.sourceId === 'string'),
+    {
+      message: 'ModRoute must specify either global srcId (0..63) or both sourceTrackId and sourceId',
+    },
+  );
+
+export type ModRoute = z.infer<typeof modRouteSchema>;
+
+export const setModRoutesOpSchema = z.object({
+  op: z.literal('set_mod_routes'),
+  action: z.enum(MOD_ROUTE_ACTIONS).default('upsert'),
+  trackId: z.string().min(1).optional(),
+  sources: z.array(modSourceSchema).max(MAX_MOD_SOURCES).optional(),
+  routes: z.array(modRouteSchema).max(MAX_MOD_ROUTES).optional(),
+  removeRouteIds: z.array(z.string().min(1).max(64)).max(MAX_MOD_ROUTES).optional(),
+  label: z.string().max(64).optional(),
+  summary: z.string().max(200).optional(),
+});
+
 export const operationSchema = z.discriminatedUnion('op', [
   addDeviceOpSchema,
   setDeviceParamOpSchema,
@@ -254,6 +330,7 @@ export const operationSchema = z.discriminatedUnion('op', [
   setVcaOpSchema,
   setAuxBusOpSchema,
   setControlRoomOpSchema,
+  setModRoutesOpSchema,
   addAutomationOpSchema,
   setSpatialOpSchema,
   setMasterEqOpSchema,
@@ -336,6 +413,8 @@ export const turnSchema = z.object({
     .optional(),
   tracks: z.array(studioTrackSchema).default([]),
   activeDevices: z.array(activeDeviceSchema).default([]),
+  modSources: z.array(modSourceSchema).max(MAX_MOD_SOURCES).optional(),
+  modRoutes: z.array(modRouteSchema).max(MAX_MOD_ROUTES).optional(),
   meterSnapshot: meterSnapshotSchema.optional(),
   priorTurns: z.array(priorTurnSchema).max(8).optional(),
   previewAudioB64: z

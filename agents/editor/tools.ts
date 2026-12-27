@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import type { AnalyzeReport } from '../mix/analyze.js';
 import { clamp, round1, type Role } from '../mix/schema.js';
 import {
   DEVICES,
   EQ_BAND_TYPES,
+  MAX_MOD_ROUTES,
+  MAX_MOD_SOURCES,
+  MOD_ROUTE_ACTIONS,
+  MOD_SOURCE_KINDS,
   operationSchema,
   type EqBandType,
   type Operation,
@@ -44,16 +49,28 @@ export interface WclapShelfManifest {
 }
 
 const require = createRequire(import.meta.url);
+let customWclapShelfPath: string | null = null;
 let cachedWclapManifest: WclapShelfManifest | null = null;
 let cachedWclapIndex: Map<string, WclapPluginSpec> | null = null;
 
+export function resetWclapManifestCache(): void {
+  cachedWclapManifest = null;
+  cachedWclapIndex = null;
+}
+
+export function setWclapShelfPath(shelfPath: string | null): void {
+  customWclapShelfPath = shelfPath;
+  resetWclapManifestCache();
+}
+
 /**
  * Loads the canonical MIT `.wclap` plugin manifest directly from the installed
- * `@rawchunks/dsp` package. Fails loudly if the package manifest is missing or malformed.
+ * `@rawchunks/dsp` package (or an explicit shelf override for local testing).
+ * Fails loudly if the package manifest is missing or malformed.
  */
-export function loadWclapManifest(): WclapShelfManifest {
-  if (cachedWclapManifest) return cachedWclapManifest;
-  const shelfPath = require.resolve('@rawchunks/dsp/shelf.json');
+export function loadWclapManifest(overridePath?: string): WclapShelfManifest {
+  if (!overridePath && cachedWclapManifest) return cachedWclapManifest;
+  const shelfPath = overridePath ?? customWclapShelfPath ?? require.resolve('@rawchunks/dsp/shelf.json');
   const raw = readFileSync(shelfPath, 'utf8');
   const parsed = JSON.parse(raw) as WclapShelfManifest;
   if (!parsed || !Array.isArray(parsed.plugins) || parsed.plugins.length === 0) {
@@ -69,8 +86,10 @@ export function loadWclapManifest(): WclapShelfManifest {
     const shortId = lowerId.includes('.') ? lowerId.slice(lowerId.lastIndexOf('.') + 1) : lowerId;
     if (!index.has(shortId)) index.set(shortId, plugin);
   }
-  cachedWclapManifest = parsed;
-  cachedWclapIndex = index;
+  if (!overridePath) {
+    cachedWclapManifest = parsed;
+    cachedWclapIndex = index;
+  }
   return parsed;
 }
 
@@ -102,9 +121,43 @@ export function formatWclapWritableParamNames(plugin: WclapPluginSpec): string {
 }
 
 export function formatWclapCatalogSummary(plugins: readonly WclapPluginSpec[] = listWclapPlugins()): string {
-  return plugins
+  const full = plugins
     .map((p) => `${p.id}(${formatWclapWritableParamNames(p)})`)
     .join('\n');
+  if (full.length < 1650) return full;
+  // Compact format for 23+ plugin manifests so Turn-0 system prompt stays lean (<1,650 chars)
+  return plugins
+    .map((p) => {
+      const names = p.params.filter((x) => !x.readonly).map((x) => x.name);
+      const short = p.id.includes('.') ? p.id.slice(p.id.lastIndexOf('.') + 1) : p.id;
+      const shown = names.slice(0, 5).join(',');
+      return `${short}(${shown}${names.length > 5 ? `,+${names.length - 5}` : ''})`;
+    })
+    .join(' | ');
+}
+
+export const CLIPPER_MODE_MAP: Readonly<Record<string, number>> = {
+  knee: 0,
+  hard: 0,
+  quintic: 1,
+  tanh: 2,
+  cubic: 3,
+  fold: 4,
+};
+
+export const CLIPPER_PARAM_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
+  driveDb: [-12, 24],
+  ceilingDb: [-18, 0],
+  knee: [0, 1],
+  bias: [-1, 1],
+  mix: [0, 1],
+  outputDb: [-18, 12],
+  delta: [0, 1],
+  oversample: [0, 3],
+};
+
+export function formatClipperWritableParams(): string {
+  return Object.entries(CLIPPER_PARAM_BOUNDS).map(([k, [min, max]]) => `${k}[${min}..${max}]`).join(', ');
 }
 
 export const EXCITER_PARAM_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
@@ -214,6 +267,7 @@ export const STUDIO_TOOLS = [
                     'set_vca',
                     'set_aux_bus',
                     'set_control_room',
+                    'set_mod_routes',
                     'add_automation',
                     'set_spatial',
                     'set_master_eq',
@@ -249,6 +303,59 @@ export const STUDIO_TOOLS = [
                 calibrationProfile: {
                   type: 'string',
                   enum: ['flat', 'studio-monitors', 'headphones-open', 'headphones-closed', 'car', 'phone'],
+                },
+                action: {
+                  type: 'string',
+                  enum: [...MOD_ROUTE_ACTIONS],
+                  description: 'For set_mod_routes: upsert, remove, replace, or clear.',
+                },
+                sources: {
+                  type: 'array',
+                  maxItems: MAX_MOD_SOURCES,
+                  description: 'Global modulation sources (id 0..63, kind, p0..p3) for set_mod_routes.',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'number' },
+                      kind: { type: 'string', enum: [...MOD_SOURCE_KINDS] },
+                      p0: { type: 'number' },
+                      p1: { type: 'number' },
+                      p2: { type: 'number' },
+                      p3: { type: 'number' },
+                    },
+                    required: ['id', 'kind'],
+                  },
+                },
+                routes: {
+                  type: 'array',
+                  maxItems: MAX_MOD_ROUTES,
+                  description: 'Up to 64 modulation matrix routes (slot 0..63, depth -1..1, curve 0..3) for set_mod_routes.',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      slot: { type: 'number' },
+                      srcId: { type: 'number' },
+                      sourceTrackId: { type: 'string' },
+                      sourceId: { type: 'string' },
+                      sourceKind: { type: 'string', enum: [...MOD_SOURCE_KINDS] },
+                      targetTrackId: { type: 'string' },
+                      targetDeviceId: { type: 'string' },
+                      targetParam: { type: ['string', 'number'] },
+                      depth: { type: 'number' },
+                      bipolar: { type: 'boolean' },
+                      curve: { type: 'number' },
+                      deviceName: { type: 'string' },
+                      deviceKind: { type: 'string', enum: [...DEVICES] },
+                    },
+                    required: ['id', 'targetTrackId', 'targetDeviceId', 'targetParam', 'depth'],
+                  },
+                },
+                removeRouteIds: {
+                  type: 'array',
+                  maxItems: MAX_MOD_ROUTES,
+                  items: { type: 'string' },
+                  description: 'Route IDs to remove when set_mod_routes action="remove".',
                 },
                 slot: { type: 'number' },
                 preset: { type: 'string' },
@@ -351,7 +458,10 @@ const DEVICE_LABELS: Record<string, string> = {
   modulator: 'MODULATOR',
   sculpt: 'WAVE SCULPT',
   filter: 'FILTER',
+  clipper: 'CLIPPER',
   exciter: 'EXCITER',
+  drums: 'DRUM RACK',
+  sampler: 'SAMPLER',
 };
 
 function defaultLabel(op: Operation, trackNames: Map<string, string>): string {
@@ -382,6 +492,10 @@ function defaultLabel(op: Operation, trackNames: Map<string, string>): string {
       return `${trackTag(op.trackId, trackNames)} · AUX ${op.auxId.toUpperCase().slice(0, 8)}`;
     case 'set_control_room':
       return 'CONTROL ROOM · MONITOR';
+    case 'set_mod_routes':
+      return op.trackId
+        ? `${trackTag(op.trackId, trackNames)} · MOD MATRIX`
+        : 'MOD MATRIX · ROUTES';
     case 'add_automation':
       return `${trackTag(op.trackId, trackNames)} · ${op.parameter.toUpperCase()} AUTOMATION`;
     case 'set_spatial':
@@ -495,6 +609,36 @@ function defaultSummary(op: Operation, trackNames: Map<string, string>): string 
       if (op.refSource) parts.push(`Source ${op.refSource.toUpperCase()}`);
       if (op.calibrationProfile) parts.push(`Cal ${op.calibrationProfile}`);
       return parts.join(' · ') || 'Update Control Room';
+    }
+    case 'set_mod_routes': {
+      if (op.action === 'clear') {
+        return op.trackId
+          ? `Clear modulation routes on ${trackTag(op.trackId, trackNames)}`
+          : 'Clear all modulation routes';
+      }
+      if (op.action === 'remove') {
+        const count = op.removeRouteIds?.length ?? 0;
+        return `Remove ${count} modulation route${count === 1 ? '' : 's'}`;
+      }
+      const routeCount = op.routes?.length ?? 0;
+      const sourceCount = op.sources?.length ?? 0;
+      const parts: string[] = [];
+      if (op.action === 'replace') {
+        parts.push(`Replace matrix (${routeCount} route${routeCount === 1 ? '' : 's'})`);
+      } else if (routeCount > 0) {
+        const preview = (op.routes ?? [])
+          .slice(0, 2)
+          .map((r) => {
+            const srcLabel = r.srcId !== undefined ? `src#${r.srcId}` : r.sourceId ?? 'mod';
+            return `${srcLabel} -> ${trackTag(r.targetTrackId, trackNames)}.${String(r.targetParam)} (${round1(r.depth * 100)}%)`;
+          })
+          .join(', ');
+        parts.push(routeCount > 2 ? `${preview} (+${routeCount - 2} more)` : preview);
+      }
+      if (sourceCount > 0) {
+        parts.push(`${sourceCount} source${sourceCount === 1 ? '' : 's'}`);
+      }
+      return parts.join(' · ') || 'Update modulation matrix';
     }
     case 'add_automation': {
       const first = op.points[0];
@@ -735,6 +879,19 @@ function normalizeRawOperation(rawOp: unknown): unknown {
       const aliasMakeup = pickFirstDefined(src, ['makeup', 'makeupDb']);
       if (aliasMakeup !== undefined) op.makeupGainDb = aliasMakeup;
     }
+  } else if (src.op === 'set_mod_routes') {
+    if (op.routes === undefined && Array.isArray(src.modRoutes)) {
+      op.routes = src.modRoutes;
+      delete op.modRoutes;
+    }
+    if (op.sources === undefined && Array.isArray(src.modSources)) {
+      op.sources = src.modSources;
+      delete op.modSources;
+    }
+    if (op.removeRouteIds === undefined && Array.isArray(src.routeIds)) {
+      op.removeRouteIds = src.routeIds;
+      delete op.routeIds;
+    }
   } else if (src.op === 'set_master_eq') {
     if (op.bands === undefined && Array.isArray(src.params)) {
       op.bands = src.params.map(normalizeEqBand);
@@ -850,6 +1007,197 @@ function validateExciterParams(
   return { valid: true, normalizedParams };
 }
 
+function validateClipperParams(
+  opIndex: number,
+  params: Record<string, unknown> | undefined,
+): { valid: true; normalizedParams?: Record<string, number | string> } | { valid: false; error: string } {
+  if (!params) return { valid: true };
+  const entries = Object.entries(params);
+  if (entries.length === 0) return { valid: true };
+  const normalizedParams: Record<string, number | string> = {};
+  const validModes = new Set(Object.keys(CLIPPER_MODE_MAP));
+  const maxModeId = Math.max(...Object.values(CLIPPER_MODE_MAP));
+  for (const [key, val] of entries) {
+    if (key === 'mode') {
+      if (typeof val === 'string' && validModes.has(val.trim().toLowerCase())) {
+        normalizedParams.mode = val.trim().toLowerCase();
+        continue;
+      }
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        normalizedParams.mode = clamp(Math.round(val), 0, maxModeId);
+        continue;
+      }
+      return {
+        valid: false,
+        error: `Operation #${opIndex + 1} clipper parameter "mode" (${formatInvalidValue(val)}) must be one of ${Array.from(validModes).join(', ')}.`,
+      };
+    }
+    const bounds = CLIPPER_PARAM_BOUNDS[key];
+    if (!bounds) {
+      return {
+        valid: false,
+        error: `Operation #${opIndex + 1} references unknown clipper parameter "${key}". Valid writable parameters: ${formatClipperWritableParams()}, mode.`,
+      };
+    }
+    if (typeof val !== 'number' || !Number.isFinite(val)) {
+      return {
+        valid: false,
+        error: `Operation #${opIndex + 1} clipper parameter "${key}" (${formatInvalidValue(val)}) must be a finite number between ${bounds[0]} and ${bounds[1]}. Valid writable parameters: ${formatClipperWritableParams()}, mode.`,
+      };
+    }
+    const clamped = clamp(val, bounds[0], bounds[1]);
+    normalizedParams[key] = key === 'oversample' || key === 'delta' ? Math.round(clamped) : clamped;
+  }
+  return { valid: true, normalizedParams };
+}
+
+export interface SelfHealFinding {
+  code: 'clipping_risk' | 'extreme_eq' | 'masking_aggravation' | 'phase_risk' | 'dynamics_extreme';
+  message: string;
+}
+
+export interface SelfHealContext {
+  analysis: AnalyzeReport | null;
+  erbCollisions?: ReadonlyArray<{
+    primaryTrackId: string;
+    maskerTrackId: string;
+    freqRangeHz: readonly [number, number];
+    overlapDb: number;
+  }>;
+  targetLufs?: number;
+}
+
+/**
+ * Closed-loop acoustic guardrail evaluator checking staged DAW operations against
+ * measured telemetry & mixing physics before accepting a Copilot plan.
+ */
+export function auditStagedOperations(
+  operations: Plan['operations'],
+  context: SelfHealContext,
+): { passed: boolean; findings: SelfHealFinding[] } {
+  const findings: SelfHealFinding[] = [];
+  const master = context.analysis?.master ?? null;
+
+  let masterGainBoostDb = 0;
+  let hasMasterLimiterOrCeiling = false;
+
+  for (let i = 0; i < operations.length; i++) {
+    const op = operations[i];
+
+    // 1. Extreme EQ boost/cut or narrow resonant boost
+    if (op.op === 'set_master_eq' || (op.op === 'set_device_param' && op.device === 'eq' && op.bands)) {
+      for (const band of op.bands ?? []) {
+        const isNotchCut = band.gainDb < 0 && (band.type === 'notch' || (typeof band.q === 'number' && band.q >= 4));
+        if (Math.abs(band.gainDb) > 9 && !isNotchCut) {
+          findings.push({
+            code: 'extreme_eq',
+            message: `Op #${i + 1} applies an extreme ${band.gainDb > 0 ? '+' : ''}${round1(band.gainDb)} dB EQ move at ${Math.round(band.freqHz)} Hz; keep musical EQ moves within ±9 dB.`,
+          });
+        } else if (band.gainDb > 6 && typeof band.q === 'number' && band.q > 4) {
+          findings.push({
+            code: 'extreme_eq',
+            message: `Op #${i + 1} applies a narrow resonant boost (+${round1(band.gainDb)} dB, Q=${round1(band.q)}) at ${Math.round(band.freqHz)} Hz risking harsh ringing.`,
+          });
+        }
+        if (op.op === 'set_master_eq' && band.gainDb > 0) {
+          masterGainBoostDb += band.gainDb * 0.45;
+        }
+      }
+    }
+
+    // 2. Track net master gain vs true-peak headroom + limiter safety
+    if (op.op === 'match_lufs') {
+      if (op.ceilingDbtp <= -0.5) hasMasterLimiterOrCeiling = true;
+      if (op.ceilingDbtp > -0.3) {
+        findings.push({
+          code: 'clipping_risk',
+          message: `Op #${i + 1} (match_lufs) sets ceilingDbtp=${op.ceilingDbtp} dBTP above -0.3 dBTP; pull ceiling to <= -1.0 dBTP to prevent inter-sample clipping.`,
+        });
+      }
+      if (typeof op.makeupGainDb === 'number' && op.makeupGainDb > 0) {
+        masterGainBoostDb += op.makeupGainDb;
+      }
+    } else if (
+      (op.op === 'add_device' || op.op === 'set_device_param') &&
+      op.trackId === 'master' &&
+      (op.device === 'limiter' || op.device === 'clipper')
+    ) {
+      const ceil = typeof op.params?.ceilingDb === 'number' ? op.params.ceilingDb : -1.0;
+      if (ceil <= -0.3) hasMasterLimiterOrCeiling = true;
+    } else if (op.op === 'set_mixer' && op.trackId === 'master') {
+      if (typeof op.volumeDb === 'number' && op.volumeDb > 0) masterGainBoostDb += op.volumeDb;
+      if (typeof op.trimDb === 'number' && op.trimDb > 0) masterGainBoostDb += op.trimDb;
+    }
+
+    // 3. Phase collapse guard when correlation is already weak
+    if (
+      op.op === 'set_mixer' &&
+      typeof op.width === 'number' &&
+      op.width > 1.35 &&
+      master?.correlation !== null &&
+      master?.correlation !== undefined &&
+      master.correlation < 0.25
+    ) {
+      findings.push({
+        code: 'phase_risk',
+        message: `Op #${i + 1} widens "${op.trackId}" to ${Math.round(op.width * 100)}% while master phase correlation is low (${master.correlation}); keep width <= 1.2 or tighten mono stability.`,
+      });
+    }
+
+    // 4. Extreme master bus compression pumping guard
+    if (
+      (op.op === 'add_device' || op.op === 'set_device_param') &&
+      op.trackId === 'master' &&
+      op.device === 'comp' &&
+      op.params
+    ) {
+      const thr = typeof op.params.thresholdDb === 'number' ? op.params.thresholdDb : undefined;
+      const ratio = typeof op.params.ratio === 'number' ? op.params.ratio : undefined;
+      if (thr !== undefined && ratio !== undefined && thr < -36 && ratio > 8) {
+        findings.push({
+          code: 'dynamics_extreme',
+          message: `Op #${i + 1} applies extreme master compression (threshold ${thr} dB, ratio ${ratio}:1) risking audible pumping; ease ratio <= 4:1 or raise threshold.`,
+        });
+      }
+    }
+
+    // 5. Masking aggravation check: boosting a masker inside an active high-severity collision band
+    if (op.op === 'set_device_param' && op.device === 'eq' && op.bands) {
+      const highCollisions = [
+        ...(context.analysis?.masking ?? [])
+          .filter((m) => m.severity === 'high')
+          .map((m) => ({ maskerTrackId: m.maskerTrackId, primaryTrackId: m.primaryTrackId, freqRangeHz: m.freqRangeHz })),
+        ...(context.erbCollisions ?? [])
+          .filter((c) => c.overlapDb >= 4.0)
+          .map((c) => ({ maskerTrackId: c.maskerTrackId, primaryTrackId: c.primaryTrackId, freqRangeHz: c.freqRangeHz })),
+      ];
+      for (const col of highCollisions) {
+        if (op.trackId !== col.maskerTrackId) continue;
+        for (const band of op.bands) {
+          if (band.gainDb >= 2.0 && band.freqHz >= col.freqRangeHz[0] && band.freqHz <= col.freqRangeHz[1]) {
+            findings.push({
+              code: 'masking_aggravation',
+              message: `Op #${i + 1} boosts masker "${op.trackId}" (+${round1(band.gainDb)} dB @ ${Math.round(band.freqHz)} Hz) inside an active masking collision with "${col.primaryTrackId}" (${col.freqRangeHz[0]}–${col.freqRangeHz[1]} Hz); cut or dynamically duck instead.`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  if (master && masterGainBoostDb > 0.5 && !hasMasterLimiterOrCeiling) {
+    const projectedPeak = master.truePeakDbtp + masterGainBoostDb;
+    if (projectedPeak > -0.3) {
+      findings.push({
+        code: 'clipping_risk',
+        message: `Staged master gain (+${round1(masterGainBoostDb)} dB) pushes true peak from ${master.truePeakDbtp} dBTP to ~${round1(projectedPeak)} dBTP without a limiter/ceiling; add a true-peak ceiling <= -1.0 dBTP or trim gain.`,
+      });
+    }
+  }
+
+  return { passed: findings.length === 0, findings };
+}
+
 export function validateStagedOperations(
   rawOps: unknown,
   tracks: TurnInput['tracks']
@@ -904,6 +1252,19 @@ export function validateStagedOperations(
         }
       }
       if (
+        checkOp &&
+        (checkOp.op === 'add_device' || checkOp.op === 'set_device_param') &&
+        checkOp.device === 'clipper' &&
+        checkOp.params &&
+        typeof checkOp.params === 'object' &&
+        !Array.isArray(checkOp.params)
+      ) {
+        const clipperCheck = validateClipperParams(i, checkOp.params as Record<string, unknown>);
+        if (!clipperCheck.valid) {
+          return clipperCheck;
+        }
+      }
+      if (
         issue?.path[0] === 'device' ||
         (checkOp &&
           (checkOp.op === 'add_device' || checkOp.op === 'set_device_param') &&
@@ -922,7 +1283,7 @@ export function validateStagedOperations(
     }
 
     const op = parsed.data;
-    if ('trackId' in op && tracks.length > 0 && !validTrackIds.has(op.trackId)) {
+    if ('trackId' in op && typeof op.trackId === 'string' && tracks.length > 0 && !validTrackIds.has(op.trackId)) {
       return {
         valid: false,
         error: `Operation #${i + 1} references unknown trackId "${op.trackId}". Valid trackIds: ${Array.from(validTrackIds).join(', ')}.`,
@@ -936,6 +1297,16 @@ export function validateStagedOperations(
       }
       if (exciterCheck.normalizedParams) {
         op.params = exciterCheck.normalizedParams;
+      }
+    }
+
+    if ((op.op === 'add_device' || op.op === 'set_device_param') && op.device === 'clipper') {
+      const clipperCheck = validateClipperParams(i, op.params);
+      if (!clipperCheck.valid) {
+        return clipperCheck;
+      }
+      if (clipperCheck.normalizedParams) {
+        op.params = clipperCheck.normalizedParams;
       }
     }
 
@@ -961,6 +1332,81 @@ export function validateStagedOperations(
             valid: false,
             error: `Operation #${i + 1} (set_vca) references invalid memberTrackId "${memberId}".`,
           };
+        }
+      }
+    }
+
+    if (op.op === 'set_mod_routes') {
+      const routeCount = op.routes?.length ?? 0;
+      const sourceCount = op.sources?.length ?? 0;
+      const removeCount = op.removeRouteIds?.length ?? 0;
+
+      if (op.action === 'upsert' && routeCount === 0 && sourceCount === 0) {
+        return {
+          valid: false,
+          error: `Operation #${i + 1} (set_mod_routes) upsert must supply at least one route or source.`,
+        };
+      }
+      if (op.action === 'remove' && removeCount === 0) {
+        return {
+          valid: false,
+          error: `Operation #${i + 1} (set_mod_routes) remove must supply a non-empty removeRouteIds array.`,
+        };
+      }
+      if (op.action === 'replace' && !Array.isArray(op.routes)) {
+        return {
+          valid: false,
+          error: `Operation #${i + 1} (set_mod_routes) replace must supply a routes array (0..${MAX_MOD_ROUTES} slots).`,
+        };
+      }
+
+      if (op.sources) {
+        const seenSourceIds = new Set<number>();
+        for (const src of op.sources) {
+          if (seenSourceIds.has(src.id)) {
+            return {
+              valid: false,
+              error: `Operation #${i + 1} (set_mod_routes) contains duplicate source id ${src.id}.`,
+            };
+          }
+          seenSourceIds.add(src.id);
+        }
+      }
+
+      if (op.routes) {
+        const seenRouteIds = new Set<string>();
+        const seenSlots = new Set<number>();
+        for (const route of op.routes) {
+          if (seenRouteIds.has(route.id)) {
+            return {
+              valid: false,
+              error: `Operation #${i + 1} (set_mod_routes) contains duplicate route id "${route.id}".`,
+            };
+          }
+          seenRouteIds.add(route.id);
+          if (route.slot !== undefined) {
+            if (seenSlots.has(route.slot)) {
+              return {
+                valid: false,
+                error: `Operation #${i + 1} (set_mod_routes) assigns multiple routes to slot ${route.slot}.`,
+              };
+            }
+            seenSlots.add(route.slot);
+          }
+          if (tracks.length > 0) {
+            if (!validTrackIds.has(route.targetTrackId)) {
+              return {
+                valid: false,
+                error: `Operation #${i + 1} (set_mod_routes) route "${route.id}" references unknown targetTrackId "${route.targetTrackId}". Valid trackIds: ${Array.from(validTrackIds).join(', ')}.`,
+              };
+            }
+            if (route.sourceTrackId && !validTrackIds.has(route.sourceTrackId)) {
+              return {
+                valid: false,
+                error: `Operation #${i + 1} (set_mod_routes) route "${route.id}" references unknown sourceTrackId "${route.sourceTrackId}". Valid trackIds: ${Array.from(validTrackIds).join(', ')}.`,
+              };
+            }
+          }
         }
       }
     }
