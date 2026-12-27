@@ -162,6 +162,7 @@ def register_model_service_routes(
         }
         hsvc_ready = False
         voice_oneshot_ready = False
+        livesynth_ready = False
         if current_role != "training":
             for suffix in ("", "2", "3"):
                 raw_cfg = getattr(app.state, f"_config_path{suffix}", "")
@@ -178,8 +179,6 @@ def register_model_service_routes(
             try:
                 from acestep.api.http import separate as separate_http
 
-                sep_ready["roformer"] = bool(separate_http.is_roformer_ready())
-                sep_ready["demucs"] = bool(separate_http.is_demucs_ready())
                 sep_ready["msst_debleed"] = bool(separate_http.is_msst_ready("debleed"))
                 sep_ready["msst_dereverb"] = bool(separate_http.is_msst_ready("dereverb"))
                 sep_ready["msst_6stem"] = bool(separate_http.is_msst_ready("6stem"))
@@ -193,6 +192,12 @@ def register_model_service_routes(
                 hsvc_ready = bool(swap_http.is_hsvc_staged())
             except (ImportError, OSError) as exc:
                 sys.stderr.write(f"[Health] HSVC readiness probe unavailable: {exc}\n")
+            try:
+                from acestep.api.http import synth as synth_http
+
+                livesynth_ready = bool(synth_http.is_livesynth_ready())
+            except (ImportError, OSError) as exc:
+                sys.stderr.write(f"[Health] LiveSynth readiness probe unavailable: {exc}\n")
         models_map = {
             "turbo": dit_ready["turbo"],
             "base": dit_ready["base"],
@@ -200,6 +205,7 @@ def register_model_service_routes(
             "roformer": sep_ready["roformer"],
             "demucs": sep_ready["demucs"],
             "hsvc": hsvc_ready,
+            "livesynth": livesynth_ready,
             "msst_debleed": sep_ready["msst_debleed"],
             "msst_dereverb": sep_ready["msst_dereverb"],
             "msst_6stem": sep_ready["msst_6stem"],

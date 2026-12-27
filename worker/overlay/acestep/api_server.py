@@ -439,6 +439,7 @@ def create_app() -> FastAPI:
 
     from acestep.api.http.clean import register_clean_route
     from acestep.api.http.swap import register_swap_route
+    from acestep.api.http.synth import register_synth_route
     register_clean_route(
         app=app,
         verify_api_key=verify_api_key,
@@ -450,6 +451,11 @@ def create_app() -> FastAPI:
         verify_api_key=verify_api_key,
         wrap_response=_wrap_response,
         store=store,
+    )
+    register_synth_route(
+        app=app,
+        verify_api_key=verify_api_key,
+        wrap_response=_wrap_response,
     )
 
     return app

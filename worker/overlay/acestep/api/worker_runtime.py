@@ -12,7 +12,7 @@ from acestep.api.jobs.durable import LeaseLost
 from acestep.api.jobs.worker_loops import process_queue_item,run_job_store_cleanup_loop
 
 _TRANSIENT_ERRORS = (redis.RedisError, OSError, TimeoutError, ConnectionError)
-_UTILITY_JOB_KINDS = frozenset({"separate", "voice_clean", "voice_swap", "voice_instant"})
+_UTILITY_JOB_KINDS = frozenset({"separate", "voice_clean", "voice_swap", "voice_instant", "synth_render"})
 
 
 def resolve_job_lane(kind: str | None) -> str:
