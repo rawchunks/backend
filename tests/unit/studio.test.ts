@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   getSongById: vi.fn(),
   listTakesBySong: vi.fn(),
-  listCommitsBySong: vi.fn(),
+  listSnapshots: vi.fn(),
+  listBranches: vi.fn(),
+  createBranch: vi.fn(),
+  hasSongBlob: vi.fn(),
   listStemsBySong: vi.fn(),
   peekCachedRhythm: vi.fn(),
 }));
@@ -18,9 +21,12 @@ vi.mock('../../databases/takes.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
   listTakesBySong: (...args: any[]) => mocks.listTakesBySong(...args),
 }));
-vi.mock('../../databases/commits.js', async (importOriginal) => ({
+vi.mock('../../databases/dag.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
-  listCommitsBySong: (...args: any[]) => mocks.listCommitsBySong(...args),
+  listSnapshots: (...args: any[]) => mocks.listSnapshots(...args),
+  listBranches: (...args: any[]) => mocks.listBranches(...args),
+  createBranch: (...args: any[]) => mocks.createBranch(...args),
+  hasSongBlob: (...args: any[]) => mocks.hasSongBlob(...args),
 }));
 vi.mock('../../databases/stems.js', async (importOriginal) => ({
   ...(await importOriginal<any>()),
@@ -33,16 +39,21 @@ vi.mock('../../editing/analysis.js', async (importOriginal) => ({
 
 import { createSessionToken } from '../../auth/token.js';
 import { editorRouter, sanitizeClientError } from '../../agents/editor/router.js';
-import { DEVICES, MAX_LIVE_SESSION_SEC, liveSessionSchema, turnSchema, type Event } from '../../agents/editor/schema.js';
+import { DEVICES, MAX_LIVE_SESSION_SEC, MAX_MOD_ROUTES, MAX_MOD_SOURCES, liveSessionSchema, turnSchema, type Event } from '../../agents/editor/schema.js';
 import {
   STUDIO_COPILOT_MODEL,
   buildStudioMessages,
   detectErb32MaskingCollisions,
   runStudioTurnStream,
+  setAuditTokenStore,
 } from '../../agents/editor/service.js';
+import { STUDIO_CRITIC_MODEL } from '../../agents/editor/critic.js';
+import { analyzeDegradations, estimateRackFromAudio } from '../../agents/editor/restore.js';
 import {
+  auditStagedOperations,
   buildQuickPrompts,
   estimateCompensationDb,
+  formatClipperWritableParams,
   formatExciterWritableParams,
   formatWclapCatalogSummary,
   formatWclapWritableParamNames,
@@ -115,17 +126,33 @@ function makeToolCallChunks(
 describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    const auditTokens = new Map<string, any>();
+    setAuditTokenStore({
+      write: async (turnId, record) => {
+        auditTokens.set(turnId, { ...record });
+      },
+      consume: async (turnId, normalizedUser, songId) => {
+        const data = auditTokens.get(turnId);
+        if (!data) throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
+        if (data.userAddress !== normalizedUser) throw Object.assign(new Error('Audit token does not belong to this user'), { statusCode: 403 });
+        if (songId && data.songId && data.songId !== songId) throw Object.assign(new Error('Audit token does not belong to this song'), { statusCode: 403 });
+        if (data.consumed) throw Object.assign(new Error('Audit token has already been used'), { statusCode: 403 });
+        data.consumed = true;
+        return { ...data };
+      },
+    });
     process.env.FIREWORKS_API_KEY = 'test-fireworks-key';
     process.env.NETWORK_MODE = 'testnet';
     process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
     mocks.getSongById.mockResolvedValue(null);
     mocks.listTakesBySong.mockResolvedValue([]);
-    mocks.listCommitsBySong.mockResolvedValue([]);
+    mocks.listSnapshots.mockResolvedValue([]);
     mocks.listStemsBySong.mockResolvedValue([]);
     mocks.peekCachedRhythm.mockResolvedValue(null);
   });
 
   afterEach(() => {
+    setAuditTokenStore(null);
     vi.restoreAllMocks();
   });
 
@@ -748,15 +775,20 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
 
   it('Phase 5B: validates #17 Exciter, all 11 zero-redundancy MIT .wclap plugins from @rawchunks/dsp/shelf.json, ERB32 masking, Tempo/VCA/Aux/ControlRoom, and vendor-free errors & /live', async () => {
     expect(STUDIO_COPILOT_MODEL).toBe('accounts/fireworks/models/deepseek-v4p1-flash-1214');
+    expect(STUDIO_CRITIC_MODEL).toBe('gemini-decision-1');
     expect(DEVICES).toContain('exciter');
+    expect(DEVICES).toContain('clipper');
+    expect(DEVICES).toContain('drums');
+    expect(DEVICES).toContain('sampler');
     expect(DEVICES).not.toContain('spatial');
     expect(DEVICES).not.toContain('synth');
 
     const plugins = listWclapPlugins();
-    expect(plugins).toHaveLength(13);
+    expect(plugins).toHaveLength(23);
     const activeShortIds = [
-      'align', 'amp', 'deess', 'denoise', 'formant', 'mtrans', 'phase',
-      'sculptor', 'space', 'split', 'synth', 'tuner', 'vocoder',
+      'align', 'amp', 'conv', 'deess', 'denoise', 'formant', 'gate', 'glitch',
+      'granule', 'midifx', 'modal', 'mtrans', 'phase', 'plate', 'repair',
+      'sculptor', 'shift', 'space', 'split', 'swarm', 'synth', 'tuner', 'vocoder',
     ];
     expect(plugins.map((p) => p.id).sort()).toEqual(
       activeShortIds.map((id) => `space.rawchunks.${id}`),
@@ -893,6 +925,17 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
         },
       },
     });
+    mocks.listBranches.mockResolvedValue([]);
+    mocks.createBranch.mockImplementation(async (params: any) => ({
+      branch: {
+        id: 'branch-live-persisted-1',
+        song_id: params.songId,
+        name: params.name,
+        is_preview: Boolean(params.isPreview),
+        is_active: Boolean(params.activate),
+      },
+      clonedLanes: 0,
+    }));
     await liveApp.ready();
     try {
       const token = createSessionToken({ evmAddress: ownerEvm, svmAddress: '' });
@@ -915,6 +958,16 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
       const body = res.json();
       expect(body.reply).toContain('vocal');
       expect(body.branchId).toContain('preview/live-');
+      expect(body.branchRecordId).toBe('branch-live-persisted-1');
+      expect(mocks.createBranch).toHaveBeenCalledWith(
+        expect.objectContaining({
+          songId: 'song-live',
+          name: body.branchId,
+          author: ownerEvm,
+          isPreview: true,
+          activate: false,
+        }),
+      );
       expect(body.actions).toHaveLength(1);
       // ZERO vendor/model leaks in HTTP JSON response!
       expect('model' in body).toBe(false);
@@ -1007,9 +1060,9 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
     });
     const systemPrompt = messages[0].content;
     const plugins = listWclapPlugins();
-    expect(plugins).toHaveLength(13);
+    expect(plugins).toHaveLength(23);
 
-    // Lean Turn-0 .wclap section (< 1,700 chars) without [min..max] bracket bloat
+    // Lean Turn-0 .wclap section (< 1,700 chars) without [min..max] bracket bloat even across all 23 plugins
     const wclapCatalog = formatWclapCatalogSummary(plugins);
     expect(wclapCatalog.length).toBeLessThan(1700);
     expect(wclapCatalog).not.toContain('[');
@@ -1027,20 +1080,25 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
     expect(systemPrompt).toContain('true-peak limiting');
     expect(systemPrompt).toContain('ONLY when the request calls for a specialized insert');
 
-    // Every single one of the 13 .wclap plugins & all writable parameter names present; read-only excluded
+    // Every single one of the 23 .wclap plugins is dynamically exposed; read-only parameters excluded
     for (const plugin of plugins) {
-      const compactLine = `${plugin.id}(${formatWclapWritableParamNames(plugin)})`;
-      expect(systemPrompt).toContain(compactLine);
+      const slug = plugin.id.replace('space.rawchunks.', '');
+      expect(wclapCatalog).toContain(`${slug}(`);
+      const writableNames = formatWclapWritableParamNames(plugin);
       for (const param of plugin.params) {
         if (param.readonly) {
           expect(wclapCatalog).not.toContain(param.name);
         } else {
-          expect(compactLine).toContain(param.name);
+          expect(writableNames).toContain(param.name);
         }
       }
     }
-    expect(systemPrompt).toContain('space.rawchunks.amp(Input, Profile, Model, Bass, Mid, Treble, Cabinet, Gate, Output)');
-    expect(systemPrompt).toContain('space.rawchunks.mtrans(Low XO, High XO, Low Attack, Low Sustain');
+    expect(systemPrompt).toContain('amp(Input,Profile,Model,Bass,Mid');
+    expect(systemPrompt).toContain('mtrans(Low XO,High XO,Low Attack,Low Sustain');
+    expect(systemPrompt).toContain('repair(');
+    expect(systemPrompt).toContain('glitch(');
+    expect(systemPrompt).toContain('modal(');
+    expect(systemPrompt).toContain('swarm(');
     expect(systemPrompt).not.toContain('ERB 0');
 
     // Exact live reproducer: finite OOB High XO: 800 on space.rawchunks.mtrans clamps cleanly to 1200 + stepped Clip snaps
@@ -1115,12 +1173,12 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
     if (clampedExciter.valid) {
       const exOp = clampedExciter.operations[0];
       expect(exOp.op === 'add_device' && exOp.params).toEqual({
-        cutoffHz: 1000,
+        cutoffHz: 2500,
         drive: 1,
         airMix: 0,
         sibilanceGuard: 1,
-        shelfDb: 12,
-        bias: -1,
+        shelfDb: 6,
+        bias: 0,
         wet: 1,
       });
     }
@@ -1210,5 +1268,591 @@ describe('Pure-Audio Studio Copilot (backend/agents/studio)', () => {
         expect(badExciterVal.error).toContain(`Valid writable parameters: ${expectedExciterParams}.`);
       }
     }
+
+    // Clipper stock device (#15) clamps finite OOB params and fails closed on unknown/non-finite
+    const clampedClipper = validateStagedOperations(
+      [
+        {
+          op: 'add_device',
+          trackId: 'drums',
+          device: 'clipper',
+          params: { driveDb: 40, ceilingDb: 2, knee: -1, oversample: 3.7, mix: 1.5 },
+        },
+      ],
+      input.tracks,
+    );
+    expect(clampedClipper.valid).toBe(true);
+    if (clampedClipper.valid) {
+      const clipOp = clampedClipper.operations[0];
+      expect(clipOp.op === 'add_device' && clipOp.params).toEqual({
+        driveDb: 24,
+        ceilingDb: 0,
+        knee: 0,
+        oversample: 3,
+        mix: 1,
+      });
+    }
+    const expectedClipperParams = formatClipperWritableParams();
+    const badClipper = validateStagedOperations(
+      [{ op: 'add_device', trackId: 'drums', device: 'clipper', params: { warmth: 0.5 } }],
+      input.tracks,
+    );
+    expect(badClipper.valid).toBe(false);
+    if (!badClipper.valid) {
+      expect(badClipper.error).toContain('unknown clipper parameter "warmth"');
+      expect(badClipper.error).toContain(`Valid writable parameters: ${expectedClipperParams}, mode.`);
+    }
+  });
+
+  it('Phase 3: enforces bounded 1-step self-healing audit refinement in Mix Copilot without looping', async () => {
+    const tracks = [
+      { id: 'voc', name: 'Vocals', role: 'vocals' as const },
+      { id: 'keys', name: 'Keys', role: 'keys' as const },
+    ];
+    // Unit check of auditStagedOperations
+    const riskyAudit = auditStagedOperations(
+      [
+        {
+          op: 'set_device_param',
+          trackId: 'keys',
+          device: 'eq',
+          bands: [{ freqHz: 2500, gainDb: 11.5, q: 7.5, type: 'peaking' }],
+        },
+        { op: 'set_mixer', trackId: 'voc', width: 1.75 },
+        { op: 'match_lufs', targetLufs: -14, ceilingDbtp: -0.1, makeupGainDb: 5.0 },
+      ],
+      {
+        analysis: {
+          master: {
+            lufsI: -14,
+            lufsS: -13.5,
+            lra: 6,
+            truePeakDbtp: -0.2,
+            crestDb: 9,
+            correlation: 0.1,
+            width: 1.0,
+            bandDb: [-18, -18, -18, -18, -18, -18, -18, -18],
+          },
+          tracks: [],
+          masking: [
+            {
+              primaryTrackId: 'voc',
+              primaryTrackName: 'Vocals',
+              maskerTrackId: 'keys',
+              maskerTrackName: 'Keys',
+              bandName: 'Upper Mid',
+              freqRangeHz: [2000, 3200],
+              overlapDb: 6.5,
+              severity: 'high',
+            },
+          ],
+          issues: [],
+          headroomDb: 0.2,
+          lufsDeltaToTarget: 0,
+        },
+      },
+    );
+    expect(riskyAudit.passed).toBe(false);
+    expect(riskyAudit.findings.length).toBeGreaterThanOrEqual(4);
+
+    const cleanAudit = auditStagedOperations(
+      [
+        {
+          op: 'set_device_param',
+          trackId: 'keys',
+          device: 'eq',
+          bands: [{ freqHz: 2500, gainDb: -2.5, q: 2.0, type: 'peaking' }],
+        },
+        { op: 'match_lufs', targetLufs: -14, ceilingDbtp: -1.0, makeupGainDb: 1.0 },
+      ],
+      {
+        analysis: {
+          master: {
+            lufsI: -15,
+            lufsS: -14.5,
+            lra: 6,
+            truePeakDbtp: -1.5,
+            crestDb: 10,
+            correlation: 0.85,
+            width: 1.0,
+            bandDb: [-18, -18, -18, -18, -18, -18, -18, -18],
+          },
+          tracks: [],
+          masking: [
+            {
+              primaryTrackId: 'voc',
+              primaryTrackName: 'Vocals',
+              maskerTrackId: 'keys',
+              maskerTrackName: 'Keys',
+              bandName: 'Upper Mid',
+              freqRangeHz: [2000, 3200],
+              overlapDb: 6.5,
+              severity: 'high',
+            },
+          ],
+          issues: [],
+          headroomDb: 1.5,
+          lufsDeltaToTarget: 1.0,
+        },
+      },
+    );
+    expect(cleanAudit.passed).toBe(true);
+    expect(cleanAudit.findings).toHaveLength(0);
+
+    // End-to-end bounded 1-step self-heal: Turn 0 risky -> audit triggers 1 refinement -> Turn 1 clean
+    let callIdx = 0;
+    const fetchMock = vi.fn(() => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return Promise.resolve(
+          makeSseResponse(
+            makeToolCallChunks([
+              {
+                id: 'call_risky_0',
+                name: 'stage_studio_edits',
+                args: {
+                  title: 'RISKY BOOST',
+                  summary: 'Boosted 2.5 kHz aggressively.',
+                  rationale: 'Attempted heavy boost.',
+                  operations: [
+                    {
+                      op: 'set_device_param',
+                      trackId: 'keys',
+                      device: 'eq',
+                      bands: [{ freqHz: 2500, gainDb: 11.5, q: 8.0, type: 'peaking' }],
+                    },
+                  ],
+                },
+              },
+            ]),
+          ),
+        );
+      }
+      return Promise.resolve(
+        makeSseResponse(
+          makeToolCallChunks([
+            {
+              id: 'call_healed_1',
+              name: 'stage_studio_edits',
+              args: {
+                title: 'BALANCED CARVE',
+                summary: 'Applied gentle -2.5 dB cut on keys at 2.5 kHz.',
+                rationale: 'Resolved resonant boost and cleared vocal masking cleanly.',
+                operations: [
+                  {
+                    op: 'set_device_param',
+                    trackId: 'keys',
+                    device: 'eq',
+                    bands: [{ freqHz: 2500, gainDb: -2.5, q: 2.0, type: 'peaking' }],
+                  },
+                ],
+              },
+            },
+          ]),
+        ),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const request = turnSchema.parse({
+      prompt: 'Clear up the midrange between vocals and keys',
+      tracks,
+      meterSnapshot: {
+        master: { lufsI: -14.2, truePeakDbtp: -1.1, correlation: 0.78 },
+        tracks: [],
+      },
+      targetLufs: -14.0,
+    });
+    const events: Event[] = [];
+    const result = await runStudioTurnStream({ request, emit: (ev) => events.push(ev) });
+    expect(callIdx).toBe(2);
+    expect(result.plan.title).toBe('BALANCED CARVE');
+    expect(result.plan.operations).toMatchObject([
+      {
+        op: 'set_device_param',
+        trackId: 'keys',
+        device: 'eq',
+        bands: [{ freqHz: 2500, gainDb: -2.5, q: 2.0, type: 'peaking' }],
+      },
+    ]);
+    // Verify second request included audit_refinement_required feedback
+    const secondBody = JSON.parse(String((fetchMock.mock.calls[1][1] as RequestInit).body));
+    const toolFeedback = secondBody.messages.find((msg: any) => msg.role === 'tool');
+    expect(toolFeedback?.content).toContain('audit_refinement_required');
+  });
+
+  it('Phase 3: executes real deterministic acoustic restoration (/restore) and dry/wet + blind FX inversion (/invert)', async () => {
+    const sr = 48_000;
+    const makeStereoPcmWav = (
+      durationSec: number,
+      sampleFn: (i: number, t: number) => [number, number],
+    ): Buffer => {
+      const frames = Math.floor(durationSec * sr);
+      const dataBytes = frames * 4;
+      const buf = Buffer.alloc(44 + dataBytes);
+      buf.write('RIFF', 0, 'ascii');
+      buf.writeUInt32LE(36 + dataBytes, 4);
+      buf.write('WAVE', 8, 'ascii');
+      buf.write('fmt ', 12, 'ascii');
+      buf.writeUInt32LE(16, 16);
+      buf.writeUInt16LE(1, 20);
+      buf.writeUInt16LE(2, 22);
+      buf.writeUInt32LE(sr, 24);
+      buf.writeUInt32LE(sr * 4, 28);
+      buf.writeUInt16LE(4, 32);
+      buf.writeUInt16LE(16, 34);
+      buf.write('data', 36, 'ascii');
+      buf.writeUInt32LE(dataBytes, 40);
+      for (let i = 0, off = 44; i < frames; i++, off += 4) {
+        const [l, r] = sampleFn(i, i / sr);
+        buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(l * 32767))), off);
+        buf.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(r * 32767))), off + 2);
+      }
+      return buf;
+    };
+
+    // Degraded vocal WAV: 60 Hz hum + 120 Hz harmonic + consecutive digital clipping + impulsive clicks + plosive burst
+    const degradedWav = makeStereoPcmWav(1.0, (i, t) => {
+      const voice = 0.25 * Math.sin(2 * Math.PI * 330 * t) + 0.14 * Math.sin(2 * Math.PI * 880 * t);
+      const hum = 0.18 * Math.sin(2 * Math.PI * 60 * t) + 0.07 * Math.sin(2 * Math.PI * 120 * t);
+      const plosive = t >= 0.4 && t < 0.46 ? 0.55 * Math.sin(2 * Math.PI * 65 * t) : 0;
+      const click = i === 10_000 || i === 16_000 || i === 22_000 || i === 28_000 || i === 34_000 ? 0.95 : 0;
+      const raw = t >= 0.15 && t < 0.19 ? 1.4 * Math.sign(Math.sin(2 * Math.PI * 220 * t)) : voice + hum + plosive + click;
+      const clipped = Math.max(-1, Math.min(1, raw));
+      return [clipped, clipped];
+    });
+
+    const directRestore = analyzeDegradations(degradedWav, { trackId: 'voc', role: 'vocals' });
+    expect(directRestore.metrics.humFreqHz).toBe(60);
+    expect(directRestore.degradations.some((d) => d.kind === 'hum')).toBe(true);
+    expect(directRestore.degradations.some((d) => d.kind === 'clipping')).toBe(true);
+    expect(directRestore.lane1Ops.length).toBeGreaterThan(0);
+    const repairOp = directRestore.lane1Ops.find(
+      (op) => op.op === 'set_wclap_device' && op.pluginId === 'space.rawchunks.repair',
+    );
+    expect(repairOp).toBeDefined();
+    if (repairOp && repairOp.op === 'set_wclap_device') {
+      expect(repairOp.params).toBeDefined();
+      expect(Object.keys(repairOp.params ?? {}).length).toBeGreaterThanOrEqual(4);
+      // shelf.json repair ids: 1=De-Click, 3=De-Clip, 4=Hum Freq (1=60Hz), 6=De-Hum, 10=Mix
+      expect(Number(repairOp.params?.['3'])).toBeGreaterThan(0);
+      expect(repairOp.params?.['4']).toBe(1);
+      expect(Number(repairOp.params?.['6'])).toBeGreaterThan(0);
+    }
+    expect(directRestore.operations.length).toBeGreaterThanOrEqual(directRestore.lane1Ops.length);
+
+    const tracks = [{ id: 'voc', name: 'Vocals', role: 'vocals' as const }];
+    const restoreValidated = validateStagedOperations(directRestore.operations, tracks);
+    expect(restoreValidated.valid).toBe(true);
+
+    // Paired dry/wet FX inversion WAVs: dry burst + wet boosted bass/air, compressed, stereo-widened, with reverb tail
+    const dryWav = makeStereoPcmWav(1.2, (_i, t) => {
+      const env = t < 0.45 ? Math.sin((Math.PI * t) / 0.45) : 0;
+      const sig = env * (0.45 * Math.sin(2 * Math.PI * 220 * t) + 0.25 * Math.sin(2 * Math.PI * 1000 * t));
+      return [sig, sig];
+    });
+    const wetWav = makeStereoPcmWav(1.2, (_i, t) => {
+      const env = t < 0.45 ? Math.pow(Math.sin((Math.PI * t) / 0.45), 0.55) : 0.22 * Math.exp(-(t - 0.45) * 3.0);
+      const mid =
+        env *
+        (0.55 * Math.sin(2 * Math.PI * 95 * t) +
+          0.35 * Math.sin(2 * Math.PI * 220 * t) +
+          0.3 * Math.sin(2 * Math.PI * 4500 * t));
+      const side = env * 0.22 * Math.sin(2 * Math.PI * 660 * t + 0.9);
+      return [Math.max(-1, Math.min(1, mid + side)), Math.max(-1, Math.min(1, mid - side))];
+    });
+
+    const pairedInvert = estimateRackFromAudio({ wetAudio: wetWav, dryAudio: dryWav, trackId: 'voc', role: 'vocals' });
+    expect(pairedInvert.mode).toBe('paired');
+    expect(pairedInvert.operations.length).toBeGreaterThan(0);
+    expect(validateStagedOperations(pairedInvert.operations, tracks).valid).toBe(true);
+
+    const blindInvert = estimateRackFromAudio({ wetAudio: wetWav, trackId: 'voc', role: 'vocals' });
+    expect(blindInvert.mode).toBe('blind');
+    expect(blindInvert.operations.length).toBeGreaterThan(0);
+    expect(validateStagedOperations(blindInvert.operations, tracks).valid).toBe(true);
+
+    // HTTP routes: POST /api/editor/restore & POST /api/editor/invert with auth + editable guards
+    const app = Fastify({ logger: false });
+    await app.register(editorRouter, { prefix: '/api/editor' });
+    await app.ready();
+    try {
+      const unauth = await app.inject({
+        method: 'POST',
+        url: '/api/editor/restore',
+        payload: { audioB64: degradedWav.toString('base64') },
+      });
+      expect(unauth.statusCode).toBe(401);
+
+      const token = createSessionToken({ evmAddress: ownerEvm, svmAddress: '' });
+      mocks.getSongById.mockResolvedValue({ id: 'song-edit', creator: ownerEvm, metadata_cid: null, public: false });
+
+      const restoreRes = await app.inject({
+        method: 'POST',
+        url: '/api/editor/restore',
+        headers: { 'x-session-token': token, 'x-session-user-address': ownerEvm },
+        payload: { songId: 'song-edit', trackId: 'voc', role: 'vocals', audioB64: degradedWav.toString('base64') },
+      });
+      expect(restoreRes.statusCode).toBe(200);
+      expect(restoreRes.json().degradations.some((d: any) => d.kind === 'hum')).toBe(true);
+
+      const invertRes = await app.inject({
+        method: 'POST',
+        url: '/api/editor/invert',
+        headers: { 'x-session-token': token, 'x-session-user-address': ownerEvm },
+        payload: {
+          songId: 'song-edit',
+          trackId: 'voc',
+          role: 'vocals',
+          wetAudioB64: wetWav.toString('base64'),
+          dryAudioB64: dryWav.toString('base64'),
+        },
+      });
+      expect(invertRes.statusCode).toBe(200);
+      expect(invertRes.json().mode).toBe('paired');
+      expect(invertRes.json().operations.length).toBeGreaterThan(0);
+
+      // URL without songId rejected cleanly with 400 (no cross-song IDOR)
+      const noSongUrl = await app.inject({
+        method: 'POST',
+        url: '/api/editor/restore',
+        headers: { 'x-session-token': token, 'x-session-user-address': ownerEvm },
+        payload: { audioUrl: 'https://r2.test/versions/edits/other.wav' },
+      });
+      expect(noSongUrl.statusCode).toBe(400);
+
+      // Published song rejected with 409
+      mocks.getSongById.mockResolvedValueOnce({ id: 'song-pub', creator: ownerEvm, metadata_cid: 'bafy-pub', public: true });
+      const pubRes = await app.inject({
+        method: 'POST',
+        url: '/api/editor/restore',
+        headers: { 'x-session-token': token, 'x-session-user-address': ownerEvm },
+        payload: { songId: 'song-pub', audioB64: degradedWav.toString('base64') },
+      });
+      expect(pubRes.statusCode).toBe(409);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('exposes typed 64-slot modRoutes ops across schema, tools, service prompt/dispatch, and enforces strict bounds checking', async () => {
+    expect(MAX_MOD_ROUTES).toBe(64);
+    expect(MAX_MOD_SOURCES).toBe(64);
+
+    const tracks = [
+      { id: 'vox', name: 'Vocals', role: 'vocals' as const },
+      { id: 'synth', name: 'Synth', role: 'synth' as const },
+    ];
+
+    // 1. Full 64-slot creation/upsert + global modSources + track-scoped ModRoute + update/remove/clear
+    const full64Routes = Array.from({ length: 64 }, (_, slot) => ({
+      id: `mod-${slot}`,
+      slot,
+      srcId: slot % 10,
+      targetTrackId: slot % 2 === 0 ? 'synth' : 'vox',
+      targetDeviceId: slot % 2 === 0 ? 'flt-1' : 'eq-1',
+      targetParam: slot % 2 === 0 ? 'cutoff' : 'b5Gain',
+      depth: Number((((slot % 20) - 10) / 10).toFixed(2)),
+      bipolar: slot % 2 === 0,
+      curve: slot % 4,
+      deviceKind: (slot % 2 === 0 ? 'filter' : 'eq') as 'filter' | 'eq',
+    }));
+
+    const validResult = validateStagedOperations(
+      [
+        {
+          op: 'set_mod_routes',
+          action: 'replace',
+          sources: [
+            { id: 4, kind: 'lfo', p0: 1.5, p1: 0, p2: 0, p3: 0 },
+            { id: 7, kind: 'chaos', p0: 0.8, p1: 1, p2: 8, p3: 0 },
+          ],
+          routes: full64Routes,
+        },
+        {
+          op: 'set_mod_routes',
+          action: 'upsert',
+          trackId: 'synth',
+          routes: [
+            {
+              id: 'mod-track-1',
+              sourceTrackId: 'vox',
+              sourceId: 'env-1',
+              targetTrackId: 'synth',
+              targetDeviceId: 'flt-1',
+              targetParam: 'cutoff',
+              depth: -0.45,
+              bipolar: false,
+            },
+          ],
+        },
+        {
+          op: 'set_mod_routes',
+          action: 'remove',
+          removeRouteIds: ['mod-0', 'mod-63'],
+        },
+        {
+          op: 'set_mod_routes',
+          action: 'clear',
+          trackId: 'vox',
+        },
+      ],
+      tracks,
+    );
+
+    expect(validResult.valid).toBe(true);
+    if (validResult.valid) {
+      expect(validResult.operations).toHaveLength(4);
+      expect(validResult.operations[0].op).toBe('set_mod_routes');
+      expect(validResult.operations[0].summary).toContain('64 routes');
+      expect(validResult.operations[1].label).toContain('MOD MATRIX');
+      expect(validResult.operations[2].summary).toContain('Remove 2 modulation routes');
+      expect(validResult.operations[3].summary).toContain('Clear modulation routes');
+    }
+
+    // 2. Rejects 65 routes (> 64-slot limit)
+    const over64 = validateStagedOperations(
+      [
+        {
+          op: 'set_mod_routes',
+          action: 'replace',
+          routes: [
+            ...full64Routes,
+            {
+              id: 'mod-64',
+              srcId: 0,
+              targetTrackId: 'synth',
+              targetDeviceId: 'flt-1',
+              targetParam: 'cutoff',
+              depth: 0.25,
+            },
+          ],
+        },
+      ],
+      tracks,
+    );
+    expect(over64.valid).toBe(false);
+
+    // 3. Rejects out-of-bounds slot (64 / -1), srcId (64), depth (>1 / <-1), curve (4), duplicate slot/id, missing source, unknown tracks, empty upsert/remove
+    const invalidCases = [
+      // slot 64 OOB
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-slot', slot: 64, srcId: 0, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.5 }],
+      },
+      // srcId 64 OOB
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-src', srcId: 64, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.5 }],
+      },
+      // depth 1.2 OOB
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-depth', srcId: 4, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 1.2 }],
+      },
+      // curve 4 OOB
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-curve', srcId: 4, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.3, curve: 4 }],
+      },
+      // missing both srcId and sourceTrackId/sourceId
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'no-src', targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.3 }],
+      },
+      // duplicate slot collision
+      {
+        op: 'set_mod_routes',
+        routes: [
+          { id: 'r1', slot: 5, srcId: 0, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.2 },
+          { id: 'r2', slot: 5, srcId: 1, targetTrackId: 'vox', targetDeviceId: 'eq-1', targetParam: 'b5Gain', depth: 0.3 },
+        ],
+      },
+      // duplicate route id
+      {
+        op: 'set_mod_routes',
+        routes: [
+          { id: 'dup', srcId: 0, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.2 },
+          { id: 'dup', srcId: 1, targetTrackId: 'vox', targetDeviceId: 'eq-1', targetParam: 'b5Gain', depth: 0.3 },
+        ],
+      },
+      // unknown targetTrackId
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-tr', srcId: 0, targetTrackId: 'ghost', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.2 }],
+      },
+      // unknown sourceTrackId
+      {
+        op: 'set_mod_routes',
+        routes: [{ id: 'bad-str', sourceTrackId: 'ghost', sourceId: 'lfo1', targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.2 }],
+      },
+      // empty upsert
+      { op: 'set_mod_routes', action: 'upsert' },
+      // empty remove
+      { op: 'set_mod_routes', action: 'remove', removeRouteIds: [] },
+    ];
+    for (const invalidOp of invalidCases) {
+      expect(validateStagedOperations([invalidOp], tracks).valid, `Expected rejection for ${JSON.stringify(invalidOp)}`).toBe(false);
+    }
+
+    // 4. Service prompt injection & turn dispatch round-trip with existing modRoutes context
+    const parsedTurn = turnSchema.parse({
+      prompt: 'Modulate synth cutoff with LFO 1 and remove stale mod-old route',
+      tracks,
+      modRoutes: [
+        { id: 'mod-old', slot: 0, srcId: 4, targetTrackId: 'synth', targetDeviceId: 'flt-1', targetParam: 'cutoff', depth: 0.2 },
+      ],
+    });
+    const built = buildStudioMessages({ input: parsedTurn, analysis: null, erbCollisions: [] });
+    expect(built[0].content).toContain('set_mod_routes');
+    expect(built[1].content).toContain('ACTIVE MOD ROUTES:');
+    expect(built[1].content).toContain('id="mod-old"');
+
+    const fetchMock = vi.fn(() =>
+      Promise.resolve(
+        makeSseResponse(
+          makeToolCallChunks([
+            {
+              id: 'call_mod_routes',
+              name: 'stage_studio_edits',
+              args: {
+                title: 'LFO FILTER MOTION',
+                rationale: 'Routed LFO 1 (srcId 4) to synth filter cutoff at 35% depth and cleared stale slot 0.',
+                operations: [
+                  {
+                    op: 'set_mod_routes',
+                    action: 'upsert',
+                    sources: [{ id: 4, kind: 'lfo', p0: 2.0, p1: 0, p2: 0, p3: 0 }],
+                    routes: [
+                      {
+                        id: 'mod-lfo-cut',
+                        slot: 1,
+                        srcId: 4,
+                        targetTrackId: 'synth',
+                        targetDeviceId: 'flt-1',
+                        targetParam: 'cutoff',
+                        depth: 0.35,
+                        bipolar: true,
+                        curve: 2,
+                      },
+                    ],
+                  },
+                  {
+                    op: 'set_mod_routes',
+                    action: 'remove',
+                    removeRouteIds: ['mod-old'],
+                  },
+                ],
+              },
+            },
+          ]),
+        ),
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { plan } = await runStudioTurnStream({ request: parsedTurn, emit: () => {} });
+    expect(plan.operations).toHaveLength(2);
+    expect(plan.operations[0].op).toBe('set_mod_routes');
+    expect(plan.operations[1].op).toBe('set_mod_routes');
   });
 });

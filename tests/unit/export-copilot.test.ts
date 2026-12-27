@@ -85,7 +85,7 @@ vi.mock('../../export/iamf.js', async (importOriginal) => {
   };
 });
 
-import { encodeIamfMp4, parseIamfMp4 } from '../../export/iamf.js';
+import { ADM_MAX_CHANNELS, admSceneSchema, encodeAdmWav, encodeIamfMp4, iamfSceneSchema, parseAdmWav, parseIamfMp4 } from '../../export/iamf.js';
 import { createExportServer } from '../../export/index.js';
 import { exportEditingRoutes } from '../../editing/export.js';
 import { runDspTask, shutdownDspPool } from '../../editing/pool.js';
@@ -102,8 +102,8 @@ import {
   type DecisionsClientLike,
 } from '../../agents/editor/critic.js';
 import {
-  clearLocalAuditTokens,
   mintAuditToken,
+  setAuditTokenStore,
 } from '../../agents/editor/service.js';
 import { editorRouter } from '../../agents/editor/router.js';
 import { DEVICES, turnSchema } from '../../agents/editor/schema.js';
@@ -136,17 +136,32 @@ const savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
   vi.clearAllMocks();
+  const auditTokens = new Map<string, any>();
+  setAuditTokenStore({
+    write: async (turnId, record) => {
+      auditTokens.set(turnId, { ...record });
+    },
+    consume: async (turnId, normalizedUser, songId) => {
+      const data = auditTokens.get(turnId);
+      if (!data) throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
+      if (data.userAddress !== normalizedUser) throw Object.assign(new Error('Audit token does not belong to this user'), { statusCode: 403 });
+      if (songId && data.songId && data.songId !== songId) throw Object.assign(new Error('Audit token does not belong to this song'), { statusCode: 403 });
+      if (data.consumed) throw Object.assign(new Error('Audit token has already been used'), { statusCode: 403 });
+      data.consumed = true;
+      return { ...data };
+    },
+  });
   m.isProvenanceConfigured.mockReturnValue(false);
   m.loadProvenanceMaterials.mockReturnValue(null);
   m.runDspTask.mockReset();
   m.encodeIamfAsync.mockReset();
-  clearLocalAuditTokens();
   savedEnv.ACESTEP_API_KEY = process.env.ACESTEP_API_KEY;
   savedEnv.EXPORT_API_URL = process.env.EXPORT_API_URL;
   delete process.env.EXPORT_API_URL;
 });
 
 afterEach(() => {
+  setAuditTokenStore(null);
   if (savedEnv.ACESTEP_API_KEY === undefined) delete process.env.ACESTEP_API_KEY;
   else process.env.ACESTEP_API_KEY = savedEnv.ACESTEP_API_KEY;
   if (savedEnv.EXPORT_API_URL === undefined) delete process.env.EXPORT_API_URL;
@@ -244,6 +259,56 @@ describe('Phase 5 IAMF v2.0.0 / OAR v1.0 Spatial Export Service', () => {
     expect(parsed.sampleCount).toBeGreaterThan(0);
   });
 
+  it('supports up to 128-channel ITU-R_BS.2076-3 ADM BWF while rejecting 129-ch ADM and preserving 28-ch IAMF v2.0.0 cap', () => {
+    expect(ADM_MAX_CHANNELS).toBe(128);
+    const makeObjects = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: `obj-${i}`,
+        name: `Object ${i}`,
+        azimuthDeg: -160 + ((i * 320) / Math.max(1, count)),
+        elevationDeg: (i % 4) * 10,
+        distance: 1.0,
+        spread: 0.05,
+      }));
+
+    // 1. 128-ch ADM BWF (2-ch stereo bed + 126 objects) encodes & parses with ITU-R_BS.2076-3
+    const adm128 = encodeAdmWav({
+      title: '128ch Broadcast Master',
+      sampleRate: 48000,
+      bitDepth: 16,
+      container: 'rf64',
+      durationSec: 0.04,
+      bed: { kind: 'stereo', label: 'Stereo Bed', gainDb: 0 },
+      objects: makeObjects(126),
+    });
+    expect(adm128.channels).toBe(128);
+    expect(adm128.bedChannels).toBe(2);
+    expect(adm128.objectCount).toBe(126);
+    expect(adm128.chnaTracks).toBe(128);
+    const parsedAdm = parseAdmWav(adm128.buffer);
+    expect(parsedAdm.hasChna).toBe(true);
+    expect(parsedAdm.hasAxml).toBe(true);
+    expect(parsedAdm.chnaTracks).toBe(128);
+    expect(parsedAdm.axml).toContain('version="ITU-R_BS.2076-3"');
+    expect(parsedAdm.axml).toContain('ATU_00000128');
+
+    // 2. 129-ch ADM BWF fails closed at schema level (7.1.4 bed 12ch + 117 objects = 129ch)
+    const adm129 = admSceneSchema.safeParse({
+      title: '129ch Too Wide',
+      bed: { kind: '7.1.4', label: 'Bed', gainDb: 0 },
+      objects: makeObjects(117),
+    });
+    expect(adm129.success).toBe(false);
+
+    // 3. IAMF v2.0.0 strictly enforces 28-channel Advanced-2 cap (16ch 3OA + 13 objects = 29ch rejected)
+    const iamf29 = iamfSceneSchema.safeParse({
+      title: '29ch IAMF Invalid',
+      bed: { kind: 'hoa', order: 3, label: '3OA', gainDb: 0 },
+      objects: makeObjects(13),
+    });
+    expect(iamf29.success).toBe(false);
+  });
+
   it('enforces fail-closed auth on standalone export service, hardens k8s/export.yaml, and serves POST /export/iamf', async () => {
     delete process.env.ACESTEP_API_KEY;
     const srv = createExportServer();
@@ -253,16 +318,19 @@ describe('Phase 5 IAMF v2.0.0 / OAR v1.0 Spatial Export Service', () => {
       expect(health.statusCode).toBe(200);
       expect(health.json()).toMatchObject({ status: 'ok', format: 'iamf-v2.0.0', oar: 'v1.0' });
 
-      const unconfigured = await srv.inject({ method: 'POST', url: '/encode', payload: {} });
+      const legacyAlias = await srv.inject({ method: 'POST', url: '/encode', payload: {} });
+      expect(legacyAlias.statusCode).toBe(404);
+
+      const unconfigured = await srv.inject({ method: 'POST', url: '/v1/export/iamf', payload: {} });
       expect(unconfigured.statusCode).toBe(503);
 
       process.env.ACESTEP_API_KEY = 'export-test-secret';
-      const unauth = await srv.inject({ method: 'POST', url: '/encode', payload: {} });
+      const unauth = await srv.inject({ method: 'POST', url: '/v1/export/iamf', payload: {} });
       expect(unauth.statusCode).toBe(401);
 
       const okRes = await srv.inject({
         method: 'POST',
-        url: '/encode',
+        url: '/v1/export/iamf',
         headers: { authorization: 'Bearer export-test-secret' },
         payload: {
           title: 'Test Mix',
@@ -566,14 +634,14 @@ describe('Phase 5 IAMF v2.0.0 / OAR v1.0 Spatial Export Service', () => {
 });
 
 describe('Phase 6 Hybrid Mix Copilot (Stage 0/1/2)', () => {
-  it('supports filter, limiter (excluding fake clipper), set_bus_routing, priorTurns, and aggregates <=120-token user style priors', async () => {
+  it('supports filter, limiter, clipper (dynamic @rawchunks/dsp@0.5.0 devices), set_bus_routing, priorTurns, and aggregates <=120-token user style priors', async () => {
     expect(DEVICES).toContain('filter');
     expect(DEVICES).toContain('limiter');
     expect(DEVICES).toContain('exciter');
-    expect(DEVICES).not.toContain('clipper');
+    expect(DEVICES).toContain('clipper');
     expect(DEVICES).not.toContain('spatial');
     expect(DEVICES).not.toContain('synth');
-    expect(DEVICES).toHaveLength(11);
+    expect(DEVICES).toHaveLength(14);
 
     const parsedTurn = turnSchema.parse({
       prompt: 'Tighten drums and route vocals to group1',
@@ -584,11 +652,11 @@ describe('Phase 6 Hybrid Mix Copilot (Stage 0/1/2)', () => {
     expect(parsedTurn.branchId).toBe('br-preview');
     expect(parsedTurn.priorTurns).toHaveLength(1);
 
-    // Fake 'clipper' device must be rejected by turn/op schema validation
+    // Non-existent device must still be rejected by turn/op schema validation
     expect(
       turnSchema.safeParse({
-        prompt: 'Add fake clipper',
-        priorTurns: [{ prompt: 'Clip', appliedOps: [{ op: 'add_device', trackId: 'master', device: 'clipper' }] }],
+        prompt: 'Add unknown device',
+        priorTurns: [{ prompt: 'Unknown', appliedOps: [{ op: 'add_device', trackId: 'master', device: 'nonexistent_fx' }] }],
         tracks: [{ id: 'vox', name: 'Vocals' }],
       }).success,
     ).toBe(false);
