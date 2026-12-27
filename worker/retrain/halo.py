@@ -55,31 +55,27 @@ FEAT_DIM = HALO_BANDS + 4  # 36
 
 URLS = {
     "vocalset": ["https://zenodo.org/records/1193957/files/VocalSet.zip?download=1"],
-    "jacrc": ["https://zenodo.org/records/6536490/files/JaCRC-recordings.zip?download=1"],
     "lada_uk": ["https://zenodo.org/records/7396774/files/dataset_lada_48khz.zip?download=1"],
     "vctk": [
         "https://huggingface.co/datasets/duanyu027/vctk_0.92/resolve/main/DS_10283_3443.zip",
         "https://datashare.ed.ac.uk/download/DS_10283_3443.zip",
     ],
     "libritts_dev": [
-        "https://openslr.trmal.net/resources/141/dev_clean.tar.gz",
         "https://openslr.elda.org/resources/141/dev_clean.tar.gz",
+        "https://openslr.trmal.net/resources/141/dev_clean.tar.gz",
     ],
     "libritts_test": [
-        "https://openslr.trmal.net/resources/141/test_clean.tar.gz",
         "https://openslr.elda.org/resources/141/test_clean.tar.gz",
+        "https://openslr.trmal.net/resources/141/test_clean.tar.gz",
     ],
-    "dns4_en_020": ["https://dns4public.blob.core.windows.net/dns4archive/datasets_fullband/clean_fullband/datasets_fullband.clean_fullband.read_speech_020_0.00_0.25.tar.bz2"],
-    "dns4_en_021": ["https://dns4public.blob.core.windows.net/dns4archive/datasets_fullband/clean_fullband/datasets_fullband.clean_fullband.read_speech_021_0.25_0.50.tar.bz2"],
-    "dns4_en_022": ["https://dns4public.blob.core.windows.net/dns4archive/datasets_fullband/clean_fullband/datasets_fullband.clean_fullband.read_speech_022_0.50_0.75.tar.bz2"],
     "openslr28": [
-        "https://openslr.trmal.net/resources/28/rirs_noises.zip",
         "https://openslr.elda.org/resources/28/rirs_noises.zip",
+        "https://openslr.trmal.net/resources/28/rirs_noises.zip",
         "https://www.openslr.org/resources/28/rirs_noises.zip",
     ],
     "musan": [
-        "https://openslr.trmal.net/resources/17/musan.tar.gz",
         "https://openslr.elda.org/resources/17/musan.tar.gz",
+        "https://openslr.trmal.net/resources/17/musan.tar.gz",
     ],
     "parirset_api": "https://huggingface.co/api/datasets/enricguso/parirset/tree/main",
     "parirset_base": "https://huggingface.co/datasets/enricguso/parirset/resolve/main",
@@ -127,7 +123,7 @@ def _download_mirrors(urls: list[str], dst: Path, max_time: int = 900) -> Path:
     raise RuntimeError(f"All mirrors failed for {dst.name}: {last_err}")
 
 
-def _safe_extract_zip(zpath: Path, dest: Path) -> None:
+def _safe_extract_zip(zpath: Path, dest: Path, skip_mic2: bool = False) -> None:
     dest_r = dest.resolve()
     dest_r.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zpath) as zf:
@@ -135,6 +131,12 @@ def _safe_extract_zip(zpath: Path, dest: Path) -> None:
             rel = info.filename.replace("\\", "/")
             if rel.startswith("/") or ".." in Path(rel).parts or ((info.external_attr >> 16) & 0o170000) == 0o120000:
                 continue
+            low = rel.lower()
+            if not info.is_dir():
+                if not (low.endswith(".wav") or low.endswith(".flac") or low.endswith(".zip")):
+                    continue
+                if skip_mic2 and "mic2" in Path(rel).name.lower():
+                    continue
             out = (dest_r / rel).resolve()
             if not out.is_relative_to(dest_r):
                 continue
@@ -146,9 +148,10 @@ def _safe_extract_zip(zpath: Path, dest: Path) -> None:
                     shutil.copyfileobj(s, d)
 
 
-def _safe_extract_tar(tpath: Path, dest: Path, dns4_librivox_only: bool = False) -> None:
+def _safe_extract_tar(tpath: Path, dest: Path, skip_speech_dir: bool = False) -> None:
     dest_r = dest.resolve()
     dest_r.mkdir(parents=True, exist_ok=True)
+    music_kept = 0
     with tarfile.open(tpath, "r:*") as tf:
         for m in tf:
             rel = m.name.replace("\\", "/")
@@ -157,10 +160,13 @@ def _safe_extract_tar(tpath: Path, dest: Path, dns4_librivox_only: bool = False)
             low = rel.lower()
             if not (low.endswith(".wav") or low.endswith(".flac")):
                 continue
-            if dns4_librivox_only:
-                # Hard commercial-clean guard from corpus.py:1927: LibriVox PD `book_*` ONLY (zero PTDB-TUG/SA)
-                if "ptdb" in low or "book_" not in Path(rel).name.lower():
+            if skip_speech_dir:
+                if "/speech/" in low:
                     continue
+                if "/music/" in low:
+                    if music_kept >= 140 or m.size > 25_000_000:
+                        continue
+                    music_kept += 1
             out = (dest_r / rel).resolve()
             if not out.is_relative_to(dest_r):
                 continue
@@ -171,14 +177,25 @@ def _safe_extract_tar(tpath: Path, dest: Path, dns4_librivox_only: bool = False)
                     shutil.copyfileobj(fobj, d)
 
 
+_DECODE_CACHE: dict[str, np.ndarray] = {}
+
+
 def _decode_audio_48k(path: Path) -> np.ndarray | None:
+    key = str(path)
+    cached = _DECODE_CACHE.get(key)
+    if cached is not None:
+        return cached
     try:
         import miniaudio
 
-        dec = miniaudio.decode_file(str(path), output_format=miniaudio.SampleFormat.FLOAT32, nchannels=1, sample_rate=SR)
+        dec = miniaudio.decode_file(key, output_format=miniaudio.SampleFormat.FLOAT32, nchannels=1, sample_rate=SR)
         arr = np.frombuffer(dec.samples, dtype=np.float32).copy()
         if arr.size < SR // 2 or not np.all(np.isfinite(arr)):
             return None
+        if arr.size <= SR * 20:
+            if len(_DECODE_CACHE) >= 192:
+                _DECODE_CACHE.pop(next(iter(_DECODE_CACHE)))
+            _DECODE_CACHE[key] = arr
         return arr
     except Exception:
         return None
@@ -194,28 +211,41 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     if manifest_path.exists():
         return json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    # 1. Parallel downloads of verified clean-room archives via fast mirrors (silent curl, zero SIGPIPE)
-    jobs = [
-        ("vocalset", URLS["vocalset"], dl / "VocalSet.zip", 420),
-        ("lada_uk", URLS["lada_uk"], dl / "lada_uk.zip", 420),
-        ("openslr28", URLS["openslr28"], dl / "rirs_noises.zip", 480),
-        ("musan", URLS["musan"], dl / "musan.tar.gz", 600),
-        ("libritts_dev", URLS["libritts_dev"], dl / "libritts_dev.tar.gz", 240),
-        ("libritts_test", URLS["libritts_test"], dl / "libritts_test.tar.gz", 240),
-        ("dns4_020", URLS["dns4_en_020"], dl / "dns4_020.tar.bz2", 420),
-        ("dns4_021", URLS["dns4_en_021"], dl / "dns4_021.tar.bz2", 420),
-        ("dns4_022", URLS["dns4_en_022"], dl / "dns4_022.tar.bz2", 420),
-        ("vctk", URLS["vctk"], dl / "vctk.zip", 600),
-        ("jacrc", URLS["jacrc"], dl / "jacrc.zip", 480),
+    # 1. Stream-download, immediately extract, and immediately unlink raw archives (keeps peak tmpfs < 24 GiB)
+    archive_jobs = [
+        ("vctk", URLS["vctk"], dl / "vctk.zip", "zip", True, 1200),
+        ("vocalset", URLS["vocalset"], dl / "VocalSet.zip", "zip", False, 1200),
+        ("lada_uk", URLS["lada_uk"], dl / "lada_uk.zip", "zip", False, 1200),
+        ("openslr28", URLS["openslr28"], dl / "rirs_noises.zip", "zip", False, 1200),
+        ("libritts_dev", URLS["libritts_dev"], dl / "libritts_dev.tar.gz", "tar", False, 1200),
+        ("libritts_test", URLS["libritts_test"], dl / "libritts_test.tar.gz", "tar", False, 1200),
+        ("musan", URLS["musan"], dl / "musan.tar.gz", "tar", True, 1500),
     ]
-    print(f"[halo] Downloading {len(jobs)} commercial-clean corpora + PaRIRset in parallel...", flush=True)
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {ex.submit(_download_mirrors, u, p, mt): k for k, u, p, mt in jobs}
+
+    def _fetch_and_extract(spec: tuple[str, list[str], Path, str, bool, int]) -> str:
+        k, urls, dst, kind, filt, mt = spec
+        p = _download_mirrors(urls, dst, max_time=mt)
+        mb = p.stat().st_size / (1024 * 1024)
+        print(f"[halo] Downloaded {k} ({mb:.1f} MiB) -> extracting...", flush=True)
+        if kind == "zip":
+            _safe_extract_zip(p, ext / k, skip_mic2=filt)
+            if k == "vctk":
+                for inner in list((ext / k).rglob("*.zip")):
+                    _safe_extract_zip(inner, ext / k / "inner", skip_mic2=True)
+                    inner.unlink(missing_ok=True)
+        else:
+            _safe_extract_tar(p, ext / k, skip_speech_dir=filt)
+        p.unlink(missing_ok=True)
+        print(f"[halo] Staged & unlinked archive {k}", flush=True)
+        return k
+
+    print(f"[halo] Streaming {len(archive_jobs)} commercial-clean corpora + PaRIRset (extract+unlink in parallel)...", flush=True)
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(_fetch_and_extract, sp): sp[0] for sp in archive_jobs}
         for fut in futs:
             k = futs[fut]
             try:
-                p = fut.result()
-                print(f"[halo] Downloaded {k} ({p.stat().st_size / (1024*1024):.1f} MiB)", flush=True)
+                fut.result()
             except Exception as err:
                 print(f"[halo] WARN optional corpus {k} failed: {err}", flush=True)
 
@@ -230,33 +260,6 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
             list(ex.map(lambda rp: _download_curl(f"{URLS['parirset_base']}/{rp}", parir_dir / Path(rp).name), wav_paths))
     except Exception as err:
         print(f"[halo] WARN PaRIRset fetch: {err}", flush=True)
-
-    # Extract all downloaded archives safely
-    for zname, sub in [("VocalSet.zip", "vocalset"), ("lada_uk.zip", "lada_uk"), ("rirs_noises.zip", "openslr28"), ("vctk.zip", "vctk"), ("jacrc.zip", "jacrc")]:
-        zp = dl / zname
-        if zp.exists():
-            print(f"[halo] Extracting {zname}...", flush=True)
-            _safe_extract_zip(zp, ext / sub)
-            # VCTK inner zip if present
-            if sub == "vctk":
-                for inner in list((ext / sub).rglob("*.zip")):
-                    _safe_extract_zip(inner, ext / sub / "inner")
-                    inner.unlink(missing_ok=True)
-            zp.unlink(missing_ok=True)
-
-    for tname, sub, dns_only in [
-        ("musan.tar.gz", "musan", False),
-        ("libritts_dev.tar.gz", "libritts_dev", False),
-        ("libritts_test.tar.gz", "libritts_test", False),
-        ("dns4_020.tar.bz2", "dns4_020", True),
-        ("dns4_021.tar.bz2", "dns4_021", True),
-        ("dns4_022.tar.bz2", "dns4_022", True),
-    ]:
-        tp = dl / tname
-        if tp.exists():
-            print(f"[halo] Extracting {tname}...", flush=True)
-            _safe_extract_tar(tp, ext / sub, dns4_librivox_only=dns_only)
-            tp.unlink(missing_ok=True)
 
     # Build strictly speaker/singer-disjoint splits via deterministic hash of speaker ID
     clean_train: list[dict[str, str]] = []
@@ -509,6 +512,27 @@ class QDenseSTE(nn.Module):
         return struct.pack("<f", sc) + wi.tobytes() + bi.tobytes()
 
 
+def _halo_gru_scan(
+    xi_z: torch.Tensor,
+    xi_r: torch.Tensor,
+    xi_n: torch.Tensor,
+    wr_zr: torch.Tensor,
+    wr_n: torch.Tensor,
+) -> torch.Tensor:
+    bsz, n_t, h = xi_z.shape
+    state = torch.zeros((bsz, h), device=xi_z.device, dtype=xi_z.dtype)
+    outs: list[torch.Tensor] = []
+    for t in range(n_t):
+        hzr = torch.matmul(state, wr_zr)
+        hz, hr = hzr.chunk(2, dim=-1)
+        z = torch.sigmoid(xi_z[:, t] + hz)
+        r = torch.sigmoid(xi_r[:, t] + hr) * state
+        cand = torch.tanh(xi_n[:, t] + torch.matmul(r, wr_n))
+        state = z * state + (1.0 - z) * cand
+        outs.append(state)
+    return torch.stack(outs, dim=1)
+
+
 class HaloQGruCellSTE(nn.Module):
     """EXACT mirror of `halo.rs::QGru::step` (`r * h` applied BEFORE `W_hn`!)."""
 
@@ -529,7 +553,7 @@ class HaloQGruCellSTE(nn.Module):
 
     def forward(self, x_seq: torch.Tensor, qat: bool) -> torch.Tensor:
         # x_seq: [B, T, H]
-        bsz, n_t, h = x_seq.shape
+        h = self.dim
         if qat:
             sc = self._scale()
             wi = ste_quant_i8(self.wi, sc)
@@ -538,23 +562,9 @@ class HaloQGruCellSTE(nn.Module):
         else:
             wi, wr, b = self.wi, self.wr, self.b
 
-        # Precompute input projections [B, T, 3H]
         xi = x_seq @ wi + b
         xi_z, xi_r, xi_n = xi.chunk(3, dim=-1)
-        wr_zr = wr[:, : 2 * h]
-        wr_n = wr[:, 2 * h :]
-
-        state = torch.zeros(bsz, h, device=x_seq.device, dtype=x_seq.dtype)
-        outs = []
-        for t in range(n_t):
-            hzr = state @ wr_zr
-            hz, hr = hzr.chunk(2, dim=-1)
-            z = torch.sigmoid(xi_z[:, t] + hz)
-            r = torch.sigmoid(xi_r[:, t] + hr) * state
-            cand = torch.tanh(xi_n[:, t] + r @ wr_n)
-            state = z * state + (1.0 - z) * cand
-            outs.append(state)
-        return torch.stack(outs, dim=1)
+        return _halo_gru_scan(xi_z, xi_r, xi_n, wr[:, : 2 * h], wr[:, 2 * h :])
 
     def export_bytes(self) -> bytes:
         sc = float(self._scale().item())
@@ -964,6 +974,9 @@ def main() -> None:
     device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
 
     if local_rank == 0:
+        if not torch.cuda.is_available():
+            raise SystemExit("FATAL: CUDA GPU is required for HALO training (torch.cuda.is_available() == False)")
+        print(f"[halo] CUDA verified: {torch.cuda.device_count()}x {torch.cuda.get_device_name(0)}", flush=True)
         self_test()
         args.work_dir.mkdir(parents=True, exist_ok=True)
         stage_clean_corpora(args.data_dir)
@@ -972,7 +985,7 @@ def main() -> None:
 
     manifest = json.loads((args.data_dir / "halo_manifest.json").read_text(encoding="utf-8"))
     ds = HaloMixtureDataset(manifest["clean_train"], manifest["noises_train"], manifest["rirs_train"], size=args.steps * args.batch_size * world_size, seed=1337 + local_rank * 997)
-    loader = torch.utils.data.DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=8, pin_memory=True, drop_last=True, persistent_workers=True)
+    loader = torch.utils.data.DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=6, prefetch_factor=2, pin_memory=False, drop_last=True, persistent_workers=True)
 
     raw_model = HaloNet().to(device)
     model: nn.Module = nn.parallel.DistributedDataParallel(raw_model, device_ids=[local_rank]) if world_size > 1 else raw_model
