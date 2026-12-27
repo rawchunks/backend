@@ -100,6 +100,7 @@ vi.mock('../../agents/editor/router.js', () => ({
 }));
 vi.mock('../../checkout/stripe.js', () => ({
   assertStripeConfig: vi.fn(),
+  resolveMode: vi.fn(() => 'sandbox'),
 }));
 vi.mock('../../checkout/store.js', () => ({
   checkoutStore: () => ({
@@ -116,6 +117,14 @@ vi.mock('../../payouts/store.js', () => ({
     close: vi.fn(async () => {}),
   }),
 }));
+vi.mock('../../payouts/platform.js', () => ({
+  platformPayoutStore: () => ({
+    migrate: vi.fn(async () => {}),
+    close: vi.fn(async () => {}),
+  }),
+  executePlatformPayout: vi.fn(async () => ({ executed: false, payouts: [], summary: null })),
+  scheduleImmediatePlatformPayout: vi.fn(),
+}));
 vi.mock('../../payouts/router.js', () => ({
   payoutsRouter: async () => {},
 }));
@@ -128,8 +137,9 @@ vi.mock('../../licenses/store.js', () => ({
 vi.mock('../../licenses/router.js', () => ({
   licensesRouter: async () => {},
 }));
-vi.mock('../../agents/mix/router.js', () => ({
-  mixRouter: async () => {},
+vi.mock('../../editing/verify.js', () => ({
+  provenanceRoutes: async () => {},
+  exportSignRoutes: async () => {},
 }));
 vi.mock('../../voice/service.js', () => ({
   voiceService: { start: vi.fn(), stop: vi.fn(async () => {}) },

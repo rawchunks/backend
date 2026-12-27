@@ -69,10 +69,12 @@ describe('actual API entrypoint with isolated provider plugins', () => {
     const results = await Promise.all(Array.from({ length: 500 }, (_, i) => app.inject({ method: 'POST', url: '/generate', payload: { i } })));
     expect(results.every((res, i) => res.statusCode === 200 && res.json().body.i === i)).toBe(true);
   });
-  it('keeps the listener available after migration failure and reports unready', async () => {
+  it('fails fast with exit code 1 on migration failure without opening the listener', async () => {
     await app.close(); apiState.listen.mockClear();
-    app = await boot(new Error('database unavailable'));
-    expect(apiState.listen).toHaveBeenCalledOnce();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    await boot(new Error('database unavailable')).catch(() => undefined);
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+    expect(apiState.listen).not.toHaveBeenCalled();
   });
   it('honors configured host/port', async () => {
     await app.close(); apiState.listen.mockClear();

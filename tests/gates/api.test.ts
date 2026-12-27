@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiState, boot } from '../support/api.js';
 
-afterEach(async () => { await apiState.app?.close(); apiState.listen.mockClear(); });
+afterEach(async () => { await apiState.app?.close(); apiState.listen.mockClear(); vi.restoreAllMocks(); });
 describe('API routing and readiness', () => {
   it('routes the public PUT consent alias to a supported inner method', async () => {
     const app = await boot();
@@ -14,11 +14,11 @@ describe('API routing and readiness', () => {
     const res = await app.inject('/status/task-123?songId=song-1');
     expect(res.json().params.taskId).toBe('task-123');
   });
-  it('does not report database connected after startup migration failure', async () => {
-    const app = await boot(new Error('database unavailable'));
-    const res = await app.inject('/health');
-    expect(res.statusCode).toBe(503);
-    expect(res.json().services?.databases).not.toBe('connected');
+  it('exits fail-fast with code 1 after startup migration failure instead of lingering at 503', async () => {
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as any);
+    await boot(new Error('database unavailable')).catch(() => undefined);
+    await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(1));
+    expect(apiState.listen).not.toHaveBeenCalled();
   });
   it('restricts credentialed CORS to first-party origins and serves wildcard without credentials to others', async () => {
     const app = await boot();

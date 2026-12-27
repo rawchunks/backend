@@ -29,7 +29,7 @@ spec:
         role: system
       containers:
         - name: api
-          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:4a0a0f601ad67be7c89d75a38320695705e448194caa5b732defa3350e9aba50
+          image: us-east1-docker.pkg.dev/gen-lang-client-0035632562/compose/backend@sha256:37557c03f89986af28de65fcc01ddfc59248a015d8f825c6c732dc2403bede0a
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 3005
@@ -39,6 +39,10 @@ spec:
               value: "3005"
             - name: HOST
               value: 0.0.0.0
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
             - name: ORT_NUM_THREADS
               value: "4"
             - name: ACESTEP_API_URL
@@ -54,8 +58,6 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: VIDEO_API_URL
-            - name: VOICE_PREPARATION_ENABLED
-              value: "true"
             - name: SONG_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -240,11 +242,6 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: CREDITS_IDENTITY_FACTORY_ADDRESS
-            - name: CREDITS_IDENTITY_RPC_URL
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: CREDITS_IDENTITY_RPC_URL
             - name: GOOGLE_CLOUD_PROJECT_ID
               valueFrom:
                 secretKeyRef:
@@ -310,11 +307,6 @@ spec:
                 secretKeyRef:
                   name: backend-secrets
                   key: VALKEY_REQUESTS_PASSWORD
-            - name: VALKEY_REQUESTS_REPLICA_URI
-              valueFrom:
-                secretKeyRef:
-                  name: backend-secrets
-                  key: VALKEY_REQUESTS_REPLICA_URI
             - name: VALKEY_REQUESTS_SERVICE_URI
               valueFrom:
                 secretKeyRef:
@@ -357,7 +349,7 @@ spec:
           resources:
             requests:
               cpu: 1500m
-              memory: 512Mi
+              memory: 1536Mi
             limits:
               cpu: "8"
               memory: 4Gi
@@ -400,7 +392,9 @@ spec:
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: ScheduleAnyway
+          whenUnsatisfiable: DoNotSchedule
+          matchLabelKeys:
+            - pod-template-hash
           labelSelector:
             matchLabels:
               app: api

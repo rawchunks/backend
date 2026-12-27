@@ -6,6 +6,7 @@ import multipart from '@fastify/multipart';
 import rateLimit from '@fastify/rate-limit';
 import fastifySwagger from '@fastify/swagger';
 import fastifySwaggerUi from '@fastify/swagger-ui';
+import { runtime } from './config.js';
 import { getFacilitatorChains, getNetworkMode } from './broker/chains.js';
 import { applyExposedHeaders, PaymentError } from './broker/compose.js';
 import { resolveErrorStatus, sanitizeClientError } from './broker/errors.js';
@@ -23,7 +24,9 @@ import { runMigrations } from './databases/migrate.js';
 import { flushBufferedSongPlays } from './databases/social.js';
 import { generationRouter } from './generation/router.js';
 import { editingRouter, frontierEditingRouter } from './editing/router.js';
+import { provenanceRoutes } from './editing/verify.js';
 import { storageRouter, ipfsRouter } from './storage/router.js';
+import { canonicalizePrivateR2UrlsDeep, presignPrivateR2UrlsDeep } from './storage/bucket.js';
 import { drainInFlightUploads, serveInternalMedia } from './storage/r2.js';
 import { roomsRouter } from './broker/rooms.js';
 import { scribeRouter } from './scribe/router.js';
@@ -31,7 +34,6 @@ import { scribeQueue } from './scribe/queue.js';
 import { vibeRouter } from './agents/vibe/router.js';
 import { strudelRouter } from './agents/editor/composer/router.js';
 import { editorRouter } from './agents/editor/router.js';
-import { mixRouter } from './agents/mix/router.js';
 import { directorRouter } from './agents/director/router.js';
 import { abortAllDirectorJobs } from './agents/director/jobs.js';
 import { voiceRouter } from './voice/router.js';
@@ -140,12 +142,14 @@ async function main() {
   installPaymentLifecycle(app);
   if (process.env.CREDITS_ENABLED === 'true') installCreditBilling(app);
 
-  // Ensure database tables exist
+  // Ensure database tables exist — fail fast on migration errors so K8s restarts the pod cleanly instead of serving 503 forever
   try {
     await runMigrations();
     databaseReady = true;
   } catch (err) {
     app.log.error(err, 'Failed to run database migrations at startup');
+    process.exit(1);
+    return;
   }
 
   // Register CORS: exact first-party allowlist gets credentialed reflection; public/SDK origins get wildcard without credentials
@@ -175,6 +179,13 @@ async function main() {
           'Content-Range',
           'Content-Length',
           'ETag',
+          'X-Provenance-Signed',
+          'X-Provenance-Mode',
+          'X-Provenance-SHA256',
+          'X-Provenance-Manifest-Bytes',
+          'X-Provenance-Digital-Source-Type',
+          'X-Provenance-Sidecar-Filename',
+          'X-Provenance-Extension',
         ],
         maxAge: 86400,
       });
@@ -190,6 +201,32 @@ async function main() {
 
   // Hydrate verified session identity once per request (~0.01ms local HMAC fast path; cached Thirdweb/Compose fallback)
   app.addHook('preHandler', hydrateVerifiedSession);
+
+  // Strip ephemeral SigV4 presigned query params back to canonical private bucket URLs before persistence/lookup
+  app.addHook('preValidation', async (request) => {
+    if (request.body && typeof request.body === 'object') {
+      request.body = canonicalizePrivateR2UrlsDeep(request.body);
+    }
+    if (request.query && typeof request.query === 'object') {
+      const q = request.query as Record<string, unknown>;
+      if (typeof q.url === 'string' && q.url.includes('.r2.cloudflarestorage.com/')) {
+        q.url = canonicalizePrivateR2UrlsDeep(q.url);
+      }
+    }
+  });
+
+  // Sign private versions/loras R2 URLs on authorized JSON responses with short-lived (15m) SigV4 GET URLs
+  app.addHook('preSerialization', async (request, reply, payload) => {
+    if (reply.statusCode >= 400 || !payload || typeof payload !== 'object') return payload;
+    const isAuthed = Boolean(
+      (request as any).verifiedSession?.sub ||
+        request.headers['x-session-token'] ||
+        request.headers['x-wallet-auth-token'] ||
+        request.headers.authorization,
+    );
+    if (!isAuthed) return payload;
+    return presignPrivateR2UrlsDeep(payload);
+  });
 
   // Enforce HSTS across all API responses behind HTTPS ingress
   app.addHook('onSend', async (_request, reply, payload) => {
@@ -220,7 +257,7 @@ async function main() {
   await app.register(rateLimit, {
     global: true,
     hook: 'preHandler',
-    max: process.env.VITEST ? 10_000 : 300,
+    max: runtime.defaultRateLimitMax,
     timeWindow: '1 minute',
     allowList: (req) => {
       const rawUrl = req.url || '';
@@ -339,11 +376,11 @@ async function main() {
   await app.register(generationRouter, { prefix: '/api/generation' });
   await app.register(editingRouter, { prefix: '/api/editing' });
   await app.register(frontierEditingRouter, { prefix: '/api/editing' });
+  await app.register(provenanceRoutes, { prefix: '/api/provenance' });
   await app.register(storageRouter, { prefix: '/api/storage' });
   await app.register(ipfsRouter, { prefix: '/api/ipfs' });
   await app.register(roomsRouter, { prefix: '/api/rooms' });
   await app.register(editorRouter, { prefix: '/api/editor' });
-  await app.register(mixRouter, { prefix: '/api/mix' });
   await app.register(vibeRouter, { prefix: '/api/vibe' });
   await app.register(vibeRouter, { prefix: '/vibe' });
   await app.register(strudelRouter, { prefix: '/api/strudel' });
