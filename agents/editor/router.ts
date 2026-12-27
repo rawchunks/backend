@@ -13,16 +13,20 @@ import {
 } from '../../broker/payment.js';
 import { PRICING } from '../../broker/pricing.js';
 import { openNdjson } from '../../broker/stream.js';
+import { hasSongBlob } from '../../databases/dag.js';
 import { readSong, readUser } from '../../databases/guard.js';
+import { readAudio } from '../../storage/r2.js';
+import { parseOwnedAudioUrl } from '../../editing/schema.js';
 import type { Role } from '../mix/schema.js';
 import { auditMixPreview, type DecisionsClientLike } from './critic.js';
 import { loadContext } from './companion/context.js';
 import { resolveGraph } from './companion/graph.js';
 import { runCompanionTurn } from './companion/service.js';
 import { createState as validateCompanionState } from './companion/state.js';
-import type { Client as CompanionClient } from './companion/types.js';
+import type { BranchPersistence, Client as CompanionClient } from './companion/types.js';
 import { getUserStylePriors, type UserStylePriors } from './priors.js';
-import { auditSchema, liveSessionSchema, turnSchema } from './schema.js';
+import { analyzeDegradations, estimateRackFromAudio } from './restore.js';
+import { auditSchema, decodeAuditWavBase64, liveSessionSchema, turnSchema } from './schema.js';
 import { consumeAuditToken, prepareStudioTurnContext, runStudioTurnStream } from './service.js';
 import { buildQuickPrompts } from './tools.js';
 
@@ -42,6 +46,85 @@ type EditorTurnRequest = FastifyRequest & {
 export interface EditorRouterOptions {
   auditClient?: DecisionsClientLike;
   liveClient?: CompanionClient;
+  branchStore?: BranchPersistence;
+}
+
+const MAX_ANALYSIS_WAV_BYTES = 16 * 1024 * 1024;
+const ROLE_ENUM = z.enum(['vocals', 'drums', 'bass', 'keys', 'guitar', 'synth', 'fx', 'other']);
+
+const restoreRequestSchema = z
+  .object({
+    songId: z.string().min(1).optional(),
+    trackId: z.string().min(1).max(64).optional(),
+    role: ROLE_ENUM.optional(),
+    audioB64: z.string().min(16).optional(),
+    audioUrl: z.string().url().optional(),
+  })
+  .refine((v) => Boolean(v.audioB64 || v.audioUrl), {
+    message: 'Either audioB64 or audioUrl is required',
+  });
+
+const invertRequestSchema = z
+  .object({
+    songId: z.string().min(1).optional(),
+    trackId: z.string().min(1).max(64).optional(),
+    role: ROLE_ENUM.optional(),
+    wetAudioB64: z.string().min(16).optional(),
+    wetAudioUrl: z.string().url().optional(),
+    dryAudioB64: z.string().min(16).optional(),
+    dryAudioUrl: z.string().url().optional(),
+  })
+  .refine((v) => Boolean(v.wetAudioB64 || v.wetAudioUrl), {
+    message: 'Either wetAudioB64 or wetAudioUrl is required',
+  });
+
+function decodeAnalysisWavBase64(b64: string): Buffer | null {
+  const small = decodeAuditWavBase64(b64);
+  if (small) return small;
+  const cleaned = b64.trim();
+  const commaIdx = cleaned.startsWith('data:') ? cleaned.indexOf(',') : -1;
+  const raw = commaIdx >= 0 ? cleaned.slice(commaIdx + 1).trim() : cleaned;
+  if (!raw || Math.floor((raw.length * 3) / 4) > MAX_ANALYSIS_WAV_BYTES + 64) return null;
+  const buf = Buffer.from(raw, 'base64');
+  if (buf.length < 44 || buf.length > MAX_ANALYSIS_WAV_BYTES) return null;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return null;
+  return buf;
+}
+
+async function resolveEditorWavInput(
+  b64?: string,
+  url?: string,
+  songContext?: { songId?: string; song?: Awaited<ReturnType<typeof readSong>>['song'] },
+): Promise<Buffer> {
+  if (b64) {
+    const buf = decodeAnalysisWavBase64(b64);
+    if (!buf) {
+      throw Object.assign(new Error('Audio payload must be a valid base64 RIFF WAV up to 16 MB'), { statusCode: 400 });
+    }
+    return buf;
+  }
+  if (url) {
+    if (!songContext?.songId) {
+      throw Object.assign(new Error('songId is required when referencing an audio URL'), { statusCode: 400 });
+    }
+    const owned = parseOwnedAudioUrl(url, songContext.songId);
+    const matchesSong =
+      owned.songScoped ||
+      (songContext.song?.url ? songContext.song.url === owned.url : false) ||
+      (owned.chunkHash ? await hasSongBlob(songContext.songId, owned.chunkHash) : false);
+    if (!matchesSong) {
+      throw Object.assign(new Error('Audio URL does not belong to this song'), { statusCode: 403 });
+    }
+    const fetched = await readAudio(owned.url);
+    if (fetched.buffer.length < 44 || fetched.buffer.length > MAX_ANALYSIS_WAV_BYTES) {
+      throw Object.assign(new Error('Fetched audio must be a valid RIFF WAV up to 16 MB'), { statusCode: 400 });
+    }
+    if (fetched.buffer.toString('ascii', 0, 4) !== 'RIFF' || fetched.buffer.toString('ascii', 8, 12) !== 'WAVE') {
+      throw Object.assign(new Error('Fetched audio must be RIFF WAV format'), { statusCode: 400 });
+    }
+    return fetched.buffer;
+  }
+  throw Object.assign(new Error('Audio input is required'), { statusCode: 400 });
 }
 
 async function ensureSongEditable(
@@ -448,6 +531,8 @@ export async function editorRouter(fastify: FastifyInstance, options?: EditorRou
         await ensurePaymentPrepared(request, reply);
         const result = await runCompanionTurn(input, {
           ...(options?.liveClient ? { client: options.liveClient } : {}),
+          ...(options?.branchStore ? { branchStore: options.branchStore } : {}),
+          userAddress: editorReq.editorUserAddress ?? readUser(request),
           precomputed: { context, graph },
           signal: controller.signal,
         });
@@ -469,6 +554,114 @@ export async function editorRouter(fastify: FastifyInstance, options?: EditorRou
         });
       } finally {
         reply.raw.removeListener('close', onDisconnect);
+      }
+    },
+  );
+
+  /**
+   * POST /api/editor/restore
+   * Deterministic acoustic degradation analysis emitting ordered Lane-1 (repair/denoise/hum-notch)
+   * and Lane-2 (corrective EQ/dynamics/clipper/limiter) non-destructive DAW operations.
+   */
+  fastify.post(
+    '/restore',
+    {
+      bodyLimit: Math.ceil((MAX_ANALYSIS_WAV_BYTES * 4) / 3) + 1024 * 1024,
+    },
+    async (request, reply) => {
+      try {
+        readUser(request);
+      } catch (err: any) {
+        return reply.status(err?.statusCode || 401).send({
+          error: sanitizeClientError(err, 'Authentication required'),
+        });
+      }
+      const parsed = restoreRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: parsed.error.issues[0]?.message || 'Invalid restoration analysis request',
+        });
+      }
+      let song: Awaited<ReturnType<typeof readSong>>['song'] | undefined;
+      try {
+        song = await ensureSongEditable(request, parsed.data.songId);
+      } catch (err: any) {
+        return reply.status(err?.statusCode || 403).send({
+          error: sanitizeClientError(err, 'Editor access is required to analyze this song'),
+        });
+      }
+      try {
+        const wav = await resolveEditorWavInput(parsed.data.audioB64, parsed.data.audioUrl, {
+          songId: parsed.data.songId,
+          song,
+        });
+        const result = analyzeDegradations(wav, {
+          trackId: parsed.data.trackId,
+          role: parsed.data.role,
+        });
+        return reply.status(200).send(result);
+      } catch (err: any) {
+        const status = err?.statusCode || 400;
+        if (status >= 500) request.log.error(err, '[EditorRouter] Restoration analysis failed');
+        return reply.status(status).send({
+          error: sanitizeClientError(err, 'Acoustic restoration analysis failed'),
+        });
+      }
+    },
+  );
+
+  /**
+   * POST /api/editor/invert
+   * Deterministic FX inversion estimating editable native DAW rack + `.wclap` parameters from
+   * either a paired dry/wet stem or a blind single reference stem.
+   */
+  fastify.post(
+    '/invert',
+    {
+      bodyLimit: Math.ceil((MAX_ANALYSIS_WAV_BYTES * 2 * 4) / 3) + 1024 * 1024,
+    },
+    async (request, reply) => {
+      try {
+        readUser(request);
+      } catch (err: any) {
+        return reply.status(err?.statusCode || 401).send({
+          error: sanitizeClientError(err, 'Authentication required'),
+        });
+      }
+      const parsed = invertRequestSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: parsed.error.issues[0]?.message || 'Invalid FX inversion request',
+        });
+      }
+      let song: Awaited<ReturnType<typeof readSong>>['song'] | undefined;
+      try {
+        song = await ensureSongEditable(request, parsed.data.songId);
+      } catch (err: any) {
+        return reply.status(err?.statusCode || 403).send({
+          error: sanitizeClientError(err, 'Editor access is required to analyze this song'),
+        });
+      }
+      try {
+        const songContext = { songId: parsed.data.songId, song };
+        const wetWav = await resolveEditorWavInput(parsed.data.wetAudioB64, parsed.data.wetAudioUrl, songContext);
+        const dryWav =
+          parsed.data.dryAudioB64 || parsed.data.dryAudioUrl
+            ? await resolveEditorWavInput(parsed.data.dryAudioB64, parsed.data.dryAudioUrl, songContext)
+            : undefined;
+        const result = estimateRackFromAudio({
+          wetAudio: wetWav,
+          dryAudio: dryWav,
+          trackId: parsed.data.trackId,
+          role: parsed.data.role,
+        });
+        return reply.status(200).send(result);
+      } catch (err: any) {
+        const status = err?.statusCode || 400;
+        if (status >= 500) request.log.error(err, '[EditorRouter] FX inversion failed');
+        return reply.status(status).send({
+          error: sanitizeClientError(err, 'FX parameter inversion failed'),
+        });
       }
     },
   );

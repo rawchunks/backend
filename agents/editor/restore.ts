@@ -698,3 +698,282 @@ export function analyzeDegradations(
   };
 }
 
+/**
+ * Real deterministic FX inversion estimating editable native DAW rack + `.wclap`
+ * parameters from either a dry/wet audio pair (`mode: 'paired'`) or a single
+ * reference stem (`mode: 'blind'`).
+ */
+export function estimateRackFromAudio(params: {
+  wetAudio: Buffer | StereoPcm | Float32Array;
+  dryAudio?: Buffer | StereoPcm | Float32Array;
+  sampleRate?: number;
+  trackId?: string;
+  role?: Role;
+}): FxInversionResult {
+  const wetPcm = toStereoPcm(params.wetAudio, params.sampleRate ?? 48000);
+  const dryPcm = params.dryAudio ? toStereoPcm(params.dryAudio, params.sampleRate ?? wetPcm.sampleRate) : null;
+  const mode: 'paired' | 'blind' = dryPcm ? 'paired' : 'blind';
+  const trackId = params.trackId?.trim() || 'master';
+  const role: Role = params.role ?? 'other';
+
+  const wetMono = buildMonoMix(wetPcm);
+  const wetBandDbfs = measureOctaveSpectrumDb(wetMono, wetPcm.sampleRate);
+  const wetFrames = measureFrameRmsDb(wetMono, wetPcm.sampleRate, 30);
+  const wetSorted = [...wetFrames].sort((a, b) => a - b);
+  const wetP90 = percentile(wetSorted, 0.9);
+  const wetP20 = percentile(wetSorted, 0.2);
+  const wetDr = Math.max(1, wetP90 - wetP20);
+
+  let wetPeak = 0;
+  let wetSumSq = 0;
+  for (let i = 0; i < wetMono.length; i++) {
+    const a = Math.abs(wetMono[i]);
+    if (a > wetPeak) wetPeak = a;
+    wetSumSq += wetMono[i] * wetMono[i];
+  }
+  const wetPeakDb = linearToDb(wetPeak);
+  const wetRmsDb = linearToDb(Math.sqrt(wetSumSq / Math.max(1, wetMono.length)));
+  const wetCrestDb = round1(Math.max(0, wetPeakDb - wetRmsDb));
+
+  let dryBandDbfs: number[] | undefined;
+  let dryCrestDb: number | undefined;
+  let bandDeltaDb: number[];
+  let estimatedCompRatio = 1.0;
+  let estimatedThresholdDb = -18.0;
+  let estimatedMakeupDb = 0.0;
+
+  if (dryPcm) {
+    const dryMono = buildMonoMix(dryPcm);
+    dryBandDbfs = measureOctaveSpectrumDb(dryMono, dryPcm.sampleRate);
+    const wetMean = wetBandDbfs.slice(1, 7).reduce((a, b) => a + b, 0) / 6;
+    const dryMean = dryBandDbfs.slice(1, 7).reduce((a, b) => a + b, 0) / 6;
+    const levelOffset = wetMean - dryMean;
+    bandDeltaDb = wetBandDbfs.map((w, idx) => round1(clamp(w - dryBandDbfs![idx] - levelOffset, -12, 12)));
+
+    const dryFrames = measureFrameRmsDb(dryMono, dryPcm.sampleRate, 30);
+    const drySorted = [...dryFrames].sort((a, b) => a - b);
+    const dryP90 = percentile(drySorted, 0.9);
+    const dryP20 = percentile(drySorted, 0.2);
+    const dryDr = Math.max(1, dryP90 - dryP20);
+
+    let dryPeak = 0;
+    let drySumSq = 0;
+    for (let i = 0; i < dryMono.length; i++) {
+      const a = Math.abs(dryMono[i]);
+      if (a > dryPeak) dryPeak = a;
+      drySumSq += dryMono[i] * dryMono[i];
+    }
+    const dryRmsDb = linearToDb(Math.sqrt(drySumSq / Math.max(1, dryMono.length)));
+    dryCrestDb = round1(Math.max(0, linearToDb(dryPeak) - dryRmsDb));
+
+    estimatedCompRatio = round2(clamp(dryDr / Math.max(1, wetDr), 1.0, 12.0));
+    estimatedThresholdDb = round1(clamp(dryP20 + dryDr * 0.35, -36, -4));
+    estimatedMakeupDb = round1(clamp(wetRmsDb - dryRmsDb, -6, 12));
+  } else {
+    const refCurve = ROLE_REFERENCE_TILT_DB[role];
+    const wetMean = wetBandDbfs.slice(1, 7).reduce((a, b) => a + b, 0) / 6;
+    const refMean = refCurve.slice(1, 7).reduce((a, b) => a + b, 0) / 6;
+    bandDeltaDb = wetBandDbfs.map((w, idx) => round1(clamp((refCurve[idx] - refMean) - (w - wetMean), -9, 9)));
+
+    const targetCrest = role === 'drums' ? 12 : role === 'bass' ? 9 : 10;
+    if (wetCrestDb > targetCrest + 2) {
+      estimatedCompRatio = round2(clamp(1.5 + (wetCrestDb - targetCrest) * 0.25, 1.5, 6.0));
+      estimatedThresholdDb = round1(clamp(wetRmsDb + 3, -30, -8));
+      estimatedMakeupDb = round1(clamp((wetCrestDb - targetCrest) * 0.35, 0, 6));
+    }
+  }
+
+  // Fit HPF + parametric EQ bands from spectral transfer delta
+  const estimatedHpfHz =
+    bandDeltaDb[0] <= -7.5 ? (bandDeltaDb[1] <= -6 ? 110 : 65) : null;
+  const eqBands: EqBand[] = [];
+  if (estimatedHpfHz !== null) {
+    eqBands.push({ freqHz: estimatedHpfHz, gainDb: 0, q: 0.71, type: 'hpf' });
+  }
+  for (let i = 1; i < OCTAVE_CENTERS_HZ.length; i++) {
+    const delta = bandDeltaDb[i];
+    if (Math.abs(delta) < 1.5) continue;
+    const type: EqBand['type'] =
+      i === 1 ? 'lowshelf' : i === OCTAVE_CENTERS_HZ.length - 1 ? 'highshelf' : 'bell';
+    eqBands.push({
+      freqHz: OCTAVE_CENTERS_HZ[i],
+      gainDb: round1(clamp(delta, -10, 10)),
+      q: type === 'bell' ? 1.4 : 0.71,
+      type,
+    });
+  }
+
+  // Stereo width, spatial decay, and harmonic saturation signatures
+  const { correlation: estimatedCorrelation, width: estimatedWidth } = measureStereoStats(wetPcm);
+  const { rt60Sec: estimatedRt60Sec, wet: estimatedReverbWet } = estimateRt60AndReverbWet(wetMono, wetPcm.sampleRate);
+  const highHarmonicAvg = (wetBandDbfs[5] + wetBandDbfs[6] + wetBandDbfs[7]) / 3;
+  const midFundamentalAvg = (wetBandDbfs[2] + wetBandDbfs[3]) / 2;
+  const harmonicTiltDb = round1(highHarmonicAvg - midFundamentalAvg);
+  const crestDrop = dryCrestDb !== undefined ? Math.max(0, dryCrestDb - wetCrestDb) : Math.max(0, 11 - wetCrestDb);
+  const estimatedSaturationDrive = round2(
+    clamp((crestDrop / 10) * 0.6 + Math.max(0, harmonicTiltDb + 10) * 0.025, 0, 1),
+  );
+
+  // Assemble editable native rack + .wclap operations
+  const rawOps: Operation[] = [];
+  if (eqBands.length > 0) {
+    rawOps.push({
+      op: 'set_device_param',
+      trackId,
+      device: 'eq',
+      bands: eqBands.slice(0, 6),
+      summary: `${mode === 'paired' ? 'Matched' : 'Estimated'} parametric EQ transfer (${eqBands.length} bands)`,
+    });
+  }
+
+  let compSpec: FxInversionResult['estimatedParams']['comp'] = null;
+  if (estimatedCompRatio >= 1.35) {
+    compSpec = {
+      thresholdDb: estimatedThresholdDb,
+      ratio: estimatedCompRatio,
+      attackMs: role === 'drums' ? 15 : 8,
+      releaseMs: role === 'bass' ? 90 : 120,
+      makeupDb: Math.max(0, estimatedMakeupDb),
+    };
+    rawOps.push({
+      op: 'add_device',
+      trackId,
+      device: 'comp',
+      params: compSpec,
+      summary: `Inverted dynamics (${estimatedCompRatio}:1 @ ${estimatedThresholdDb} dB)`,
+    });
+  }
+
+  let clipperSpec: FxInversionResult['estimatedParams']['clipper'] = null;
+  if (wetCrestDb < 7.0 && wetPeakDb > -2.5) {
+    clipperSpec = {
+      driveDb: round1(clamp((7.5 - wetCrestDb) * 1.4, 1.0, 9.0)),
+      ceilingDb: round1(clamp(wetPeakDb, -6.0, -0.3)),
+      mix: 1.0,
+    };
+    rawOps.push({
+      op: 'add_device',
+      trackId,
+      device: 'clipper',
+      params: { ...clipperSpec, mode: 'knee' },
+      summary: `Estimated peak clipper (+${clipperSpec.driveDb} dB drive, ${clipperSpec.ceilingDb} dB ceiling)`,
+    });
+  }
+
+  let saturatorSpec: FxInversionResult['estimatedParams']['saturator'] = null;
+  let exciterSpec: FxInversionResult['estimatedParams']['exciter'] = null;
+  if (estimatedSaturationDrive >= 0.25) {
+    if (harmonicTiltDb > -2 && (role === 'vocals' || role === 'synth')) {
+      exciterSpec = {
+        cutoffHz: 5500,
+        drive: round2(clamp(estimatedSaturationDrive * 0.7, 0.15, 0.85)),
+        airMix: round2(clamp(estimatedSaturationDrive * 0.55, 0.15, 0.75)),
+        wet: 0.65,
+      };
+      rawOps.push({
+        op: 'add_device',
+        trackId,
+        device: 'exciter',
+        params: exciterSpec,
+        summary: `Estimated harmonic exciter (drive ${exciterSpec.drive}, air ${exciterSpec.airMix})`,
+      });
+    } else {
+      saturatorSpec = {
+        drive: estimatedSaturationDrive,
+        mix: round2(clamp(0.35 + estimatedSaturationDrive * 0.5, 0.35, 0.9)),
+      };
+      rawOps.push({
+        op: 'add_device',
+        trackId,
+        device: 'saturator',
+        params: saturatorSpec,
+        summary: `Estimated harmonic saturation (drive ${saturatorSpec.drive})`,
+      });
+    }
+  }
+
+  let reverbSpec: FxInversionResult['estimatedParams']['reverb'] = null;
+  if (estimatedReverbWet >= 0.12) {
+    reverbSpec = { wet: estimatedReverbWet, decaySec: estimatedRt60Sec };
+    rawOps.push({
+      op: 'add_device',
+      trackId,
+      device: 'reverb',
+      params: reverbSpec,
+      summary: `Estimated spatial decay (${estimatedRt60Sec}s RT60, ${Math.round(estimatedReverbWet * 100)}% wet)`,
+    });
+  }
+
+  if (Math.abs(estimatedWidth - 1.0) >= 0.2 && wetPcm.channels > 1) {
+    rawOps.push({
+      op: 'set_mixer',
+      trackId,
+      width: estimatedWidth,
+      summary: `Matched stereo width (${Math.round(estimatedWidth * 100)}%, corr ${estimatedCorrelation})`,
+    });
+  }
+
+  // Optional specialized .wclap plugin match derived dynamically from shelf.json
+  const wclapPlugins: Array<{ pluginId: string; params: Record<string, number> }> = [];
+  if (role === 'guitar' && estimatedSaturationDrive >= 0.45 && listWclapPlugins().length > 0) {
+    const ampOp = makeWclapOpIfAvailable(
+      trackId,
+      'amp',
+      { Input: round1(clamp(estimatedSaturationDrive * 10, 0, 12)), Model: 1 },
+      'Matched neural guitar amp harmonic profile',
+    );
+    if (ampOp && ampOp.op === 'set_wclap_device') {
+      rawOps.push(ampOp);
+      wclapPlugins.push({ pluginId: ampOp.pluginId, params: ampOp.params ?? {} });
+    }
+  } else if (role === 'drums' && wetCrestDb >= 13 && listWclapPlugins().length > 0) {
+    const mtransOp = makeWclapOpIfAvailable(
+      trackId,
+      'mtrans',
+      { 'Low Attack': 0.25, 'Mid Attack': 0.2, Mix: 0.75 },
+      'Matched multiband drum transient punch',
+    );
+    if (mtransOp && mtransOp.op === 'set_wclap_device') {
+      rawOps.push(mtransOp);
+      wclapPlugins.push({ pluginId: mtransOp.pluginId, params: mtransOp.params ?? {} });
+    }
+  }
+
+  const tracks = trackId === 'master' ? [] : [{ id: trackId, name: trackId, role }];
+  const validated = validateStagedOperations(rawOps.slice(0, 8), tracks);
+
+  return {
+    mode,
+    trackId,
+    role,
+    analysis: {
+      wetBandDbfs,
+      ...(dryBandDbfs ? { dryBandDbfs } : {}),
+      bandDeltaDb,
+      wetCrestDb,
+      ...(dryCrestDb !== undefined ? { dryCrestDb } : {}),
+      estimatedCompRatio,
+      estimatedThresholdDb,
+      estimatedMakeupDb,
+      estimatedHpfHz,
+      estimatedWidth,
+      estimatedCorrelation,
+      estimatedRt60Sec,
+      estimatedReverbWet,
+      estimatedSaturationDrive,
+      harmonicTiltDb,
+    },
+    estimatedParams: {
+      eqBands: eqBands.slice(0, 6),
+      hpfHz: estimatedHpfHz,
+      comp: compSpec,
+      clipper: clipperSpec,
+      saturator: saturatorSpec,
+      exciter: exciterSpec,
+      reverb: reverbSpec,
+      width: estimatedWidth,
+      wclapPlugins,
+    },
+    operations: validated.valid ? validated.operations : [],
+  };
+}
