@@ -71,6 +71,12 @@ _wips_client_uri: str = ""
 _ISOLATE_404_RETRY_DELAYS = (0.4, 0.8, 1.6)
 
 
+_QUALITY_MIMO_PASSES: dict[str, int] = {
+    "fast": 1,    # 1-pass MIMO (<7s on 180s stereo 6stem BF16 compiled)
+    "studio": 2,  # 2-pass iterative MIMO (<9.5s on 180s stereo 6stem BF16 compiled)
+}
+
+
 def _msst_lock(mode: str) -> RLock:
     """Return a dedicated per-mode lock so 6stem, drum_kit, dereverb, and debleed run concurrently."""
     lock = _MSST_LOCKS.get(mode)
@@ -731,6 +737,31 @@ def get_roformer_separator(
         return _roformer_separator
 
 
+def resolve_quality_and_passes(
+    quality: Optional[str] = None,
+    mimo_passes: Optional[int] = None,
+) -> tuple[Literal["fast", "studio"], int]:
+    """Resolve explicit ``quality`` (``fast``=1-pass, ``studio``=2-pass) and ``mimo_passes`` consistently."""
+    if quality is not None and quality not in _QUALITY_MIMO_PASSES:
+        raise ValueError(f"Unsupported quality '{quality}'; expected 'fast' or 'studio'")
+    if mimo_passes is not None:
+        passes_int = int(mimo_passes)
+        if passes_int < 1 or passes_int > 3:
+            raise ValueError(f"mimo_passes must be between 1 and 3, got {passes_int}")
+        if quality is not None and _QUALITY_MIMO_PASSES[quality] != passes_int:
+            raise ValueError(
+                f"Conflicting quality='{quality}' (requires {_QUALITY_MIMO_PASSES[quality]} passes) "
+                f"and mimo_passes={passes_int}"
+            )
+        resolved_quality: Literal["fast", "studio"] = (
+            "fast" if passes_int == 1 else "studio"
+        )
+        return (quality or resolved_quality), passes_int  # type: ignore[return-value]
+    if quality is not None:
+        return quality, _QUALITY_MIMO_PASSES[quality]  # type: ignore[return-value]
+    return "studio", 2
+
+
 class IsolateRequest(BaseModel):
     src_audio_path: str
     stem_type: Optional[
@@ -757,58 +788,33 @@ class IsolateRequest(BaseModel):
             "bleed",
         ]
     ] = "all"
-    model: Optional[
-        Literal[
-            "htdemucs",
-            "bs_roformer",
-            "hybrid",
-            "stems_cpp",
-            "duality_kara2",
-            "6stem",
-            "drum_kit",
-            "dereverb",
-            "debleed",
-        ]
-    ] = "6stem"
-    mimo_passes: int = Field(default=2, ge=1, le=3)
+    model: Optional[Literal["6stem", "drum_kit", "dereverb", "debleed"]] = "6stem"
+    quality: Optional[Literal["fast", "studio"]] = None
+    mimo_passes: Optional[int] = Field(default=None, ge=1, le=3)
     audio_format: Optional[Literal["wav", "wav32", "flac", "mp3"]] = "flac"
     wait: bool = True
 
+    @model_validator(mode="after")
+    def _sync_quality_and_passes(self) -> "IsolateRequest":
+        resolved_quality, resolved_passes = resolve_quality_and_passes(
+            self.quality,
+            self.mimo_passes,
+        )
+        self.quality = resolved_quality
+        self.mimo_passes = resolved_passes
+        return self
+
 
 def _is_clean_room_only() -> bool:
-    return os.getenv("ACESTEP_CLEAN_ROOM_ONLY", "").strip().lower() in ("1", "true", "yes")
+    return os.getenv("ACESTEP_CLEAN_ROOM_ONLY", "true").strip().lower() in ("1", "true", "yes")
 
 
 def _assert_model_allowed(model: Optional[str]) -> str:
-    """Fail closed with HTTP 503 on permanently blocked or non-clean-room separation models."""
+    """Fail closed with HTTP 503 on any model outside the 4 clean-room MSST modes."""
     resolved = (model or "6stem").strip()
-    if resolved == "duality_kara2":
-        raise HTTPException(503, "This separation mode is temporarily unavailable")
-    if _is_clean_room_only() and resolved not in _MSST_MODE_CONFIG:
+    if resolved not in _MSST_MODE_CONFIG:
         raise HTTPException(503, "This separation mode is temporarily unavailable")
     return resolved
-
-
-def is_roformer_ready() -> bool:
-    """Zero-allocation check reporting whether MIT BS-RoFormer is allowed and loaded/staged."""
-    if _is_clean_room_only():
-        return False
-    if _roformer_separator is not None:
-        return True
-    model_file = os.getenv("ACESTEP_ROFORMER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
-    resolved_dir = _resolve_roformer_dir(None, model_file)
-    local_ckpt = resolved_dir / model_file
-    return bool(local_ckpt.is_file() and local_ckpt.stat().st_size > 0)
-
-
-def is_demucs_ready() -> bool:
-    """Zero-allocation check reporting whether MIT HTDemucs is allowed and loaded/staged."""
-    if _is_clean_room_only():
-        return False
-    if _demucs_separator is not None:
-        return True
-    cache_kind, _ = _resolve_htdemucs_cache()
-    return cache_kind is not None
 
 
 def is_msst_ready(mode: str) -> bool:
@@ -824,26 +830,14 @@ def is_msst_ready(mode: str) -> bool:
 def _assert_model_ready(model: Optional[str]) -> str:
     """Pre-admission guard returning sanitized HTTP 503 when a requested model checkpoint is unstaged."""
     resolved = _assert_model_allowed(model)
-    if resolved in _MSST_MODE_CONFIG:
-        if not is_msst_ready(resolved):
-            raise HTTPException(503, "This separation mode is temporarily unavailable")
-    elif resolved == "bs_roformer" and _is_offline_mode():
-        if not is_roformer_ready():
-            raise HTTPException(503, "This separation mode is temporarily unavailable")
-    elif resolved == "htdemucs" and _is_offline_mode():
-        if not is_demucs_ready():
-            raise HTTPException(503, "This separation mode is temporarily unavailable")
-    elif resolved == "hybrid" and _is_offline_mode():
-        if not (is_roformer_ready() and is_demucs_ready()):
-            raise HTTPException(503, "This separation mode is temporarily unavailable")
+    if not is_msst_ready(resolved):
+        raise HTTPException(503, "This separation mode is temporarily unavailable")
     return resolved
 
 
 def resolve_vocal_isolation_model() -> str:
-    """Resolve the active vocal-isolation separator: clean-room MSST 6stem when staged or required, else BS-RoFormer."""
-    if _is_clean_room_only() or is_msst_ready("6stem"):
-        return "6stem"
-    return "bs_roformer"
+    """Return the clean-room vocal isolation mode (MSST 6stem)."""
+    return "6stem"
 
 
 def execute_vocal_isolation(
@@ -853,26 +847,22 @@ def execute_vocal_isolation(
     *,
     need_instrumental: bool = False,
     audio_format: str = "wav",
+    quality: Literal["fast", "studio"] = "studio",
 ) -> dict[str, Any]:
-    """Run vocal isolation via clean-room MSST 6stem when staged or required, else MIT BS-RoFormer."""
+    """Run vocal isolation via clean-room MSST 6stem."""
+    _ = need_instrumental
     model = resolve_vocal_isolation_model()
     _assert_model_ready(model)
-    if model == "6stem":
-        return _execute_msst_mimo(
-            temp_dir,
-            source,
-            job_id,
-            "vocals",
-            "6stem",
-            audio_format=audio_format,
-            mimo_passes=2,
-        )
-    return _execute_bs_roformer(
+    resolved_quality, resolved_passes = resolve_quality_and_passes(quality=quality)
+    return _execute_msst_mimo(
         temp_dir,
         source,
         job_id,
-        "all" if need_instrumental else "vocals",
+        "vocals",
+        model,
         audio_format=audio_format,
+        mimo_passes=resolved_passes,
+        quality=resolved_quality,
     )
 
 
@@ -2774,10 +2764,12 @@ def _execute_msst_mimo(
     mode: str,
     audio_format: str = "flac",
     mimo_passes: int = 2,
+    quality: Optional[Literal["fast", "studio"]] = None,
 ) -> dict[str, Any]:
-    """Run clean-room MIT MSST + iterative Sony MIMO separation (<10s 1-pass / <14s 2-pass)."""
+    """Run clean-room MIT MSST + iterative Sony MIMO separation (<7s fast 1-pass / <9.5s studio 2-pass)."""
     if mode not in _MSST_MODE_CONFIG:
         raise ValueError(f"Unsupported MSST/MIMO mode: {mode}")
+    resolved_quality: Literal["fast", "studio"] = quality or ("fast" if int(mimo_passes) == 1 else "studio")
     cfg = _MSST_MODE_CONFIG[mode]
     stem_names: tuple[str, ...] = cfg["stems"]
     residual_stem: Optional[str] = cfg["residual_stem"]
@@ -2794,10 +2786,17 @@ def _execute_msst_mimo(
     with _cancellable_lock(_msst_lock(mode)):
         check_active_job_cancelled()
         model = get_msst_separator(mode)
-        device = next(model.parameters()).device if hasattr(model, "parameters") else torch.device("cpu")
+        first_param = next(iter(model.parameters()), None) if hasattr(model, "parameters") else None
+        device = first_param.device if first_param is not None else torch.device("cpu")
+        param_dtype = first_param.dtype if first_param is not None else torch.float32
         msst_stream = _get_sep_stream(mode) if device.type == "cuda" else None
         use_bf16 = device.type == "cuda" and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported()
-        use_amp = device.type == "cuda" and hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
+        use_amp = (
+            device.type == "cuda"
+            and param_dtype == torch.float32
+            and hasattr(torch, "amp")
+            and hasattr(torch.amp, "autocast")
+        )
         amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
 
         def _stream_ctx():
@@ -2810,7 +2809,7 @@ def _execute_msst_mimo(
         chunk_len = int(getattr(model, "chunk_samples", 48000 * 8))
         step = max(1, chunk_len - 48000)  # 1s COLA overlap
         total_len = int(mix_np.shape[-1])
-        starts = _roformer_chunk_starts(total_len, chunk_len, step)
+        starts = _chunk_starts(total_len, chunk_len, step)
         _wait_current_stream(msst_stream)
         with _stream_ctx():
             win = _tukey_cola_window(chunk_len, chunk_len - step, device=device)
@@ -2824,11 +2823,10 @@ def _execute_msst_mimo(
         onset_probs_np: Optional[Any] = None
         onset_vel_np: Optional[Any] = None
 
-        def _forward_chunks(inp_np: Any, *, collect_onsets: bool = False) -> dict[str, Any]:
+        def _forward_chunks_gpu(inp_t: torch.Tensor, *, collect_onsets: bool = False) -> dict[str, torch.Tensor]:
             nonlocal onset_probs_np, onset_vel_np
             _wait_current_stream(msst_stream)
             with torch.inference_mode(), _stream_ctx(), _amp_ctx():
-                inp_t = torch.from_numpy(np.ascontiguousarray(inp_np, dtype=np.float32)).to(device=device, non_blocking=True)
                 accum = {name: torch.zeros((2, total_len), device=device, dtype=torch.float32) for name in stem_names}
                 weights = torch.zeros(total_len, device=device, dtype=torch.float32)
                 total_frames = (total_len // max(1, hop_length)) + 1
@@ -2859,11 +2857,11 @@ def _execute_msst_mimo(
                             seg = torch.nn.functional.pad(seg, (0, chunk_len - seg.shape[-1]))
                         chunks.append(seg)
                         lens.append(s1 - s0)
-                    batch_t = torch.stack(chunks, dim=0)  # [B, 2, chunk_len]
+                    batch_t = torch.stack(chunks, dim=0)
                     if collect_onsets:
                         pred, onset_logits_b, onset_vel_b = model.forward_with_onsets(batch_t)
                     else:
-                        pred = model(batch_t)  # dict[str, [B, 2, L]] or tensor [B, K, 2, L]
+                        pred = model(batch_t)
                         onset_logits_b, onset_vel_b = None, None
                     for bi, (s0, valid_len) in enumerate(zip(batch_starts, lens)):
                         w = win[:valid_len]
@@ -2901,27 +2899,82 @@ def _execute_msst_mimo(
                     ow = onset_w_acc.clamp_min(1e-8).unsqueeze(0)
                     onset_probs_np = (onset_prob_acc / ow).cpu().numpy()
                     onset_vel_np = (onset_vel_acc / ow).cpu().numpy()
-                out_map = {name: (accum[name] / weights).cpu().numpy() for name in stem_names}
+                return {name: accum[name] / weights for name in stem_names}
+
+        if device.type == "cuda":
+            _wait_current_stream(msst_stream)
+            if msst_stream is not None and hasattr(win, "record_stream"):
+                win.record_stream(msst_stream)
+            with torch.inference_mode(), _stream_ctx():
+                mix_t = torch.from_numpy(np.ascontiguousarray(mix_np, dtype=np.float32)).to(device=device, non_blocking=True)
+                cur_t = _forward_chunks_gpu(mix_t, collect_onsets=has_neural_onsets)
+                n_passes = max(1, int(mimo_passes))
+                eps = 1e-12
+                for pass_idx in range(n_passes):
+                    check_active_job_cancelled()
+                    summed_t = torch.zeros_like(mix_t)
+                    for name in stem_names:
+                        summed_t.add_(cur_t[name])
+                    residual_t = mix_t - summed_t
+                    if pass_idx > 0 and residual_stem is None and getattr(model, "supports_mimo_refine", False):
+                        deltas_t = _forward_chunks_gpu(residual_t)
+                        for name in stem_names:
+                            cur_t[name] = cur_t[name] + deltas_t[name]
+                        summed_t = torch.zeros_like(mix_t)
+                        for name in stem_names:
+                            summed_t.add_(cur_t[name])
+                        residual_t = mix_t - summed_t
+                    if residual_stem is not None:
+                        continue
+                    energy_sum_t = torch.full_like(mix_t, eps * float(len(stem_names)))
+                    for name in stem_names:
+                        energy_sum_t.addcmul_(cur_t[name], cur_t[name])
+                    for name in stem_names:
+                        st = cur_t[name]
+                        cur_t[name] = st + ((st * st + eps) / energy_sum_t) * residual_t
+                if residual_stem is not None:
+                    summed_t = torch.zeros_like(mix_t)
+                    for name in stem_names:
+                        summed_t.add_(cur_t[name])
+                    cur_t[residual_stem] = mix_t - summed_t
+                else:
+                    summed_t = torch.zeros_like(mix_t)
+                    for name in stem_names:
+                        summed_t.add_(cur_t[name])
+                    q_err_t = mix_t - summed_t
+                    strongest = max(stem_names, key=lambda n: float(torch.mean(cur_t[n] * cur_t[n]).item()))
+                    cur_t[strongest] = cur_t[strongest] + q_err_t
+                final_sum_t = torch.zeros_like(mix_t)
+                for st in cur_t.values():
+                    final_sum_t.add_(st)
+                null_rms = float(torch.sqrt(torch.mean((mix_t - final_sum_t) ** 2)).item())
+                mix_rms = max(float(torch.sqrt(torch.mean(mix_t ** 2)).item()), 1e-12)
+                null_db = float(20.0 * math.log10(max(null_rms / mix_rms, 1e-12)))
+                projected = {name: st.cpu().numpy() for name, st in cur_t.items()}
             if msst_stream is not None:
                 msst_stream.synchronize()
-            return out_map
+        else:
+            def _forward_chunks(inp_np: Any, *, collect_onsets: bool = False) -> dict[str, Any]:
+                inp_t = torch.from_numpy(np.ascontiguousarray(inp_np, dtype=np.float32)).to(device=device)
+                out_t = _forward_chunks_gpu(inp_t, collect_onsets=collect_onsets)
+                return {name: st.cpu().numpy() for name, st in out_t.items()}
 
-        raw_stems = _forward_chunks(mix_np, collect_onsets=has_neural_onsets)
+            raw_stems = _forward_chunks(mix_np, collect_onsets=has_neural_onsets)
 
-        def _mimo_refine(prev_stems: dict[str, Any], residual: Any, _pass_idx: int) -> dict[str, Any]:
-            if not getattr(model, "supports_mimo_refine", False):
-                return prev_stems
-            res_deltas = _forward_chunks(residual)
-            return {name: prev_stems[name] + res_deltas[name] for name in stem_names}
+            def _mimo_refine(prev_stems: dict[str, Any], residual: Any, _pass_idx: int) -> dict[str, Any]:
+                if not getattr(model, "supports_mimo_refine", False):
+                    return prev_stems
+                res_deltas = _forward_chunks(residual)
+                return {name: prev_stems[name] + res_deltas[name] for name in stem_names}
 
-        projected, null_db = mimo_iterative_project(
-            mix_np,
-            raw_stems,
-            passes=mimo_passes,
-            residual_stem=residual_stem,
-            refine_fn=_mimo_refine,
-            cancel_check=check_active_job_cancelled,
-        )
+            projected, null_db = mimo_iterative_project(
+                mix_np,
+                raw_stems,
+                passes=mimo_passes,
+                residual_stem=residual_stem,
+                refine_fn=_mimo_refine,
+                cancel_check=check_active_job_cancelled,
+            )
     check_active_job_cancelled()
 
     all_names = list(stem_names) + ([residual_stem] if residual_stem else [])
@@ -3006,6 +3059,7 @@ def _execute_msst_mimo(
         metas: dict[str, Any] = {
             "caption": ",".join(stems),
             "separator": f"msst_mimo_{mode}",
+            "quality": resolved_quality,
             "mimo_passes": int(mimo_passes),
             "residual_null_db": null_db,
             "stem_metrics": stem_metrics,
@@ -3030,158 +3084,6 @@ def _execute_msst_mimo(
         raise
 
 
-def _demucs_submodel_types() -> tuple[type, ...]:
-    """Return tuple of valid container types for BagOfModels.models (incl. torch.nn.ModuleList)."""
-    nn_mod = getattr(torch, "nn", None)
-    module_list_cls = getattr(nn_mod, "ModuleList", None)
-    if isinstance(module_list_cls, type):
-        return (list, tuple, module_list_cls)
-    return (list, tuple)
-
-
-def _has_direct_demucs_model(separator: Any) -> bool:
-    """Return True when *separator* exposes a callable HTDemucs or BagOfModels with explicit sources."""
-    raw_model = getattr(separator, "_model", None)
-    if raw_model is None:
-        return False
-    shifts = getattr(separator, "_shifts", 0)
-    if isinstance(shifts, int) and not isinstance(shifts, bool) and shifts > 0:
-        return False
-    sources = getattr(raw_model, "sources", None)
-    if not isinstance(sources, (list, tuple)) or not sources:
-        return False
-    if not all(isinstance(s, str) and s for s in sources):
-        return False
-    sub_models = getattr(raw_model, "models", None)
-    if isinstance(sub_models, _demucs_submodel_types()):
-        return len(sub_models) > 0 and all(callable(m) for m in sub_models)
-    return callable(raw_model)
-
-
-def _separate_demucs_gpu_batched(separator: Any, wav: Any, sr: int) -> dict[str, Any]:
-    """Batched GPU HTDemucs separation with exact triangular COLA overlap-add and DC conservation."""
-    raw_model = separator._model
-    sources = list(raw_model.sources)
-    n_sources = len(sources)
-    raw_sub_models = getattr(raw_model, "models", None)
-    sub_models = (
-        list(raw_sub_models)
-        if isinstance(raw_sub_models, _demucs_submodel_types()) and len(raw_sub_models) > 0
-        else [raw_model]
-    )
-    raw_weights = getattr(raw_model, "weights", None)
-
-    first_model = sub_models[0]
-    target_device = _resolve_demucs_target_device(separator, wav)
-    _pin_demucs_model_to_device(raw_model, target_device)
-    for sub_model in sub_models:
-        if hasattr(sub_model, "to"):
-            sub_dev = _first_module_device(sub_model)
-            if sub_dev is None or not _devices_match(sub_dev, target_device):
-                sub_model.to(target_device)
-    model_device = target_device
-
-    mix = wav.to(device=model_device, dtype=torch.float32)
-    if mix.ndim == 1:
-        mix = mix.unsqueeze(0).repeat(2, 1)
-    elif mix.shape[0] == 1:
-        mix = mix.repeat(2, 1)
-    elif mix.shape[0] > 2:
-        mix = mix[:2]
-    total_len = int(mix.shape[-1])
-    if total_len == 0:
-        return {name: torch.zeros((2, 0), device=model_device, dtype=torch.float32) for name in sources}
-
-    # Exact DC-conserving normalization: Σ_s (out_norm[s] * eff_std + ref_mean / S) == mix
-    ref = mix.mean(dim=0)
-    ref_mean = ref.mean()
-    ref_std = ref.std()
-    std_val = float(ref_std.item())
-    if math.isfinite(std_val) and std_val > 1e-8:
-        wav_norm = (mix - ref_mean) / ref_std
-        eff_std = ref_std
-    else:
-        wav_norm = mix - ref_mean
-        eff_std = torch.ones_like(ref_std)
-
-    seg_attr = getattr(separator, "_segment", None)
-    if not (isinstance(seg_attr, Real) and not isinstance(seg_attr, bool) and float(seg_attr) > 0):
-        seg_attr = getattr(raw_model, "segment", None)
-    if not (isinstance(seg_attr, Real) and not isinstance(seg_attr, bool) and float(seg_attr) > 0):
-        seg_attr = getattr(first_model, "segment", None)
-    segment_sec = (
-        float(seg_attr)
-        if (isinstance(seg_attr, Real) and not isinstance(seg_attr, bool) and float(seg_attr) > 0)
-        else 7.8
-    )
-    segment_samples = max(1, int(round(segment_sec * sr)))
-
-    ov_attr = getattr(separator, "_overlap", 0.1)
-    overlap = float(ov_attr) if (isinstance(ov_attr, Real) and not isinstance(ov_attr, bool)) else 0.1
-    overlap = max(0.0, min(0.5, overlap))
-    stride = max(1, int(round((1.0 - overlap) * segment_samples)))
-
-    half = segment_samples // 2
-    ramp_up = torch.arange(1, half + 1, device=model_device, dtype=torch.float32)
-    ramp_down = torch.arange(segment_samples - half, 0, -1, device=model_device, dtype=torch.float32)
-    tri_win = torch.cat([ramp_up, ramp_down], dim=0)
-    tri_win = tri_win / tri_win.max().clamp_min(1.0)
-
-    starts = list(range(0, total_len, stride))
-    batch_size = max(1, int(os.getenv("ACESTEP_DEMUCS_BATCH_SIZE", "8" if model_device.type == "cuda" else "2")))
-    use_cuda_amp = (
-        model_device.type == "cuda"
-        and torch.cuda.is_available()
-        and hasattr(torch, "amp")
-        and hasattr(torch.amp, "autocast")
-    )
-    amp_dtype = (
-        torch.bfloat16
-        if (use_cuda_amp and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
-        else torch.float16
-    )
-
-    final_accum = torch.zeros((n_sources, 2, total_len), device=model_device, dtype=torch.float32)
-    total_model_weights = torch.zeros((n_sources, 1, 1), device=model_device, dtype=torch.float32)
-
-    for m_idx, sub_model in enumerate(sub_models):
-        accum = torch.zeros((n_sources, 2, total_len), device=model_device, dtype=torch.float32)
-        sum_w = torch.zeros((total_len,), device=model_device, dtype=torch.float32)
-        for b_start in range(0, len(starts), batch_size):
-            check_active_job_cancelled()
-            b_starts = starts[b_start : b_start + batch_size]
-            chunks = []
-            valid_lens = []
-            for s0 in b_starts:
-                s1 = min(total_len, s0 + segment_samples)
-                seg = wav_norm[:, s0:s1]
-                valid = s1 - s0
-                if valid < segment_samples:
-                    seg = torch.nn.functional.pad(seg, (0, segment_samples - valid))
-                chunks.append(seg)
-                valid_lens.append(valid)
-            batch = torch.stack(chunks, dim=0)
-            amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_cuda_amp else contextlib.nullcontext()
-            with amp_ctx:
-                pred = sub_model(batch).float()
-            for bi, (s0, valid) in enumerate(zip(b_starts, valid_lens)):
-                w = tri_win[:valid]
-                accum[:, :, s0 : s0 + valid] += pred[bi, :, :, :valid] * w.view(1, 1, valid)
-                sum_w[s0 : s0 + valid] += w
-            del batch, pred
-        out_m = accum / sum_w.clamp_min(1e-8).view(1, 1, total_len)
-        if isinstance(raw_weights, (list, tuple)) and m_idx < len(raw_weights):
-            w_vec = torch.tensor(raw_weights[m_idx], device=model_device, dtype=torch.float32).view(n_sources, 1, 1)
-        else:
-            w_vec = torch.ones((n_sources, 1, 1), device=model_device, dtype=torch.float32)
-        final_accum += out_m * w_vec
-        total_model_weights += w_vec
-
-    out_norm = final_accum / total_model_weights.clamp_min(1e-8)
-    out = out_norm * eff_std + (ref_mean / float(n_sources))
-    return {name: out[idx] for idx, name in enumerate(sources)}
-
-
 def _execute(
     temp_dir: Path,
     source: Path,
@@ -3189,364 +3091,22 @@ def _execute(
     stem_type: str,
     model: str = "6stem",
     audio_format: str = "flac",
-    mimo_passes: int = 2,
-    exclude_stems: Optional[set[str]] = None,
-    preloaded_wav_44k: Any = None,
-    preloaded_sr: Optional[int] = None,
+    mimo_passes: Optional[int] = None,
+    quality: Optional[Literal["fast", "studio"]] = None,
 ):
     model = _assert_model_allowed(model)
     audio_format = (audio_format or "flac").strip().lower()
-    if model in _MSST_MODE_CONFIG:
-        return _execute_msst_mimo(temp_dir, source, job_id, stem_type or "all", model, audio_format, mimo_passes=mimo_passes)
-    if model == "stems_cpp" or os.getenv("ACESTEP_USE_STEMS_CPP", "").strip().lower() in ("1", "true", "yes"):
-        fast = _execute_stems_cpp(temp_dir, source, job_id, stem_type, audio_format)
-        if fast is not None:
-            return fast
-        if model == "stems_cpp":
-            model = "bs_roformer" if stem_type in ("vocals", "lead", "instrumental") else "hybrid"
-    if model == "bs_roformer" and stem_type in ("all", "vocals", "lead", "instrumental", None):
-        return _execute_bs_roformer(temp_dir, source, job_id, stem_type or "all", audio_format)
-    if model == "hybrid":
-        if stem_type in ("vocals", "lead", "instrumental"):
-            return _execute_bs_roformer(temp_dir, source, job_id, stem_type, audio_format)
-        if stem_type in ("all", None):
-            rf_paths: list[str] = []
-            kept_paths: set[str] = set()
-            demucs_paths: list[str] = []
-            inst_44k_gpu: Any = None
-            inst_44k_sr: Optional[int] = None
-            rf_cpu_stems: Optional[dict[str, Any]] = None
-            model_dir = _default_roformer_dir()
-            model_dir.mkdir(parents=True, exist_ok=True)
-            model_file = os.getenv("ACESTEP_ROFORMER_MODEL", "model_bs_roformer_ep_317_sdr_12.9755.ckpt")
-            with _cancellable_lock(_ROFORMER_LOCK):
-                check_active_job_cancelled()
-                rf_sep = get_roformer_separator(model_dir, model_file, temp_dir, None)
-                rf_inst = getattr(rf_sep, "model_instance", None)
-                if (
-                    rf_inst is not None
-                    and getattr(rf_inst, "is_roformer", False)
-                    and getattr(rf_inst, "model_run", None) is not None
-                    and getattr(rf_inst, "model_data_cfgdict", None) is not None
-                ):
-                    inst_box: list[Any] = []
-                    rf_cpu_stems = _run_roformer_gpu_batched(
-                        rf_inst, source, "all", audio_format, capture_inst_44k=inst_box
-                    )
-                    if inst_box:
-                        inst_44k_gpu, inst_44k_sr = inst_box[0]
-
-            try:
-                check_active_job_cancelled()
-                if rf_cpu_stems is not None and inst_44k_gpu is not None:
-                    # Pipelined hybrid: encode BS-RoFormer vocals/instrumental on CPU concurrently while GPU runs HTDemucs.
-                    ctx = contextvars.copy_context()
-                    with ThreadPoolExecutor(max_workers=1) as encode_pool:
-                        rf_future = encode_pool.submit(
-                            ctx.copy().run,
-                            _write_roformer_cpu_stems,
-                            temp_dir,
-                            f"{job_id}_rf",
-                            rf_cpu_stems,
-                            audio_format,
-                        )
-                        try:
-                            demucs_res = _execute(
-                                temp_dir,
-                                source,
-                                job_id,
-                                "all",
-                                "htdemucs",
-                                audio_format,
-                                exclude_stems={"vocals"},
-                                preloaded_wav_44k=inst_44k_gpu,
-                                preloaded_sr=inst_44k_sr,
-                            )
-                        except BaseException:
-                            try:
-                                rf_done = rf_future.result()
-                                rf_paths.extend(rf_done.get("audio_paths") or [])
-                            except BaseException as rf_exc:
-                                print(f"[Separate] Warning: hybrid BS-RoFormer encode also aborted: {rf_exc}", file=sys.stderr)
-                            raise
-                        roformer_res = rf_future.result()
-                        rf_paths = list(roformer_res.get("audio_paths") or [])
-                else:
-                    roformer_res = _execute_bs_roformer(temp_dir, source, f"{job_id}_rf", "all", audio_format)
-                    rf_paths = list(roformer_res.get("audio_paths") or [])
-                    check_active_job_cancelled()
-                    inst_path = next((Path(p) for p in rf_paths if "instrumental" in Path(p).name.lower()), source)
-                    demucs_res = _execute(
-                        temp_dir,
-                        inst_path if inst_path.is_file() else source,
-                        job_id,
-                        "all",
-                        "htdemucs",
-                        audio_format,
-                        exclude_stems={"vocals"},
-                    )
-                check_active_job_cancelled()
-                demucs_paths = list(demucs_res.get("audio_paths") or [])
-                merged_stems = dict(demucs_res["stems"])
-                merged_paths = list(demucs_paths)
-                merged_metrics = dict((demucs_res.get("metas") or {}).get("stem_metrics") or {})
-                merged_peaks = dict(demucs_res.get("peaks") or (demucs_res.get("metas") or {}).get("stem_peaks") or {})
-                roformer_metrics = (roformer_res.get("metas") or {}).get("stem_metrics") or {}
-                roformer_peaks = roformer_res.get("peaks") or (roformer_res.get("metas") or {}).get("stem_peaks") or {}
-                if "vocals" in roformer_res["stems"]:
-                    merged_stems["vocals"] = roformer_res["stems"]["vocals"]
-                    merged_paths = [p for p in merged_paths if not Path(p).name.startswith(f"{job_id}_vocals")] + [
-                        p for p in rf_paths if "vocals" in Path(p).name.lower()
-                    ]
-                    if "vocals" in roformer_metrics:
-                        merged_metrics["vocals"] = roformer_metrics["vocals"]
-                    if "vocals" in roformer_peaks:
-                        merged_peaks["vocals"] = roformer_peaks["vocals"]
-                if "instrumental" in roformer_res["stems"]:
-                    merged_stems["instrumental"] = roformer_res["stems"]["instrumental"]
-                    merged_paths.extend(p for p in rf_paths if "instrumental" in Path(p).name.lower())
-                    if "instrumental" in roformer_metrics:
-                        merged_metrics["instrumental"] = roformer_metrics["instrumental"]
-                    if "instrumental" in roformer_peaks:
-                        merged_peaks["instrumental"] = roformer_peaks["instrumental"]
-                kept_paths.update(merged_paths)
-                return {
-                    "task_id": job_id,
-                    "status": "ready",
-                    "stems": merged_stems,
-                    "peaks": merged_peaks,
-                    "audio_paths": merged_paths,
-                    "metas": {
-                        "caption": ",".join(merged_stems),
-                        "separator": "hybrid_bs_roformer_htdemucs",
-                        "stem_metrics": merged_metrics,
-                        "stem_peaks": merged_peaks,
-                    },
-                }
-            finally:
-                del inst_44k_gpu
-                for p in rf_paths + demucs_paths:
-                    if p not in kept_paths:
-                        try:
-                            Path(p).unlink(missing_ok=True)
-                        except OSError as unlink_exc:
-                            print(f"[Separate] Warning: failed to clean hybrid temp stem {p}: {unlink_exc}", file=sys.stderr)
-    with _cancellable_lock(_DEMUCS_LOCK):
-        check_active_job_cancelled()
-        separator = get_separator()
-        use_amp = torch.cuda.is_available() and hasattr(torch, "amp") and hasattr(torch.amp, "autocast")
-        amp_dtype = (
-            torch.bfloat16
-            if (use_amp and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported())
-            else torch.float16
-        )
-        amp_ctx = torch.amp.autocast("cuda", dtype=amp_dtype) if use_amp else contextlib.nullcontext()
-        no_grad_ctx = torch.no_grad() if hasattr(torch, "no_grad") else contextlib.nullcontext()
-
-        def _demucs_cancel_cb(_info: Any = None) -> None:
-            check_active_job_cancelled()
-
-        has_cb = hasattr(separator, "update_parameter")
-        if has_cb:
-            try:
-                separator.update_parameter(callback=_demucs_cancel_cb)
-            except Exception:
-                has_cb = False
-        sep_stream = _get_sep_stream("demucs") if torch.cuda.is_available() else None
-        stream_ctx = torch.cuda.stream(sep_stream) if sep_stream is not None else contextlib.nullcontext()
-        try:
-            _wait_current_stream(sep_stream)
-            with no_grad_ctx, stream_ctx, amp_ctx:
-                check_active_job_cancelled()
-                sep_sr = int(getattr(separator, "samplerate", 44_100) or 44_100)
-                if preloaded_wav_44k is not None:
-                    # #451 guard: ALWAYS consume preloaded_wav_44k regardless of use_amp; NEVER fall back to source!
-                    wav = preloaded_wav_44k
-                    in_sr = int(preloaded_sr or sep_sr)
-                    if in_sr != sep_sr:
-                        import torchaudio
-
-                        wav = torchaudio.functional.resample(wav.float(), in_sr, sep_sr)
-                    check_active_job_cancelled()
-                    if _has_direct_demucs_model(separator):
-                        separated = _separate_demucs_gpu_batched(separator, wav, sep_sr)
-                    elif hasattr(separator, "separate_tensor"):
-                        _, separated = separator.separate_tensor(wav, sep_sr)
-                    else:
-                        raise RuntimeError("Demucs separator cannot process preloaded audio tensor")
-                elif _has_direct_demucs_model(separator):
-                    import torchaudio
-                    from acestep.audio_utils import read_audio_array
-
-                    data, sr = read_audio_array(source, always_2d=True)
-                    check_active_job_cancelled()
-                    wav = torch.from_numpy(np.ascontiguousarray(data.T, dtype=np.float32))
-                    if wav.shape[0] == 1:
-                        wav = wav.repeat(2, 1)
-                    elif wav.shape[0] > 2:
-                        wav = wav[:2]
-                    if torch.cuda.is_available():
-                        wav = wav.to("cuda", non_blocking=True)
-                    if sr != sep_sr:
-                        wav = torchaudio.functional.resample(wav, sr, sep_sr)
-                    check_active_job_cancelled()
-                    separated = _separate_demucs_gpu_batched(separator, wav, sep_sr)
-                elif use_amp and hasattr(separator, "separate_tensor"):
-                    import torchaudio
-                    from acestep.audio_utils import read_audio_array
-
-                    data, sr = read_audio_array(source, always_2d=True)
-                    check_active_job_cancelled()
-                    wav = torch.from_numpy(np.ascontiguousarray(data.T, dtype=np.float32)).to("cuda", non_blocking=True)
-                    if wav.shape[0] == 1:
-                        wav = wav.repeat(2, 1)
-                    elif wav.shape[0] > 2:
-                        wav = wav[:2]
-                    if sr != sep_sr:
-                        wav = torchaudio.functional.resample(wav, sr, sep_sr)
-                    check_active_job_cancelled()
-                    _, separated = separator.separate_tensor(wav, sep_sr)
-                else:
-                    check_active_job_cancelled()
-                    _, separated = separator.separate_audio_file(str(source))
-        finally:
-            if sep_stream is not None:
-                sep_stream.synchronize()
-            if has_cb:
-                try:
-                    separator.update_parameter(callback=None)
-                except Exception as cb_exc:
-                    print(f"[Separate] Warning: failed to clear Demucs cancel callback: {cb_exc}", file=sys.stderr)
-    check_active_job_cancelled()
-    order = ["vocals", "drums", "bass", "other"] if stem_type in ("all", None) else [stem_type]
-    if exclude_stems:
-        order = [name for name in order if name not in exclude_stems]
-    if stem_type == "instrumental" and all(name in separated for name in ("drums", "bass", "other")):
-        separated["instrumental"] = separated["drums"] + separated["bass"] + separated["other"]
-    source_sr = int(getattr(separator, "samplerate", 44_100))
-    target_sr = 48_000
-    stems = {}
-    paths = []
-    tasks = []
-
-    present_names: list[str] = []
-    for name in order:
-        check_active_job_cancelled()
-        if name not in separated:
-            if stem_type not in ("all", None):
-                raise RuntimeError(f"Separator did not produce {name}")
-            continue
-        present_names.append(name)
-
-    resampled_by_name: dict[str, Any] = {}
-    if source_sr != target_sr and len(present_names) > 1:
-        raw_vals = [separated[n] for n in present_names]
-        if all(hasattr(t, "detach") and hasattr(t, "shape") and hasattr(t, "device") for t in raw_vals):
-            first_shape = raw_vals[0].shape
-            first_dev = raw_vals[0].device
-            if all(t.shape == first_shape and t.device == first_dev for t in raw_vals):
-                import torchaudio
-
-                with torch.inference_mode():
-                    stacked = torch.stack([t.detach().float() for t in raw_vals], dim=0)
-                    batched_48k = torchaudio.functional.resample(stacked, source_sr, target_sr)
-                for idx, n in enumerate(present_names):
-                    resampled_by_name[n] = batched_48k[idx]
-                del stacked, batched_48k
-
-    def _resample_to_target(name: str, t: Any) -> Any:
-        if name in resampled_by_name:
-            return resampled_by_name[name]
-        if source_sr == target_sr or not hasattr(t, "detach"):
-            return t
-        import torchaudio
-
-        with torch.inference_mode():
-            return torchaudio.functional.resample(t.detach().float(), source_sr, target_sr)
-
-    def _save_stem(item: tuple[str, Any, str, bool]) -> tuple[str, dict[str, Any], dict[str, Any]]:
-        check_active_job_cancelled()
-        name, tensor, out_path, is_tc_int16 = item
-        metrics = _compute_stem_metrics(name, tensor, target_sr, channels_first=not is_tc_int16)
-        peaks = _compute_stem_peaks(tensor, target_sr, channels_first=not is_tc_int16)
-        check_active_job_cancelled()
-        if hasattr(tensor, "detach"):
-            try:
-                if is_tc_int16:
-                    arr = tensor.numpy()
-                else:
-                    arr = (
-                        tensor.numpy()
-                        if getattr(tensor, "dtype", None) == torch.int16
-                        else tensor.detach().cpu().clamp(-1.0, 1.0).numpy()
-                    )
-                    if arr.ndim == 2:
-                        arr = arr.T
-                _write_stem_audio(Path(out_path), arr, target_sr, audio_format)
-                check_active_job_cancelled()
-                return name, metrics, peaks
-            except JobCancelledError:
-                raise
-            except Exception as write_exc:
-                print(
-                    f"[Separate] Warning: direct stem write failed for {name}, falling back to demucs.api.save_audio: {write_exc}",
-                    file=sys.stderr,
-                )
-        _require_demucs_api().save_audio(tensor, out_path, samplerate=target_sr)
-        check_active_job_cancelled()
-        return name, metrics, peaks
-
-    ext = "flac" if audio_format == "flac" else ("mp3" if audio_format == "mp3" else "wav")
-    try:
-        for name in present_names:
-            check_active_job_cancelled()
-            tensor = _resample_to_target(name, separated[name])
-            is_tc_int16 = False
-            if audio_format in ("wav", "wav16") and hasattr(tensor, "detach") and getattr(tensor, "is_cuda", False):
-                try:
-                    t_clamped = tensor.detach().clamp(-1.0, 1.0)
-                    if t_clamped.ndim == 2:
-                        t_clamped = t_clamped.T.contiguous()
-                        is_tc_int16 = True
-                    tensor = (t_clamped * 32767.0).round().to(torch.int16).cpu()
-                except Exception as cast_exc:
-                    print(f"[Separate] Warning: CUDA int16 stem conversion failed for {name}: {cast_exc}", file=sys.stderr)
-                    is_tc_int16 = False
-            elif hasattr(tensor, "detach") and getattr(tensor, "is_cuda", False):
-                tensor = tensor.detach().clamp(-1.0, 1.0).cpu()
-            path = temp_dir / f"{job_id}_{name}.{ext}"
-            paths.append(str(path))
-            stems[name] = "/v1/audio?" + urllib.parse.urlencode({"path": str(path)})
-            tasks.append((name, tensor, str(path), is_tc_int16))
-        if len(tasks) > 1:
-            ctx = contextvars.copy_context()
-            with ThreadPoolExecutor(max_workers=min(5, len(tasks))) as pool:
-                computed = list(pool.map(lambda item: ctx.copy().run(_save_stem, item), tasks))
-        elif tasks:
-            computed = [_save_stem(tasks[0])]
-        else:
-            computed = []
-        stem_metrics = {name: metrics for name, metrics, _ in computed}
-        stem_peaks = {name: peaks for name, _, peaks in computed}
-        return {
-            "task_id": job_id,
-            "status": "ready",
-            "stems": stems,
-            "peaks": stem_peaks,
-            "audio_paths": paths,
-            "metas": {
-                "caption": ",".join(stems),
-                "stem_metrics": stem_metrics,
-                "stem_peaks": stem_peaks,
-            },
-        }
-    except BaseException:
-        for path in paths:
-            try:
-                Path(path).unlink(missing_ok=True)
-            except OSError as unlink_exc:
-                print(f"[Separate] Warning: failed to clean partial Demucs stem {path}: {unlink_exc}", file=sys.stderr)
-        raise
+    resolved_quality, resolved_passes = resolve_quality_and_passes(quality=quality, mimo_passes=mimo_passes)
+    return _execute_msst_mimo(
+        temp_dir,
+        source,
+        job_id,
+        stem_type or "all",
+        model,
+        audio_format,
+        mimo_passes=resolved_passes,
+        quality=resolved_quality,
+    )
 
 
 def _get_wips_redis_client(store: Any) -> Any:
