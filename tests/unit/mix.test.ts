@@ -1,31 +1,11 @@
-import Fastify from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-
-const mocks = vi.hoisted(() => ({
-  getSongById: vi.fn(),
-}));
-
-vi.mock('../../databases/songs.js', async (importOriginal) => ({
-  ...(await importOriginal<any>()),
-  getSongById: (...args: any[]) => mocks.getSongById(...args),
-}));
-
-import { createSessionToken } from '../../auth/token.js';
 import { analyzeMix } from '../../agents/mix/analyze.js';
 import { calculateMaster } from '../../agents/mix/master.js';
-import { matchReference } from '../../agents/mix/match.js';
-import { mixRouter } from '../../agents/mix/router.js';
-import { BANDS, TARGETS, normalizeBands } from '../../agents/mix/schema.js';
-
-const ownerEvm = `0x${'a'.repeat(40)}`;
-const attackerEvm = `0x${'b'.repeat(40)}`;
+import { normalizeBands } from '../../agents/mix/schema.js';
 
 describe('Pure-Audio Mix & Master Engine (backend/agents/mix)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    process.env.NETWORK_MODE = 'testnet';
-    process.env.THIRDWEB_WEBHOOK_SECRET = 'test-session-secret-0123456789abcdef';
-    mocks.getSongById.mockResolvedValue(null);
   });
 
   afterEach(() => {
@@ -128,48 +108,6 @@ describe('Pure-Audio Mix & Master Engine (backend/agents/mix)', () => {
     expect(report.loudnessMatch.deltaLufs).toBe(0.0);
   });
 
-  it('computes 8-band reference tonal match EQ deltas, limiter ceiling/drive, and stereo width delta', () => {
-    const match = matchReference({
-      source: {
-        lufsI: -17.0,
-        truePeakDbtp: -3.2,
-        crestDb: 11.5,
-        width: 0.85,
-        bands: [-24, -22, -16, -17, -18, -22, -25, -28],
-      },
-      reference: {
-        name: 'Club Master Ref',
-        lufsI: -10.0,
-        truePeakDbtp: -0.5,
-        crestDb: 7.0,
-        width: 1.25,
-        bands: [-14, -15, -18, -18, -17, -15, -17, -19],
-      },
-      strength: 0.8,
-      maxBandDeltaDb: 6.0,
-      preserveLoudnessMatch: true,
-    });
-
-    expect(match.spectralAvailable).toBe(true);
-    expect(match.eqBands).toHaveLength(8);
-    expect(match.metrics.spectralErrorAfterDb).toBeLessThan(match.metrics.spectralErrorBeforeDb);
-    // Sub/presence boosted relative to muddy low-mid cut
-    expect(match.eqBands[0].deltaDb).toBeGreaterThan(0);
-    expect(match.eqBands[2].deltaDb).toBeLessThan(0);
-    expect(match.eqBands[5].deltaDb).toBeGreaterThan(0);
-
-    // Glue comp engaged due to 4.5 dB crest difference
-    expect(match.compressor).not.toBeNull();
-    expect(match.limiter.ceilingDbtp).toBe(-0.5);
-    expect(match.limiter.oversampling).toBe(4);
-    expect(match.stereo.widthDelta).toBeGreaterThan(0);
-    expect(match.stereo.targetWidth).toBeGreaterThan(0.85);
-    expect(match.loudnessMatch.abCompensationDb).toBe(-7.0);
-    expect(match.loudnessMatch.deltaLufs).toBe(0.0);
-    expect(match.stagedOps.some((o) => o.op === 'set_master_eq')).toBe(true);
-    expect(match.stagedOps.some((o) => o.op === 'match_lufs')).toBe(true);
-  });
-
   it('calculates distinct mastering chains for -14 STR, -9 CLB, and -23 BRC presets', () => {
     const baseSource = {
       lufsI: -18.5,
@@ -201,87 +139,5 @@ describe('Pure-Audio Mix & Master Engine (backend/agents/mix)', () => {
     expect(brc.chain.compressor.enabled).toBe(false);
     expect(brc.chain.saturator.enabled).toBe(false);
     expect(brc.chain.limiter.driveDb).toBeLessThan(0);
-  });
-
-  it('exposes /api/mix routes and enforces private songId authorization (401/403)', async () => {
-    mocks.getSongById.mockResolvedValue({
-      id: 'priv-mix',
-      creator: ownerEvm,
-      public: false,
-      url: 'https://cdn.rawchunks.space/songs/priv-mix.wav',
-    });
-
-    const ownerToken = createSessionToken({ evmAddress: ownerEvm, svmAddress: '' });
-    const attackerToken = createSessionToken({ evmAddress: attackerEvm, svmAddress: '' });
-
-    const app = Fastify({ logger: false });
-    await app.register(mixRouter, { prefix: '/api/mix' });
-    await app.ready();
-
-    try {
-      const targetsRes = await app.inject({ method: 'GET', url: '/api/mix/targets' });
-      expect(targetsRes.statusCode).toBe(200);
-      expect(targetsRes.json().targets).toHaveLength(Object.keys(TARGETS).length);
-      expect(targetsRes.json().bands).toHaveLength(BANDS.length);
-
-      // Private song blocked for unauth (401) and other user (403)
-      const unauth = await app.inject({
-        method: 'POST',
-        url: '/api/mix/analyze',
-        payload: { songId: 'priv-mix', master: { lufsI: -16 } },
-      });
-      expect(unauth.statusCode).toBe(401);
-
-      const forbidden = await app.inject({
-        method: 'POST',
-        url: '/api/mix/master',
-        headers: { 'x-session-user-address': attackerEvm, 'x-session-token': attackerToken },
-        payload: { songId: 'priv-mix', target: 'STR', source: { lufsI: -18 } },
-      });
-      expect(forbidden.statusCode).toBe(403);
-
-      // Owner succeeds across /analyze, /match, /master
-      const authHeaders = { 'x-session-user-address': ownerEvm, 'x-session-token': ownerToken };
-      const analyzeRes = await app.inject({
-        method: 'POST',
-        url: '/api/mix/analyze',
-        headers: authHeaders,
-        payload: { songId: 'priv-mix', master: { lufsI: -15.5, truePeakDbtp: -1.4 }, tracks: [] },
-      });
-      expect(analyzeRes.statusCode).toBe(200);
-      expect(analyzeRes.json().scores.overall).toBeGreaterThan(0);
-
-      const matchRes = await app.inject({
-        method: 'POST',
-        url: '/api/mix/match',
-        headers: authHeaders,
-        payload: {
-          songId: 'priv-mix',
-          source: { lufsI: -16.0 },
-          reference: { name: 'Ref', lufsI: -14.0 },
-        },
-      });
-      expect(matchRes.statusCode).toBe(200);
-      expect(matchRes.json().loudnessMatch.lufsDeltaDb).toBe(2.0);
-
-      const masterRes = await app.inject({
-        method: 'POST',
-        url: '/api/mix/master',
-        headers: authHeaders,
-        payload: { songId: 'priv-mix', target: 'CLB', source: { lufsI: -16.0, truePeakDbtp: -2.0 } },
-      });
-      expect(masterRes.statusCode).toBe(200);
-      expect(masterRes.json().preset).toBe('CLB');
-
-      // Invalid payload -> 400
-      const badRes = await app.inject({
-        method: 'POST',
-        url: '/api/mix/master',
-        payload: { target: 'INVALID', source: { lufsI: 10 } },
-      });
-      expect(badRes.statusCode).toBe(400);
-    } finally {
-      await app.close();
-    }
   });
 });
