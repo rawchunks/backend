@@ -183,36 +183,18 @@ def isolate_harness(monkeypatch, tmp_path):
         is_available=lambda: False,
         is_bf16_supported=lambda: False,
     )
-    demucs_api = types.ModuleType("demucs.api")
-    separator = Mock()
-    separator.samplerate = 44100
-    separator.separate_audio_file.return_value = (
-        0,
-        {"vocals": 1, "drums": 2, "bass": 3, "other": 4},
-    )
-    demucs_api.Separator = Mock(return_value=separator)
-    demucs_api.save_audio = Mock(side_effect=lambda _t, path, **_kw: Path(path).write_bytes(b"RIFFstem"))
-    demucs_mod = types.ModuleType("demucs")
-    demucs_mod.api = demucs_api
-
     monkeypatch.setitem(sys.modules, "torch", torch_mod)
-    monkeypatch.setitem(sys.modules, "demucs", demucs_mod)
-    monkeypatch.setitem(sys.modules, "demucs.api", demucs_api)
 
     from acestep.api import net
     separate = importlib.import_module("acestep.api.http.separate")
     monkeypatch.setattr(separate, "torch", torch_mod)
-    monkeypatch.setattr(separate, "demucs", demucs_mod)
 
-    separate._demucs_separator = None
-    separate._roformer_separator = None
-    separate._roformer_model_key = None
     separate._wips_client = None
     separate._wips_client_uri = ""
 
     msst_calls: list[dict[str, object]] = []
 
-    def _fake_msst_mimo(temp_dir, source, job_id, stem_type, mode, audio_format="flac", mimo_passes=2):
+    def _fake_msst_mimo(temp_dir, source, job_id, stem_type, mode, audio_format="flac", mimo_passes=2, quality="studio"):
         msst_calls.append(
             {
                 "source": str(Path(source).resolve()),
@@ -286,7 +268,6 @@ def isolate_harness(monkeypatch, tmp_path):
             valkey=valkey,
             audio_dir=audio_dir,
             source=source,
-            separator=separator,
             msst_calls=msst_calls,
             headers={"Authorization": "Bearer key"},
             tmp_path=tmp_path,
@@ -408,87 +389,3 @@ def test_isolate_resolves_self_worker_audio_url_locally_and_enforces_sandbox(iso
     escape_url = "https://worker.example.com/v1/audio?" + urllib.parse.urlencode({"path": str(outside)})
     res_escape = h.client.post("/isolate", json={"src_audio_path": escape_url}, headers=h.headers)
     assert res_escape.status_code == 403
-
-
-def test_roformer_offline_mode_resolves_staged_checkpoints_and_blocks_network_fetches(isolate_harness, monkeypatch):
-    h = isolate_harness
-    separate = h.separate
-
-    ckpt_root = h.tmp_path / "staged_ckpts"
-    roformer_dir = ckpt_root / "roformer"
-    roformer_dir.mkdir(parents=True)
-    model_file = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
-    yaml_file = "model_bs_roformer_ep_317_sdr_12.9755.yaml"
-    (roformer_dir / model_file).write_bytes(b"ckpt-bytes")
-    (roformer_dir / yaml_file).write_text("audio:\n  sample_rate: 44100\n", encoding="utf-8")
-
-    monkeypatch.delenv("ACESTEP_ROFORMER_DIR", raising=False)
-    monkeypatch.delenv("ACESTEP_CHECKPOINTS_DIR", raising=False)
-    monkeypatch.setenv("CHECKPOINTS_DIR", str(ckpt_root))
-    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-
-    network_calls: list[str] = []
-
-    class FakeAudioSeparator:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-            self.model_file_dir = kwargs["model_file_dir"]
-            self.output_dir = kwargs["output_dir"]
-            self.output_single_stem = kwargs["output_single_stem"]
-            self.model_instance = types.SimpleNamespace(output_dir=self.output_dir, output_single_stem=None)
-
-        def download_file_if_not_exists(self, url: str, output_path: str):
-            network_calls.append(url)
-            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=io.BytesIO(b""))
-
-        def load_model(self, model_filename: str):
-            # Simulate audio-separator checking download_checks.json + yaml + ckpt
-            self.download_file_if_not_exists(
-                "https://example.invalid/download_checks.json",
-                str(Path(self.model_file_dir) / "download_checks.json"),
-            )
-            self.download_file_if_not_exists(
-                "https://example.invalid/" + model_filename,
-                str(Path(self.model_file_dir) / model_filename),
-            )
-            self.loaded = model_filename
-
-    audio_sep_pkg = types.ModuleType("audio_separator")
-    audio_sep_sub = types.ModuleType("audio_separator.separator")
-    audio_sep_sub.Separator = FakeAudioSeparator
-    audio_sep_pkg.separator = audio_sep_sub
-    monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
-    monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_sub)
-
-    sep = separate.get_roformer_separator()
-    assert sep.loaded == model_file
-    assert Path(sep.model_file_dir) == roformer_dir
-    assert network_calls == []
-
-    checks = json.loads((roformer_dir / "download_checks.json").read_text(encoding="utf-8"))
-    assert "roformer_download_list" in checks
-    assert any(model_file in entry for entry in checks["roformer_download_list"].values())
-
-    # Missing checkpoint under HF_HUB_OFFLINE=1 fails immediately with FileNotFoundError (never remote 404)
-    empty_dir = h.tmp_path / "empty_roformer"
-    empty_dir.mkdir()
-    with pytest.raises(FileNotFoundError, match="Offline separator checkpoint"):
-        separate.get_roformer_separator(model_dir=empty_dir)
-
-
-def test_htdemucs_cache_discovers_hf_home_staged_repo(isolate_harness, monkeypatch):
-    h = isolate_harness
-    hf_home = h.tmp_path / "hf_cache"
-    demucs_dir = hf_home / "demucs"
-    demucs_dir.mkdir(parents=True)
-    (demucs_dir / "htdemucs.yaml").write_text("models: []\n", encoding="utf-8")
-    (demucs_dir / "955717e8-8726e21a.th").write_bytes(b"weights")
-
-    monkeypatch.delenv("ACESTEP_DEMUCS_DIR", raising=False)
-    monkeypatch.delenv("ACESTEP_CHECKPOINTS_DIR", raising=False)
-    monkeypatch.delenv("CHECKPOINTS_DIR", raising=False)
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-
-    kind, path = h.separate._resolve_htdemucs_cache()
-    assert kind == "repo"
-    assert path == demucs_dir
