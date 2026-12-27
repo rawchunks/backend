@@ -1,4 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+const queueMocks = vi.hoisted(() => ({
+  enqueueSnippet: vi.fn(async () => true),
+  enqueueScribe: vi.fn(async () => true),
+}));
+vi.mock('../../broker/queues.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../broker/queues.js')>()),
+  enqueueSnippet: queueMocks.enqueueSnippet,
+  enqueueScribe: queueMocks.enqueueScribe,
+}));
 vi.mock('../../databases/client.js', async () => {
   const { drizzle } = await import('drizzle-orm/neon-http');
   const pg = await import('../support/database-postgres.js');
@@ -7,14 +16,14 @@ vi.mock('../../databases/client.js', async () => {
 import { databaseCause, clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
 import { getUserConsent, putUserConsent, putWalletPair } from '../../databases/users.js';
-import { copySong, createSong, deleteSong, finalizeSong, getSongById, getFullSongProject, listSongsByCreator, updateSong } from '../../databases/songs.js';
+import { buildRemixDraft, copySong, createSong, deleteSong, finalizeSong, getSongById, getFullSongProject, listSongsByCreator, listSongsNeedingSnippet, updateSong } from '../../databases/songs.js';
 import { listAllSongs } from '../../databases/market.js';
 import { createStem, listStemsBySong, updateStemMixer } from '../../databases/stems.js';
 import { activateTake, createTake, listTakesBySong } from '../../databases/takes.js';
 import { commitSnapshot, listSnapshots, setDagLockProvider } from '../../databases/dag.js';
 import { createVoice } from '../../databases/voices.js';
 beforeAll(async () => { await initializePostgres(); await runMigrations(); });
-beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; setDagLockProvider((_res, fn) => fn()); await clearPostgres(); });
+beforeEach(async () => { process.env.NETWORK_MODE = 'testnet'; queueMocks.enqueueSnippet.mockClear(); queueMocks.enqueueScribe.mockClear(); setDagLockProvider((_res, fn) => fn()); await clearPostgres(); });
 afterAll(async () => { setDagLockProvider(); await closePostgres(); });
 
 describe('production gates exercised on fresh PostgreSQL initialized by production migrations', () => {
@@ -314,6 +323,149 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
   it('primary-key indexes also provide a creator filter index for growing song catalogs', async () => {
     const indexes = await postgres.song.query<{ indexdef: string }>("SELECT indexdef FROM pg_indexes WHERE tablename='songs'");
     expect(indexes.rows.some((row) => row.indexdef.includes('(creator'))).toBe(true);
+  });
+
+  it('enforces full published-song immutability (409), permits initial unset mint receipt attachment, and keeps licensed remix clones independently editable', async () => {
+    await putWalletPair({ evmAddress: f.evm, svmAddress: f.svm });
+    const buyer = `0x${'e'.repeat(40)}`;
+
+    // Create a song published first (public: true, without metadata_cid/chain_song_id yet)
+    const published = await createSong({
+      ...f.song,
+      id: 'sng-pub-immut',
+      creator: f.svm,
+      public: true,
+      licenses: 10,
+      stream_price: 0.02,
+      license_price: 15,
+    });
+    await createStem({ ...f.stem, id: 'stm-pub-immut', song_id: published.id, name: 'vocals', url: 'https://fixture.invalid/pub-vox.wav' });
+
+    // Every content/metadata/pricing/visibility mutation on a published song MUST fail with 409 Conflict
+    const forbiddenPatches = [
+      { url: 'https://fixture.invalid/hijack.wav' },
+      { title: 'Hijacked Title' },
+      { duration: 99 },
+      { image: 'https://fixture.invalid/new-cover.jpg' },
+      { video: 'https://fixture.invalid/new-video.mp4' },
+      { tags: ['Pop'] },
+      { genres: ['Pop'] },
+      { production: ['Lo-Fi'] },
+      { mood: ['Dark'] },
+      { vocal: ['Whispered'] },
+      { instruments: ['Violin'] },
+      { licenses: 99 },
+      { stream_price: 0.5 },
+      { license_price: 50 },
+      { public: false },
+    ];
+    for (const patch of forbiddenPatches) {
+      await expect(updateSong(published.id, patch)).rejects.toMatchObject({
+        statusCode: 409,
+        message: 'Published songs cannot be edited',
+      });
+    }
+
+    // Attaching the initial unset on-chain mint receipt IS allowed (and resolves paired EVM creator address)
+    const minted = await updateSong(published.id, {
+      metadata_cid: 'cid-pub-immut',
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '42' },
+      tx_hash: { testnet: '0xmint42' },
+    });
+    expect(minted).toMatchObject({
+      id: published.id,
+      creator: f.evm,
+      public: true,
+      metadata_cid: 'cid-pub-immut',
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '42' },
+      tx_hash: { testnet: '0xmint42' },
+    });
+
+    // Overwriting or clearing already-set mint receipt fields MUST fail with 409
+    await expect(updateSong(published.id, { metadata_cid: 'cid-other' })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(updateSong(published.id, { metadata_cid: null })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(updateSong(published.id, { chain_song_id: { testnet: '999' } })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(updateSong(published.id, { chain_song_id: null })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(updateSong(published.id, { tx_hash: { testnet: '0xother' } })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(updateSong(published.id, { tx_hash: null })).rejects.toMatchObject({ statusCode: 409 });
+
+    // Cross-mode second-network mint receipt attachment IS allowed when reusing the exact metadata_cid
+    process.env.NETWORK_MODE = 'mainnet';
+    const crossMode = await updateSong(published.id, {
+      metadata_cid: 'cid-pub-immut',
+      mainnet: 'eip155:8453',
+      chain_song_id: { mainnet: '777' },
+      tx_hash: { mainnet: '0xmainnet777' },
+    });
+    expect(crossMode).toMatchObject({
+      testnet: 'eip155:84532',
+      mainnet: 'eip155:8453',
+      chain_song_id: { testnet: '42', mainnet: '777' },
+      tx_hash: { testnet: '0xmint42', mainnet: '0xmainnet777' },
+    });
+    process.env.NETWORK_MODE = 'testnet';
+
+    // Licensed buyer remix gets a brand-new song.id, public: false, is_remix: true, source: published.id, and is 100% freely editable
+    const remix = await createSong(
+      buildRemixDraft(minted!, buyer, {
+        parentChainSongId: '42',
+        mode: 'testnet',
+        network: 'eip155:84532',
+      }),
+    );
+    expect(remix.id).not.toBe(published.id);
+    expect(remix).toMatchObject({
+      creator: buyer,
+      source: published.id,
+      is_remix: true,
+      origin: 'remix',
+      public: false,
+      metadata_cid: null,
+      chain_song_id: null,
+      tx_hash: null,
+      licenses: null,
+      stream_price: null,
+      license_price: null,
+    });
+
+    const editedRemix = await updateSong(remix.id, {
+      title: 'Buyer Club Remix',
+      url: 'https://fixture.invalid/buyer-remix.wav',
+      image: 'https://fixture.invalid/buyer-cover.jpg',
+      video: 'https://fixture.invalid/buyer-video.mp4',
+      genres: ['House'],
+      instruments: ['808 Bass'],
+    });
+    expect(editedRemix).toMatchObject({
+      id: remix.id,
+      title: 'Buyer Club Remix',
+      url: 'https://fixture.invalid/buyer-remix.wav',
+      image: 'https://fixture.invalid/buyer-cover.jpg',
+      video: 'https://fixture.invalid/buyer-video.mp4',
+      genres: ['House'],
+      instruments: ['808 Bass'],
+    });
+
+    // Original published song remains completely untouched
+    expect(await getSongById(published.id)).toMatchObject({
+      id: published.id,
+      title: f.song.title,
+      url: f.song.url,
+      image: null,
+      video: null,
+    });
+
+    // Once buyer publishes their remix, the remix becomes immutable too
+    await updateSong(remix.id, {
+      public: true,
+      metadata_cid: 'cid-buyer-remix',
+      licenses: 0,
+      license_price: 0,
+      stream_price: 0.02,
+    });
+    await expect(updateSong(remix.id, { title: 'Post-Publish Rename' })).rejects.toMatchObject({ statusCode: 409 });
   });
 });
 

@@ -30,7 +30,7 @@ import { deleteTake, listTakesBySong } from '../takes.js';
 import { ensureGenreCovers } from '../genres.js';
 import { verifyOnChainRemixLicense } from '../chain.js';
 import { recordSongEarning } from '../earnings/ledger.js';
-import type { NewSong } from '../schema/songs.js';
+import { isPublishedState, type NewSong } from '../schema/songs.js';
 import { getNetworkMode } from '../../broker/chains.js';
 import { instrumentTagsSchema } from '../../options/tags.js';
 import { computeCreatorShare, type Config } from '../../broker/pricing.js';
@@ -898,7 +898,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { id, takeId } = request.params as { id: string; takeId: string };
       const { song } = await readTake(request, takeId, id, { allowRole: 'editor' });
-      if (song?.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
+      if (isPublishedState(song)) throw new RequestError('Open an editable version before changing this song', 409);
       return (await deleteTake(takeId, id))
         ? reply.send({ success: true, id: takeId })
         : reply.status(404).send({ error: 'Take not found' });
@@ -911,7 +911,7 @@ export const songRoutes: FastifyPluginAsync = async (app) => {
     try {
       const { id } = request.params as { id: string };
       const { song } = await readTake(request, id, undefined, { allowRole: 'editor' });
-      if (song.metadata_cid) throw new RequestError('Open an editable version before changing this song', 409);
+      if (isPublishedState(song)) throw new RequestError('Open an editable version before changing this song', 409);
       return (await deleteTake(id, song.id))
         ? reply.send({ success: true, id })
         : reply.status(404).send({ error: 'Take not found' });

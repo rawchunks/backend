@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import { eq, desc, inArray, sql, and } from 'drizzle-orm';
 import { songDb, songSql } from './client.js';
-import { songs, type Song, type NewSong, type Snippet, type SongOrigin, type Modes } from './schema/songs.js';
+import {
+  songs,
+  hasModeEntry,
+  isPublishedState,
+  type Song,
+  type NewSong,
+  type Snippet,
+  type SongOrigin,
+  type Modes,
+} from './schema/songs.js';
+
+export { hasModeEntry, isPublishedState };
 import { stems, type Stem, type NewStem } from './schema/stems.js';
 import { takes, type Take, type NewTake } from './schema/takes.js';
 import { branches } from './schema/branches.js';
@@ -49,26 +60,35 @@ function normalizeModes(base?: Modes | null, patch?: Modes | null): Modes | null
   return merged.testnet || merged.mainnet ? merged : null;
 }
 
-function hasModeEntry(modes?: Modes | null): boolean {
-  return Boolean(
-    modes &&
-      ((typeof modes.testnet === 'string' && modes.testnet.trim().length > 0) ||
-        (typeof modes.mainnet === 'string' && modes.mainnet.trim().length > 0)),
-  );
-}
-
-function isPublishedState(song: {
-  public?: boolean | null;
-  metadata_cid?: string | null;
-  chain_song_id?: Modes | null;
-  tx_hash?: Modes | null;
-}): boolean {
-  return Boolean(
-    song.public === true ||
-      (typeof song.metadata_cid === 'string' && song.metadata_cid.trim().length > 0) ||
-      hasModeEntry(song.chain_song_id) ||
-      hasModeEntry(song.tx_hash),
-  );
+/**
+ * Promotes any private R2 (`versions`/`loras`) song master URL to the public `songs` CDN bucket
+ * (`https://cdn.rawchunks.space/published/<songId>/<keyHash12>-<basename>`) before persisting a public song row,
+ * guaranteeing public catalog/creator pages never reference private `401` R2 URLs or collide on same-basename files.
+ */
+export async function promotePrivateSongUrlIfPublic(
+  songId: string,
+  candidateUrl: string | null | undefined,
+  isPublic: boolean,
+  ops: {
+    hasObject?: typeof hasR2Object;
+    getObject?: typeof getR2Object;
+    putObject?: typeof putR2Object;
+  } = {},
+): Promise<string | null> {
+  if (!isPublic || !candidateUrl) return null;
+  const parsed = parseR2Url(candidateUrl);
+  if (!parsed || !isPrivateR2Bucket(parsed.bucket)) return null;
+  const basename = parsed.key.split('/').filter(Boolean).pop() || 'master.wav';
+  const keyHash12 = createHash('sha256').update(`${parsed.bucket}:${parsed.key}`).digest('hex').slice(0, 12);
+  const destKey = `published/${songId}/${keyHash12}-${basename}`;
+  const hasFn = ops.hasObject ?? hasR2Object;
+  const getFn = ops.getObject ?? getR2Object;
+  const putFn = ops.putObject ?? putR2Object;
+  if (await hasFn('songs', destKey)) {
+    return getR2Url('songs', destKey);
+  }
+  const { buffer, contentType } = await getFn(parsed.bucket, parsed.key);
+  return await putFn('songs', destKey, buffer, contentType, 'public, max-age=31536000, immutable');
 }
 
 /** Matches backend/voice/service.ts instrumental detection on take provenance parameters. */
@@ -410,7 +430,7 @@ export async function createSong(songData: NewSong): Promise<Song> {
 export async function copySong(id: string): Promise<Song> {
   const song = await getSongById(id);
   if (!song) throw new Error('Song not found');
-  if (!song.metadata_cid) return song;
+  if (!isPublishedState(song)) return song;
   const family = song.family ?? song.id;
   const next = `sng-${randomUUID()}`;
   const mapping: Record<string, string> = { [id]: next };
@@ -421,14 +441,14 @@ export async function copySong(id: string): Promise<Song> {
     songDb.select().from(snapshots).where(eq(snapshots.song_id, id)).orderBy(desc(snapshots.created_at)),
   ]);
   for (const row of [...lanes, ...versions, ...songBranches, ...history]) mapping[row.id] = randomUUID();
-  const draft = sql`select id from songs where basis = ${id} and metadata_cid is null order by version desc limit 1`;
+  const draft = sql`select id from songs where basis = ${id} and public = false and nullif(trim(metadata_cid), '') is null and (chain_song_id is null or jsonb_strip_nulls(chain_song_id) = '{}'::jsonb) and (tx_hash is null or jsonb_strip_nulls(tx_hash) = '{}'::jsonb) order by version desc limit 1`;
   const destination = sql`coalesce((${draft}), ${next})`;
   const inserted = sql`exists (select 1 from songs where id = ${next})`;
   const mode = getNetworkMode();
   const statements: any[] = [
     songDb.execute(sql`select pg_advisory_xact_lock(hashtextextended(${family}, 0))`),
     songDb.execute(sql`
-    insert into songs (id, title, family, basis, creator, source, is_remix, origin, version, url, duration, tags, genres, production, mood, vocal, instruments, licenses, stream_price, license_price, testnet, mainnet, image, video, snippet)
+    insert into songs (id, title, family, basis, creator, source, is_remix, origin, version, url, duration, tags, genres, production, mood, vocal, instruments, licenses, stream_price, license_price, testnet, mainnet, image, video)
     select ${next}, title, ${family}, ${id}, creator, source, is_remix, origin,
       (select coalesce(max(version), 0) + 1 from songs where coalesce(family, id) = ${family}),
       url, duration, tags, genres, production, mood, vocal, instruments,
@@ -437,7 +457,7 @@ export async function copySong(id: string): Promise<Song> {
       null,
       case when (source is not null or is_remix) and ${mode} = 'testnet' then testnet else null end,
       case when (source is not null or is_remix) and ${mode} = 'mainnet' then mainnet else null end,
-      image, video, snippet
+      image, video
     from songs where id = ${id} and not exists (${draft})
     `),
     songDb.execute(sql`
@@ -573,27 +593,91 @@ export async function listSongsByCreator(creatorAddress: string, limit?: number,
   return await query;
 }
 
-const IMMUTABLE_PUBLISHED_KEYS = [
-  'title',
-  'url',
-  'duration',
-  'source',
-  'is_remix',
-  'origin',
-  'version',
-  'family',
-  'basis',
-  'licenses',
-  'license_price',
-  'stream_price',
-  'tags',
-  'genres',
-  'production',
-  'mood',
-  'vocal',
-  'instruments',
-  'image',
-] as const;
+const PUBLISHED_MINT_RECEIPT_KEYS = new Set<string>([
+  'public',
+  'metadata_cid',
+  'testnet',
+  'mainnet',
+  'chain_song_id',
+  'tx_hash',
+]);
+
+function assertPublishedSongUpdateAllowed(song: Song, updates: Partial<NewSong>): void {
+  for (const key of Object.keys(updates)) {
+    if (!PUBLISHED_MINT_RECEIPT_KEYS.has(key)) {
+      throw new RequestError('Published songs cannot be edited', 409);
+    }
+  }
+  if ('public' in updates && updates.public !== true) {
+    throw new RequestError('Published songs cannot be edited', 409);
+  }
+  if ('metadata_cid' in updates) {
+    const incomingCid =
+      typeof updates.metadata_cid === 'string' && updates.metadata_cid.trim().length > 0
+        ? updates.metadata_cid.trim()
+        : null;
+    const existingCid =
+      typeof song.metadata_cid === 'string' && song.metadata_cid.trim().length > 0
+        ? song.metadata_cid.trim()
+        : null;
+    if (!incomingCid || (existingCid && incomingCid !== existingCid)) {
+      throw new RequestError('Published songs cannot be edited', 409);
+    }
+  }
+  for (const mode of ['testnet', 'mainnet'] as const) {
+    const label = mode === 'testnet' ? 'Testnet' : 'Mainnet';
+    if (mode in updates) {
+      const incoming =
+        typeof updates[mode] === 'string' && updates[mode]!.trim().length > 0
+          ? updates[mode]!.trim()
+          : null;
+      const existing =
+        typeof song[mode] === 'string' && song[mode]!.trim().length > 0
+          ? song[mode]!.trim()
+          : null;
+      if (!incoming) {
+        throw new RequestError('Published songs cannot be edited', 409);
+      }
+      if (existing && incoming !== existing) {
+        throw new RequestError(`${label} mint record cannot be overwritten`, 409);
+      }
+    }
+    if ('chain_song_id' in updates) {
+      if (!updates.chain_song_id || !hasModeEntry(updates.chain_song_id)) {
+        throw new RequestError('Published songs cannot be edited', 409);
+      }
+      if (updates.chain_song_id[mode] !== undefined) {
+        const incoming =
+          typeof updates.chain_song_id[mode] === 'string' ? updates.chain_song_id[mode]!.trim() : '';
+        const existing =
+          typeof song.chain_song_id?.[mode] === 'string' ? song.chain_song_id[mode]!.trim() : '';
+        if (!incoming) {
+          throw new RequestError('Published songs cannot be edited', 409);
+        }
+        if (existing && incoming !== existing) {
+          throw new RequestError(`${label} mint record cannot be overwritten`, 409);
+        }
+      }
+    }
+    if ('tx_hash' in updates) {
+      if (!updates.tx_hash || !hasModeEntry(updates.tx_hash)) {
+        throw new RequestError('Published songs cannot be edited', 409);
+      }
+      if (updates.tx_hash[mode] !== undefined) {
+        const incoming =
+          typeof updates.tx_hash[mode] === 'string' ? updates.tx_hash[mode]!.trim() : '';
+        const existing =
+          typeof song.tx_hash?.[mode] === 'string' ? song.tx_hash[mode]!.trim() : '';
+        if (!incoming) {
+          throw new RequestError('Published songs cannot be edited', 409);
+        }
+        if (existing && incoming !== existing) {
+          throw new RequestError(`${label} mint record cannot be overwritten`, 409);
+        }
+      }
+    }
+  }
+}
 
 export async function updateSong(id: string, updates: Partial<NewSong>): Promise<Song | null> {
   if (Object.keys(updates).length === 0) {
@@ -608,13 +692,8 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
   const song = await getSongById(id);
   if (!song) return null;
 
-  if (song.metadata_cid) {
-    if (IMMUTABLE_PUBLISHED_KEYS.some((key) => key in updates)) {
-      throw new RequestError('Open an editable version before changing this song', 409);
-    }
-    if ('metadata_cid' in updates && updates.metadata_cid !== song.metadata_cid) {
-      throw new RequestError('Open an editable version before changing this song', 409);
-    }
+  if (isPublishedState(song)) {
+    assertPublishedSongUpdateAllowed(song, updates);
   }
   if ((song.source || song.is_remix || updates.source || updates.is_remix) && (updates.licenses || updates.license_price)) {
     throw new RequestError('Remixes cannot be licensed');
@@ -987,7 +1066,7 @@ export async function finalizeSong(songId: string, outputs: NewSong[], master: N
   const statements: any[] = [
     songDb.select({ id: songs.id }).from(songs).where(eq(songs.id, songId)).for('update'),
     songDb.execute(sql`select 1 / case when
-      exists (select 1 from songs where id = ${songId} and (metadata_cid is null or not (${pending})))
+      exists (select 1 from songs where id = ${songId} and ((public = false and nullif(trim(metadata_cid), '') is null and (chain_song_id is null or jsonb_strip_nulls(chain_song_id) = '{}'::jsonb) and (tx_hash is null or jsonb_strip_nulls(tx_hash) = '{}'::jsonb)) or not (${pending})))
       and not exists (select 1 from stems where id = ${master.id} and song_id <> ${songId})
       and not exists (select 1 from takes where id in (${sql.join(versions.map((take) => sql`${take.id}`), sql`, `)})
         and (song_id <> ${songId} or stem_id is distinct from ${master.id}))

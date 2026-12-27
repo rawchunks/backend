@@ -540,7 +540,14 @@ describe('Phase 4 DB indexes, caching, batching, and Range performance fixes', (
     // updateSong invalidates song:instr:<id> AND peaks:pub:<canonicalUrl> (query/hash stripped)
     const rawUrl = 'https://cdn.rawchunks.space/generated/abc/0.wav?v=1#frag';
     const cleanUrl = 'https://cdn.rawchunks.space/generated/abc/0.wav';
-    const existing = makeSong('sng-instr', { url: rawUrl });
+    const existing = makeSong('sng-instr', {
+      url: rawUrl,
+      public: false,
+      chain_song_id: null,
+      licenses: null,
+      stream_price: null,
+      license_price: null,
+    });
     hoisted.selectQueue.push([existing]);
     hoisted.songDbUpdateReturning.mockResolvedValueOnce([{ ...existing, title: 'Updated' }]);
     await updateSong('sng-instr', { title: 'Updated' });

@@ -8,6 +8,34 @@ export type Modes = {
   mainnet?: string;
 };
 
+export function hasModeEntry(modes?: Modes | null): boolean {
+  return Boolean(
+    modes &&
+      ((typeof modes.testnet === 'string' && modes.testnet.trim().length > 0) ||
+        (typeof modes.mainnet === 'string' && modes.mainnet.trim().length > 0)),
+  );
+}
+
+export function isPublishedState(
+  song:
+    | {
+        public?: boolean | null;
+        metadata_cid?: string | null;
+        chain_song_id?: Modes | null;
+        tx_hash?: Modes | null;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!song) return false;
+  return Boolean(
+    song.public === true ||
+      (typeof song.metadata_cid === 'string' && song.metadata_cid.trim().length > 0) ||
+      hasModeEntry(song.chain_song_id) ||
+      hasModeEntry(song.tx_hash),
+  );
+}
+
 export interface Snippet {
   url: string;
   video?: string;
