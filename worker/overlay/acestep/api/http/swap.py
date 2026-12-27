@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import hashlib
@@ -25,7 +26,7 @@ import urllib.parse
 
 from fastapi import Depends, Header, HTTPException, Request
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 import torch
 import torch.nn.functional as F
 
@@ -49,7 +50,7 @@ from acestep.api.http.clean import (
 )
 from acestep.api.http import separate as separate_http
 from acestep.api.http.separate import _load_stereo_tensor, _local_source, _write_stem_audio
-from acestep.api.http.watermark import is_watermark_enabled, watermark_waveform
+from acestep.api.http.watermark import is_watermark_enabled, watermark_batch, watermark_waveform
 from acestep.api.jobs.durable import QueueFull
 from acestep.api.media import audio_cache_enabled, cache_audio_files, fetch_cached_url
 from acestep.api.net import DownloadError, download_url, public_url
@@ -180,23 +181,49 @@ def correct_vocal_fry_f0(
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+def _resolve_fry_strength(fry_correction: Optional[float]) -> float:
+    """Normalize continuous [0.0, 1.0] vocal-fry repair strength (defaults to 0.0 when omitted)."""
+    if fry_correction is None:
+        return 0.0
+    if isinstance(fry_correction, bool):
+        raise TypeError("fry_correction must be a numeric strength in [0.0, 1.0], not bool")
+    val = float(fry_correction)
+    if not math.isfinite(val):
+        return 0.0
+    return max(0.0, min(1.0, val))
+
+
 def apply_vibe_svc_f0_controls(
     f0_100hz: np.ndarray,
     *,
     vibrato_rate: Optional[float] = None,
     vibrato_depth: Optional[float] = None,
-    fry_correction: bool = True,
+    fry_correction: Optional[float] = 0.0,
     frame_rate_hz: float = 100.0,
 ) -> np.ndarray:
     """Apply VibE-SVC2 (arXiv:2606.17126) vocal-fry repair and independent vibrato rate/extent synthesis.
 
     Decomposes each voiced contour into a smooth melody contour (< 3 Hz) plus periodic vibrato,
     allowing independent control over ``vibrato_rate`` (Hz) and ``vibrato_depth`` (cents) without
-    distorting the underlying sung melody.
+    distorting the underlying sung melody. Supports continuous ``fry_correction`` in ``[0.0, 1.0]``
+    (log-Hz/semitone blend; defaults to ``0.0`` = disabled).
     """
     f0 = np.asarray(f0_100hz, dtype=np.float32).reshape(-1).copy()
-    if fry_correction:
-        f0 = correct_vocal_fry_f0(f0, frame_rate_hz=frame_rate_hz)
+    fry_strength = _resolve_fry_strength(fry_correction)
+    if fry_strength > 0.0:
+        repaired = correct_vocal_fry_f0(f0, frame_rate_hz=frame_rate_hz)
+        if fry_strength >= 0.999:
+            f0 = repaired
+        else:
+            both_voiced = (f0 > 0.0) & (repaired > 0.0)
+            blended = f0.copy()
+            if bool(np.any(both_voiced)):
+                log_raw = np.log(f0[both_voiced].astype(np.float64))
+                log_rep = np.log(repaired[both_voiced].astype(np.float64))
+                blended[both_voiced] = np.exp(
+                    log_raw * (1.0 - fry_strength) + log_rep * fry_strength
+                ).astype(np.float32)
+            f0 = blended
 
     if vibrato_rate is None and vibrato_depth is None:
         return f0
@@ -1013,7 +1040,7 @@ class Swapper:
         ref_timbre: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         vibrato_rate: Optional[float] = None,
         vibrato_depth: Optional[float] = None,
-        fry_correction: bool = True,
+        fry_correction: Optional[float] = 0.0,
     ) -> np.ndarray:
         f0_raw = feats["f0_t"].detach().float().cpu().numpy()
         if f0_raw.ndim == 2:
@@ -1065,6 +1092,325 @@ class Swapper:
         wav_out = out.squeeze().float().cpu().numpy()
         return np.ascontiguousarray(np.clip(wav_out, -1.0, 1.0), dtype=np.float32)
 
+    @staticmethod
+    def _broadcast_ref_timbre(ref_timbre: Any, batch_size: int) -> Any:
+        """Broadcast a single encoded speaker reference embedding across a batch of takes."""
+        if ref_timbre is None or batch_size <= 1:
+            return ref_timbre
+        if isinstance(ref_timbre, torch.Tensor):
+            if ref_timbre.ndim == 0 or int(ref_timbre.shape[0]) == batch_size:
+                return ref_timbre
+            return ref_timbre.expand(batch_size, *ref_timbre.shape[1:]).contiguous()
+        if isinstance(ref_timbre, tuple):
+            return tuple(Swapper._broadcast_ref_timbre(x, batch_size) for x in ref_timbre)
+        if isinstance(ref_timbre, list):
+            return [Swapper._broadcast_ref_timbre(x, batch_size) for x in ref_timbre]
+        return ref_timbre
+
+    @staticmethod
+    def _pad_time_tensor(t: torch.Tensor, target_len: int, pad_value: float = 0.0) -> torch.Tensor:
+        cur_len = int(t.shape[1])
+        if cur_len >= target_len:
+            return t[:, :target_len]
+        pad_shape = (int(t.shape[0]), target_len - cur_len, *t.shape[2:])
+        pad_t = torch.full(pad_shape, float(pad_value), device=t.device, dtype=t.dtype)
+        return torch.cat([t, pad_t], dim=1)
+
+    @torch.inference_mode()
+    def _synthesize_batch(
+        self,
+        model: Any,
+        feats_list: list[dict[str, Any]],
+        *,
+        pitch_shifts_st: list[float],
+        speaker_id: int = 0,
+        ref_timbre: Optional[Any] = None,
+        vibrato_rates: Optional[list[Optional[float]]] = None,
+        vibrato_depths: Optional[list[Optional[float]]] = None,
+        fry_corrections: Optional[list[Optional[float]]] = None,
+    ) -> list[np.ndarray]:
+        """Run ONE batched HSVC forward pass across up to 2 paired takes, sharing speaker embeddings."""
+        bsz = len(feats_list)
+        if bsz == 0:
+            return []
+        if bsz == 1:
+            single = self._synthesize(
+                model,
+                feats_list[0],
+                pitch_shift_st=float(pitch_shifts_st[0]),
+                speaker_id=speaker_id,
+                ref_timbre=ref_timbre,
+                vibrato_rate=vibrato_rates[0] if vibrato_rates else None,
+                vibrato_depth=vibrato_depths[0] if vibrato_depths else None,
+                fry_correction=fry_corrections[0] if fry_corrections else 0.0,
+            )
+            return [single]
+
+        max_frames = max(int(f["f0_t"].shape[1]) for f in feats_list)
+        content_parts: list[torch.Tensor] = []
+        f0_parts: list[torch.Tensor] = []
+        vuv_parts: list[torch.Tensor] = []
+        energy_parts: list[torch.Tensor] = []
+        hf_parts: list[torch.Tensor] = []
+        has_aper = all(f.get("aper_t") is not None for f in feats_list)
+        has_tension = all(f.get("tension_t") is not None for f in feats_list)
+        aper_parts: list[torch.Tensor] = []
+        tension_parts: list[torch.Tensor] = []
+
+        for idx, feats in enumerate(feats_list):
+            f0_raw = feats["f0_t"].detach().float().cpu().numpy().reshape(-1)
+            f0_proc = apply_vibe_svc_f0_controls(
+                f0_raw,
+                vibrato_rate=vibrato_rates[idx] if vibrato_rates else None,
+                vibrato_depth=vibrato_depths[idx] if vibrato_depths else None,
+                fry_correction=fry_corrections[idx] if fry_corrections else 0.0,
+            )
+            f0_t = torch.from_numpy(f0_proc).to(device=feats["f0_t"].device, dtype=feats["f0_t"].dtype).unsqueeze(0)
+            shift_st = float(pitch_shifts_st[idx])
+            if abs(shift_st) > 1e-4:
+                scale = 2.0 ** (shift_st / 12.0)
+                f0_t = torch.where(f0_t > 1.0, f0_t * scale, f0_t)
+
+            e_pad = float(feats["energy_t"].min().item()) if feats["energy_t"].numel() > 0 else 0.0
+            hf_pad = float(feats["hf_t"].min().item()) if feats["hf_t"].numel() > 0 else 0.0
+            content_parts.append(self._pad_time_tensor(feats["content_t"], max_frames, 0.0))
+            f0_parts.append(self._pad_time_tensor(f0_t, max_frames, 0.0))
+            vuv_parts.append(self._pad_time_tensor(feats["vuv_t"], max_frames, 0.0))
+            energy_parts.append(self._pad_time_tensor(feats["energy_t"], max_frames, e_pad))
+            hf_parts.append(self._pad_time_tensor(feats["hf_t"], max_frames, hf_pad))
+            if has_aper:
+                aper_parts.append(self._pad_time_tensor(feats["aper_t"], max_frames, 0.0))
+            if has_tension:
+                tension_parts.append(self._pad_time_tensor(feats["tension_t"], max_frames, 0.0))
+
+        sid = torch.full((bsz,), int(speaker_id), dtype=torch.long, device=self.device)
+        kwargs: dict[str, Any] = {}
+        if has_aper:
+            kwargs["aperiodicity"] = torch.cat(aper_parts, dim=0)
+        if has_tension:
+            kwargs["tension"] = torch.cat(tension_parts, dim=0)
+        if ref_timbre is not None:
+            kwargs["ref_timbre"] = self._broadcast_ref_timbre(ref_timbre, bsz)
+
+        with _autocast_for_module(model, self.device):
+            out = model(
+                torch.cat(content_parts, dim=0),
+                torch.cat(f0_parts, dim=0),
+                torch.cat(vuv_parts, dim=0),
+                torch.cat(energy_parts, dim=0),
+                torch.cat(hf_parts, dim=0),
+                sid,
+                **kwargs,
+            )
+        if isinstance(out, tuple):
+            out = out[0]
+        out_cpu = out.float().cpu().numpy()
+        results: list[np.ndarray] = []
+        for idx, feats in enumerate(feats_list):
+            wav_i = out_cpu[idx].reshape(-1)
+            orig_n = int(feats.get("n_samples") or wav_i.shape[0])
+            if wav_i.shape[0] > orig_n:
+                wav_i = wav_i[:orig_n]
+            results.append(np.ascontiguousarray(np.clip(wav_i, -1.0, 1.0), dtype=np.float32))
+        return results
+
+    def convert_batch(
+        self,
+        leads_mono: list[np.ndarray],
+        sample_rate: int,
+        *,
+        model_url: str,
+        model_digest: Optional[str] = None,
+        index_url: Optional[str] = None,
+        index_digest: Optional[str] = None,
+        target_f0_hz: Optional[float] = None,
+        target_f0_iqr_st: Optional[float] = None,
+        pitches: list[Union[Literal["auto"], float, int]],
+        resemblance: float = 0.30,
+        vibrato_rates: list[Optional[float]],
+        vibrato_depths: list[Optional[float]],
+        fry_corrections: Optional[list[Optional[float]]] = None,
+    ) -> list[tuple[np.ndarray, dict[str, Any]]]:
+        """Batch-convert up to 2 paired takes using ONE shared trained HSVC model load & GPU forward pass."""
+        eff_fry = (
+            [_resolve_fry_strength(v) for v in fry_corrections]
+            if fry_corrections is not None
+            else [0.0] * len(leads_mono)
+        )
+        cache_key, entry = self._load_voice_entry(model_url, model_digest, index_url, index_digest)
+        stream = _get_swap_stream() if self.device == "cuda" else None
+        with _cancellable_lock(_SWAP_LOCK, poll_sec=0.25):
+            model = self._activate_entry(cache_key, entry)
+            target_sr = int(model.config.sample_rate)
+            hop_in = int(model.config.hop_in)
+            speaker_id = int(next(iter(entry.speaker_map.values()), 0))
+            index_rate = max(0.0, min(1.0, float(resemblance)))
+
+            def _run() -> tuple[list[np.ndarray], list[float], list[Optional[float]]]:
+                feats_list: list[dict[str, Any]] = []
+                shifts: list[float] = []
+                src_f0s: list[Optional[float]] = []
+                for idx, lead_mono in enumerate(leads_mono):
+                    feats = self._extract_features_swiftf0(
+                        lead_mono,
+                        sample_rate,
+                        target_sr,
+                        hop_in,
+                        index_rate=index_rate,
+                        faiss_index=entry.faiss_index,
+                        faiss_feats=entry.faiss_feats,
+                        return_v4=True,
+                    )
+                    shift = self.resolve_pitch_shift(
+                        pitches[idx],
+                        feats["source_f0_hz"],
+                        target_f0_hz,
+                        target_f0_iqr_st=target_f0_iqr_st,
+                    )
+                    feats_list.append(feats)
+                    shifts.append(shift)
+                    src_f0s.append(feats["source_f0_hz"])
+                wavs = self._synthesize_batch(
+                    model,
+                    feats_list,
+                    pitch_shifts_st=shifts,
+                    speaker_id=speaker_id,
+                    vibrato_rates=vibrato_rates,
+                    vibrato_depths=vibrato_depths,
+                    fry_corrections=eff_fry,
+                )
+                return wavs, shifts, src_f0s
+
+            if stream is not None:
+                _wait_current_stream(stream)
+                with torch.cuda.stream(stream):
+                    wavs_out, shifts_st, src_f0s = _run()
+                stream.synchronize()
+            else:
+                wavs_out, shifts_st, src_f0s = _run()
+
+        paired_out: list[tuple[np.ndarray, dict[str, Any]]] = []
+        for idx, wav_out in enumerate(wavs_out):
+            if target_sr != 48000:
+                wav_out = resample_audio(wav_out, target_sr, 48000, axis=-1)
+            paired_out.append(
+                (
+                    wav_out,
+                    {
+                        "pitch_shift_st": shifts_st[idx],
+                        "source_f0_hz": src_f0s[idx],
+                        "target_f0_hz": target_f0_hz,
+                        "target_f0_iqr_st": target_f0_iqr_st,
+                        "vibrato_rate": vibrato_rates[idx],
+                        "vibrato_depth": vibrato_depths[idx],
+                        "fry_correction": eff_fry[idx],
+                    },
+                )
+            )
+        return paired_out
+
+    def convert_oneshot_batch(
+        self,
+        leads_mono: list[np.ndarray],
+        sample_rate: int,
+        ref_mono: np.ndarray,
+        ref_sr: int,
+        *,
+        target_f0_hz: Optional[float] = None,
+        target_f0_iqr_st: Optional[float] = None,
+        pitches: list[Union[Literal["auto"], float, int]],
+        vibrato_rates: list[Optional[float]],
+        vibrato_depths: list[Optional[float]],
+        fry_corrections: Optional[list[Optional[float]]] = None,
+    ) -> list[tuple[np.ndarray, dict[str, Any]]]:
+        """Batch-convert up to 2 paired takes sharing ONE HSVCReferenceEncoder embedding + ONE batched GPU pass."""
+        if not self.oneshot_ready:
+            raise RuntimeError(
+                "One-shot HSVCReferenceEncoder (ref_enc.pth) is not staged yet; "
+                "waiting for commercial-clean HSVC base + ref_enc training to finish."
+            )
+        eff_fry = (
+            [_resolve_fry_strength(v) for v in fry_corrections]
+            if fry_corrections is not None
+            else [0.0] * len(leads_mono)
+        )
+        eff_target_f0 = target_f0_hz
+        eff_target_iqr = target_f0_iqr_st
+        if eff_target_f0 is None or eff_target_iqr is None:
+            ref_med, ref_iqr = compute_f0_stats(ref_mono, ref_sr, session=self._swift_session)
+            if eff_target_f0 is None:
+                eff_target_f0 = ref_med
+            if eff_target_iqr is None:
+                eff_target_iqr = ref_iqr
+        stream = _get_swap_stream() if self.device == "cuda" else None
+        with _cancellable_lock(_SWAP_LOCK, poll_sec=0.25), torch.inference_mode():
+            model = self._base_model
+            target_sr = int(model.config.sample_rate)
+            hop_in = int(model.config.hop_in)
+
+            def _run() -> tuple[list[np.ndarray], list[float], list[Optional[float]]]:
+                with _autocast_for_module(self.ref_encoder, self.device):
+                    ref_timbre = self.ref_encoder.encode_audio(ref_mono.astype(np.float32), ref_sr)
+                feats_list: list[dict[str, Any]] = []
+                shifts: list[float] = []
+                src_f0s: list[Optional[float]] = []
+                for idx, lead_mono in enumerate(leads_mono):
+                    feats = self._extract_features_swiftf0(
+                        lead_mono,
+                        sample_rate,
+                        target_sr,
+                        hop_in,
+                        index_rate=0.0,
+                        return_v4=True,
+                    )
+                    shift = self.resolve_pitch_shift(
+                        pitches[idx],
+                        feats["source_f0_hz"],
+                        eff_target_f0,
+                        target_f0_iqr_st=eff_target_iqr,
+                    )
+                    feats_list.append(feats)
+                    shifts.append(shift)
+                    src_f0s.append(feats["source_f0_hz"])
+                wavs = self._synthesize_batch(
+                    model,
+                    feats_list,
+                    pitch_shifts_st=shifts,
+                    ref_timbre=ref_timbre,
+                    vibrato_rates=vibrato_rates,
+                    vibrato_depths=vibrato_depths,
+                    fry_corrections=eff_fry,
+                )
+                return wavs, shifts, src_f0s
+
+            if stream is not None:
+                _wait_current_stream(stream)
+                with torch.cuda.stream(stream):
+                    wavs_out, shifts_st, src_f0s = _run()
+                stream.synchronize()
+            else:
+                wavs_out, shifts_st, src_f0s = _run()
+
+        paired_out: list[tuple[np.ndarray, dict[str, Any]]] = []
+        for idx, wav_out in enumerate(wavs_out):
+            if target_sr != 48000:
+                wav_out = resample_audio(wav_out, target_sr, 48000, axis=-1)
+            paired_out.append(
+                (
+                    wav_out,
+                    {
+                        "pitch_shift_st": shifts_st[idx],
+                        "source_f0_hz": src_f0s[idx],
+                        "target_f0_hz": eff_target_f0,
+                        "target_f0_iqr_st": eff_target_iqr,
+                        "vibrato_rate": vibrato_rates[idx],
+                        "vibrato_depth": vibrato_depths[idx],
+                        "fry_correction": eff_fry[idx],
+                    },
+                )
+            )
+        return paired_out
+
     def convert(
         self,
         lead_mono: np.ndarray,
@@ -1080,9 +1426,10 @@ class Swapper:
         resemblance: float = 0.30,
         vibrato_rate: Optional[float] = None,
         vibrato_depth: Optional[float] = None,
-        fry_correction: bool = True,
+        fry_correction: Optional[float] = 0.0,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Convert mono lead vocal using a trained HSVC v4.1 voice checkpoint."""
+        eff_fry = _resolve_fry_strength(fry_correction)
         # Download R2 .pth/.index + SHA-256 + torch.load + FAISS read OUTSIDE _SWAP_LOCK
         cache_key, entry = self._load_voice_entry(model_url, model_digest, index_url, index_digest)
         stream = _get_swap_stream() if self.device == "cuda" else None
@@ -1117,7 +1464,7 @@ class Swapper:
                     speaker_id=speaker_id,
                     vibrato_rate=vibrato_rate,
                     vibrato_depth=vibrato_depth,
-                    fry_correction=fry_correction,
+                    fry_correction=eff_fry,
                 )
                 return out_wav, shift, feats["source_f0_hz"]
 
@@ -1138,7 +1485,7 @@ class Swapper:
             "target_f0_iqr_st": target_f0_iqr_st,
             "vibrato_rate": vibrato_rate,
             "vibrato_depth": vibrato_depth,
-            "fry_correction": bool(fry_correction),
+            "fry_correction": eff_fry,
         }
 
     def convert_oneshot(
@@ -1153,7 +1500,7 @@ class Swapper:
         pitch: Union[Literal["auto"], float, int] = "auto",
         vibrato_rate: Optional[float] = None,
         vibrato_depth: Optional[float] = None,
-        fry_correction: bool = True,
+        fry_correction: Optional[float] = 0.0,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Phase 2B zero-shot one-shot conversion using clean HSVC base + HSVCReferenceEncoder."""
         if not self.oneshot_ready:
@@ -1161,6 +1508,7 @@ class Swapper:
                 "One-shot HSVCReferenceEncoder (ref_enc.pth) is not staged yet; "
                 "waiting for commercial-clean HSVC base + ref_enc training to finish."
             )
+        eff_fry = _resolve_fry_strength(fry_correction)
         eff_target_f0 = target_f0_hz
         eff_target_iqr = target_f0_iqr_st
         if eff_target_f0 is None or eff_target_iqr is None:
@@ -1199,7 +1547,7 @@ class Swapper:
                     ref_timbre=ref_timbre,
                     vibrato_rate=vibrato_rate,
                     vibrato_depth=vibrato_depth,
-                    fry_correction=fry_correction,
+                    fry_correction=eff_fry,
                 )
                 return out_wav, shift, feats["source_f0_hz"]
 
@@ -1220,7 +1568,7 @@ class Swapper:
             "target_f0_iqr_st": eff_target_iqr,
             "vibrato_rate": vibrato_rate,
             "vibrato_depth": vibrato_depth,
-            "fry_correction": bool(fry_correction),
+            "fry_correction": eff_fry,
         }
 
 
@@ -1285,11 +1633,39 @@ def _apply_final_watermark(master_stereo: np.ndarray, watermark_code: Optional[i
     return np.ascontiguousarray(wm.cpu().numpy(), dtype=np.float32), True
 
 
+class SwapItemRequest(BaseModel):
+    """Single paired take entry inside a batched (max 2) `/v1/voice/{swap,instant}` request."""
+
+    src_audio_path: Optional[str] = None
+    vocal_audio_path: Optional[str] = None
+    backing_audio_path: Optional[str] = None
+    instrumental_audio_path: Optional[str] = None
+    pitch: Optional[Union[Literal["auto"], float, int]] = None
+    blend: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    keep_harmonies: Optional[bool] = None
+    space: Optional[Literal["off", "front", "wide", "close"]] = None
+    vibrato_rate: Optional[float] = Field(default=None, ge=0.0, le=12.0, alias="vibratoRate")
+    vibrato_depth: Optional[float] = Field(default=None, ge=0.0, le=150.0, alias="vibratoDepth")
+    fry_correction: Optional[float] = Field(default=None, ge=0.0, le=1.0, alias="fryCorrection")
+    watermark_code: Optional[int] = Field(default=None, ge=0, le=0xFFFF)
+    return_stems: Optional[bool] = None
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("fry_correction", mode="before")
+    @classmethod
+    def _reject_bool_fry_correction(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("fry_correction must be a numeric float in [0.0, 1.0], not boolean")
+        return value
+
+
 class SwapRequest(BaseModel):
     src_audio_path: Optional[str] = None
     vocal_audio_path: Optional[str] = None
     backing_audio_path: Optional[str] = None
     instrumental_audio_path: Optional[str] = None
+    items: Optional[list[SwapItemRequest]] = Field(default=None, min_length=1, max_length=2)
     model_url: str
     model_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")
     index_url: Optional[str] = None
@@ -1303,13 +1679,22 @@ class SwapRequest(BaseModel):
     space: Literal["off", "front", "wide", "close"] = "off"
     vibrato_rate: Optional[float] = Field(default=None, ge=0.0, le=12.0, alias="vibratoRate")
     vibrato_depth: Optional[float] = Field(default=None, ge=0.0, le=150.0, alias="vibratoDepth")
-    fry_correction: bool = Field(default=True, alias="fryCorrection")
+    fry_correction: float = Field(default=0.0, ge=0.0, le=1.0, alias="fryCorrection")
     audio_format: Optional[Literal["wav", "wav32", "flac", "mp3"]] = "wav"
     watermark_code: Optional[int] = Field(default=None, ge=0, le=0xFFFF)
     return_stems: bool = False
     wait: bool = True
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("fry_correction", mode="before")
+    @classmethod
+    def _reject_bool_fry_correction(cls, value: Any) -> Any:
+        if value is None:
+            return 0.0
+        if isinstance(value, bool):
+            raise ValueError("fry_correction must be a numeric float in [0.0, 1.0], not boolean")
+        return value
 
     @model_validator(mode="after")
     def _require_index_digest_when_index_url_set(self) -> "SwapRequest":
@@ -1323,6 +1708,7 @@ class InstantSwapRequest(BaseModel):
     vocal_audio_path: Optional[str] = None
     backing_audio_path: Optional[str] = None
     instrumental_audio_path: Optional[str] = None
+    items: Optional[list[SwapItemRequest]] = Field(default=None, min_length=1, max_length=2)
     ref_audio_path: str
     target_f0_hz: Optional[float] = Field(default=None, gt=20.0, lt=2500.0)
     target_f0_iqr_st: Optional[float] = Field(default=None, ge=0.0, le=48.0)
@@ -1332,13 +1718,22 @@ class InstantSwapRequest(BaseModel):
     space: Literal["off", "front", "wide", "close"] = "off"
     vibrato_rate: Optional[float] = Field(default=None, ge=0.0, le=12.0, alias="vibratoRate")
     vibrato_depth: Optional[float] = Field(default=None, ge=0.0, le=150.0, alias="vibratoDepth")
-    fry_correction: bool = Field(default=True, alias="fryCorrection")
+    fry_correction: float = Field(default=0.0, ge=0.0, le=1.0, alias="fryCorrection")
     audio_format: Optional[Literal["wav", "wav32", "flac", "mp3"]] = "wav"
     watermark_code: Optional[int] = Field(default=None, ge=0, le=0xFFFF)
     return_stems: bool = False
     wait: bool = True
 
     model_config = ConfigDict(populate_by_name=True)
+
+    @field_validator("fry_correction", mode="before")
+    @classmethod
+    def _reject_bool_fry_correction(cls, value: Any) -> Any:
+        if value is None:
+            return 0.0
+        if isinstance(value, bool):
+            raise ValueError("fry_correction must be a numeric float in [0.0, 1.0], not boolean")
+        return value
 
 
 def _execute_swap_sync(
@@ -1410,8 +1805,8 @@ def _execute_swap_sync(
     swapper = get_swapper()
     vibrato_rate = req.get("vibrato_rate") if req.get("vibrato_rate") is not None else req.get("vibratoRate")
     vibrato_depth = req.get("vibrato_depth") if req.get("vibrato_depth") is not None else req.get("vibratoDepth")
-    fry_raw = req.get("fry_correction") if "fry_correction" in req else req.get("fryCorrection", True)
-    fry_correction = True if fry_raw is None else bool(fry_raw)
+    fry_raw = req.get("fry_correction") if req.get("fry_correction") is not None else req.get("fryCorrection", 0.0)
+    fry_correction = _resolve_fry_strength(fry_raw)
     if oneshot:
         ref_stereo = _load_stereo_48k(resolved_sources["ref"])
         swapped_mono, conv_meta = swapper.convert_oneshot(
@@ -1506,9 +1901,313 @@ def _execute_swap_sync(
             "space": space,
             "vibrato_rate": conv_meta.get("vibrato_rate"),
             "vibrato_depth": conv_meta.get("vibrato_depth"),
-            "fry_correction": conv_meta.get("fry_correction", True),
+            "fry_correction": conv_meta.get("fry_correction", 0.0),
             "watermarked": watermarked,
             "dsp": dsp_metrics,
+            "timings_sec": {
+                "separate": round(t_sep, 3),
+                "convert": round(t_conv, 3),
+                "remix": round(t_remix, 3),
+                "watermark": round(t_wm, 3),
+                "total": round(total, 3),
+            },
+        },
+    }
+
+
+def _load_item_stems(
+    temp_dir: Path,
+    item_sources: dict[str, Path],
+    sep_job_id: str,
+) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], float]:
+    """Load or separate lead/backing/instrumental 48 kHz stereo stems for one swap item."""
+    t_sep = 0.0
+    backing_stem: Optional[np.ndarray] = None
+    inst_stem: Optional[np.ndarray] = None
+    if "vocal" in item_sources:
+        orig_lead = _load_stereo_48k(item_sources["vocal"])
+        if "backing" in item_sources:
+            backing_stem = _load_stereo_48k(item_sources["backing"])
+        if "instrumental" in item_sources:
+            inst_stem = _load_stereo_48k(item_sources["instrumental"])
+    else:
+        separate_http._assert_model_ready(separate_http.resolve_vocal_isolation_model())
+        t1 = time.monotonic()
+        iso_paths: list[Path] = []
+        try:
+            try:
+                iso_res = separate_http.execute_vocal_isolation(
+                    temp_dir,
+                    item_sources["src"],
+                    sep_job_id,
+                    need_instrumental=True,
+                    audio_format="wav",
+                )
+            except FileNotFoundError as exc:
+                print(f"[Swap] Vocal separation checkpoint unavailable: {exc}", flush=True)
+                raise HTTPException(503, "This separation mode is temporarily unavailable") from exc
+            iso_paths = [Path(p) for p in (iso_res.get("audio_paths") or [])]
+            vocals_path = next((p for p in iso_paths if "vocals" in p.name.lower()), None)
+            inst_path = next((p for p in iso_paths if "instrumental" in p.name.lower()), None)
+            if vocals_path is None or not vocals_path.is_file():
+                raise RuntimeError("Vocal separation did not produce a vocals stem")
+            orig_lead = _load_stereo_48k(vocals_path)
+            if inst_path is not None and inst_path.is_file():
+                inst_stem = _load_stereo_48k(inst_path)
+            else:
+                mix_48k = _load_stereo_48k(item_sources["src"])
+                mix_48k = _align_stereo_length(mix_48k, int(orig_lead.shape[-1]))
+                inst_stem = np.ascontiguousarray(mix_48k - orig_lead, dtype=np.float32)
+            backing_stem = None
+        finally:
+            for iso_path in iso_paths:
+                try:
+                    iso_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    print(f"[Swap] Failed to remove temp separation stem {iso_path}: {exc}", flush=True)
+        t_sep = time.monotonic() - t1
+
+    n_samples = int(orig_lead.shape[-1])
+    if backing_stem is not None:
+        backing_stem = _align_stereo_length(backing_stem, n_samples)
+    if inst_stem is not None:
+        inst_stem = _align_stereo_length(inst_stem, n_samples)
+    return orig_lead, backing_stem, inst_stem, t_sep
+
+
+def _merge_item_req(top_req: dict[str, Any], item_req: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(top_req)
+    for key in (
+        "src_audio_path",
+        "vocal_audio_path",
+        "backing_audio_path",
+        "instrumental_audio_path",
+        "pitch",
+        "blend",
+        "keep_harmonies",
+        "space",
+        "watermark_code",
+        "return_stems",
+    ):
+        if key in item_req and item_req[key] is not None:
+            merged[key] = item_req[key]
+    for snake_key, camel_key in (
+        ("vibrato_rate", "vibratoRate"),
+        ("vibrato_depth", "vibratoDepth"),
+        ("fry_correction", "fryCorrection"),
+    ):
+        if camel_key in item_req and item_req[camel_key] is not None:
+            merged[snake_key] = item_req[camel_key]
+            merged.pop(camel_key, None)
+        if snake_key in item_req and item_req[snake_key] is not None:
+            merged[snake_key] = item_req[snake_key]
+            merged.pop(camel_key, None)
+    return merged
+
+
+def _execute_swap_batch_sync(
+    temp_dir: Path,
+    item_sources_list: list[dict[str, Path]],
+    shared_ref_path: Optional[Path],
+    job_id: str,
+    req: dict[str, Any],
+    *,
+    oneshot: bool = False,
+) -> dict[str, Any]:
+    """Execute a batched (1..2 paired takes) voice swap sharing speaker encoding + batched HSVC pass."""
+    t0 = time.monotonic()
+    raw_items = list(req.get("items") or [])
+    merged_items = [_merge_item_req(req, item) for item in raw_items]
+    n_items = len(merged_items)
+
+    orig_leads: list[np.ndarray] = []
+    backing_stems: list[Optional[np.ndarray]] = []
+    inst_stems: list[Optional[np.ndarray]] = []
+    t_sep = 0.0
+    for idx in range(n_items):
+        check_active_job_cancelled()
+        lead_i, back_i, inst_i, sep_i = _load_item_stems(
+            temp_dir,
+            item_sources_list[idx],
+            f"{job_id}_item{idx}_sep",
+        )
+        orig_leads.append(lead_i)
+        backing_stems.append(back_i)
+        inst_stems.append(inst_i)
+        t_sep += sep_i
+
+    check_active_job_cancelled()
+    leads_mono = [lead.mean(axis=0).astype(np.float32, copy=False) for lead in orig_leads]
+    pitches = [m.get("pitch", "auto") for m in merged_items]
+    vibrato_rates = [
+        float(m["vibrato_rate"])
+        if m.get("vibrato_rate") is not None
+        else (float(m["vibratoRate"]) if m.get("vibratoRate") is not None else None)
+        for m in merged_items
+    ]
+    vibrato_depths = [
+        float(m["vibrato_depth"])
+        if m.get("vibrato_depth") is not None
+        else (float(m["vibratoDepth"]) if m.get("vibratoDepth") is not None else None)
+        for m in merged_items
+    ]
+    fry_corrections = [
+        _resolve_fry_strength(
+            m.get("fry_correction") if m.get("fry_correction") is not None else m.get("fryCorrection", 0.0)
+        )
+        for m in merged_items
+    ]
+
+    t2 = time.monotonic()
+    swapper = get_swapper()
+    if oneshot:
+        if shared_ref_path is None:
+            raise RuntimeError("ref_audio_path is required for instant voice swap")
+        ref_stereo = _load_stereo_48k(shared_ref_path)
+        conv_results = swapper.convert_oneshot_batch(
+            leads_mono,
+            48000,
+            ref_stereo.mean(axis=0),
+            48000,
+            target_f0_hz=req.get("target_f0_hz"),
+            target_f0_iqr_st=req.get("target_f0_iqr_st"),
+            pitches=pitches,
+            vibrato_rates=vibrato_rates,
+            vibrato_depths=vibrato_depths,
+            fry_corrections=fry_corrections,
+        )
+    else:
+        conv_results = swapper.convert_batch(
+            leads_mono,
+            48000,
+            model_url=str(req["model_url"]),
+            model_digest=req.get("model_digest"),
+            index_url=req.get("index_url"),
+            index_digest=req.get("index_digest"),
+            target_f0_hz=req.get("target_f0_hz"),
+            target_f0_iqr_st=req.get("target_f0_iqr_st"),
+            pitches=pitches,
+            resemblance=float(req.get("resemblance", 0.30)),
+            vibrato_rates=vibrato_rates,
+            vibrato_depths=vibrato_depths,
+            fry_corrections=fry_corrections,
+        )
+    t_conv = time.monotonic() - t2
+    check_active_job_cancelled()
+
+    swapped_stereos = [
+        _align_stereo_length(np.stack([wav_m, wav_m], axis=0), int(orig_leads[idx].shape[-1]))
+        for idx, (wav_m, _meta) in enumerate(conv_results)
+    ]
+
+    t3 = time.monotonic()
+
+    def _remix_one(idx: int) -> tuple[np.ndarray, dict[str, Any]]:
+        m = merged_items[idx]
+        keep_h = bool(m.get("keep_harmonies", True))
+        return _remix_with_dsp(
+            swapped_stereos[idx],
+            backing=backing_stems[idx] if keep_h else None,
+            instrumental=inst_stems[idx],
+            ref_lead=orig_leads[idx],
+            blend=float(m.get("blend", 1.0)),
+            space=str(m.get("space") or "off"),
+            sample_rate=48000,
+        )
+
+    if n_items > 1:
+        with ThreadPoolExecutor(max_workers=n_items) as remix_pool:
+            remix_out = list(remix_pool.map(_remix_one, range(n_items)))
+    else:
+        remix_out = [_remix_one(0)]
+    t_remix = time.monotonic() - t3
+    check_active_job_cancelled()
+
+    # AudioSeal 16-bit watermark applied LAST (single GPU batch pass when lengths & codes match).
+    t4 = time.monotonic()
+    masters = [r[0] for r in remix_out]
+    dsp_metrics_list = [r[1] for r in remix_out]
+    wm_codes = [m.get("watermark_code") for m in merged_items]
+    watermarked_flags: list[bool] = [False] * n_items
+    same_len = n_items > 1 and len({int(m.shape[-1]) for m in masters}) == 1
+    same_code = len(set(wm_codes)) == 1
+    if same_len and same_code and (wm_codes[0] is not None or is_watermark_enabled()):
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        batch_t = torch.from_numpy(np.stack(masters, axis=0)).to(device=dev, dtype=torch.float32)
+        wm_t = watermark_batch(batch_t, sample_rate=48000, code=wm_codes[0]).cpu().numpy()
+        masters = [np.ascontiguousarray(wm_t[idx], dtype=np.float32) for idx in range(n_items)]
+        watermarked_flags = [True] * n_items
+    else:
+        for idx in range(n_items):
+            masters[idx], watermarked_flags[idx] = _apply_final_watermark(masters[idx], wm_codes[idx])
+    t_wm = time.monotonic() - t4
+
+    audio_format = str(req.get("audio_format") or "wav")
+    all_audio_paths: list[str] = []
+    items_payload: list[dict[str, Any]] = []
+    item_metas_list: list[dict[str, Any]] = []
+    for idx in range(n_items):
+        m = merged_items[idx]
+        _wav_m, conv_meta = conv_results[idx]
+        prefix = f"{job_id}_item{idx}"
+        master_path = _write_stem_audio(temp_dir / f"{prefix}_master.wav", masters[idx].T, 48000, audio_format)
+        vocal_path = _write_stem_audio(temp_dir / f"{prefix}_vocals.wav", swapped_stereos[idx].T, 48000, audio_format)
+        master_url = "/v1/audio?" + urllib.parse.urlencode({"path": str(master_path)})
+        vocal_url = "/v1/audio?" + urllib.parse.urlencode({"path": str(vocal_path)})
+        item_paths = [str(master_path), str(vocal_path)]
+        stems_out: dict[str, str] = {"master": master_url, "vocals": vocal_url}
+        if bool(m.get("return_stems", False)):
+            if backing_stems[idx] is not None:
+                bp = _write_stem_audio(temp_dir / f"{prefix}_backing.wav", backing_stems[idx].T, 48000, audio_format)
+                item_paths.append(str(bp))
+                stems_out["backing"] = "/v1/audio?" + urllib.parse.urlencode({"path": str(bp)})
+            if inst_stems[idx] is not None:
+                ip = _write_stem_audio(temp_dir / f"{prefix}_instrumental.wav", inst_stems[idx].T, 48000, audio_format)
+                item_paths.append(str(ip))
+                stems_out["instrumental"] = "/v1/audio?" + urllib.parse.urlencode({"path": str(ip)})
+        all_audio_paths.extend(item_paths)
+        item_meta = {
+            "index": idx,
+            "pitch_shift_st": conv_meta["pitch_shift_st"],
+            "source_f0_hz": conv_meta["source_f0_hz"],
+            "target_f0_hz": conv_meta["target_f0_hz"],
+            "target_f0_iqr_st": conv_meta.get("target_f0_iqr_st"),
+            "resemblance": float(req.get("resemblance", 0.30)),
+            "blend": float(m.get("blend", 1.0)),
+            "keep_harmonies": bool(m.get("keep_harmonies", True)),
+            "space": str(m.get("space") or "off"),
+            "vibrato_rate": conv_meta.get("vibrato_rate"),
+            "vibrato_depth": conv_meta.get("vibrato_depth"),
+            "fry_correction": conv_meta.get("fry_correction", 0.0),
+            "watermarked": watermarked_flags[idx],
+            "dsp": dsp_metrics_list[idx],
+        }
+        item_metas_list.append(item_meta)
+        items_payload.append(
+            {
+                "index": idx,
+                "audio_url": master_url,
+                "vocal_url": vocal_url,
+                "stems": stems_out,
+                "audio_paths": item_paths,
+                "metas": item_meta,
+            }
+        )
+
+    total = time.monotonic() - t0
+    first = items_payload[0]
+    return {
+        "task_id": job_id,
+        "status": "ready",
+        "items": items_payload,
+        "audio_url": first["audio_url"],
+        "vocal_url": first["vocal_url"],
+        "stems": first["stems"],
+        "audio_paths": all_audio_paths,
+        "metas": {
+            "batched": True,
+            "batch_size": n_items,
+            "items": item_metas_list,
             "timings_sec": {
                 "separate": round(t_sep, 3),
                 "convert": round(t_conv, 3),
@@ -1524,37 +2223,83 @@ async def execute_swap_job(state: Any, store: Any, job_id: str, req: dict[str, A
     await asyncio.to_thread(store.mark_running, job_id)
     temp_dir = Path(state.temp_audio_dir)
     temp_dir.mkdir(parents=True, exist_ok=True)
-    field_map = {
-        "src": req.get("src_audio_path"),
-        "vocal": req.get("vocal_audio_path"),
-        "backing": req.get("backing_audio_path"),
-        "instrumental": req.get("instrumental_audio_path"),
-        "ref": req.get("ref_audio_path"),
-    }
-    resolved_sources: dict[str, Path] = {}
     remote_temps: list[Path] = []
     try:
         if await asyncio.to_thread(is_cancelled, store, job_id):
             raise JobCancelledError("Cancelled by user")
-        for key, raw_src in field_map.items():
-            if not raw_src:
-                continue
+
+        async def _resolve_one_source(raw_src: str, tag: str) -> Path:
             src = str(raw_src)
             if urllib.parse.urlsplit(src).scheme in ("http", "https"):
-                tmp = temp_dir / f"{job_id}_swap_{key}.audio"
-                resolved_sources[key] = await asyncio.to_thread(fetch_cached_url, src, temp_target=tmp, max_files=16)
+                tmp = temp_dir / f"{job_id}_swap_{tag}.audio"
                 remote_temps.append(tmp)
-            else:
-                resolved_sources[key] = await asyncio.to_thread(_local_source, src, temp_dir, store)
+                return await asyncio.to_thread(fetch_cached_url, src, temp_target=tmp, max_files=16)
+            return await asyncio.to_thread(_local_source, src, temp_dir, store)
 
-        if await asyncio.to_thread(is_cancelled, store, job_id):
-            raise JobCancelledError("Cancelled by user")
+        raw_items = req.get("items")
+        if isinstance(raw_items, list) and len(raw_items) > 0:
+            item_sources_list: list[dict[str, Path]] = [{} for _ in raw_items]
+            shared_ref_path: Optional[Path] = None
+            fetch_coros = []
+            fetch_targets: list[tuple[Optional[int], str]] = []
+            if req.get("ref_audio_path"):
+                fetch_coros.append(_resolve_one_source(str(req["ref_audio_path"]), "ref"))
+                fetch_targets.append((None, "ref"))
+            for idx, item in enumerate(raw_items):
+                for key, field_name in (
+                    ("src", "src_audio_path"),
+                    ("vocal", "vocal_audio_path"),
+                    ("backing", "backing_audio_path"),
+                    ("instrumental", "instrumental_audio_path"),
+                ):
+                    raw_val = item.get(field_name) if isinstance(item, dict) else None
+                    if raw_val:
+                        fetch_coros.append(_resolve_one_source(str(raw_val), f"item{idx}_{key}"))
+                        fetch_targets.append((idx, key))
+            resolved_list = await asyncio.gather(*fetch_coros) if fetch_coros else []
+            for (item_idx, key), resolved_p in zip(fetch_targets, resolved_list):
+                if item_idx is None:
+                    shared_ref_path = resolved_p
+                else:
+                    item_sources_list[item_idx][key] = resolved_p
 
-        def _run_cancellable() -> dict[str, Any]:
-            with cancel_context(store, job_id):
-                return _execute_swap_sync(temp_dir, resolved_sources, job_id, req, oneshot=oneshot)
+            if await asyncio.to_thread(is_cancelled, store, job_id):
+                raise JobCancelledError("Cancelled by user")
 
-        result = await run_gpu(state, _run_cancellable, shared=True)
+            def _run_batch_cancellable() -> dict[str, Any]:
+                with cancel_context(store, job_id):
+                    return _execute_swap_batch_sync(
+                        temp_dir,
+                        item_sources_list,
+                        shared_ref_path,
+                        job_id,
+                        req,
+                        oneshot=oneshot,
+                    )
+
+            result = await run_gpu(state, _run_batch_cancellable, shared=True)
+        else:
+            field_map = {
+                "src": req.get("src_audio_path"),
+                "vocal": req.get("vocal_audio_path"),
+                "backing": req.get("backing_audio_path"),
+                "instrumental": req.get("instrumental_audio_path"),
+                "ref": req.get("ref_audio_path"),
+            }
+            resolved_sources: dict[str, Path] = {}
+            for key, raw_src in field_map.items():
+                if not raw_src:
+                    continue
+                resolved_sources[key] = await _resolve_one_source(str(raw_src), key)
+
+            if await asyncio.to_thread(is_cancelled, store, job_id):
+                raise JobCancelledError("Cancelled by user")
+
+            def _run_cancellable() -> dict[str, Any]:
+                with cancel_context(store, job_id):
+                    return _execute_swap_sync(temp_dir, resolved_sources, job_id, req, oneshot=oneshot)
+
+            result = await run_gpu(state, _run_cancellable, shared=True)
         if await asyncio.to_thread(is_cancelled, store, job_id):
             raise JobCancelledError("Cancelled by user")
         if audio_cache_enabled():
@@ -1613,18 +2358,29 @@ def register_swap_route(app: Any, verify_api_key: Any, wrap_response: Any, store
         idempotency_key: Optional[str] = Header(None),
         _: None = Depends(verify_api_key),
     ):
-        if not req.src_audio_path and not req.vocal_audio_path:
-            raise HTTPException(400, "src_audio_path or vocal_audio_path is required")
         temp_dir = Path(request.app.state.temp_audio_dir)
-        for ref in (req.src_audio_path, req.vocal_audio_path, req.backing_audio_path, req.instrumental_audio_path):
-            await _validate_audio_ref(ref, temp_dir, store)
+        needs_sep = False
+        if req.items:
+            for item in req.items:
+                if not item.src_audio_path and not item.vocal_audio_path:
+                    raise HTTPException(400, "Each batch item requires src_audio_path or vocal_audio_path")
+                for ref in (item.src_audio_path, item.vocal_audio_path, item.backing_audio_path, item.instrumental_audio_path):
+                    await _validate_audio_ref(ref, temp_dir, store)
+                if not item.vocal_audio_path:
+                    needs_sep = True
+        else:
+            if not req.src_audio_path and not req.vocal_audio_path:
+                raise HTTPException(400, "src_audio_path or vocal_audio_path is required")
+            for ref in (req.src_audio_path, req.vocal_audio_path, req.backing_audio_path, req.instrumental_audio_path):
+                await _validate_audio_ref(ref, temp_dir, store)
+            needs_sep = not bool(req.vocal_audio_path)
         for asset_url in (req.model_url, req.index_url):
             if asset_url:
                 try:
                     await asyncio.to_thread(validate_r2_asset_url, asset_url)
                 except DownloadError as exc:
                     raise HTTPException(exc.status_code, exc.detail) from exc
-        if not req.vocal_audio_path:
+        if needs_sep:
             separate_http._assert_model_ready(separate_http.resolve_vocal_isolation_model())
         try:
             record, _ = await asyncio.to_thread(
@@ -1661,24 +2417,35 @@ def register_swap_route(app: Any, verify_api_key: Any, wrap_response: Any, store
         idempotency_key: Optional[str] = Header(None),
         _: None = Depends(verify_api_key),
     ):
-        if not req.src_audio_path and not req.vocal_audio_path:
-            raise HTTPException(400, "src_audio_path or vocal_audio_path is required")
         temp_dir = Path(request.app.state.temp_audio_dir)
-        for ref in (
-            req.src_audio_path,
-            req.vocal_audio_path,
-            req.backing_audio_path,
-            req.instrumental_audio_path,
-            req.ref_audio_path,
-        ):
-            await _validate_audio_ref(ref, temp_dir, store)
+        await _validate_audio_ref(req.ref_audio_path, temp_dir, store)
+        needs_sep = False
+        if req.items:
+            for item in req.items:
+                if not item.src_audio_path and not item.vocal_audio_path:
+                    raise HTTPException(400, "Each batch item requires src_audio_path or vocal_audio_path")
+                for ref in (item.src_audio_path, item.vocal_audio_path, item.backing_audio_path, item.instrumental_audio_path):
+                    await _validate_audio_ref(ref, temp_dir, store)
+                if not item.vocal_audio_path:
+                    needs_sep = True
+        else:
+            if not req.src_audio_path and not req.vocal_audio_path:
+                raise HTTPException(400, "src_audio_path or vocal_audio_path is required")
+            for ref in (
+                req.src_audio_path,
+                req.vocal_audio_path,
+                req.backing_audio_path,
+                req.instrumental_audio_path,
+            ):
+                await _validate_audio_ref(ref, temp_dir, store)
+            needs_sep = not bool(req.vocal_audio_path)
         try:
             swapper = await asyncio.to_thread(get_swapper)
         except FileNotFoundError as exc:
             raise HTTPException(503, str(exc)) from exc
         if not swapper.oneshot_ready:
             raise HTTPException(503, "One-shot voice encoder (ref_enc.pth) is not ready yet")
-        if not req.vocal_audio_path:
+        if needs_sep:
             separate_http._assert_model_ready(separate_http.resolve_vocal_isolation_model())
         try:
             record, _ = await asyncio.to_thread(
