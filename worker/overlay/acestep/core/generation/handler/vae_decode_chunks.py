@@ -26,6 +26,17 @@ def _has_headroom_for_batched_decode(latents: torch.Tensor, min_free_gb: float =
         return False
 
 
+def _get_active_chunk_wm_pipeline(latents: torch.Tensor):
+    """Return active chunk watermark pipeline state when CUDA chunk pipelining applies."""
+    if latents.device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        from acestep.api.http.watermark import get_active_chunk_watermark_pipeline
+    except ImportError:
+        return None
+    return get_active_chunk_watermark_pipeline()
+
+
 class VaeDecodeChunksMixin:
     """Implement chunked decode strategies for GPU and CPU-offload modes."""
 
@@ -81,7 +92,24 @@ class VaeDecodeChunksMixin:
         if latent_frames <= chunk_size:
             _check_cancel()
             try:
-                return self._decode_chunk_fixed_length(latents, chunk_size)
+                audio = self._decode_chunk_fixed_length(latents, chunk_size)
+                wm_pipeline = None if offload_wav_to_cpu else _get_active_chunk_wm_pipeline(latents)
+                if wm_pipeline is not None:
+                    from acestep.api.http.watermark import (
+                        finish_chunk_watermark_async,
+                        launch_chunk_watermark_async,
+                    )
+
+                    pending = launch_chunk_watermark_async(
+                        audio,
+                        sample_rate=wm_pipeline.sample_rate,
+                        code=wm_pipeline.code,
+                        alpha=wm_pipeline.alpha,
+                        clamp=False,
+                    )
+                    audio = finish_chunk_watermark_async([pending])
+                    wm_pipeline.applied = True
+                return audio
             except torch.cuda.OutOfMemoryError:
                 logger.warning("[tiled_decode] OOM on direct decode, falling back to CPU VAE decode")
                 self._empty_cache()
@@ -124,8 +152,21 @@ class VaeDecodeChunksMixin:
                 return self._decode_on_cpu(latents)
 
     def _tiled_decode_gpu(self, latents, stride, overlap, num_steps, chunk_size: int = 0):
-        """Decode chunks and keep decoded audio tensors on GPU."""
+        """Decode chunks on GPU, overlapping AudioSeal watermarking per chunk on ``_WATERMARK_STREAM``."""
         decoded_audio_list = []
+        pending_wm_chunks = []
+        wm_pipeline = _get_active_chunk_wm_pipeline(latents)
+        launch_wm_fn = None
+        finish_wm_fn = None
+        if wm_pipeline is not None:
+            from acestep.api.http.watermark import (
+                finish_chunk_watermark_async,
+                launch_chunk_watermark_async,
+            )
+
+            launch_wm_fn = launch_chunk_watermark_async
+            finish_wm_fn = finish_chunk_watermark_async
+
         upsample_factor = None
         target_chunk_size = chunk_size if chunk_size > 0 else (stride + 2 * overlap)
 
@@ -149,8 +190,30 @@ class VaeDecodeChunksMixin:
 
             audio_len = audio_chunk.shape[-1]
             end_idx = audio_len - trim_end if trim_end > 0 else audio_len
-            audio_core = audio_chunk[:, :, trim_start:end_idx]
-            decoded_audio_list.append(audio_core)
+
+            if wm_pipeline is not None and launch_wm_fn is not None:
+                # Overlap AudioSeal watermarking of chunk i on _WATERMARK_STREAM with
+                # VAE decoding of chunk i+1 on the default stream (keeping VAE's 2.56s
+                # overlap margin so chunk boundaries are free of AudioSeal edge artifacts).
+                pending_wm_chunks.append(
+                    launch_wm_fn(
+                        audio_chunk,
+                        sample_rate=wm_pipeline.sample_rate,
+                        trim_start=trim_start,
+                        trim_end=end_idx,
+                        code=wm_pipeline.code,
+                        alpha=wm_pipeline.alpha,
+                        clamp=False,
+                    )
+                )
+            else:
+                audio_core = audio_chunk[:, :, trim_start:end_idx]
+                decoded_audio_list.append(audio_core)
+
+        if wm_pipeline is not None and finish_wm_fn is not None and pending_wm_chunks:
+            result = finish_wm_fn(pending_wm_chunks)
+            wm_pipeline.applied = True
+            return result
 
         return torch.cat(decoded_audio_list, dim=-1)
 

@@ -819,7 +819,7 @@ def test_dockerfile_and_manifest_contracts():
     dockerfile = (WORKER_DIR / "Dockerfile").read_text()
     manifest = json.loads((WORKER_DIR / "source.json").read_text())
 
-    assert "audioseal==0.2.1" in dockerfile
+    assert "facebookresearch/audioseal/archive/1681661c2cad0c1bc2fa1ea7b96aff2b4465a6f4.tar.gz" in dockerfile
     assert "omegaconf==2.4.0" in dockerfile
     assert "einops==0.8.2" in dockerfile
     assert "ARG DSP_VERSION" in dockerfile

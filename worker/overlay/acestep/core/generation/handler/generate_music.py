@@ -571,13 +571,15 @@ class GenerateMusicMixin:
         progress: Any,
         use_tiled_decode: bool,
         time_costs: Dict[str, Any],
+        enable_watermark_pipeline: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
-        """Fast GPU-resident VAE decode without redundant CPU copies or cache flushes."""
+        """Fast GPU-resident VAE decode with optional chunk-overlapped AudioSeal pipelining."""
         if progress:
             progress(0.8, desc="Decoding audio...")
         logger.info("[generate_music] Decoding latents with VAE...")
         start_time = time.time()
         offload = bool(getattr(self, "offload_to_cpu", False))
+        wm_pipelined = False
         with torch.inference_mode():
             with self._load_model_context("vae"):
                 pred_latents_for_decode = pred_latents.transpose(1, 2).contiguous().to(self.vae.dtype)
@@ -597,7 +599,24 @@ class GenerateMusicMixin:
                         self._empty_cache()
                 try:
                     if use_tiled_decode:
-                        pred_wavs = self.tiled_decode(pred_latents_for_decode, offload_wav_to_cpu=False)
+                        wm_ctx_fn = None
+                        if enable_watermark_pipeline and not offload and not using_mlx_vae and not vae_cpu and torch.cuda.is_available():
+                            try:
+                                from acestep.api.http.watermark import (
+                                    chunk_watermark_pipeline_context,
+                                    is_watermark_enabled,
+                                )
+
+                                if is_watermark_enabled():
+                                    wm_ctx_fn = chunk_watermark_pipeline_context
+                            except ImportError:
+                                wm_ctx_fn = None
+                        if wm_ctx_fn is not None:
+                            with wm_ctx_fn(sample_rate=self.sample_rate) as wm_pipe:
+                                pred_wavs = self.tiled_decode(pred_latents_for_decode, offload_wav_to_cpu=False)
+                            wm_pipelined = bool(wm_pipe.applied)
+                        else:
+                            pred_wavs = self.tiled_decode(pred_latents_for_decode, offload_wav_to_cpu=False)
                     elif using_mlx_vae:
                         try:
                             pred_wavs = self._mlx_vae_decode(pred_latents_for_decode)
@@ -618,9 +637,12 @@ class GenerateMusicMixin:
                     if offload:
                         self._empty_cache()
                 del pred_latents_for_decode
+                # Sync-free peak normalization: dividing by clamp(min=1.0) is bit-exact
+                # identity when peak <= 1.0 and avoids a GPU->CPU bool sync.
                 peak = pred_wavs.abs().amax(dim=[1, 2], keepdim=True)
-                if torch.any(peak > 1.0):
-                    pred_wavs = pred_wavs / peak.clamp(min=1.0)
+                pred_wavs = pred_wavs / peak.clamp(min=1.0)
+                if wm_pipelined:
+                    pred_wavs = pred_wavs.clamp(-1.0, 1.0)
                 if pred_wavs.dtype != torch.float32:
                     pred_wavs = pred_wavs.float()
         if offload:
@@ -628,6 +650,9 @@ class GenerateMusicMixin:
             self._empty_cache()
         end_time = time.time()
         time_costs["vae_decode_time_cost"] = end_time - start_time
+        if wm_pipelined:
+            time_costs["watermark_pipelined"] = True
+            time_costs["watermark_time_cost"] = 0.0
         time_costs["total_time_cost"] = time_costs["total_time_cost"] + time_costs["vae_decode_time_cost"]
         time_costs["offload_time_cost"] = self.current_offload_cost
         return pred_wavs, None, time_costs
@@ -1082,12 +1107,18 @@ class GenerateMusicMixin:
                 latent_rescale=latent_rescale,
             )
             _check_cancel_local()
+            decode_kwargs: Dict[str, Any] = {
+                "pred_latents": pred_latents,
+                "progress": progress,
+                "use_tiled_decode": use_tiled_decode,
+                "time_costs": time_costs,
+            }
+            if task_type == "text2music" and use_tiled_decode and torch.cuda.is_available():
+                decode_kwargs["enable_watermark_pipeline"] = True
             pred_wavs, pred_latents_cpu, time_costs = self._decode_generate_music_pred_latents(
-                pred_latents=pred_latents,
-                progress=progress,
-                use_tiled_decode=use_tiled_decode,
-                time_costs=time_costs,
+                **decode_kwargs,
             )
+            watermarked_in_decode = bool(time_costs.get("watermark_pipelined", False))
             _check_cancel_local()
             repainting_start_batch = service_inputs.get("repainting_start_batch")
             repainting_end_batch = service_inputs.get("repainting_end_batch")
@@ -1175,7 +1206,7 @@ class GenerateMusicMixin:
                     full_pred[:, :, _win_start_idx : _win_start_idx + win_len] = pred_wavs[:, :, :win_len]
                 pred_wavs = full_pred
                 del _windowed_full_src
-            if not watermarked_in_splice:
+            if not watermarked_in_splice and not watermarked_in_decode:
                 if task_type != "extract":
                     _check_cancel_local()
                     from acestep.api.http.watermark import apply_active_watermark
