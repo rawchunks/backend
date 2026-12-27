@@ -332,7 +332,8 @@ class ServiceGenerateExecuteMixin:
             device=device,
             dtype=dtype,
         )
-        infer_steps = int(t_sched.shape[0] - 1)
+        t_sched_cpu = [float(v) for v in t_sched.detach().cpu().tolist()]
+        infer_steps = max(0, len(t_sched_cpu) - 1)
         n_min_step = int(infer_steps * n_min)
         n_max_step = max(n_min_step + 1, int(infer_steps * n_max)) if infer_steps > 0 else 0
         fwd_seed = generate_kwargs.get("retake_seed")
@@ -375,47 +376,83 @@ class ServiceGenerateExecuteMixin:
                     precomputed_lm_hints_25Hz=tar_hints_arg,
                 )
 
+                from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+
                 can_batch_pair = (
-                    not do_cfg
-                    and src_enc_hs.shape == tar_enc_hs.shape
+                    src_enc_hs.shape == tar_enc_hs.shape
                     and src_enc_am.shape == tar_enc_am.shape
                     and src_ctx.shape == tar_ctx.shape
                 )
+                pair_enc_hs = pair_enc_am = pair_ctx = pair_attn = None
+                pair_kv_cache = None
+                pair_cfg_enc_hs = pair_cfg_enc_am = pair_cfg_ctx = pair_cfg_attn = None
+                pair_cfg_kv_cache = None
+                src_kv_cache = tar_kv_cache = None
+                src_cfg_kv_cache = tar_cfg_kv_cache = None
+                src_cfg_enc_hs = src_cfg_enc_am = src_cfg_ctx = None
+                tar_cfg_enc_hs = tar_cfg_enc_am = tar_cfg_ctx = None
+                cfg_attn_mask = None
+
                 if can_batch_pair:
                     pair_enc_hs = torch.cat([src_enc_hs, tar_enc_hs], dim=0)
                     pair_enc_am = torch.cat([src_enc_am, tar_enc_am], dim=0)
                     pair_ctx = torch.cat([src_ctx, tar_ctx], dim=0)
                     pair_attn = torch.cat([attn_mask, attn_mask], dim=0)
+                    pair_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+                    if do_cfg:
+                        null_hs = null_cond_emb.to(device=device, dtype=src_enc_hs.dtype).expand_as(src_enc_hs)
+                        pair_cfg_enc_hs = torch.cat([src_enc_hs, null_hs, tar_enc_hs, null_hs], dim=0)
+                        pair_cfg_enc_am = torch.cat([src_enc_am, src_enc_am, tar_enc_am, tar_enc_am], dim=0)
+                        pair_cfg_ctx = torch.cat([src_ctx, src_ctx, tar_ctx, tar_ctx], dim=0)
+                        pair_cfg_attn = torch.cat([attn_mask, attn_mask, attn_mask, attn_mask], dim=0)
+                        pair_cfg_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+                else:
+                    src_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+                    tar_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+                    if do_cfg:
+                        src_null_hs = null_cond_emb.to(device=device, dtype=src_enc_hs.dtype).expand_as(src_enc_hs)
+                        tar_null_hs = null_cond_emb.to(device=device, dtype=tar_enc_hs.dtype).expand_as(tar_enc_hs)
+                        src_cfg_enc_hs = torch.cat([src_enc_hs, src_null_hs], dim=0)
+                        src_cfg_enc_am = torch.cat([src_enc_am, src_enc_am], dim=0)
+                        src_cfg_ctx = torch.cat([src_ctx, src_ctx], dim=0)
+                        tar_cfg_enc_hs = torch.cat([tar_enc_hs, tar_null_hs], dim=0)
+                        tar_cfg_enc_am = torch.cat([tar_enc_am, tar_enc_am], dim=0)
+                        tar_cfg_ctx = torch.cat([tar_ctx, tar_ctx], dim=0)
+                        cfg_attn_mask = torch.cat([attn_mask, attn_mask], dim=0)
+                        src_cfg_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
+                        tar_cfg_kv_cache = EncoderDecoderCache(DynamicCache(), DynamicCache())
 
                 def _decoder_velocity(
                     zt: torch.Tensor,
-                    t_scalar: torch.Tensor,
+                    t_val: float,
                     enc_hs: torch.Tensor,
                     enc_am: torch.Tensor,
                     ctx: torch.Tensor,
                     apply_cfg_now: bool,
+                    *,
+                    kv_cache: Any,
+                    cfg_enc_hs: Optional[torch.Tensor] = None,
+                    cfg_enc_am: Optional[torch.Tensor] = None,
+                    cfg_ctx: Optional[torch.Tensor] = None,
                 ) -> torch.Tensor:
                     if do_cfg and apply_cfg_now:
                         x_in = torch.cat([zt, zt], dim=0)
-                        null_hs = null_cond_emb.to(device=device, dtype=enc_hs.dtype).expand_as(enc_hs)
-                        hs_in = torch.cat([enc_hs, null_hs], dim=0)
-                        am_in = torch.cat([enc_am, enc_am], dim=0)
-                        ctx_in = torch.cat([ctx, ctx], dim=0)
-                        attn_in = torch.cat([attn_mask, attn_mask], dim=0)
-                        t_vec = t_scalar * torch.ones((x_in.shape[0],), device=device, dtype=dtype)
+                        t_vec = torch.full((x_in.shape[0],), t_val, device=device, dtype=dtype)
                         raw = self.model.decoder(
                             hidden_states=x_in,
                             timestep=t_vec,
                             timestep_r=t_vec,
-                            attention_mask=attn_in,
-                            encoder_hidden_states=hs_in,
-                            encoder_attention_mask=am_in,
-                            context_latents=ctx_in,
+                            attention_mask=cfg_attn_mask,
+                            encoder_hidden_states=cfg_enc_hs,
+                            encoder_attention_mask=cfg_enc_am,
+                            context_latents=cfg_ctx,
+                            use_cache=True,
+                            past_key_values=kv_cache,
                         )
                         pred = raw[0] if isinstance(raw, tuple) else raw
                         v_cond, v_uncond = pred.chunk(2, dim=0)
                         return v_uncond + guidance_scale * (v_cond - v_uncond)
-                    t_vec = t_scalar * torch.ones((zt.shape[0],), device=device, dtype=dtype)
+                    t_vec = torch.full((zt.shape[0],), t_val, device=device, dtype=dtype)
                     raw = self.model.decoder(
                         hidden_states=zt,
                         timestep=t_vec,
@@ -424,57 +461,120 @@ class ServiceGenerateExecuteMixin:
                         encoder_hidden_states=enc_hs,
                         encoder_attention_mask=enc_am,
                         context_latents=ctx,
+                        use_cache=True,
+                        past_key_values=kv_cache,
                     )
                     return raw[0] if isinstance(raw, tuple) else raw
 
                 z_edit = real_src_latents.clone()
-                for step_idx in range(infer_steps):
-                    _check_cancel()
-                    if step_idx < n_min_step or step_idx >= n_max_step:
-                        continue
-                    t_curr = t_sched[step_idx]
-                    t_prev = t_sched[step_idx + 1]
-                    t_curr_f = float(t_curr.item())
-                    dt = float((t_prev - t_curr).item())
-                    apply_cfg_now = cfg_start <= t_curr_f <= cfg_end
+                from acestep.api.kernels import direct_audio_edit_kv_context
 
-                    v_src_sum = torch.zeros_like(z_edit)
-                    v_tar_sum = torch.zeros_like(z_edit)
-                    for _ in range(n_avg):
-                        eps = _draw_shared_noise(real_src_latents.shape, generators, device=device, dtype=dtype)
-                        z_src_t = (1.0 - t_curr_f) * real_src_latents + t_curr_f * eps
-                        z_tar_t = z_edit + z_src_t - real_src_latents
-                        if can_batch_pair:
-                            x_pair = torch.cat([z_src_t, z_tar_t], dim=0)
-                            t_pair = t_curr * torch.ones((x_pair.shape[0],), device=device, dtype=dtype)
-                            raw_pair = self.model.decoder(
-                                hidden_states=x_pair,
-                                timestep=t_pair,
-                                timestep_r=t_pair,
-                                attention_mask=pair_attn,
-                                encoder_hidden_states=pair_enc_hs,
-                                encoder_attention_mask=pair_enc_am,
-                                context_latents=pair_ctx,
-                            )
-                            pred_pair = raw_pair[0] if isinstance(raw_pair, tuple) else raw_pair
-                            v_src, v_tar = pred_pair.chunk(2, dim=0)
-                        else:
-                            v_src = _decoder_velocity(z_src_t, t_curr, src_enc_hs, src_enc_am, src_ctx, apply_cfg_now)
-                            v_tar = _decoder_velocity(z_tar_t, t_curr, tar_enc_hs, tar_enc_am, tar_ctx, apply_cfg_now)
-                        v_src_sum = v_src_sum + v_src
-                        v_tar_sum = v_tar_sum + v_tar
+                use_kv_preserve = task_type == "repaint"
+                with direct_audio_edit_kv_context(
+                    self.model.decoder,
+                    edit_mask=edit_mask if use_kv_preserve else None,
+                ) as kv_preserver:
+                    for step_idx in range(infer_steps):
+                        _check_cancel()
+                        if step_idx < n_min_step or step_idx >= n_max_step:
+                            continue
+                        t_curr_f = t_sched_cpu[step_idx]
+                        dt = t_sched_cpu[step_idx + 1] - t_curr_f
+                        apply_cfg_now = do_cfg and (cfg_start <= t_curr_f <= cfg_end)
 
-                    v_src_avg = v_src_sum / float(n_avg)
-                    v_tar_avg = v_tar_sum / float(n_avg)
-                    z_edit = apply_direct_audio_edit_step(
-                        z_edit,
-                        v_tar_avg,
-                        v_src_avg,
-                        dt=dt,
-                        edit_mask=edit_mask,
-                        scale=contrast_scale,
-                    )
-                    steps_executed += 1
+                        v_src_sum = torch.zeros_like(z_edit)
+                        v_tar_sum = torch.zeros_like(z_edit)
+                        for _ in range(n_avg):
+                            eps = _draw_shared_noise(real_src_latents.shape, generators, device=device, dtype=dtype)
+                            z_src_t = (1.0 - t_curr_f) * real_src_latents + t_curr_f * eps
+                            z_tar_t = z_edit + z_src_t - real_src_latents
+                            if can_batch_pair:
+                                if kv_preserver is not None:
+                                    kv_preserver.set_mode("paired")
+                                if apply_cfg_now:
+                                    x_pair = torch.cat([z_src_t, z_src_t, z_tar_t, z_tar_t], dim=0)
+                                    t_pair = torch.full((x_pair.shape[0],), t_curr_f, device=device, dtype=dtype)
+                                    raw_pair = self.model.decoder(
+                                        hidden_states=x_pair,
+                                        timestep=t_pair,
+                                        timestep_r=t_pair,
+                                        attention_mask=pair_cfg_attn,
+                                        encoder_hidden_states=pair_cfg_enc_hs,
+                                        encoder_attention_mask=pair_cfg_enc_am,
+                                        context_latents=pair_cfg_ctx,
+                                        use_cache=True,
+                                        past_key_values=pair_cfg_kv_cache,
+                                    )
+                                    pred_pair = raw_pair[0] if isinstance(raw_pair, tuple) else raw_pair
+                                    v_src_c, v_src_u, v_tar_c, v_tar_u = pred_pair.chunk(4, dim=0)
+                                    v_src = v_src_u + guidance_scale * (v_src_c - v_src_u)
+                                    v_tar = v_tar_u + guidance_scale * (v_tar_c - v_tar_u)
+                                else:
+                                    x_pair = torch.cat([z_src_t, z_tar_t], dim=0)
+                                    t_pair = torch.full((x_pair.shape[0],), t_curr_f, device=device, dtype=dtype)
+                                    raw_pair = self.model.decoder(
+                                        hidden_states=x_pair,
+                                        timestep=t_pair,
+                                        timestep_r=t_pair,
+                                        attention_mask=pair_attn,
+                                        encoder_hidden_states=pair_enc_hs,
+                                        encoder_attention_mask=pair_enc_am,
+                                        context_latents=pair_ctx,
+                                        use_cache=True,
+                                        past_key_values=pair_kv_cache,
+                                    )
+                                    pred_pair = raw_pair[0] if isinstance(raw_pair, tuple) else raw_pair
+                                    v_src, v_tar = pred_pair.chunk(2, dim=0)
+                            else:
+                                if kv_preserver is not None:
+                                    kv_preserver.set_mode("source")
+                                v_src = _decoder_velocity(
+                                    z_src_t,
+                                    t_curr_f,
+                                    src_enc_hs,
+                                    src_enc_am,
+                                    src_ctx,
+                                    apply_cfg_now,
+                                    kv_cache=src_cfg_kv_cache if apply_cfg_now else src_kv_cache,
+                                    cfg_enc_hs=src_cfg_enc_hs,
+                                    cfg_enc_am=src_cfg_enc_am,
+                                    cfg_ctx=src_cfg_ctx,
+                                )
+                                if kv_preserver is not None:
+                                    kv_preserver.set_mode("target")
+                                v_tar = _decoder_velocity(
+                                    z_tar_t,
+                                    t_curr_f,
+                                    tar_enc_hs,
+                                    tar_enc_am,
+                                    tar_ctx,
+                                    apply_cfg_now,
+                                    kv_cache=tar_cfg_kv_cache if apply_cfg_now else tar_kv_cache,
+                                    cfg_enc_hs=tar_cfg_enc_hs,
+                                    cfg_enc_am=tar_cfg_enc_am,
+                                    cfg_ctx=tar_cfg_ctx,
+                                )
+                            if kv_preserver is not None:
+                                kv_preserver.set_mode("off")
+                            v_src_sum = v_src_sum + v_src
+                            v_tar_sum = v_tar_sum + v_tar
+
+                        v_src_avg = v_src_sum / float(n_avg)
+                        v_tar_avg = v_tar_sum / float(n_avg)
+                        z_edit = apply_direct_audio_edit_step(
+                            z_edit,
+                            v_tar_avg,
+                            v_src_avg,
+                            dt=dt,
+                            edit_mask=edit_mask,
+                            scale=contrast_scale,
+                        )
+                        steps_executed += 1
+                kv_blends = (
+                    int(kv_preserver.stats["paired_blends"] + kv_preserver.stats["target_blends"])
+                    if kv_preserver is not None
+                    else 0
+                )
 
         elapsed = time.time() - total_start
         time_costs = {
@@ -485,6 +585,7 @@ class ServiceGenerateExecuteMixin:
         outputs = {
             "target_latents": z_edit,
             "direct_audio_edit_steps": steps_executed,
+            "direct_audio_edit_kv_blends": kv_blends,
             "time_costs": time_costs,
         }
         return outputs, tar_enc_hs, tar_enc_am, tar_ctx

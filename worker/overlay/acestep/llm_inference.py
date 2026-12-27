@@ -5,6 +5,7 @@ Handles all LM-related operations including initialization and generation
 import gc
 import os
 import sys
+import threading
 import traceback
 import time
 import random
@@ -72,6 +73,12 @@ class LLMHandler:
 
         # Shared constrained decoding processor
         self.constrained_processor: Optional[MetadataConstrainedLogitsProcessor] = None
+        self._preload_lock = threading.Lock()
+        self._preload_event = threading.Event()
+        self._preload_in_progress = False
+        self._preloaded_tokenizer_key: Optional[Tuple[str, int]] = None
+        self._preloaded_tokenizer: Any = None
+        self._preloaded_constrained_processor: Optional[MetadataConstrainedLogitsProcessor] = None
 
         # Shared HuggingFace model for perplexity calculation
         self._hf_model_for_scoring = None
@@ -135,6 +142,12 @@ class LLMHandler:
             self.llm = None
             self.llm_tokenizer = None
             self.constrained_processor = None
+            with self._preload_lock:
+                self._preloaded_tokenizer_key = None
+                self._preloaded_tokenizer = None
+                self._preloaded_constrained_processor = None
+                self._preload_in_progress = False
+                self._preload_event.set()
             self.llm_initialized = False
             self.llm_backend = None
             self._mlx_model = None
@@ -496,6 +509,62 @@ class LLMHandler:
         else:
             return [formatted_prompts], is_batch
 
+    def preload_tokenizer(
+        self,
+        checkpoint_dir: str,
+        lm_model_path: str,
+        *,
+        max_duration: Optional[int] = None,
+    ) -> bool:
+        """Pure-CPU background preload of the 5Hz LM tokenizer + constrained FSM processor.
+
+        Overlaps the ~80-90s Qwen3 65k-added-token tokenizer load with DiT GPU staging/warmup
+        during cold boot so ``initialize()`` consumes the ready objects in 0.00s.
+        """
+        full_lm_model_path = os.path.abspath(os.path.join(checkpoint_dir, lm_model_path))
+        if not os.path.exists(full_lm_model_path):
+            return False
+        resolved_max_dur = (
+            int(max_duration)
+            if max_duration is not None
+            else int(get_global_gpu_config().max_duration_with_lm)
+        )
+        key = (full_lm_model_path, resolved_max_dur)
+        with self._preload_lock:
+            if self._preloaded_tokenizer_key == key and self._preloaded_tokenizer is not None:
+                return True
+            self._preload_in_progress = True
+            self._preload_event.clear()
+        try:
+            t0 = time.time()
+            logger.info("[preload_tokenizer] Preloading 5Hz LM tokenizer on background CPU thread...")
+            tok = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
+            t_tok = time.time() - t0
+            t1 = time.time()
+            proc = MetadataConstrainedLogitsProcessor(
+                tokenizer=tok,
+                enabled=True,
+                debug=False,
+                max_duration=resolved_max_dur,
+            )
+            t_proc = time.time() - t1
+            with self._preload_lock:
+                self._preloaded_tokenizer_key = key
+                self._preloaded_tokenizer = tok
+                self._preloaded_constrained_processor = proc
+            logger.info(
+                f"[preload_tokenizer] Ready in {t_tok + t_proc:.2f}s "
+                f"(tokenizer={t_tok:.2f}s, fsm={t_proc:.2f}s)"
+            )
+            return True
+        except Exception as exc:
+            logger.warning(f"[preload_tokenizer] Background preload skipped: {exc}")
+            return False
+        finally:
+            with self._preload_lock:
+                self._preload_in_progress = False
+                self._preload_event.set()
+
     def initialize(
         self,
         checkpoint_dir: str,
@@ -606,30 +675,52 @@ class LLMHandler:
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
 
-            logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
-            start_time = time.time()
-            # TODO: load tokenizer too slow, not found solution yet
-            llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
-            logger.info(f"5Hz LM tokenizer loaded successfully in {time.time() - start_time:.2f} seconds")
-            self.llm_tokenizer = llm_tokenizer
-
-            # Initialize shared constrained decoding processor (one-time initialization)
-            # Use GPU-based max_duration to limit duration values in constrained decoding
-            logger.info("Initializing constrained decoding processor...")
-            processor_start = time.time()
-
             gpu_config = get_global_gpu_config()
             # Use max_duration_with_lm since LM is being initialized
-            max_duration_for_constraint = gpu_config.max_duration_with_lm
-            logger.info(f"Setting constrained decoding max_duration to {max_duration_for_constraint}s based on GPU config (tier: {gpu_config.tier})")
+            max_duration_for_constraint = int(gpu_config.max_duration_with_lm)
+            preload_key = (os.path.abspath(full_lm_model_path), max_duration_for_constraint)
+            if getattr(self, "_preload_in_progress", False):
+                logger.info("Waiting for background 5Hz LM tokenizer preload to finish...")
+                self._preload_event.wait()
+            preloaded_tok = None
+            preloaded_proc = None
+            preload_lock = getattr(self, "_preload_lock", None)
+            if preload_lock is not None:
+                with preload_lock:
+                    if (
+                        getattr(self, "_preloaded_tokenizer_key", None) == preload_key
+                        and getattr(self, "_preloaded_tokenizer", None) is not None
+                        and getattr(self, "_preloaded_constrained_processor", None) is not None
+                    ):
+                        preloaded_tok = self._preloaded_tokenizer
+                        preloaded_proc = self._preloaded_constrained_processor
 
-            self.constrained_processor = MetadataConstrainedLogitsProcessor(
-                tokenizer=self.llm_tokenizer,
-                enabled=True,
-                debug=False,
-                max_duration=max_duration_for_constraint,
-            )
-            logger.info(f"Constrained processor initialized in {time.time() - processor_start:.2f} seconds")
+            if preloaded_tok is not None and preloaded_proc is not None:
+                self.llm_tokenizer = preloaded_tok
+                self.constrained_processor = preloaded_proc
+                logger.info(
+                    f"Reused preloaded 5Hz LM tokenizer & constrained processor "
+                    f"(max_duration={max_duration_for_constraint}s, tier={gpu_config.tier}) in 0.00s"
+                )
+            else:
+                logger.info("loading 5Hz LM tokenizer... it may take 80~90s")
+                start_time = time.time()
+                llm_tokenizer = AutoTokenizer.from_pretrained(full_lm_model_path, use_fast=True)
+                logger.info(f"5Hz LM tokenizer loaded successfully in {time.time() - start_time:.2f} seconds")
+                self.llm_tokenizer = llm_tokenizer
+
+                # Initialize shared constrained decoding processor (one-time initialization)
+                logger.info("Initializing constrained decoding processor...")
+                processor_start = time.time()
+                logger.info(f"Setting constrained decoding max_duration to {max_duration_for_constraint}s based on GPU config (tier: {gpu_config.tier})")
+
+                self.constrained_processor = MetadataConstrainedLogitsProcessor(
+                    tokenizer=self.llm_tokenizer,
+                    enabled=True,
+                    debug=False,
+                    max_duration=max_duration_for_constraint,
+                )
+                logger.info(f"Constrained processor initialized in {time.time() - processor_start:.2f} seconds")
 
             # Disable CUDA/HIP graph capture on ROCm (unverified on RDNA3 Windows),
             # on Jetson (SDPA paged-cache decode calls .item() during capture),

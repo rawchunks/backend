@@ -6,6 +6,9 @@ designed for third-party integration. It offers both a simplified API and
 backward-compatible Gradio UI support.
 """
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 import glob
 import inspect
 import json
@@ -13,7 +16,7 @@ import math
 import os
 import random
 import tempfile
-from typing import Optional, Union, List, Dict, Any, Tuple
+from typing import Callable, Iterator, Optional, Union, List, Dict, Any, Tuple
 from dataclasses import dataclass, field, asdict
 from loguru import logger
 import numpy as np
@@ -22,6 +25,21 @@ import torch
 
 from acestep.audio_utils import AudioSaver, apply_fade, generate_uuid_from_params, normalize_audio, get_lora_weights_hash
 from acestep.constants import BPM_MIN, BPM_MAX, DURATION_MAX, TASK_TYPES, VALID_TIME_SIGNATURES
+
+_AUDIO_SAVED_HOOK: ContextVar[Optional[Callable[[str], None]]] = ContextVar(
+    "acestep_audio_saved_hook",
+    default=None,
+)
+
+
+@contextmanager
+def audio_saved_hook_context(hook: Optional[Callable[[str], None]]) -> Iterator[None]:
+    """Register a per-job callback invoked immediately after each take's audio file is written."""
+    token = _AUDIO_SAVED_HOOK.set(hook)
+    try:
+        yield
+    finally:
+        _AUDIO_SAVED_HOOK.reset(token)
 
 
 def _is_job_cancelled_error(exc: BaseException) -> bool:
@@ -975,14 +993,22 @@ def generate_music(
             else []
         )
 
-        # Build audios list for GenerationResult with params and save files
-        # Audio saving and UUID generation handled here, outside of handler
-        audios = []
-        for idx, dit_audio in enumerate(dit_audios):
-            # Create a copy of params dict for this audio
-            audio_params = base_params_dict.copy()
+        # Build per-take post-processing + encoding work items; parallelize across
+        # takes when batch_size > 1 and notify any active async upload hook as each
+        # file finishes encoding so GCS/Valkey staging overlaps remaining takes.
+        saved_hook = _AUDIO_SAVED_HOOK.get()
+        lora_hash = get_lora_weights_hash(dit_handler)
+        mp3_bitrate = getattr(config, "mp3_bitrate", "128k")
+        mp3_sample_rate = getattr(config, "mp3_sample_rate", 48000)
 
-            # Update audio-specific values
+        try:
+            from acestep.audio_utils import _consume_exact_pcm16_save
+        except ImportError:
+            _consume_exact_pcm16_save = None
+
+        work_items: List[Dict[str, Any]] = []
+        for idx, dit_audio in enumerate(dit_audios):
+            audio_params = base_params_dict.copy()
             audio_params["seed"] = seed_list[idx] if idx < len(seed_list) else None
             if retake_seeds_resolved:
                 audio_params["retake_seed"] = (
@@ -990,47 +1016,68 @@ def generate_music(
                     if idx < len(retake_seeds_resolved)
                     else retake_seeds_resolved[0]
                 )
-
-            # Add LM-generated audio codes (only if non-empty, to preserve
-            # user-provided codes when LM was used only for CoT metas)
             if lm_generated_audio_codes_list and idx < len(lm_generated_audio_codes_list):
                 lm_code = lm_generated_audio_codes_list[idx]
                 if lm_code and str(lm_code).strip():
                     audio_params["audio_codes"] = lm_code
 
-            # Add LoRA state to params for UUID generation (ensures different UUIDs when only LoRA state changes)
             audio_params["lora_loaded"] = dit_handler.lora_loaded
             audio_params["use_lora"] = dit_handler.use_lora
             audio_params["lora_scale"] = dit_handler.lora_scale
-            audio_params["lora_weights_hash"] = get_lora_weights_hash(dit_handler)
+            audio_params["lora_weights_hash"] = lora_hash
             audio_params["audio_format"] = audio_format
             if audio_format == "mp3":
-                audio_params["mp3_bitrate"] = getattr(config, "mp3_bitrate", "128k")
-                audio_params["mp3_sample_rate"] = getattr(config, "mp3_sample_rate", 48000)
+                audio_params["mp3_bitrate"] = mp3_bitrate
+                audio_params["mp3_sample_rate"] = mp3_sample_rate
 
-            # Get audio tensor and metadata
             audio_tensor = dit_audio.get("tensor")
             sample_rate = dit_audio.get("sample_rate", 48000)
+            audio_key = generate_uuid_from_params(audio_params)
+            # Consume thread-local exact-PCM16 arming on the caller thread before any
+            # worker-pool dispatch so multi-take repaint saves remain bit-exact.
+            exact_pcm16 = bool(getattr(audio_tensor, "_rawchunks_exact_pcm16", False))
+            if (
+                len(dit_audios) > 1
+                and save_dir is not None
+                and audio_tensor is not None
+                and audio_format in ("wav", "wav16")
+                and _consume_exact_pcm16_save is not None
+                and _consume_exact_pcm16_save(int(sample_rate))
+            ):
+                exact_pcm16 = True
 
-            # --- NORMALIZATION & LOGGING ---
-            if params.enable_normalization and params.normalization_db <= 0.0:
-                 try:
-                     peak_before = torch.max(torch.abs(audio_tensor)).item()
-                     logger.info(f"[Normalization] Audio {idx} BEFORE: Peak={peak_before:.4f}, Target={params.normalization_db}dB")
-                     
-                     audio_tensor = normalize_audio(audio_tensor, params.normalization_db)
-                     
-                     peak_after = torch.max(torch.abs(audio_tensor)).item()
-                     logger.info(f"[Normalization] Audio {idx} AFTER: Peak={peak_after:.4f}")
-                     
-                     # Update the tensor in the dict so downstream uses the normalized version ??
-                     # Actually we use audio_tensor variable below, so it's fine.
-                 except Exception as e:
-                     logger.error(f"Normalization failed: {e}")
-            # -------------------------------
+            work_items.append(
+                {
+                    "idx": idx,
+                    "audio_params": audio_params,
+                    "audio_tensor": audio_tensor,
+                    "sample_rate": sample_rate,
+                    "audio_key": audio_key,
+                    "exact_pcm16": exact_pcm16,
+                }
+            )
 
-            # --- FADE IN / FADE OUT ---
-            if params.fade_in_duration > 0.0 or params.fade_out_duration > 0.0:
+        def _finalize_one(item: Dict[str, Any]) -> Dict[str, Any]:
+            idx = item["idx"]
+            audio_params = item["audio_params"]
+            audio_tensor = item["audio_tensor"]
+            sample_rate = item["sample_rate"]
+            audio_key = item["audio_key"]
+            exact_pcm16 = item["exact_pcm16"]
+
+            if params.enable_normalization and params.normalization_db <= 0.0 and audio_tensor is not None:
+                try:
+                    peak_before = torch.max(torch.abs(audio_tensor)).item()
+                    logger.info(
+                        f"[Normalization] Audio {idx} BEFORE: Peak={peak_before:.4f}, Target={params.normalization_db}dB"
+                    )
+                    audio_tensor = normalize_audio(audio_tensor, params.normalization_db)
+                    peak_after = torch.max(torch.abs(audio_tensor)).item()
+                    logger.info(f"[Normalization] Audio {idx} AFTER: Peak={peak_after:.4f}")
+                except Exception as e:
+                    logger.error(f"Normalization failed: {e}")
+
+            if (params.fade_in_duration > 0.0 or params.fade_out_duration > 0.0) and audio_tensor is not None:
                 try:
                     fade_in_samples = round(params.fade_in_duration * sample_rate)
                     fade_out_samples = round(params.fade_out_duration * sample_rate)
@@ -1042,46 +1089,45 @@ def generate_music(
                     )
                 except Exception as e:
                     logger.error(f"Fade application failed: {e}")
-            # --------------------------
 
-            # Generate UUID for this audio (moved from handler)
-            batch_seed = seed_list[idx] if idx < len(seed_list) else seed_list[0] if seed_list else -1
-
-            audio_code_str = lm_generated_audio_codes_list[idx] if (
-                lm_generated_audio_codes_list and idx < len(lm_generated_audio_codes_list)) else audio_code_string_to_use
-            if isinstance(audio_code_str, list):
-                audio_code_str = audio_code_str[idx] if idx < len(audio_code_str) else ""
-
-            audio_key = generate_uuid_from_params(audio_params)
-
-            # Save audio file (handled outside handler)
             audio_path = None
             if audio_tensor is not None and save_dir is not None:
-
                 try:
-                    # Handle wav32 special case for extension
                     file_ext = "wav" if audio_format == "wav32" else audio_format
                     audio_file = os.path.join(save_dir, f"{audio_key}.{file_ext}")
-                    audio_path = audio_saver.save_audio(audio_tensor,
-                                                        audio_file,
-                                                        sample_rate=sample_rate,
-                                                        format=audio_format,
-                                                        channels_first=True,
-                                                        mp3_bitrate=getattr(config, "mp3_bitrate", "128k"),
-                                                        mp3_sample_rate=getattr(config, "mp3_sample_rate", 48000))
+                    save_kwargs: Dict[str, Any] = {
+                        "sample_rate": sample_rate,
+                        "format": audio_format,
+                        "channels_first": True,
+                        "mp3_bitrate": mp3_bitrate,
+                        "mp3_sample_rate": mp3_sample_rate,
+                    }
+                    if exact_pcm16:
+                        save_kwargs["dither"] = False
+                    audio_path = audio_saver.save_audio(audio_tensor, audio_file, **save_kwargs)
                 except Exception as e:
                     logger.error(f"[generate_music] Failed to save audio file: {e}")
-                    audio_path = ""  # Fallback to empty path
+                    audio_path = ""
 
-            audio_dict = {
-                "path": audio_path or "",  # File path (saved here, not in handler)
-                "tensor": audio_tensor,  # Audio tensor [channels, samples], CPU, float32
+            if audio_path and saved_hook is not None:
+                try:
+                    saved_hook(audio_path)
+                except Exception as hook_exc:
+                    logger.debug(f"[generate_music] Async audio cache hook failed for {audio_path}: {hook_exc}")
+
+            return {
+                "path": audio_path or "",
+                "tensor": audio_tensor,
                 "key": audio_key,
                 "sample_rate": sample_rate,
                 "params": audio_params,
             }
 
-            audios.append(audio_dict)
+        if len(work_items) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(work_items)), thread_name_prefix="audio-save") as save_pool:
+                audios = list(save_pool.map(_finalize_one, work_items))
+        else:
+            audios = [_finalize_one(item) for item in work_items]
 
         # Merge extra_outputs: include dit_extra_outputs (latents, masks) and add LM metadata
         extra_outputs = dit_extra_outputs.copy()
