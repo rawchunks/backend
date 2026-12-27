@@ -29,8 +29,8 @@ const mocks = vi.hoisted(() => ({
     set: vi.fn(),
     del: vi.fn(),
   },
-  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
-  publishCacheInvalidation: vi.fn(async () => {}),
+  subscribeCacheInvalidation: vi.fn(async () => async () => { }),
+  publishCacheInvalidation: vi.fn(async () => { }),
 }));
 vi.mock('../../databases/users.js', async original => ({ ...await original<any>(), ...mocks }));
 vi.mock('../../databases/dag.js', async original => ({ ...await original<any>(), getMemberRole: mocks.getMemberRole }));
@@ -79,11 +79,11 @@ const svm = toBase58(svmKeys.publicKey.export({ format: 'der', type: 'spki' }).s
 const signSvm = (msg: string) => toBase58(cryptoSign(null, Buffer.from(msg, 'utf8'), svmKeys.privateKey));
 const buildConsentMessage = (signer: string, timestamp = new Date().toISOString()) =>
   [
-    '=== RawChunks GENERATION DISCLAIMER & TERMS ===',
+    '=== Rawchunks GENERATION DISCLAIMER & TERMS ===',
     'Policy Version: 1.0.0 (2026-09-22)',
     `Signer Address: ${signer}`,
     `Timestamp: ${timestamp}`,
-    'I accept the RawChunks generation terms.',
+    'I accept the Rawchunks generation terms.',
   ].join('\n');
 let evmTermsMsg = '';
 let evmTermsSig = '';
@@ -113,7 +113,7 @@ beforeEach(async () => {
   mocks.valkeyCache.mget.mockImplementation(async (...keys: string[]) => keys.map(() => null));
   mocks.valkeyCache.set.mockResolvedValue('OK');
   mocks.valkeyCache.del.mockResolvedValue(1);
-  mocks.subscribeCacheInvalidation.mockResolvedValue(async () => {});
+  mocks.subscribeCacheInvalidation.mockResolvedValue(async () => { });
   mocks.publishCacheInvalidation.mockResolvedValue(undefined);
   mocks.optionsFetch.mockResolvedValue({
     models: [

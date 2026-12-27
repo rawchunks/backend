@@ -224,7 +224,7 @@ export function buildC2paActions(input: C2paBuildInput): C2paActionsAssertion {
   const dag = classifyDagProvenance(input);
   const when = input.exportedAt ?? new Date().toISOString();
   const regions = extractTemporalRegions(input);
-  const softwareAgent = { name: 'RawChunks', version: '2.5.0' };
+  const softwareAgent = { name: 'Rawchunks', version: '2.5.0' };
 
   const actions: C2paActionEntry[] = [];
 

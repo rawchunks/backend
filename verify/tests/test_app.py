@@ -1266,7 +1266,7 @@ def _build_real_clean_speaker_bundle(bundle_dir: Path) -> tuple[Any, Any, Path, 
         "weights_manifest_entry": {
             "model_id": "redimnet2-clean",
             "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/speaker/latest/redimnet2_clean.safetensors",
-            "weight_license": "RawChunks-CleanRoom-Commercial",
+            "weight_license": "Rawchunks-CleanRoom-Commercial",
             "commercial_clean": True,
         },
     }

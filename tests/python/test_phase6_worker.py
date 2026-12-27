@@ -301,7 +301,7 @@ def test_verify_clean_room_checkpoint_enforces_manifest_and_sha256(overlay_env):
                         {
                             "model_id": "msst-pending-test",
                             "code_license": "MIT",
-                            "weight_license": "RawChunks-CleanRoom-Commercial",
+                            "weight_license": "Rawchunks-CleanRoom-Commercial",
                             "sha256": good_sha,
                             "commercial_clean": False,
                             "clean_room_retrain_required": True,
@@ -323,7 +323,7 @@ def test_verify_clean_room_checkpoint_enforces_manifest_and_sha256(overlay_env):
                         {
                             "model_id": "msst-6stem-clean",
                             "code_license": "MIT",
-                            "weight_license": "RawChunks-CleanRoom-Commercial",
+                            "weight_license": "Rawchunks-CleanRoom-Commercial",
                             "sha256": "published-in-msst-sha256.json",
                             "commercial_clean": True,
                             "clean_room_retrain_required": False,
@@ -368,7 +368,7 @@ def test_verify_clean_room_checkpoint_enforces_manifest_and_sha256(overlay_env):
                         {
                             "model_id": "msst-6stem-clean",
                             "code_license": "MIT",
-                            "weight_license": "RawChunks-CleanRoom-Commercial",
+                            "weight_license": "Rawchunks-CleanRoom-Commercial",
                             "sha256": good_sha,
                             "commercial_clean": True,
                             "clean_room_retrain_required": False,
@@ -498,7 +498,7 @@ def test_retrain_common_provenance_audit_blocks_forbidden_corpora():
             {"source": "SPDMX-CCBY4", "license": "CC-BY-4.0"},
             {"source": "VCTK-v0.92", "license": "ODC-By-1.0"},
             {"source": "CC0-Studio-Drums", "license": "CC0-1.0"},
-            {"source": "RawChunks-Consented-Artists", "license": "RawChunks-Consented"},
+            {"source": "Rawchunks-Consented-Artists", "license": "Rawchunks-Consented"},
         ]
     }
     res = common.validate_corpus_provenance(clean_manifest)
@@ -583,8 +583,8 @@ def test_retrain_common_slice_budget_exit_75_syncer_and_bundle_publish():
             model_id="redimnet2-clean",
             primary_file=out_dir / "msst_6stem_clean.safetensors",
             extra_files=(nap_file,),
-            repo_url="https://github.com/RawChunks/rawchunks",
-            training_data_audit="RawChunks-Consented:RawChunks-Consented",
+            repo_url="https://github.com/Rawchunks/rawchunks",
+            training_data_audit="Rawchunks-Consented:Rawchunks-Consented",
         )
         assert sha_doc["commercial_clean"] is True
         entry = sha_doc["weights_manifest_entry"]

@@ -265,9 +265,9 @@ export function buildDisclosure(params: Params): Disclosure {
   const c2paManifestId = verified ? (explicitManifestId ?? `urn:c2pa:rawchunks:${params.song.id}:${manifestAnchor}`) : null;
   const c2paSignedAt = verified
     ? ((typeof params.c2paSignedAt === 'string' && params.c2paSignedAt.trim() ? params.c2paSignedAt.trim() : null) ??
-        readProvenanceString(snapState, 'c2paSignedAt') ??
-        readProvenanceString(activeProv, 'c2paSignedAt') ??
-        createdAt)
+      readProvenanceString(snapState, 'c2paSignedAt') ??
+      readProvenanceString(activeProv, 'c2paSignedAt') ??
+      createdAt)
     : null;
 
   const maxRegionEnd = regionsOfInterest.reduce((acc, r) => (r.endSec > acc ? r.endSec : acc), 0);
@@ -299,11 +299,11 @@ export function buildDisclosure(params: Params): Disclosure {
     branch: params.branch ? { id: params.branch.id, name: params.branch.name } : null,
     snapshot: params.snapshot
       ? {
-          id: params.snapshot.id,
-          merkleRoot: params.snapshot.merkle_root,
-          provenance: params.snapshot.provenance,
-          createdAt,
-        }
+        id: params.snapshot.id,
+        merkleRoot: params.snapshot.merkle_root,
+        provenance: params.snapshot.provenance,
+        createdAt,
+      }
       : null,
     classification: dag.classification,
     c2paDigitalSourceType: dag.digitalSourceType,
@@ -347,7 +347,7 @@ export function renderDisclosureXml(disclosure: Disclosure): string {
     `    <MessageId>${escapeXml(messageId)}</MessageId>`,
     '    <MessageSender>',
     `      <PartyId>${RAWCHUNKS_SENDER_DPID}</PartyId>`,
-    '      <PartyName><FullName>RawChunks</FullName></PartyName>',
+    '      <PartyName><FullName>Rawchunks</FullName></PartyName>',
     '    </MessageSender>',
     '    <MessageRecipient>',
     `      <PartyId>${DEFAULT_RECIPIENT_DPID}</PartyId>`,
@@ -362,7 +362,7 @@ export function renderDisclosureXml(disclosure: Disclosure): string {
     '    </Party>',
     '    <Party>',
     '      <PartyReference>P2</PartyReference>',
-    '      <PartyName><FullName>RawChunks</FullName></PartyName>',
+    '      <PartyName><FullName>Rawchunks</FullName></PartyName>',
     '    </Party>',
     '  </PartyList>',
     '  <ResourceList>',
@@ -400,8 +400,8 @@ export function renderDisclosureXml(disclosure: Disclosure): string {
     '        <DisplayArtistRole>MainArtist</DisplayArtistRole>',
     '      </DisplayArtist>',
     '      <ReleaseLabelReference>P2</ReleaseLabelReference>',
-    `      <PLine><Year>${escapeXml(year)}</Year><PLineText>${escapeXml(`${year} RawChunks`)}</PLineText></PLine>`,
-    `      <CLine><Year>${escapeXml(year)}</Year><CLineText>${escapeXml(`${year} RawChunks`)}</CLineText></CLine>`,
+    `      <PLine><Year>${escapeXml(year)}</Year><PLineText>${escapeXml(`${year} Rawchunks`)}</PLineText></PLine>`,
+    `      <CLine><Year>${escapeXml(year)}</Year><CLineText>${escapeXml(`${year} Rawchunks`)}</CLineText></CLine>`,
     `      <Duration>${isoDuration}</Duration>`,
     `      <DisplayGenre><GenreText>${escapeXml(genreText)}</GenreText></DisplayGenre>`,
     '      <ParentalWarningType>NoAdviceAvailable</ParentalWarningType>',

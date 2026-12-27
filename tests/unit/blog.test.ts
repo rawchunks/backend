@@ -444,7 +444,7 @@ describe('cross-subdomain auth & blog RBAC', () => {
     const token = sessionRes.json().token as string;
 
     const buildMultipart = (filename: string, contentType: string, payload: Buffer) => {
-      const boundary = '----RawChunksBlogBoundary';
+      const boundary = '----RawchunksBlogBoundary';
       const head = Buffer.from(
         `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
         'utf8',

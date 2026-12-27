@@ -2206,7 +2206,7 @@ def test_skey_cqt216_exact_12_semitone_equivariance_mirex_and_onnx(tmp_path: Pat
     onnx_216 = skey.export_skey_onnx(m216, tmp_path)
     # 5. B-R5: clean-room repo_url provenance (zero deezer/skey)
     skey_src = (BACKEND_ROOT / "worker" / "retrain" / "skey.py").read_text(encoding="utf-8")
-    assert 'repo_url="https://github.com/RawChunks/skey-clean"' in skey_src
+    assert 'repo_url="https://github.com/Rawchunks/skey-clean"' in skey_src
     assert "github.com/deezer/skey" not in skey_src
     assert skey.verify_skey_onnx_parity(m216, onnx_216) < 1e-4
 
@@ -2590,7 +2590,7 @@ def test_livesynth_calibrated_cross_octave_and_1oct_gates_and_cutover_parity(tmp
         gcs_prefix="cleanroom/livesynth",
         model_id="livesynth-clean",
         primary_file=artifact,
-        repo_url="https://github.com/RawChunks/livesynth-clean",
+        repo_url="https://github.com/Rawchunks/livesynth-clean",
         training_data_audit="nsynth:cc-by-4.0",
         metrics=passing_metrics,
         quality_gates=livesynth.LIVESYNTH_QUALITY_GATES,
@@ -2628,7 +2628,7 @@ def test_livesynth_calibrated_cross_octave_and_1oct_gates_and_cutover_parity(tmp
                 gcs_prefix="cleanroom/livesynth",
                 model_id="livesynth-clean",
                 primary_file=artifact,
-                repo_url="https://github.com/RawChunks/livesynth-clean",
+                repo_url="https://github.com/Rawchunks/livesynth-clean",
                 training_data_audit="nsynth:cc-by-4.0",
                 metrics=bad_metrics,
                 quality_gates=livesynth.LIVESYNTH_QUALITY_GATES,

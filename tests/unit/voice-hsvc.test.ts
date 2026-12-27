@@ -199,7 +199,7 @@ describe('voice/takedown.ts: live Cloud Run cancellation, HSVC R2 purge, and ref
       insertRevocation: vi.fn(async () => ({ id: 'rev-1' } as any)),
       markRevocationPurged: vi.fn(async () => null as any),
       deleteFromR2: deleteFromR2Mock as any,
-      publishVoice: vi.fn(async () => {}),
+      publishVoice: vi.fn(async () => { }),
       cancelTrainingExecution: cancelTrainingExecutionMock,
       settleTaskPayment: settleTaskPaymentMock,
     });
@@ -931,7 +931,7 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
     vi.spyOn(r2Mod, 'readAudio').mockResolvedValue({ buffer: wav, contentType: 'audio/wav' });
     vi.spyOn(voiceMod.voiceService, 'isSongVoiceEligible').mockResolvedValue({
       eligible: false,
-      reason: 'Voice saving is only available for tracks generated on RawChunks',
+      reason: 'Voice saving is only available for tracks generated on Rawchunks',
     });
 
     const res = await app.inject({
@@ -1025,7 +1025,7 @@ describe('editing Flow 4a: POST /api/editing/voice (auto-provenance vs Phase 1 K
       song: { id: 'song-4b', title: 'Song 4b', creator, metadata_cid: null },
       role: 'owner',
     } as any);
-    vi.spyOn(guard, 'checkUser').mockImplementationOnce(() => {});
+    vi.spyOn(guard, 'checkUser').mockImplementationOnce(() => { });
     const res = await app.inject({
       method: 'POST',
       url: '/api/editing/remix',

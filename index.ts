@@ -220,9 +220,9 @@ async function main() {
     if (reply.statusCode >= 400 || !payload || typeof payload !== 'object') return payload;
     const isAuthed = Boolean(
       (request as any).verifiedSession?.sub ||
-        request.headers['x-session-token'] ||
-        request.headers['x-wallet-auth-token'] ||
-        request.headers.authorization,
+      request.headers['x-session-token'] ||
+      request.headers['x-wallet-auth-token'] ||
+      request.headers.authorization,
     );
     if (!isAuthed) return payload;
     return presignPrivateR2UrlsDeep(payload);
@@ -278,7 +278,7 @@ async function main() {
   await app.register(fastifySwagger, {
     openapi: {
       info: {
-        title: 'RawChunks API',
+        title: 'Rawchunks API',
         description: 'Production AI-Native Music Generation & DAW Editing Protocol (ACE-Step XL 1.5)',
         version: '1.0.0',
       },
@@ -570,7 +570,7 @@ async function main() {
       });
       maintenanceLeader.start();
     }
-    app.log.info(`RawChunks Backend running at http://${HOST}:${PORT}`);
+    app.log.info(`Rawchunks Backend running at http://${HOST}:${PORT}`);
   } catch (err) {
     app.log.error(err);
     process.exit(1);

@@ -39,7 +39,7 @@
     "libflacjs": "^5.6.0",
     "loro-crdt": "^1.21.3",
     "minimp3": "^2.0.0",
-    "music-metadata": "^13.8.0",
+    "music-metadata": "^13.9.1",
     "onnxruntime-node": "^1.31.1",
     "stripe": "^23.4.0",
     "viem": "2.58.15",

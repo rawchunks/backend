@@ -719,7 +719,7 @@ def train_skey(
         model_id="skey-clean",
         primary_file=onnx_path,
         extra_files=tuple(extras),
-        repo_url="https://github.com/RawChunks/skey-clean",
+        repo_url="https://github.com/Rawchunks/skey-clean",
         training_data_audit=prov["audit_tag"],
         metrics=last_val_metrics if last_val_metrics else None,
         quality_gates=SKEY_QUALITY_GATES if enforce_quality_gates else None,

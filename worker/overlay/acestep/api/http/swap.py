@@ -497,7 +497,7 @@ def _is_valid_sha256_hex(value: Optional[str]) -> bool:
 
 
 def _trusted_r2_hosts() -> set[str]:
-    """Return canonical trusted Cloudflare R2 / RawChunks CDN hosts for voice model & FAISS assets."""
+    """Return canonical trusted Cloudflare R2 / Rawchunks CDN hosts for voice model & FAISS assets."""
     hosts = {h.lower().rstrip(".") for h in _R2_HOST_BUCKETS.keys()}
     hosts.add("cdn.rawchunks.space")
     acct = (os.getenv("CF_ACCOUNT_ID") or "").strip().lower()

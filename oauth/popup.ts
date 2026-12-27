@@ -93,7 +93,7 @@ export function renderPopupResultHtml(params: {
   const escapedStatus = statusText.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
   return renderPopupPage(
-    'RawChunks Authentication',
+    'Rawchunks Authentication',
     `<div class="status">${escapedStatus}</div>`,
     `    (function () {
       var payload = ${payloadJson};
@@ -115,7 +115,7 @@ export function renderTelegramCallbackHtml(state: string, targetOrigin?: string 
   const targetOriginJson = safeScriptJson(resolveTrustedPopupOrigin(targetOrigin));
 
   return renderPopupPage(
-    'RawChunks Telegram Authentication',
+    'Rawchunks Telegram Authentication',
     '<div class="status" id="status">VERIFYING TELEGRAM ACCOUNT...</div>',
     `    (function () {
       var state = ${safeState};

@@ -240,7 +240,7 @@ CLEAN_CORPORA: dict[str, Corpus] = {
     ),
     "consented_studio": Corpus(
         corpus_id="consented_studio",
-        license="RawChunks-Consented",
+        license="Rawchunks-Consented",
         url="https://rawchunks.space/consent",
         targets=("6stem", "drum_kit", "dereverb", "debleed", "beat", "speaker", "skey", "muscriptor", "hsvc", "livesynth"),
         contains_lyric_vocals=True,

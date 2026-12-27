@@ -195,7 +195,7 @@ async function exchangeGithubCode(params: {
   const headers = {
     Authorization: `Bearer ${tokenData.access_token}`,
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'RawChunks-OAuth',
+    'User-Agent': 'Rawchunks-OAuth',
   };
 
   const userRes = await fetch('https://api.github.com/user', { headers });

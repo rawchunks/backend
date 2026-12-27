@@ -1807,7 +1807,7 @@ def train_muscriptor(
         model_id="muscriptor-clean",
         primary_file=onnx_path,
         extra_files=tuple(extras),
-        repo_url="https://github.com/RawChunks/muscriptor-clean",
+        repo_url="https://github.com/Rawchunks/muscriptor-clean",
         training_data_audit=prov["audit_tag"],
         metrics=last_val_metrics if last_val_metrics else None,
         quality_gates=MUSCRIPTOR_QUALITY_GATES if enforce_quality_gates else None,

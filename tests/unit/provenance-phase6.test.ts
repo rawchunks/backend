@@ -89,13 +89,13 @@ vi.mock('../../broker/valkey.js', () => {
       return Promise.resolve();
     },
     withJobLock: async (_resource: string, fn: (lease: any) => Promise<any>) => {
-      const lease: any = async () => {};
+      const lease: any = async () => { };
       lease.save = async (k: string, v: any) => {
         store.set(k, v);
       };
       return fn(lease);
     },
-    subscribeTask: vi.fn(async () => async () => {}),
+    subscribeTask: vi.fn(async () => async () => { }),
   };
 });
 vi.mock('../../storage/r2.js', () => {
@@ -209,7 +209,7 @@ describe('C2PA v2.5 Merkle-DAG Provenance & DDEX ERN 4.3 Disclosure', () => {
       postProduction: 'ai-assisted',
     });
 
-    const chain = await generateSelfSignedChain({ organization: 'RawChunks Test' });
+    const chain = await generateSelfSignedChain({ organization: 'Rawchunks Test' });
     const wav = makePcmWav();
     const signedComposite = await signAudioProvenance(
       wav,

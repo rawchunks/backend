@@ -66,7 +66,7 @@ vi.mock('../../broker/valkey.js', () => ({
   }),
   withJobLock: vi.fn(async (_key: string, fn: (lease: any) => Promise<any>) =>
     fn(
-      Object.assign(async () => {}, {
+      Object.assign(async () => { }, {
         save: async (id: string, value: unknown) => {
           valkeyState.kv.set(`context:${id}`, JSON.stringify(value));
         },
@@ -84,11 +84,11 @@ vi.mock('../../broker/valkey.js', () => ({
       subs?.delete(message);
     };
   }),
-  subscribeCheck: vi.fn(async () => async () => {}),
-  publishCheck: vi.fn(async () => {}),
-  subscribeTask: vi.fn(async () => async () => {}),
-  publishCacheInvalidation: vi.fn(async () => {}),
-  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
+  subscribeCheck: vi.fn(async () => async () => { }),
+  publishCheck: vi.fn(async () => { }),
+  subscribeTask: vi.fn(async () => async () => { }),
+  publishCacheInvalidation: vi.fn(async () => { }),
+  subscribeCacheInvalidation: vi.fn(async () => async () => { }),
 }));
 
 vi.mock('../../voice/client.js', () => ({
@@ -163,7 +163,7 @@ vi.mock('../../storage/r2.js', async () => {
       return { buffer: createTestWav(4), contentType: 'audio/wav' };
     }),
     persistAudioToR2: vi.fn(async (bucket: string, key: string) => actualBucket.getR2Url(bucket as any, key)),
-    waitForInFlightAudio: vi.fn(async () => {}),
+    waitForInFlightAudio: vi.fn(async () => { }),
     playableUrl: (url: string) => url,
     filterInFlightUrls: async () => new Set<string>(),
     serveMedia: vi.fn(),
@@ -171,18 +171,18 @@ vi.mock('../../storage/r2.js', async () => {
 });
 
 vi.mock('../../broker/payment.js', () => ({
-  requireSessionPayment: () => async () => {},
-  ensurePaymentPrepared: vi.fn(async () => {}),
-  abortPreparedPayment: vi.fn(async () => {}),
+  requireSessionPayment: () => async () => { },
+  ensurePaymentPrepared: vi.fn(async () => { }),
+  abortPreparedPayment: vi.fn(async () => { }),
   deferPayment: vi.fn(),
-  bindTaskPayment: vi.fn(async () => {}),
-  finalizePayment: vi.fn(async () => {}),
-  settleTaskPayment: vi.fn(async () => {}),
+  bindTaskPayment: vi.fn(async () => { }),
+  finalizePayment: vi.fn(async () => { }),
+  settleTaskPayment: vi.fn(async () => { }),
   schedulePostCloseSettlement: vi.fn(),
 }));
 
 vi.mock('../../scribe/queue.js', () => ({
-  scribeQueue: { enqueue: vi.fn(async () => {}) },
+  scribeQueue: { enqueue: vi.fn(async () => { }) },
 }));
 
 import { writeFile } from 'node:fs/promises';
@@ -528,14 +528,14 @@ describe('ACRCloud allowlist bucket & samples container provisioning + config-dr
     const res = await provider.uploadToAllowlistBucket(
       {
         buffer: Buffer.from('ID3-fake-mp3'),
-        title: 'RawChunks Track #1',
+        title: 'Rawchunks Track #1',
         metadata: { songId: 'song-1', origin: 'generated' },
       },
       { fetch: fetchMock as any },
     );
     expect(capturedUrl).toBe('https://api-us-west-2.acrcloud.com/api/buckets/8881/files');
     expect(capturedForm?.get('data_type')).toBe('audio');
-    expect(capturedForm?.get('title')).toBe('RawChunks Track #1');
+    expect(capturedForm?.get('title')).toBe('Rawchunks Track #1');
     expect(JSON.parse(String(capturedForm?.get('user_defined')))).toEqual({ songId: 'song-1', origin: 'generated' });
     expect(res).toEqual({ acrid: 'acr-1', audioId: 'aud-1' });
   });
@@ -1568,25 +1568,25 @@ describe('Hardened POST /api/editing/source, checks-staging isolation, align URL
             nextJobIdx === 1
               ? { file_id: id, state: -1, duration: 12 }
               : {
-                  file_id: id,
-                  state: 1,
-                  duration: 12,
-                  results: {
-                    music: [
-                      {
-                        offset: 0,
-                        played_duration: 10,
-                        result: {
-                          title: 'Hit Single',
-                          artists: [{ name: 'Star' }],
-                          label: 'Major Label',
-                          score: 95,
-                          external_ids: { isrc: 'USMAJ2600099' },
-                        },
+                file_id: id,
+                state: 1,
+                duration: 12,
+                results: {
+                  music: [
+                    {
+                      offset: 0,
+                      played_duration: 10,
+                      result: {
+                        title: 'Hit Single',
+                        artists: [{ name: 'Star' }],
+                        label: 'Major Label',
+                        score: 95,
+                        external_ids: { isrc: 'USMAJ2600099' },
                       },
-                    ],
-                  },
-                };
+                    },
+                  ],
+                },
+              };
           void handleSampleWebhook(id, payload, { allowlistBucketId: 8881, enrich: async (m) => m });
         }, 30);
         return new Response(JSON.stringify({ data: { id, duration: 12 } }), { status: 201 });

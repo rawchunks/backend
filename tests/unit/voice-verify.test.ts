@@ -38,18 +38,18 @@ vi.mock('../../broker/valkey.js', () => ({
     }),
   },
   withJobLock: vi.fn(async (_resource: string, fn: (lease: any) => Promise<any>) =>
-    fn(Object.assign(async () => {}, { save: async () => {} })),
+    fn(Object.assign(async () => { }, { save: async () => { } })),
   ),
-  publishVoice: vi.fn(async () => {}),
-  subscribeVoice: vi.fn(async () => async () => {}),
-  subscribeTask: vi.fn(async () => async () => {}),
+  publishVoice: vi.fn(async () => { }),
+  subscribeVoice: vi.fn(async () => async () => { }),
+  subscribeTask: vi.fn(async () => async () => { }),
   valkeyCache: {
     get: vi.fn(async () => null),
     set: vi.fn(async () => 'OK'),
     del: vi.fn(async () => 0),
   },
-  publishCacheInvalidation: vi.fn(async () => {}),
-  subscribeCacheInvalidation: vi.fn(async () => async () => {}),
+  publishCacheInvalidation: vi.fn(async () => { }),
+  subscribeCacheInvalidation: vi.fn(async () => async () => { }),
   subscribeChannel: vi.fn(async (channel: string, onMsg: (v: string) => void) => {
     const set = channels.get(channel) ?? new Set();
     set.add(onMsg);
@@ -385,8 +385,8 @@ describe('generation/provenance.ts $0.00 self-managed 2-cert C2PA signing', () =
 
   it('signs WAV with real 2-cert OpenSSL ES256 chain and reads back space.rawchunks.voice provenance', async () => {
     const chain = await generateSelfSignedChain({
-      organization: 'RawChunks Test',
-      commonName: 'RawChunks Test Signer',
+      organization: 'Rawchunks Test',
+      commonName: 'Rawchunks Test Signer',
     });
     const wav = makePcmWav(16000, 0.5);
     const signed = await signAudioProvenance(
@@ -1332,8 +1332,8 @@ describe('Flow 4 provenance & resolveVoice hardening', () => {
       getActiveRevocation: vi.fn(async (id: string) =>
         id === 'voi-revoked' ? ({ id: 'rev-1', voice_id: id, status: 'purged' } as any) : null,
       ),
-      lock: vi.fn(async (_: string, run: any) => run(Object.assign(async () => {}, { save: async () => {} }))),
-      publish: vi.fn(async () => {}),
+      lock: vi.fn(async (_: string, run: any) => run(Object.assign(async () => { }, { save: async () => { } }))),
+      publish: vi.fn(async () => { }),
     });
 
     await expect(svc.cloneVoiceFromSong({ songId: 'sng-starter', creator })).rejects.toMatchObject({

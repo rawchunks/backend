@@ -112,7 +112,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       });
     });
     vi.stubGlobal('fetch', fetchMock);
-    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => { });
 
     const composeApp = Fastify({ logger: false });
     installPaymentLifecycle(composeApp);
@@ -220,8 +220,8 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       hotAvailKey: (owner: string) => `credits:avail:test:${owner}`,
       reserveAuto: reserveSpy,
       commit: commitSpy,
-      release: vi.fn(async () => {}),
-      bindTask: vi.fn(async () => {}),
+      release: vi.fn(async () => { }),
+      bindTask: vi.fn(async () => { }),
       balance: vi.fn(async () => ({ totalAvailableAtomics: '100000', promo: { availableAtomics: '100000' } })),
       tx: vi.fn(async (fn: any) =>
         fn({
@@ -308,7 +308,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       song: { id: 'song-t16', creator: EVM_USER, metadata_cid: null, url: getR2Url('songs', 'song-t16.wav') } as any,
       role: 'owner',
     });
-    vi.spyOn(guard, 'checkUser').mockImplementation(() => {});
+    vi.spyOn(guard, 'checkUser').mockImplementation(() => { });
     const token = makeComposeJwt({
       sub: EVM_USER,
       network: 'eip155:84532',
@@ -400,7 +400,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
       song: { id: 'song-t10', creator: EVM_USER, metadata_cid: null, url: songUrl } as any,
       role: 'owner',
     });
-    vi.spyOn(guard, 'checkUser').mockImplementation(() => {});
+    vi.spyOn(guard, 'checkUser').mockImplementation(() => { });
     const listStemsSpy = vi.spyOn(stemsDb, 'listStemsBySong').mockResolvedValue([]);
     const dispatchSpy = vi.spyOn(service, 'dispatchEditTask').mockResolvedValue({
       taskId: 'ext-task-1',
@@ -588,7 +588,7 @@ describe('P0/P1 Backend Hardening Regression Suite (#228 & #240)', () => {
   });
 
   it('[T03/T20] embeds regionsOfInterest into signed C2PA v2.5 c2pa.actions.v2 manifest bytes on BOTH WAV and IAMF MP4 exports', async () => {
-    const chain = await generateSelfSignedChain({ organization: 'RawChunks Hardening Test' });
+    const chain = await generateSelfSignedChain({ organization: 'Rawchunks Hardening Test' });
     const regionsOfInterest = [
       {
         region: [{ type: 'temporal' as const, time: { type: 'npt' as const, start: '4.000s', end: '12.500s' } }],

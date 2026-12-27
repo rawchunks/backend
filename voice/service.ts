@@ -271,7 +271,7 @@ function trainingMetadata(metadata: Record<string, unknown>): Record<string, unk
   );
 }
 
-class ArtifactError extends Error {}
+class ArtifactError extends Error { }
 
 interface VoiceWorker {
   separate: typeof client.separate;
@@ -490,7 +490,7 @@ export class VoiceService {
 
   private async serial<T>(key: string, operation: () => Promise<T>): Promise<T> {
     const prior = this.queue.get(key) ?? Promise.resolve();
-    const result = prior.catch(() => {}).then(operation);
+    const result = prior.catch(() => { }).then(operation);
     this.queue.set(key, result);
     try {
       return await result;
@@ -500,7 +500,7 @@ export class VoiceService {
   }
 
   private async emit(id: string) {
-    await this.d.publish(id).catch(() => {});
+    await this.d.publish(id).catch(() => { });
   }
 
   private async register(data: NewVoice, key?: string): Promise<Voice> {
@@ -540,7 +540,7 @@ export class VoiceService {
       if (!ok) return { eligible: false, song, reason: 'Account does not own this song' };
     }
     if (song.origin !== 'generated' || song.is_remix || (song.source !== null && song.source !== undefined)) {
-      return { eligible: false, song, reason: 'Voice saving is only available for tracks generated on RawChunks' };
+      return { eligible: false, song, reason: 'Voice saving is only available for tracks generated on Rawchunks' };
     }
     const takes = await this.d.listTakes(song.id);
     const rootTake = takes.find(
@@ -1174,7 +1174,7 @@ export class VoiceService {
             : {}),
         },
       });
-      await this.emit(canonical.id).catch(() => {});
+      await this.emit(canonical.id).catch(() => { });
       return cleanUrl;
     });
   }
@@ -1358,7 +1358,7 @@ export class VoiceService {
             error: formatTrainingError(err),
             metrics: { ...adapter.metrics, stage: 'error' },
           })
-          .catch(() => {});
+          .catch(() => { });
         throw err;
       }
 
@@ -1394,7 +1394,7 @@ export class VoiceService {
               },
             },
           })
-          .catch(() => {});
+          .catch(() => { });
       }
 
       await this.emit(original.id);
@@ -1442,16 +1442,16 @@ export class VoiceService {
         : adapter.progress_epoch;
     const totalEpochs =
       typeof update.total_epochs === 'number' &&
-      Number.isFinite(update.total_epochs) &&
-      update.total_epochs >= 1
+        Number.isFinite(update.total_epochs) &&
+        update.total_epochs >= 1
         ? Math.floor(update.total_epochs)
         : adapter.total_epochs;
     const progress =
       typeof update.progress === 'number' && Number.isFinite(update.progress)
         ? Math.max(
-            0,
-            Math.min(100, Math.round(update.progress <= 1 ? update.progress * 100 : update.progress)),
-          )
+          0,
+          Math.min(100, Math.round(update.progress <= 1 ? update.progress * 100 : update.progress)),
+        )
         : epoch !== null && totalEpochs
           ? Math.max(0, Math.min(99, Math.round((epoch / totalEpochs) * 100)))
           : undefined;

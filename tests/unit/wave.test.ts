@@ -291,11 +291,11 @@ function unitVec(seed: number, dim = 192): number[] {
 
 function buildConsentMessage(signer: string, timestamp = new Date().toISOString(), version = '1.0.0'): string {
   return [
-    '=== RawChunks GENERATION DISCLAIMER & TERMS ===',
+    '=== Rawchunks GENERATION DISCLAIMER & TERMS ===',
     `Policy Version: ${version} (2026-09-22)`,
     `Signer Address: ${signer}`,
     `Timestamp: ${timestamp}`,
-    'I accept the RawChunks generation terms.',
+    'I accept the Rawchunks generation terms.',
   ].join('\n');
 }
 

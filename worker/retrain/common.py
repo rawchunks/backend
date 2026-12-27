@@ -876,7 +876,7 @@ def publish_clean_artifact_bundle(
         "commit_sha": "rawchunks-gate4-cleanroom",
         "sha256": primary_sha,
         "code_license": code_license,
-        "weight_license": "RawChunks-CleanRoom-Commercial",
+        "weight_license": "Rawchunks-CleanRoom-Commercial",
         "training_data_audit": training_data_audit,
         "commercial_clean": True,
         "clean_room_retrain_required": False,

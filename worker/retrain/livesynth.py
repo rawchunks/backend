@@ -1462,7 +1462,7 @@ def train_livesynth(
         model_id="livesynth-clean",
         primary_file=st_path,
         extra_files=(cfg_path,),
-        repo_url="https://github.com/RawChunks/livesynth-clean",
+        repo_url="https://github.com/Rawchunks/livesynth-clean",
         training_data_audit=prov["audit_tag"],
         metrics=last_val_metrics if last_val_metrics else None,
         quality_gates=LIVESYNTH_QUALITY_GATES if enforce_quality_gates else None,

@@ -13,9 +13,9 @@ const m = vi.hoisted(() => ({
   readAudio: vi.fn(),
   uploadToR2: vi.fn(),
   startSampleScan: vi.fn(),
-  requireSessionPayment: vi.fn((..._args: any[]) => async () => {}),
-  ensurePaymentPrepared: vi.fn(async () => {}),
-  abortPreparedPayment: vi.fn(async () => {}),
+  requireSessionPayment: vi.fn((..._args: any[]) => async () => { }),
+  ensurePaymentPrepared: vi.fn(async () => { }),
+  abortPreparedPayment: vi.fn(async () => { }),
   schedulePostCloseSettlement: vi.fn(),
   isProvenanceConfigured: vi.fn(() => false),
   loadProvenanceMaterials: vi.fn(() => null as any),
@@ -444,7 +444,7 @@ describe('Phase 5 IAMF v2.0.0 / OAR v1.0 Spatial Export Service', () => {
       scan: { id: 'scn-clear', status: 'ready', risk: 'clear', ai_allowed: true },
       cached: false,
     });
-    m.requireSessionPayment.mockImplementation(() => async () => {});
+    m.requireSessionPayment.mockImplementation(() => async () => { });
 
     const fakeMaterials = {
       certChainPem: Buffer.from('-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n'),
@@ -521,7 +521,7 @@ describe('Phase 5 IAMF v2.0.0 / OAR v1.0 Spatial Export Service', () => {
 
     // Real compiled worker-thread C2PA execution proof ({ forceWorker: true })
     m.runDspTask.mockReset();
-    const realMaterials = await generateSelfSignedChain({ organization: 'RawChunks Export Test' });
+    const realMaterials = await generateSelfSignedChain({ organization: 'Rawchunks Export Test' });
     const wav = makePcmWav(16000, 1, 0.15);
     const workerSigned = await runDspTask<{ buffer: Uint8Array; signed: boolean; manifestBytes?: number }>(
       'c2pa',

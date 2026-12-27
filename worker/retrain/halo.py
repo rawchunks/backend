@@ -253,7 +253,7 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     parir_dir = ext / "parirset"
     parir_dir.mkdir(parents=True, exist_ok=True)
     try:
-        req = urllib.request.Request(URLS["parirset_api"], headers={"User-Agent": "RawChunks-CleanRoom/1.0"})
+        req = urllib.request.Request(URLS["parirset_api"], headers={"User-Agent": "Rawchunks-CleanRoom/1.0"})
         tree = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
         wav_paths = [item["path"] for item in tree if isinstance(item, dict) and str(item.get("path", "")).lower().endswith(".wav")][:64]
         with ThreadPoolExecutor(max_workers=8) as ex:

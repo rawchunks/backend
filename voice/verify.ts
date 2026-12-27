@@ -147,7 +147,7 @@ export function buildAttestationMessage(input: {
   issuedAt: string;
 }): string {
   return [
-    'RawChunks Voice Rights Attestation',
+    'Rawchunks Voice Rights Attestation',
     `Verification: ${input.verificationId}`,
     `Sample SHA-256: ${input.sampleHash}`,
     `Policy Version: ${input.policyVersion}`,
@@ -1245,9 +1245,9 @@ export function createVerifyVoiceRoutes(
             const rawVoice =
               current.stage === 'verified' && current.voice_id
                 ? await voiceService.getVoice(current.voice_id).catch((err) => {
-                    warnVerify(`stream.getVoice(${current!.voice_id})`, err);
-                    return null;
-                  })
+                  warnVerify(`stream.getVoice(${current!.voice_id})`, err);
+                  return null;
+                })
                 : null;
             const voice =
               rawVoice && rawVoice.creator !== userAddress
@@ -1402,11 +1402,11 @@ export function createVerifyVoiceRoutes(
           const ref: StoredReference = rawRef
             ? (JSON.parse(rawRef) as StoredReference)
             : {
-                encoder: stored.encoder,
-                referenceEmbeddings: stored.referenceEmbeddings,
-                extension: inferExtensionFromUrl(current.staging_url, 'wav'),
-                mimeType: mimeForExtension(inferExtensionFromUrl(current.staging_url, 'wav')),
-              };
+              encoder: stored.encoder,
+              referenceEmbeddings: stored.referenceEmbeddings,
+              extension: inferExtensionFromUrl(current.staging_url, 'wav'),
+              mimeType: mimeForExtension(inferExtensionFromUrl(current.staging_url, 'wav')),
+            };
 
           const [transcript, cohortRows] = await Promise.all([
             deps.transcribeChallenge(liveBuffer!, {

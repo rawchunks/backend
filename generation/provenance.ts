@@ -197,8 +197,8 @@ export async function generateSelfSignedChain(options?: {
   rootDays?: number;
   leafDays?: number;
 }): Promise<ProvenanceMaterials> {
-  const org = options?.organization ?? 'RawChunks';
-  const cn = options?.commonName ?? 'RawChunks Content Credentials';
+  const org = options?.organization ?? 'Rawchunks';
+  const cn = options?.commonName ?? 'Rawchunks Content Credentials';
   const rootDays = options?.rootDays ?? 3650;
   const leafDays = options?.leafDays ?? 365;
 
@@ -728,7 +728,7 @@ export async function signAudioProvenance(
 
   const resolvedDst = meta.digitalSourceType || TRAINED_ALGORITHMIC_MEDIA_URI;
   const when = meta.createdAt ?? new Date().toISOString();
-  const softwareAgent = { name: 'RawChunks', version: '2.5.0' };
+  const softwareAgent = { name: 'Rawchunks', version: '2.5.0' };
   const normalizedRegions: TemporalRegionOfInterest[] = (meta.regionsOfInterest ?? [])
     .filter((roi) => Array.isArray(roi?.region) && roi.region.length > 0)
     .map((roi) => {
@@ -752,29 +752,29 @@ export async function signAudioProvenance(
   const c2paActions: Array<Record<string, unknown>> =
     requestedAction === 'c2pa.created'
       ? [
-          {
-            action: 'c2pa.created',
-            digitalSourceType: resolvedDst,
-            softwareAgent,
-            when,
-            ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
-          },
-        ]
+        {
+          action: 'c2pa.created',
+          digitalSourceType: resolvedDst,
+          softwareAgent,
+          when,
+          ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
+        },
+      ]
       : [
-          {
-            action: 'c2pa.created',
-            digitalSourceType: resolvedDst,
-            softwareAgent,
-            when,
-          },
-          {
-            action: requestedAction,
-            digitalSourceType: resolvedDst,
-            softwareAgent,
-            when,
-            ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
-          },
-        ];
+        {
+          action: 'c2pa.created',
+          digitalSourceType: resolvedDst,
+          softwareAgent,
+          when,
+        },
+        {
+          action: requestedAction,
+          digitalSourceType: resolvedDst,
+          softwareAgent,
+          when,
+          ...(normalizedRegions.length > 0 ? { changes: normalizedRegions } : {}),
+        },
+      ];
 
   const assertions: NonNullable<ManifestDefinition['assertions']> = [
     {
@@ -850,19 +850,19 @@ export async function signAudioProvenance(
   const ingredients: NonNullable<ManifestDefinition['ingredients']> | undefined =
     meta.ingredients && meta.ingredients.length > 0
       ? meta.ingredients.map((ing) => ({
-          title: ing.title,
-          format: ing.format ?? 'audio/wav',
-          instance_id: ing.id,
-          relationship: 'componentOf',
-          digital_source_type: ing.digitalSourceType,
-          ...(ing.blobHash ? { hash: ing.blobHash } : {}),
-          description: `${ing.role}:${ing.origin}`,
-        }))
+        title: ing.title,
+        format: ing.format ?? 'audio/wav',
+        instance_id: ing.id,
+        relationship: 'componentOf',
+        digital_source_type: ing.digitalSourceType,
+        ...(ing.blobHash ? { hash: ing.blobHash } : {}),
+        description: `${ing.role}:${ing.origin}`,
+      }))
       : undefined;
 
   const manifest: ManifestDefinition = {
     claim_version: 2,
-    claim_generator_info: [{ name: 'RawChunks', version: '2.5.0', specVersion: C2PA_SPEC_VERSION }],
+    claim_generator_info: [{ name: 'Rawchunks', version: '2.5.0', specVersion: C2PA_SPEC_VERSION }],
     title: meta.title || meta.songId,
     format: normalizedMime,
     ...(ingredients ? { ingredients } : {}),
@@ -985,9 +985,9 @@ export async function readProvenance(
   const rootPem = explicitRootCertPem === undefined ? getRootCertPem() : explicitRootCertPem;
   const context = rootPem?.byteLength
     ? new Context({
-        trust: { trustAnchors: rootPem.toString('utf8') },
-        verify: { verifyTrust: true },
-      })
+      trust: { trustAnchors: rootPem.toString('utf8') },
+      verify: { verifyTrust: true },
+    })
     : new Context({ verify: { verifyTrust: true } });
 
   let reader: Reader | null;
@@ -1052,11 +1052,11 @@ export async function readProvenance(
               (rng): rng is { type: 'temporal'; time: { type?: 'npt'; start: string; end: string } } =>
                 Boolean(
                   rng &&
-                    typeof rng === 'object' &&
-                    (rng as { type?: unknown }).type === 'temporal' &&
-                    (rng as { time?: unknown }).time &&
-                    typeof ((rng as { time?: { start?: unknown } }).time?.start) === 'string' &&
-                    typeof ((rng as { time?: { end?: unknown } }).time?.end) === 'string',
+                  typeof rng === 'object' &&
+                  (rng as { type?: unknown }).type === 'temporal' &&
+                  (rng as { time?: unknown }).time &&
+                  typeof ((rng as { time?: { start?: unknown } }).time?.start) === 'string' &&
+                  typeof ((rng as { time?: { end?: unknown } }).time?.end) === 'string',
                 ),
             )
             .map((rng) => ({

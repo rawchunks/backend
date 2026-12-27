@@ -463,7 +463,7 @@ describe('Phase 0 P0/P1 Security (S1-S8), Billing Parity & Zero-LGPL Gate 1', ()
     await expect(
       verifyWalletSignature({
         address: account.address,
-        message: 'RawChunks sign-in',
+        message: 'Rawchunks sign-in',
         signature: forged6492,
       }),
     ).rejects.toMatchObject({ statusCode: 401 });
@@ -816,11 +816,11 @@ describe('Phase 0.5B Remediation Regression & Penetration Suite', () => {
 
     const buildConsentMsg = (signer: string) =>
       [
-        '=== RawChunks GENERATION DISCLAIMER & TERMS ===',
+        '=== Rawchunks GENERATION DISCLAIMER & TERMS ===',
         'Policy Version: 1.0.0 (2026-09-22)',
         `Signer Address: ${signer}`,
         `Timestamp: ${new Date().toISOString()}`,
-        'I accept RawChunks terms.',
+        'I accept Rawchunks terms.',
       ].join('\n');
     const attackerSvmConsentMsg = buildConsentMsg(attackerSvm);
     const attackerEvmConsentMsg = buildConsentMsg(attackerEvmAddr);

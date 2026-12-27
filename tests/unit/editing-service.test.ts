@@ -50,7 +50,7 @@ vi.mock('../../editing/analysis.js', () => ({
   peekCachedRhythm: m.peekCachedRhythm,
 }));
 vi.mock('../../scribe/queue.js', () => ({
-  scribeQueue: { enqueue: vi.fn(async () => {}) },
+  scribeQueue: { enqueue: vi.fn(async () => { }) },
 }));
 vi.mock('../../scribe/store.js', () => ({
   readStoredAlignment: m.readStoredAlignment,
@@ -1709,7 +1709,7 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
 
   it('signs auxiliary swappedVocalUrl with C2PA without clobbering primary provenance outputDuration and fails closed if auxiliary signing fails', async () => {
     const prevRequire = runtime.requireProvenanceSigning;
-    const chain = await generateSelfSignedChain({ organization: 'RawChunks Finalize Test' });
+    const chain = await generateSelfSignedChain({ organization: 'Rawchunks Finalize Test' });
     configureProvenance(chain);
     runtime.requireProvenanceSigning = true;
     try {
@@ -1835,7 +1835,7 @@ describe('editing Service: conditioning fidelity, voice parity, and DSP safeguar
       expect(m.createStem).not.toHaveBeenCalled();
 
       // 2. When configured, signs all separated FLAC stems concurrently and strips workerSource
-      const chain = await generateSelfSignedChain({ organization: 'RawChunks Stem Signing Test' });
+      const chain = await generateSelfSignedChain({ organization: 'Rawchunks Stem Signing Test' });
       configureProvenance(chain);
       const uploadedStems: Array<{ key: string; buffer: Buffer; options?: Record<string, unknown> }> = [];
       m.persistAudioToR2.mockImplementation(async (bucket: string, key: string, data: Buffer, _ct?: string, opts?: Record<string, unknown>) => {
