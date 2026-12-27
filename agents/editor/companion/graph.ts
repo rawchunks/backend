@@ -155,6 +155,18 @@ const ROUTING_TOKENS: ReadonlySet<string> = new Set([
   'prefader',
   'solosafe',
   'sidechain',
+  'mod',
+  'modulation',
+  'modulate',
+  'modroutes',
+  'modmatrix',
+  'lfo',
+  'snh',
+  'macro',
+  'mpe',
+  'chaos',
+  'physics',
+  'gesture',
 ]);
 
 const MASTERING_TOKENS: ReadonlySet<string> = new Set([
@@ -248,6 +260,9 @@ const BIGRAM_DOMAINS: Readonly<Record<string, Domain>> = {
   'bus routing': 'routing',
   'vca group': 'routing',
   'mono check': 'routing',
+  'mod route': 'routing',
+  'mod matrix': 'routing',
+  'modulation matrix': 'routing',
   'true peak': 'mastering',
   'master eq': 'mastering',
   'master chain': 'mastering',
@@ -278,9 +293,11 @@ const BIGRAM_DOMAINS: Readonly<Record<string, Domain>> = {
 };
 
 let cachedPluginTokens: ReadonlySet<string> | null = null;
+let cachedPluginTokensRef: readonly unknown[] | null = null;
 
 function getPluginTokens(): ReadonlySet<string> {
-  if (cachedPluginTokens) return cachedPluginTokens;
+  const plugins = listWclapPlugins();
+  if (cachedPluginTokens && cachedPluginTokensRef === plugins) return cachedPluginTokens;
   const set = new Set<string>([
     'plugin',
     'plugins',
@@ -296,7 +313,7 @@ function getPluginTokens(): ReadonlySet<string> {
     'tuner',
     'sculptor',
   ]);
-  for (const plugin of listWclapPlugins()) {
+  for (const plugin of plugins) {
     const shortId = plugin.id.includes('.')
       ? plugin.id.slice(plugin.id.lastIndexOf('.') + 1).toLowerCase()
       : plugin.id.toLowerCase();
@@ -304,6 +321,7 @@ function getPluginTokens(): ReadonlySet<string> {
     set.add(plugin.name.trim().toLowerCase());
   }
   cachedPluginTokens = set;
+  cachedPluginTokensRef = plugins;
   return set;
 }
 

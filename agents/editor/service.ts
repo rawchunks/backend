@@ -10,6 +10,7 @@ import { formatStylePriorBlock, getUserStylePriors, type UserStylePriors } from 
 import { DEVICES, type Event, type Measurement, type Operation, type Plan, type PriorTurn, type TurnInput } from './schema.js';
 import {
   STUDIO_TOOLS,
+  auditStagedOperations,
   estimateCompensationDb,
   formatExciterWritableParams,
   formatWclapCatalogSummary,
@@ -29,8 +30,6 @@ const METADATA_LOOKUP_CAP_MS = 150;
 const STUDIO_MAX_TOKENS = 1024;
 
 export const AUDIT_TOKEN_TTL_SEC = 600;
-const AUDIT_TOKEN_TTL_MS = AUDIT_TOKEN_TTL_SEC * 1000;
-const MAX_LOCAL_AUDIT_TOKENS = 2048;
 
 export interface AuditTokenRecord {
   userAddress: string;
@@ -41,7 +40,17 @@ export interface AuditTokenRecord {
   consumedAt?: number;
 }
 
-const localAuditTokens = new Map<string, { record: AuditTokenRecord; expiresAt: number }>();
+export interface AuditStore {
+  write(turnId: string, record: AuditTokenRecord, ttlSec: number): Promise<void>;
+  consume(turnId: string, normalizedUser: string, songId: string, ttlSec: number): Promise<AuditTokenRecord>;
+}
+
+let customAuditStore: AuditStore | null = null;
+
+/** Clean DI hook for tests to supply an in-memory audit token store without production fallbacks. */
+export function setAuditTokenStore(store: AuditStore | null): void {
+  customAuditStore = store;
+}
 
 const CONSUME_AUDIT_TOKEN_LUA = `-- consume_studio_audit_token
 local raw = redis.call('GET', KEYS[1])
@@ -66,23 +75,6 @@ export function studioAuditTokenKey(turnId: string): string {
   return `studio:audit:${turnId}`;
 }
 
-function useLocalAuditStore(): boolean {
-  const evalFn = (valkeyCache as unknown as { eval?: { mock?: unknown } })?.eval;
-  const setFn = (valkeyCache as unknown as { set?: { mock?: unknown } })?.set;
-  const mockedValkey = Boolean(evalFn?.mock || setFn?.mock);
-  return Boolean(process.env.VITEST) && !mockedValkey;
-}
-
-function pruneExpiredLocalAuditTokens(now: number): void {
-  for (const [k, entry] of localAuditTokens.entries()) {
-    if (entry.expiresAt <= now) localAuditTokens.delete(k);
-  }
-}
-
-export function clearLocalAuditTokens(): void {
-  localAuditTokens.clear();
-}
-
 export async function mintAuditToken(params: {
   userAddress: string;
   songId?: string | null;
@@ -96,24 +88,16 @@ export async function mintAuditToken(params: {
     createdAt: Date.now(),
   };
 
-  if (useLocalAuditStore()) {
-    const now = Date.now();
-    pruneExpiredLocalAuditTokens(now);
-    if (localAuditTokens.size >= MAX_LOCAL_AUDIT_TOKENS) {
-      const oldest = localAuditTokens.keys().next().value;
-      if (oldest !== undefined) localAuditTokens.delete(oldest);
-    }
-    localAuditTokens.set(turnId, { record, expiresAt: now + AUDIT_TOKEN_TTL_MS });
+  if (customAuditStore) {
+    await customAuditStore.write(turnId, record, AUDIT_TOKEN_TTL_SEC);
     return turnId;
   }
 
   try {
     await valkeyCache.set(studioAuditTokenKey(turnId), JSON.stringify(record), 'EX', AUDIT_TOKEN_TTL_SEC);
   } catch (err) {
-    console.warn('[StudioService] Valkey audit token write failed; storing locally:', err instanceof Error ? err.message : err);
-    const now = Date.now();
-    pruneExpiredLocalAuditTokens(now);
-    localAuditTokens.set(turnId, { record, expiresAt: now + AUDIT_TOKEN_TTL_MS });
+    console.error('[StudioService] Valkey audit token write failed:', err instanceof Error ? err.message : err);
+    throw Object.assign(new Error('Audit token store unavailable'), { statusCode: 503 });
   }
   return turnId;
 }
@@ -131,29 +115,8 @@ export async function consumeAuditToken(
     throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
   }
 
-  const consumeLocal = (): AuditTokenRecord => {
-    const now = Date.now();
-    const entry = localAuditTokens.get(cleanId);
-    if (!entry || entry.expiresAt <= now) {
-      if (entry) localAuditTokens.delete(cleanId);
-      throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
-    }
-    if (entry.record.userAddress !== normalizedUser) {
-      throw Object.assign(new Error('Audit token does not belong to this user'), { statusCode: 403 });
-    }
-    if (cleanSong && entry.record.songId && entry.record.songId !== cleanSong) {
-      throw Object.assign(new Error('Audit token does not belong to this song'), { statusCode: 403 });
-    }
-    if (entry.record.consumed) {
-      throw Object.assign(new Error('Audit token has already been used'), { statusCode: 403 });
-    }
-    entry.record.consumed = true;
-    entry.record.consumedAt = now;
-    return entry.record;
-  };
-
-  if (useLocalAuditStore()) {
-    return consumeLocal();
+  if (customAuditStore) {
+    return customAuditStore.consume(cleanId, normalizedUser, cleanSong, AUDIT_TOKEN_TTL_SEC);
   }
 
   try {
@@ -178,16 +141,10 @@ export async function consumeAuditToken(
     if (status === 'FORBIDDEN_SONG') {
       throw Object.assign(new Error('Audit token does not belong to this song'), { statusCode: 403 });
     }
-    if (localAuditTokens.has(cleanId)) {
-      return consumeLocal();
-    }
     throw Object.assign(new Error('Audit token not found or expired'), { statusCode: 404 });
   } catch (err: unknown) {
     if (typeof (err as { statusCode?: unknown })?.statusCode === 'number') {
       throw err;
-    }
-    if (localAuditTokens.has(cleanId)) {
-      return consumeLocal();
     }
     throw Object.assign(new Error('Audit token verification unavailable'), { statusCode: 503 });
   }
@@ -401,6 +358,15 @@ function formatCompactOp(op: Operation): string {
     ].filter(Boolean);
     return `${track}:set_bus_routing(${bits.join(',')})`;
   }
+  if (op.op === 'set_mod_routes') {
+    const detail =
+      op.action === 'remove'
+        ? `remove=${op.removeRouteIds?.length ?? 0}`
+        : op.action === 'clear'
+          ? `clear${op.trackId ? `(${op.trackId})` : ''}`
+          : `${op.action}(routes=${op.routes?.length ?? 0},sources=${op.sources?.length ?? 0})`;
+    return `${op.trackId ?? 'matrix'}:set_mod_routes[${detail}]`;
+  }
   return `${track}:${op.op}`;
 }
 
@@ -428,6 +394,9 @@ export function buildStudioMessages(params: {
   const { input, bpm, keyScale, timeSignature, activeSection, activeLyrics, analysis, erbCollisions, stylePriors } = params;
   const wclapPlugins = listWclapPlugins();
   const wclapCatalogBlock = formatWclapCatalogSummary(wclapPlugins);
+  const wclapShortSlugs = wclapPlugins
+    .map((p) => (p.id.includes('.') ? p.id.slice(p.id.lastIndexOf('.') + 1) : p.id))
+    .join(', ');
 
   const systemPrompt = [
     'You are the Studio Mix & Mastering Copilot. You operate strictly on real, non-destructive DAW parameters staged for loudness-matched A/B preview.',
@@ -435,11 +404,12 @@ export function buildStudioMessages(params: {
     '- Always inspect the provided session context and measured acoustic telemetry, then call `stage_studio_edits` with 1 to 6 surgical, editable operations.',
     '- Measured master/track telemetry and masking diagnostics are already included below when available — call `stage_studio_edits` directly on the first turn with all valid operations in a single tool call.',
     '- Use ONLY exact `trackId` values listed in SESSION TRACKS (or "master").',
-    '- Available operations: `add_device`, `set_device_param`, `set_mixer`, `set_bus_routing`, `set_wclap_device`, `set_wclap_param`, `set_tempo_map`, `set_vca`, `set_aux_bus`, `set_control_room`, `add_automation`, `set_spatial`, `set_master_eq`, `match_lufs`.',
+    '- Available operations: `add_device`, `set_device_param`, `set_mixer`, `set_bus_routing`, `set_wclap_device`, `set_wclap_param`, `set_tempo_map`, `set_vca`, `set_aux_bus`, `set_control_room`, `set_mod_routes`, `add_automation`, `set_spatial`, `set_master_eq`, `match_lufs`.',
+    '- For `set_mod_routes` (64-slot modulation matrix, slots `0..63`, sources `0..63`), pass `action` (`upsert` | `remove` | `replace` | `clear`), optional `sources` (`[{ id, kind, p0, p1, p2, p3 }]`), `routes` (`[{ id, slot?, srcId? | (sourceTrackId + sourceId), targetTrackId, targetDeviceId, targetParam, depth (-1..1), bipolar?, curve? (0..3) }]`), or `removeRouteIds`.',
     `- For \`add_device\` and \`set_device_param\`, \`device\` MUST be one of the ${DEVICES.length} exact stock device keys (${DEVICES.map((d) => `\`${d}\``).join(', ')}).`,
-    '- Prefer stock `DEVICES` (`eq`, `comp`, `limiter`, `saturator`, `exciter`, `reverb`, `delay`, `filter`), `set_mixer`, `set_master_eq`, and `match_lufs` for routine mixing/mastering (EQ, HPF, sub-bass tightening, bus compression/glue, true-peak limiting, warmth, width); use `set_wclap_device`/`set_wclap_param` ONLY when the request calls for a specialized insert (amp, denoise, deess, sculptor, mtrans, align, phase, tuner, space, vocoder, formant, split, synth).',
+    `- Prefer stock \`DEVICES\` (\`eq\`, \`comp\`, \`limiter\`, \`clipper\`, \`saturator\`, \`exciter\`, \`reverb\`, \`delay\`, \`filter\`), \`set_mixer\`, \`set_master_eq\`, and \`match_lufs\` for routine mixing/mastering (EQ, HPF, sub-bass tightening, bus compression/glue, true-peak limiting, warmth, width); use \`set_wclap_device\`/\`set_wclap_param\` ONLY when the request calls for a specialized insert (${wclapShortSlugs}).`,
     `- For \`device: "exciter"\`, \`params\` accepts ONLY these exact numeric keys: ${formatExciterWritableParams()}. Never invent other keys on \`exciter\`.`,
-    `- For \`set_wclap_device\`/\`set_wclap_param\`, use ONLY these ${wclapPlugins.length} plugins and listed writable keys:\n${wclapCatalogBlock}`,
+    `- For \`set_wclap_device\`/\`set_wclap_param\` (${wclapPlugins.length}):\n${wclapCatalogBlock}`,
     '- For EQ edits (`set_device_param` with `device: "eq"` or `set_master_eq`), put band objects in the top-level `bands` array (`[{ freqHz, gainDb, q, type }]`), never nested inside `params`. For `set_spatial`, `spread` and `roomSize` are normalized `0.0..1.0`. For `match_lufs`, `targetLufs` and `ceilingDbtp` are negative (e.g. `-14.0` LUFS, `-1.0` dBTP).',
     '- When `[USER_STYLE_PRIOR]` is present, subtly align defaults with the producer’s historical parameter tendencies unless the current prompt requests a contrasting aesthetic.',
     '- When `[PRIOR_TURNS]` is present, treat those operations as already applied and stage only incremental delta refinements without redundantly repeating them.',
@@ -472,6 +442,13 @@ export function buildStudioMessages(params: {
     ? stockActiveDevices.map(
         (d) =>
           `  - trackId="${d.trackId}" device="${d.device}"${d.id ? ` id="${d.id}"` : ''}${d.preset ? ` preset="${d.preset}"` : ''}${d.enabled === false ? ' [bypassed]' : ''}`
+      )
+    : [];
+
+  const modRouteLines = input.modRoutes?.length
+    ? input.modRoutes.slice(0, 64).map(
+        (r) =>
+          `  - id="${r.id}"${r.slot !== undefined ? ` slot=${r.slot}` : ''} ${r.srcId !== undefined ? `srcId=${r.srcId}` : `source="${r.sourceTrackId}:${r.sourceId}"`} -> target="${r.targetTrackId}:${r.targetDeviceId}.${String(r.targetParam)}" depth=${r.depth}${r.bipolar ? ' bipolar' : ''}${r.curve !== undefined ? ` curve=${r.curve}` : ''}`,
       )
     : [];
 
@@ -571,6 +548,7 @@ export function buildStudioMessages(params: {
     'SESSION TRACKS:',
     ...trackLines,
     deviceLines.length ? 'ACTIVE DEVICES:\n' + deviceLines.join('\n') : '',
+    modRouteLines.length ? 'ACTIVE MOD ROUTES:\n' + modRouteLines.join('\n') : '',
     telemetryLines.join('\n'),
   ]
     .filter(Boolean)
@@ -784,6 +762,7 @@ export async function runStudioTurnStream(params: {
 
   let stagedPlan: Plan | null = null;
   let lastError = '';
+  let selfHealAttempts = 0;
 
   const handleToolCall = (call: ToolCall): string => {
     let args: Record<string, any> = {};
@@ -871,6 +850,19 @@ export async function runStudioTurnStream(params: {
           typeof args.targetLufs === 'number' && Number.isFinite(args.targetLufs)
             ? round1(Math.max(-26, Math.min(-6, args.targetLufs)))
             : request.targetLufs;
+
+        const selfAudit = auditStagedOperations(validation.operations, {
+          analysis,
+          erbCollisions,
+          targetLufs,
+        });
+        if (!selfAudit.passed && selfHealAttempts < 1) {
+          selfHealAttempts += 1;
+          const summary = selfAudit.findings.map((f) => f.message).join(' ');
+          lastError = summary;
+          emit({ type: 'status', step: 'Self-healing staged edits against acoustic bounds...' });
+          return `audit_refinement_required: Self-audit flagged ${selfAudit.findings.length} issue(s): ${summary} Revise the operations to fix these issues and call stage_studio_edits again.`;
+        }
 
         const compensationDb = estimateCompensationDb(
           validation.operations,

@@ -24,10 +24,15 @@ import {
   DEVICES,
   EQ_BAND_TYPES,
   GROUP_BUS_IDS,
+  MAX_MOD_ROUTES,
+  MAX_MOD_SOURCES,
+  MOD_ROUTE_ACTIONS,
+  MOD_SOURCE_KINDS,
   operationSchema,
   type Device,
 } from '../schema.js';
 import {
+  CLIPPER_PARAM_BOUNDS,
   EXCITER_PARAM_BOUNDS,
   formatWclapWritableParams,
   listWclapPlugins,
@@ -270,6 +275,7 @@ export function getDomainSlice(domain: Domain): Record<string, unknown> {
         devices: [...DEVICES],
         eqBandTypes: [...EQ_BAND_TYPES],
         exciterBounds: EXCITER_PARAM_BOUNDS,
+        clipperBounds: CLIPPER_PARAM_BOUNDS,
         ops: pickOps(['add_device', 'set_device_param']),
       };
     case 'plugins':
@@ -283,7 +289,11 @@ export function getDomainSlice(domain: Domain): Record<string, unknown> {
       return {
         domain,
         groupBuses: [...GROUP_BUS_IDS],
-        ops: pickOps(['set_bus_routing', 'set_aux_bus', 'set_vca', 'set_tempo_map', 'set_control_room']),
+        maxModRoutes: MAX_MOD_ROUTES,
+        maxModSources: MAX_MOD_SOURCES,
+        modSourceKinds: [...MOD_SOURCE_KINDS],
+        modRouteActions: [...MOD_ROUTE_ACTIONS],
+        ops: pickOps(['set_bus_routing', 'set_aux_bus', 'set_vca', 'set_tempo_map', 'set_control_room', 'set_mod_routes']),
       };
     case 'mastering':
       return {
@@ -348,6 +358,7 @@ export function discoverDomain(domainOrTarget: string, targetId?: string): Recor
         device,
         ...(device === 'eq' ? { eqBandTypes: [...EQ_BAND_TYPES] } : {}),
         ...(device === 'exciter' ? { bounds: EXCITER_PARAM_BOUNDS } : {}),
+        ...(device === 'clipper' ? { bounds: CLIPPER_PARAM_BOUNDS } : {}),
         ops: pickOps(['add_device', 'set_device_param']),
       };
     }

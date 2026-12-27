@@ -3,7 +3,7 @@ import { SEPARATOR_MODES } from '../../../options/catalog.js';
 import { analyzeMix } from '../../mix/analyze.js';
 import { calculateMaster } from '../../mix/master.js';
 import { round1, type Genre, type TargetId } from '../../mix/schema.js';
-import { DEVICES, EQ_BAND_TYPES, GROUP_BUS_IDS } from '../schema.js';
+import { DEVICES, EQ_BAND_TYPES, GROUP_BUS_IDS, MOD_ROUTE_ACTIONS, MOD_SOURCE_KINDS } from '../schema.js';
 import { detectErb32MaskingCollisions } from '../service.js';
 import {
   estimateCompensationDb,
@@ -273,6 +273,53 @@ function buildAllDeclarations(): Record<ToolName, FunctionDeclaration> {
                 calibrationProfile: {
                   type: Type.STRING,
                   enum: ['flat', 'studio-monitors', 'headphones-open', 'headphones-closed', 'car', 'phone'],
+                },
+                action: {
+                  type: Type.STRING,
+                  enum: [...MOD_ROUTE_ACTIONS],
+                  description: 'For set_mod_routes: upsert, remove, replace, or clear.',
+                },
+                sources: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.NUMBER },
+                      kind: { type: Type.STRING, enum: [...MOD_SOURCE_KINDS] },
+                      p0: { type: Type.NUMBER },
+                      p1: { type: Type.NUMBER },
+                      p2: { type: Type.NUMBER },
+                      p3: { type: Type.NUMBER },
+                    },
+                    required: ['id', 'kind'],
+                  },
+                },
+                routes: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      id: { type: Type.STRING },
+                      slot: { type: Type.NUMBER },
+                      srcId: { type: Type.NUMBER },
+                      sourceTrackId: { type: Type.STRING },
+                      sourceId: { type: Type.STRING },
+                      sourceKind: { type: Type.STRING, enum: [...MOD_SOURCE_KINDS] },
+                      targetTrackId: { type: Type.STRING },
+                      targetDeviceId: { type: Type.STRING },
+                      targetParam: { type: Type.STRING },
+                      depth: { type: Type.NUMBER },
+                      bipolar: { type: Type.BOOLEAN },
+                      curve: { type: Type.NUMBER },
+                      deviceName: { type: Type.STRING },
+                      deviceKind: { type: Type.STRING, enum: [...DEVICES] },
+                    },
+                    required: ['id', 'targetTrackId', 'targetDeviceId', 'targetParam', 'depth'],
+                  },
+                },
+                removeRouteIds: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
                 },
                 parameter: { type: Type.STRING },
                 mode: { type: Type.STRING, enum: ['absolute', 'trim'] },
