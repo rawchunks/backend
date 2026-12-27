@@ -64,6 +64,7 @@ def test_p01_silence_check_error_mapping_and_zero_regex():
         elif isinstance(node, ast.ImportFrom):
             assert node.module != "re", "train.py must not import from re"
 
+    pytest.importorskip("torch")
     train_mod = _load_module("train_p01_mod", TRAIN_ROOT / "train.py")
 
     sr = 48000
@@ -92,6 +93,7 @@ def test_p01_silence_check_error_mapping_and_zero_regex():
 
 
 def test_p01_progress_stdout_tee_nonblocking_and_coalesced():
+    pytest.importorskip("torch")
     train_mod = _load_module("train_p01_tee_mod", TRAIN_ROOT / "train.py")
     posted: list[dict[str, Any]] = []
 
@@ -124,6 +126,7 @@ def test_p01_progress_stdout_tee_nonblocking_and_coalesced():
 
 
 def test_p01_parallel_gcs_download_and_direct_r2_upload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("torch")
     train_mod = _load_module("train_p01_io_mod", TRAIN_ROOT / "train.py")
 
     # 1. Parallel GCS prefix download using ThreadPoolExecutor
@@ -427,9 +430,8 @@ def test_p03_deploy_mjs_declarative_env_and_voice_train_timeout():
         "ACESTEP_UTILITY_LANE_LIMIT=4",
         "ACESTEP_VALKEY_UPLOAD_TIMEOUT_SEC=15.0",
         "ACESTEP_LM_GPU_MEMORY_UTILIZATION=0.50",
-        "ACESTEP_ROFORMER_BATCH_SIZE=16",
         "ACESTEP_MSST_BATCH_SIZE=8",
-        "ACESTEP_ROFORMER_FP16=false",
+        "ACESTEP_LM_KV_DTYPE=fp8_e4m3",
         "ACESTEP_INIT_SWAPPER=true",
         "ACESTEP_INIT_ISOLATOR=true",
     ):
@@ -439,6 +441,8 @@ def test_p03_deploy_mjs_declarative_env_and_voice_train_timeout():
         "ACESTEP_MAX_EXECUTORS",
         "GOOGLE_CLOUD_ENABLE_DIRECT_PATH_XDS",
         "ACESTEP_INIT_DEMUCS",
+        "ACESTEP_ROFORMER_BATCH_SIZE",
+        "ACESTEP_ROFORMER_FP16",
     ):
         assert purged not in env_blob
 

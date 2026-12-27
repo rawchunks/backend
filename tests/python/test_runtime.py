@@ -162,10 +162,19 @@ def test_direct_audio_edit_real_diffusion_loop_and_zero_drift(monkeypatch: pytes
             encoder_hidden_states: torch.Tensor,
             encoder_attention_mask: torch.Tensor,
             context_latents: torch.Tensor,
+            use_cache: bool | None = None,
+            past_key_values: Any = None,
         ) -> tuple[torch.Tensor]:
             # Distinguish source vs target branches deterministically via encoder_hidden_states mean
             branch_bias = encoder_hidden_states.mean(dim=(1, 2), keepdim=True)  # [B_eff, 1, 1]
-            step_calls.append({"batch": int(hidden_states.shape[0]), "t": float(timestep[0].item())})
+            step_calls.append(
+                {
+                    "batch": int(hidden_states.shape[0]),
+                    "t": float(timestep[0].item()),
+                    "use_cache": use_cache,
+                    "kv_id": id(past_key_values) if past_key_values is not None else None,
+                }
+            )
             return (0.1 * hidden_states + branch_bias,)
 
     class _FakeModel:
@@ -253,6 +262,8 @@ def test_direct_audio_edit_real_diffusion_loop_and_zero_drift(monkeypatch: pytes
     assert outputs["direct_audio_edit_steps"] == 4
     assert len(step_calls) == 4
     assert all(c["batch"] == 2 for c in step_calls)  # batched [v_src, v_tgt] contrast per step
+    assert all(c["use_cache"] is True for c in step_calls)
+    assert len({c["kv_id"] for c in step_calls}) == 1 and step_calls[0]["kv_id"] is not None
     out_lat = outputs["target_latents"]
     assert out_lat.shape == src_latents.shape
     # EXACT 0.0 max abs drift outside [25, 50)
@@ -261,6 +272,485 @@ def test_direct_audio_edit_real_diffusion_loop_and_zero_drift(monkeypatch: pytes
     # Edited span [25, 50) genuinely changed by contrast velocity
     edited_delta = float((out_lat[:, 25:50, :] - src_latents[:, 25:50, :]).abs().mean().item())
     assert edited_delta > 0.1
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required for DirectAudioEdit 4-way CFG and sync tests")
+def test_direct_audio_edit_4way_paired_cfg_kv_cache_and_zero_item_sync(monkeypatch: pytest.MonkeyPatch):
+    import contextlib
+    import torch
+
+    if importlib.util.find_spec("transformers") is None:
+        pytest.skip("transformers required for EncoderDecoderCache verification")
+
+    _install_overlay_packages(monkeypatch)
+    if importlib.util.find_spec("tqdm") is None:
+        tqdm_mod = types.ModuleType("tqdm")
+        tqdm_mod.tqdm = lambda it, **_kw: it
+        monkeypatch.setitem(sys.modules, "tqdm", tqdm_mod)
+
+    from acestep.api import kernels as kernels_mod
+    from acestep.core.generation.handler import service_generate_execute as sge_mod
+
+    torch.manual_seed(19)
+    bsz, t_frames, d_lat, enc_len = 2, 50, 16, 6
+
+    class _MiniSelfAttn(torch.nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.q_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.k_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.v_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.out_proj = torch.nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            q = self.q_proj(x)
+            k = self.k_proj(x)
+            v = self.v_proj(x)
+            attn = torch.softmax(torch.bmm(q, k.transpose(1, 2)) / (x.shape[-1] ** 0.5), dim=-1)
+            return self.out_proj(torch.bmm(attn, v))
+
+    class _MiniCrossAttn(torch.nn.Module):
+        def __init__(self, dim: int, layer_idx: int) -> None:
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.head_dim = dim
+            self.q_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.k_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.v_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.k_norm = torch.nn.Identity()
+            self.out_proj = torch.nn.Linear(dim, dim, bias=False)
+            self.kv_compute_count = 0
+
+        def forward(self, x: torch.Tensor, enc: torch.Tensor, past_key_values: Any = None) -> torch.Tensor:
+            q = self.q_proj(x)
+            cross_cache = getattr(past_key_values, "cross_attention_cache", None)
+            is_updated = getattr(past_key_values, "is_updated", None)
+            if cross_cache is not None and is_updated is not None and is_updated.get(self.layer_idx, False):
+                k = cross_cache.layers[self.layer_idx].keys.transpose(1, 2).squeeze(2)
+                v = cross_cache.layers[self.layer_idx].values.transpose(1, 2).squeeze(2)
+            else:
+                self.kv_compute_count += 1
+                k = self.k_norm(self.k_proj(enc))
+                v = self.v_proj(enc)
+                if cross_cache is not None:
+                    cross_cache.update(k.unsqueeze(1), v.unsqueeze(1), self.layer_idx)
+                    if is_updated is not None:
+                        is_updated[self.layer_idx] = True
+            attn = torch.softmax(torch.bmm(q, k.transpose(1, 2)) / (x.shape[-1] ** 0.5), dim=-1)
+            return self.out_proj(torch.bmm(attn, v))
+
+    class _MiniLayer(torch.nn.Module):
+        def __init__(self, dim: int, layer_idx: int) -> None:
+            super().__init__()
+            self.use_cross_attention = True
+            self.self_attn = _MiniSelfAttn(dim)
+            self.cross_attn = _MiniCrossAttn(dim, layer_idx)
+
+        def forward(self, x: torch.Tensor, enc: torch.Tensor, past_key_values: Any = None) -> torch.Tensor:
+            return x + 0.1 * self.self_attn(x) + 0.1 * self.cross_attn(x, enc, past_key_values=past_key_values)
+
+    class _MiniDecoder(torch.nn.Module):
+        def __init__(self, dim: int) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(use_cache=True)
+            self.condition_embedder = torch.nn.Linear(dim, dim, bias=False)
+            self.layers = torch.nn.ModuleList([_MiniLayer(dim, 0), _MiniLayer(dim, 1)])
+            self.calls: list[dict[str, Any]] = []
+
+        def forward(
+            self,
+            *,
+            hidden_states: torch.Tensor,
+            timestep: torch.Tensor,
+            timestep_r: torch.Tensor,
+            attention_mask: torch.Tensor,
+            encoder_hidden_states: torch.Tensor,
+            encoder_attention_mask: torch.Tensor,
+            context_latents: torch.Tensor,
+            use_cache: bool | None = None,
+            past_key_values: Any = None,
+        ) -> tuple[torch.Tensor, Any]:
+            self.calls.append(
+                {
+                    "batch": int(hidden_states.shape[0]),
+                    "use_cache": use_cache,
+                    "kv_id": id(past_key_values) if past_key_values is not None else None,
+                }
+            )
+            h = hidden_states + 0.05 * context_latents + 0.02 * timestep.view(-1, 1, 1)
+            emb_enc = self.condition_embedder(encoder_hidden_states)
+            for layer in self.layers:
+                h = layer(h, emb_enc, past_key_values=past_key_values)
+            return (h, past_key_values)
+
+    class _MiniModel:
+        def __init__(self, dim: int) -> None:
+            self.decoder = _MiniDecoder(dim)
+            self.null_condition_emb = torch.randn((1, 1, dim), dtype=torch.float32)
+
+        def prepare_condition(self, **kwargs: Any):
+            enc_h = kwargs["text_hidden_states"].clone()
+            enc_m = kwargs["text_attention_mask"].clone()
+            ctx = kwargs["src_latents"].clone()
+            return enc_h, enc_m, ctx
+
+        def generate_audio(self, **_kwargs: Any):
+            raise AssertionError("DirectAudioEdit must not call generate_audio")
+
+    class _Handler(sge_mod.ServiceGenerateExecuteMixin):
+        def __init__(self, model: _MiniModel) -> None:
+            self.device = "cpu"
+            self.dtype = torch.float32
+            self.model = model
+            self.silence_latent = torch.zeros((1, t_frames, d_lat), dtype=torch.float32)
+            self.use_flash_attention = False
+
+        def _load_model_context(self, _name: str):
+            return contextlib.nullcontext()
+
+    model = _MiniModel(d_lat)
+    kernels_mod.install_windowed_cfg_acceleration(model)
+    handler = _Handler(model)
+
+    src_latents = torch.randn((bsz, t_frames, d_lat), dtype=torch.float32)
+    src_text = torch.randn((bsz, enc_len, d_lat), dtype=torch.float32)
+    tar_text = torch.randn((bsz, enc_len, d_lat), dtype=torch.float32)
+
+    flow_edit_ctx = {
+        "direct_audio_edit": True,
+        "task_type": "repaint",
+        "edit_bounds": (0.4, 1.2),  # frames [10, 30)
+        "contrast_scale": 1.15,
+        "repaint_crossfade_frames": 0,
+        "source_text_hidden_states": src_text,
+        "source_text_attention_mask": torch.ones((bsz, enc_len)),
+        "source_lyric_hidden_states": torch.zeros((bsz, enc_len, d_lat)),
+        "source_lyric_attention_mask": torch.ones((bsz, enc_len)),
+    }
+    payload = {
+        "text_hidden_states": tar_text,
+        "text_attention_mask": torch.ones((bsz, enc_len)),
+        "lyric_hidden_states": torch.zeros((bsz, enc_len, d_lat)),
+        "lyric_attention_mask": torch.ones((bsz, enc_len)),
+        "refer_audio_acoustic_hidden_states_packed": torch.zeros((bsz, t_frames, d_lat)),
+        "refer_audio_order_mask": torch.zeros((bsz,), dtype=torch.long),
+        "src_latents": src_latents.clone(),
+        "target_latents": src_latents.clone(),
+        "chunk_mask": torch.ones((bsz, t_frames, d_lat)),
+        "is_covers": torch.ones((bsz,), dtype=torch.long),
+        "precomputed_lm_hints_25Hz": None,
+        "non_cover_text_hidden_states": src_text,
+        "non_cover_text_attention_masks": torch.ones((bsz, enc_len)),
+    }
+    # 4 steps -> t_sched = [1.0, 0.75, 0.5, 0.25, 0.0]; cfg_interval [0.4, 0.8] applies CFG on steps 1 & 2,
+    # non-CFG on steps 0 & 3 so both 4-way paired CFG and 2-way paired caches are exercised in one run.
+    gen_kwargs = handler._build_service_generate_kwargs(
+        payload=payload,
+        seed_param=[101, 202],
+        infer_steps=4,
+        guidance_scale=3.5,
+        audio_cover_strength=1.0,
+        cover_noise_strength=0.0,
+        infer_method="ode",
+        use_adg=False,
+        cfg_interval_start=0.4,
+        cfg_interval_end=0.8,
+        shift=1.0,
+        timesteps=None,
+    )
+
+    # Track total cross_attn.k_proj executions across all steps via forward hooks
+    k_proj_counts = [0 for _ in model.decoder.layers]
+    k_proj_handles = []
+    for idx_l, layer in enumerate(model.decoder.layers):
+        def _count_k(_m: Any, _inp: Any, _out: Any, i: int = idx_l) -> None:
+            k_proj_counts[i] += 1
+
+        k_proj_handles.append(layer.cross_attn.k_proj.register_forward_hook(_count_k))
+
+    # Track .item() calls inside the diffusion step loop (must be strictly 0!)
+    item_calls_in_loop = 0
+    orig_item = torch.Tensor.item
+    orig_build = sge_mod._build_shifted_timesteps
+
+    class _TrackedScheduleTensor(torch.Tensor):
+        def item(self, *args: Any, **kwargs: Any):
+            nonlocal item_calls_in_loop
+            item_calls_in_loop += 1
+            return orig_item(self, *args, **kwargs)
+
+    def _tracked_build(*args: Any, **kwargs: Any):
+        return orig_build(*args, **kwargs).as_subclass(_TrackedScheduleTensor)
+
+    monkeypatch.setattr(sge_mod, "_build_shifted_timesteps", _tracked_build)
+    try:
+        out_paired, _, _, _ = handler._execute_service_generate_diffusion(
+            payload=payload,
+            generate_kwargs=gen_kwargs,
+            seed_param=[101, 202],
+            infer_method="ode",
+            shift=1.0,
+            audio_cover_strength=1.0,
+            flow_edit_ctx=flow_edit_ctx,
+        )
+    finally:
+        monkeypatch.setattr(sge_mod, "_build_shifted_timesteps", orig_build)
+        for h in k_proj_handles:
+            h.remove()
+
+    # (a) Zero per-step .item() syncs on t_sched
+    assert item_calls_in_loop == 0
+    # (b) Exactly 1 decoder invocation per step (4 total, NOT 8!)
+    assert out_paired["direct_audio_edit_steps"] == 4
+    assert len(model.decoder.calls) == 4
+    assert [c["batch"] for c in model.decoder.calls] == [2 * bsz, 4 * bsz, 4 * bsz, 2 * bsz]
+    assert all(c["use_cache"] is True for c in model.decoder.calls)
+    # 2-way calls share one persistent EncoderDecoderCache; 4-way CFG calls share another
+    assert model.decoder.calls[0]["kv_id"] == model.decoder.calls[3]["kv_id"]
+    assert model.decoder.calls[1]["kv_id"] == model.decoder.calls[2]["kv_id"]
+    assert model.decoder.calls[0]["kv_id"] != model.decoder.calls[1]["kv_id"]
+    # _prepopulate_cross_attn_cache populated cross_attention_cache ONCE per cache (2 total across 4 steps, 0 layer recompute)
+    assert k_proj_counts == [2, 2]
+    assert all(layer.cross_attn.kv_compute_count == 0 for layer in model.decoder.layers)
+    # DirectAudioEditKVPreserver blended all 2 layers x (k, v) x 4 steps = 16 paired blends
+    assert out_paired["direct_audio_edit_kv_blends"] == 16
+
+    # Verify per-item [B, T, 1] edit_mask broadcasts 1-to-1 across 4-way [src_c, src_u, tar_c, tar_u] in paired mode
+    per_item_mask = torch.zeros((bsz, t_frames, 1), dtype=torch.float32)
+    per_item_mask[0, :15, :] = 1.0  # item 0 edits [0, 15), preserves [15, 50)
+    per_item_mask[1, 25:, :] = 1.0  # item 1 preserves [0, 25), edits [25, 50)
+    with kernels_mod.direct_audio_edit_kv_context(model.decoder, edit_mask=per_item_mask) as kv_p:
+        assert kv_p is not None
+        kv_p.set_mode("paired")
+        k_in = torch.randn((4 * bsz, t_frames, d_lat), dtype=torch.float32)
+        k_out = model.decoder.layers[0].self_attn.k_proj(k_in)
+        k_src, k_tar = k_out.chunk(2, dim=0)
+        # Item 0 (indices 0 & bsz=2 in half): preserved on [15, 50) -> tar matches src exactly
+        assert torch.allclose(k_tar[0, 15:, :], k_src[0, 15:, :], atol=1e-6)
+        assert torch.allclose(k_tar[bsz, 15:, :], k_src[bsz, 15:, :], atol=1e-6)
+        # Item 1 (indices 1 & bsz+1=3 in half): preserved on [0, 25) -> tar matches src exactly
+        assert torch.allclose(k_tar[1, :25, :], k_src[1, :25, :], atol=1e-6)
+        assert torch.allclose(k_tar[bsz + 1, :25, :], k_src[bsz + 1, :25, :], atol=1e-6)
+        kv_p.set_mode("off")
+
+    # (c) Exact numerical parity against unbatched 2-call reference (source -> target sequential with KV preservation)
+    ref_calls_before = len(model.decoder.calls)
+    from acestep.core.generation.handler.generate_music import apply_direct_audio_edit_step, build_bar_localized_edit_mask
+
+    edit_mask = build_bar_localized_edit_mask(t_frames, frame_rate_hz=25.0, start_sec=0.4, end_sec=1.2)
+    t_sched_ref = [1.0, 0.75, 0.5, 0.25, 0.0]
+    gens_ref = sge_mod._make_step_generators([101, 202], bsz, torch.device("cpu"))
+    z_ref = src_latents.clone()
+    attn_mask = torch.ones((bsz, t_frames), dtype=torch.float32)
+    null_hs = model.null_condition_emb.expand_as(src_text)
+    with torch.inference_mode():
+        with kernels_mod.direct_audio_edit_kv_context(model.decoder, edit_mask=edit_mask) as ref_kv:
+            assert ref_kv is not None
+            for step_idx in range(4):
+                t_f = t_sched_ref[step_idx]
+                dt = t_sched_ref[step_idx + 1] - t_f
+                eps = sge_mod._draw_shared_noise(src_latents.shape, gens_ref, device="cpu", dtype=torch.float32)
+                z_src_t = (1.0 - t_f) * src_latents + t_f * eps
+                z_tar_t = z_ref + z_src_t - src_latents
+                apply_cfg = 0.4 <= t_f <= 0.8
+
+                def _ref_branch(zt: torch.Tensor, enc: torch.Tensor) -> torch.Tensor:
+                    if apply_cfg:
+                        x_in = torch.cat([zt, zt], dim=0)
+                        t_vec = torch.full((2 * bsz,), t_f, dtype=torch.float32)
+                        raw = model.decoder(
+                            hidden_states=x_in,
+                            timestep=t_vec,
+                            timestep_r=t_vec,
+                            attention_mask=torch.cat([attn_mask, attn_mask], dim=0),
+                            encoder_hidden_states=torch.cat([enc, null_hs], dim=0),
+                            encoder_attention_mask=torch.ones((2 * bsz, enc_len)),
+                            context_latents=torch.cat([src_latents, src_latents], dim=0),
+                            use_cache=False,
+                        )
+                        vc, vu = raw[0].chunk(2, dim=0)
+                        return vu + 3.5 * (vc - vu)
+                    t_vec = torch.full((bsz,), t_f, dtype=torch.float32)
+                    raw = model.decoder(
+                        hidden_states=zt,
+                        timestep=t_vec,
+                        timestep_r=t_vec,
+                        attention_mask=attn_mask,
+                        encoder_hidden_states=enc,
+                        encoder_attention_mask=torch.ones((bsz, enc_len)),
+                        context_latents=src_latents,
+                        use_cache=False,
+                    )
+                    return raw[0]
+
+                ref_kv.set_mode("source")
+                v_src_ref = _ref_branch(z_src_t, src_text)
+                ref_kv.set_mode("target")
+                v_tar_ref = _ref_branch(z_tar_t, tar_text)
+                ref_kv.set_mode("off")
+                z_ref = apply_direct_audio_edit_step(z_ref, v_tar_ref, v_src_ref, dt=dt, edit_mask=edit_mask, scale=1.15)
+
+    assert len(model.decoder.calls) - ref_calls_before == 8  # reference needed 2 calls/step
+    max_abs_diff = float((out_paired["target_latents"] - z_ref).abs().max().item())
+    assert max_abs_diff < 1e-5, f"4-way paired CFG diverged from 2-call reference: max_abs_diff={max_abs_diff}"
+    # Exact 0.0 drift outside edited frames [10, 30)
+    assert float((out_paired["target_latents"][:, :10, :] - src_latents[:, :10, :]).abs().max().item()) == 0.0
+    assert float((out_paired["target_latents"][:, 30:, :] - src_latents[:, 30:, :]).abs().max().item()) == 0.0
+
+    # (d) Shape-mismatch fallback also reuses persistent EncoderDecoderCache per branch+CFG mode
+    model.decoder.calls.clear()
+    mismatch_ctx = {
+        **flow_edit_ctx,
+        "source_text_hidden_states": torch.randn((bsz, enc_len + 3, d_lat), dtype=torch.float32),
+        "source_text_attention_mask": torch.ones((bsz, enc_len + 3)),
+    }
+    handler._execute_service_generate_diffusion(
+        payload=payload,
+        generate_kwargs=gen_kwargs,
+        seed_param=[101, 202],
+        infer_method="ode",
+        shift=1.0,
+        audio_cover_strength=1.0,
+        flow_edit_ctx=mismatch_ctx,
+    )
+    assert len(model.decoder.calls) == 8  # 2 calls per step on shape mismatch
+    assert all(c["use_cache"] is True and c["kv_id"] is not None for c in model.decoder.calls)
+    # Step 0 & Step 3 share non-CFG src/tar caches; Step 1 & Step 2 share CFG src/tar caches
+    assert model.decoder.calls[0]["kv_id"] == model.decoder.calls[6]["kv_id"]
+    assert model.decoder.calls[1]["kv_id"] == model.decoder.calls[7]["kv_id"]
+    assert model.decoder.calls[2]["kv_id"] == model.decoder.calls[4]["kv_id"]
+    assert model.decoder.calls[3]["kv_id"] == model.decoder.calls[5]["kv_id"]
+
+
+@pytest.mark.skipif(not HAS_TORCH, reason="PyTorch required for _fast_decoder_forward sync test")
+def test_windowed_cfg_fast_decoder_forward_zero_item_syncs(monkeypatch: pytest.MonkeyPatch):
+    import torch
+
+    if importlib.util.find_spec("transformers") is None:
+        pytest.skip("transformers required for windowed CFG cache verification")
+
+    _install_overlay_packages(monkeypatch)
+    from acestep.api import kernels as kernels_mod
+
+    orig_item = torch.Tensor.item
+    item_sync_count = 0
+
+    class _NoSyncTimestep(torch.Tensor):
+        def item(self, *args: Any, **kwargs: Any):
+            nonlocal item_sync_count
+            item_sync_count += 1
+            return orig_item(self, *args, **kwargs)
+
+    seen_batches: list[int] = []
+
+    class _StubDecoder(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = types.SimpleNamespace(use_cache=True)
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            timestep: torch.Tensor,
+            timestep_r: torch.Tensor,
+            attention_mask: torch.Tensor | None,
+            encoder_hidden_states: torch.Tensor | None,
+            encoder_attention_mask: torch.Tensor | None,
+            context_latents: torch.Tensor | None,
+            use_cache: bool | None = None,
+            past_key_values: Any = None,
+        ) -> tuple[torch.Tensor, Any]:
+            seen_batches.append(int(hidden_states.shape[0]))
+            return (hidden_states * 0.5, past_key_values)
+
+    class _StubModel:
+        def __init__(self) -> None:
+            self.config = types.SimpleNamespace(is_turbo=False)
+            self.decoder = _StubDecoder()
+
+        def generate_audio(self, **kwargs: Any) -> dict[str, Any]:
+            from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+
+            steps = int(kwargs.get("infer_steps") or 4)
+            shift = float(kwargs.get("shift") or 1.0)
+            custom_ts = kwargs.get("timesteps")
+            if custom_ts is not None:
+                sched = [float(v) for v in (custom_ts.tolist() if torch.is_tensor(custom_ts) else custom_ts)]
+                if len(sched) >= 2 and sched[-1] == 0.0:
+                    sched = sched[:-1]
+            else:
+                sched = []
+                for i in range(steps):
+                    lin = 1.0 - float(i) / float(steps)
+                    sched.append((shift * lin) / (1.0 + (shift - 1.0) * lin) if abs(shift - 1.0) > 1e-6 else lin)
+
+            kv = EncoderDecoderCache(DynamicCache(), DynamicCache())
+            x = torch.randn((2, 8, 4))
+            enc = torch.randn((2, 3, 4))
+            for t_val in sched:
+                t_tensor = torch.full((2,), t_val, dtype=torch.float32).as_subclass(_NoSyncTimestep)
+                out = self.decoder(
+                    hidden_states=x,
+                    timestep=t_tensor,
+                    timestep_r=t_tensor,
+                    attention_mask=torch.ones((2, 8)),
+                    encoder_hidden_states=enc,
+                    encoder_attention_mask=torch.ones((2, 3)),
+                    context_latents=x,
+                    use_cache=True,
+                    past_key_values=kv,
+                )
+                assert out[0].shape == (2, 8, 4)
+            return {"ok": True}
+
+    model = _StubModel()
+    kernels_mod.install_windowed_cfg_acceleration(model)
+
+    # 1. Standard Euler with infer_steps=5, shift=3.0, cfg_interval=[0.7, 1.0] -> zero .item() calls!
+    #    t_sched for steps=5, shift=3.0: [1.0, 0.9231, 0.8182, 0.6667, 0.4286]
+    #    Steps 0,1,2 (>= 0.7) keep full CFG batch=2; steps 3,4 (< 0.7) slice to half-batch=1.
+    item_sync_count = 0
+    seen_batches.clear()
+    model.generate_audio(
+        infer_steps=5,
+        shift=3.0,
+        diffusion_guidance_scale=7.0,
+        cfg_interval_start=0.7,
+        cfg_interval_end=1.0,
+        sampler_mode="euler",
+    )
+    assert item_sync_count == 0
+    assert seen_batches == [2, 2, 2, 1, 1]
+
+    # 2. Custom timesteps tensor with shift=1.0, cfg_interval=[0.3, 0.8] -> zero .item() calls in loop!
+    item_sync_count = 0
+    seen_batches.clear()
+    model.generate_audio(
+        infer_steps=4,
+        shift=1.0,
+        timesteps=torch.tensor([0.95, 0.70, 0.45, 0.20, 0.0], dtype=torch.float32),
+        diffusion_guidance_scale=7.0,
+        cfg_interval_start=0.3,
+        cfg_interval_end=0.8,
+        sampler_mode="euler",
+    )
+    assert item_sync_count == 0
+    assert seen_batches == [1, 2, 2, 1]
+
+    # 3. Non-Euler sampler (heun) disables static cursor safely and still windows accurately
+    item_sync_count = 0
+    seen_batches.clear()
+    model.generate_audio(
+        infer_steps=4,
+        shift=1.0,
+        timesteps=torch.tensor([0.95, 0.50, 0.10], dtype=torch.float32),
+        diffusion_guidance_scale=7.0,
+        cfg_interval_start=0.3,
+        cfg_interval_end=0.8,
+        sampler_mode="heun",
+    )
+    assert seen_batches == [1, 2, 1]
+    assert item_sync_count == 3  # explicitly read timestep directly instead of risking a stale cursor
 
 
 # ---------------------------------------------------------------------------
@@ -621,27 +1111,28 @@ def test_vibe_svc2_f0_vibrato_and_vocal_fry_subharmonic_correction(monkeypatch: 
         rot.apply_rotary_emb = lambda *a, **kw: None
         monkeypatch.setitem(sys.modules, "rotary_embedding_torch", rot)
 
+    pytest.importorskip("torch")
     from acestep.api.http import swap as swap_mod
 
-    # 5a. Schema accepts both snake_case and camelCase VibE-SVC2 fields
+    # 5a. Schema accepts both snake_case and camelCase VibE-SVC2 fields (strict numeric fry_correction, default 0.0)
     r1 = swap_mod.SwapRequest(
         src_audio_path="https://cdn.example.com/a.wav",
         model_url="https://cdn.example.com/m.pth",
         model_digest="a" * 64,
         vibrato_rate=5.8,
         vibrato_depth=45.0,
-        fry_correction=True,
+        fry_correction=0.8,
     )
-    assert r1.vibrato_rate == 5.8 and r1.vibrato_depth == 45.0 and r1.fry_correction is True
+    assert r1.vibrato_rate == 5.8 and r1.vibrato_depth == 45.0 and r1.fry_correction == 0.8
 
     r2 = swap_mod.InstantSwapRequest(
         src_audio_path="https://cdn.example.com/a.wav",
         ref_audio_path="https://cdn.example.com/r.wav",
         vibratoRate=6.2,
         vibratoDepth=55.0,
-        fryCorrection=False,
+        fryCorrection=0.0,
     )
-    assert r2.vibrato_rate == 6.2 and r2.vibrato_depth == 55.0 and r2.fry_correction is False
+    assert r2.vibrato_rate == 6.2 and r2.vibrato_depth == 55.0 and r2.fry_correction == 0.0
 
     # 5b. Subharmonic vocal fry (f/2) + octave doubling (2*f) repair while preserving real musical fifth (330 Hz) & silence (0 Hz)
     f0 = np.zeros(120, dtype=np.float64)
@@ -662,7 +1153,7 @@ def test_vibe_svc2_f0_vibrato_and_vocal_fry_subharmonic_correction(monkeypatch: 
         frame_rate_hz=100.0,
         vibrato_rate=6.0,
         vibrato_depth=60.0,
-        fry_correction=True,
+        fry_correction=1.0,
     )
     cents = 1200.0 * np.log2(f0_vib[40:200] / 440.0)
     assert abs(float(np.mean(cents))) < 2.0
@@ -800,6 +1291,7 @@ def test_pretrain_sigterm_graceful_flush_and_exit_75(monkeypatch: pytest.MonkeyP
 
 
 def test_pretrain_stage2_mastering_config_and_studio_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("torch")
     import time
     import numpy as np
 
