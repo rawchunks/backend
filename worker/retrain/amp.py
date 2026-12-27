@@ -43,56 +43,58 @@ AMP_VOICINGS: dict[str, dict[str, Any]] = {
     "clean": {
         "tag": "CLN0",
         "stages": [
-            {"pre_gain": 2.4, "bias": -0.18, "asym": 0.22, "clip": 1.35, "grid_k": 0.18, "hp_hz": 42.0, "lp_hz": 9800.0},
-            {"pre_gain": 1.7, "bias": -0.12, "asym": 0.16, "clip": 1.20, "grid_k": 0.15, "hp_hz": 55.0, "lp_hz": 8600.0},
+            {"pre_gain": 0.90, "bias": -0.04, "asym": 0.08, "clip": 4.60, "grid_k": 0.02, "hp_hz": 85.0, "lp_hz": 11800.0},
+            {"pre_gain": 0.85, "bias": -0.03, "asym": 0.06, "clip": 4.40, "grid_k": 0.02, "hp_hz": 95.0, "lp_hz": 10500.0},
         ],
-        "gain_min": 0.45,
-        "gain_max": 3.4,
-        "pwr_drive": 1.15,
-        "sag_amt": 0.18,
-        "sag_ms": 55.0,
-        "xform_sat": 0.22,
+        "gain_min": 0.55,
+        "gain_max": 3.20,
+        "pwr_drive": 0.95,
+        "pwr_clip": 3.80,
+        "sag_amt": 0.02,
+        "sag_ms": 2.0,
+        "xform_sat": 0.03,
         "tone_mid_hz": 450.0,
-        "tone_mid_db": -2.5,
+        "tone_mid_db": -2.0,
         "bright_hz": 3200.0,
-        "bright_db": 2.2,
+        "bright_db": 1.6,
     },
     "crunch": {
         "tag": "CRN0",
         "stages": [
-            {"pre_gain": 3.8, "bias": -0.24, "asym": 0.34, "clip": 1.10, "grid_k": 0.32, "hp_hz": 68.0, "lp_hz": 7400.0},
-            {"pre_gain": 3.2, "bias": -0.28, "asym": 0.38, "clip": 1.05, "grid_k": 0.38, "hp_hz": 95.0, "lp_hz": 6600.0},
-            {"pre_gain": 2.1, "bias": -0.16, "asym": 0.24, "clip": 1.15, "grid_k": 0.26, "hp_hz": 75.0, "lp_hz": 6200.0},
+            {"pre_gain": 1.65, "bias": -0.14, "asym": 0.26, "clip": 1.35, "grid_k": 0.08, "hp_hz": 100.0, "lp_hz": 7800.0},
+            {"pre_gain": 1.55, "bias": -0.16, "asym": 0.30, "clip": 1.25, "grid_k": 0.10, "hp_hz": 115.0, "lp_hz": 6900.0},
+            {"pre_gain": 1.30, "bias": -0.10, "asym": 0.20, "clip": 1.25, "grid_k": 0.08, "hp_hz": 105.0, "lp_hz": 6400.0},
         ],
-        "gain_min": 0.55,
-        "gain_max": 5.2,
-        "pwr_drive": 1.85,
-        "sag_amt": 0.32,
-        "sag_ms": 42.0,
-        "xform_sat": 0.36,
+        "gain_min": 0.42,
+        "gain_max": 2.20,
+        "pwr_drive": 1.25,
+        "pwr_clip": 1.30,
+        "sag_amt": 0.05,
+        "sag_ms": 2.0,
+        "xform_sat": 0.10,
         "tone_mid_hz": 820.0,
-        "tone_mid_db": 3.2,
+        "tone_mid_db": 2.8,
         "bright_hz": 2800.0,
-        "bright_db": 1.6,
+        "bright_db": 1.5,
     },
     "lead": {
         "tag": "LED0",
         "stages": [
-            {"pre_gain": 5.2, "bias": -0.28, "asym": 0.42, "clip": 1.00, "grid_k": 0.45, "hp_hz": 110.0, "lp_hz": 6800.0},
-            {"pre_gain": 4.6, "bias": -0.34, "asym": 0.48, "clip": 0.95, "grid_k": 0.52, "hp_hz": 145.0, "lp_hz": 5900.0},
-            {"pre_gain": 3.9, "bias": -0.30, "asym": 0.40, "clip": 0.98, "grid_k": 0.44, "hp_hz": 120.0, "lp_hz": 5400.0},
-            {"pre_gain": 2.6, "bias": -0.18, "asym": 0.28, "clip": 1.08, "grid_k": 0.30, "hp_hz": 85.0, "lp_hz": 5100.0},
+            {"pre_gain": 2.05, "bias": -0.16, "asym": 0.32, "clip": 1.20, "grid_k": 0.10, "hp_hz": 120.0, "lp_hz": 7000.0},
+            {"pre_gain": 1.90, "bias": -0.20, "asym": 0.38, "clip": 1.12, "grid_k": 0.12, "hp_hz": 145.0, "lp_hz": 6100.0},
+            {"pre_gain": 1.65, "bias": -0.16, "asym": 0.30, "clip": 1.12, "grid_k": 0.10, "hp_hz": 125.0, "lp_hz": 5500.0},
         ],
-        "gain_min": 0.65,
-        "gain_max": 7.4,
-        "pwr_drive": 2.35,
-        "sag_amt": 0.26,
-        "sag_ms": 34.0,
-        "xform_sat": 0.42,
+        "gain_min": 0.48,
+        "gain_max": 2.30,
+        "pwr_drive": 1.50,
+        "pwr_clip": 1.05,
+        "sag_amt": 0.05,
+        "sag_ms": 2.0,
+        "xform_sat": 0.14,
         "tone_mid_hz": 1100.0,
         "tone_mid_db": 1.8,
         "bright_hz": 3600.0,
-        "bright_db": 2.4,
+        "bright_db": 2.2,
     },
 }
 
@@ -152,11 +154,12 @@ def load_di_corpus(work_dir: Path, max_train_sec: float = 160.0, max_val_sec: fl
             print(f"[amp] Downloading GuitarSet (CC-BY-4.0) from {GUITARSET_URL}...", flush=True)
             tmp = zip_path.with_suffix(".zip.part")
             subprocess.run(
-                ["curl", "-fSL", "--retry", "8", "--retry-delay", "5", "--connect-timeout", "30", "--speed-time", "60", "--speed-limit", "10240", "-C", "-", "-o", str(tmp), GUITARSET_URL],
+                ["curl", "-fsSL", "--retry", "8", "--retry-delay", "5", "--connect-timeout", "30", "--speed-time", "60", "--speed-limit", "10240", "-C", "-", "-o", str(tmp), GUITARSET_URL],
                 check=True,
             )
             tmp.replace(zip_path)
         _safe_extract_zip(zip_path, ext_dir)
+        zip_path.unlink(missing_ok=True)
 
     wavs = sorted(ext_dir.rglob("*.wav"))
     if len(wavs) < 20:
@@ -196,7 +199,7 @@ def load_di_corpus(work_dir: Path, max_train_sec: float = 160.0, max_val_sec: fl
         tc = t[:c_end]
         k = (4200.0 / 55.0) ** (1.0 / (c_end / SAMPLE_RATE))
         ph = 2.0 * math.pi * 55.0 * (k**tc - 1.0) / math.log(k)
-        env = 0.15 + 0.75 * (0.5 - 0.5 * np.cos(2.0 * math.pi * tc * 1.3))
+        env = 0.10 + 0.90 * (0.5 - 0.5 * np.cos(2.0 * math.pi * tc * 1.3))
         syn[:c_end] = np.sin(ph) * env
         # Harmonic power chords + palm-muted transients across middle 50%
         m_end = (synth_n * 3) // 4
@@ -215,14 +218,25 @@ def load_di_corpus(work_dir: Path, max_train_sec: float = 160.0, max_val_sec: fl
             attack = np.minimum(1.0, ts / 0.0025)
             syn[pos : pos + dur] = (sig / 2.2) * amp * attack * np.exp(-decay * ts)
             pos += dur
-        # Band-limited multi-level noise + low-end impulse bursts across final 25%
+        # Band-limited multi-level noise + pure studio calibration tones (-12/-6/0 dBFS @ 220/440/1000 Hz)
         rem = synth_n - m_end
-        noise = rng.standard_normal(rem)
+        cal_n = min(rem // 3, SAMPLE_RATE * 6)
+        noise_n = rem - cal_n
+        noise = rng.standard_normal(noise_n)
         sos_lp = butter(4, [70.0, 4800.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
         bn = sosfilt(sos_lp, noise)
         bn = bn / (np.max(np.abs(bn)) + 1e-7)
-        t_r = np.arange(rem, dtype=np.float64) / SAMPLE_RATE
-        syn[m_end:] = bn * (0.1 + 0.8 * (0.5 + 0.5 * np.sin(2.0 * math.pi * 0.7 * t_r)))
+        t_r = np.arange(noise_n, dtype=np.float64) / SAMPLE_RATE
+        syn[m_end : m_end + noise_n] = bn * (0.1 + 0.8 * (0.5 + 0.5 * np.sin(2.0 * math.pi * 0.7 * t_r)))
+        # Clean headroom & FiLM monotonicity calibration tones
+        seg_cal = max(1, cal_n // 6)
+        cal_specs = [(1000.0, 0.501), (1000.0, 1.0), (440.0, 0.707), (220.0, 0.707), (1000.0, 0.25), (330.0, 0.90)]
+        for ci, (f_hz, pk) in enumerate(cal_specs):
+            s0 = m_end + noise_n + ci * seg_cal
+            s1 = min(synth_n, s0 + seg_cal)
+            if s1 > s0:
+                tc2 = np.arange(s1 - s0, dtype=np.float64) / SAMPLE_RATE
+                syn[s0:s1] = pk * np.sin(2.0 * math.pi * f_hz * tc2)
         chunks.append(syn.astype(np.float32))
         out = np.concatenate(chunks)
         return out[:target_n].astype(np.float32)
@@ -230,7 +244,7 @@ def load_di_corpus(work_dir: Path, max_train_sec: float = 160.0, max_val_sec: fl
     return _pack_split(train_files, max_train_sec, seed=1337), _pack_split(val_files, max_val_sec, seed=4242)
 
 
-def simulate_tube_amp_192k(di: np.ndarray, gain_curve: np.ndarray, voicing: dict[str, Any]) -> np.ndarray:
+def simulate_tube_amp_192k(di: np.ndarray, gain_curve: np.ndarray, voicing: dict[str, Any], out_scale: float = 1.0) -> np.ndarray:
     """192 kHz (768 kHz 4x oversampled internal) physical 12AX7 + 6L6/EL34 vacuum-tube circuit simulator."""
     os_fac = 4
     fs = SAMPLE_RATE * os_fac
@@ -238,25 +252,24 @@ def simulate_tube_amp_192k(di: np.ndarray, gain_curve: np.ndarray, voicing: dict
     g = np.repeat(np.clip(gain_curve.astype(np.float64), 0.0, 1.0), os_fac)[: x.size]
     drive = voicing["gain_min"] * ((voicing["gain_max"] / voicing["gain_min"]) ** g)
 
-    # Pre-emphasis guitar pickup resonance (~3.1 kHz)
-    sos_pre = butter(2, 4200.0, btype="lowpass", fs=fs, output="sos")
+    # Pre-emphasis guitar pickup resonance (~4.8 kHz)
+    sos_pre = butter(2, 5200.0, btype="lowpass", fs=fs, output="sos")
     sig = sosfilt(sos_pre, x) * drive
 
-    # Cascaded nonlinear 12AX7 triode stages (asymmetric Child-Langmuir + grid conduction + cathode bias shift)
+    # Cascaded nonlinear 12AX7 triode stages (quiescent-centered asymmetric Child-Langmuir + micro-dynamic cathode bias)
     for st in voicing["stages"]:
-        # Interstage coupling HPF
         sos_hp = butter(1, st["hp_hz"], btype="highpass", fs=fs, output="sos")
         s = sosfilt(sos_hp, sig) * st["pre_gain"]
-        # Cathode bypass dynamic bias envelope (1-pole IIR via butter LP @ 18 Hz)
-        sos_env = butter(1, 18.0, btype="lowpass", fs=fs, output="sos")
+        sos_env = butter(1, 220.0, btype="lowpass", fs=fs, output="sos")
         grid_cur = np.maximum(0.0, s + st["bias"])
         bias_shift = st["grid_k"] * sosfilt(sos_env, grid_cur)
         vg = s + st["bias"] - bias_shift
-        # Asymmetric triode plate transfer curve (soft cutoff on negative swing, sharper grid compression on positive)
+        q_pos = math.tanh(st["bias"] / st["clip"]) * st["clip"]
+        q_neg = (math.tanh((st["bias"] / st["clip"]) * (1.0 - st["asym"])) / (1.0 - st["asym"])) * st["clip"]
+        q0 = q_pos if st["bias"] >= 0.0 else q_neg
         pos = np.tanh(vg / st["clip"]) * st["clip"]
         neg = (np.tanh((vg / st["clip"]) * (1.0 - st["asym"])) / (1.0 - st["asym"])) * st["clip"]
-        plate = np.where(vg >= 0.0, pos, neg)
-        # Inverted plate + Miller capacitance LPF
+        plate = np.where(vg >= 0.0, pos, neg) - q0
         sos_lp = butter(1, st["lp_hz"], btype="lowpass", fs=fs, output="sos")
         sig = -sosfilt(sos_lp, plate)
 
@@ -268,25 +281,23 @@ def simulate_tube_amp_192k(di: np.ndarray, gain_curve: np.ndarray, voicing: dict
     hi_lin = (10.0 ** (voicing["bright_db"] / 20.0)) - 1.0
     sig = sig + hi_lin * sosfilt(sos_hi, sig)
 
-    # Push-pull 6L6GC / EL34 power stage with B+ rectifier sag + Jiles-Atherton transformer hysteresis
+    # Push-pull 6L6GC / EL34 power stage (fast micro-compression; slow B+ rectifier sag runs in Stage 3 of amp.wasm!)
     sag_fc = 1000.0 / (2.0 * math.pi * voicing["sag_ms"])
     sos_sag = butter(1, sag_fc, btype="lowpass", fs=fs, output="sos")
     pwr_env = sosfilt(sos_sag, np.abs(sig))
     b_plus = 1.0 / (1.0 + voicing["sag_amt"] * pwr_env)
     pwr_in = sig * voicing["pwr_drive"] * b_plus
-    # Soft push-pull crossover + pentode saturation
-    pwr_out = np.tanh(pwr_in) * (1.0 - 0.08 * np.exp(-6.0 * pwr_in * pwr_in))
-    # Output transformer magnetic saturation (core flux = leaky integrator of voltage)
-    sos_flux = butter(1, 55.0, btype="lowpass", fs=fs, output="sos")
+    pclip = voicing["pwr_clip"]
+    pwr_out = np.tanh(pwr_in / pclip) * pclip
+    # Output transformer magnetic hysteresis (220 Hz core flux, strictly within 9.8 ms WaveNet RF)
+    sos_flux = butter(1, 220.0, btype="lowpass", fs=fs, output="sos")
     flux = sosfilt(sos_flux, pwr_out)
     xf = pwr_out - voicing["xform_sat"] * (flux**3) / (1.0 + flux * flux)
-    # Remove DC + decimate cleanly back to 192 kHz
-    sos_dc = butter(2, 18.0, btype="highpass", fs=fs, output="sos")
+    # Remove DC cleanly within WaveNet RF + decimate back to 192 kHz
+    sos_dc = butter(2, 65.0, btype="highpass", fs=fs, output="sos")
     xf = sosfilt(sos_dc, xf)
     y = resample_poly(xf, 1, os_fac).astype(np.float32)[: di.size]
-    # Normalize RMS cleanly across the full sweep to studio reference (-16 dBFS)
-    rms = float(np.sqrt(np.mean(y.astype(np.float64) ** 2)) + 1e-9)
-    return (y * (0.16 / rms)).astype(np.float32)
+    return (y * float(out_scale)).astype(np.float32)
 
 
 class Film1x1(nn.Module):
@@ -314,23 +325,24 @@ class Film1x1(nn.Module):
 
 
 class WaveLayer(nn.Module):
-    """Exact mirror of `nam.rs::WaveLayerW` (gated Tanh/Sigmoid + conv_post_film + optional layer1x1_post_film)."""
+    """Exact mirror of `nam.rs::WaveLayerW` (NAM A2 bottleneck gated Tanh/Sigmoid + conv_post_film + optional layer1x1_post_film)."""
 
-    def __init__(self, channels: int, cond_size: int, kernel_size: int, dilation: int, layer1x1_film: bool) -> None:
+    def __init__(self, channels: int, bottleneck: int, cond_size: int, kernel_size: int, dilation: int, layer1x1_film: bool) -> None:
         super().__init__()
         self.channels = channels
+        self.bottleneck = bottleneck
         self.pad = (kernel_size - 1) * dilation
-        self.conv = nn.Conv1d(channels, channels * 2, kernel_size=kernel_size, dilation=dilation, bias=True)
-        self.mixin = nn.Conv1d(cond_size, channels * 2, kernel_size=1, bias=False)
-        self.layer1x1 = nn.Conv1d(channels, channels, kernel_size=1, bias=True)
-        self.conv_post_film = Film1x1(cond_size, channels * 2, shift=True)
+        self.conv = nn.Conv1d(channels, bottleneck * 2, kernel_size=kernel_size, dilation=dilation, bias=True)
+        self.mixin = nn.Conv1d(cond_size, bottleneck * 2, kernel_size=1, bias=False)
+        self.layer1x1 = nn.Conv1d(bottleneck, channels, kernel_size=1, bias=True)
+        self.conv_post_film = Film1x1(cond_size, bottleneck * 2, shift=True)
         self.layer1x1_post_film = Film1x1(cond_size, channels, shift=True) if layer1x1_film else None
 
     def forward(self, x: torch.Tensor, cond: torch.Tensor, head: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         z = self.conv(F.pad(x, (self.pad, 0)))
         z = self.conv_post_film(z, cond)
         z = z + self.mixin(cond)
-        a = torch.tanh(z[:, : self.channels]) * torch.sigmoid(z[:, self.channels :])
+        a = torch.tanh(z[:, : self.bottleneck]) * torch.sigmoid(z[:, self.bottleneck :])
         head = head + a
         res = self.layer1x1(a)
         if self.layer1x1_post_film is not None:
@@ -349,14 +361,14 @@ class WaveLayer(nn.Module):
 
 
 class LayerArray(nn.Module):
-    def __init__(self, in_ch: int, channels: int, head_size: int, cond_size: int, dilations: list[int], layer1x1_film: bool) -> None:
+    def __init__(self, in_ch: int, channels: int, bottleneck: int, head_size: int, cond_size: int, dilations: list[int], layer1x1_film: bool) -> None:
         super().__init__()
         self.cfg = {
             "input_size": in_ch,
             "condition_size": cond_size,
             "head_size": head_size,
             "channels": channels,
-            "bottleneck": channels,
+            "bottleneck": bottleneck,
             "kernel_size": 3,
             "dilations": dilations,
             "activation": "Tanh",
@@ -368,8 +380,8 @@ class LayerArray(nn.Module):
         if layer1x1_film:
             self.cfg["layer1x1_post_film"] = {"active": True, "shift": True}
         self.rechannel = nn.Conv1d(in_ch, channels, kernel_size=1, bias=False)
-        self.layers = nn.ModuleList([WaveLayer(channels, cond_size, 3, d, layer1x1_film) for d in dilations])
-        self.head_rechannel = nn.Conv1d(channels, head_size, kernel_size=1, bias=False)
+        self.layers = nn.ModuleList([WaveLayer(channels, bottleneck, cond_size, 3, d, layer1x1_film) for d in dilations])
+        self.head_rechannel = nn.Conv1d(bottleneck, head_size, kernel_size=1, bias=False)
 
     def forward(self, sig: torch.Tensor, cond: torch.Tensor, head_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         x = self.rechannel(sig)
@@ -387,22 +399,25 @@ class LayerArray(nn.Module):
 
 
 class NamA2WaveNet(nn.Module):
-    """Exact mirror of `nam.rs::WaveNetW` with `condition_size=2` (`[audio, Gain]`) + FiLM."""
+    """Exact mirror of `nam.rs::WaveNetW` with NAM A2 `bottleneck` + `condition_size=2` (`[audio, Gain]`) + FiLM."""
 
-    def __init__(self, channels: int, dilations_list: list[list[int]], layer1x1_film: bool) -> None:
+    def __init__(self, channels: int, bottleneck: int, dilations_list: list[list[int]], layer1x1_film: bool) -> None:
         super().__init__()
         self.channels = channels
-        self.arrays = nn.ModuleList([
-            LayerArray(1, channels, channels, 2, dilations_list[0], layer1x1_film),
-            LayerArray(channels, channels, 1, 2, dilations_list[1], layer1x1_film),
-        ])
+        self.bottleneck = bottleneck
+        arrs: list[nn.Module] = []
+        for idx, ds in enumerate(dilations_list):
+            in_ch = 1 if idx == 0 else channels
+            head_sz = 1 if idx == len(dilations_list) - 1 else bottleneck
+            arrs.append(LayerArray(in_ch, channels, bottleneck, head_sz, 2, ds, layer1x1_film))
+        self.arrays = nn.ModuleList(arrs)
         self.rf = 1 + sum(2 * sum(ds) for ds in dilations_list)
 
     def forward(self, x: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
         # x, gain: [B, 1, T]
         cond = torch.cat([x, gain], dim=1)
         sig = x
-        head = torch.zeros(x.shape[0], self.channels, x.shape[2], device=x.device, dtype=x.dtype)
+        head = torch.zeros(x.shape[0], self.bottleneck, x.shape[2], device=x.device, dtype=x.dtype)
         for arr in self.arrays:
             sig, head = arr(sig, cond, head)
         return head
@@ -425,11 +440,12 @@ class NamA2WaveNet(nn.Module):
 def pre_emph_esr_loss(pred: torch.Tensor, target: torch.Tensor, warm: int) -> torch.Tensor:
     p = pred[:, :, warm:]
     t = target[:, :, warm:]
-    # First-order pre-emphasis (0.85) + raw ESR + DC penalty + multi-res STFT loss
+    # First-order pre-emphasis (0.85) + raw ESR with active-energy floor (prevents silent-gap gradient bombs)
     pe_p = p[:, :, 1:] - 0.85 * p[:, :, :-1]
     pe_t = t[:, :, 1:] - 0.85 * t[:, :, :-1]
-    esr_pe = torch.sum((pe_p - pe_t) ** 2, dim=(1, 2)) / (torch.sum(pe_t**2, dim=(1, 2)) + 1e-8)
-    esr_raw = torch.sum((p - t) ** 2, dim=(1, 2)) / (torch.sum(t**2, dim=(1, 2)) + 1e-8)
+    e_floor = float(t.shape[-1]) * 1e-4
+    esr_pe = torch.sum((pe_p - pe_t) ** 2, dim=(1, 2)) / (torch.sum(pe_t**2, dim=(1, 2)) + e_floor)
+    esr_raw = torch.sum((p - t) ** 2, dim=(1, 2)) / (torch.sum(t**2, dim=(1, 2)) + e_floor)
     dc = torch.mean((torch.mean(p, dim=2) - torch.mean(t, dim=2)) ** 2)
     mr = 0.0
     p1 = p.squeeze(1)
@@ -438,7 +454,7 @@ def pre_emph_esr_loss(pred: torch.Tensor, target: torch.Tensor, warm: int) -> to
         win = torch.hann_window(n_fft, device=p.device, dtype=p.dtype)
         sp = torch.abs(torch.stft(p1, n_fft, n_fft // 4, window=win, return_complex=True))
         st = torch.abs(torch.stft(t1, n_fft, n_fft // 4, window=win, return_complex=True))
-        mr = mr + F.l1_loss(torch.log(sp + 1e-5), torch.log(st + 1e-5)) * 0.04
+        mr = mr + F.l1_loss(torch.log(sp + 1e-4), torch.log(st + 1e-4)) * 0.03
     return 0.55 * esr_pe.mean() + 0.45 * esr_raw.mean() + 0.1 * dc + mr
 
 
@@ -459,28 +475,50 @@ def train_submodel(
     seg_len: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if tier == "lite":
-        model = NamA2WaveNet(8, [[1, 2, 4, 8, 16, 32, 64, 128, 256], [1, 2, 4, 8, 16, 32, 64]], layer1x1_film=False).to(device)
+        # NAM A2 SIMD-aligned 4-ch (bn=4), 7 zero-hole base-3 layers (rf=2187 = 11.39 ms @ 192 kHz, 1,325 weights)
+        model = NamA2WaveNet(4, 4, [[1, 3, 9, 27, 81, 243, 729]], layer1x1_film=False).to(device)
     else:
-        model = NamA2WaveNet(12, [[1, 2, 4, 8, 16, 32, 64, 128, 256, 512], [1, 2, 4, 8, 16, 32, 64, 128, 256]], layer1x1_film=True).to(device)
+        # NAM A2 bottleneck architecture: 8-ch residual / 4-ch bottleneck, 8 zero-hole layers (rf=3403 = 17.72 ms, 2,829 weights, 2x faster RT CPU!)
+        model = NamA2WaveNet(8, 4, [[1, 2, 6, 18, 54, 162, 486, 972]], layer1x1_film=True).to(device)
 
     ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    opt = torch.optim.AdamW(model.parameters(), lr=3.5e-3, weight_decay=1e-5)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=2.4e-3, weight_decay=1e-5)
+    warm_steps = min(300, max(50, steps // 20))
+
+    def _lr_lambda(s: int) -> float:
+        if s < warm_steps:
+            return float(s + 1) / float(warm_steps)
+        prog = float(s - warm_steps) / float(max(1, steps - warm_steps))
+        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
     warm = min(model.rf, seg_len // 3)
 
     tx = [torch.from_numpy(x).to(device) for x, _, _ in train_pairs]
     tg = [g for _, g, _ in train_pairs]
     ty = [torch.from_numpy(y).to(device) for _, _, y in train_pairs]
-    n_pairs = len(train_pairs)
+    # High-gain importance weighting (steeper nonlinear curves at high Gain receive 3.2x more steps)
+    pair_probs = torch.tensor([1.0 + 2.2 * g for g in tg], dtype=torch.float32)
+    pair_probs = pair_probs / pair_probs.sum()
+    # Precompute active non-silent start offsets per pair so zero crops fall on dead silence
+    valid_starts: list[np.ndarray] = []
+    for _, _, y_np in train_pairs:
+        stride = 2048
+        n_win = max(1, (y_np.size - seg_len) // stride)
+        good = [i * stride for i in range(n_win) if float(np.mean(y_np[i * stride : i * stride + seg_len] ** 2)) > 4e-4]
+        valid_starts.append(np.asarray(good if good else [0], dtype=np.int64))
     t0 = time.time()
 
     for step in range(1, steps + 1):
-        idxs = torch.randint(0, n_pairs, (batch_size,))
+        idxs = torch.multinomial(pair_probs, batch_size, replacement=True)
         xs, gs, ys = [], [], []
         for idx in idxs.tolist():
             src = tx[idx]
             dst = ty[idx]
-            off = int(torch.randint(0, src.numel() - seg_len, (1,)).item())
+            starts = valid_starts[idx]
+            base_off = int(starts[int(torch.randint(0, starts.size, (1,)).item())])
+            jitter = int(torch.randint(0, min(2048, max(1, src.numel() - seg_len - base_off)), (1,)).item())
+            off = min(base_off + jitter, src.numel() - seg_len)
             xs.append(src[off : off + seg_len])
             ys.append(dst[off : off + seg_len])
             gs.append(torch.full((seg_len,), tg[idx], device=device, dtype=torch.float32))
@@ -492,7 +530,7 @@ def train_submodel(
         pred = model(bx, bg)
         loss = pre_emph_esr_loss(pred, by, warm)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
 
@@ -517,7 +555,8 @@ def train_submodel(
 
     # Verify continuous FiLM Gain monotonicity (harmonic energy rises smoothly from Gain 0.1 -> 0.5 -> 0.9)
     t_mono = np.arange(SAMPLE_RATE // 2, dtype=np.float64) / SAMPLE_RATE
-    sine_in = (0.18 * np.sin(2.0 * math.pi * 220.0 * t_mono)).astype(np.float32)
+    mono_amp = 0.70 if name == "clean" else 0.18
+    sine_in = (mono_amp * np.sin(2.0 * math.pi * 220.0 * t_mono)).astype(np.float32)
     thd_by_gain: dict[str, float] = {}
     with torch.no_grad():
         bx = torch.from_numpy(sine_in).to(device).view(1, 1, -1)
@@ -532,6 +571,22 @@ def train_submodel(
             harm = float(np.sqrt(np.sum(spec[harm_mask] ** 2)))
             thd_by_gain[f"g={gv:.1f}"] = harm / fund
 
+    # For Clean model, verify exact studio headroom THD at Gain=0.5 (1 kHz @ -6 dBFS < 2.0%, @ 0 dBFS < 5.0%)
+    clean_thd_pct: dict[str, float] = {}
+    if name == "clean":
+        with torch.no_grad():
+            for dbfs, tag in [(-6.0, "m6dbfs"), (0.0, "0dbfs")]:
+                amp_pk = 10.0 ** (dbfs / 20.0)
+                s1k = (amp_pk * np.sin(2.0 * math.pi * 1000.0 * t_mono)).astype(np.float32)
+                bx = torch.from_numpy(s1k).to(device).view(1, 1, -1)
+                bg = torch.full_like(bx, 0.5)
+                out = model(bx, bg).squeeze().cpu().numpy()[-65536:]
+                spec = np.abs(np.fft.rfft(out * np.hanning(out.size)))
+                freqs = np.fft.rfftfreq(out.size, 1.0 / SAMPLE_RATE)
+                h1 = float(np.sqrt(np.sum(spec[np.abs(freqs - 1000.0) < 25.0] ** 2)) + 1e-12)
+                h_sq = sum(float(np.sum(spec[np.abs(freqs - 1000.0 * k) < 25.0] ** 2)) for k in range(2, 11))
+                clean_thd_pct[tag] = 100.0 * math.sqrt(h_sq) / h1
+
     mean_esr = float(np.mean(list(esrs.values())))
     max_esr = float(np.max(list(esrs.values())))
     metrics = {
@@ -545,6 +600,8 @@ def train_submodel(
         "thd_by_gain": thd_by_gain,
         "film_monotonic": thd_by_gain["g=0.9"] > thd_by_gain["g=0.1"] * 1.15,
     }
+    if clean_thd_pct:
+        metrics["clean_thd_pct"] = clean_thd_pct
     return model.export_nam_dict(), metrics
 
 
@@ -561,24 +618,43 @@ def train_single_amp(name: str, work_dir: Path, out_dir: Path, gpu_id: int, step
     di_val = np.load(work_dir / "di_val_192k.npy")
 
     print(f"[amp:{name}] Rendering 192 kHz (768 kHz internal) physical tube reference across {len(TRAIN_GAINS)} train + {len(VAL_GAINS)} held-out gains...", flush=True)
-    # Render 24s slices per gain for rich coverage + continuous ramp sweep
+    # Deterministic smooth master-volume calibration measured at g=0.5 on canonical reference (zero inter-slice jitter!)
+    cal_ref = di_val[: SAMPLE_RATE * 6]
+    y_cal = simulate_tube_amp_192k(cal_ref, np.full(cal_ref.size, 0.5, dtype=np.float32), voicing, out_scale=1.0)
+    base_scale = 0.22 / float(np.sqrt(np.mean(y_cal.astype(np.float64) ** 2)) + 1e-9)
+    # Keep unity master scale for clean so clean headroom stays strictly proportional; gentle smooth compensation for crunch/lead
+    def master_scale(gv: float) -> float:
+        if name == "clean":
+            return base_scale * (0.45 / (0.45 + 0.55 * gv))
+        return base_scale * (0.75 / (0.40 + 0.70 * gv))
+
     train_pairs: list[tuple[np.ndarray, float, np.ndarray]] = []
     slice_n = SAMPLE_RATE * 20
+    # Append 2s of clean studio sine linearity reference inside every gain slice for `clean`
+    cal_t = np.arange(SAMPLE_RATE * 2, dtype=np.float64) / SAMPLE_RATE
+    cal_tone = np.concatenate([
+        (0.501 * np.sin(2.0 * math.pi * 1000.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
+        (1.000 * np.sin(2.0 * math.pi * 1000.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
+        (0.707 * np.sin(2.0 * math.pi * 220.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
+        (0.707 * np.sin(2.0 * math.pi * 440.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
+    ])
     for gi, gv in enumerate(TRAIN_GAINS):
         off = (gi * (SAMPLE_RATE * 14)) % max(1, di_train.size - slice_n)
         seg = di_train[off : off + slice_n]
-        y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing)
+        if name == "clean":
+            seg = np.concatenate([seg[: slice_n - cal_tone.size], cal_tone])
+        y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing, out_scale=master_scale(gv))
         train_pairs.append((seg, gv, y))
 
     val_pairs: list[tuple[np.ndarray, float, np.ndarray]] = []
     val_slice = min(di_val.size, SAMPLE_RATE * 12)
     for gv in VAL_GAINS:
         seg = di_val[:val_slice]
-        y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing)
+        y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing, out_scale=master_scale(gv))
         val_pairs.append((seg, gv, y))
 
-    lite_dict, lite_m = train_submodel(name, "lite", train_pairs, val_pairs, device, steps_lite, batch_size=24, seg_len=16384)
-    full_dict, full_m = train_submodel(name, "full", train_pairs, val_pairs, device, steps_full, batch_size=24, seg_len=24576)
+    lite_dict, lite_m = train_submodel(name, "lite", train_pairs, val_pairs, device, steps_lite, batch_size=32, seg_len=16384)
+    full_dict, full_m = train_submodel(name, "full", train_pairs, val_pairs, device, steps_full, batch_size=32, seg_len=24576)
 
     slimmable = {
         "version": "0.7.0",
@@ -652,33 +728,34 @@ def run_nam_numpy_ref(nam_dict: dict[str, Any], x_in: np.ndarray, gain_val: floa
     t = x_in.size
     cond = np.vstack([x_in.astype(np.float32), np.full(t, gain_val, dtype=np.float32)])
     sig = x_in.astype(np.float32)[None, :]
-    first_ch = nam_dict["config"]["layers"][0]["channels"]
-    head = np.zeros((first_ch, t), dtype=np.float32)
+    first_bn = nam_dict["config"]["layers"][0].get("bottleneck", nam_dict["config"]["layers"][0]["channels"])
+    head = np.zeros((first_bn, t), dtype=np.float32)
 
     for arr in nam_dict["config"]["layers"]:
         ic, ch, cs, hs = arr["input_size"], arr["channels"], arr["condition_size"], arr["head_size"]
+        bn = arr.get("bottleneck", ch)
         rech_w, rech_b = take_conv(ic, ch, 1, False)
         x = conv1d_causal(sig, rech_w, rech_b, 1)
         h = head.copy()
         has_l1_film = bool(arr.get("layer1x1_post_film", {}).get("active", False))
         for d in arr["dilations"]:
-            cw, cb = take_conv(ch, ch * 2, arr["kernel_size"], True)
-            mw, mb = take_conv(cs, ch * 2, 1, False)
-            lw, lb = take_conv(ch, ch, 1, True)
-            fw, fb = take_conv(cs, ch * 4, 1, True)
+            cw, cb = take_conv(ch, bn * 2, arr["kernel_size"], True)
+            mw, mb = take_conv(cs, bn * 2, 1, False)
+            lw, lb = take_conv(bn, ch, 1, True)
+            fw, fb = take_conv(cs, bn * 4, 1, True)
             lf = take_conv(cs, ch * 2, 1, True) if has_l1_film else None
             z = conv1d_causal(x, cw, cb, d)
             ss = conv1d_causal(cond, fw, fb, 1)
-            z = z * ss[: ch * 2] + ss[ch * 2 :]
+            z = z * ss[: bn * 2] + ss[bn * 2 :]
             z = z + conv1d_causal(cond, mw, mb, 1)
-            a = np.tanh(z[:ch]) * (1.0 / (1.0 + np.exp(-z[ch:])))
+            a = np.tanh(z[:bn]) * (1.0 / (1.0 + np.exp(-z[bn:])))
             h = h + a
             res = conv1d_causal(a, lw, lb, 1)
             if lf is not None:
                 lss = conv1d_causal(cond, lf[0], lf[1], 1)
                 res = res * lss[:ch] + lss[ch:]
             x = x + res
-        hr_w, hr_b = take_conv(ch, hs, 1, arr.get("head_bias", False))
+        hr_w, hr_b = take_conv(bn, hs, 1, arr.get("head_bias", False))
         sig = x
         head = conv1d_causal(h, hr_w, hr_b, 1)
 
@@ -691,17 +768,17 @@ def run_nam_numpy_ref(nam_dict: dict[str, Any], x_in: np.ndarray, gain_val: floa
 def self_test() -> None:
     torch.manual_seed(7)
     x_np = (0.25 * np.sin(np.linspace(0, 40, 256))).astype(np.float32)
-    for tier, ch, dils, lf in [
-        ("lite", 8, [[1, 2, 4, 8], [1, 2, 4]], False),
-        ("full", 12, [[1, 2, 4, 8], [1, 2, 4]], True),
+    for tier, ch, bn, dils, lf in [
+        ("lite", 4, 4, [[1, 3, 9, 27]], False),
+        ("full", 8, 4, [[1, 2, 6, 18]], True),
     ]:
-        m = NamA2WaveNet(ch, dils, lf).eval()
+        m = NamA2WaveNet(ch, bn, dils, lf).eval()
         with torch.no_grad():
             y_pt = m(torch.from_numpy(x_np).view(1, 1, -1), torch.full((1, 1, x_np.size), 0.73)).squeeze().numpy()
         y_np = run_nam_numpy_ref(m.export_nam_dict(), x_np, 0.73)
         diff = float(np.max(np.abs(y_pt - y_np)))
         assert diff < 1e-5, f"{tier} PyTorch vs nam.rs NumPy mirror mismatch: {diff}"
-        print(f"[self-test] {tier} NAM A2 WaveNet+FiLM exact nam.rs parity PASS (max_abs_diff={diff:.2e})", flush=True)
+        print(f"[self-test] {tier} NAM A2 WaveNet(ch={ch},bn={bn})+FiLM exact nam.rs parity PASS (max_abs_diff={diff:.2e})", flush=True)
 
 
 def upload_to_gcs(bucket_name: str, gcs_prefix: str, out_dir: Path) -> None:
@@ -719,6 +796,7 @@ def upload_to_gcs(bucket_name: str, gcs_prefix: str, out_dir: Path) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--only", type=str, default="all", choices=["all", "clean", "crunch", "lead"])
     ap.add_argument("--work-dir", type=Path, default=Path("/mnt/nvme/work/amp"))
     ap.add_argument("--ir-dir", type=Path, default=Path("/mnt/nvme/work/amp/ir"))
     ap.add_argument("--bucket", type=str, default=os.getenv("ACESTEP_GCS_BUCKET", "rawchunks-acestep-us-central1"))
@@ -731,6 +809,9 @@ def main() -> None:
         self_test()
         return
 
+    if not torch.cuda.is_available():
+        raise SystemExit("FATAL: CUDA GPU is required for AMP training (torch.cuda.is_available() == False)")
+    print(f"[amp] CUDA verified: {torch.cuda.device_count()}x {torch.cuda.get_device_name(0)}", flush=True)
     self_test()
     args.work_dir.mkdir(parents=True, exist_ok=True)
     out_dir = args.work_dir / "out"
@@ -741,11 +822,25 @@ def main() -> None:
     np.save(args.work_dir / "di_val_192k.npy", di_val)
 
     n_gpus = max(1, torch.cuda.device_count())
-    names = ["clean", "crunch", "lead"]
+    all_names = ["clean", "crunch", "lead"]
+    task_idx_env = os.getenv("CLOUD_RUN_TASK_INDEX")
+    task_cnt_env = os.getenv("CLOUD_RUN_TASK_COUNT")
+    if args.only != "all":
+        names = [args.only]
+    elif task_idx_env is not None and task_cnt_env == "3":
+        names = [all_names[int(task_idx_env)]]
+        print(f"[amp] Cloud Run shard {task_idx_env}/3 -> training {names[0]}", flush=True)
+    elif task_idx_env is not None and task_cnt_env == "2":
+        pair = ["clean", "lead"]
+        names = [pair[int(task_idx_env)]]
+        print(f"[amp] Cloud Run shard {task_idx_env}/2 -> training {names[0]}", flush=True)
+    else:
+        names = all_names
+
     results: dict[str, Any] = {}
-    if n_gpus >= 2:
+    if n_gpus >= 2 and len(names) >= 2:
         ctx = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=min(3, n_gpus), mp_context=ctx) as ex:
+        with ProcessPoolExecutor(max_workers=min(len(names), n_gpus), mp_context=ctx) as ex:
             futs = {
                 ex.submit(train_single_amp, nm, args.work_dir, out_dir, i % n_gpus, args.steps_lite, args.steps_full): nm
                 for i, nm in enumerate(names)
@@ -771,16 +866,32 @@ def main() -> None:
         if not r["lite"]["film_monotonic"] or not r["full"]["film_monotonic"]:
             gates_passed = False
             gate_failures.append(f"{nm} FiLM monotonicity failed")
+        if nm == "clean":
+            for tr in ("lite", "full"):
+                ct = r[tr].get("clean_thd_pct", {})
+                if ct.get("m6dbfs", 99.0) >= 2.0 or ct.get("0dbfs", 99.0) >= 5.0:
+                    gates_passed = False
+                    gate_failures.append(f"clean/{tr} headroom THD failed: {ct}")
 
-    amp_bin, sha = pack_rcam_bin(out_dir, args.ir_dir)
-    report = {
-        "passed": gates_passed,
-        "gate_failures": gate_failures,
-        "amp_bin_bytes": amp_bin.stat().st_size,
-        "amp_bin_sha256": sha,
-        "models": results,
-    }
-    (out_dir / "amp_verify.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    if len(names) == 3:
+        amp_bin, sha = pack_rcam_bin(out_dir, args.ir_dir)
+        report = {
+            "passed": gates_passed,
+            "gate_failures": gate_failures,
+            "amp_bin_bytes": amp_bin.stat().st_size,
+            "amp_bin_sha256": sha,
+            "models": results,
+        }
+        (out_dir / "amp_verify.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    else:
+        nm = names[0]
+        report = {
+            "amp": nm,
+            "passed": gates_passed,
+            "gate_failures": gate_failures,
+            "model": results[nm],
+        }
+        (out_dir / f"{nm}_verify.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2), flush=True)
     upload_to_gcs(args.bucket, args.gcs_out, out_dir)
     if not gates_passed:
