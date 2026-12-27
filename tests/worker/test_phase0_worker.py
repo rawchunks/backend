@@ -843,11 +843,9 @@ class Phase0WorkerTests(unittest.TestCase):
             "name: hf-token",
             "TORCH_CUDA_ARCH_LIST",
             "flash_attn_2",
-            "ACESTEP_ROFORMER_BATCH_SIZE",
             "ACESTEP_MSST_BATCH_SIZE",
             "ACESTEP_LM_KV_DTYPE",
-            "value: bf16",
-            "ACESTEP_ROFORMER_FP16",
+            "value: fp8_e4m3",
             "PYTORCH_CUDA_ALLOC_CONF",
             "ACESTEP_CLEAN_ROOM_ONLY",
         ):
@@ -857,6 +855,8 @@ class Phase0WorkerTests(unittest.TestCase):
             "ACESTEP_INIT_DEMUCS",
             "ACESTEP_TRAINING_URL",
             "ACESTEP_MAX_EXECUTORS",
+            "ACESTEP_ROFORMER_BATCH_SIZE",
+            "ACESTEP_ROFORMER_FP16",
         ):
             self.assertNotIn(forbidden, cr_text)
 
@@ -868,7 +868,8 @@ class Phase0WorkerTests(unittest.TestCase):
         self.assertIn("900s", deploy_mjs)
         self.assertIn("ACESTEP_GCS_TRANSPORT=https", deploy_mjs)
         self.assertIn("ACESTEP_MSST_BATCH_SIZE=8", deploy_mjs)
-        self.assertIn("ACESTEP_ROFORMER_FP16=false", deploy_mjs)
+        self.assertIn("ACESTEP_LM_KV_DTYPE=fp8_e4m3", deploy_mjs)
+        self.assertNotIn("ACESTEP_ROFORMER_FP16", deploy_mjs)
         self.assertIn("ACESTEP_ATTENTION_BACKEND=flash_attn_2", deploy_mjs)
         self.assertIn("ACESTEP_COMPILE_CACHE_GCS=", deploy_mjs)
         self.assertIn("ACESTEP_LM_BACKEND=vllm", deploy_mjs)
@@ -1475,6 +1476,15 @@ class Phase0WorkerTests(unittest.TestCase):
         self.assertEqual(kernels_mod.normalize_cfg_interval_end(2.5, 0.7), 1.0)
         self.assertEqual(kernels_mod.normalize_cfg_interval_end(3.0, 0.5), 1.0)
         self.assertEqual(kernels_mod.normalize_cfg_interval_end(1.5, 0.7), 0.7)
+
+        # 20e: _build_cfg_t_schedule builds exact CPU float schedule for Euler and returns None when non-static
+        sched_euler = kernels_mod._build_cfg_t_schedule(infer_steps=4, shift=1.0, timesteps=None)
+        self.assertEqual(sched_euler, [1.0, 0.75, 0.5, 0.25])
+        sched_custom = kernels_mod._build_cfg_t_schedule(infer_steps=4, shift=1.0, timesteps=[0.9, 0.6, 0.3, 0.0])
+        self.assertEqual(sched_custom, [0.9, 0.6, 0.3])
+        self.assertIsNone(kernels_mod._build_cfg_t_schedule(infer_steps=4, shift=1.0, timesteps=None, sampler_mode="heun"))
+        self.assertIsNone(kernels_mod._build_cfg_t_schedule(infer_steps=4, shift=1.0, timesteps=None, cover_noise_strength=0.25))
+        self.assertIsNone(kernels_mod._build_cfg_t_schedule(infer_steps=None, shift=1.0, timesteps=None))
 
     def test_21_w6_cancel_lru_cap_weights_manifest_and_role_lokr_404(self) -> None:
         # 21a: _CANCELLED_JOBS LRU capped at MAX_CANCELLED_JOBS

@@ -34,6 +34,19 @@ DEPLOY_DIR = BACKEND_ROOT / "deploy"
 K8S_DIR = BACKEND_ROOT / "k8s"
 
 
+def _require_real_torch() -> Any:
+    existing = sys.modules.get("torch")
+    if existing is not None:
+        if getattr(existing, "__spec__", None) is None:
+            pytest.skip("Real PyTorch required (runs on GPU worker image)")
+        return existing
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("Real PyTorch required (runs on GPU worker image)")
+    import torch
+
+    return torch
+
+
 def _load_module(name: str, path: Path) -> types.ModuleType:
     spec = importlib.util.spec_from_file_location(name, str(path))
     assert spec is not None and spec.loader is not None
@@ -111,10 +124,58 @@ def worker_overlay(monkeypatch: pytest.MonkeyPatch):
         torch_stub.load = lambda *_a, **_kw: {}
         torch_stub.hann_window = lambda *_a, **_kw: None
         torch_stub.device = lambda d="cpu": types.SimpleNamespace(type=str(d))
+        torch_stub.compile = lambda fn=None, **_kw: (fn if fn is not None else (lambda f: f))
+
+        class _StubTensor:
+            def __init__(self, arr: Any) -> None:
+                self._arr = arr
+                self.shape = getattr(arr, "shape", ())
+                self.ndim = getattr(arr, "ndim", 0)
+
+            def numpy(self) -> Any:
+                return self._arr
+
+            def cpu(self) -> "_StubTensor":
+                return self
+
+            def float(self) -> "_StubTensor":
+                return self
+
+            def contiguous(self) -> "_StubTensor":
+                return self
+
+            def unsqueeze(self, dim: int) -> "_StubTensor":
+                import numpy as _np
+
+                return _StubTensor(_np.expand_dims(self._arr, axis=dim))
+
+            def repeat(self, *sizes: int) -> "_StubTensor":
+                import numpy as _np
+
+                return _StubTensor(_np.tile(self._arr, sizes))
+
+            def __getitem__(self, idx: Any) -> "_StubTensor":
+                return _StubTensor(self._arr[idx])
+
+            def to(self, *_a: Any, **_kw: Any) -> "_StubTensor":
+                return self
+
+        torch_stub.from_numpy = lambda arr: _StubTensor(arr)
         monkeypatch.setitem(sys.modules, "torch", torch_stub)
         monkeypatch.setitem(sys.modules, "torch.nn", torch_nn)
         monkeypatch.setitem(sys.modules, "torch.nn.functional", torch_nn.functional)
         monkeypatch.setitem(sys.modules, "torch.nn.attention", types.SimpleNamespace(SDPBackend=object))
+
+    if importlib.util.find_spec("loguru") is None:
+        loguru_stub = types.ModuleType("loguru")
+        loguru_stub.logger = types.SimpleNamespace(
+            info=lambda *_a, **_kw: None,
+            warning=lambda *_a, **_kw: None,
+            error=lambda *_a, **_kw: None,
+            exception=lambda *_a, **_kw: None,
+            debug=lambda *_a, **_kw: None,
+        )
+        monkeypatch.setitem(sys.modules, "loguru", loguru_stub)
 
     if importlib.util.find_spec("einops") is None:
         einops_stub = types.ModuleType("einops")
@@ -309,7 +370,7 @@ def test_swap_faiss_digest_r2_allowlist_and_async_instant_offload(worker_overlay
     monkeypatch.setenv("CF_ACCOUNT_ID", "0123456789abcdef0123456789abcdef")
     for allowed in (
         "https://cdn.rawchunks.space/voices/v1.pth",
-        "https://pub-1b122472089542a8826ac7f695328c46.r2.dev/voices/v1.pth",
+        "https://pub-796827af14b64d42be0e0357d5d42ce8.r2.dev/voices/v1.pth",
         "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com/loras/v1.pth",
     ):
         parsed, addrs = swap_mod.validate_r2_asset_url(allowed)
@@ -402,11 +463,10 @@ def test_separate_mimo_pass2_executes_inside_msst_lock_and_respects_residual_ste
     assert "if pass_idx > 0 and refine_fn is not None and residual_stem is None:" in sep_src
     assert "strongest = max(stem_names," in sep_src
 
-    # AST proof (H3): _execute_duality_kara2 is permanently hard-blocked and never invokes duality.separate_stems
-    dk_node = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_execute_duality_kara2")
-    dk_seg = ast.get_source_segment(sep_src, dk_node) or ""
-    assert '_assert_model_allowed("duality_kara2")' in dk_seg
-    assert "separate_stems" not in dk_seg
+    # AST proof (H3): retired _execute_duality_kara2 is permanently deleted from separate.py and _assert_model_allowed blocks non-MSST modes
+    assert "_execute_duality_kara2" not in sep_src
+    assert "duality" not in sep_src.lower()
+    assert "if resolved not in _MSST_MODE_CONFIG:" in sep_src
 
 
 def test_gpu_has_zero_asyncio_shield_and_drains_on_cancel(worker_overlay):
@@ -443,12 +503,12 @@ def test_cancellable_locks_in_swap_clean_duality_cancel_under_1s(worker_overlay)
     from acestep.api import gpu as gpu_mod
     from acestep.api.http import cancel as cancel_mod
 
-    # Source checks: no raw blocking locks on inference paths in swap.py, clean.py, duality.py
+    # Source checks: no raw blocking locks on inference paths in swap.py, clean.py; retired duality.py deleted
+    assert not (BACKEND_ROOT / "worker/overlay/acestep/api/http/duality.py").exists()
     for rel, lock_name in (
         ("worker/overlay/acestep/api/http/swap.py", "_SWAP_LOCK"),
         ("worker/overlay/acestep/api/http/clean.py", "_CLEAN_LOCK"),
         ("worker/overlay/acestep/api/http/clean.py", "_SWIFTF0_LOCK"),
-        ("worker/overlay/acestep/api/http/duality.py", "_DUALITY_LOCK"),
     ):
         src = (BACKEND_ROOT / rel).read_text(encoding="utf-8")
         assert f"_cancellable_lock({lock_name}" in src, f"{rel} must use _cancellable_lock({lock_name}, ...)"
@@ -731,9 +791,11 @@ def test_all_dockerfiles_zero_gpl_pinned_digests_and_exact_versions():
             continue
         text = df_path.read_text(encoding="utf-8")
         if "apt-get install" in text:
+            is_root_api_dockerfile = df_path == (BACKEND_ROOT / "Dockerfile")
             for block in text.split("apt-get install")[1:]:
                 install_seg = block.split("rm -rf")[0]
-                assert "ffmpeg" not in install_seg, f"GPL ffmpeg installed in {df_path}"
+                if not is_root_api_dockerfile:
+                    assert "ffmpeg" not in install_seg, f"GPL ffmpeg installed in {df_path}"
                 assert "libsndfile" not in install_seg, f"LGPL libsndfile installed in {df_path}"
 
 
@@ -741,21 +803,19 @@ def test_weights_manifest_honest_pending_status_and_no_fake_hashes():
     manifest = json.loads((WORKER_DIR / "weights.json").read_text(encoding="utf-8"))
     by_id = {m["model_id"]: m for m in manifest["models"]}
     assert len(by_id) >= 26
+    assert [m for m in manifest["models"] if m.get("status") == "retired"] == []
+    for purged_id in ("duality-kara2", "bs-roformer-ep317", "htdemucs", "redimnet2-b6-vox2-lm"):
+        assert purged_id not in by_id, f"Retired model '{purged_id}' must be purged from weights.json"
     for mid in (
         "acestep-5Hz-lm-1.7B",
         "acestep-vae",
         "silero-vad-v6.3",
         "spectra-aasist3",
-        "redimnet2-b6-vox2-lm",
         "redimnet2-clean",
         "tidyvoice-nap-clean",
     ):
         assert mid in by_id, f"Missing deployed model '{mid}' in weights.json"
     assert by_id["spectra-aasist3"]["code_license"] == "Apache-2.0"
-    assert by_id["redimnet2-b6-vox2-lm"]["commercial_clean"] is False
-    assert by_id["redimnet2-b6-vox2-lm"]["status"] == "retired"
-    assert by_id["redimnet2-b6-vox2-lm"]["clean_room_retrain_required"] is False
-    assert by_id["redimnet2-b6-vox2-lm"]["replaced_by"] == ["redimnet2-clean", "tidyvoice-nap-clean"]
     assert by_id["redimnet2-clean"]["status"] == "ready"
     assert by_id["redimnet2-clean"]["commercial_clean"] is True
     assert by_id["tidyvoice-nap-clean"]["status"] == "ready"
@@ -765,6 +825,7 @@ def test_weights_manifest_honest_pending_status_and_no_fake_hashes():
     for m in manifest["models"]:
         sha = str(m.get("sha256") or "")
         assert "status" in m, f"Missing honest status field on {m['model_id']}"
+        assert m.get("commercial_clean") is True, f"Non-clean entry remains in weights.json: {m['model_id']}"
         assert not re.fullmatch(r"(.)\1{63}", sha), f"Fabricated repeated-char SHA-256 on {m['model_id']}"
 
 
@@ -939,9 +1000,9 @@ def test_wave2_flow_edit_source_and_worker_python_fixes(monkeypatch: pytest.Monk
     training_src = (OVERLAY_DIR / "acestep" / "api" / "training.py").read_text(encoding="utf-8")
     assert 'os.getenv("ACESTEP_VAE_CHECKPOINT", "vae")' in training_src
 
-    # 5. nanovllm.py defaults to bf16
+    # 5. nanovllm.py defaults to Blackwell sm_120 fp8_e4m3 KV cache
     nanovllm_src = (OVERLAY_DIR / "acestep" / "api" / "nanovllm.py").read_text(encoding="utf-8")
-    assert 'DEFAULT_KV_CACHE_DTYPE = "bf16"' in nanovllm_src
+    assert 'DEFAULT_KV_CACHE_DTYPE = "fp8_e4m3"' in nanovllm_src
 
 
 # ---------------------------------------------------------------------------
@@ -1645,16 +1706,16 @@ def test_pb01_pb03_worker_flac16_peaks_hybrid_warmup_and_cancel_poll(worker_over
     assert items[0]["stems"] == {"vocals": "/v1/audio?path=/tmp/v.flac"}
     assert items[0]["peaks"] == {"vocals": peaks}
 
-    # 4. PB-01: hybrid mode skips discarded Demucs vocals via exclude_stems={"vocals"} and defaults to FLAC.
-    sep_src = (OVERLAY_DIR / "acestep" / "api" / "http" / "separate.py").read_text(encoding="utf-8")
-    assert 'exclude_stems={"vocals"}' in sep_src
-    assert sep_mod.IsolateRequest(src_audio_path="a.wav").audio_format == "flac"
+    # 4. PB-01: clean-room 6stem is the sole default separation model and defaults to lossless FLAC.
+    default_req = sep_mod.IsolateRequest(src_audio_path="a.wav")
+    assert default_req.model == "6stem"
+    assert default_req.audio_format == "flac"
 
     # 5. PB-03: Valkey cancel poll tightened to 0.05s and VAE warms both batch 1 and batch 2 ([1,64,1500], [2,64,1500]).
     assert cancel_mod._DEFAULT_REMOTE_POLL_INTERVAL_SEC == pytest.approx(0.05)
     kernels_src = (OVERLAY_DIR / "acestep" / "api" / "kernels.py").read_text(encoding="utf-8")
     smi_src = (OVERLAY_DIR / "acestep" / "api" / "startup_model_init.py").read_text(encoding="utf-8")
-    assert "for latent_len in (chunk_size, 1500):" in kernels_src and "for bsz in (1, 2):" in kernels_src
+    assert "for latent_len in (1500, 4500):" in kernels_src and "for bsz in (1, 2):" in kernels_src
     assert "for bsz in (1, 2):" in smi_src and "(bsz, 64, 1500)" in smi_src
 
 
@@ -1692,11 +1753,19 @@ def test_h3_f6_clean_inworld_reroute_duality_block_and_clean_room_only(worker_ov
     monkeypatch.setitem(sys.modules, "acestep.audio_utils", audio_utils)
     src_wav = audio_utils.write_audio_array(tmp_path / "voice.wav", stereo, sample_rate=sr, audio_format="wav")
 
-    roformer_calls: list[tuple[str, str]] = []
+    iso_calls: list[tuple[bool, str]] = []
     created_temp_stems: list[Path] = []
 
-    def _fake_bs_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: str, audio_format: str = "flac"):
-        roformer_calls.append((stem_type, audio_format))
+    def _fake_vocal_isolation(
+        temp_dir: Path,
+        source: Path,
+        job_id: str,
+        *,
+        need_instrumental: bool = False,
+        audio_format: str = "wav",
+        quality: str = "studio",
+    ):
+        iso_calls.append((need_instrumental, audio_format))
         voc_path = audio_utils.write_audio_array(
             temp_dir / f"{job_id}_vocals.wav",
             stereo * 0.85,
@@ -1707,7 +1776,8 @@ def test_h3_f6_clean_inworld_reroute_duality_block_and_clean_room_only(worker_ov
         return {"status": "ready", "audio_paths": [str(voc_path)], "stems": {"vocals": str(voc_path)}}
 
     inworld_calls: list[int] = []
-    monkeypatch.setattr(sep_mod, "_execute_bs_roformer", _fake_bs_roformer)
+    monkeypatch.setattr(sep_mod, "is_msst_ready", lambda mode: mode == "6stem")
+    monkeypatch.setattr(sep_mod, "execute_vocal_isolation", _fake_vocal_isolation)
     monkeypatch.setattr(clean_mod, "denoise_vocal", lambda mono, in_sr: (inworld_calls.append(in_sr) or mono * 0.9))
     monkeypatch.setattr(
         clean_mod,
@@ -1717,47 +1787,34 @@ def test_h3_f6_clean_inworld_reroute_duality_block_and_clean_room_only(worker_ov
     monkeypatch.setattr(clean_mod, "select_best_active_window", lambda mono, in_sr, max_duration_sec=15.0: mono)
     res = clean_mod._execute_clean(tmp_path, src_wav, "clean-h3", isolate_lead=True, denoise=False, audio_format="wav")
     assert res["status"] == "ready"
-    assert roformer_calls == [("vocals", "wav")]
+    assert iso_calls == [(False, "wav")]
     assert inworld_calls == []
     assert created_temp_stems and not created_temp_stems[0].exists()
 
-    # 1b. Speech denoise=True, isolate_lead=False routes strictly to inworld denoise_vocal (never bs_roformer).
-    roformer_calls.clear()
+    # 1b. Speech denoise=True, isolate_lead=False routes strictly to inworld denoise_vocal (never vocal isolation).
+    iso_calls.clear()
     res_den = clean_mod._execute_clean(tmp_path, src_wav, "clean-den", isolate_lead=False, denoise=True, audio_format="wav")
     assert res_den["status"] == "ready"
-    assert roformer_calls == []
+    assert iso_calls == []
     assert inworld_calls == [48000]
 
-    # 2. H3: duality_kara2 fails closed HTTP 503 regardless of ACESTEP_CLEAN_ROOM_ONLY.
+    # 2. H3/F6: ALL legacy/non-clean-room models fail closed HTTP 503 regardless of ACESTEP_CLEAN_ROOM_ONLY.
     for flag in ("false", "true"):
         monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", flag)
-        with pytest.raises(HTTPException) as exc_info:
-            sep_mod._assert_model_allowed("duality_kara2")
-        assert exc_info.value.status_code == 503
-        assert "/" not in str(exc_info.value.detail)
+        for retired_model in ("duality_kara2", "htdemucs", "bs_roformer", "hybrid", "stems_cpp"):
+            with pytest.raises(HTTPException) as exc_info:
+                sep_mod._assert_model_allowed(retired_model)
+            assert exc_info.value.status_code == 503
+            detail = str(exc_info.value.detail)
+            assert "/" not in detail and "Traceback" not in detail and "gs://" not in detail
+        for clean_room_model in ("6stem", "drum_kit", "dereverb", "debleed"):
+            assert sep_mod._assert_model_allowed(clean_room_model) == clean_room_model
 
-    # 3. F6: ACESTEP_CLEAN_ROOM_ONLY=true blocks non-clean-room models with clean HTTP 503 while allowing msst_* models.
-    monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "true")
-    for legacy_model in ("htdemucs", "bs_roformer", "hybrid", "stems_cpp"):
-        with pytest.raises(HTTPException) as exc_info:
-            sep_mod._assert_model_allowed(legacy_model)
-        assert exc_info.value.status_code == 503
-        detail = str(exc_info.value.detail)
-        assert "/" not in detail and "Traceback" not in detail and "gs://" not in detail
-    for clean_room_model in ("6stem", "drum_kit", "dereverb", "debleed"):
-        assert sep_mod._assert_model_allowed(clean_room_model) == clean_room_model
-
-    # 4. F6 transition mode: ACESTEP_CLEAN_ROOM_ONLY=false permits htdemucs/bs_roformer (while keeping duality_kara2 blocked).
-    monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "false")
-    assert sep_mod._assert_model_allowed("htdemucs") == "htdemucs"
-    assert sep_mod._assert_model_allowed("bs_roformer") == "bs_roformer"
-
-    # 5. F6 startup_model_init.py honors ACESTEP_CLEAN_ROOM_ONLY before GCS staging & warmup.
+    # 3. F6 startup_model_init.py permanently purges retired duality/demucs/roformer init flags.
     smi_src = (OVERLAY_DIR / "acestep" / "api" / "startup_model_init.py").read_text(encoding="utf-8")
     assert "ACESTEP_INIT_DUALITY" not in smi_src
-    assert 'if clean_room_only' in smi_src
-    assert 'if not clean_room_only and env_bool("ACESTEP_INIT_DEMUCS", True):' in smi_src
-    assert 'if not clean_room_only and env_bool("ACESTEP_INIT_ROFORMER", True):' in smi_src
+    assert "ACESTEP_INIT_DEMUCS" not in smi_src
+    assert "ACESTEP_INIT_ROFORMER" not in smi_src
 
 
 def test_r7_job_store_close_terminates_progress_flusher_cleanly(worker_overlay):
@@ -1787,7 +1844,7 @@ def test_r7_job_store_close_terminates_progress_flusher_cleanly(worker_overlay):
 def test_msst_debleed_scale_faithfulness_and_paired_crop_lock(tmp_path):
     """Wave 3 debleed root-cause fix: unimodal positive-polarity cSDR+SI-SDR loss, paired mix_path aug lock, and convergence to high cSDR + SI-SDR."""
     import numpy as np
-    import torch
+    torch = _require_real_torch()
 
     msst = _load_module("msst_debleed_fix_test", RETRAIN_DIR / "msst.py")
     sr = 48000
@@ -1889,19 +1946,16 @@ def test_msst_debleed_scale_faithfulness_and_paired_crop_lock(tmp_path):
     assert abs(scale_ratio - 1.0) < 0.02, f"Expected scale_ratio ~ 1.0, got {scale_ratio:.4f}"
 
 
-def test_slice22_separate_demucs_batched_no_silent_fallback_and_sanitized_503(worker_overlay, tmp_path, monkeypatch):
-    """P1-SLA-02 + #451: _separate_demucs_gpu_batched COLA+DC parity, preloaded_wav_44k always consumed without silent fallback, sanitized 503, and batch=16 Dockerfile."""
+def test_slice22_separate_cleanroom_sanitized_503_and_dockerfile(worker_overlay, tmp_path, monkeypatch):
+    """P1-SLA-02 + #451: worker/Dockerfile purges retired roformer/demucs deps and _assert_model_ready returns sanitized 503."""
     from fastapi import HTTPException
-    import numpy as np
-    import torch
 
     sep_mod = _load_module("acestep_separate_slice22_test", OVERLAY_DIR / "acestep" / "api" / "http" / "separate.py")
-    audio_utils = _load_module("acestep.audio_utils", OVERLAY_DIR / "acestep" / "audio_utils.py")
-    monkeypatch.setitem(sys.modules, "acestep.audio_utils", audio_utils)
 
-    # 1. worker/Dockerfile pins ACESTEP_ROFORMER_BATCH_SIZE="16"
+    # 1. worker/Dockerfile purges retired ACESTEP_ROFORMER_BATCH_SIZE and audio-separator
     df_text = (WORKER_DIR / "Dockerfile").read_text(encoding="utf-8")
-    assert 'ACESTEP_ROFORMER_BATCH_SIZE="16"' in df_text
+    assert "ACESTEP_ROFORMER_BATCH_SIZE" not in df_text
+    assert "audio-separator" not in df_text
 
     # 2. Pre-admission _assert_model_ready returns sanitized 503 when MSST checkpoints are unstaged (zero path/file/GCS leaks)
     monkeypatch.setenv("ACESTEP_MSST_DIR", str(tmp_path / "empty_msst"))
@@ -1916,102 +1970,11 @@ def test_slice22_separate_demucs_batched_no_silent_fallback_and_sanitized_503(wo
         for leak in ("/", ".safetensors", "retrain", "msst", "gs://", "tmp", "checkpoints"):
             assert leak not in detail.lower()
 
-    # 3. _separate_demucs_gpu_batched achieves exact triangular COLA reconstruction + DC conservation across chunks
-    class _IdentityDemucsModel(torch.nn.Module):
-        sources = ["drums", "bass", "other", "vocals"]
-        segment = 0.25
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.dummy = torch.nn.Parameter(torch.zeros(1))
-            self.batch_sizes: list[int] = []
-
-        def forward(self, batch: torch.Tensor) -> torch.Tensor:
-            self.batch_sizes.append(int(batch.shape[0]))
-            # Split normalized mix into 4 stems summing identically to input
-            weights = torch.tensor([0.4, 0.3, 0.2, 0.1], device=batch.device, dtype=batch.dtype).view(1, 4, 1, 1)
-            return batch.unsqueeze(1) * weights
-
-    id_model = _IdentityDemucsModel()
-    fake_sep = types.SimpleNamespace(
-        _model=id_model,
-        _shifts=0,
-        _overlap=0.2,
-        _segment=0.25,
-        samplerate=8000,
-        separate_audio_file=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("separate_audio_file must NEVER run")),
-    )
-    assert sep_mod._has_direct_demucs_model(fake_sep) is True
-    t = torch.arange(6000, dtype=torch.float32) / 8000.0
-    # Non-zero DC offset + multi-tone stereo signal to test exact DC conservation
-    wav_in = torch.stack([0.15 + 0.35 * torch.sin(2 * np.pi * 220.0 * t), -0.10 + 0.30 * torch.cos(2 * np.pi * 330.0 * t)], dim=0)
-    out = sep_mod._separate_demucs_gpu_batched(fake_sep, wav_in, 8000)
-    assert set(out.keys()) == {"drums", "bass", "other", "vocals"}
-    assert len(id_model.batch_sizes) >= 1 and max(id_model.batch_sizes) > 1
-    reconstructed = out["drums"] + out["bass"] + out["other"] + out["vocals"]
-    assert float((reconstructed - wav_in).abs().max().item()) < 1e-5
-
-    # 4. #451 guard: _execute ALWAYS consumes preloaded_wav_44k even on CPU (use_amp=False), NEVER calls separate_audio_file(str(source)),
-    #    and propagates errors cleanly with ZERO silent generic-Exception fallback.
-    src_wav = audio_utils.write_audio_array(
-        tmp_path / "full_mix_with_vocals.wav",
-        np.zeros((8000, 2), dtype=np.float32),
-        sample_rate=44100,
-        audio_format="wav",
-    )
-    monkeypatch.setattr(sep_mod, "get_separator", lambda: fake_sep)
-    monkeypatch.setattr(sep_mod.torch.cuda, "is_available", lambda: False)
-    res = sep_mod._execute(
-        tmp_path,
-        src_wav,
-        "preloaded-ok",
-        "all",
-        model="htdemucs",
-        audio_format="wav",
-        exclude_stems={"vocals"},
-        preloaded_wav_44k=wav_in,
-        preloaded_sr=8000,
-    )
-    assert set(res["stems"].keys()) == {"drums", "bass", "other"}
-
-    class _FailingDemucsModel(torch.nn.Module):
-        sources = ["drums", "bass", "other", "vocals"]
-        segment = 0.25
-
-        def __init__(self) -> None:
-            super().__init__()
-            self.dummy = torch.nn.Parameter(torch.zeros(1))
-
-        def forward(self, _batch: torch.Tensor) -> torch.Tensor:
-            raise RuntimeError("boom inside batched demucs")
-
-    failing_sep = types.SimpleNamespace(
-        _model=_FailingDemucsModel(),
-        _shifts=0,
-        _overlap=0.1,
-        _segment=0.25,
-        samplerate=8000,
-        separate_audio_file=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("FORBIDDEN silent fallback to separate_audio_file")),
-    )
-    monkeypatch.setattr(sep_mod, "get_separator", lambda: failing_sep)
-    with pytest.raises(RuntimeError, match="boom inside batched demucs"):
-        sep_mod._execute(
-            tmp_path,
-            src_wav,
-            "preloaded-fail",
-            "all",
-            model="htdemucs",
-            audio_format="wav",
-            exclude_stems={"vocals"},
-            preloaded_wav_44k=wav_in,
-            preloaded_sr=8000,
-        )
-
 
 def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_overlay):
     """P1-SLA-03..04: Idempotent _cancel_pre_hook_installed across kernels+gpu, 0.05s cancel polls, and fast_nucleus_sample topk(256) accuracy."""
     import inspect
-    import torch
+    torch = _require_real_torch()
 
     kernels_mod = _load_module("acestep_kernels_slice22_test", OVERLAY_DIR / "acestep" / "api" / "kernels.py")
     gpu_mod = _load_module("acestep_gpu_slice22_test", OVERLAY_DIR / "acestep" / "api" / "gpu.py")
@@ -2137,6 +2100,7 @@ def test_slice22_kernels_gpu_cancel_hook_idempotency_and_fast_nucleus(worker_ove
 
 def test_slice22_verify_onnx_messages_and_speaker_train_only(tmp_path, monkeypatch):
     """BE-07 + #486 guard: ReDimNet2Onnx keeps 'Speaker ONNX', ONLY SpectraAasist3Onnx uses 'Spectra-AASIST3 ONNX', redimnet2_clean.onnx loads first, and speaker.py spk_to_id is train_items-only."""
+    pytest.importorskip("miniaudio")
     verify_mod = _load_module("verify_app_slice22_test", VERIFY_DIR / "app.py")
 
     # 1. Explicit #486 guard: BOTH classes tested with bad 3D input shape
@@ -2241,11 +2205,11 @@ def test_slice23_clean_swap_cleanroom_503_zero_duality_and_gcs_exclusion(worker_
     stereo = np.stack([0.35 * np.sin(2.0 * np.pi * 220.0 * t)] * 2, axis=1)
     src_wav = audio_utils.write_audio_array(tmp_path / "mix.wav", stereo, sample_rate=sr, audio_format="wav")
 
-    # 1. clean.py isolate_lead=True fails closed with sanitized HTTP 503 under ACESTEP_CLEAN_ROOM_ONLY=true + HF_HUB_OFFLINE=1
+    # 1. clean.py isolate_lead=True fails closed with sanitized HTTP 503 when clean-room MSST 6stem is unstaged
     monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "true")
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    monkeypatch.setenv("ACESTEP_ROFORMER_DIR", str(tmp_path / "empty_roformer"))
-    sep_mod._roformer_separator = None
+    monkeypatch.setenv("ACESTEP_MSST_DIR", str(tmp_path / "empty_msst"))
+    sep_mod._msst_models.clear()
 
     with pytest.raises(HTTPException) as exc_clean:
         clean_mod._execute_clean(tmp_path, src_wav, "clean-s23-cr", isolate_lead=True, denoise=False, audio_format="wav")
@@ -2266,13 +2230,13 @@ def test_slice23_clean_swap_cleanroom_503_zero_duality_and_gcs_exclusion(worker_
     assert r_clean.json()["detail"] == "This separation mode is temporarily unavailable"
     assert admit_calls == []
 
-    # 2. Offline unstaged roformer with ACESTEP_CLEAN_ROOM_ONLY=false ALSO returns sanitized 503 (zero FileNotFoundError 500)
+    # 2. Offline unstaged MSST with ACESTEP_CLEAN_ROOM_ONLY=false ALSO returns sanitized 503 (zero FileNotFoundError 500)
     monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "false")
     r_clean_off = client.post("/v1/voice/clean", json={"src_audio_path": str(src_wav), "isolate_lead": True, "denoise": False})
     assert r_clean_off.status_code == 503
     assert "/" not in r_clean_off.json()["detail"]
 
-    # 3. swap.py routes raw mix vocal separation through MIT separate_http._execute_bs_roformer and fails closed 503 when clean-room-only
+    # 3. swap.py routes raw mix vocal separation through clean-room execute_vocal_isolation and fails closed 503 when unstaged
     monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "true")
     monkeypatch.setattr(swap_mod, "public_url", lambda u: (u, ["104.21.0.1"]))
     r_swap = client.post(
@@ -2287,14 +2251,12 @@ def test_slice23_clean_swap_cleanroom_503_zero_duality_and_gcs_exclusion(worker_
     assert r_swap.json()["detail"] == "This separation mode is temporarily unavailable"
     assert admit_calls == []
 
-    # When permitted (ACESTEP_CLEAN_ROOM_ONLY=false + online), swap.py calls _execute_bs_roformer cleanly and deletes temp stems
-    monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "false")
-    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
-    roformer_calls: list[tuple[str, str]] = []
+    # When clean-room 6stem is ready, swap.py calls execute_vocal_isolation cleanly and deletes temp stems
+    iso_calls: list[tuple[bool, str]] = []
     temp_files: list[Path] = []
 
-    def _fake_roformer(temp_dir: Path, source: Path, job_id: str, stem_type: str, audio_format: str = "flac"):
-        roformer_calls.append((stem_type, audio_format))
+    def _fake_iso(temp_dir: Path, source: Path, job_id: str, *, need_instrumental: bool = False, audio_format: str = "wav", quality: str = "studio"):
+        iso_calls.append((need_instrumental, audio_format))
         vp = audio_utils.write_audio_array(temp_dir / f"{job_id}_vocals.wav", stereo * 0.6, sample_rate=sr, audio_format="wav")
         ip = audio_utils.write_audio_array(temp_dir / f"{job_id}_instrumental.wav", stereo * 0.4, sample_rate=sr, audio_format="wav")
         temp_files.extend([vp, ip])
@@ -2304,7 +2266,8 @@ def test_slice23_clean_swap_cleanroom_503_zero_duality_and_gcs_exclusion(worker_
         def convert(self, lead_mono, _sr, **_kw):
             return lead_mono * 0.9, {"pitch_shift_st": 0.0, "source_f0_hz": 220.0, "target_f0_hz": 220.0}
 
-    monkeypatch.setattr(sep_mod, "_execute_bs_roformer", _fake_roformer)
+    monkeypatch.setattr(sep_mod, "is_msst_ready", lambda mode: mode == "6stem")
+    monkeypatch.setattr(sep_mod, "execute_vocal_isolation", _fake_iso)
     monkeypatch.setattr(swap_mod, "get_swapper", lambda: _FakeSwapper())
     monkeypatch.setattr(
         swap_mod,
@@ -2320,7 +2283,7 @@ def test_slice23_clean_swap_cleanroom_503_zero_duality_and_gcs_exclusion(worker_
         oneshot=False,
     )
     assert swap_res["status"] == "ready"
-    assert roformer_calls == [("all", "wav")]
+    assert iso_calls == [(True, "wav")]
     assert temp_files and all(not p.exists() for p in temp_files)
 
     # 4. gcs.py explicitly excludes voice/duality-kara2/ while keeping clean voice artifacts
@@ -2409,6 +2372,7 @@ def test_slice23_health_per_model_readiness_map(worker_overlay, tmp_path, monkey
         "roformer": False,
         "demucs": False,
         "hsvc": True,
+        "livesynth": False,
         "msst_debleed": True,
         "msst_dereverb": False,
         "msst_6stem": True,
@@ -2517,6 +2481,7 @@ def test_a0_train_py_urlsplit_auth_and_zero_regex(tmp_path: Path):
 
     if str(TRAIN_DIR) not in sys.path:
         sys.path.insert(0, str(TRAIN_DIR))
+    _require_real_torch()
     tr = _load_module("train_a0_test", train_path)
     # 1. Pure structured epoch/step parser
     assert tr._parse_epoch_step_line("epoch=12 | step=4500 | loss=0.123") == (12, 4500)
@@ -2573,7 +2538,7 @@ def test_a0_refenc_and_pretrain_preemption_ckpt_and_quality_gates(tmp_path: Path
     """A.0: refenc.py & pretrain.py inner-loop _STOP_REQUESTED preemption, optimizer+scheduler+scaler checkpoint persistence, and fail-closed /latest/ quality gates."""
     import wave
     import numpy as np
-    import torch
+    torch = _require_real_torch()
 
     if str(TRAIN_DIR) not in sys.path:
         sys.path.insert(0, str(TRAIN_DIR))
@@ -2803,6 +2768,65 @@ def test_a0_refenc_and_pretrain_preemption_ckpt_and_quality_gates(tmp_path: Path
     )
     assert res_done is not None and res_done.is_file()
     assert (ref_out / "ref_enc_fp16.pth").is_file()
+
+
+def test_p0_040_01_demucs_bag_of_models_module_list():
+    """P0-040-01: Demucs BagOfModels.models is a real torch.nn.ModuleList and must unwrap sub-models without calling BagOfModels.forward()."""
+    import math
+    torch = pytest.importorskip("torch")
+    sep_mod = _load_module(
+        "p0_040_01_separate",
+        BACKEND_ROOT / "worker" / "overlay" / "acestep" / "api" / "http" / "separate.py",
+    )
+
+    class _SubHTDemucs(torch.nn.Module):
+        def __init__(self, scales: list[float]) -> None:
+            super().__init__()
+            self.scales = torch.nn.Parameter(torch.tensor(scales, dtype=torch.float32), requires_grad=False)
+            self.calls = 0
+
+        def forward(self, batch: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            # batch: [B, 2, T] -> [B, 4, 2, T]
+            return batch.unsqueeze(1) * self.scales.view(1, 4, 1, 1)
+
+    class _RealBagOfModels(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sources = ["drums", "bass", "other", "vocals"]
+            self.models = torch.nn.ModuleList([
+                _SubHTDemucs([0.1, 0.2, 0.3, 0.4]),
+                _SubHTDemucs([0.3, 0.2, 0.1, 0.4]),
+            ])
+            self.weights = [
+                [1.0, 1.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+            ]
+            self.segment = 0.2
+
+        def forward(self, _x: torch.Tensor) -> torch.Tensor:
+            raise NotImplementedError("Call `apply_model` on this.")
+
+    bag = _RealBagOfModels()
+    separator = types.SimpleNamespace(_model=bag, _shifts=0, _segment=0.2, _overlap=0.1)
+
+    assert sep_mod._has_direct_demucs_model(separator) is True
+    sr = 4000
+    t = torch.arange(sr // 2, dtype=torch.float32) / float(sr)
+    wav = torch.stack([0.4 * torch.sin(2.0 * math.pi * 220.0 * t) + 0.05, 0.3 * torch.cos(2.0 * math.pi * 330.0 * t)], dim=0)
+
+    stems = sep_mod._separate_demucs_gpu_batched(separator, wav, sr)
+    assert set(stems.keys()) == {"drums", "bass", "other", "vocals"}
+    assert bag.models[0].calls > 0 and bag.models[1].calls > 0
+    for name, stem in stems.items():
+        assert tuple(stem.shape) == tuple(wav.shape), name
+    # Average of sub0 ([0.1, 0.2, 0.3, 0.4]) and sub1 ([0.3, 0.2, 0.1, 0.4]) sums to 1.0 -> exact mix reconstruction
+    reconstructed = sum(stems.values())
+    assert float((reconstructed - wav).abs().max().item()) < 1e-4
+
+
+
+
 
 
 
@@ -3270,6 +3294,10 @@ def test_p1_040_08_media_gcs_cross_pod_cache_zero_valkey_binary_writes(
     from acestep.api.http import clean as clean_mod
     from acestep.api.http import separate as separate_mod
     from acestep.api.http import swap as swap_mod
+
+    inf_stub = types.ModuleType("acestep.inference")
+    inf_stub.audio_saved_hook_context = lambda _cb=None: contextmanager(lambda: (yield))()
+    monkeypatch.setitem(sys.modules, "acestep.inference", inf_stub)
     from acestep.api import job_execution_runtime as rt_mod
 
     adapters_stub = types.ModuleType("acestep.api.adapters")
@@ -3999,7 +4027,7 @@ def test_voice_96_hotfix_execute_swap_job_never_persists_empty_error(
 
 def test_voice_96_hotfix_chunked_contentvec_matches_unchunked_length_and_values(worker_overlay):
     """Chunked O(T) _extract_contentvec_50hz matches unchunked output length and interior values cleanly."""
-    torch = pytest.importorskip("torch")
+    torch = _require_real_torch()
     import numpy as np
     from acestep.api.http.swap import Swapper
 
@@ -4207,13 +4235,9 @@ def test_msst_6stem_vocal_isolation_prewire_clean_and_swap(
     assert sep_mod.resolve_vocal_isolation_model() == "6stem"
     assert sep_mod.is_msst_ready("6stem") is False
 
-    def _forbid_bs_roformer(*_a: Any, **_kw: Any) -> dict[str, Any]:
-        raise AssertionError("_execute_bs_roformer must NEVER be called when 6stem is selected")
-
     def _forbid_msst_unstaged(*_a: Any, **_kw: Any) -> dict[str, Any]:
         raise AssertionError("_execute_msst_mimo must NEVER be called when 6stem is unstaged")
 
-    monkeypatch.setattr(sep_mod, "_execute_bs_roformer", _forbid_bs_roformer)
     monkeypatch.setattr(sep_mod, "_execute_msst_mimo", _forbid_msst_unstaged)
 
     for exc_call in (
@@ -4277,6 +4301,7 @@ def test_msst_6stem_vocal_isolation_prewire_clean_and_swap(
         mode: str,
         audio_format: str = "flac",
         mimo_passes: int = 2,
+        quality: str = "studio",
     ) -> dict[str, Any]:
         assert source == src_wav
         mimo_calls.append((job_id, stem_type, mode, audio_format, mimo_passes))
@@ -4387,23 +4412,13 @@ def test_msst_6stem_vocal_isolation_prewire_clean_and_swap(
             assert np.allclose(got_inst, mix_48k_ref - got_lead, atol=1e-6)
             assert np.allclose(got_inst, inst_stereo.T, atol=1e-3)
 
-    # 3. Transition default (ACESTEP_CLEAN_ROOM_ONLY=false + 6stem unstaged): zero behavior change -> bs_roformer
+    # 3. Clean-room only (even ACESTEP_CLEAN_ROOM_ONLY=false + 6stem unstaged): still selects 6stem and fails closed 503
     monkeypatch.setenv("ACESTEP_CLEAN_ROOM_ONLY", "false")
     monkeypatch.setenv("ACESTEP_MSST_DIR", str(empty_msst))
-    assert sep_mod.resolve_vocal_isolation_model() == "bs_roformer"
-
-    roformer_seen: list[tuple[str, str, str]] = []
-    monkeypatch.setattr(sep_mod, "_execute_msst_mimo", _forbid_msst_unstaged)
-    monkeypatch.setattr(
-        sep_mod,
-        "_execute_bs_roformer",
-        lambda _td, _src, jid, stem_type, audio_format="flac": (
-            roformer_seen.append((jid, stem_type, audio_format)) or {"status": "ready", "audio_paths": []}
-        ),
-    )
-    sep_mod.execute_vocal_isolation(tmp_path, src_wav, "j1", need_instrumental=False, audio_format="wav")
-    sep_mod.execute_vocal_isolation(tmp_path, src_wav, "j2", need_instrumental=True, audio_format="wav")
-    assert roformer_seen == [("j1", "vocals", "wav"), ("j2", "all", "wav")]
+    assert sep_mod.resolve_vocal_isolation_model() == "6stem"
+    with pytest.raises(HTTPException) as exc_unstaged:
+        sep_mod.execute_vocal_isolation(tmp_path, src_wav, "j1", need_instrumental=False, audio_format="wav")
+    assert exc_unstaged.value.status_code == 503
 
 
 

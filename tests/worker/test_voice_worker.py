@@ -1,4 +1,4 @@
-"""Unit tests for additive voice worker modules (duality, clean, swap, train, k8s WIF, source.json)."""
+"""Unit tests for additive voice worker modules (clean, swap, train, k8s WIF, source.json)."""
 from __future__ import annotations
 
 import asyncio
@@ -23,7 +23,6 @@ import yaml
 
 from acestep.audio_utils import write_audio_array
 from acestep.api.http import clean as clean_mod
-from acestep.api.http import duality as duality_mod
 from acestep.api.http import release_task_models as rtm_mod
 from acestep.api.http import separate as separate_mod
 from acestep.api.http import swap as swap_mod
@@ -42,50 +41,8 @@ def _write_wav(path: Path, stereo: np.ndarray, sr: int = 48000) -> Path:
 
 
 class TestVoiceWorker(unittest.TestCase):
-    def test_01_duality_mel_filterbank_and_vocals_plan_coverage(self) -> None:
-        fb = duality_mod._slaney_mel_filterbank(44100, 2048, 60)
-        self.assertEqual(fb.shape, (60, 1025))
-        fb[0, 0] = 1.0
-        fb[-1, -1] = 1.0
-        self.assertTrue(bool((fb > 0).any(axis=0).all()))
-
-        for dur_sec in (5, 30, 180):
-            n = dur_sec * duality_mod.SAMPLE_RATE
-            plan = duality_mod.vocals_plan(duality_mod.SAMPLE_RATE, n, duality_mod.CHUNK_SAMPLES)
-            self.assertGreaterEqual(len(plan.units), 1)
-            covered = np.zeros(n, dtype=np.float32)
-            for u in plan.units:
-                covered[u.start : u.start + u.length] += plan.weights[u.length]
-            self.assertGreater(float(covered.min()), 0.0, f"Uncovered gap in {dur_sec}s vocals_plan")
-
-    def test_02_duality_exact_3stem_algebraic_reconstruction_no_peak_norm(self) -> None:
-        class _FakeDuality(torch.nn.Module):
-            def __init__(self) -> None:
-                super().__init__()
-                self.p = torch.nn.Parameter(torch.zeros(1))
-
-            def separate(self, raw_audio: torch.Tensor, masks_dtype=None) -> dict[str, torch.Tensor]:
-                vocals = raw_audio * 0.45
-                backing = raw_audio * 0.15
-                return {
-                    "vocals": vocals,
-                    "backing": backing,
-                    "lead": vocals - backing,
-                    "instrumental": raw_audio - vocals,
-                }
-
-        sr = 44100
-        t = np.arange(sr * 2, dtype=np.float32) / float(sr)
-        # Deliberately > 0.9 peak to assert normalize_peak() is NOT called
-        mix = np.stack([0.96 * np.sin(2.0 * np.pi * 220.0 * t), 0.94 * np.cos(2.0 * np.pi * 440.0 * t)], axis=0)
-        stems = duality_mod.separate_stems(mix, sr, target_sr=sr, model=_FakeDuality(), batch_size=2)
-        reconstructed = stems["lead"] + stems["backing"] + stems["instrumental"]
-        max_err = float(np.max(np.abs(reconstructed - mix)))
-        self.assertLess(max_err, 1e-5, f"Algebraic 3-stem sum drifted: {max_err}")
-        self.assertAlmostEqual(float(np.max(np.abs(reconstructed))), float(np.max(np.abs(mix))), places=4)
-
-    def test_03_separate_duality_kara2_emits_3_stems_and_metrics(self) -> None:
-        """H3: duality_kara2 is permanently hard-blocked with HTTP 503 and never invokes duality.separate_stems."""
+    def test_03_separate_rejects_retired_models_with_503(self) -> None:
+        """Retired/non-clean-room separator modes (duality_kara2, htdemucs, bs_roformer) fail closed with HTTP 503."""
         from fastapi import HTTPException
 
         with tempfile.TemporaryDirectory() as td:
@@ -94,13 +51,10 @@ class TestVoiceWorker(unittest.TestCase):
             t = np.arange(sr * 2, dtype=np.float32) / float(sr)
             mix = np.stack([0.5 * np.sin(2.0 * np.pi * 260.0 * t), 0.5 * np.sin(2.0 * np.pi * 260.0 * t)], axis=0)
             src = _write_wav(root / "src.wav", mix, sr)
-            with mock.patch(
-                "acestep.api.http.duality.separate_stems",
-                side_effect=AssertionError("duality.separate_stems must never be called"),
-            ):
+            for retired in ("duality_kara2", "htdemucs", "bs_roformer"):
                 with self.assertRaises(HTTPException) as ctx:
-                    separate_mod._execute(root, src, "job-dk2", "all", model="duality_kara2", audio_format="wav")
-            self.assertEqual(ctx.exception.status_code, 503)
+                    separate_mod._execute(root, src, f"job-{retired}", "all", model=retired, audio_format="wav")
+                self.assertEqual(ctx.exception.status_code, 503)
 
     def test_04_release_task_forbids_refer_audio_on_turbo_and_supports_skip_watermark(self) -> None:
         with self.assertRaises(ValidationError):
@@ -276,7 +230,7 @@ class TestVoiceWorker(unittest.TestCase):
             with mock.patch.object(swap_mod, "get_swapper", return_value=_FakeSwapper()), \
                  mock.patch.object(swap_mod, "_remix_with_dsp", side_effect=_fake_dsp), \
                  mock.patch.object(swap_mod, "_apply_final_watermark", side_effect=_fake_wm), \
-                 mock.patch.object(swap_mod.separate_http, "_execute_bs_roformer", side_effect=AssertionError("Must skip sep when stems given")):
+                 mock.patch.object(swap_mod.separate_http, "execute_vocal_isolation", side_effect=AssertionError("Must skip sep when stems given")):
                 res = swap_mod._execute_swap_sync(
                     root,
                     {"vocal": vocal_path, "instrumental": inst_path},
@@ -574,6 +528,51 @@ class TestVoiceWorker(unittest.TestCase):
         swap_src = Path(swap_mod.__file__).read_text(encoding="utf-8")
         self.assertNotIn("weights_only=False", swap_src)
         self.assertNotIn("import soxr", swap_src)
+
+    def test_11b_fry_correction_defaults_to_zero_and_rejects_boolean_legacy(self) -> None:
+        self.assertEqual(swap_mod._resolve_fry_strength(None), 0.0)
+        with self.assertRaises(TypeError):
+            swap_mod._resolve_fry_strength(True)  # type: ignore[arg-type]
+
+        req = swap_mod.SwapRequest(
+            src_audio_path="/tmp/a.wav",
+            model_url="https://cdn.example.com/voice.pth",
+            model_digest="a" * 64,
+        )
+        self.assertEqual(req.fry_correction, 0.0)
+
+        inst_req = swap_mod.InstantSwapRequest(
+            src_audio_path="/tmp/a.wav",
+            ref_audio_path="/tmp/ref.wav",
+        )
+        self.assertEqual(inst_req.fry_correction, 0.0)
+
+        with self.assertRaises(ValidationError):
+            swap_mod.SwapRequest(
+                src_audio_path="/tmp/a.wav",
+                model_url="https://cdn.example.com/voice.pth",
+                model_digest="a" * 64,
+                fry_correction=True,  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValidationError):
+            swap_mod.InstantSwapRequest(
+                src_audio_path="/tmp/a.wav",
+                ref_audio_path="/tmp/ref.wav",
+                fryCorrection=False,  # type: ignore[arg-type]
+            )
+        with self.assertRaises(ValidationError):
+            swap_mod.SwapItemRequest(src_audio_path="/tmp/a.wav", fry_correction=True)  # type: ignore[arg-type]
+
+        # Omitted / None fry_correction leaves subharmonic fry dip completely untouched (no repair applied)
+        f0 = np.full(80, 220.0, dtype=np.float32)
+        f0[28:32] = 110.0
+        out_default = swap_mod.apply_vibe_svc_f0_controls(f0)
+        out_none = swap_mod.apply_vibe_svc_f0_controls(f0, fry_correction=None)
+        np.testing.assert_allclose(out_default, f0, atol=1e-6)
+        np.testing.assert_allclose(out_none, f0, atol=1e-6)
+        # Explicit 1.0 still repairs subharmonic fry cleanly
+        out_full = swap_mod.apply_vibe_svc_f0_controls(f0, fry_correction=1.0)
+        self.assertLess(float(np.max(np.abs(out_full[28:32] - 220.0))), 1.0)
 
     def test_12_corpus_quality_floor_filters_clipped_slices(self) -> None:
         import corpus as corpus_mod

@@ -1584,16 +1584,12 @@ def test_warmup_uses_exact_real_inference_dtypes_and_arange_order_mask(monkeypat
     )
     kernels.warmup_handler_pipeline(slot)
     expected_shapes = [
-        (1, 4500, 128, 512, True),
         (2, 4500, 128, 512, True),
         (1, 1500, 128, 512, True),
-        (2, 1500, 128, 512, True),
-        (1, 1500, 64, 32, False),
         (2, 1500, 64, 32, False),
         (1, 250, 64, 32, False),
-        (2, 250, 64, 32, False),
     ]
-    assert len(captured) == 8
+    assert len(captured) == 4
     actual_shapes = [
         (
             call["src_latents"].shape[0],
@@ -2012,11 +2008,12 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
     first_stage = events[0]
     assert first_stage[0] == "stage"
     assert ("voice/duality-kara2/",) == staged_exclusions[0]
-    assert "msst/6stem/latest" in first_stage[1]
-    assert "msst/drum_kit/latest" in first_stage[1]
-    assert "demucs" not in first_stage[1]
-    assert "roformer" not in first_stage[1]
-    assert "acestep-v15-xl-turbo" in first_stage[1]
+    assert first_stage[1] == ("vae", "Qwen3-Embedding-0.6B", "acestep-v15-xl-turbo")
+    all_staged_prefixes = [p for ev in events if ev[0] == "stage" for p in ev[1]]
+    assert "msst/6stem/latest" in all_staged_prefixes
+    assert "msst/drum_kit/latest" in all_staged_prefixes
+    assert "demucs" not in all_staged_prefixes
+    assert "roformer" not in all_staged_prefixes
 
     assert "shared_vae" not in slots[0].calls[0]
     for sec in (slots[1], slots[2]):
@@ -2024,12 +2021,18 @@ def test_startup_shares_slot1_vae_and_text_encoder_and_pipelines_gcs_prefetch(st
         assert sec.calls[0]["shared_text_encoder"] is shared_encoder
         assert sec.calls[0]["shared_text_tokenizer"] is shared_tokenizer
 
+    idx_init_1 = events.index(("init", 0, "acestep-v15-xl-turbo"))
     idx_evict_1 = events.index(("evict", "acestep-v15-xl-turbo"))
     idx_stage_2 = events.index(("stage", ("acestep-v15-xl-sft",)))
+    idx_init_2 = events.index(("init", 1, "acestep-v15-xl-sft"))
     idx_evict_2 = events.index(("evict", "acestep-v15-xl-sft"))
     idx_stage_3 = events.index(("stage", ("acestep-v15-xl-base",)))
-    assert idx_evict_1 < idx_stage_2
-    assert idx_evict_2 < idx_stage_3
+    idx_init_3 = events.index(("init", 2, "acestep-v15-xl-base"))
+    idx_evict_3 = events.index(("evict", "acestep-v15-xl-base"))
+    assert idx_stage_2 < idx_stage_3
+    assert idx_stage_2 < idx_init_2 < idx_evict_2
+    assert idx_stage_3 < idx_init_3 < idx_evict_3
+    assert idx_init_1 < idx_evict_1
 
 
 def test_init_service_downloads_and_orchestrator_skip_legacy_turbo_and_redundant_loads(monkeypatch, tmp_path):
@@ -2142,123 +2145,6 @@ def test_init_service_downloads_and_orchestrator_skip_legacy_turbo_and_redundant
     assert h2.vae is h1.vae
     assert h2.text_encoder is h1.text_encoder
     assert h2.text_tokenizer is h1.text_tokenizer
-
-
-def test_roformer_gpu_resident_singleton_fp16_and_htdemucs_local_cache(monkeypatch, tmp_path):
-    empty_cache = Mock()
-    fake_torch = types.ModuleType("torch")
-    fake_torch.cuda = types.SimpleNamespace(
-        is_available=lambda: True,
-        empty_cache=empty_cache,
-    )
-    hub_dir = tmp_path / "torch_hub_home"
-    fake_torch.hub = types.SimpleNamespace(get_dir=lambda: str(hub_dir))
-    fake_demucs = types.ModuleType("demucs")
-    fake_demucs_api = types.ModuleType("demucs.api")
-    fake_demucs_api.Separator = Mock(return_value=Mock())
-    fake_demucs.api = fake_demucs_api
-
-    sep_inits = []
-    load_calls = []
-    clear_gpu_calls = []
-
-    class FakeModelInstance:
-        def __init__(self, output_dir, output_single_stem):
-            self.output_dir = output_dir
-            self.output_single_stem = output_single_stem
-
-        def clear_gpu_cache(self):
-            clear_gpu_calls.append(True)
-
-    class FakeSeparator:
-        def __init__(self, **kwargs):
-            sep_inits.append(kwargs)
-            self.output_dir = kwargs["output_dir"]
-            self.output_single_stem = kwargs["output_single_stem"]
-            self.model_instance = None
-
-        def load_model(self, model_filename):
-            load_calls.append(model_filename)
-            self.model_instance = FakeModelInstance(self.output_dir, self.output_single_stem)
-
-        def separate(self, src):
-            stem = self.output_single_stem or "Vocals"
-            out = Path(self.output_dir) / f"track_({stem}).wav"
-            out.write_bytes(b"wav")
-            return [str(out)]
-
-    audio_sep_pkg = types.ModuleType("audio_separator")
-    audio_sep_mod = types.ModuleType("audio_separator.separator")
-    audio_sep_mod.Separator = FakeSeparator
-    audio_sep_pkg.separator = audio_sep_mod
-
-    class FakeArray:
-        def clip(self, lo, hi):
-            return self
-
-    fake_ta = types.ModuleType("torchaudio")
-
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
-    monkeypatch.setitem(sys.modules, "demucs.api", fake_demucs_api)
-    monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
-    monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_mod)
-    monkeypatch.setitem(sys.modules, "torchaudio", fake_ta)
-    monkeypatch.delitem(sys.modules, "acestep.api.http.separate", raising=False)
-
-    from acestep import audio_utils
-    from acestep.api import gpu
-    from acestep.api.http import separate
-
-    monkeypatch.setattr(audio_utils, "read_audio_array", lambda path, **kw: (FakeArray(), 48000))
-    def _fake_write_audio(out_path, data, sample_rate=48000, audio_format="wav", **kw):
-        target = Path(out_path).with_suffix(".wav")
-        target.write_bytes(b"pcm")
-        return target
-    monkeypatch.setattr(audio_utils, "write_audio_array", _fake_write_audio)
-
-    roformer_dir = tmp_path / "roformer"
-    roformer_dir.mkdir()
-    monkeypatch.setenv("ACESTEP_ROFORMER_DIR", str(roformer_dir))
-    monkeypatch.setenv("ACESTEP_ROFORMER_FP16", "true")
-
-    warm = separate.get_roformer_separator(model_dir=roformer_dir)
-    src = tmp_path / "mix.wav"
-    src.write_bytes(b"mix")
-    r1 = separate._execute_bs_roformer(tmp_path, src, "job1", "vocals")
-    r2 = separate._execute_bs_roformer(tmp_path, src, "job2", "instrumental")
-
-    assert r1["status"] == "ready" and "vocals" in r1["stems"]
-    assert r2["status"] == "ready" and "instrumental" in r2["stems"]
-    assert separate._roformer_separator is warm
-    assert warm.model_instance.output_single_stem == "Instrumental"
-    assert len(sep_inits) == 1
-    assert len(load_calls) == 1
-    assert sep_inits[0]["use_native_fp16"] is True
-    assert sep_inits[0]["use_autocast"] is False
-    assert sep_inits[0]["mdxc_params"]["batch_size"] == 16
-    empty_cache.assert_not_called()
-
-    monkeypatch.setattr(gpu, "_shared_active", 2)
-    separate._roformer_separator.model_instance.clear_gpu_cache()
-    assert clear_gpu_calls == []
-    monkeypatch.setattr(gpu, "_shared_active", 0)
-    separate._roformer_separator.model_instance.clear_gpu_cache()
-    assert clear_gpu_calls == [True]
-
-    demucs_dir = tmp_path / "demucs_ckpt"
-    demucs_dir.mkdir()
-    (demucs_dir / "955717e8-8726e21a.th").write_bytes(b"weights")
-    monkeypatch.setenv("ACESTEP_DEMUCS_DIR", str(demucs_dir))
-    kind, target = separate._resolve_htdemucs_cache()
-    assert kind == "torch_hub"
-    assert target == hub_dir / "checkpoints" / "955717e8-8726e21a.th"
-    assert target.exists()
-
-    (demucs_dir / "htdemucs.yaml").write_text("models: ['955717e8']")
-    separate._demucs_separator = None
-    separate.get_separator()
-    fake_demucs_api.Separator.assert_called_once_with(model="htdemucs", repo=demucs_dir, device="cuda")
 
 
 def test_fx_trace_thread_safety_isolates_patcher_and_flag_across_threads():
@@ -2419,12 +2305,12 @@ def test_non_turbo_warmup_uses_production_cfg_interval_zero_to_one(monkeypatch):
     slot = SimpleNamespace(model=DummySFTModel(), silence_latent=FakeTensor((1, 5000, 64)))
     kernels.warmup_handler_pipeline(slot)
 
-    assert len(captured) == 9
+    assert len(captured) == 6
     assert lora_events == ["warm", "deactivate"]
-    graph1_t_lens = [call["src_latents"].shape[1] for call in captured[:6]]
-    graph2_t_lens = [call["src_latents"].shape[1] for call in captured[6:]]
-    assert graph1_t_lens == [4500, 4500, 1500, 1500, 1500, 250]
-    assert graph2_t_lens == [1500, 1500, 250]
+    graph1_t_lens = [call["src_latents"].shape[1] for call in captured[:4]]
+    graph2_t_lens = [call["src_latents"].shape[1] for call in captured[4:]]
+    assert graph1_t_lens == [4500, 1500, 1500, 250]
+    assert graph2_t_lens == [1500, 250]
     for call in captured:
         assert "timesteps" not in call
         assert call["cfg_interval_start"] == 0.0
@@ -2593,83 +2479,6 @@ def test_int16_wav_fastpath_bypasses_float32_roundtrip(monkeypatch, tmp_path):
     assert sr == 48000
     assert decoded.shape == (3, 2)
     assert abs(float(decoded[0, 1]) - (16384.0 / 32768.0)) < 1e-4
-
-
-def test_roformer_bf16_autocast_default_batch16(monkeypatch, tmp_path):
-    # BF16-capable CUDA GPU defaults to use_autocast=True, use_native_fp16=False, batch_size=16, and bfloat16 autocast
-    autocast_calls = []
-
-    class DummyAutocast:
-        def __init__(self, device_type, dtype=None):
-            autocast_calls.append((device_type, dtype))
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-    fake_torch = types.ModuleType("torch")
-    fake_torch.bfloat16 = "bf16"
-    fake_torch.float16 = "fp16"
-    fake_torch.cuda = types.SimpleNamespace(
-        is_available=lambda: True,
-        is_bf16_supported=lambda: True,
-        get_device_properties=lambda _dev: types.SimpleNamespace(major=12, minor=0),
-    )
-    fake_torch.amp = types.SimpleNamespace(autocast=DummyAutocast)
-
-    sep_inits = []
-
-    class FakeSeparator:
-        def __init__(self, **kwargs):
-            sep_inits.append(kwargs)
-            self.output_dir = kwargs["output_dir"]
-            self.output_single_stem = kwargs["output_single_stem"]
-            self.model_instance = None
-
-        def load_model(self, model_filename):
-            self.model_instance = types.SimpleNamespace(
-                output_dir=self.output_dir,
-                output_single_stem=self.output_single_stem,
-                is_native_fp16=False,
-                model_run=None,
-            )
-
-    audio_sep_pkg = types.ModuleType("audio_separator")
-    audio_sep_mod = types.ModuleType("audio_separator.separator")
-    audio_sep_mod.Separator = FakeSeparator
-    audio_sep_pkg.separator = audio_sep_mod
-
-    fake_demucs = types.ModuleType("demucs")
-    fake_demucs_api = types.ModuleType("demucs.api")
-    fake_demucs_api.Separator = Mock(return_value=Mock())
-    fake_demucs.api = fake_demucs_api
-
-    monkeypatch.setitem(sys.modules, "torch", fake_torch)
-    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
-    monkeypatch.setitem(sys.modules, "demucs.api", fake_demucs_api)
-    monkeypatch.setitem(sys.modules, "audio_separator", audio_sep_pkg)
-    monkeypatch.setitem(sys.modules, "audio_separator.separator", audio_sep_mod)
-    monkeypatch.delitem(sys.modules, "acestep.api.http.separate", raising=False)
-    monkeypatch.delenv("ACESTEP_ROFORMER_FP16", raising=False)
-    monkeypatch.delenv("ACESTEP_ROFORMER_BATCH_SIZE", raising=False)
-
-    from acestep.api.http import separate
-
-    separate.get_roformer_separator(model_dir=tmp_path)
-    assert sep_inits[0]["use_native_fp16"] is False
-    assert sep_inits[0]["use_autocast"] is True
-    assert sep_inits[0]["mdxc_params"]["batch_size"] == 16
-
-    fake_batch = types.SimpleNamespace(device=types.SimpleNamespace(type="cuda"))
-    out = separate._run_roformer_batch(
-        types.SimpleNamespace(is_native_fp16=False, is_torch_compiled=False),
-        lambda b: ("ok", b),
-        fake_batch,
-    )
-    assert out == ("ok", fake_batch)
-    assert autocast_calls == [("cuda", "bf16")]
 
 
 def test_release_task_defaults_vocal_language_unknown_and_accepts_instrumental():
