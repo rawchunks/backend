@@ -2,7 +2,7 @@ import { MAX_LIVE_SESSION_SEC, type LiveSessionInput } from '../schema.js';
 import { loadContext } from './context.js';
 import { resolveGraph } from './graph.js';
 import { runSession } from './session.js';
-import { createState, transition } from './state.js';
+import { createState, ensureCompanionPreviewBranch, transition } from './state.js';
 import type { Options, Result, StageAction } from './types.js';
 
 function summarizeActions(resultActions: Result['actions']): string {
@@ -38,6 +38,17 @@ export async function runCompanionTurn(
   const state = createState(input);
 
   try {
+    if (options?.userAddress) {
+      const persisted = await ensureCompanionPreviewBranch({
+        songId: input.songId,
+        branchName: state.branchId,
+        author: options.userAddress,
+        store: options.branchStore,
+      });
+      state.branchId = persisted.name;
+      state.branchRecordId = persisted.id;
+    }
+
     const context = options?.precomputed?.context ?? (await loadContext(input, options?.signal));
     const graph = options?.precomputed?.graph ?? resolveGraph(input, context);
     transition(state, 'ready');
@@ -54,6 +65,7 @@ export async function runCompanionTurn(
     return {
       sessionId: state.sessionId,
       branchId: state.branchId,
+      ...(state.branchRecordId ? { branchRecordId: state.branchRecordId } : {}),
       stage: state.stage,
       reply,
       maxDurationSec: MAX_LIVE_SESSION_SEC,

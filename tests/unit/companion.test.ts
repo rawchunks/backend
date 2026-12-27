@@ -237,6 +237,7 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
       'set_vca',
       'set_aux_bus',
       'set_control_room',
+      'set_mod_routes',
       'add_automation',
       'set_spatial',
       'set_master_eq',
@@ -254,7 +255,7 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
       plugins: Array<{ id: string; writableParams: string }>;
     };
     expect(pluginsSlice.count).toBe(listWclapPlugins().length);
-    expect(pluginsSlice.count).toBe(13);
+    expect(pluginsSlice.count).toBe(23);
     for (const plugin of listWclapPlugins()) {
       const entry = pluginsSlice.plugins.find((p) => p.id === plugin.id);
       expect(entry?.writableParams).toBe(formatWclapWritableParams(plugin));
@@ -270,11 +271,42 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
     expect(mtransDetail.plugin.params.some((p) => p.name === 'Low Attack' && p.min === -1 && p.max === 1)).toBe(true);
     expect(mtransDetail.plugin.params.some((p) => p.name === 'Mix' && p.min === 0 && p.max === 1)).toBe(true);
 
-    for (const activeId of ['space.rawchunks.vocoder', 'space.rawchunks.synth', 'space.rawchunks.deess', 'space.rawchunks.space']) {
+    for (const activeId of [
+      'space.rawchunks.vocoder',
+      'space.rawchunks.synth',
+      'space.rawchunks.deess',
+      'space.rawchunks.space',
+      'space.rawchunks.repair',
+      'space.rawchunks.glitch',
+      'space.rawchunks.modal',
+      'space.rawchunks.swarm',
+    ]) {
       const detail = discoverDomain('plugins', activeId) as { kind: string; plugin: { id: string } };
       expect(detail.kind).toBe('plugin');
       expect(detail.plugin.id).toBe(activeId);
     }
+
+    const routingSlice = getDomainSlice('routing') as {
+      maxModRoutes: number;
+      maxModSources: number;
+      modSourceKinds: string[];
+      ops: Array<{ op: string }>;
+    };
+    expect(routingSlice.maxModRoutes).toBe(64);
+    expect(routingSlice.maxModSources).toBe(64);
+    expect(routingSlice.modSourceKinds).toContain('lfo');
+    expect(routingSlice.modSourceKinds).toContain('chaos');
+    expect(routingSlice.ops.some((o) => o.op === 'set_mod_routes')).toBe(true);
+
+    const modOpDetail = discoverDomain('routing', 'set_mod_routes') as {
+      kind: string;
+      spec: { op: string; fields: Record<string, unknown> };
+    };
+    expect(modOpDetail.kind).toBe('operation');
+    expect(modOpDetail.spec.op).toBe('set_mod_routes');
+    expect(modOpDetail.spec.fields).toHaveProperty('routes');
+    expect(modOpDetail.spec.fields).toHaveProperty('sources');
+    expect(modOpDetail.spec.fields).toHaveProperty('removeRouteIds');
 
     const fastCost = estimateEditCost('edit', 'fast');
     const balancedCost = estimateEditCost('edit');
@@ -402,6 +434,13 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
     expect(pluginGraph.domains).toContain('plugins');
     expect(pluginGraph.domains).not.toContain('spatial');
     expect(pluginGraph.domains).not.toContain('ai_edit');
+
+    const modGraph = resolveGraph(
+      liveSessionSchema.parse({ songId: 'song-comp-1', prompt: 'Add an LFO mod matrix route to synth cutoff' }),
+      context,
+    );
+    expect(modGraph.domains).toContain('routing');
+    expect(modGraph.tools).toContain('stage_graph');
 
     const editGraph = resolveGraph(
       liveSessionSchema.parse({ songId: 'song-comp-1', prompt: 'Layer brass horns over Chorus 1' }),
@@ -991,12 +1030,16 @@ describe('Studio Companion Harness (backend/agents/editor/companion)', () => {
       priceUsd: 0.04,
     });
 
-    // 4. estimateEditCost matches pricing.ts for non-Demucs generative extract and voice swap
+    // 4. estimateEditCost matches pricing.ts for 6-stem MSST (guitar/piano), generative extract (strings), and voice swap
     expect(estimateEditCost('extract', 'master', undefined, { trackName: 'guitar' })).toEqual({
+      estimatedCredits: 3,
+      priceUsd: 0.03,
+    });
+    expect(estimateEditCost('extract', 'master', undefined, { trackName: 'strings' })).toEqual({
       estimatedCredits: 4,
       priceUsd: 0.04,
     });
-    expect(estimateEditCost('extract', 'fast', undefined, { trackName: 'guitar' })).toEqual({
+    expect(estimateEditCost('extract', 'fast', undefined, { trackName: 'strings' })).toEqual({
       estimatedCredits: 3,
       priceUsd: 0.03,
     });

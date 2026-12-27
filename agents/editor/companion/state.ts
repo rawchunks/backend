@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { createBranch as dagCreateBranch, listBranches as dagListBranches } from '../../../databases/dag.js';
 import { MAX_LIVE_SESSION_SEC, type LiveSessionInput } from '../schema.js';
 import { measureInputAudio } from './session.js';
-import type { Stage, State } from './types.js';
+import type { BranchPersistence, Stage, State } from './types.js';
 
 export const TRANSITIONS: Record<Stage, readonly Stage[]> = {
   idle: ['ready', 'error'],
@@ -49,15 +50,59 @@ function sanitizeBranchSegment(raw: string): string {
 }
 
 export function createBranchId(songId: string, sessionId: string, requested?: string): string {
-  const cleanRequested = requested ? sanitizeBranchSegment(requested.trim()) : '';
+  const cleanRequested = requested ? sanitizeBranchSegment(requested.trim()).replaceAll('..', '') : '';
+  let candidate: string;
   if (cleanRequested.startsWith('preview/')) {
-    return cleanRequested;
+    candidate = cleanRequested;
+  } else if (cleanRequested) {
+    candidate = `preview/live-${cleanRequested}`;
+  } else {
+    const safeSong = sanitizeBranchSegment(songId).slice(0, 16) || 'session';
+    candidate = `preview/live-${safeSong}-${sessionId.slice(-6)}`;
   }
-  if (cleanRequested) {
-    return `preview/live-${cleanRequested}`;
+  let trimmed = candidate.slice(0, 64);
+  while (trimmed.endsWith('/')) trimmed = trimmed.slice(0, -1);
+  return trimmed || `preview/live-${sessionId.slice(-6)}`;
+}
+
+/**
+ * Ensures a real persisted `branches` row (`is_preview = true`, `is_active = false`)
+ * exists in PostgreSQL for a Studio Companion session. Reuses any existing branch matching
+ * `branchName` (or `id`), creating a fresh preview branch cloned from the active branch otherwise.
+ */
+export async function ensureCompanionPreviewBranch(params: {
+  songId: string;
+  branchName: string;
+  author: string;
+  store?: BranchPersistence;
+}): Promise<{ id: string; name: string }> {
+  const store: BranchPersistence = params.store ?? {
+    listBranches: dagListBranches,
+    createBranch: dagCreateBranch,
+  };
+  const existing = await store.listBranches(params.songId);
+  const hit = existing.find((b) => b.name === params.branchName || b.id === params.branchName);
+  if (hit) {
+    return { id: hit.id, name: hit.name };
   }
-  const safeSong = sanitizeBranchSegment(songId).slice(0, 16) || 'session';
-  return `preview/live-${safeSong}-${sessionId.slice(-6)}`;
+  try {
+    const created = await store.createBranch({
+      songId: params.songId,
+      name: params.branchName,
+      author: params.author,
+      isPreview: true,
+      activate: false,
+    });
+    return { id: created.branch.id, name: created.branch.name };
+  } catch (err: any) {
+    // Handle concurrent creation race (409) by re-reading the persisted branch row
+    if (err?.statusCode === 409) {
+      const retry = await store.listBranches(params.songId);
+      const found = retry.find((b) => b.name === params.branchName || b.id === params.branchName);
+      if (found) return { id: found.id, name: found.name };
+    }
+    throw err;
+  }
 }
 
 export function createState(input: LiveSessionInput): State {

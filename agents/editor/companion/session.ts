@@ -4,7 +4,8 @@ import {
   type FunctionResponse,
   type LiveServerMessage,
 } from '@google/genai';
-import { encodeMono16Wave, readSample, readWave } from '../../../editing/audio.js';
+import { encodeMono16Wave, encodeWave, readSample, readWave, type Wave } from '../../../editing/audio.js';
+import { runtime } from '../../../config.js';
 import { MAX_AUDIT_AUDIO_BYTES, MAX_LIVE_SESSION_SEC } from '../schema.js';
 import { serializeContext } from './context.js';
 import { buildDeclarations, executeTool } from './tools.js';
@@ -12,6 +13,15 @@ import type { Client, Options, SessionHandle, Turn, Usage } from './types.js';
 
 export const LIVE_MODEL = 'gemini-4-live';
 export const LIVE_API_VERSION = 'v1beta';
+
+export function setCompanionLogging(enabled: boolean): void {
+  runtime.companionLoggingEnabled = enabled;
+}
+
+function logCompanion(level: 'info' | 'warn', message: string, meta: Record<string, unknown>): void {
+  if (!runtime.companionLoggingEnabled) return;
+  console[level](message, meta);
+}
 export const DEFAULT_TIMEOUT_MS = 25_000;
 const MAX_TIMEOUT_MS = 35_000;
 const MAX_TOOL_ROUNDS = 6;
@@ -24,6 +34,11 @@ const BLOCKED_TERMS = [
   'nebius',
   'nemotron',
   'tokenfactory',
+  'fireworks',
+  'deepseek',
+  'stripe',
+  'thirdweb',
+  'compose',
   'elevenlabs',
   'ace-step',
   'acestep',
@@ -365,12 +380,10 @@ export async function runSession(turn: Turn, options?: Options): Promise<Session
         totalTokens: msg.usageMetadata.totalTokenCount,
       };
       options?.onUsage?.(usage);
-      if (!process.env.VITEST) {
-        console.info('[StudioCompanion] turn usage', {
-          sessionId: turn.state.sessionId,
-          ...usage,
-        });
-      }
+      logCompanion('info', '[StudioCompanion] turn usage', {
+        sessionId: turn.state.sessionId,
+        ...usage,
+      });
     }
 
     if (msg.toolCallCancellation?.ids?.length) {
@@ -509,10 +522,10 @@ export async function runSession(turn: Turn, options?: Options): Promise<Session
       callbacks: {
         onmessage: onMessage,
         onerror: (errEvent) => {
-          if (!settled && !process.env.VITEST) {
+          if (!settled) {
             const rawMsg = typeof errEvent?.message === 'string' ? errEvent.message : 'WebSocket error';
             const safeMsg = rawMsg.includes('key=') ? rawMsg.slice(0, rawMsg.indexOf('key=')) : rawMsg;
-            console.warn('[StudioCompanion] Live stream error', {
+            logCompanion('warn', '[StudioCompanion] Live stream error', {
               sessionId: turn.state.sessionId,
               message: safeMsg,
             });
@@ -523,14 +536,12 @@ export async function runSession(turn: Turn, options?: Options): Promise<Session
           if (turnDone || audioChunks.length > 0 || outputTranscript.length > 0 || textParts.length > 0) {
             finishOk();
           } else if (!settled) {
-            if (!process.env.VITEST) {
-              console.warn('[StudioCompanion] Live session closed unexpectedly', {
-                sessionId: turn.state.sessionId,
-                code: closeEvent?.code,
-                reason: typeof closeEvent?.reason === 'string' ? closeEvent.reason : '',
-                wasClean: Boolean(closeEvent?.wasClean),
-              });
-            }
+            logCompanion('warn', '[StudioCompanion] Live session closed unexpectedly', {
+              sessionId: turn.state.sessionId,
+              code: closeEvent?.code,
+              reason: typeof closeEvent?.reason === 'string' ? closeEvent.reason : '',
+              wasClean: Boolean(closeEvent?.wasClean),
+            });
             finishErr(Object.assign(new Error('Voice control session closed unexpectedly'), { statusCode: 502 }));
           }
         },
@@ -573,11 +584,27 @@ export async function runSession(turn: Turn, options?: Options): Promise<Session
   let audioBase64: string | undefined;
   let mimeType: string | undefined;
   if (audioChunks.length > 0) {
-    const merged = Buffer.concat(audioChunks);
     if (audioAlreadyWav) {
-      audioBase64 = merged.toString('base64');
+      let firstWave: Wave | null = null;
+      const pcmParts: Buffer[] = [];
+      for (const chunk of audioChunks) {
+        if (chunk.length >= 44 && chunk.subarray(0, 4).toString('ascii') === 'RIFF') {
+          try {
+            const parsed = readWave(chunk);
+            if (!firstWave) firstWave = parsed;
+            pcmParts.push(parsed.samples);
+            continue;
+          } catch {
+            // Fall through to raw PCM chunk handling when trailing fragment lacks full RIFF header
+          }
+        }
+        pcmParts.push(chunk);
+      }
+      const rawPcm = Buffer.concat(pcmParts);
+      audioBase64 = (firstWave ? encodeWave(firstWave, rawPcm) : encodeMono16Wave(rawPcm, audioSampleRate)).toString('base64');
       mimeType = 'audio/wav';
     } else {
+      const merged = Buffer.concat(audioChunks);
       const wav = encodeMono16Wave(merged, audioSampleRate);
       audioBase64 = wav.toString('base64');
       mimeType = 'audio/wav';

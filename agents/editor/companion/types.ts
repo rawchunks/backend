@@ -239,6 +239,7 @@ export interface State {
   sessionId: string;
   songId: string;
   branchId: string;
+  branchRecordId?: string;
   stage: Stage;
   history: Stage[];
   elapsedSec: number;
@@ -275,8 +276,21 @@ export interface Turn {
   graph: Graph;
 }
 
+export interface BranchPersistence {
+  listBranches(songId: string): Promise<Array<{ id: string; name: string }>>;
+  createBranch(params: {
+    songId: string;
+    name: string;
+    author: string;
+    isPreview?: boolean;
+    activate?: boolean;
+  }): Promise<{ branch: { id: string; name: string } }>;
+}
+
 export interface Options {
   client?: Client;
+  userAddress?: string;
+  branchStore?: BranchPersistence;
   timeoutMs?: number;
   onUsage?: (usage: Usage) => void;
   signal?: AbortSignal;
@@ -289,6 +303,7 @@ export interface Options {
 export interface Result {
   sessionId: string;
   branchId: string;
+  branchRecordId?: string;
   stage: Stage;
   reply: string;
   maxDurationSec: number;
