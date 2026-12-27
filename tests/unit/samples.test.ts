@@ -1235,7 +1235,7 @@ describe('Hardened POST /api/editing/source, checks-staging isolation, align URL
       }),
     ).rejects.toMatchObject({ statusCode: 403 });
 
-    // align/lag preserves referenceAudioUrl for owned R2 assets but rejects external URLs and checks-staging URLs
+    // Retired legacy /api/editing/align/lag route returns 404
     const alignExt = await app.inject({
       method: 'POST',
       url: '/api/editing/align/lag',
@@ -1246,19 +1246,7 @@ describe('Hardened POST /api/editing/source, checks-staging isolation, align URL
         targetAudioUrl: songUrl,
       },
     });
-    expect(alignExt.statusCode).toBe(400);
-
-    const alignStaging = await app.inject({
-      method: 'POST',
-      url: '/api/editing/align/lag',
-      headers: { 'x-session-user-address': OWNER_EVM },
-      payload: {
-        songId: 'song-sec',
-        referenceAudioUrl: checkStagingUrl,
-        targetAudioUrl: songUrl,
-      },
-    });
-    expect(alignStaging.statusCode).toBe(400);
+    expect(alignExt.statusCode).toBe(404);
 
     // 2. DAW render with verify configured: watermarked fast-paths (0 ACR calls), unwatermarked gates through scan!
     verifyMocks.isVerifyConfigured.mockReturnValue(true);

@@ -156,29 +156,72 @@ function stripCommentsQuoteAware(code: string): string {
   return out;
 }
 
-export function cleanGeneratedStrudelCode(rawText: string): string {
-  let cleaned = rawText
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .trim();
-
-  const fenceMatch = cleaned.match(/```(?:javascript|js|strudel|ts|tidal)?\s*([\s\S]*?)```/i);
-  if (fenceMatch && fenceMatch[1]) {
-    cleaned = fenceMatch[1].trim();
-  } else {
-    cleaned = cleaned
-      .replace(/^```(?:javascript|js|strudel|ts|tidal)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
+function stripThinkBlocks(raw: string): string {
+  let out = raw;
+  while (true) {
+    const lower = out.toLowerCase();
+    const open = lower.indexOf('<think>');
+    if (open === -1) break;
+    const close = lower.indexOf('</think>', open + 7);
+    if (close === -1) break;
+    out = out.slice(0, open) + out.slice(close + 8);
   }
+  return out;
+}
 
-  cleaned = stripCommentsQuoteAware(cleaned)
+const FENCE_LANGUAGES = new Set(['javascript', 'js', 'strudel', 'ts', 'tidal', '']);
+
+function extractCodeFence(raw: string): string {
+  const firstFence = raw.indexOf('```');
+  if (firstFence === -1) return raw;
+  let afterOpen = firstFence + 3;
+  let langEnd = afterOpen;
+  while (langEnd < raw.length && raw[langEnd] !== '\n' && raw[langEnd] !== '\r' && !isWhitespace(raw[langEnd])) {
+    langEnd++;
+  }
+  const lang = raw.slice(afterOpen, langEnd).toLowerCase();
+  if (!FENCE_LANGUAGES.has(lang)) return raw;
+  let contentStart = langEnd;
+  while (contentStart < raw.length && isWhitespace(raw[contentStart])) contentStart++;
+  const closeFence = raw.indexOf('```', contentStart);
+  if (closeFence !== -1) {
+    return raw.slice(contentStart, closeFence).trim();
+  }
+  return raw.slice(contentStart).trim();
+}
+
+function stripTidalLinePrefix(line: string): string {
+  const trimmed = line.trim();
+  if (!trimmed) return '';
+  if (trimmed[0] === '$') {
+    let i = 1;
+    while (i < trimmed.length && isIdentChar(trimmed[i])) i++;
+    const colon = skipWhitespace(trimmed, i);
+    if (colon < trimmed.length && trimmed[colon] === ':') {
+      return trimmed.slice(colon + 1).trim();
+    }
+  } else if (trimmed[0] === 'd' && trimmed.length >= 3) {
+    let i = 1;
+    while (i < trimmed.length && trimmed.charCodeAt(i) >= 48 && trimmed.charCodeAt(i) <= 57) i++;
+    if (i > 1) {
+      const colon = skipWhitespace(trimmed, i);
+      if (colon < trimmed.length && trimmed[colon] === ':') {
+        return trimmed.slice(colon + 1).trim();
+      }
+    }
+  }
+  return trimmed;
+}
+
+export function cleanGeneratedStrudelCode(rawText: string): string {
+  const withoutThink = stripThinkBlocks(rawText).trim();
+  const unfenced = extractCodeFence(withoutThink).trim();
+  return stripCommentsQuoteAware(unfenced)
     .split('\n')
-    .map((line) => line.replace(/^\s*(?:\$[a-zA-Z0-9_]*|d\d+)\s*:\s*/, '').trim())
+    .map(stripTidalLinePrefix)
     .filter(Boolean)
     .join('\n')
     .trim();
-
-  return cleaned;
 }
 
 function isIdentStart(ch: string): boolean {
@@ -395,6 +438,19 @@ function splitTopLevelItems(code: string, insideStack: boolean): string[] {
   return items;
 }
 
+function trimTrailingSemicolons(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === ';') end--;
+  return value.slice(0, end).trim();
+}
+
+function isStackCallPrefix(expr: string): boolean {
+  if (expr.length < 6) return false;
+  if (expr.slice(0, 5).toLowerCase() !== 'stack') return false;
+  const next = skipWhitespace(expr, 5);
+  return next < expr.length && expr[next] === '(';
+}
+
 function extractLayerExpressions(
   code: string,
   insideStack = false
@@ -403,16 +459,16 @@ function extractLayerExpressions(
   const layers: string[] = [];
 
   for (const item of rawItems) {
-    const trimmed = item.replace(/;+$/, '').trim();
+    const trimmed = trimTrailingSemicolons(item);
     if (!trimmed) continue;
 
-    if (/^stack\s*\(/i.test(trimmed)) {
+    if (isStackCallPrefix(trimmed)) {
       const openIdx = trimmed.indexOf('(');
       const closeIdx = findMatchingParen(trimmed, openIdx);
       if (closeIdx === -1) {
         return { layers: [], error: 'Unbalanced parentheses in stack(...)' };
       }
-      const trailing = trimmed.slice(closeIdx + 1).replace(/;+$/, '').trim();
+      const trailing = trimTrailingSemicolons(trimmed.slice(closeIdx + 1));
       if (trailing.length > 0) {
         if (trailing.startsWith('.')) {
           return {
@@ -530,53 +586,222 @@ function parseLayerCalls(expr: string): { calls: ParsedCall[]; error?: string } 
   return { calls };
 }
 
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isMiniNumberTail(text: string, start: number, allowDecimal: boolean): boolean {
+  if (start >= text.length) return false;
+  let seenDigit = false;
+  for (let i = start; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (isDigit(code)) {
+      seenDigit = true;
+    } else if (allowDecimal && code === 46) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return seenDigit;
+}
+
 function stripMiniTokenModifiers(raw: string): string {
   let token = raw.trim();
-  let prev = '';
-  while (token !== prev) {
-    prev = token;
-    token = token
-      .replace(/\?[\d.]*$/, '')
-      .replace(/\/[\d.]+$/, '')
-      .replace(/\*[\d.]+$/, '')
-      .replace(/@[\d.]+$/, '')
-      .replace(/!\d+$/, '')
-      .trim();
+  while (token.length > 0) {
+    let stripped = false;
+    for (let i = token.length - 1; i >= 0; i--) {
+      const ch = token[i];
+      if (ch === '?') {
+        if (i === token.length - 1 || isMiniNumberTail(token, i + 1, true)) {
+          token = token.slice(0, i).trim();
+          stripped = true;
+        }
+        break;
+      }
+      if (ch === '/' || ch === '*' || ch === '@') {
+        if (isMiniNumberTail(token, i + 1, true)) {
+          token = token.slice(0, i).trim();
+          stripped = true;
+        }
+        break;
+      }
+      if (ch === '!') {
+        if (isMiniNumberTail(token, i + 1, false)) {
+          token = token.slice(0, i).trim();
+          stripped = true;
+        }
+        break;
+      }
+      const code = token.charCodeAt(i);
+      if (!isDigit(code) && code !== 46) break;
+    }
+    if (!stripped) break;
   }
   return token;
 }
 
+const NESTED_METHOD_CALLS = new Set(['scale', 's']);
+const NESTED_GEN_CALLS = new Set(['n', 'note', 'sound']);
+
+function containsNestedStrudelCall(content: string): boolean {
+  const lower = content.toLowerCase();
+  for (let i = 0; i < lower.length; i++) {
+    if (lower[i] === '.') {
+      const start = i + 1;
+      let end = start;
+      while (end < lower.length && isIdentChar(lower[end])) end++;
+      const name = lower.slice(start, end);
+      if (NESTED_METHOD_CALLS.has(name)) {
+        const paren = skipWhitespace(lower, end);
+        if (paren < lower.length && lower[paren] === '(') return true;
+      }
+    } else if (isIdentStart(lower[i]) && (i === 0 || !isIdentChar(lower[i - 1]))) {
+      let end = i;
+      while (end < lower.length && isIdentChar(lower[end])) end++;
+      const name = lower.slice(i, end);
+      if (NESTED_GEN_CALLS.has(name)) {
+        const paren = skipWhitespace(lower, end);
+        if (paren < lower.length && lower[paren] === '(') return true;
+      }
+      i = end - 1;
+    }
+  }
+  return false;
+}
+
+function parseSignedInt(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let i = trimmed[0] === '-' ? 1 : 0;
+  if (i >= trimmed.length) return null;
+  for (; i < trimmed.length; i++) {
+    if (!isDigit(trimmed.charCodeAt(i))) return null;
+  }
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+function containsPlaceholderEuclideanX(content: string): boolean {
+  for (let i = 0; i < content.length; i++) {
+    if (content[i] !== 'x') continue;
+    if (i > 0 && isIdentChar(content[i - 1])) continue;
+    if (i + 1 >= content.length || content[i + 1] !== '(') continue;
+    const close = content.indexOf(')', i + 2);
+    if (close === -1) continue;
+    const parts = content.slice(i + 2, close).split(',');
+    if (parts.length >= 2 && parseSignedInt(parts[0]) !== null && parseSignedInt(parts[1]) !== null) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasFourSeparateAngleGroups(content: string): boolean {
+  let groups = 0;
+  let i = 0;
+  while (i < content.length) {
+    i = skipWhitespace(content, i);
+    if (i >= content.length) break;
+    if (content[i] === '<') {
+      const close = content.indexOf('>', i + 1);
+      if (close === -1 || close === i + 1) break;
+      groups++;
+      if (groups >= 4) return true;
+      i = close + 1;
+      // Must be followed by whitespace before next angle group
+      if (i < content.length && !isWhitespace(content[i])) groups = 0;
+    } else {
+      groups = 0;
+      while (i < content.length && !isWhitespace(content[i])) i++;
+    }
+  }
+  return false;
+}
+
+function isEuclideanTargetChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return isIdentChar(ch) || code === 35 || code === 45; // # or -
+}
+
+function expandEuclideanTokens(content: string): { expanded: string; malformed: boolean } {
+  let out = '';
+  let i = 0;
+  while (i < content.length) {
+    const parenIdx = content.indexOf('(', i);
+    if (parenIdx === -1) {
+      const tail = content.slice(i);
+      if (tail.includes(')')) return { expanded: '', malformed: true };
+      out += tail;
+      break;
+    }
+    const closeIdx = content.indexOf(')', parenIdx + 1);
+    if (closeIdx === -1) return { expanded: '', malformed: true };
+    const before = content.slice(i, parenIdx);
+    if (before.includes(')')) return { expanded: '', malformed: true };
+
+    // Find target right before '(' — either [...] or identifier/token chars
+    let targetStart = before.length;
+    if (before.endsWith(']')) {
+      const openBracket = before.lastIndexOf('[');
+      if (openBracket === -1) return { expanded: '', malformed: true };
+      targetStart = openBracket;
+    } else {
+      while (targetStart > 0 && isEuclideanTargetChar(before[targetStart - 1])) {
+        targetStart--;
+      }
+    }
+    const target = before.slice(targetStart);
+    if (!target) return { expanded: '', malformed: true };
+
+    const args = content.slice(parenIdx + 1, closeIdx).split(',');
+    if (args.length < 2 || args.length > 3) return { expanded: '', malformed: true };
+    const k = parseSignedInt(args[0]);
+    const n = parseSignedInt(args[1]);
+    const r = args.length === 3 ? parseSignedInt(args[2]) : 0;
+    if (k === null || n === null || r === null) return { expanded: '', malformed: true };
+
+    out += before.slice(0, targetStart);
+    out += n > 0 && k > 0 ? target : '~';
+    i = closeIdx + 1;
+  }
+  return { expanded: out, malformed: false };
+}
+
+function splitMiniAtoms(text: string): string[] {
+  const atoms: string[] = [];
+  let start = -1;
+  for (let i = 0; i <= text.length; i++) {
+    const ch = i < text.length ? text[i] : ' ';
+    const isSep = isWhitespace(ch) || ch === '[' || ch === ']' || ch === '<' || ch === '>' || ch === ',' || ch === '|';
+    if (!isSep) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      atoms.push(text.slice(start, i));
+      start = -1;
+    }
+  }
+  return atoms;
+}
+
 function analyzeMiniNotation(content: string, isDrumOnly: boolean): string | null {
-  if (/(?:\.scale\s*\(|\.s\s*\(|\bn\s*\(|\bnote\s*\(|\bsound\s*\()/i.test(content)) {
+  if (containsNestedStrudelCall(content)) {
     return 'Do not put n(...), .scale(...), or .s(...) inside a quoted string. Write n("0 2 4 6").scale("Root:mode").s("sine") as chained method calls.';
   }
-  if (/\bx\(\s*\d+\s*,\s*\d+/.test(content)) {
+  if (containsPlaceholderEuclideanX(content)) {
     return 'Replace placeholder "x(k,n)" with a valid drum token such as hh(5,8,1), bd(3,8), cp(3,8,2), or perc(5,16).';
   }
-  if (/<[^>]+>\s+<[^>]+>\s+<[^>]+>\s+<[^>]+>/.test(content)) {
+  if (hasFourSeparateAngleGroups(content)) {
     return 'To sequence a 4-bar progression across 4 cycles, use ONE outer angle-bracket group containing 4 bracketed bars: "<[bar1] [bar2] [bar3] [bar4]>", not 4 separate "<...> <...> <...> <...>" groups in the same bar.';
   }
 
   // Expand or resolve Euclidean notation token(k,n[,r]) before atom inspection
-  const expanded = content.replace(
-    /(\[[^\]]+\]|[a-zA-Z0-9_#-]+)\(\s*(-?\d+)\s*,\s*(-?\d+)(?:\s*,\s*(-?\d+))?\s*\)/g,
-    (_, target: string, kStr: string, nStr: string) => {
-      const k = parseInt(kStr, 10);
-      const n = parseInt(nStr, 10);
-      if (!Number.isFinite(k) || !Number.isFinite(n) || n <= 0 || k <= 0) return '~';
-      return target;
-    }
-  );
-
-  // Reject any leftover malformed parentheses inside mini-notation
-  if (/[()]/.test(expanded)) {
+  const { expanded, malformed } = expandEuclideanTokens(content);
+  if (malformed || expanded.includes('(') || expanded.includes(')')) {
     return 'Malformed Euclidean notation inside mini-notation string. Use token(k,n) or token(k,n,r) with positive integers.';
   }
 
-  const rawAtoms = expanded
-    .replace(/[\[\]<>,|]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
+  const rawAtoms = splitMiniAtoms(expanded);
 
   let playableCount = 0;
   for (const rawAtom of rawAtoms) {
@@ -597,6 +822,21 @@ function analyzeMiniNotation(content: string, isDrumOnly: boolean): string | nul
   }
 
   return null;
+}
+
+/** Structured AST inspection of top-level root generator names (`s`, `sound`, `note`, `n`, `chord`) in Strudel code. */
+export function extractStrudelRootGenerators(code: string): Set<string> {
+  const roots = new Set<string>();
+  const trimmed = code.trim();
+  if (!trimmed) return roots;
+  const { layers } = extractLayerExpressions(trimmed);
+  for (const layer of layers) {
+    const { calls } = parseLayerCalls(layer);
+    if (calls.length > 0) {
+      roots.add(calls[0].name);
+    }
+  }
+  return roots;
 }
 
 function validateLayerCalls(calls: ParsedCall[]): string | null {
