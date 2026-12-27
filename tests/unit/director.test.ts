@@ -244,9 +244,9 @@ describe('Director Librosa 1.0.1 Rhythm & Spectral Analysis', () => {
     expect(mixedCuts.ok).toBe(true);
     if (mixedCuts.ok) {
       expect(mixedCuts.shots).toHaveLength(3);
-      expect(mixedCuts.shots[0].renderSec).toBeCloseTo(73 / FPS, 3); // 73f = 3.042s LTX-2.5 floor
+      expect(mixedCuts.shots[0].renderSec).toBeCloseTo(81 / FPS, 3); // 81f = 3.375s warm LTX-2.5 floor bucket
       expect(mixedCuts.shots[1].lipSync).toBe(true);
-      expect(mixedCuts.shots[1].renderSec).toBeCloseTo(73 / FPS, 3); // 2.5s + 0.5s lead -> 73f
+      expect(mixedCuts.shots[1].renderSec).toBeCloseTo(81 / FPS, 3); // 2.5s + 0.5s lead -> 81f warm bucket
       expect(mixedCuts.shots[1].vocals.length).toBeGreaterThan(0);
     }
 
@@ -270,9 +270,9 @@ describe('Director Librosa 1.0.1 Rhythm & Spectral Analysis', () => {
       expect(invalid.errors.some((e) => e.includes('lipSync: true'))).toBe(true);
     }
 
-    // 4. LTX-2.5 causal 8k + 1 frame grid snapping
-    expect(framesForDuration(3.0)).toBe(73);
-    expect(framesForDuration(5.0)).toBe(121);
+    // 4. LTX-2.5 warm CUDA-graph bucket & causal 8k + 1 frame grid snapping
+    expect(framesForDuration(3.0)).toBe(81);
+    expect(framesForDuration(5.0)).toBe(129);
     expect(framesForDuration(8.0)).toBe(193);
     expect(computeRenderSec(4.3, { lipSync: false })).toBeCloseTo(113 / FPS, 3);
     expect(computeRenderSec(4.6, { lipSync: true })).toBeCloseTo(129 / FPS, 3);

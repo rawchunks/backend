@@ -2,7 +2,7 @@ import { GoogleGenAI, type Decisions } from '@google/genai';
 import { clamp } from '../mix/schema.js';
 import { decodeAuditWavBase64, type AuditInput } from './schema.js';
 
-export const STUDIO_CRITIC_MODEL = 'models/gemini-decision-1';
+export const STUDIO_CRITIC_MODEL = 'gemini-decision-1';
 export const STUDIO_CRITIC_API_VERSION = 'v1beta';
 export const DEFAULT_CRITIC_TIMEOUT_MS = 8_000;
 const MAX_CRITIC_TIMEOUT_MS = 8_000;

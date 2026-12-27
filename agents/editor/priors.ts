@@ -1,4 +1,5 @@
 import { normalizeAddress } from '../../databases/address.js';
+import { runtime } from '../../config.js';
 import { cacheGet, cacheSet } from '../../databases/cache.js';
 import { songSql } from '../../databases/client.js';
 import { resolveTrackRole } from '../mix/analyze.js';
@@ -237,9 +238,20 @@ export function aggregateSnapshotsToPriors(
   };
 }
 
+const TOKEN_DELIMITERS = new Set([' ', '\t', '\n', '\r', ';', '=', '±', ':', ',', '[', ']', '(', ')']);
+
 function estimateTokenCount(text: string): number {
-  const parts = text.trim().split(/[\s;=±:,[\]()]+/).filter(Boolean);
-  return Math.max(parts.length, Math.ceil(text.length / 4));
+  let parts = 0;
+  let inPart = false;
+  for (let i = 0; i < text.length; i++) {
+    if (TOKEN_DELIMITERS.has(text[i])) {
+      inPart = false;
+    } else if (!inPart) {
+      parts += 1;
+      inPart = true;
+    }
+  }
+  return Math.max(parts, Math.ceil(text.length / 4));
 }
 
 /**
@@ -272,6 +284,10 @@ export function formatStylePriorBlock(priors: UserStylePriors | null, maxTokens 
  * (cached 10 min in Valkey `studio:priors:${addr}`, $0 GPU, zero audio stored).
  * Fails gracefully by returning `null` when history is empty or storage is unavailable.
  */
+export function setStylePriorsEnabled(enabled: boolean): void {
+  runtime.stylePriorsQueryEnabled = enabled;
+}
+
 export async function getUserStylePriors(
   userAddress: string,
   options?: StylePriorsOptions,
@@ -280,7 +296,7 @@ export async function getUserStylePriors(
   if (!cleanAddr) return null;
 
   const isMockedSql = Boolean((songSql as unknown as { mock?: unknown })?.mock);
-  if (process.env.VITEST && !options?.querySnapshots && !isMockedSql) {
+  if (!runtime.stylePriorsQueryEnabled && !options?.querySnapshots && !isMockedSql) {
     return null;
   }
 

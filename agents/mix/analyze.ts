@@ -134,16 +134,35 @@ const ROLE_TOKENS: ReadonlyArray<{ role: Role; tokens: readonly string[] }> = [
   { role: 'fx', tokens: ['fx', 'sfx', 'riser', 'impact', 'ambience', 'noise'] },
 ];
 
+const ROLE_TOKEN_MAP: ReadonlyMap<string, Role> = new Map(
+  ROLE_TOKENS.flatMap((entry) => entry.tokens.map((token) => [token, entry.role] as const)),
+);
+
+function tokenizeAsciiWords(raw: string): string[] {
+  const words: string[] = [];
+  let start = -1;
+  for (let i = 0; i <= raw.length; i++) {
+    const code = i < raw.length ? raw.charCodeAt(i) : 0;
+    const isAlnum =
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122);
+    if (isAlnum) {
+      if (start === -1) start = i;
+    } else if (start !== -1) {
+      words.push(raw.slice(start, i).toLowerCase());
+      start = -1;
+    }
+  }
+  return words;
+}
+
 export function resolveTrackRole(track: Pick<TrackTelemetry, 'role' | 'name'>): Role {
   if (track.role) return track.role;
-  const words = track.name
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean);
-  for (const entry of ROLE_TOKENS) {
-    if (words.some((w) => entry.tokens.includes(w))) {
-      return entry.role;
-    }
+  const words = tokenizeAsciiWords(track.name);
+  for (const word of words) {
+    const role = ROLE_TOKEN_MAP.get(word);
+    if (role) return role;
   }
   return 'other';
 }
