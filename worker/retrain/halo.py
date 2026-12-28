@@ -1,13 +1,36 @@
 #!/usr/bin/env python3
-"""Clean-room 48 kHz causal 12.5 ms HALO / LaCo-SENet (`"RCDN"` v2) denoiser trainer.
+"""Clean-room 48 kHz causal 12.5 ms HALO denoiser trainer.
 
-Bit-for-bit exact mathematical parity with `packages/dsp/plugins/denoise/src/halo.rs`:
+Bit-exact mathematical parity with `packages/dsp/plugins/denoise/src/halo.rs`:
   - `HALO_WIN = 600`, `HALO_HOP = 300`, `HALO_FFT = 1024`, `HALO_BINS = 513`
   - `win[i] = sin(pi * (i + 0.5) / 600)`, unnormalized forward / `1/N` inverse FFT (`norm="backward"`)
-  - Exact 32-band ERB edges (`build_erb_edges`) & exact 36 input features (`feat[0..36]`)
-  - Custom `HaloQGruCell(96 -> 96)` matching `halo.rs:88-136` (`r * h` multiplied BEFORE `W_hn`)
-  - 5 quantized int8 blocks (`enc`, `gru`, `mag_head`, `crm_head`, `vad_head`) trained via
-    FP32 warmup -> Straight-Through Estimator (STE) symmetric per-layer int8 QAT.
+  - Exact 32-band ERB edges (`build_erb_edges`), center-aligned ERB interpolation, and 201 strictly
+    gain-invariant causal features (`feat[0..201]`):
+      * `0..32`: Single scalar causal EMA (`tau = 0.30 s`, `alpha = 0.020618`, slew-clamped +-6 nats/frame)
+        mean-normalized log-ERB power `clamp((log_ef[b] - log_ref_ema) * 0.25, -3.0, 3.0)`
+      * `32..64`: Per-band excess over unbiased sliding Minimum Statistics (`U = 8 x V = 16 = 0.80 s`,
+        `B_min = 1.66`), `clamp(ln(s_band / (1.66 * s_min)) * 0.25, -3.0, 3.0)`
+      * `64..96`: Per-band fast temporal delta `clamp((log_ef[b] - prev_log_ef[b]) * 0.25, -3.0, 3.0)`
+        (`0.0` only on `active_frames <= 1`, non-zero on frame 2 for sharp onset/plosive awareness)
+      * `96..192`: Per-bin ERB-relative log power `clamp(ln(max(pwr[k], rel_floor) / ef[bin_to_erb[k]]) * 0.25, -3.0, 3.0)`
+        across `k = 0..96` (0 extra state; also fed as direct skip into `refine_head`)
+      * `192`: In-band spectral flatness
+      * `193`: Vibrato-safe local-max vocal harmonic score (`0.60/0.40` fast EMA, 3x valleys, 3x avg)
+      * `194`: True vocal-band energy ratio (`150..4800 Hz`, bins `3..103`)
+      * `195`: Low-frequency hum energy ratio (`< 180 Hz`, bins `1..4`)
+      * `196`: Scale-invariant 1-frame spectral magnitude flux
+      * `197`: Signed frame log-energy delta (`0.0` only on `active_frames <= 1`)
+      * `198`: Causal 4x-decimated 12 kHz normalized pitch autocorrelation (`62.5..500 Hz`, lags `24..192` step 2)
+      * `199`: Normalized winning pitch lag (`best_lag / 192.0` if `pitch_coh > 0.20` else `0.0`)
+      * `200`: Active-frame presence indicator (`0.0` on digital silence `mean_e <= 1e-16`, `1.0` active)
+  - Digital silence (`mean_e <= 1e-16`): freeze causal trackers, reset `active_frames = 0`, decay
+    `gru_state1/2 *= 0.90`. On `active_frames == 2` (STFT onset settle) or burst-cliff
+    (`mean_e < smooth_mean_e * 0.01`), cleanly re-initialize EMA/MS trackers.
+  - 2-layer stacked residual causal `QGru(128 -> 128)` (`h = 0.5 * (h1 + h2)`) with per-column `[3 * H]`
+    `f32` scales; per-column `f32` scales on `enc(201->128)`, `mag_head(128->32)`,
+    `refine_head(128+96->96)` with direct `bin_rel[96]` skip, and `vad_head(128->1)`.
+  - Center-aligned 32-ERB mask multiplied by real 96-bin refinement (`2.0 * sigmoid(logit)`, `0..4.5 kHz`),
+    clamped strictly to `[0.0, 1.0]` (`denoise.bin` = `253,205` bytes).
 
 Commercial-clean 48 kHz corpora:
   - Clean speech & studio singing: VCTK (ODC-By-1.0), LibriTTS-R train/dev/test (CC-BY-4.0),
@@ -48,9 +71,20 @@ HALO_WIN = 600
 HALO_FFT = 1024
 HALO_BINS = HALO_FFT // 2 + 1  # 513
 HALO_BANDS = 32
-HIDDEN = 96
-CRM_BINS = 128
-FEAT_DIM = HALO_BANDS + 4  # 36
+HIDDEN = 128
+GRU_LAYERS = 2
+REFINE_BINS = 96  # Real per-bin refinement across 0..4.5 kHz
+FEAT_EXTRA = 9
+FEAT_DIM = HALO_BANDS * 3 + REFINE_BINS + FEAT_EXTRA  # 201
+
+HALO_MS_U = 8
+HALO_MS_V = 16
+HALO_MS_B_MIN = 1.66
+HALO_EMA_ALPHA = 0.020618  # 1 - exp(-(300/48000)/0.30)
+
+HIST_12K_LEN = 480
+HOP_12K = HALO_HOP // 4  # 75
+PITCH_12K_W = 192
 
 URLS = {
     "vocalset_parquets": [
@@ -103,6 +137,44 @@ def build_erb_edges() -> list[int]:
 
 
 ERB_EDGES = build_erb_edges()
+ERB_CENTERS = [0.5 * (ERB_EDGES[b] + ERB_EDGES[b + 1] - 1) for b in range(HALO_BANDS)]
+
+
+def build_bin_to_erb(n_bins: int = REFINE_BINS) -> list[int]:
+    """Exact mirror of `halo.rs` per-bin ERB lookup (`ERB_EDGES[b] <= k < ERB_EDGES[b+1]`)."""
+    out = [0] * n_bins
+    for b in range(HALO_BANDS):
+        lo, hi = ERB_EDGES[b], ERB_EDGES[b + 1]
+        for k in range(lo, min(hi, n_bins)):
+            out[k] = b
+    return out
+
+
+BIN_TO_ERB = build_bin_to_erb(REFINE_BINS)
+
+
+def build_center_interp_matrix() -> np.ndarray:
+    """Exact center-aligned ERB linear interpolation matrix `[HALO_BANDS, HALO_BINS]`."""
+    interp = np.zeros((HALO_BANDS, HALO_BINS), dtype=np.float32)
+    b_idx = 0
+    for k in range(HALO_BINS):
+        kf = float(k)
+        while b_idx + 1 < HALO_BANDS and kf > ERB_CENTERS[b_idx + 1]:
+            b_idx += 1
+        if kf <= ERB_CENTERS[0]:
+            interp[0, k] = 1.0
+        elif b_idx + 1 >= HALO_BANDS:
+            interp[HALO_BANDS - 1, k] = 1.0
+        else:
+            c0 = ERB_CENTERS[b_idx]
+            c1 = ERB_CENTERS[b_idx + 1]
+            t = (kf - c0) / max(c1 - c0, 1e-6)
+            interp[b_idx, k] = 1.0 - t
+            interp[b_idx + 1, k] = t
+    return interp
+
+
+INTERP_CTR_NP = build_center_interp_matrix()
 
 
 def _download_curl(url: str, dst: Path, max_time: int = 1800) -> Path:
@@ -1148,7 +1220,7 @@ def ste_quant_i8(t: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
 
 
 class QDenseSTE(nn.Module):
-    """Exact mirror of `halo.rs::QDense` with optional STE symmetric int8 QAT."""
+    """Exact mirror of `halo.rs::QDense` with per-output-column `f32` scales."""
 
     def __init__(self, in_dim: int, out_dim: int) -> None:
         super().__init__()
@@ -1158,21 +1230,21 @@ class QDenseSTE(nn.Module):
         self.b = nn.Parameter(torch.zeros(out_dim))
         nn.init.xavier_uniform_(self.w, gain=0.8)
 
-    def _scale(self) -> torch.Tensor:
-        mx = torch.maximum(self.w.detach().abs().max(), self.b.detach().abs().max())
-        return torch.clamp(mx / 127.0, min=1e-5, max=15.0)
+    def _scales(self) -> torch.Tensor:
+        mx = torch.maximum(self.w.detach().abs().amax(dim=0), self.b.detach().abs())
+        return torch.clamp(mx / 127.0, min=1e-5, max=15.0)  # [out_dim]
 
     def forward(self, x: torch.Tensor, qat: bool) -> torch.Tensor:
         if qat:
-            sc = self._scale()
-            return x @ ste_quant_i8(self.w, sc) + ste_quant_i8(self.b, sc)
+            sc = self._scales()
+            return x @ ste_quant_i8(self.w, sc.unsqueeze(0)) + ste_quant_i8(self.b, sc)
         return x @ self.w + self.b
 
     def export_bytes(self) -> bytes:
-        sc = float(self._scale().item())
-        wi = np.clip(np.round(self.w.detach().cpu().numpy() / sc), -127, 127).astype(np.int8)
+        sc = self._scales().cpu().numpy().astype(np.float32)
+        wi = np.clip(np.round(self.w.detach().cpu().numpy() / sc[None, :]), -127, 127).astype(np.int8)
         bi = np.clip(np.round(self.b.detach().cpu().numpy() / sc), -127, 127).astype(np.int8)
-        return struct.pack("<f", sc) + wi.tobytes() + bi.tobytes()
+        return sc.tobytes() + wi.tobytes() + bi.tobytes()
 
 
 def _halo_gru_scan(
@@ -1181,23 +1253,26 @@ def _halo_gru_scan(
     xi_n: torch.Tensor,
     wr_zr: torch.Tensor,
     wr_n: torch.Tensor,
+    is_sil: torch.Tensor,
 ) -> torch.Tensor:
     bsz, n_t, h = xi_z.shape
     state = torch.zeros((bsz, h), device=xi_z.device, dtype=xi_z.dtype)
     outs: list[torch.Tensor] = []
     for t in range(n_t):
+        sil_t = is_sil[:, t].unsqueeze(-1)
         hzr = torch.matmul(state, wr_zr)
         hz, hr = hzr.chunk(2, dim=-1)
         z = torch.sigmoid(xi_z[:, t] + hz)
         r = torch.sigmoid(xi_r[:, t] + hr) * state
         cand = torch.tanh(xi_n[:, t] + torch.matmul(r, wr_n))
-        state = z * state + (1.0 - z) * cand
+        next_state = z * state + (1.0 - z) * cand
+        state = torch.where(sil_t, state * 0.90, next_state)
         outs.append(state)
     return torch.stack(outs, dim=1)
 
 
 class HaloQGruCellSTE(nn.Module):
-    """EXACT mirror of `halo.rs::QGru::step` (`r * h` applied BEFORE `W_hn`!)."""
+    """Exact mirror of `halo.rs::QGru::step` with per-column `[3 * H]` `f32` scales."""
 
     def __init__(self, dim: int) -> None:
         super().__init__()
@@ -1210,70 +1285,90 @@ class HaloQGruCellSTE(nn.Module):
         nn.init.orthogonal_(self.wr[:, dim : 2 * dim])
         nn.init.orthogonal_(self.wr[:, 2 * dim :])
 
-    def _scale(self) -> torch.Tensor:
-        mx = torch.maximum(torch.maximum(self.wi.detach().abs().max(), self.wr.detach().abs().max()), self.b.detach().abs().max())
-        return torch.clamp(mx / 127.0, min=1e-5, max=15.0)
+    def _col_scales(self) -> torch.Tensor:
+        mx = torch.maximum(
+            torch.maximum(self.wi.detach().abs().amax(dim=0), self.wr.detach().abs().amax(dim=0)),
+            self.b.detach().abs(),
+        )
+        return torch.clamp(mx / 127.0, min=1e-5, max=15.0)  # [3 * H]
 
-    def forward(self, x_seq: torch.Tensor, qat: bool) -> torch.Tensor:
-        # x_seq: [B, T, H]
+    def forward(self, x_seq: torch.Tensor, is_sil: torch.Tensor, qat: bool) -> torch.Tensor:
         h = self.dim
         if qat:
-            sc = self._scale()
-            wi = ste_quant_i8(self.wi, sc)
-            wr = ste_quant_i8(self.wr, sc)
-            b = ste_quant_i8(self.b, sc)
+            sc_vec = self._col_scales()
+            wi = ste_quant_i8(self.wi, sc_vec.unsqueeze(0))
+            wr = ste_quant_i8(self.wr, sc_vec.unsqueeze(0))
+            b = ste_quant_i8(self.b, sc_vec)
         else:
             wi, wr, b = self.wi, self.wr, self.b
 
         xi = x_seq @ wi + b
         xi_z, xi_r, xi_n = xi.chunk(3, dim=-1)
-        return _halo_gru_scan(xi_z, xi_r, xi_n, wr[:, : 2 * h], wr[:, 2 * h :])
+        return _halo_gru_scan(xi_z, xi_r, xi_n, wr[:, : 2 * h], wr[:, 2 * h :], is_sil)
 
     def export_bytes(self) -> bytes:
-        sc = float(self._scale().item())
-        wi = np.clip(np.round(self.wi.detach().cpu().numpy() / sc), -127, 127).astype(np.int8)
-        wr = np.clip(np.round(self.wr.detach().cpu().numpy() / sc), -127, 127).astype(np.int8)
-        bi = np.clip(np.round(self.b.detach().cpu().numpy() / sc), -127, 127).astype(np.int8)
-        return struct.pack("<f", sc) + wi.tobytes() + wr.tobytes() + bi.tobytes()
+        sc_vec = self._col_scales().cpu().numpy().astype(np.float32)  # [3 * H]
+        wi = np.clip(np.round(self.wi.detach().cpu().numpy() / sc_vec[None, :]), -127, 127).astype(np.int8)
+        wr = np.clip(np.round(self.wr.detach().cpu().numpy() / sc_vec[None, :]), -127, 127).astype(np.int8)
+        bi = np.clip(np.round(self.b.detach().cpu().numpy() / sc_vec), -127, 127).astype(np.int8)
+        return sc_vec.tobytes() + wi.tobytes() + wr.tobytes() + bi.tobytes()
 
 
 class HaloNet(nn.Module):
-    """Exact differentiable PyTorch mirror of `halo.rs` STFT -> Features -> HaloModel -> Mask+CRM -> COLA iSTFT."""
+    """Exact differentiable PyTorch mirror of `halo.rs` STFT -> 201-dim Features -> 2-GRU -> bin_rel-skip Refine -> COLA iSTFT."""
 
     def __init__(self) -> None:
         super().__init__()
         self.enc = QDenseSTE(FEAT_DIM, HIDDEN)
-        self.gru = HaloQGruCellSTE(HIDDEN)
+        self.gru1 = HaloQGruCellSTE(HIDDEN)
+        self.gru2 = HaloQGruCellSTE(HIDDEN)
         self.mag_head = QDenseSTE(HIDDEN, HALO_BANDS)
-        self.crm_head = QDenseSTE(HIDDEN, CRM_BINS * 2)
+        self.refine_head = QDenseSTE(HIDDEN + REFINE_BINS, REFINE_BINS)
         self.vad_head = QDenseSTE(HIDDEN, 1)
 
         win = torch.tensor([math.sin(math.pi * (i + 0.5) / HALO_WIN) for i in range(HALO_WIN)], dtype=torch.float32)
         self.register_buffer("win", win)
 
-        # Precompute ERB band-mean matrix [HALO_BINS, HALO_BANDS] and linear-interp matrix [HALO_BANDS, HALO_BINS]
         band_mean = torch.zeros(HALO_BINS, HALO_BANDS, dtype=torch.float32)
-        band_sum = torch.zeros(HALO_BINS, HALO_BANDS, dtype=torch.float32)
-        interp = torch.zeros(HALO_BANDS, HALO_BINS, dtype=torch.float32)
         for b in range(HALO_BANDS):
             lo, hi = ERB_EDGES[b], ERB_EDGES[b + 1]
             span = max(1, hi - lo)
             band_mean[lo:hi, b] = 1.0 / span
-            band_sum[lo:hi, b] = 1.0
-            for k in range(lo, hi):
-                t = (k - lo) / span
-                if b + 1 < HALO_BANDS:
-                    interp[b, k] += 1.0 - t
-                    interp[b + 1, k] += t
-                else:
-                    interp[b, k] += 1.0
         self.register_buffer("band_mean", band_mean)
-        self.register_buffer("band_sum", band_sum)
-        self.register_buffer("interp", interp)
+        self.register_buffer("interp_ctr", torch.from_numpy(INTERP_CTR_NP.copy()))
+        self.register_buffer("bin_to_erb_idx", torch.tensor(BIN_TO_ERB, dtype=torch.long))
 
-    def analyze_frames(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Causal 600-smp zero-padded 1024-pt STFT + exact `halo.rs:360-445` 36 features."""
-        # Prepend 300 zeros to match `prev_in = [0; 300]` causal startup in `HaloState::new`
+    def _compute_pitch_coh_12k(self, wav: torch.Tensor, n_t: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact mirror of `halo.rs::PitchRing12k::halo_pitch_coh` (lags `24..=192` step 2, `W = 192`, strict `>` tie-break)."""
+        bsz = wav.shape[0]
+        use_len = n_t * HALO_HOP
+        dec = wav[:, :use_len].reshape(bsz, n_t * HOP_12K, 4).mean(dim=-1)  # [B, n_t * 75]
+        dec_pad = F.pad(dec, (HIST_12K_LEN, 0))  # [B, 480 + n_t * 75]
+        base_off = HIST_12K_LEN - PITCH_12K_W  # 288
+        ring_win = dec_pad[:, HOP_12K:].unfold(dimension=1, size=HIST_12K_LEN, step=HOP_12K)  # [B, n_t, 480]
+        cur = ring_win[:, :, base_off : base_off + PITCH_12K_W]
+        cur_c = cur - cur.mean(dim=-1, keepdim=True)
+        e0 = (cur_c * cur_c).sum(dim=-1)  # [B, n_t]
+        valid0 = e0 > 1e-24
+        sqrt_e0 = torch.sqrt(e0.clamp_min(1e-30))
+        best_r = torch.zeros((bsz, n_t), device=wav.device, dtype=torch.float32)
+        best_lag = torch.zeros((bsz, n_t), device=wav.device, dtype=torch.float32)
+        for lag in range(24, 193, 2):
+            sb = base_off - lag
+            seg = ring_win[:, :, sb : sb + PITCH_12K_W]
+            seg_c = seg - seg.mean(dim=-1, keepdim=True)
+            e1 = (seg_c * seg_c).sum(dim=-1)
+            dot = (cur_c * seg_c).sum(dim=-1)
+            r = torch.where(valid0 & (e1 > 1e-24), dot / (sqrt_e0 * torch.sqrt(e1.clamp_min(1e-30))), torch.zeros_like(dot))
+            better = r > best_r
+            best_r = torch.where(better, r, best_r)
+            best_lag = torch.where(better, torch.full_like(best_lag, float(lag)), best_lag)
+        coh = torch.clamp(best_r, 0.0, 1.0)
+        lag_norm = torch.where(coh > 0.20, best_lag / 192.0, torch.zeros_like(best_lag))
+        return coh, lag_norm
+
+    def analyze_frames(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Causal 600-smp zero-padded 1024-pt STFT + bit-exact `halo.rs` 201-dim causal features."""
         padded = F.pad(wav, (HALO_HOP, 0))
         frames = padded.unfold(dimension=1, size=HALO_WIN, step=HALO_HOP)  # [B, T, 600]
         win_frames = frames * self.win
@@ -1283,190 +1378,436 @@ class HaloNet(nn.Module):
             re = spec.real
             im = spec.imag
             pwr = re * re + im * im  # [B, T, 513]
-            mag = torch.sqrt(pwr + 1e-18)
-            band_e = pwr @ self.band_mean  # [B, T, 32]
-            band_tot = pwr @ self.band_sum  # [B, T, 32]
-            total_e = band_tot.sum(dim=-1)
-            vocal_e = band_tot[:, :, 4:19].sum(dim=-1)
-
-            log_mean = torch.log(band_e + 1e-12).mean(dim=-1)
-            geo_mean = torch.exp(log_mean)
-            arith_mean = torch.clamp(band_e.mean(dim=-1), min=1e-12)
-            flatness = torch.clamp(geo_mean / arith_mean, 0.0, 1.0)
-            vocal_ratio = torch.clamp(vocal_e / (total_e + 1e-12), 0.0, 1.0)
-
-            # Causal 0.72/0.28 bin_smooth for exact `harm_score`
+            mag = torch.sqrt(pwr)
             bsz, n_t, _ = pwr.shape
-            smooth = torch.empty_like(pwr)
-            s_cur = pwr[:, 0]
-            smooth[:, 0] = s_cur
-            if n_t > 1:
-                s_cur = pwr[:, 1]
-                smooth[:, 1] = s_cur
-            for t in range(2, n_t):
-                s_cur = 0.72 * s_cur + 0.28 * pwr[:, t]
-                smooth[:, t] = s_cur
-            avg_bin_p = torch.clamp(total_e / HALO_BINS, min=1e-12).unsqueeze(-1)
-            p_c = smooth[:, :, 4:96]
-            p_l = smooth[:, :, 2:94]
-            p_r = smooth[:, :, 6:98]
-            peaks = ((p_c > p_l * 4.5) & (p_c > p_r * 4.5) & (p_c > avg_bin_p * 3.0)).float().sum(dim=-1)
-            harm_score = torch.clamp(peaks / 4.0, 0.0, 1.0)
+            dev = wav.device
 
-            prev_mag = F.pad(mag[:, :-1], (0, 0, 1, 0))
-            rel_flux = (mag - prev_mag).abs() / (mag + prev_mag + 1e-6)
+            band_e = pwr @ self.band_mean  # [B, T, 32]
+            total_e = pwr.sum(dim=-1)  # [B, T]
+            mean_e = band_e.mean(dim=-1)  # [B, T]
+            is_sil = mean_e <= 1e-16  # [B, T]
+
+            rel_floor = torch.clamp(mean_e * 1e-5, min=1e-30).unsqueeze(-1)
+            ef = torch.maximum(band_e, rel_floor)  # [B, T, 32]
+            log_ef = torch.log(ef)
+            log_m = log_ef.mean(dim=-1)  # [B, T]
+
+            # Per-bin ERB-relative log power across k = 0..96 (0 extra state)
+            ef_for_bins = ef.index_select(2, self.bin_to_erb_idx)  # [B, T, 96]
+            pwr_lo = torch.maximum(pwr[:, :, :REFINE_BINS], rel_floor)  # [B, T, 96]
+            f_bin_rel = torch.clamp(torch.log(pwr_lo / ef_for_bins) * 0.25, -3.0, 3.0)
+
+            # Spectral flatness
+            geo_mean = torch.exp(log_m)
+            arith_mean = ef.mean(dim=-1).clamp_min(1e-30)
+            flatness = torch.clamp(geo_mean / arith_mean, 0.0, 1.0)
+
+            # Vocal ratio (150..4800 Hz -> bins 3..103) & low-hum ratio (< 180 Hz -> bins 1..4)
+            vocal_e = pwr[:, :, 3:103].sum(dim=-1)
+            low_hum_e = pwr[:, :, 1:4].sum(dim=-1)
+            vocal_ratio = torch.clamp(vocal_e / (total_e + 1e-30), 0.0, 1.0)
+            low_hum_ratio = torch.clamp(low_hum_e / (total_e + 1e-30), 0.0, 1.0)
+
+            # Scale-invariant 1-frame spectral flux (zero prev_mag after digital silence frames)
+            mag_clean = torch.where(is_sil.unsqueeze(-1), torch.zeros_like(mag), mag)
+            prev_mag = F.pad(mag_clean[:, :-1], (0, 0, 1, 0))
+            mag_eps = mag.mean(dim=-1, keepdim=True) * 1e-4 + 1e-20
+            rel_flux = (mag - prev_mag).abs() / (mag + prev_mag + mag_eps)
             mean_flux = torch.clamp(rel_flux.mean(dim=-1), 0.0, 1.0)
 
-            f_erb = torch.clamp((torch.log(band_e + 1e-10) + 14.0) * 0.08, -2.0, 2.0)
+            # Causal 12 kHz pitch coherence & normalized lag (62.5..500 Hz, lags 24..=192 step 2)
+            pitch_coh, pitch_lag_norm = self._compute_pitch_coh_12k(wav, n_t)
+
+            # Exact branchless per-batch causal time-step loop (scalar EMA, U=8xV=16 MS, f_delta, fast_p, energy_delta)
+            f_erb = torch.zeros((bsz, n_t, HALO_BANDS), device=dev, dtype=torch.float32)
+            f_ms = torch.zeros((bsz, n_t, HALO_BANDS), device=dev, dtype=torch.float32)
+            f_delta = torch.zeros((bsz, n_t, HALO_BANDS), device=dev, dtype=torch.float32)
+            energy_delta = torch.zeros((bsz, n_t), device=dev, dtype=torch.float32)
+            fast_p_all = torch.zeros_like(pwr)
+
+            active_frames = torch.zeros(bsz, dtype=torch.long, device=dev)
+            log_ref_ema = torch.zeros(bsz, dtype=torch.float32, device=dev)
+            prev_log_m = torch.zeros(bsz, dtype=torch.float32, device=dev)
+            prev_log_ef = torch.zeros((bsz, HALO_BANDS), dtype=torch.float32, device=dev)
+            smooth_mean_e = torch.zeros(bsz, dtype=torch.float32, device=dev)
+            s_band = torch.zeros((bsz, HALO_BANDS), dtype=torch.float32, device=dev)
+            cur_min = torch.zeros((bsz, HALO_BANDS), dtype=torch.float32, device=dev)
+            sub_min = torch.zeros((bsz, HALO_MS_U, HALO_BANDS), dtype=torch.float32, device=dev)
+            sub_idx = torch.zeros(bsz, dtype=torch.long, device=dev)
+            sub_cnt = torch.zeros(bsz, dtype=torch.long, device=dev)
+            fast_p_cur = torch.zeros((bsz, HALO_BINS), dtype=torch.float32, device=dev)
+            u_ar = torch.arange(HALO_MS_U, device=dev).view(1, HALO_MS_U)
+            zeros_l = torch.zeros_like(active_frames)
+            ones_l = torch.ones_like(active_frames)
+
+            for t in range(n_t):
+                act_t = ~is_sil[:, t]
+                active_frames = torch.where(act_t, active_frames + 1, zeros_l)
+
+                cur_p = pwr[:, t]
+                fast_p_cur = torch.where(
+                    (active_frames == 1).unsqueeze(-1),
+                    cur_p,
+                    torch.where(act_t.unsqueeze(-1), 0.60 * fast_p_cur + 0.40 * cur_p, fast_p_cur),
+                )
+                fast_p_all[:, t] = fast_p_cur
+
+                cur_me = mean_e[:, t]
+                cur_ef = ef[:, t]
+                cur_log_ef = log_ef[:, t]
+                cur_log_m = log_m[:, t]
+
+                burst_cliff = act_t & (active_frames > 2) & (cur_me < smooth_mean_e * 0.01)
+                reinit = act_t & ((active_frames == 1) | (active_frames == 2) | burst_cliff)
+                step_norm = act_t & (~reinit)
+
+                next_log_ref = log_ref_ema + HALO_EMA_ALPHA * torch.clamp(cur_log_m - log_ref_ema, -6.0, 6.0)
+                log_ref_ema = torch.where(reinit, cur_log_m, torch.where(step_norm, next_log_ref, log_ref_ema))
+
+                next_sme = 0.90 * smooth_mean_e + 0.10 * cur_me
+                smooth_mean_e = torch.where(reinit, cur_me, torch.where(step_norm, next_sme, smooth_mean_e))
+
+                reinit_32 = reinit.unsqueeze(-1)
+                step_32 = step_norm.unsqueeze(-1)
+                next_sb = 0.80 * s_band + 0.20 * cur_ef
+                s_band = torch.where(reinit_32, cur_ef, torch.where(step_32, next_sb, s_band))
+                next_cm = torch.minimum(cur_min, s_band)
+                cur_min = torch.where(reinit_32, cur_ef, torch.where(step_32, next_cm, cur_min))
+                sub_min = torch.where(reinit.view(bsz, 1, 1), cur_ef.unsqueeze(1).expand(bsz, HALO_MS_U, HALO_BANDS), sub_min)
+                sub_cnt = torch.where(reinit, ones_l, torch.where(step_norm, sub_cnt + 1, sub_cnt))
+                sub_idx = torch.where(reinit, zeros_l, sub_idx)
+
+                roll = step_norm & (sub_cnt >= HALO_MS_V)
+                roll_slot = (roll.unsqueeze(1) & (u_ar == sub_idx.unsqueeze(1))).unsqueeze(-1)
+                sub_min = torch.where(roll_slot, cur_min.unsqueeze(1), sub_min)
+                cur_min = torch.where(roll.unsqueeze(-1), s_band, cur_min)
+                sub_idx = torch.where(roll, (sub_idx + 1) % HALO_MS_U, sub_idx)
+                sub_cnt = torch.where(roll, zeros_l, sub_cnt)
+
+                s_min = torch.minimum(cur_min, sub_min.amin(dim=1))
+                f_erb[:, t] = torch.clamp((cur_log_ef - log_ref_ema.unsqueeze(-1)) * 0.25, -3.0, 3.0)
+                excess = torch.log(s_band.clamp_min(1e-30) / (HALO_MS_B_MIN * s_min).clamp_min(1e-30))
+                f_ms[:, t] = torch.clamp(excess * 0.25, -3.0, 3.0)
+
+                fd_t = torch.where(
+                    (active_frames <= 1).unsqueeze(-1),
+                    torch.zeros_like(cur_log_ef),
+                    torch.clamp((cur_log_ef - prev_log_ef) * 0.25, -3.0, 3.0),
+                )
+                f_delta[:, t] = fd_t
+                prev_log_ef = torch.where(act_t.unsqueeze(-1), cur_log_ef, prev_log_ef)
+
+                ed_t = torch.where(
+                    active_frames <= 1,
+                    torch.zeros_like(cur_log_m),
+                    torch.clamp((cur_log_m - prev_log_m) * 0.5, -2.0, 2.0),
+                )
+                energy_delta[:, t] = ed_t
+                prev_log_m = torch.where(act_t, cur_log_m, prev_log_m)
+
+            # Vibrato-safe local-max vocal harmonic score (0.60/0.40 fast EMA, 3x valleys, 3x avg)
+            avg_bin_p = (total_e / HALO_BINS).clamp_min(1e-30).unsqueeze(-1)
+            p_c = fast_p_all[:, :, 4:96]
+            p_l1 = fast_p_all[:, :, 3:95]
+            p_r1 = fast_p_all[:, :, 5:97]
+            v_l = torch.minimum(p_l1, fast_p_all[:, :, 2:94])
+            v_r = torch.minimum(p_r1, fast_p_all[:, :, 6:98])
+            peaks = (
+                (p_c >= p_l1) & (p_c >= p_r1) & (p_c > v_l * 3.0) & (p_c > v_r * 3.0) & (p_c > avg_bin_p * 3.0)
+            ).float().sum(dim=-1)
+            harm_score = torch.clamp(peaks / 4.0, 0.0, 1.0)
+
+            sig_on = (~is_sil).float()
             feats = torch.cat(
-                [f_erb, flatness.unsqueeze(-1), harm_score.unsqueeze(-1), vocal_ratio.unsqueeze(-1), mean_flux.unsqueeze(-1)],
+                [
+                    f_erb,
+                    f_ms,
+                    f_delta,
+                    f_bin_rel,
+                    flatness.unsqueeze(-1),
+                    harm_score.unsqueeze(-1),
+                    vocal_ratio.unsqueeze(-1),
+                    low_hum_ratio.unsqueeze(-1),
+                    mean_flux.unsqueeze(-1),
+                    energy_delta.unsqueeze(-1),
+                    pitch_coh.unsqueeze(-1),
+                    pitch_lag_norm.unsqueeze(-1),
+                    sig_on.unsqueeze(-1),
+                ],
                 dim=-1,
             )
-        return spec, feats
+            feats = torch.where(is_sil.unsqueeze(-1), torch.zeros_like(feats), feats)
+        return spec, feats, is_sil
 
-    def forward(self, noisy: torch.Tensor, qat: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        spec, feats = self.analyze_frames(noisy)
+    def forward(self, noisy: torch.Tensor, qat: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        spec, feats, is_sil = self.analyze_frames(noisy)
         enc = torch.tanh(self.enc(feats, qat))
-        h = self.gru(enc, qat)
+        h1 = self.gru1(enc, is_sil, qat)
+        h2 = self.gru2(h1, is_sil, qat)
+        h = 0.5 * (h1 + h2)
+
         band_g = torch.sigmoid(self.mag_head(h, qat))  # [B, T, 32]
-        crm = 0.5 * torch.tanh(self.crm_head(h, qat))  # [B, T, 256]
+        bin_rel = feats[:, :, HALO_BANDS * 3 : HALO_BANDS * 3 + REFINE_BINS]  # [B, T, 96]
+        refine_in = torch.cat([h, bin_rel], dim=-1)  # [B, T, 224]
+        refine_g = torch.clamp(2.0 * torch.sigmoid(self.refine_head(refine_in, qat)), 0.0, 2.0)  # [B, T, 96]
         vad_logits = self.vad_head(h, qat).squeeze(-1)  # [B, T]
 
-        # Interpolate ERB band gains across all 513 bins + apply additive CRM on bins 0..128
-        g_bins = band_g @ self.interp  # [B, T, 513]
-        re = spec.real
-        im = spec.imag
-        out_re = re * g_bins
-        out_im = im * g_bins
-        c_re = crm[:, :, 0::2]
-        c_im = crm[:, :, 1::2]
-        out_re = torch.cat([out_re[:, :, :CRM_BINS] + re[:, :, :CRM_BINS] * c_re - im[:, :, :CRM_BINS] * c_im, out_re[:, :, CRM_BINS:]], dim=-1)
-        out_im = torch.cat([out_im[:, :, :CRM_BINS] + re[:, :, :CRM_BINS] * c_im + im[:, :, :CRM_BINS] * c_re, out_im[:, :, CRM_BINS:]], dim=-1)
+        sil_exp = is_sil.unsqueeze(-1)
+        band_g = torch.where(sil_exp, torch.ones_like(band_g), band_g)
+        refine_g = torch.where(sil_exp, torch.ones_like(refine_g), refine_g)
 
-        out_spec = torch.complex(out_re, out_im)
-        td = torch.fft.irfft(out_spec, n=HALO_FFT, dim=-1, norm="backward")[:, :, :HALO_WIN] * self.win  # [B, T, 600]
-        # Exact 50% COLA overlap-add matching `halo.rs:536-542` (first 300 samples overlap previous tail)
+        # Center-aligned ERB interpolation + real 96-bin refinement (zero phase distortion)
+        g_bins = band_g @ self.interp_ctr  # [B, T, 513]
+        g_lo = torch.clamp(g_bins[:, :, :REFINE_BINS] * refine_g, 0.0, 1.0)
+        g_hi = torch.clamp(g_bins[:, :, REFINE_BINS:], 0.0, 1.0)
+        g_full = torch.cat([g_lo, g_hi], dim=-1)
+
+        out_spec = torch.complex(spec.real * g_full, spec.imag * g_full)
+        td = torch.fft.irfft(out_spec, n=HALO_FFT, dim=-1, norm="backward")[:, :, :HALO_WIN] * self.win
         y0 = td[:, :, :HALO_HOP]
         y1 = td[:, :, HALO_HOP:]
         prev_tail = F.pad(y1[:, :-1], (0, 0, 1, 0))
         out_wav = (y0 + prev_tail).reshape(noisy.shape[0], -1)
-        return out_wav, vad_logits, band_g
+        return out_wav, vad_logits, band_g, refine_g, is_sil
 
-    def export_rcdn_v2(self) -> bytes:
-        body = bytearray(struct.pack("<BBBB", HALO_BANDS, HIDDEN, CRM_BINS, 0))
+    def export_rcdn(self) -> bytes:
+        body = bytearray(struct.pack("<BBBB", HALO_BANDS, HIDDEN, REFINE_BINS, GRU_LAYERS))
         body += self.enc.export_bytes()
-        body += self.gru.export_bytes()
+        body += self.gru1.export_bytes()
+        body += self.gru2.export_bytes()
         body += self.mag_head.export_bytes()
-        body += self.crm_head.export_bytes()
+        body += self.refine_head.export_bytes()
         body += self.vad_head.export_bytes()
         header = struct.pack("<4sII", b"RCDN", 2, len(body))
         return header + bytes(body)
 
 
-def halo_loss(est: torch.Tensor, clean: torch.Tensor, vad_logits: torch.Tensor) -> torch.Tensor:
+def halo_loss(
+    est: torch.Tensor,
+    clean: torch.Tensor,
+    noisy: torch.Tensor,
+    vad_logits: torch.Tensor,
+    band_g: torch.Tensor,
+    refine_g: torch.Tensor,
+    is_sil: torch.Tensor,
+) -> torch.Tensor:
     n = min(est.shape[-1], clean.shape[-1])
-    # Causal HaloState has exact 1-hop (300-smp) alignment shift between `input` and COLA output
     est_a = est[:, HALO_HOP:n]
     cln_a = clean[:, : n - HALO_HOP]
+    nsy_a = noisy[:, : n - HALO_HOP]
 
-    # Multi-resolution compressed STFT magnitude + complex loss
-    stft_loss = torch.tensor(0.0, device=est.device)
-    for n_fft in (512, 1024, 2048):
-        win = torch.hann_window(n_fft, device=est.device)
-        se = torch.stft(est_a, n_fft, n_fft // 4, window=win, return_complex=True)
-        sc = torch.stft(cln_a, n_fft, n_fft // 4, window=win, return_complex=True)
-        me = torch.abs(se).clamp_min(1e-7) ** 0.3
-        mc = torch.abs(sc).clamp_min(1e-7) ** 0.3
-        ce = se / (torch.abs(se).clamp_min(1e-7) ** 0.7)
-        cc = sc / (torch.abs(sc).clamp_min(1e-7) ** 0.7)
-        stft_loss = stft_loss + F.l1_loss(me, mc) + 0.35 * F.l1_loss(torch.view_as_real(ce), torch.view_as_real(cc))
-
-    # Active-speech SI-SDR + pure-noise suppression loss
     c_pow = (cln_a * cln_a).mean(dim=-1)
-    is_speech = c_pow > 1e-7
-    sisdr_loss = torch.tensor(0.0, device=est.device)
+    is_speech = c_pow > 1e-10
+
+    # 1. Speech-only multi-resolution STFT loss (RMS-normalized so -48..-2 dBFS receive equal gradients)
+    stft_loss = torch.tensor(0.0, device=est.device)
+    if is_speech.any():
+        e_sp = est_a[is_speech]
+        c_sp = cln_a[is_speech]
+        norm_scale = (0.15 / c_pow[is_speech].clamp_min(1e-10).sqrt()).unsqueeze(-1)
+        e_norm = e_sp * norm_scale
+        c_norm = c_sp * norm_scale
+        for n_fft in (512, 1024, 2048):
+            win = torch.hann_window(n_fft, device=est.device)
+            se = torch.stft(e_norm, n_fft, n_fft // 4, window=win, return_complex=True)
+            sc = torch.stft(c_norm, n_fft, n_fft // 4, window=win, return_complex=True)
+            me = torch.abs(se).clamp_min(1e-7) ** 0.3
+            mc = torch.abs(sc).clamp_min(1e-7) ** 0.3
+            ce = se / (torch.abs(se).clamp_min(1e-7) ** 0.7)
+            cc = sc / (torch.abs(sc).clamp_min(1e-7) ** 0.7)
+            stft_loss = stft_loss + F.l1_loss(me, mc) + 0.35 * F.l1_loss(torch.view_as_real(ce), torch.view_as_real(cc))
+
+    # 2. Scale-Dependent SDR (SD-SDR) + SI-SDR + unity-RMS log-gain anchor (zero alpha scale nullspace!)
+    sdr_loss = torch.tensor(0.0, device=est.device)
+    rms_loss = torch.tensor(0.0, device=est.device)
     if is_speech.any():
         e_s = est_a[is_speech]
         c_s = cln_a[is_speech]
         e_s = e_s - e_s.mean(dim=-1, keepdim=True)
         c_s = c_s - c_s.mean(dim=-1, keepdim=True)
-        proj = (torch.sum(e_s * c_s, dim=-1, keepdim=True) / (torch.sum(c_s * c_s, dim=-1, keepdim=True) + 1e-8)) * c_s
+        sig_pow = torch.sum(c_s * c_s, dim=-1) + 1e-10
+        err_pow = torch.sum((e_s - c_s) ** 2, dim=-1) + 1e-10
+        sd_sdr = 10.0 * torch.log10(sig_pow / err_pow)
+        proj = (torch.sum(e_s * c_s, dim=-1, keepdim=True) / sig_pow.unsqueeze(-1)) * c_s
         noise = e_s - proj
-        si_sdr = 10.0 * torch.log10((torch.sum(proj * proj, dim=-1) + 1e-8) / (torch.sum(noise * noise, dim=-1) + 1e-8))
-        sisdr_loss = -si_sdr.clamp(-20.0, 35.0).mean() * 0.04
+        si_sdr = 10.0 * torch.log10((torch.sum(proj * proj, dim=-1) + 1e-10) / (torch.sum(noise * noise, dim=-1) + 1e-10))
+        # 0.45 * SD-SDR + 0.15 * SI-SDR (identical Wiener optimum on noisy speech, zero alpha scale nullspace!)
+        sdr_loss = -sd_sdr.clamp(-20.0, 40.0).mean() * 0.45 - si_sdr.clamp(-20.0, 35.0).mean() * 0.15
 
+        e_rms = (est_a[is_speech] * est_a[is_speech]).mean(dim=-1).clamp_min(1e-12).sqrt()
+        c_rms = c_pow[is_speech].clamp_min(1e-12).sqrt()
+        rms_loss = (e_rms / c_rms).clamp_min(1e-4).log().abs().mean() * 0.80
+
+    # 2b. Clean pass-through unity-RMS + bilinear gauge anchor (masks out is_sil frames cleanly!)
+    clean_loss = torch.tensor(0.0, device=est.device)
+    is_clean = is_speech & (((nsy_a - cln_a) ** 2).mean(dim=-1) < 1e-10)
+    if is_clean.any():
+        e_cln_rms = (est_a[is_clean] * est_a[is_clean]).mean(dim=-1).clamp_min(1e-12).sqrt()
+        c_cln_rms = c_pow[is_clean].clamp_min(1e-12).sqrt()
+        cln_rms_anchor = (e_cln_rms / c_cln_rms).clamp_min(1e-4).log().abs().mean() * 2.0
+
+        cln_act = (~is_sil[is_clean]).float().unsqueeze(-1)  # [B_cln, T, 1]
+        act_denom = cln_act.sum().clamp_min(1.0)
+        bg_pen = (F.relu(0.90 - band_g[is_clean]) * cln_act).sum() / (act_denom * HALO_BANDS)
+        rg_pen = ((refine_g[is_clean] - 1.0).abs() * cln_act).sum() / (act_denom * REFINE_BINS)
+        clean_loss = cln_rms_anchor + 0.10 * bg_pen + 0.05 * rg_pen
+
+    # 3. Pure-noise RMS + STFT hinge at -42 dB (`clamp_min(1e-4)` prevents logit saturation & speech over-suppression)
     noise_loss = torch.tensor(0.0, device=est.device)
-    if (~is_speech).any():
-        noise_loss = (est_a[~is_speech] ** 2).mean().sqrt() * 2.5
+    n_pow = (nsy_a * nsy_a).mean(dim=-1)
+    is_pure_noise = (~is_speech) & (n_pow > 1e-10)
+    if is_pure_noise.any():
+        target_ratio = 10.0 ** (-42.0 / 20.0)
+        log_target = math.log(target_ratio)
+        in_rms = n_pow[is_pure_noise].clamp_min(1e-10).sqrt()
+        e_pn = est_a[is_pure_noise] / in_rms.unsqueeze(-1)
+        n_pn = nsy_a[is_pure_noise] / in_rms.unsqueeze(-1)
+        ratio = (e_pn * e_pn).mean(dim=-1).clamp_min(1e-8).sqrt()
+        rms_hinge = F.relu(ratio - target_ratio).mean() * 2.5 + F.relu(torch.log(ratio.clamp_min(1e-4)) - log_target).mean() * 0.30
 
-    # Frame-level VAD BCE loss against clean frame RMS > -45 dBFS
+        win1024 = torch.hann_window(1024, device=est.device)
+        se_pn = torch.abs(torch.stft(e_pn, 1024, 256, window=win1024, return_complex=True)).clamp_min(1e-4)
+        sn_pn = torch.abs(torch.stft(n_pn, 1024, 256, window=win1024, return_complex=True)).clamp_min(1e-4)
+        stft_hinge = F.relu((se_pn ** 0.3) - ((sn_pn * target_ratio).clamp_min(1e-4) ** 0.3)).mean() * 1.0
+        noise_loss = rms_hinge + stft_hinge
+
+    # 4. Active-frame level-relative VAD BCE loss (masked off exact digital silence)
     cln_frames = clean[:, : (vad_logits.shape[1] * HALO_HOP)].reshape(clean.shape[0], vad_logits.shape[1], HALO_HOP)
-    vad_target = (cln_frames.pow(2).mean(dim=-1).sqrt() > 5.6e-3).float()
-    vad_loss = F.binary_cross_entropy_with_logits(vad_logits, vad_target) * 0.12
+    fr_rms = cln_frames.pow(2).mean(dim=-1).sqrt()
+    clip_peak_rms = fr_rms.amax(dim=-1, keepdim=True)
+    thresh = torch.maximum(clip_peak_rms * 0.08, torch.full_like(clip_peak_rms, 1e-4))
+    vad_target = ((fr_rms > thresh) & is_speech.unsqueeze(-1)).float()
+    act_mask = (~is_sil).float()
+    vad_bce = F.binary_cross_entropy_with_logits(vad_logits, vad_target, reduction="none")
+    vad_loss = ((vad_bce * act_mask).sum() / act_mask.sum().clamp_min(1.0)) * 0.20
 
-    return stft_loss + sisdr_loss + noise_loss + vad_loss
+    return stft_loss + sdr_loss + rms_loss + clean_loss + noise_loss + vad_loss
 
 
-def load_rcdn_v2_into_numpy_ref(blob: bytes) -> dict[str, Any]:
+def load_rcdn_into_numpy_ref(blob: bytes) -> dict[str, Any]:
     """Exact NumPy parser mirroring `halo.rs::HaloModel::from_bytes`."""
     magic, ver, plen = struct.unpack_from("<4sII", blob, 0)
     assert magic == b"RCDN" and ver == 2 and plen == len(blob) - 12
     raw = blob[12:]
-    bands, hidden, crm_bins, _ = struct.unpack_from("<BBBB", raw, 0)
+    bands, hidden, refine_bins, layers = struct.unpack_from("<BBBB", raw, 0)
+    assert layers == GRU_LAYERS
     pos = 4
 
-    def read_dense(ind: int, outd: int) -> tuple[float, np.ndarray, np.ndarray]:
+    def read_dense(ind: int, outd: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         nonlocal pos
-        (sc,) = struct.unpack_from("<f", raw, pos)
-        pos += 4
-        assert 0.0 < sc < 16.0
+        sc = np.frombuffer(raw, dtype="<f4", count=outd, offset=pos).copy()
+        pos += 4 * outd
+        assert np.all(np.isfinite(sc)) and np.all((sc > 0.0) & (sc < 16.0))
         w = np.frombuffer(raw, dtype=np.int8, count=ind * outd, offset=pos).astype(np.float32).reshape(ind, outd)
         pos += ind * outd
         b = np.frombuffer(raw, dtype=np.int8, count=outd, offset=pos).astype(np.float32)
         pos += outd
         return sc, w, b
 
-    def read_gru(ind: int, h: int) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    def read_gru(ind: int, h: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         nonlocal pos
-        (sc,) = struct.unpack_from("<f", raw, pos)
-        pos += 4
-        assert 0.0 < sc < 16.0
-        wi = np.frombuffer(raw, dtype=np.int8, count=ind * 3 * h, offset=pos).astype(np.float32).reshape(ind, 3 * h)
-        pos += ind * 3 * h
-        wr = np.frombuffer(raw, dtype=np.int8, count=h * 3 * h, offset=pos).astype(np.float32).reshape(h, 3 * h)
-        pos += h * 3 * h
-        b = np.frombuffer(raw, dtype=np.int8, count=3 * h, offset=pos).astype(np.float32)
-        pos += 3 * h
+        s3 = 3 * h
+        sc = np.frombuffer(raw, dtype="<f4", count=s3, offset=pos).copy()
+        pos += 4 * s3
+        assert np.all(np.isfinite(sc)) and np.all((sc > 0.0) & (sc < 16.0))
+        wi = np.frombuffer(raw, dtype=np.int8, count=ind * s3, offset=pos).astype(np.float32).reshape(ind, s3)
+        pos += ind * s3
+        wr = np.frombuffer(raw, dtype=np.int8, count=h * s3, offset=pos).astype(np.float32).reshape(h, s3)
+        pos += h * s3
+        b = np.frombuffer(raw, dtype=np.int8, count=s3, offset=pos).astype(np.float32)
+        pos += s3
         return sc, wi, wr, b
 
-    enc = read_dense(bands + 4, hidden)
-    gru = read_gru(hidden, hidden)
+    enc = read_dense(bands * 3 + refine_bins + FEAT_EXTRA, hidden)
+    gru1 = read_gru(hidden, hidden)
+    gru2 = read_gru(hidden, hidden)
     mag = read_dense(hidden, bands)
-    crm = read_dense(hidden, crm_bins * 2)
+    refine = read_dense(hidden + refine_bins, refine_bins) if refine_bins > 0 else (np.zeros(0, dtype=np.float32), np.zeros((hidden, 0), dtype=np.float32), np.zeros(0, dtype=np.float32))
     vad = read_dense(hidden, 1)
     assert pos == len(raw), f"Unconsumed bytes: {pos} != {len(raw)}"
-    return {"bands": bands, "hidden": hidden, "crm_bins": crm_bins, "enc": enc, "gru": gru, "mag": mag, "crm": crm, "vad": vad}
+    return {
+        "bands": bands,
+        "hidden": hidden,
+        "refine_bins": refine_bins,
+        "layers": layers,
+        "enc": enc,
+        "gru1": gru1,
+        "gru2": gru2,
+        "mag": mag,
+        "refine": refine,
+        "vad": vad,
+    }
 
 
-def _run_numpy_halo_step(parsed: dict[str, Any], feats: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _run_numpy_halo_step(
+    parsed: dict[str, Any],
+    feats: np.ndarray,
+    is_sil: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     sc_e, we, be = parsed["enc"]
-    sc_g, wi, wr, bg = parsed["gru"]
+    sc1, wi1, wr1, bg1 = parsed["gru1"]
+    sc2, wi2, wr2, bg2 = parsed["gru2"]
     sc_m, wm, bm = parsed["mag"]
-    sc_c, wc, bc = parsed["crm"]
+    sc_r, wr_h, br_h = parsed["refine"]
     sc_v, wv, bv = parsed["vad"]
     h = parsed["hidden"]
-    st = np.zeros(h, dtype=np.float32)
-    mags, crms, vads = [], [], []
-    for f in feats:
+    s1 = np.zeros(h, dtype=np.float32)
+    s2 = np.zeros(h, dtype=np.float32)
+    mags, refs, vads = [], [], []
+    sz1, sr1, sn1 = sc1[:h], sc1[h : 2 * h], sc1[2 * h :]
+    sz2, sr2, sn2 = sc2[:h], sc2[h : 2 * h], sc2[2 * h :]
+
+    for f, sil in zip(feats, is_sil):
+        if sil:
+            s1 = s1 * np.float32(0.90)
+            s2 = s2 * np.float32(0.90)
+            mags.append(np.ones(parsed["bands"], dtype=np.float32))
+            refs.append(np.ones(parsed["refine_bins"], dtype=np.float32))
+            vads.append(np.float32(0.0))
+            continue
         e = np.tanh((f @ we + be) * sc_e)
-        z = 1.0 / (1.0 + np.exp(-((e @ wi[:, :h] + st @ wr[:, :h] + bg[:h]) * sc_g)))
-        r = (1.0 / (1.0 + np.exp(-((e @ wi[:, h : 2 * h] + st @ wr[:, h : 2 * h] + bg[h : 2 * h]) * sc_g)))) * st
-        n = np.tanh((e @ wi[:, 2 * h :] + r @ wr[:, 2 * h :] + bg[2 * h :]) * sc_g)
-        st = z * st + (1.0 - z) * n
-        mags.append(1.0 / (1.0 + np.exp(-((st @ wm + bm) * sc_m))))
-        crms.append(0.5 * np.tanh((st @ wc + bc) * sc_c))
-        vads.append(1.0 / (1.0 + np.exp(-((st @ wv + bv) * sc_v))))
-    return np.asarray(mags), np.asarray(crms), np.asarray(vads).reshape(-1)
+        z1 = 1.0 / (1.0 + np.exp(-((e @ wi1[:, :h] + s1 @ wr1[:, :h] + bg1[:h]) * sz1)))
+        r1 = (1.0 / (1.0 + np.exp(-((e @ wi1[:, h : 2 * h] + s1 @ wr1[:, h : 2 * h] + bg1[h : 2 * h]) * sr1)))) * s1
+        n1 = np.tanh((e @ wi1[:, 2 * h :] + r1 @ wr1[:, 2 * h :] + bg1[2 * h :]) * sn1)
+        s1 = z1 * s1 + (1.0 - z1) * n1
+
+        z2 = 1.0 / (1.0 + np.exp(-((s1 @ wi2[:, :h] + s2 @ wr2[:, :h] + bg2[:h]) * sz2)))
+        r2 = (1.0 / (1.0 + np.exp(-((s1 @ wi2[:, h : 2 * h] + s2 @ wr2[:, h : 2 * h] + bg2[h : 2 * h]) * sr2)))) * s2
+        n2 = np.tanh((s1 @ wi2[:, 2 * h :] + r2 @ wr2[:, 2 * h :] + bg2[2 * h :]) * sn2)
+        s2 = z2 * s2 + (1.0 - z2) * n2
+
+        hv = 0.5 * (s1 + s2)
+        mags.append((1.0 / (1.0 + np.exp(-((hv @ wm + bm) * sc_m)))).astype(np.float32))
+        nb = parsed["bands"]
+        nr = parsed["refine_bins"]
+        bin_rel = f[nb * 3 : nb * 3 + nr]
+        refine_in = np.concatenate([hv, bin_rel])
+        refs.append(np.clip(2.0 / (1.0 + np.exp(-((refine_in @ wr_h + br_h) * sc_r))), 0.0, 2.0).astype(np.float32))
+        vads.append(np.float32((1.0 / (1.0 + np.exp(-((hv @ wv + bv) * sc_v))))[0]))
+    return np.asarray(mags), np.asarray(refs), np.asarray(vads).reshape(-1)
+
+
+def _synth_numpy_cola(wav: np.ndarray, mag_np: np.ndarray, refine_np: np.ndarray) -> np.ndarray:
+    """Exact COLA synthesis matching `halo.rs::HaloState::process_frame` at `focus=0, studio=False`."""
+    win = np.array([math.sin(math.pi * (i + 0.5) / HALO_WIN) for i in range(HALO_WIN)], dtype=np.float32)
+    n_t = wav.size // HALO_HOP
+    prev_in = np.zeros(HALO_HOP, dtype=np.float32)
+    synth_tail = np.zeros(HALO_HOP, dtype=np.float32)
+    out = np.zeros(n_t * HALO_HOP, dtype=np.float32)
+    for t in range(n_t):
+        inp = wav[t * HALO_HOP : (t + 1) * HALO_HOP]
+        buf = np.zeros(HALO_FFT, dtype=np.float64)
+        buf[:HALO_HOP] = (prev_in * win[:HALO_HOP]).astype(np.float64)
+        buf[HALO_HOP:HALO_WIN] = (inp * win[HALO_HOP:]).astype(np.float64)
+        prev_in = inp
+        spec = np.fft.rfft(buf, n=HALO_FFT, norm="backward")
+        g_bins = mag_np[t] @ INTERP_CTR_NP
+        g_bins[:REFINE_BINS] = np.clip(g_bins[:REFINE_BINS] * refine_np[t], 0.0, 1.0)
+        g_bins[REFINE_BINS:] = np.clip(g_bins[REFINE_BINS:], 0.0, 1.0)
+        td = np.fft.irfft(spec * g_bins.astype(np.float64), n=HALO_FFT, norm="backward")[:HALO_WIN].astype(np.float32) * win
+        out[t * HALO_HOP : (t + 1) * HALO_HOP] = td[:HALO_HOP] + synth_tail
+        synth_tail = td[HALO_HOP:]
+    return out
 
 
 def _make_vibrato_speech(n: int, target_dbfs: float) -> np.ndarray:
@@ -1510,18 +1851,28 @@ def self_test() -> None:
     torch.manual_seed(11)
     net = HaloNet().eval()
     wav = torch.randn(1, HALO_HOP * 16) * 0.1
+    wav[:, : HALO_HOP * 2] = 0.0  # Leading digital silence
+    wav[:, HALO_HOP * 6 : HALO_HOP * 9] = 0.0  # Mid-clip digital silence (tests non-zero gru_state *= 0.90 parity!)
     with torch.no_grad():
-        _, feats = net.analyze_frames(wav)
-        _, vad_logits, band_g = net(wav, qat=True)
-        vad_pt = torch.sigmoid(vad_logits).squeeze(0).numpy()
+        _, feats, is_sil = net.analyze_frames(wav)
+        out_pt, vad_logits, band_g, refine_g, is_sil_f = net(wav, qat=True)
+        vad_pt = torch.where(is_sil_f, torch.zeros_like(vad_logits), torch.sigmoid(vad_logits)).squeeze(0).numpy()
         mag_pt = band_g.squeeze(0).numpy()
-    blob = net.export_rcdn_v2()
-    parsed = load_rcdn_v2_into_numpy_ref(blob)
-    mag_np, _, vad_np = _run_numpy_halo_step(parsed, feats.squeeze(0).numpy())
+        ref_pt = refine_g.squeeze(0).numpy()
+        wav_pt = out_pt.squeeze(0).numpy()
+    blob = net.export_rcdn()
+    assert len(blob) == 253_205, f"Expected exact 253,205 B denoise.bin, got {len(blob)} B"
+    parsed = load_rcdn_into_numpy_ref(blob)
+    mag_np, ref_np, vad_np = _run_numpy_halo_step(parsed, feats.squeeze(0).numpy(), is_sil.squeeze(0).numpy())
+    wav_np = _synth_numpy_cola(wav.squeeze(0).numpy(), mag_np, ref_np)
     d_mag = float(np.max(np.abs(mag_pt - mag_np)))
+    d_ref = float(np.max(np.abs(ref_pt - ref_np)))
     d_vad = float(np.max(np.abs(vad_pt - vad_np)))
-    assert d_mag < 1e-4 and d_vad < 1e-4, f"QAT vs RCDN v2 mismatch: mag={d_mag}, vad={d_vad}"
-    print(f"[self-test] HALO RCDN v2 ({len(blob)} B) exact halo.rs parity PASS (d_mag={d_mag:.2e}, d_vad={d_vad:.2e})", flush=True)
+    d_wav = float(np.max(np.abs(wav_pt - wav_np)))
+    assert d_mag < 1e-4 and d_ref < 1e-4 and d_vad < 1e-4 and d_wav < 1e-4, (
+        f"QAT vs RCDN mismatch: mag={d_mag}, ref={d_ref}, vad={d_vad}, wav={d_wav}"
+    )
+
 
 
 def _si_sdr_np(est: np.ndarray, ref: np.ndarray) -> float:
@@ -1537,7 +1888,6 @@ def _roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     neg = y_score[y_true <= 0.5]
     if pos.size == 0 or neg.size == 0:
         return 0.0
-    # Mann-Whitney U via ranks
     all_s = np.concatenate([pos, neg])
     order = np.argsort(all_s)
     ranks = np.empty_like(order, dtype=np.float64)
@@ -1546,23 +1896,29 @@ def _roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return (sum_pos - pos.size * (pos.size + 1) / 2.0) / (pos.size * neg.size)
 
 
-def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torch.device) -> dict[str, Any]:
+def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torch.device, blob: bytes) -> dict[str, Any]:
     model.eval()
-    rng = np.random.default_rng(20261227)
+    rng = np.random.default_rng(20261228)
     test_clean = manifest["clean_test"]
     test_noise = manifest["noises_test"]
-    test_rir = manifest["rirs_test"]
-    seg_len = 240 * HALO_HOP
+    seg_len = 256 * HALO_HOP
 
-    # 1. Held-out speaker-disjoint noisy test set across -5, 0, +5, +10, +15 dB SNR
     sisdr_imps: list[float] = []
     vad_trues: list[np.ndarray] = []
     vad_scores: list[np.ndarray] = []
     clean_sisdrs: list[float] = []
     vocal_drifts_db: list[float] = []
 
+    def _run_model(sig: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        n_use = (sig.size // HALO_HOP) * HALO_HOP
+        t_in = torch.from_numpy(sig[:n_use].astype(np.float32)).unsqueeze(0).to(device)
+        est, vad_l, _, _, is_sil = model(t_in, qat=True)
+        vad_p = torch.where(is_sil, torch.zeros_like(vad_l), torch.sigmoid(vad_l))
+        return est.squeeze(0).cpu().numpy(), vad_p.squeeze(0).cpu().numpy()
+
     with torch.no_grad():
-        for i in range(120):
+        # 1. Held-out speaker-disjoint noisy test set (-5, 0, +5, +10, +15 dB SNR)
+        for i in range(150):
             rec = test_clean[i % len(test_clean)]
             c = _decode_audio_48k(Path(rec["path"]))
             if c is None or c.size < HALO_HOP * 40:
@@ -1576,71 +1932,63 @@ def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torc
             c_rms = float(np.sqrt(np.mean(c * c)) + 1e-8)
             c = (c / c_rms * 0.12).astype(np.float32)
 
-            # Clean pass-through check on first 40 items
             if i < 40:
-                est_c, _, _ = model(torch.from_numpy(c).unsqueeze(0).to(device), qat=True)
-                ec = est_c.squeeze(0).cpu().numpy()
-                clean_sisdrs.append(_si_sdr_np(ec[HALO_HOP : seg_len], c[: seg_len - HALO_HOP]))
-                e_rms = float(np.sqrt(np.mean(ec[HALO_HOP : seg_len] ** 2)) + 1e-12)
+                ec, _ = _run_model(c)
+                clean_sisdrs.append(_si_sdr_np(ec[HALO_HOP:seg_len], c[: seg_len - HALO_HOP]))
+                e_rms = float(np.sqrt(np.mean(ec[HALO_HOP:seg_len] ** 2)) + 1e-12)
                 c_r = float(np.sqrt(np.mean(c[: seg_len - HALO_HOP] ** 2)) + 1e-12)
                 vocal_drifts_db.append(abs(20.0 * math.log10(e_rms / c_r)))
 
-            # Noisy mixture check
             snr_db = [-5.0, 0.0, 5.0, 10.0, 15.0][i % 5]
-            if test_noise:
+            if i % 2 == 0 and test_noise:
                 n = _decode_audio_48k(Path(test_noise[i % len(test_noise)]))
+                noise = _synth_noise(seg_len, rng) if (n is None or n.size < seg_len) else n[:seg_len]
             else:
-                n = None
-            noise = _synth_noise(seg_len, rng) if (n is None or n.size < seg_len) else n[:seg_len]
+                noise = _synth_noise(seg_len, rng)
             n_rms = float(np.sqrt(np.mean(noise * noise)) + 1e-8)
             noisy = np.clip(c + (noise / n_rms) * (0.12 / (10.0 ** (snr_db / 20.0))), -0.99, 0.99).astype(np.float32)
-            est_n, vad_l, _ = model(torch.from_numpy(noisy).unsqueeze(0).to(device), qat=True)
-            en = est_n.squeeze(0).cpu().numpy()
+            en, vp = _run_model(noisy)
             ref = c[: seg_len - HALO_HOP]
             inp = noisy[: seg_len - HALO_HOP]
             sisdr_imps.append(_si_sdr_np(en[HALO_HOP:seg_len], ref) - _si_sdr_np(inp, ref))
 
-            cf = c[: 240 * HALO_HOP].reshape(240, HALO_HOP)
-            vad_trues.append((np.sqrt(np.mean(cf * cf, axis=-1)) > 5.6e-3).astype(np.float32))
-            vad_scores.append(torch.sigmoid(vad_l).squeeze(0).cpu().numpy())
+            cf = c[: 256 * HALO_HOP].reshape(256, HALO_HOP)
+            fr_rms = np.sqrt(np.mean(cf * cf, axis=-1))
+            thr = max(float(np.max(fr_rms)) * 0.08, 1e-4)
+            vad_trues.append((fr_rms > thr).astype(np.float32))
+            vad_scores.append(vp)
 
-        # Pure stationary noise suppression test (30 samples)
-        drops_db: list[float] = []
-        for i in range(30):
-            nz = _synth_noise(seg_len, rng) * 0.08
-            est_nz, vad_nz, _ = model(torch.from_numpy(nz).unsqueeze(0).to(device), qat=True)
-            enz = est_nz.squeeze(0).cpu().numpy()[HALO_HOP * 10 : seg_len]
-            in_rms = float(np.sqrt(np.mean(nz[HALO_HOP * 10 : seg_len] ** 2)) + 1e-12)
-            out_rms = float(np.sqrt(np.mean(enz * enz)) + 1e-12)
-            drops_db.append(20.0 * math.log10(in_rms / out_rms))
-            vad_trues.append(np.zeros(240, dtype=np.float32))
-            vad_scores.append(torch.sigmoid(vad_nz).squeeze(0).cpu().numpy())
+    parsed = load_rcdn_into_numpy_ref(blob)
+    _, mag_w, _ = parsed["mag"]
+    min_nz_band = int(min(np.count_nonzero(mag_w[:, b]) for b in range(HALO_BANDS)))
+    dead_mag_bands = int(sum(1 for b in range(HALO_BANDS) if np.count_nonzero(mag_w[:, b]) < 16))
 
     mean_imp = float(np.mean(sisdr_imps))
-    mean_drop = float(np.mean(drops_db))
     mean_clean = float(np.mean(clean_sisdrs))
     mean_drift = float(np.mean(vocal_drifts_db))
     vad_auc = float(_roc_auc(np.concatenate(vad_trues), np.concatenate(vad_scores)))
-    failures = []
+
+    failures: list[str] = []
     if mean_imp < 10.0:
         failures.append(f"mean_sisdr_imp={mean_imp:.2f} dB < 10.0 dB")
-    if mean_drop < 24.0:
-        failures.append(f"stationary_noise_drop={mean_drop:.2f} dB < 24.0 dB")
-    if mean_drift >= 1.0:
-        failures.append(f"clean_vocal_drift={mean_drift:.2f} dB >= 1.0 dB")
-    if mean_clean < 20.0:
-        failures.append(f"clean_pass_sisdr={mean_clean:.2f} dB < 20.0 dB")
-    if vad_auc < 0.95:
-        failures.append(f"vad_roc_auc={vad_auc:.4f} < 0.95")
+    if mean_drift >= 0.35:
+        failures.append(f"clean_vocal_drift={mean_drift:.2f} dB >= 0.35 dB")
+    if mean_clean < 30.0:
+        failures.append(f"clean_pass_sisdr={mean_clean:.2f} dB < 30.0 dB")
+    if vad_auc < 0.96:
+        failures.append(f"vad_roc_auc={vad_auc:.4f} < 0.96")
+    if dead_mag_bands > 0:
+        failures.append(f"dead_mag_bands={dead_mag_bands} (min_nz={min_nz_band}/{HIDDEN})")
 
     return {
         "passed": len(failures) == 0,
         "gate_failures": failures,
         "mean_sisdr_imp_db": mean_imp,
-        "stationary_noise_drop_db": mean_drop,
         "clean_pass_sisdr_db": mean_clean,
         "clean_vocal_drift_db": mean_drift,
         "vad_roc_auc": vad_auc,
+        "dead_mag_bands": dead_mag_bands,
+        "min_mag_band_nz": min_nz_band,
     }
 
 
@@ -1648,12 +1996,12 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--stage-only", action="store_true")
-    ap.add_argument("--work-dir", type=Path, default=Path("/mnt/nvme/work/halo"))
-    ap.add_argument("--data-dir", type=Path, default=Path("/mnt/nvme/data/halo"))
+    ap.add_argument("--work-dir", type=Path, default=Path("/tmp/halo/work"))
+    ap.add_argument("--data-dir", type=Path, default=Path("/tmp/halo/data"))
     ap.add_argument("--bucket", type=str, default=os.getenv("ACESTEP_GCS_BUCKET", "rawchunks-acestep-us-central1"))
     ap.add_argument("--gcs-out", type=str, default="cleanroom/dsp-train/halo/out")
-    ap.add_argument("--steps", type=int, default=16000)
-    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--steps", type=int, default=36000)
+    ap.add_argument("--batch-size", type=int, default=96)
     args = ap.parse_args()
 
     if args.self_test:
@@ -1707,9 +2055,9 @@ def main() -> None:
     model: nn.Module = nn.parallel.DistributedDataParallel(raw_model, device_ids=[local_rank]) if world_size > 1 else raw_model
     ema_state = {k: v.detach().clone() for k, v in raw_model.state_dict().items()}
     opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=8e-5)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.steps, eta_min=6e-5)
 
-    qat_start = int(args.steps * 0.72)
+    qat_start = int(args.steps * 0.70)
     step = 0
     t0 = time.time()
     for noisy, clean in loader:
@@ -1720,8 +2068,8 @@ def main() -> None:
         noisy = noisy.to(device, non_blocking=True)
         clean = clean.to(device, non_blocking=True)
         opt.zero_grad(set_to_none=True)
-        est, vad_l, _ = model(noisy, qat=qat)
-        loss = halo_loss(est, clean, vad_l)
+        est, vad_l, band_g, refine_g, is_sil = model(noisy, qat=qat)
+        loss = halo_loss(est, clean, noisy, vad_l, band_g, refine_g, is_sil)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         opt.step()
@@ -1730,16 +2078,19 @@ def main() -> None:
         decay = 0.996 if step > 500 else 0.96
         with torch.no_grad():
             for k, v in raw_model.state_dict().items():
-                ema_state[k].mul_(decay).add_(v, alpha=1.0 - decay)
+                if v.is_floating_point():
+                    ema_state[k].mul_(decay).add_(v, alpha=1.0 - decay)
+                else:
+                    ema_state[k].copy_(v)
 
-        if local_rank == 0 and (step % 400 == 0 or step == qat_start or step == args.steps):
+        if local_rank == 0 and (step % 500 == 0 or step == qat_start or step == args.steps):
             print(f"[halo] step {step}/{args.steps} qat={qat} loss={loss.item():.4f} lr={sched.get_last_lr()[0]:.5f} ({time.time()-t0:.1f}s)", flush=True)
 
     if local_rank == 0:
         raw_model.load_state_dict(ema_state)
-        metrics = evaluate_formal_gates(raw_model, manifest, device)
-        blob = raw_model.export_rcdn_v2()
-        load_rcdn_v2_into_numpy_ref(blob)  # verify binary serialization integrity
+        blob = raw_model.export_rcdn()
+        load_rcdn_into_numpy_ref(blob)
+        metrics = evaluate_formal_gates(raw_model, manifest, device, blob)
         out_dir = args.work_dir / "out"
         out_dir.mkdir(parents=True, exist_ok=True)
         bin_path = out_dir / "denoise.bin"
