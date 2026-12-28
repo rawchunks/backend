@@ -5,7 +5,6 @@ import { songs } from './schema/songs.js';
 import { stems, type NewStem } from './schema/stems.js';
 import { branches } from './schema/branches.js';
 import { snapshots, type NewSnapshot } from './schema/snapshots.js';
-import { enqueueSnippet } from '../broker/queues.js';
 import { cached, cacheDel, l1Get } from './cache.js';
 
 const TAKES_L2_TTL = 120;
@@ -178,9 +177,6 @@ export async function activateTake(songId: string, stemId: string | null, takeId
       `lyrics:public:${songId}`,
       `lyrics:editor:${songId}`,
     );
-    if (merge.master) {
-      void enqueueSnippet(songId, { priority: 'urgent', force: true }).catch(() => { });
-    }
     return;
   }
   const target = and(eq(takes.song_id, songId), eq(takes.id, takeId), stemId === null ? undefined : eq(takes.stem_id, stemId));

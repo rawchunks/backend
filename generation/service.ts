@@ -3,7 +3,6 @@ import { runtime } from '../config.js';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
 import { setCachedPeaks } from '../broker/wip.js';
 import { sanitizeTaskError } from '../broker/errors.js';
-import { enqueueSnippet } from '../broker/queues.js';
 import { settleTaskPayment } from '../broker/payment.js';
 import { generateSchema } from './schema.js';
 import { client, refinementShift, type Release, type AudioMeta } from './client.js';
@@ -1137,9 +1136,6 @@ export class Service {
           });
         }
         if (item.url) {
-          void enqueueSnippet(item.id, { priority: 'urgent' }).catch((err) => {
-            console.warn(`[Generation] Failed to enqueue snippet for ${item.id}:`, err instanceof Error ? err.message : err);
-          });
           const preloaded = persistedBuffers.get(item.index);
           if (preloaded || shouldIndexAllowlist) {
             enqueuePostFinalize(`post-finalize ${item.id}`, async () => {

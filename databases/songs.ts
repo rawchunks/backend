@@ -433,6 +433,11 @@ export async function createSong(songData: NewSong): Promise<Song> {
     void invalidateMarketSongCache().catch((err) => {
       console.warn('[Songs] Failed to invalidate market cache after create:', err instanceof Error ? err.message : err);
     });
+    if (created.url) {
+      void enqueueSnippet(created.id, { priority: 'urgent' }).catch((err) => {
+        console.warn(`[Songs] Failed to enqueue snippet after create (${created.id}):`, err instanceof Error ? err.message : err);
+      });
+    }
   }
   return created;
 }
@@ -850,8 +855,6 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     });
   }
   const updated = result[0] || null;
-  const mediaChanged =
-    'url' in updates || 'image' in updates || 'video' in updates || 'title' in updates;
   const publishedNow =
     updates.public === true || hasModeEntry(normalizedUpdates.chain_song_id) || hasModeEntry(normalizedUpdates.tx_hash);
   if (updated && publishedNow) {
@@ -859,9 +862,9 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
       console.warn(`[Songs] Failed to enqueue scribe after publish (${id}):`, err instanceof Error ? err.message : err);
     });
   }
-  if (updated && updated.url && (mediaChanged || publishedNow)) {
-    void enqueueSnippet(id, { priority: 'urgent', force: mediaChanged }).catch((err) => {
-      console.warn(`[Songs] Failed to enqueue snippet after update (${id}):`, err instanceof Error ? err.message : err);
+  if (updated && updated.url && updated.public && publishedNow) {
+    void enqueueSnippet(id, { priority: 'urgent' }).catch((err) => {
+      console.warn(`[Songs] Failed to enqueue snippet after publish (${id}):`, err instanceof Error ? err.message : err);
     });
   }
   invalidateSongReadCache(id);
@@ -903,13 +906,14 @@ export async function listSongsNeedingSnippet(limit = 50): Promise<string[]> {
   const rows = await songSql`
     SELECT s.id
     FROM songs s
-    WHERE s.url <> ''
+    WHERE s.public = true
+      AND s.url <> ''
       AND (
         s.snippet IS NULL
         OR s.snippet->>'url' IS NULL
         OR s.snippet->>'url' = ''
       )
-    ORDER BY s.public DESC, COALESCE(s.published_at, s.created_at) DESC
+    ORDER BY COALESCE(s.published_at, s.created_at) DESC
     LIMIT ${safeLimit}
   `;
   return rows.map((row: any) => String(row.id)).filter(Boolean);

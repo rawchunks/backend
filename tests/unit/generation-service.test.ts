@@ -5,7 +5,10 @@ const routerBroker = vi.hoisted(() => ({
   valkey: { incr: vi.fn(), decr: vi.fn(), status: 'wait' },
 }));
 vi.mock('../../broker/valkey.js', () => ({ ...broker, ...routerBroker }));
-vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: vi.fn(async () => {}) }));
+const queueMocks = vi.hoisted(() => ({
+  enqueueSnippet: vi.fn(async () => false),
+}));
+vi.mock('../../broker/queues.js', () => ({ enqueueSnippet: queueMocks.enqueueSnippet }));
 vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
@@ -1080,5 +1083,13 @@ describe('generation Service: CONTROL intake routing, conditioning tags and CoT 
     expect(mocks.createSong.mock.calls.at(-1)?.[0]).toMatchObject({
       instruments: [],
     });
+  });
+
+  it('does not enqueue snippets when finalizing newly generated unpublished drafts', async () => {
+    mocks.queryResult.mockResolvedValueOnce(ready(['raw-a.wav', 'raw-b.wav']));
+    const res = await api.checkStatusAndFinalize('task-1', 'song-1');
+    expect(res.status).toBe('ready');
+    expect(mocks.finalizeSong).toHaveBeenCalled();
+    expect(queueMocks.enqueueSnippet).not.toHaveBeenCalled();
   });
 });

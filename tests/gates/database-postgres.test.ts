@@ -325,6 +325,70 @@ describe('production gates exercised on fresh PostgreSQL initialized by producti
     expect(indexes.rows.some((row) => row.indexdef.includes('(creator'))).toBe(true);
   });
 
+  it('strictly enqueues snippets and lists backfill candidates only for published (public = true) songs, never drafts or take merges', async () => {
+    const draft = await createSong({ ...f.song, id: 'sng-draft-snip', public: false });
+    expect(queueMocks.enqueueSnippet).not.toHaveBeenCalled();
+
+    // Draft edits and master take merges must NOT enqueue snippets
+    await updateSong(draft.id, { title: 'Draft Renamed', url: 'https://fixture.invalid/draft-v2.wav', image: 'https://fixture.invalid/cover.jpg' });
+    await createStem({ ...f.stem, id: 'stm-draft', song_id: draft.id, name: 'master', url: 'https://fixture.invalid/draft-v2.wav' });
+    await createTake({ ...f.take, id: 'take-draft-1', song_id: draft.id, stem_id: 'stm-draft', url: 'https://fixture.invalid/draft-v2.wav', is_active: true });
+    await activateTake(draft.id, 'stm-draft', 'take-draft-2', {
+      take: { ...f.take, id: 'take-draft-2', song_id: draft.id, stem_id: 'stm-draft', url: 'https://fixture.invalid/merged.wav', is_active: true },
+      master: true,
+      url: 'https://fixture.invalid/merged.wav',
+      duration: 120,
+      snapshot: {
+        id: 'snap-draft-merge',
+        song_id: draft.id,
+        branch_id: null,
+        parent_id: null,
+        merge_parent_id: null,
+        author: f.evm,
+        provenance: 'merge',
+        message: 'Merged draft',
+        merkle_root: 'a'.repeat(64),
+        loro_frontier: [],
+        state: {},
+      },
+    });
+    expect(queueMocks.enqueueSnippet).not.toHaveBeenCalled();
+    expect(await listSongsNeedingSnippet(20)).toEqual([]);
+
+    // Step 1 of publish flow (on-chain mint with public: false) still does not enqueue snippet
+    await updateSong(draft.id, {
+      metadata_cid: 'cid-draft-mint',
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '51' },
+      tx_hash: { testnet: '0xmint51' },
+      licenses: 10,
+      stream_price: 0.02,
+      license_price: 5,
+    });
+    expect(queueMocks.enqueueSnippet).not.toHaveBeenCalled();
+    expect(await listSongsNeedingSnippet(20)).toEqual([]);
+
+    // Step 2 of publish flow (public: true) DOES enqueue snippet and includes song in backfill candidates
+    await updateSong(draft.id, { public: true });
+    expect(queueMocks.enqueueSnippet).toHaveBeenCalledTimes(1);
+    expect(queueMocks.enqueueSnippet).toHaveBeenCalledWith(draft.id, { priority: 'urgent' });
+    expect(await listSongsNeedingSnippet(20)).toEqual([draft.id]);
+
+    // Direct createSong with public: true and url also enqueues snippet immediately
+    queueMocks.enqueueSnippet.mockClear();
+    const directPub = await createSong({
+      ...f.song,
+      id: 'sng-direct-pub',
+      public: true,
+      testnet: 'eip155:84532',
+      licenses: 5,
+      stream_price: 0.01,
+      license_price: 2,
+    });
+    expect(queueMocks.enqueueSnippet).toHaveBeenCalledTimes(1);
+    expect(queueMocks.enqueueSnippet).toHaveBeenCalledWith(directPub.id, { priority: 'urgent' });
+  });
+
   it('enforces full published-song immutability (409), permits initial unset mint receipt attachment, and keeps licensed remix clones independently editable', async () => {
     await putWalletPair({ evmAddress: f.evm, svmAddress: f.svm });
     const buyer = `0x${'e'.repeat(40)}`;
