@@ -478,46 +478,303 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     return manifest
 
 
-def _synth_noise(length: int, rng: np.random.Generator) -> np.ndarray:
-    kind = int(rng.integers(0, 6))
+def _make_pink_kellet(length: int, rng: np.random.Generator) -> np.ndarray:
+    """7-pole IIR 1/f pink noise."""
+    w = rng.uniform(-1.0, 1.0, length).astype(np.float64)
+    b0 = lfilter([0.0555179], [1.0, -0.99886], w)
+    b1 = lfilter([0.0750759], [1.0, -0.99332], w)
+    b2 = lfilter([0.1538520], [1.0, -0.96900], w)
+    b3 = lfilter([0.3104856], [1.0, -0.86650], w)
+    b4 = lfilter([0.5329522], [1.0, -0.55000], w)
+    b5 = lfilter([-0.0168980], [1.0, 0.7616], w)
+    b6 = np.concatenate([[0.0], w[:-1] * 0.115926])
+    x = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362
+    return (x / (np.sqrt(np.mean(x * x)) + 1e-9)).astype(np.float32)
+
+
+def _make_1pole_lp_room(length: int, rng: np.random.Generator, alpha: float | None = None) -> np.ndarray:
+    """1-pole LP HVAC / studio room rumble (`y[n] = a*y[n-1] + (1-a)*w[n]`)."""
+    a = float(rng.uniform(0.85, 0.99)) if alpha is None else alpha
+    w = rng.uniform(-1.0, 1.0, length).astype(np.float64)
+    y = lfilter([1.0 - a], [1.0, -a], w)
+    return (y / (np.sqrt(np.mean(y * y)) + 1e-9)).astype(np.float32)
+
+
+def _make_hum(length: int, f0: float, rng: np.random.Generator | None = None) -> np.ndarray:
+    """Stationary 50/60 Hz mains hum with harmonics 1..6."""
+    t = np.arange(length, dtype=np.float64) / SR
+    n = np.zeros(length, dtype=np.float64)
+    for h in range(1, 7):
+        amp = (1.0 / (h ** 0.65)) if rng is None else (float(rng.uniform(0.25, 1.0)) / (h ** 0.65))
+        ph = (0.3 * h) if rng is None else float(rng.uniform(0.0, 2.0 * math.pi))
+        n += amp * np.sin(2.0 * math.pi * f0 * h * t + ph)
+    return (n / (np.sqrt(np.mean(n * n)) + 1e-9)).astype(np.float32)
+
+
+def _make_sine_tone(length: int, freq_hz: float, phase: float = 0.0) -> np.ndarray:
+    t = np.arange(length, dtype=np.float64) / SR
+    x = np.sin(2.0 * math.pi * freq_hz * t + phase)
+    return (x / (np.sqrt(np.mean(x * x)) + 1e-9)).astype(np.float32)
+
+
+def _synth_noise(length: int, rng: np.random.Generator, forced_kind: int | None = None) -> np.ndarray:
+    """Synthetic colored, narrowband, and non-stationary (clatter/wind/sweeping-siren) studio noise pool."""
+    # 0=pink 1/f (18%), 1=1-pole LP room (15%), 2=2-pole brown/HVAC (8%), 3=50/60 Hz hum (13%),
+    # 4=white hiss (9%), 5=bandpass fan (6%), 6=narrowband stationary whine (11%),
+    # 7=impulsive clatter / wind / sweeping siren (20%).
+    if forced_kind is not None:
+        kind = forced_kind
+    else:
+        r = rng.random()
+        if r < 0.18:
+            kind = 0
+        elif r < 0.33:
+            kind = 1
+        elif r < 0.41:
+            kind = 2
+        elif r < 0.54:
+            kind = 3
+        elif r < 0.63:
+            kind = 4
+        elif r < 0.69:
+            kind = 5
+        elif r < 0.80:
+            kind = 6
+        else:
+            kind = 7
+
     t = np.arange(length, dtype=np.float64) / SR
     if kind == 0:
-        # Mains hum 50/60 Hz + harmonics + preamp hiss
-        f0 = 50.0 if rng.random() < 0.5 else 60.0
-        n = np.zeros(length, dtype=np.float64)
-        for h in range(1, 7):
-            n += (rng.uniform(0.2, 1.0) / h) * np.sin(2.0 * math.pi * f0 * h * t + rng.uniform(0, 6.28))
-        n += rng.standard_normal(length) * rng.uniform(0.05, 0.25)
+        n = _make_pink_kellet(length, rng).astype(np.float64)
+        if rng.random() < 0.30:
+            f0 = 50.0 if rng.random() < 0.5 else 60.0
+            n += 0.25 * np.sin(2.0 * math.pi * f0 * t + rng.uniform(0, 6.28))
     elif kind == 1:
-        # Pink / brown HVAC noise
+        n = _make_1pole_lp_room(length, rng).astype(np.float64)
+    elif kind == 2:
         w = rng.standard_normal(length)
-        fc = float(rng.uniform(180.0, 2400.0))
+        fc = float(rng.uniform(120.0, 2600.0))
         sos = butter(2, fc, btype="lowpass", fs=SR, output="sos")
         n = sosfilt(sos, w)
-    elif kind == 2:
-        # White broadband preamp hiss
-        n = rng.standard_normal(length)
     elif kind == 3:
-        # Bandpass room fan / air-conditioning drone
-        f1 = float(rng.uniform(80.0, 400.0))
-        f2 = float(rng.uniform(900.0, 5000.0))
+        f0 = 50.0 if rng.random() < 0.5 else 60.0
+        n = _make_hum(length, f0, rng).astype(np.float64)
+        if rng.random() < 0.45:
+            n += rng.standard_normal(length) * rng.uniform(0.01, 0.15)
+    elif kind == 4:
+        n = rng.standard_normal(length)
+    elif kind == 5:
+        f1 = float(rng.uniform(70.0, 450.0))
+        f2 = float(rng.uniform(700.0, 5500.0))
         sos = butter(3, [f1, f2], btype="bandpass", fs=SR, output="sos")
         n = sosfilt(sos, rng.standard_normal(length))
-    elif kind == 4:
-        # Non-stationary clicks / keyboard / mic bumps + hiss
-        n = rng.standard_normal(length) * 0.15
-        for _ in range(int(rng.integers(3, 18))):
-            pos = int(rng.integers(0, max(1, length - 400)))
-            dur = int(rng.integers(40, 320))
-            n[pos : pos + dur] += rng.standard_normal(dur) * np.hanning(dur) * rng.uniform(1.0, 3.0)
+    elif kind == 6:
+        # Stationary narrowband whine / coil tone (explicitly covers 330 Hz, 1 kHz, and arbitrary tones)
+        p = rng.random()
+        if p < 0.20:
+            f_tone = 330.0
+        elif p < 0.40:
+            f_tone = 1000.0
+        else:
+            f_tone = float(10.0 ** rng.uniform(math.log10(80.0), math.log10(6000.0)))
+        n = np.sin(2.0 * math.pi * f_tone * t + rng.uniform(0.0, 6.28))
+        if rng.random() < 0.30:
+            f2 = float(10.0 ** rng.uniform(math.log10(120.0), math.log10(5000.0)))
+            n += float(rng.uniform(0.25, 0.8)) * np.sin(2.0 * math.pi * f2 * t + rng.uniform(0.0, 6.28))
+        if rng.random() < 0.20:
+            n += rng.standard_normal(length) * rng.uniform(0.005, 0.05)
     else:
-        # Modulated wind / rumble
-        w = rng.standard_normal(length)
-        sos = butter(2, float(rng.uniform(90.0, 450.0)), btype="lowpass", fs=SR, output="sos")
-        env = 0.3 + 0.7 * (0.5 + 0.5 * np.sin(2.0 * math.pi * rng.uniform(0.4, 2.5) * t + rng.uniform(0, 6.28)))
-        n = sosfilt(sos, w) * env
+        sub = rng.random()
+        if sub < 0.34:
+            # Impulsive clatter / keyboard / desk taps
+            n = rng.standard_normal(length) * 0.12
+            for _ in range(int(rng.integers(4, 24))):
+                pos = int(rng.integers(0, max(1, length - 600)))
+                dur = int(rng.integers(32, 480))
+                burst = rng.standard_normal(dur) * np.hanning(dur)
+                if rng.random() < 0.5:
+                    fc_lo = float(rng.uniform(200.0, 2000.0))
+                    fc_hi = float(rng.uniform(fc_lo + 400.0, 9000.0))
+                    sos = butter(2, [fc_lo, fc_hi], btype="bandpass", fs=SR, output="sos")
+                    burst = sosfilt(sos, burst)
+                n[pos : pos + dur] += burst * rng.uniform(1.5, 4.5)
+        elif sub < 0.67:
+            # Modulated wind rumble / gusts
+            w = rng.standard_normal(length)
+            sos = butter(2, float(rng.uniform(80.0, 600.0)), btype="lowpass", fs=SR, output="sos")
+            env = 0.25 + 0.75 * (0.5 + 0.5 * np.sin(2.0 * math.pi * rng.uniform(0.3, 2.8) * t + rng.uniform(0, 6.28)))
+            n = sosfilt(sos, w) * env
+        else:
+            # Sweeping siren / FM interference chirp
+            f_lo = float(rng.uniform(280.0, 900.0))
+            f_hi = float(rng.uniform(max(f_lo + 300.0, 1000.0), 3400.0))
+            rate = float(rng.uniform(0.30, 1.80))
+            f_inst = 0.5 * (f_lo + f_hi) + 0.5 * (f_hi - f_lo) * np.sin(2.0 * math.pi * rate * t + rng.uniform(0.0, 6.28))
+            ph = np.cumsum(2.0 * math.pi * f_inst / SR)
+            n = np.sin(ph) + float(rng.uniform(0.15, 0.45)) * np.sin(2.0 * ph)
+            if rng.random() < 0.5:
+                n += float(rng.uniform(0.05, 0.20)) * np.sin(3.0 * ph)
+            if rng.random() < 0.4:
+                n += rng.standard_normal(length) * rng.uniform(0.03, 0.15)
     n = n / (np.sqrt(np.mean(n * n)) + 1e-8)
     return n.astype(np.float32)
+
+
+def _make_steady_vowel(
+    length: int,
+    f0_hz: float,
+    formants: list[tuple[float, float, float]],
+    target_dbfs: float = -18.0,
+    vib_hz: float = 0.0,
+    vib_dep: float = 0.0,
+) -> np.ndarray:
+    """Unmodulated (0% AM) steady sustained vowel synthesis (e.g. Tenor /i/, Bass /u/)."""
+    t = np.arange(length, dtype=np.float64) / SR
+    f0 = f0_hz + vib_dep * np.sin(2.0 * math.pi * vib_hz * t) if vib_dep > 0.0 else np.full(length, f0_hz, dtype=np.float64)
+    ph = np.cumsum(2.0 * math.pi * f0 / SR)
+    x = np.zeros(length, dtype=np.float64)
+    for h in range(1, 25):
+        fh = f0 * h
+        g = np.zeros(length, dtype=np.float64)
+        for fc, bw, a in formants:
+            g += a * np.exp(-0.5 * ((fh - fc) / bw) ** 2)
+        x += (g / math.sqrt(h)) * np.sin(h * ph)
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-12)
+    return (x * ((10.0 ** (target_dbfs / 20.0)) / rms)).astype(np.float32)
+
+
+def _make_steady_tenor_i(length: int, target_dbfs: float = -18.0) -> np.ndarray:
+    """Unmodulated 0% AM Tenor /i/ (165 Hz / F1=290 / F2=2250 / F3=2950 Hz)."""
+    return _make_steady_vowel(
+        length,
+        165.0,
+        [(290.0, 70.0, 1.0), (2250.0, 140.0, 0.45), (2950.0, 180.0, 0.25)],
+        target_dbfs=target_dbfs,
+    )
+
+
+def _make_steady_bass_u(length: int, target_dbfs: float = -18.0) -> np.ndarray:
+    """Unmodulated 0% AM Bass /u/ (110 Hz / F1=300 / F2=870 Hz)."""
+    return _make_steady_vowel(
+        length,
+        110.0,
+        [(300.0, 70.0, 1.0), (870.0, 140.0, 0.35)],
+        target_dbfs=target_dbfs,
+    )
+
+
+def _make_plosive_after_silence(
+    total_len: int,
+    n_sil: int,
+    target_dbfs: float,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, int, int]:
+    """Digital silence followed by a sharp 0 ms onset 15 ms broadband plosive burst + voiced vowel."""
+    out = np.zeros(total_len, dtype=np.float32)
+    b_len = min(int(0.015 * SR), max(1, total_len - n_sil))  # 720 samples = 15 ms
+    t_b = np.arange(b_len, dtype=np.float64) / SR
+    sos = butter(2, [300.0, 6000.0], btype="bandpass", fs=SR, output="sos")
+    raw_b = sosfilt(sos, rng.standard_normal(b_len + 256))[256:]
+    env_b = np.exp(-t_b / 0.006)
+    burst = raw_b * env_b
+    b_rms = float(np.sqrt(np.mean(burst * burst)) + 1e-12)
+    amp = float(10.0 ** (target_dbfs / 20.0))
+    out[n_sil : n_sil + b_len] = (burst * (amp / b_rms)).astype(np.float32)
+
+    tail_start = n_sil + b_len
+    tail_len = total_len - tail_start
+    if tail_len > 0:
+        f0 = float(rng.uniform(115.0, 260.0))
+        vow = _make_steady_vowel(
+            tail_len,
+            f0,
+            [(620.0, 120.0, 1.0), (1550.0, 180.0, 0.65), (2650.0, 220.0, 0.35)],
+            target_dbfs=target_dbfs,
+            vib_hz=float(rng.uniform(3.5, 5.5)),
+            vib_dep=float(rng.uniform(4.0, 14.0)),
+        )
+        r_in = min(int(0.004 * SR), tail_len)
+        if r_in > 0:
+            vow[:r_in] *= (0.5 * (1.0 - np.cos(math.pi * np.arange(r_in) / r_in))).astype(np.float32)
+        out[tail_start:] = vow
+    return out, n_sil, n_sil + b_len
+
+
+def _make_unvoiced_fricative_or_whisper(length: int, rng: np.random.Generator) -> np.ndarray:
+    """Unvoiced /s/ fricative (standalone or embedded) or soft unvoiced whisper (-58..-42 dBFS)."""
+    if rng.random() < 0.5:
+        # Unvoiced /s/ fricative (3.8..10.5 kHz bandpass turbulent air)
+        sos = butter(3, [float(rng.uniform(3500.0, 4800.0)), float(rng.uniform(8000.0, 11500.0))], btype="bandpass", fs=SR, output="sos")
+        fric = sosfilt(sos, rng.standard_normal(length))
+        t = np.arange(length, dtype=np.float64) / SR
+        fric *= 0.45 + 0.55 * (0.5 + 0.5 * np.sin(2.0 * math.pi * rng.uniform(1.0, 4.0) * t + rng.uniform(0, 6.28)))
+        rms = float(np.sqrt(np.mean(fric * fric)) + 1e-12)
+        dbfs = float(rng.uniform(-34.0, -14.0))
+        x = (fric * ((10.0 ** (dbfs / 20.0)) / rms)).astype(np.float32)
+        if rng.random() < 0.5:
+            # Embed /s/ between voiced syllables
+            vow = _make_vibrato_speech(length, dbfs + 4.0)
+            s0 = int(rng.uniform(0.25, 0.50) * length)
+            s1 = min(length, s0 + int(rng.uniform(0.15, 0.35) * SR))
+            vow[s0:s1] = x[s0:s1]
+            return vow
+        return x
+    # Soft unvoiced breathy whisper (-58..-42 dBFS, speech-shaped 500..4500 Hz)
+    sos = butter(2, [float(rng.uniform(450.0, 750.0)), float(rng.uniform(3400.0, 5200.0))], btype="bandpass", fs=SR, output="sos")
+    wh = sosfilt(sos, rng.standard_normal(length))
+    t = np.arange(length, dtype=np.float64) / SR
+    wh *= 0.25 + 0.75 * (0.5 + 0.5 * np.sin(2.0 * math.pi * rng.uniform(1.5, 4.5) * t + rng.uniform(0, 6.28)))
+    rms = float(np.sqrt(np.mean(wh * wh)) + 1e-12)
+    dbfs = float(rng.uniform(-58.0, -42.0))
+    return (wh * ((10.0 ** (dbfs / 20.0)) / rms)).astype(np.float32)
+
+
+def _apply_digital_silence(noisy: np.ndarray, clean: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+    """Identical random leading / mid / trailing non-hop-aligned digital silence across ALL sample types."""
+    if rng.random() >= 0.35:
+        return noisy, clean
+    n = noisy.size
+    noisy = noisy.copy()
+    clean = clean.copy()
+    mode = rng.random()
+    if mode < 0.55:
+        # Leading digital silence (0.002..0.95 s, deliberately non-hop-aligned including 1..299 smp edges)
+        if rng.random() < 0.20:
+            # Explicit near-hop edge (e.g., 1..16 samples into an STFT hop boundary)
+            hops = int(rng.integers(1, min(160, max(2, (n - SR // 2) // HALO_HOP))))
+            sil_n = hops * HALO_HOP - int(rng.integers(1, 25))
+        else:
+            sil_n = int(rng.uniform(0.002, min(0.95, (n - SR // 2) / SR)) * SR)
+        sil_n = max(1, min(sil_n, n - SR // 3))
+        noisy[:sil_n] = 0.0
+        clean[:sil_n] = 0.0
+    elif mode < 0.80:
+        # Mid-clip digital silence gap (0.02..0.45 s)
+        dur = int(rng.uniform(0.02, 0.45) * SR)
+        pos = int(rng.integers(SR // 6, max(SR // 6 + 1, n - dur - SR // 6)))
+        noisy[pos : pos + dur] = 0.0
+        clean[pos : pos + dur] = 0.0
+    else:
+        # Trailing digital silence (0.05..0.50 s), optionally paired with short leading silence
+        tail = int(rng.uniform(0.05, 0.50) * SR)
+        noisy[n - tail :] = 0.0
+        clean[n - tail :] = 0.0
+        if rng.random() < 0.5:
+            lead = int(rng.uniform(0.01, 0.25) * SR)
+            noisy[:lead] = 0.0
+            clean[:lead] = 0.0
+    return noisy, clean
+
+
+def _apply_bandlimit_aug(clean: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """24 kHz mic band-limit (11.0..12.0 kHz) alongside general 4.0..16.0 kHz LP augmentation."""
+    if rng.random() < 0.60:
+        fc = float(rng.uniform(11000.0, 12000.0))
+        sos = butter(6, fc, btype="lowpass", fs=SR, output="sos")
+    else:
+        fc = float(rng.uniform(4000.0, 16000.0))
+        sos = butter(4, fc, btype="lowpass", fs=SR, output="sos")
+    return sosfilt(sos, clean.astype(np.float64)).astype(np.float32)
 
 
 class HaloMixtureDataset(torch.utils.data.Dataset):
@@ -933,6 +1190,43 @@ def _run_numpy_halo_step(parsed: dict[str, Any], feats: np.ndarray) -> tuple[np.
         crms.append(0.5 * np.tanh((st @ wc + bc) * sc_c))
         vads.append(1.0 / (1.0 + np.exp(-((st @ wv + bv) * sc_v))))
     return np.asarray(mags), np.asarray(crms), np.asarray(vads).reshape(-1)
+
+
+def _make_vibrato_speech(n: int, target_dbfs: float) -> np.ndarray:
+    t = np.arange(n, dtype=np.float64) / SR
+    f0 = 165.0 + 22.0 * np.sin(2.0 * math.pi * 2.3 * t)
+    ph = np.cumsum(2.0 * math.pi * f0 / SR)
+    formants = [(650.0, 120.0, 1.0), (1600.0, 180.0, 0.65), (2700.0, 220.0, 0.35), (3700.0, 300.0, 0.18)]
+    x = np.zeros(n, dtype=np.float64)
+    for h in range(1, 25):
+        fh = f0 * h
+        g = np.zeros(n, dtype=np.float64)
+        for fc, bw, a in formants:
+            g += a * np.exp(-0.5 * ((fh - fc) / bw) ** 2)
+        x += (g / math.sqrt(h)) * np.sin(h * ph)
+    x *= 0.4 + 0.6 * (0.5 + 0.5 * np.sin(2.0 * math.pi * 3.2 * t))
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-12)
+    return (x * ((10.0 ** (target_dbfs / 20.0)) / rms)).astype(np.float32)
+
+
+def _make_paused_vibrato(n: int, target_dbfs: float, on_s: float = 0.30, off_s: float = 0.30, ramp_ms: float = 4.0) -> np.ndarray:
+    base = _make_vibrato_speech(n, 0.0).astype(np.float64)
+    env = np.zeros(n, dtype=np.float64)
+    on_n, off_n = int(on_s * SR), int(off_s * SR)
+    ramp = int(ramp_ms * SR / 1000.0)
+    pos = 0
+    while pos < n:
+        end = min(pos + on_n, n)
+        seg = np.ones(end - pos, dtype=np.float64)
+        r_in = min(ramp, seg.size // 2)
+        if r_in > 0:
+            seg[:r_in] = 0.5 * (1.0 - np.cos(math.pi * np.arange(r_in) / r_in))
+            seg[-r_in:] = 0.5 * (1.0 + np.cos(math.pi * np.arange(r_in) / r_in))
+        env[pos:end] = seg
+        pos += on_n + off_n
+    x = base * env
+    rms = float(np.sqrt(np.mean(x * x)) + 1e-12)
+    return (x * ((10.0 ** (target_dbfs / 20.0)) / rms)).astype(np.float32)
 
 
 def self_test() -> None:
