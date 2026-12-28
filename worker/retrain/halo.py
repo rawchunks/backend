@@ -9,12 +9,12 @@ Bit-for-bit exact mathematical parity with `packages/dsp/plugins/denoise/src/hal
   - 5 quantized int8 blocks (`enc`, `gru`, `mag_head`, `crm_head`, `vad_head`) trained via
     FP32 warmup -> Straight-Through Estimator (STE) symmetric per-layer int8 QAT.
 
-100% commercial-clean 48 kHz corpora (zero NC/SA/GPL):
-  - Clean speech & studio singing: VCTK (ODC-By-1.0), VocalSet (CC-BY-4.0), JaCRC (CC-BY-4.0),
-    Lada-UK 48 kHz (Apache-2.0), DNS4-EN PD LibriVox `book_*` ONLY (CC0-1.0, zero PTDB-TUG),
-    LibriTTS-R clean-100/dev/test (CC-BY-4.0). Strictly speaker/singer-disjoint train/val/test.
-  - Real noise & RIRs: OpenSLR-28 `rirs_noises` (Apache-2.0), PaRIRset (CC0-1.0),
-    MUSAN noise+music (CC-BY-4.0) + studio synthetic hum/hiss/HVAC/transient augmentations.
+Commercial-clean 48 kHz corpora:
+  - Clean speech & studio singing: VCTK (ODC-By-1.0), LibriTTS-R train/dev/test (CC-BY-4.0),
+    VocalSet (CC-BY-4.0). Strictly speaker/singer-disjoint train/val/test.
+  - Real noise & RIRs: OpenSLR-28 `rirs_noises` (Apache-2.0), PaRIRset (CC0-1.0), MUSAN (CC-BY-4.0)
+    + heavy colored studio noise (1/f pink, 1/f^2 brown, 1-pole/2-pole LP HVAC, 50/60 Hz hum,
+      stationary narrowband whines, wind, clicks).
 """
 from __future__ import annotations
 
@@ -26,7 +26,6 @@ import json
 import math
 import os
 from pathlib import Path
-import random
 import shutil
 import struct
 import subprocess
@@ -37,7 +36,7 @@ import zipfile
 from typing import Any
 
 import numpy as np
-from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
+from scipy.signal import butter, fftconvolve, lfilter, sosfilt
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -54,28 +53,36 @@ CRM_BINS = 128
 FEAT_DIM = HALO_BANDS + 4  # 36
 
 URLS = {
-    "vocalset": ["https://zenodo.org/records/1193957/files/VocalSet.zip?download=1"],
-    "lada_uk": ["https://zenodo.org/records/7396774/files/dataset_lada_48khz.zip?download=1"],
+    "vocalset_parquets": [
+        f"https://huggingface.co/datasets/Bill13579/vocalset-mirror/resolve/main/data/train-0000{i}-of-00006.parquet"
+        for i in range(6)
+    ],
     "vctk": [
         "https://huggingface.co/datasets/duanyu027/vctk_0.92/resolve/main/DS_10283_3443.zip",
         "https://datashare.ed.ac.uk/download/DS_10283_3443.zip",
     ],
+    "libritts_train": [
+        "https://openslr.trmal.net/resources/141/train_clean_100.tar.gz",
+        "https://openslr.elda.org/resources/141/train_clean_100.tar.gz",
+        "https://www.openslr.org/resources/141/train_clean_100.tar.gz",
+    ],
     "libritts_dev": [
-        "https://openslr.elda.org/resources/141/dev_clean.tar.gz",
         "https://openslr.trmal.net/resources/141/dev_clean.tar.gz",
+        "https://openslr.elda.org/resources/141/dev_clean.tar.gz",
     ],
     "libritts_test": [
-        "https://openslr.elda.org/resources/141/test_clean.tar.gz",
         "https://openslr.trmal.net/resources/141/test_clean.tar.gz",
+        "https://openslr.elda.org/resources/141/test_clean.tar.gz",
     ],
     "openslr28": [
-        "https://openslr.elda.org/resources/28/rirs_noises.zip",
         "https://openslr.trmal.net/resources/28/rirs_noises.zip",
+        "https://openslr.elda.org/resources/28/rirs_noises.zip",
         "https://www.openslr.org/resources/28/rirs_noises.zip",
     ],
     "musan": [
-        "https://openslr.elda.org/resources/17/musan.tar.gz",
+        "https://huggingface.co/datasets/huseinzol05/musan-mirror/resolve/main/musan.tar.gz",
         "https://openslr.trmal.net/resources/17/musan.tar.gz",
+        "https://openslr.elda.org/resources/17/musan.tar.gz",
     ],
     "parirset_api": "https://huggingface.co/api/datasets/enricguso/parirset/tree/main",
     "parirset_base": "https://huggingface.co/datasets/enricguso/parirset/resolve/main",
@@ -83,7 +90,7 @@ URLS = {
 
 
 def build_erb_edges() -> list[int]:
-    """Exact mirror of `halo.rs::build_erb_edges`."""
+    """Exact mirror of `halo.rs::build_erb_edges_for(1024, 513)`."""
     edges = [0] * (HALO_BANDS + 1)
     erb_max = 21.4 * math.log10(1.0 + 0.00437 * 24_000.0)
     for b in range(1, HALO_BANDS):
@@ -98,22 +105,46 @@ def build_erb_edges() -> list[int]:
 ERB_EDGES = build_erb_edges()
 
 
-def _download_curl(url: str, dst: Path, max_time: int = 900) -> Path:
+def _download_curl(url: str, dst: Path, max_time: int = 1800) -> Path:
     if not url.startswith("https://"):
         raise ValueError(f"Non-HTTPS URL blocked: {url}")
     if dst.exists() and dst.stat().st_size > 1024:
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".part")
-    subprocess.run(
-        ["curl", "-fsSL", "--retry", "5", "--retry-delay", "3", "--connect-timeout", "25", "--max-time", str(max_time), "-C", "-", "-o", str(tmp), url],
-        check=True,
-    )
-    tmp.replace(dst)
-    return dst
+    last_err: Exception | None = None
+    for attempt in range(6):
+        try:
+            subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--connect-timeout",
+                    "25",
+                    "--speed-limit",
+                    "20000",
+                    "--speed-time",
+                    "30",
+                    "--max-time",
+                    str(max_time),
+                    "-C",
+                    "-",
+                    "-o",
+                    str(tmp),
+                    url,
+                ],
+                check=True,
+            )
+            tmp.replace(dst)
+            return dst
+        except Exception as err:
+            last_err = err
+            if attempt < 5:
+                time.sleep(3)
+    raise RuntimeError(f"Download failed for {dst.name} ({url}): {last_err}")
 
 
-def _download_mirrors(urls: list[str], dst: Path, max_time: int = 900) -> Path:
+def _download_mirrors(urls: list[str], dst: Path, max_time: int = 1200) -> Path:
     last_err: Exception | None = None
     for u in urls:
         try:
@@ -164,7 +195,7 @@ def _safe_extract_tar(tpath: Path, dest: Path, skip_speech_dir: bool = False) ->
                 if "/speech/" in low:
                     continue
                 if "/music/" in low:
-                    if music_kept >= 140 or m.size > 25_000_000:
+                    if music_kept >= 80 or m.size > 20_000_000:
                         continue
                     music_kept += 1
             out = (dest_r / rel).resolve()
@@ -201,6 +232,68 @@ def _decode_audio_48k(path: Path) -> np.ndarray | None:
         return None
 
 
+def _parse_vocalset_singer(raw_path: str) -> str | None:
+    """Parse canonical singer ID (`f1`..`f9`, `m1`..`m11`) from VocalSet filename using plain string split."""
+    fname = Path(raw_path.replace("\\", "/")).name
+    prefix = fname.split("_", 1)[0].lower()
+    if len(prefix) >= 2 and prefix[0] in ("f", "m") and prefix[1:].isdigit():
+        return prefix
+    if prefix.startswith("female") and prefix[6:].isdigit():
+        return f"f{prefix[6:]}"
+    if prefix.startswith("male") and prefix[4:].isdigit():
+        return f"m{prefix[4:]}"
+    return None
+
+
+def _extract_vocalset_parquet(pq_path: Path, dest: Path, shard_idx: int) -> tuple[int, int]:
+    """Stream native RIFF WAV / FLAC audio rows from a HuggingFace audio parquet (`audio: struct<bytes, path>`)."""
+    import pyarrow.parquet as pq
+
+    dest_r = dest.resolve()
+    dest_r.mkdir(parents=True, exist_ok=True)
+    written = 0
+    skipped = 0
+    row_idx = 0
+    pf = pq.ParquetFile(pq_path)
+    for batch in pf.iter_batches(batch_size=128, columns=["audio"]):
+        col = batch.column(0)
+        bytes_col = col.field("bytes")
+        path_col = col.field("path")
+        for i in range(len(batch)):
+            row_idx += 1
+            raw = bytes_col[i].as_py()
+            pth = path_col[i].as_py()
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) < 44 or not pth:
+                skipped += 1
+                continue
+            magic = bytes(raw[:4])
+            if magic == b"RIFF":
+                ext_sfx = ".wav"
+            elif magic == b"fLaC":
+                ext_sfx = ".flac"
+            else:
+                skipped += 1
+                continue
+            singer = _parse_vocalset_singer(str(pth))
+            if singer is None:
+                skipped += 1
+                continue
+            base_name = Path(str(pth).replace("\\", "/")).name
+            stem = Path(base_name).stem or f"clip_{row_idx}"
+            out_dir = (dest_r / singer).resolve()
+            if not out_dir.is_relative_to(dest_r):
+                skipped += 1
+                continue
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file = (out_dir / f"s{shard_idx}_{row_idx:04d}_{stem}{ext_sfx}").resolve()
+            if not out_file.is_relative_to(out_dir):
+                skipped += 1
+                continue
+            out_file.write_bytes(raw)
+            written += 1
+    return written, skipped
+
+
 def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     """Download & stage commercial-clean 48 kHz speech, singing, noise, and RIR pools on local NVMe."""
     dl = data_root / "dl"
@@ -211,15 +304,13 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     if manifest_path.exists():
         return json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    # 1. Stream-download, immediately extract, and immediately unlink raw archives (keeps peak tmpfs < 24 GiB)
     archive_jobs = [
-        ("vctk", URLS["vctk"], dl / "vctk.zip", "zip", True, 1200),
-        ("vocalset", URLS["vocalset"], dl / "VocalSet.zip", "zip", False, 1200),
-        ("lada_uk", URLS["lada_uk"], dl / "lada_uk.zip", "zip", False, 1200),
-        ("openslr28", URLS["openslr28"], dl / "rirs_noises.zip", "zip", False, 1200),
-        ("libritts_dev", URLS["libritts_dev"], dl / "libritts_dev.tar.gz", "tar", False, 1200),
-        ("libritts_test", URLS["libritts_test"], dl / "libritts_test.tar.gz", "tar", False, 1200),
-        ("musan", URLS["musan"], dl / "musan.tar.gz", "tar", True, 1500),
+        ("vctk", URLS["vctk"], dl / "vctk.zip", "zip", True, 1800),
+        ("libritts_train", URLS["libritts_train"], dl / "libritts_train.tar.gz", "tar", False, 3600),
+        ("openslr28", URLS["openslr28"], dl / "rirs_noises.zip", "zip", False, 1800),
+        ("libritts_dev", URLS["libritts_dev"], dl / "libritts_dev.tar.gz", "tar", False, 1800),
+        ("libritts_test", URLS["libritts_test"], dl / "libritts_test.tar.gz", "tar", False, 1800),
+        ("musan", URLS["musan"], dl / "musan.tar.gz", "tar", True, 3600),
     ]
 
     def _fetch_and_extract(spec: tuple[str, list[str], Path, str, bool, int]) -> str:
@@ -239,9 +330,30 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
         print(f"[halo] Staged & unlinked archive {k}", flush=True)
         return k
 
-    print(f"[halo] Streaming {len(archive_jobs)} commercial-clean corpora + PaRIRset (extract+unlink in parallel)...", flush=True)
-    with ThreadPoolExecutor(max_workers=4) as ex:
+    def _fetch_vocalset() -> str:
+        vs_dest = ext / "vocalset"
+        total_written = 0
+        total_skipped = 0
+        for idx, url in enumerate(URLS["vocalset_parquets"]):
+            pq_dst = dl / f"vocalset_{idx}.parquet"
+            try:
+                p = _download_curl(url, pq_dst, max_time=600)
+                w, s = _extract_vocalset_parquet(p, vs_dest, idx)
+                total_written += w
+                total_skipped += s
+            finally:
+                pq_dst.unlink(missing_ok=True)
+        print(
+            f"[halo] Staged vocalset from {len(URLS['vocalset_parquets'])} HF parquets: "
+            f"{total_written} WAVs (skipped {total_skipped})",
+            flush=True,
+        )
+        return "vocalset"
+
+    print(f"[halo] Streaming {len(archive_jobs) + 1} commercial-clean corpora + PaRIRset...", flush=True)
+    with ThreadPoolExecutor(max_workers=7) as ex:
         futs = {ex.submit(_fetch_and_extract, sp): sp[0] for sp in archive_jobs}
+        futs[ex.submit(_fetch_vocalset)] = "vocalset"
         for fut in futs:
             k = futs[fut]
             try:
@@ -249,11 +361,10 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
             except Exception as err:
                 print(f"[halo] WARN optional corpus {k} failed: {err}", flush=True)
 
-    # Download PaRIRset CC0 stereo RIRs (up to 64 files)
     parir_dir = ext / "parirset"
     parir_dir.mkdir(parents=True, exist_ok=True)
     try:
-        req = urllib.request.Request(URLS["parirset_api"], headers={"User-Agent": "Rawchunks-CleanRoom/1.0"})
+        req = urllib.request.Request(URLS["parirset_api"], headers={"User-Agent": "RawChunks-CleanRoom/1.0"})
         tree = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
         wav_paths = [item["path"] for item in tree if isinstance(item, dict) and str(item.get("path", "")).lower().endswith(".wav")][:64]
         with ThreadPoolExecutor(max_workers=8) as ex:
@@ -261,7 +372,6 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
     except Exception as err:
         print(f"[halo] WARN PaRIRset fetch: {err}", flush=True)
 
-    # Build strictly speaker/singer-disjoint splits via deterministic hash of speaker ID
     clean_train: list[dict[str, str]] = []
     clean_val: list[dict[str, str]] = []
     clean_test: list[dict[str, str]] = []
@@ -283,16 +393,16 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
         for p in sorted(root.rglob("*")):
             if not p.is_file():
                 continue
-            suf = p.suffix.lower()
-            if suf not in (".wav", ".flac"):
+            if p.suffix.lower() not in (".wav", ".flac"):
                 continue
             if corpus == "vctk" and "mic2" in p.name.lower():
                 continue
             spk = p.parent.name
             if corpus == "vocalset":
-                spk = next((part for part in p.parts if part.startswith(("female", "male")) and part[-1].isdigit()), spk)
-            elif corpus == "dns4":
-                spk = p.name.split("_")[0]
+                parsed_spk = _parse_vocalset_singer(p.parent.name) or _parse_vocalset_singer(p.name)
+                if parsed_spk is None:
+                    continue
+                spk = parsed_spk
             by_spk.setdefault(spk, []).append(p)
         for spk, files in by_spk.items():
             for fp in files[:max_per_spk]:
@@ -300,21 +410,34 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
 
     _collect(ext / "vctk", "vctk", False, 180)
     _collect(ext / "vocalset", "vocalset", True, 250)
-    _collect(ext / "jacrc", "jacrc", True, 200)
-    _collect(ext / "lada_uk", "lada_uk", False, 200)
-    _collect(ext / "dns4_020", "dns4", False, 100)
-    _collect(ext / "dns4_021", "dns4", False, 100)
-    _collect(ext / "dns4_022", "dns4", False, 100)
+    for p in sorted((ext / "libritts_train").rglob("*.wav")):
+        clean_train.append({"path": str(p), "corpus": "libritts", "speaker": p.parent.parent.name, "singing": "0"})
     for p in sorted((ext / "libritts_dev").rglob("*.wav")):
         clean_val.append({"path": str(p), "corpus": "libritts", "speaker": p.parent.parent.name, "singing": "0"})
     for p in sorted((ext / "libritts_test").rglob("*.wav")):
         clean_test.append({"path": str(p), "corpus": "libritts", "speaker": p.parent.parent.name, "singing": "0"})
 
-    # Noises & RIRs split deterministically 86/7/7
+    lib_train_spks = {r["speaker"] for r in clean_train if r["corpus"] == "libritts"}
+    lib_eval_spks = {r["speaker"] for r in (clean_val + clean_test) if r["corpus"] == "libritts"}
+    assert lib_train_spks, "libritts_train failed to stage any WAV files"
+    assert not (lib_train_spks & lib_eval_spks), f"LibriTTS speaker leakage: {sorted(lib_train_spks & lib_eval_spks)[:10]}"
+
+    train_spk_keys = {(r["corpus"], r["speaker"]) for r in clean_train}
+    val_spk_keys = {(r["corpus"], r["speaker"]) for r in clean_val}
+    test_spk_keys = {(r["corpus"], r["speaker"]) for r in clean_test}
+    assert not (train_spk_keys & val_spk_keys), f"Speaker leakage train/val: {sorted(train_spk_keys & val_spk_keys)[:5]}"
+    assert not (train_spk_keys & test_spk_keys), f"Speaker leakage train/test: {sorted(train_spk_keys & test_spk_keys)[:5]}"
+    assert not (val_spk_keys & test_spk_keys), f"Speaker leakage val/test: {sorted(val_spk_keys & test_spk_keys)[:5]}"
+
     noises_train, noises_val, noises_test = [], [], []
+    music_train: list[str] = []
     rirs_train, rirs_val, rirs_test = [], [], []
     for p in sorted((ext / "musan").rglob("*.wav")):
-        if "/speech/" in str(p).lower():
+        low = str(p).lower()
+        if "/speech/" in low:
+            continue
+        if "/music/" in low:
+            music_train.append(str(p))
             continue
         h = int(hashlib.blake2b(p.name.encode(), digest_size=4).hexdigest(), 16) % 100
         (noises_train if h < 86 else noises_val if h < 93 else noises_test).append(str(p))
@@ -336,14 +459,20 @@ def stage_clean_corpora(data_root: Path) -> dict[str, Any]:
         "noises_train": noises_train,
         "noises_val": noises_val,
         "noises_test": noises_test,
+        "music_train": music_train,
         "rirs_train": rirs_train,
         "rirs_val": rirs_val,
         "rirs_test": rirs_test,
     }
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    train_counts: dict[str, int] = {}
+    for r in clean_train:
+        train_counts[r["corpus"]] = train_counts.get(r["corpus"], 0) + 1
     print(
-        f"[halo] Staged clean train={len(clean_train)} val={len(clean_val)} test={len(clean_test)} | "
-        f"noise train={len(noises_train)} test={len(noises_test)} | rir train={len(rirs_train)} test={len(rirs_test)}",
+        f"[halo] Staged clean train={len(clean_train)} {train_counts} val={len(clean_val)} test={len(clean_test)} | "
+        f"libritts_spks(train={len(lib_train_spks)},eval={len(lib_eval_spks)}) | "
+        f"noise train={len(noises_train)} test={len(noises_test)} music_bleed={len(music_train)} | "
+        f"rir train={len(rirs_train)} test={len(rirs_test)}",
         flush=True,
     )
     return manifest
