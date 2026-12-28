@@ -295,7 +295,7 @@ export async function extractSnippet(
 ): Promise<Snippet | null> {
   return withJobLock(`snippet:${songId}`, async () => {
     const song = await getSongById(songId);
-    if (!song || !song.url) return null;
+    if (!song || !song.url || !song.public) return null;
 
     const source = snippetSourceHash(song);
     if (!options.force && song.snippet?.source === source && song.snippet.url) {
@@ -398,15 +398,15 @@ export async function extractSnippet(
       }
     }
 
-    // 5. Upload immutable assets to R2 versions bucket under snippets/<songId>/<source>.*
+    // 5. Upload immutable assets to public R2 songs CDN under snippets/<songId>/<source>.*
     const prefix = `snippets/${song.id}/${source}`;
     const [audioUrl, jpgUrl, videoUrl] = await Promise.all([
-      uploadToR2('versions', `${prefix}.mp3`, audioBytes, 'audio/mpeg', IMMUTABLE_CACHE),
+      uploadToR2('songs', `${prefix}.mp3`, audioBytes, 'audio/mpeg', IMMUTABLE_CACHE),
       jpgBytes
-        ? uploadToR2('versions', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
+        ? uploadToR2('songs', `${prefix}.jpg`, jpgBytes, 'image/jpeg', IMMUTABLE_CACHE).catch(() => undefined)
         : Promise.resolve(undefined),
       mp4Bytes
-        ? uploadToR2('versions', `${prefix}.mp4`, mp4Bytes, 'video/mp4', IMMUTABLE_CACHE).catch(() => undefined)
+        ? uploadToR2('songs', `${prefix}.mp4`, mp4Bytes, 'video/mp4', IMMUTABLE_CACHE).catch(() => undefined)
         : Promise.resolve(undefined),
     ]);
 

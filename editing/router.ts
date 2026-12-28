@@ -332,6 +332,13 @@ async function resolvePublicSongAudioUrl(
 
   try {
     if (parsedR2.bucket === 'songs') {
+      const parts = parsedR2.key.split('/');
+      if (parts[0] === 'snippets' && parts.length >= 3 && typeof getSongById === 'function') {
+        const song = await getSongById(parts[1]);
+        const isPublic = Boolean(song && isPublishedPublicSong(song));
+        writePublicVerdictCache(request, cache, canonical, isPublic);
+        return { isPublic, ...(song ? { prefetchedSong: song } : {}) };
+      }
       if (typeof songDb?.select !== 'function') return { isPublic: false };
       const matchedSongs = await songDb
         .select({
@@ -520,6 +527,12 @@ async function verifyEditingAudioAccess(
   }
 
   if (parsedR2.bucket === 'songs') {
+    const songParts = parsedR2.key.split('/');
+    if (songParts[0] === 'snippets' && songParts.length >= 3) {
+      const song = await getSongById(songParts[1]);
+      if (song && (await canAccessSong(song))) return;
+      throw Object.assign(new Error('You do not have access to this audio resource'), { statusCode: 403 });
+    }
     const matchedSongs = await songDb
       .select({ id: songs.id, creator: songs.creator, public: songs.public })
       .from(songs)

@@ -40,7 +40,7 @@ export interface Card {
 }
 
 export async function ensureSnippet(song: Song): Promise<Snippet | null> {
-  if (!song.url) return null;
+  if (!song.url || !song.public) return null;
   const source = snippetSourceHash(song);
   if (song.snippet?.url && song.snippet.source === source) {
     return song.snippet;
@@ -74,7 +74,7 @@ export async function resolvePublicCard(
     }
   }
 
-  if (!song || !song.url || !isPublicInMode(song)) {
+  if (!song || !song.url || !song.public || !isPublicInMode(song)) {
     return null;
   }
 
