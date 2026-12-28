@@ -778,90 +778,367 @@ def _apply_bandlimit_aug(clean: np.ndarray, rng: np.random.Generator) -> np.ndar
 
 
 class HaloMixtureDataset(torch.utils.data.Dataset):
-    def __init__(self, clean_recs: list[dict[str, str]], noise_paths: list[str], rir_paths: list[str], seg_frames: int = 240, size: int = 16000, seed: int = 1337) -> None:
+    def __init__(
+        self,
+        clean_recs: list[dict[str, str]],
+        noise_paths: list[str],
+        music_paths: list[str],
+        rir_paths: list[str],
+        seg_frames: int = 256,
+        size: int = 16000,
+        seed: int = 1337,
+    ) -> None:
         self.clean_recs = clean_recs
         self.noise_paths = noise_paths
+        self.music_paths = music_paths
         self.rir_paths = rir_paths
-        self.seg_len = seg_frames * HALO_HOP  # 72,000 samples = 1.5s
+        self.seg_len = seg_frames * HALO_HOP  # 76,800 samples = 1.60 s
         self.size = size
         self.seed = seed
+
+        # Balanced corpus sampling (~45% VCTK 48k, 38% LibriTTS-R 24k, 12% VocalSet singing, 5% optional Lada-UK;
+        # gracefully renormalized over present corpora).
+        self.clean_by_corpus: dict[str, list[dict[str, str]]] = {}
+        for rec in clean_recs:
+            cid = rec.get("corpus", "other")
+            self.clean_by_corpus.setdefault(cid, []).append(rec)
+        target_weights = {"vctk": 0.45, "libritts": 0.38, "vocalset": 0.12, "lada_uk": 0.05}
+        self.corpus_names: list[str] = []
+        raw_w: list[float] = []
+        for cid, recs in self.clean_by_corpus.items():
+            if recs:
+                self.corpus_names.append(cid)
+                raw_w.append(target_weights.get(cid, 0.05))
+        w_sum = sum(raw_w)
+        self.corpus_probs = np.array([w / w_sum for w in raw_w], dtype=np.float64) if w_sum > 0.0 else np.array([], dtype=np.float64)
 
     def __len__(self) -> int:
         return self.size
 
-    def _random_crop(self, arr: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-        if arr.size >= self.seg_len:
-            off = int(rng.integers(0, arr.size - self.seg_len + 1))
-            return arr[off : off + self.seg_len].copy()
-        out = np.zeros(self.seg_len, dtype=np.float32)
-        off = int(rng.integers(0, self.seg_len - arr.size + 1))
+    def _pick_clean_audio(self, rng: np.random.Generator, corpus_override: str | None = None) -> tuple[np.ndarray | None, str]:
+        if not self.corpus_names:
+            return None, ""
+        if corpus_override and corpus_override in self.clean_by_corpus:
+            cid = corpus_override
+        else:
+            cid = self.corpus_names[int(rng.choice(len(self.corpus_names), p=self.corpus_probs))]
+        pool = self.clean_by_corpus[cid]
+        for _ in range(8):
+            rec = pool[int(rng.integers(0, len(pool)))]
+            arr = _decode_audio_48k(Path(rec["path"]))
+            if arr is not None and float(np.sqrt(np.mean(arr * arr))) > 1e-4:
+                return arr, cid
+        for _ in range(4):
+            rec = self.clean_recs[int(rng.integers(0, len(self.clean_recs)))]
+            arr = _decode_audio_48k(Path(rec["path"]))
+            if arr is not None and float(np.sqrt(np.mean(arr * arr))) > 1e-4:
+                return arr, rec.get("corpus", "")
+        return None, ""
+
+    def _random_crop(self, arr: np.ndarray, rng: np.random.Generator, length: int) -> np.ndarray:
+        if arr.size >= length:
+            off = int(rng.integers(0, arr.size - length + 1))
+            return arr[off : off + length].copy()
+        out = np.zeros(length, dtype=np.float32)
+        off = int(rng.integers(0, length - arr.size + 1))
         out[off : off + arr.size] = arr
         return out
+
+    def _active_crop(self, arr: np.ndarray, rng: np.random.Generator, length: int, corpus_id: str = "") -> np.ndarray:
+        """Crop directly onto an active speech onset/mid-sentence frame (0 s preamble, dense duty cycle)."""
+        pk = float(np.max(np.abs(arr)))
+        act_idx = np.flatnonzero(np.abs(arr) > (0.15 * pk + 1e-7))
+        if act_idx.size == 0:
+            return self._random_crop(arr, rng, length)
+        if arr.size >= length:
+            valid = act_idx[act_idx <= arr.size - length]
+            if valid.size > 0:
+                pos = int(valid[int(rng.integers(0, valid.size))])
+                start = max(0, pos - int(rng.integers(0, HALO_HOP + 1)))
+                return arr[start : start + length].copy()
+        trimmed = arr[int(act_idx[0]) :]
+        if trimmed.size >= length:
+            return trimmed[:length].copy()
+        out = np.zeros(length, dtype=np.float32)
+        out[: trimmed.size] = trimmed
+        if trimmed.size < int(0.80 * length) and self.corpus_names:
+            gap = int(rng.uniform(0.03, 0.10) * SR)
+            pos2 = trimmed.size + gap
+            rem = length - pos2
+            if rem >= SR // 4:
+                arr2, _ = self._pick_clean_audio(rng, corpus_override=corpus_id or None)
+                if arr2 is not None:
+                    pk2 = float(np.max(np.abs(arr2)))
+                    act2 = np.flatnonzero(np.abs(arr2) > (0.15 * pk2 + 1e-7))
+                    tr2 = arr2[int(act2[0]) :] if act2.size > 0 else arr2
+                    seg2 = tr2[:rem].copy()
+                    r1 = float(np.sqrt(np.mean(trimmed * trimmed)) + 1e-8)
+                    r2 = float(np.sqrt(np.mean(seg2 * seg2)) + 1e-8)
+                    seg2 = (seg2 * (r1 / r2)).astype(np.float32)
+                    fade = min(int(0.004 * SR), seg2.size // 4)
+                    if fade > 0:
+                        seg2[:fade] *= (0.5 * (1.0 - np.cos(math.pi * np.arange(fade) / fade))).astype(np.float32)
+                    out[pos2 : pos2 + seg2.size] = seg2
+        return out
+
+    def _pick_babble(self, rng: np.random.Generator) -> np.ndarray | None:
+        """Competing-speaker babble summed from 2..4 random clean_train clips."""
+        if not self.clean_recs:
+            return None
+        n_spk = int(rng.integers(2, 5))
+        acc = np.zeros(self.seg_len, dtype=np.float64)
+        got = 0
+        for _ in range(n_spk * 3):
+            if got >= n_spk:
+                break
+            arr, _ = self._pick_clean_audio(rng)
+            if arr is None:
+                continue
+            crop = self._random_crop(arr, rng, self.seg_len).astype(np.float64)
+            r = float(np.sqrt(np.mean(crop * crop)))
+            if r > 1e-4:
+                acc += (crop / r) * float(rng.uniform(0.6, 1.4))
+                got += 1
+        if got < 2:
+            return None
+        acc /= float(np.sqrt(np.mean(acc * acc)) + 1e-8)
+        return acc.astype(np.float32)
+
+    def _pick_noise(self, rng: np.random.Generator) -> np.ndarray:
+        # 74% real noise (58% MUSAN/OpenSLR28 + 8% music_paths bleed + 8% 2..4 speaker babble)
+        # + 26% synth noise (impulsive/wind/siren + White/Pink/LP94/Hum/330Hz/1kHz/narrowband tones)
+        r = rng.random()
+        if r < 0.58:
+            if self.noise_paths:
+                for _ in range(4):
+                    n = _decode_audio_48k(Path(self.noise_paths[int(rng.integers(0, len(self.noise_paths)))]))
+                    if n is not None and float(np.sqrt(np.mean(n * n))) > 1e-5:
+                        return self._random_crop(n, rng, self.seg_len)
+        elif r < 0.66:
+            if self.music_paths:
+                for _ in range(4):
+                    m = _decode_audio_48k(Path(self.music_paths[int(rng.integers(0, len(self.music_paths)))]))
+                    if m is not None and float(np.sqrt(np.mean(m * m))) > 1e-5:
+                        return self._random_crop(m, rng, self.seg_len)
+        elif r < 0.74:
+            bab = self._pick_babble(rng)
+            if bab is not None:
+                return bab
+        return _synth_noise(self.seg_len, rng)
+
+    def _apply_noise_step(self, noise: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        """Upward +6..+15 dB stationary noise floor step within clip (matches dynamic step gate)."""
+        n = noise.copy()
+        step_at = int(rng.uniform(0.20, 0.42) * n.size)
+        step_gain = float(10.0 ** (rng.uniform(6.0, 15.0) / 20.0))
+        n[step_at:] *= step_gain
+        return n
+
+    def _make_synth_vocal(self, rng: np.random.Generator, allow_unmodulated: bool = True) -> np.ndarray:
+        """Synthetic speech/singing vocal: 50% unmodulated steady vowels (0% AM) and 50% vibrato/paused vocals."""
+        if allow_unmodulated and rng.random() < 0.50:
+            # Unmodulated 0% AM steady vowels (covers Tenor /i/, Bass /u/, and general steady notes)
+            kind = rng.random()
+            if kind < 0.35:
+                return _make_steady_tenor_i(self.seg_len, target_dbfs=-18.0)
+            if kind < 0.65:
+                return _make_steady_bass_u(self.seg_len, target_dbfs=-18.0)
+            f0_b = float(rng.uniform(95.0, 380.0))
+            f1 = float(rng.uniform(260.0, 880.0))
+            f2 = float(rng.uniform(850.0, 2400.0))
+            f3 = float(rng.uniform(2450.0, 3500.0))
+            vib_dep = 0.0 if rng.random() < 0.65 else float(rng.uniform(1.5, 10.0))
+            vib_hz = float(rng.uniform(2.0, 5.5))
+            return _make_steady_vowel(
+                self.seg_len,
+                f0_b,
+                [(f1, 100.0, 1.0), (f2, 170.0, 0.55), (f3, 240.0, 0.30)],
+                target_dbfs=-18.0,
+                vib_hz=vib_hz,
+                vib_dep=vib_dep,
+            )
+        f0_b = float(rng.uniform(95.0, 420.0))
+        vib_hz = float(rng.uniform(1.5, 6.5))
+        vib_dep = float(rng.uniform(0.0, 26.0))
+        mod_hz = float(rng.uniform(0.8, 5.0))
+        t = np.arange(self.seg_len, dtype=np.float64) / SR
+        f0 = f0_b + vib_dep * np.sin(2.0 * math.pi * vib_hz * t + rng.uniform(0, 6.28))
+        ph = np.cumsum(2.0 * math.pi * f0 / SR)
+        f1, f2, f3 = rng.uniform(280, 900), rng.uniform(1100, 2300), rng.uniform(2400, 3500)
+        x = np.zeros(self.seg_len, dtype=np.float64)
+        for h in range(1, 25):
+            fh = f0 * h
+            g = (
+                1.0 * np.exp(-0.5 * ((fh - f1) / 140.0) ** 2)
+                + 0.65 * np.exp(-0.5 * ((fh - f2) / 200.0) ** 2)
+                + 0.35 * np.exp(-0.5 * ((fh - f3) / 260.0) ** 2)
+                + 0.15 * np.exp(-0.5 * ((fh - 3800.0) / 340.0) ** 2)
+            )
+            x += (g / math.sqrt(h)) * np.sin(h * ph)
+        x *= 0.35 + 0.65 * (0.5 + 0.5 * np.sin(2.0 * math.pi * mod_hz * t + rng.uniform(0, 6.28)))
+        if rng.random() < 0.40:
+            on_n = int(rng.uniform(0.20, 0.45) * SR)
+            off_n = int(rng.uniform(0.12, 0.35) * SR)
+            ramp = int(rng.uniform(0.002, 0.012) * SR)
+            env = np.zeros(self.seg_len, dtype=np.float64)
+            pos = 0
+            while pos < self.seg_len:
+                end = min(pos + on_n, self.seg_len)
+                seg = np.ones(end - pos, dtype=np.float64)
+                r_in = min(ramp, seg.size // 2)
+                if r_in > 0:
+                    seg[:r_in] = 0.5 * (1.0 - np.cos(math.pi * np.arange(r_in) / r_in))
+                    seg[-r_in:] = 0.5 * (1.0 + np.cos(math.pi * np.arange(r_in) / r_in))
+                env[pos:end] = seg
+                pos += on_n + off_n
+            x *= env
+        return x.astype(np.float32)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         rng = np.random.default_rng(self.seed + idx * 7919 + int(time.time_ns() & 0xFFFF))
         mode_r = rng.random()
 
-        # 12% pure noise / silence negative samples so VAD learns crisp 0.0 on noise-only audio
-        if mode_r < 0.12:
-            if self.noise_paths and rng.random() < 0.65:
-                n = _decode_audio_48k(Path(self.noise_paths[int(rng.integers(0, len(self.noise_paths)))]))
-                noise = self._random_crop(n, rng) if n is not None else _synth_noise(self.seg_len, rng)
-            else:
-                noise = _synth_noise(self.seg_len, rng)
-            scale = float(10.0 ** (rng.uniform(-42.0, -14.0) / 20.0))
+        # 10% pure noise / silence negative samples (35% digital silence, 25% +6..+15 dB noise steps)
+        if mode_r < 0.10:
+            if rng.random() < 0.08:
+                z = np.zeros(self.seg_len, dtype=np.float32)
+                return torch.from_numpy(z), torch.from_numpy(z.copy())
+            noise = _synth_noise(self.seg_len, rng) if rng.random() < 0.65 else self._pick_noise(rng)
+            if rng.random() < 0.25:
+                noise = self._apply_noise_step(noise, rng)
+            scale = float(10.0 ** (rng.uniform(-54.0, -8.0) / 20.0))
             rms = float(np.sqrt(np.mean(noise * noise)) + 1e-8)
-            noisy = (noise / rms * scale).astype(np.float32)
+            noisy = np.clip((noise / rms) * scale, -0.98, 0.98).astype(np.float32)
             clean = np.zeros(self.seg_len, dtype=np.float32)
+            noisy, clean = _apply_digital_silence(noisy, clean, rng)
             return torch.from_numpy(noisy), torch.from_numpy(clean)
 
-        # Load clean speech or singing vocal
+        # 10% clean pass-through identity (explicitly covers unmodulated steady vowels Tenor /i/ & Bass /u/,
+        # sharp 0 ms plosives after digital silence, unvoiced /s/ fricatives & soft whispers, +-4.0 burst,
+        # and balanced real speech with 35% digital silence!)
+        if mode_r < 0.20:
+            sub = rng.random()
+            if sub < 0.22:
+                # Unmodulated 0% AM steady vowels (Tenor /i/, Bass /u/, and general steady notes)
+                c_raw = self._make_synth_vocal(rng, allow_unmodulated=True)
+                target_rms = float(10.0 ** (rng.uniform(-48.0, -2.0) / 20.0))
+                c_rms = float(np.sqrt(np.mean(c_raw * c_raw)) + 1e-8)
+                clean = np.clip((c_raw / c_rms) * target_rms, -0.98, 0.98).astype(np.float32)
+                noisy = clean.copy()
+                noisy, clean = _apply_digital_silence(noisy, clean, rng)
+                return torch.from_numpy(noisy), torch.from_numpy(clean)
+            if sub < 0.40:
+                # Sharp 0 ms plosive burst after digital silence (both hop-aligned and non-hop-aligned)
+                n_sil = int(rng.uniform(0.05, 0.55) * SR)
+                dbfs = float(rng.uniform(-38.0, -6.0))
+                clean, _, _ = _make_plosive_after_silence(self.seg_len, n_sil, dbfs, rng)
+                clean = np.clip(clean, -0.98, 0.98).astype(np.float32)
+                return torch.from_numpy(clean.copy()), torch.from_numpy(clean)
+            if sub < 0.55:
+                # Unvoiced /s/ fricative or soft whisper
+                clean = np.clip(_make_unvoiced_fricative_or_whisper(self.seg_len, rng), -0.98, 0.98).astype(np.float32)
+                noisy = clean.copy()
+                noisy, clean = _apply_digital_silence(noisy, clean, rng)
+                return torch.from_numpy(noisy), torch.from_numpy(clean)
+
+            clean_raw, clean_corpus = self._pick_clean_audio(rng)
+            clean = self._random_crop(clean_raw, rng, self.seg_len) if clean_raw is not None else self._make_synth_vocal(rng)
+            if clean_corpus != "libritts" and rng.random() < 0.25:
+                clean = _apply_bandlimit_aug(clean, rng)
+            active_mask = np.abs(clean) > (float(np.max(np.abs(clean))) * 0.05 + 1e-7)
+            c_rms = float(np.sqrt(np.mean(clean[active_mask] ** 2)) + 1e-8) if active_mask.any() else float(np.sqrt(np.mean(clean * clean)) + 1e-8)
+            target_rms = float(10.0 ** (rng.uniform(-48.0, -2.0) / 20.0))
+            clean = (clean / c_rms) * target_rms
+            pk = float(np.max(np.abs(clean)))
+            if pk > 0.98:
+                clean = clean * (0.98 / pk)
+            clean = clean.astype(np.float32)
+            noisy = clean.copy()
+            if rng.random() < 0.04:
+                b_len = 256
+                burst = np.array([[4.0, -4.0, 0.0, 0.0][i % 4] for i in range(b_len)], dtype=np.float32)
+                noisy[:b_len] = burst
+                clean[:b_len] = 0.0
+            else:
+                noisy, clean = _apply_digital_silence(noisy, clean, rng)
+            return torch.from_numpy(noisy), torch.from_numpy(clean)
+
+        # 80% noisy speech
         clean_raw = None
-        for _ in range(8):
-            rec = self.clean_recs[int(rng.integers(0, len(self.clean_recs)))]
-            clean_raw = _decode_audio_48k(Path(rec["path"]))
-            if clean_raw is not None and float(np.sqrt(np.mean(clean_raw * clean_raw))) > 1e-4:
-                break
-        if clean_raw is None:
-            t = np.arange(self.seg_len, dtype=np.float64) / SR
-            clean = (0.15 * np.sin(2.0 * math.pi * 220.0 * t)).astype(np.float32)
+        clean_corpus = "synth"
+        if rng.random() < 0.10:
+            clean_raw = self._make_synth_vocal(rng, allow_unmodulated=True)
         else:
-            clean = self._random_crop(clean_raw, rng)
+            clean_raw, clean_corpus = self._pick_clean_audio(rng)
 
-        # Target speech/vocal level (-28..-10 dBFS)
-        c_rms = float(np.sqrt(np.mean(clean * clean)) + 1e-8)
-        target_rms = float(10.0 ** (rng.uniform(-28.0, -10.0) / 20.0))
-        clean = (clean / c_rms * target_rms).astype(np.float32)
+        # 40% continuous 0 s-preamble active-crop training (digital silence OFF, dense active duty cycle!)
+        is_active_crop = rng.random() < 0.40
+        if clean_raw is None:
+            clean = self._make_synth_vocal(rng, allow_unmodulated=True)
+            clean_corpus = "synth"
+        elif is_active_crop:
+            clean = self._active_crop(clean_raw, rng, self.seg_len, corpus_id=clean_corpus)
+        else:
+            clean = self._random_crop(clean_raw, rng, self.seg_len)
 
-        # 10% pure clean pass-through identity examples (preserves singing breath & high air!)
-        if mode_r < 0.22:
-            return torch.from_numpy(clean.copy()), torch.from_numpy(clean)
+        # 25% band-limit augmentation on 48 kHz / full-band clips (weighted to 11..12 kHz 24 kHz mic roll-off)
+        if clean_corpus != "libritts" and rng.random() < 0.25:
+            clean = _apply_bandlimit_aug(clean, rng)
 
-        # Optional room reverberation (35% of noisy mixes)
-        wet = clean
-        if self.rir_paths and rng.random() < 0.35:
+        # Full vocal dynamic range (-48..-2 dBFS)
+        active_mask = np.abs(clean) > (float(np.max(np.abs(clean))) * 0.05 + 1e-7)
+        c_rms = float(np.sqrt(np.mean(clean[active_mask] ** 2)) + 1e-8) if active_mask.any() else float(np.sqrt(np.mean(clean * clean)) + 1e-8)
+        target_rms = float(10.0 ** (rng.uniform(-48.0, -2.0) / 20.0))
+        clean = (clean / c_rms) * target_rms
+        pk = float(np.max(np.abs(clean)))
+        if pk > 0.98:
+            clean = clean * (0.98 / pk)
+        clean = clean.astype(np.float32)
+
+        # Optional light early-reflection room coloring (10%) with RIR-consistent target (`clean = wet`)
+        if self.rir_paths and rng.random() < 0.10:
             rir = _decode_audio_48k(Path(self.rir_paths[int(rng.integers(0, len(self.rir_paths)))]))
             if rir is not None and rir.size > 64:
                 peak_idx = int(np.argmax(np.abs(rir)))
-                rir = rir[peak_idx : peak_idx + SR // 2]
+                rir = rir[peak_idx : peak_idx + SR // 8]
                 rir = rir / (float(np.sqrt(np.sum(rir * rir))) + 1e-8)
                 conv = fftconvolve(clean, rir)[: self.seg_len].astype(np.float32)
-                mix_rev = float(rng.uniform(0.15, 0.55))
-                wet = (1.0 - mix_rev) * clean + mix_rev * conv
+                mix_rev = float(rng.uniform(0.05, 0.18))
+                wet = ((1.0 - mix_rev) * clean + mix_rev * conv).astype(np.float32)
+                clean = wet
 
-        # Add real or studio synthetic noise at SNR -5..+25 dB
-        if self.noise_paths and rng.random() < 0.70:
-            n = _decode_audio_48k(Path(self.noise_paths[int(rng.integers(0, len(self.noise_paths)))]))
-            noise = self._random_crop(n, rng) if n is not None else _synth_noise(self.seg_len, rng)
-        else:
-            noise = _synth_noise(self.seg_len, rng)
-        if rng.random() < 0.35:
-            noise = noise + 0.45 * _synth_noise(self.seg_len, rng)
+        # Dynamic trajectory augmentation: reduced 15% compound synth mix, 8% preamble zeroing (only on non-active-crop),
+        # and 7% upward +6..+15 dB noise floor steps.
+        noise = self._pick_noise(rng)
+        if rng.random() < 0.15:
+            noise = noise + 0.35 * _synth_noise(self.seg_len, rng)
+        if (not is_active_crop) and rng.random() < (0.08 / 0.60):
+            pre = int(rng.uniform(0.25, 0.55) * SR)
+            tail = int(rng.uniform(0.0, 0.30) * SR)
+            sp_len = max(SR // 3, self.seg_len - pre - tail)
+            sp_env = np.zeros(self.seg_len, dtype=np.float32)
+            ramp = int(rng.uniform(0.002, 0.015) * SR)
+            seg = np.ones(sp_len, dtype=np.float32)
+            r_in = min(ramp, sp_len // 4)
+            if r_in > 0:
+                seg[:r_in] = 0.5 * (1.0 - np.cos(math.pi * np.arange(r_in) / r_in))
+                seg[-r_in:] = 0.5 * (1.0 + np.cos(math.pi * np.arange(r_in) / r_in))
+            sp_env[pre : pre + sp_len] = seg
+            clean = (clean * sp_env).astype(np.float32)
+        elif rng.random() < 0.07:
+            noise = self._apply_noise_step(noise, rng)
 
         n_rms = float(np.sqrt(np.mean(noise * noise)) + 1e-8)
-        snr_db = float(rng.uniform(-5.0, 25.0))
-        n_scale = target_rms / (10.0 ** (snr_db / 20.0))
-        noisy = np.clip(wet + (noise / n_rms) * n_scale, -0.99, 0.99).astype(np.float32)
+        act = np.abs(clean) > (float(np.max(np.abs(clean))) * 0.05 + 1e-7)
+        cur_c_rms = float(np.sqrt(np.mean(clean[act] ** 2)) + 1e-8) if act.any() else target_rms
+        # 85% U[-5.0, +15.0] dB + 15% U[+12.0, +22.0] dB (mean +6.6..+6.8 dB)
+        snr_db = float(rng.uniform(-5.0, 15.0)) if rng.random() < 0.85 else float(rng.uniform(12.0, 22.0))
+        n_scale = cur_c_rms / (10.0 ** (snr_db / 20.0))
+        noisy = np.clip(clean + (noise / n_rms) * n_scale, -0.99, 0.99).astype(np.float32)
+
+        # Keep 35% digital silence on the 60% non-active-crop noisy speech clips; OFF on the 40% active-crop clips!
+        if not is_active_crop:
+            noisy, clean = _apply_digital_silence(noisy, clean, rng)
         return torch.from_numpy(noisy), torch.from_numpy(clean)
 
 
@@ -1407,8 +1684,24 @@ def main() -> None:
         dist.barrier()
 
     manifest = json.loads((args.data_dir / "halo_manifest.json").read_text(encoding="utf-8"))
-    ds = HaloMixtureDataset(manifest["clean_train"], manifest["noises_train"], manifest["rirs_train"], size=args.steps * args.batch_size * world_size, seed=1337 + local_rank * 997)
-    loader = torch.utils.data.DataLoader(ds, batch_size=args.batch_size, shuffle=True, num_workers=6, prefetch_factor=2, pin_memory=False, drop_last=True, persistent_workers=True)
+    ds = HaloMixtureDataset(
+        manifest["clean_train"],
+        manifest["noises_train"],
+        manifest.get("music_train", []),
+        manifest["rirs_train"],
+        size=args.steps * args.batch_size * world_size,
+        seed=20261228 + local_rank * 997,
+    )
+    loader = torch.utils.data.DataLoader(
+        ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=6,
+        prefetch_factor=2,
+        pin_memory=False,
+        drop_last=True,
+        persistent_workers=True,
+    )
 
     raw_model = HaloNet().to(device)
     model: nn.Module = nn.parallel.DistributedDataParallel(raw_model, device_ids=[local_rank]) if world_size > 1 else raw_model
