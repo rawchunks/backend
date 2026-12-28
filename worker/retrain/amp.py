@@ -43,16 +43,16 @@ AMP_VOICINGS: dict[str, dict[str, Any]] = {
     "clean": {
         "tag": "CLN0",
         "stages": [
-            {"pre_gain": 0.90, "bias": -0.04, "asym": 0.08, "clip": 4.60, "grid_k": 0.02, "hp_hz": 85.0, "lp_hz": 11800.0},
-            {"pre_gain": 0.85, "bias": -0.03, "asym": 0.06, "clip": 4.40, "grid_k": 0.02, "hp_hz": 95.0, "lp_hz": 10500.0},
+            {"pre_gain": 0.95, "bias": -0.05, "asym": 0.10, "clip": 3.60, "grid_k": 0.03, "hp_hz": 85.0, "lp_hz": 11800.0},
+            {"pre_gain": 0.90, "bias": -0.04, "asym": 0.08, "clip": 3.40, "grid_k": 0.03, "hp_hz": 95.0, "lp_hz": 10500.0},
         ],
         "gain_min": 0.55,
-        "gain_max": 3.20,
-        "pwr_drive": 0.95,
-        "pwr_clip": 3.80,
+        "gain_max": 4.60,
+        "pwr_drive": 1.00,
+        "pwr_clip": 3.20,
         "sag_amt": 0.02,
         "sag_ms": 2.0,
-        "xform_sat": 0.03,
+        "xform_sat": 0.04,
         "tone_mid_hz": 450.0,
         "tone_mid_db": -2.0,
         "bright_hz": 3200.0,
@@ -440,21 +440,21 @@ class NamA2WaveNet(nn.Module):
 def pre_emph_esr_loss(pred: torch.Tensor, target: torch.Tensor, warm: int) -> torch.Tensor:
     p = pred[:, :, warm:]
     t = target[:, :, warm:]
-    # First-order pre-emphasis (0.85) + raw ESR with active-energy floor (prevents silent-gap gradient bombs)
+    # First-order pre-emphasis (0.85) + raw ESR with tight active-energy floor (preserves low-gain harmonic accuracy)
     pe_p = p[:, :, 1:] - 0.85 * p[:, :, :-1]
     pe_t = t[:, :, 1:] - 0.85 * t[:, :, :-1]
-    e_floor = float(t.shape[-1]) * 1e-4
+    e_floor = float(t.shape[-1]) * 1e-5
     esr_pe = torch.sum((pe_p - pe_t) ** 2, dim=(1, 2)) / (torch.sum(pe_t**2, dim=(1, 2)) + e_floor)
     esr_raw = torch.sum((p - t) ** 2, dim=(1, 2)) / (torch.sum(t**2, dim=(1, 2)) + e_floor)
     dc = torch.mean((torch.mean(p, dim=2) - torch.mean(t, dim=2)) ** 2)
     mr = 0.0
     p1 = p.squeeze(1)
     t1 = t.squeeze(1)
-    for n_fft in (512, 2048):
+    for n_fft in (512, 2048, 4096):
         win = torch.hann_window(n_fft, device=p.device, dtype=p.dtype)
         sp = torch.abs(torch.stft(p1, n_fft, n_fft // 4, window=win, return_complex=True))
         st = torch.abs(torch.stft(t1, n_fft, n_fft // 4, window=win, return_complex=True))
-        mr = mr + F.l1_loss(torch.log(sp + 1e-4), torch.log(st + 1e-4)) * 0.03
+        mr = mr + F.l1_loss(torch.log(sp + 1e-4), torch.log(st + 1e-4)) * 0.025
     return 0.55 * esr_pe.mean() + 0.45 * esr_raw.mean() + 0.1 * dc + mr
 
 
@@ -475,21 +475,22 @@ def train_submodel(
     seg_len: int,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if tier == "lite":
-        # NAM A2 SIMD-aligned 4-ch (bn=4), 7 zero-hole base-3 layers (rf=2187 = 11.39 ms @ 192 kHz, 1,325 weights)
-        model = NamA2WaveNet(4, 4, [[1, 3, 9, 27, 81, 243, 729]], layer1x1_film=False).to(device)
+        # NAM A2 SIMD-aligned 4-ch (bn=4) with layer1x1 FiLM, 7 zero-hole base-3 layers (rf=2187 = 11.39 ms @ 192 kHz, 1,493 weights)
+        model = NamA2WaveNet(4, 4, [[1, 3, 9, 27, 81, 243, 729]], layer1x1_film=True).to(device)
     else:
-        # NAM A2 bottleneck architecture: 8-ch residual / 4-ch bottleneck, 8 zero-hole layers (rf=3403 = 17.72 ms, 2,829 weights, 2x faster RT CPU!)
-        model = NamA2WaveNet(8, 4, [[1, 2, 6, 18, 54, 162, 486, 972]], layer1x1_film=True).to(device)
+        # NAM A2 bottleneck architecture: 8-ch residual (bn=6 for 3-stage high-gain Lead, bn=4 for Clean/Crunch), 8 zero-hole layers (rf=3403)
+        bn = 6 if name == "lead" else 4
+        model = NamA2WaveNet(8, bn, [[1, 2, 6, 18, 54, 162, 486, 972]], layer1x1_film=True).to(device)
 
     ema_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    opt = torch.optim.AdamW(model.parameters(), lr=2.4e-3, weight_decay=1e-5)
+    opt = torch.optim.AdamW(model.parameters(), lr=3.0e-3, weight_decay=1e-5)
     warm_steps = min(300, max(50, steps // 20))
 
     def _lr_lambda(s: int) -> float:
         if s < warm_steps:
             return float(s + 1) / float(warm_steps)
         prog = float(s - warm_steps) / float(max(1, steps - warm_steps))
-        return 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * prog))
+        return 0.005 + 0.995 * 0.5 * (1.0 + math.cos(math.pi * prog))
 
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_lambda)
     warm = min(model.rf, seg_len // 3)
@@ -497,8 +498,11 @@ def train_submodel(
     tx = [torch.from_numpy(x).to(device) for x, _, _ in train_pairs]
     tg = [g for _, g, _ in train_pairs]
     ty = [torch.from_numpy(y).to(device) for _, _, y in train_pairs]
-    # High-gain importance weighting (steeper nonlinear curves at high Gain receive 3.2x more steps)
-    pair_probs = torch.tensor([1.0 + 2.2 * g for g in tg], dtype=torch.float32)
+    # Uniform gain sampling on `clean`; balanced 1.0 + 1.8*g on `crunch`/`lead` (high-gain ESR + sharp g=0.1 THD)
+    pair_probs = torch.tensor(
+        [1.0 if name == "clean" else (1.0 + 1.8 * g) for g in tg],
+        dtype=torch.float32,
+    )
     pair_probs = pair_probs / pair_probs.sum()
     # Precompute active non-silent start offsets per pair so zero crops fall on dead silence
     valid_starts: list[np.ndarray] = []
@@ -534,7 +538,7 @@ def train_submodel(
         opt.step()
         sched.step()
 
-        decay = 0.995 if step > 200 else 0.95
+        decay = 0.992 if step > 200 else 0.95
         with torch.no_grad():
             for k, v in model.state_dict().items():
                 ema_state[k].mul_(decay).add_(v, alpha=1.0 - decay)
@@ -598,7 +602,10 @@ def train_submodel(
         "esr_snr_db": -10.0 * math.log10(max(mean_esr, 1e-12)),
         "per_gain_esr": esrs,
         "thd_by_gain": thd_by_gain,
-        "film_monotonic": thd_by_gain["g=0.9"] > thd_by_gain["g=0.1"] * 1.15,
+        "film_monotonic": bool(
+            thd_by_gain["g=0.5"] > thd_by_gain["g=0.1"] * 1.15
+            and thd_by_gain["g=0.9"] > thd_by_gain["g=0.5"] * 1.15
+        ),
     }
     if clean_thd_pct:
         metrics["clean_thd_pct"] = clean_thd_pct
@@ -630,19 +637,20 @@ def train_single_amp(name: str, work_dir: Path, out_dir: Path, gpu_id: int, step
 
     train_pairs: list[tuple[np.ndarray, float, np.ndarray]] = []
     slice_n = SAMPLE_RATE * 20
-    # Append 2s of clean studio sine linearity reference inside every gain slice for `clean`
-    cal_t = np.arange(SAMPLE_RATE * 2, dtype=np.float64) / SAMPLE_RATE
+    # Append 1.5s of studio multi-amplitude harmonic linearity references ON TOP of each 20s DI slice
+    # so both Lite and Full learn exact continuous FiLM THD curves without reducing GuitarSet DI length.
+    cal_seg = int(SAMPLE_RATE * 0.30)
+    cal_t = np.arange(cal_seg, dtype=np.float64) / SAMPLE_RATE
     cal_tone = np.concatenate([
-        (0.501 * np.sin(2.0 * math.pi * 1000.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
-        (1.000 * np.sin(2.0 * math.pi * 1000.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
-        (0.707 * np.sin(2.0 * math.pi * 220.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
-        (0.707 * np.sin(2.0 * math.pi * 440.0 * cal_t[: SAMPLE_RATE // 2])).astype(np.float32),
+        (0.180 * np.sin(2.0 * math.pi * 220.0 * cal_t)).astype(np.float32),
+        (0.700 * np.sin(2.0 * math.pi * 220.0 * cal_t)).astype(np.float32),
+        (0.501 * np.sin(2.0 * math.pi * 1000.0 * cal_t)).astype(np.float32),
+        (1.000 * np.sin(2.0 * math.pi * 1000.0 * cal_t)).astype(np.float32),
+        (0.450 * np.sin(2.0 * math.pi * 440.0 * cal_t)).astype(np.float32),
     ])
     for gi, gv in enumerate(TRAIN_GAINS):
         off = (gi * (SAMPLE_RATE * 14)) % max(1, di_train.size - slice_n)
-        seg = di_train[off : off + slice_n]
-        if name == "clean":
-            seg = np.concatenate([seg[: slice_n - cal_tone.size], cal_tone])
+        seg = np.concatenate([di_train[off : off + slice_n], cal_tone])
         y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing, out_scale=master_scale(gv))
         train_pairs.append((seg, gv, y))
 
@@ -653,8 +661,8 @@ def train_single_amp(name: str, work_dir: Path, out_dir: Path, gpu_id: int, step
         y = simulate_tube_amp_192k(seg, np.full(seg.size, gv, dtype=np.float32), voicing, out_scale=master_scale(gv))
         val_pairs.append((seg, gv, y))
 
-    lite_dict, lite_m = train_submodel(name, "lite", train_pairs, val_pairs, device, steps_lite, batch_size=32, seg_len=16384)
-    full_dict, full_m = train_submodel(name, "full", train_pairs, val_pairs, device, steps_full, batch_size=32, seg_len=24576)
+    lite_dict, lite_m = train_submodel(name, "lite", train_pairs, val_pairs, device, steps_lite, batch_size=48, seg_len=16384)
+    full_dict, full_m = train_submodel(name, "full", train_pairs, val_pairs, device, steps_full, batch_size=48, seg_len=16384)
 
     slimmable = {
         "version": "0.7.0",
@@ -769,8 +777,9 @@ def self_test() -> None:
     torch.manual_seed(7)
     x_np = (0.25 * np.sin(np.linspace(0, 40, 256))).astype(np.float32)
     for tier, ch, bn, dils, lf in [
-        ("lite", 4, 4, [[1, 3, 9, 27]], False),
+        ("lite", 4, 4, [[1, 3, 9, 27]], True),
         ("full", 8, 4, [[1, 2, 6, 18]], True),
+        ("lead_full", 8, 6, [[1, 2, 6, 18]], True),
     ]:
         m = NamA2WaveNet(ch, bn, dils, lf).eval()
         with torch.no_grad():
@@ -779,6 +788,22 @@ def self_test() -> None:
         diff = float(np.max(np.abs(y_pt - y_np)))
         assert diff < 1e-5, f"{tier} PyTorch vs nam.rs NumPy mirror mismatch: {diff}"
         print(f"[self-test] {tier} NAM A2 WaveNet(ch={ch},bn={bn})+FiLM exact nam.rs parity PASS (max_abs_diff={diff:.2e})", flush=True)
+
+    # Verify the physical tube simulator itself is strictly 3-point monotonic for all 3 voicings
+    t_mono = np.arange(SAMPLE_RATE // 4, dtype=np.float64) / SAMPLE_RATE
+    for nm, voicing in AMP_VOICINGS.items():
+        amp_pk = 0.70 if nm == "clean" else 0.18
+        s = (amp_pk * np.sin(2.0 * math.pi * 220.0 * t_mono)).astype(np.float32)
+        thds = []
+        for gv in (0.1, 0.5, 0.9):
+            y = simulate_tube_amp_192k(s, np.full(s.size, gv, dtype=np.float32), voicing, out_scale=1.0)[8192:]
+            spec = np.abs(np.fft.rfft(y * np.hanning(y.size)))
+            freqs = np.fft.rfftfreq(y.size, 1.0 / SAMPLE_RATE)
+            fund = float(np.sqrt(np.sum(spec[np.abs(freqs - 220.0) < 15.0] ** 2)) + 1e-12)
+            harm = float(np.sqrt(np.sum(spec[(freqs >= 400.0) & (freqs <= 12000.0)] ** 2)))
+            thds.append(harm / fund)
+        assert thds[1] > thds[0] * 1.15 and thds[2] > thds[1] * 1.15, f"{nm} reference not strictly monotonic: {thds}"
+        print(f"[self-test] {nm} tube ref strict 3-pt THD PASS: {thds[0]*100:.3f}% -> {thds[1]*100:.3f}% -> {thds[2]*100:.3f}%", flush=True)
 
 
 def upload_to_gcs(bucket_name: str, gcs_prefix: str, out_dir: Path) -> None:
@@ -801,8 +826,8 @@ def main() -> None:
     ap.add_argument("--ir-dir", type=Path, default=Path("/mnt/nvme/work/amp/ir"))
     ap.add_argument("--bucket", type=str, default=os.getenv("ACESTEP_GCS_BUCKET", "rawchunks-acestep-us-central1"))
     ap.add_argument("--gcs-out", type=str, default="cleanroom/dsp-train/amp/out")
-    ap.add_argument("--steps-lite", type=int, default=4000)
-    ap.add_argument("--steps-full", type=int, default=6000)
+    ap.add_argument("--steps-lite", type=int, default=10000)
+    ap.add_argument("--steps-full", type=int, default=16000)
     args = ap.parse_args()
 
     if args.self_test:
@@ -831,7 +856,7 @@ def main() -> None:
         names = [all_names[int(task_idx_env)]]
         print(f"[amp] Cloud Run shard {task_idx_env}/3 -> training {names[0]}", flush=True)
     elif task_idx_env is not None and task_cnt_env == "2":
-        pair = ["clean", "lead"]
+        pair = ["crunch", "lead"]
         names = [pair[int(task_idx_env)]]
         print(f"[amp] Cloud Run shard {task_idx_env}/2 -> training {names[0]}", flush=True)
     else:

@@ -439,6 +439,31 @@
         "z1_std": 1.78801,
         "causality_max_diff": 0.0
       }
+    },
+    {
+      "model_id": "dsp-amp-nam",
+      "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/dsp-train/amp/out/",
+      "repo_url": "https://github.com/Rawchunks/rawchunks",
+      "commit_sha": "rawchunks-dsp-0.5.0",
+      "sha256": "24b0af414522bfe643ef8b4ec7e90b6e7bda6aed84d59209d80b2a59eaf0ee11",
+      "blake3": "1ad7d3410fbbbf500a794f3f7d667009f0d6a154ad621a1fd24b15321386072a",
+      "asset_path": "packages/dsp/dist/assets/amp.bin",
+      "bytes": 155528,
+      "status": "ready",
+      "code_license": "MIT",
+      "weight_license": "MIT",
+      "training_data_audit": "first-party-192khz-circuit-sim:MIT+guitarset:CC-BY-4.0+cab-irs:CC0-1.0/CC-BY-4.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "eval_metrics": {
+        "clean_full_esr_snr_db": 36.12,
+        "clean_lite_esr_snr_db": 32.88,
+        "crunch_full_esr_snr_db": 26.98,
+        "crunch_lite_esr_snr_db": 24.66,
+        "lead_full_esr_snr_db": 24.08,
+        "lead_lite_esr_snr_db": 22.84,
+        "film_monotonic": true
+      }
     }
   ]
 }
