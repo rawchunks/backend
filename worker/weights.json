@@ -464,6 +464,37 @@
         "lead_lite_esr_snr_db": 22.84,
         "film_monotonic": true
       }
+    },
+    {
+      "model_id": "dsp-denoise-halo",
+      "gcs_prefix": "gs://rawchunks-acestep-us-central1/cleanroom/dsp-train/halo/out/denoise.bin",
+      "repo_url": "https://github.com/Rawchunks/rawchunks",
+      "commit_sha": "rawchunks-dsp-0.5.0",
+      "sha256": "f0c9e378888ed12b1caa9eba7a7c35d026449ad1a071855caf2537f44fc22acf",
+      "blake3": "8b1316225b4462e851bebce3853d3f77cc25eb4dac229e89419dec9a80725180",
+      "asset_path": "packages/dsp/dist/assets/denoise.bin",
+      "bytes": 253205,
+      "status": "ready",
+      "code_license": "MIT",
+      "weight_license": "MIT",
+      "training_data_audit": "vctk:ODC-By-1.0+libritts_r:CC-BY-4.0+vocalset:CC-BY-4.0+musan:CC-BY-4.0+openslr28:Apache-2.0+parirset:CC0-1.0",
+      "commercial_clean": true,
+      "clean_room_retrain_required": false,
+      "eval_metrics": {
+        "mean_sisdr_imp_db": 9.834,
+        "stratified_sisdr_imp_db": 8.039,
+        "clean_pass_sisdr_db": 50.135,
+        "clean_vocal_drift_db": 0.00064,
+        "max_clean_sil_loss_db": 0.0018,
+        "steady_tenor_i_loss_db": 0.00076,
+        "plosive_burst_loss_db": 0.017,
+        "burst_4_tail_loss_db": 0.00057,
+        "min_pure_noise_drop_db": 55.657,
+        "pink_step_12db_drop_db": 74.456,
+        "quiet_speech_sisdr_imp_db": 8.192,
+        "vad_roc_auc": 0.9707,
+        "dead_mag_bands": 0
+      }
     }
   ]
 }

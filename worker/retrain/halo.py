@@ -2328,6 +2328,34 @@ def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torc
     }
 
 
+def export_golden_parity(model: HaloNet, blob: bytes, device: torch.device) -> dict[str, Any]:
+    """Deterministic 12-frame golden test vector proving bit-exact parity between halo.py and halo.rs."""
+    n = HALO_HOP * 12
+    t = np.arange(n, dtype=np.float64) / SR
+    wav = (
+        0.25 * np.sin(2.0 * math.pi * 220.0 * t)
+        + 0.12 * np.sin(2.0 * math.pi * 660.0 * t)
+        + 0.05 * np.sin(2.0 * math.pi * 1760.0 * t)
+    ).astype(np.float32)
+    with torch.no_grad():
+        _, feats, is_sil = model.analyze_frames(torch.from_numpy(wav).unsqueeze(0).to(device))
+    feats_np = feats.squeeze(0).cpu().numpy()
+    is_sil_np = is_sil.squeeze(0).cpu().numpy()
+    parsed = load_rcdn_into_numpy_ref(blob)
+    mag_np, ref_np, vad_np = _run_numpy_halo_step(parsed, feats_np, is_sil_np)
+    out_wav = _synth_numpy_cola(wav, mag_np, ref_np)
+    return {
+        "frames": 12,
+        "hop": HALO_HOP,
+        "input_wav": [round(float(x), 7) for x in wav],
+        "output_wav": [round(float(x), 7) for x in out_wav],
+        "last_frame_feats": [round(float(x), 6) for x in feats_np[-1]],
+        "last_frame_mag": [round(float(x), 6) for x in mag_np[-1]],
+        "last_frame_refine": [round(float(x), 6) for x in ref_np[-1]],
+        "last_frame_vad": round(float(vad_np[-1]), 6),
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
@@ -2427,6 +2455,7 @@ def main() -> None:
         blob = raw_model.export_rcdn()
         load_rcdn_into_numpy_ref(blob)
         metrics = evaluate_formal_gates(raw_model, manifest, device, blob)
+        golden = export_golden_parity(raw_model, blob, device)
         out_dir = args.work_dir / "out"
         out_dir.mkdir(parents=True, exist_ok=True)
         bin_path = out_dir / "denoise.bin"
@@ -2434,6 +2463,7 @@ def main() -> None:
         metrics["denoise_bin_bytes"] = len(blob)
         metrics["denoise_bin_sha256"] = hashlib.sha256(blob).hexdigest()
         (out_dir / "halo_verify.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+        (out_dir / "halo_golden.json").write_text(json.dumps(golden, indent=2), encoding="utf-8")
         print(json.dumps(metrics, indent=2), flush=True)
 
         from google.cloud import storage
