@@ -1873,6 +1873,129 @@ def self_test() -> None:
         f"QAT vs RCDN mismatch: mag={d_mag}, ref={d_ref}, vad={d_vad}, wav={d_wav}"
     )
 
+    # Autograd + halo_loss backward verification for BOTH qat=False and qat=True
+    # (covers SD-SDR, unity-RMS anchor, clean pass-through bilinear gauge anchor on is_clean, and bin_rel skip refine_head!)
+    net_train = HaloNet().train()
+    n_sm = HALO_HOP * 16
+    rng_st = np.random.default_rng(19)
+    sp_st = _make_vibrato_speech(n_sm, -18.0)
+    nz_st = (_make_pink_kellet(n_sm, rng_st) * float(10.0 ** (-26.0 / 20.0))).astype(np.float32)
+    b_clean_mid = sp_st.copy()
+    b_clean_mid[HALO_HOP * 6 : HALO_HOP * 9] = 0.0
+    b_noise_lead = nz_st.copy()
+    b_noise_lead[: HALO_HOP * 3] = 0.0
+    b_noisy = torch.stack([
+        torch.from_numpy((sp_st + nz_st).astype(np.float32)),
+        torch.from_numpy(b_clean_mid),
+        torch.from_numpy(b_noise_lead),
+        torch.zeros(n_sm, dtype=torch.float32),
+    ])
+    b_clean = torch.stack([
+        torch.from_numpy(sp_st),
+        torch.from_numpy(b_clean_mid.copy()),
+        torch.zeros(n_sm, dtype=torch.float32),
+        torch.zeros(n_sm, dtype=torch.float32),
+    ])
+    c_pow_chk = (b_clean[:, : n_sm - HALO_HOP] ** 2).mean(dim=-1)
+    is_clean_chk = (c_pow_chk > 1e-10) & (((b_noisy[:, : n_sm - HALO_HOP] - b_clean[:, : n_sm - HALO_HOP]) ** 2).mean(dim=-1) < 1e-10)
+    assert is_clean_chk.tolist() == [False, True, False, False], f"Unexpected is_clean mask: {is_clean_chk.tolist()}"
+    for qat_flag in (False, True):
+        net_train.zero_grad(set_to_none=True)
+        est_t, vad_t, bg_t, rg_t, sil_t = net_train(b_noisy, qat=qat_flag)
+        loss_t = halo_loss(est_t, b_clean, b_noisy, vad_t, bg_t, rg_t, sil_t)
+        assert torch.isfinite(loss_t), f"Non-finite halo_loss at qat={qat_flag}: {loss_t}"
+        loss_t.backward()
+        for pname, p in net_train.named_parameters():
+            assert p.grad is not None and torch.all(torch.isfinite(p.grad)), f"Bad grad on {pname} at qat={qat_flag}"
+        assert net_train.refine_head.w.shape == (HIDDEN + REFINE_BINS, REFINE_BINS)
+
+    # Verify VocalSet singer parser, 24 kHz LP aug, and 0 s-preamble active crop
+    assert _parse_vocalset_singer("f1_row_vibrato.wav") == "f1"
+    assert _parse_vocalset_singer("m11_scales_c_fast_forte_e.wav") == "m11"
+    assert _parse_vocalset_singer("female4_arpeggios.wav") == "f4"
+    assert _parse_vocalset_singer("scales_vocal_fry.wav") is None
+    lp_chk = _apply_bandlimit_aug(sp_st, rng_st)
+    assert lp_chk.shape == sp_st.shape and np.all(np.isfinite(lp_chk))
+    ds_chk = HaloMixtureDataset([], [], [], [], seg_frames=16, size=4, seed=7)
+    sil_sp = np.concatenate([np.zeros(SR // 2, dtype=np.float32), _make_vibrato_speech(SR, -18.0)])
+    ac_chk = ds_chk._active_crop(sil_sp, rng_st, HALO_HOP * 16)
+    assert ac_chk.shape == (HALO_HOP * 16,) and float(np.max(np.abs(ac_chk[: HALO_HOP * 2]))) > 1e-3
+
+    # Verify EMA state_dict update + load_state_dict handles non-float buffers (e.g. int64 bin_to_erb_idx) cleanly
+    ema_test = {k: v.detach().clone() for k, v in net_train.state_dict().items()}
+    with torch.no_grad():
+        for k, v in net_train.state_dict().items():
+            if v.is_floating_point():
+                ema_test[k].mul_(0.96).add_(v, alpha=0.04)
+            else:
+                ema_test[k].copy_(v)
+    net_train.load_state_dict(ema_test)
+
+    # Exact level invariance of ALL 201 features across -90, -45, -18, -3, +12 dBFS
+    f_ref_lvl = None
+    max_lvl_diff = 0.0
+    for dbfs in (-90.0, -45.0, -18.0, -3.0, 12.0):
+        sp = torch.from_numpy(_make_vibrato_speech(HALO_HOP * 80, dbfs)).unsqueeze(0)
+        with torch.no_grad():
+            _, f_cur, _ = net.analyze_frames(sp)
+        if f_ref_lvl is None:
+            f_ref_lvl = f_cur
+        else:
+            max_lvl_diff = max(max_lvl_diff, float((f_cur - f_ref_lvl).abs().max().item()))
+    assert max_lvl_diff < 1e-3, f"201-dim gain invariance violated: {max_lvl_diff}"
+
+    # Exact silence invariance: sil=0.0 s vs sil=1.0 s (hop-aligned) produces 0.0 diff; f_delta/energy_delta non-zero on frame 2!
+    sp18 = _make_vibrato_speech(SR, -18.0)
+    with torch.no_grad():
+        _, f0, _ = net.analyze_frames(torch.from_numpy(sp18).unsqueeze(0))
+        inp1s = np.concatenate([np.zeros(SR, dtype=np.float32), sp18])
+        _, f1s, _ = net.analyze_frames(torch.from_numpy(inp1s).unsqueeze(0))
+    sil_diff = float((f1s[:, 160:, :] - f0).abs().max().item())
+    assert sil_diff < 1e-6, f"sil=0s vs sil=1s invariance violated: {sil_diff}"
+
+    # Verify f_delta[64..96] & energy_delta[197] are 0.0 on frame 1 (active_frames==1) and non-zero on frame 2 (active_frames==2)!
+    assert float(f0[0, 0, 64:96].abs().max().item()) == 0.0, "f_delta must be 0 on frame 1"
+    assert float(f0[0, 0, 197].abs().item()) == 0.0, "energy_delta must be 0 on frame 1"
+    fd_frame2 = float(f0[0, 1, 64:96].abs().max().item())
+    ed_frame2 = float(f0[0, 1, 197].abs().item())
+    assert fd_frame2 > 1e-3 and ed_frame2 > 1e-3, f"f_delta/energy_delta must be non-zero on frame 2: fd={fd_frame2}, ed={ed_frame2}"
+    bin_rel_max = float(f0[0, 20:, 96:192].abs().max().item())
+    assert 0.1 < bin_rel_max <= 3.0, f"bin_rel out of expected active range: {bin_rel_max}"
+
+    rng = np.random.default_rng(7)
+    pk = _make_pink_kellet(SR, rng) * (10.0 ** (-26.0 / 20.0))
+    inp_edge = np.concatenate([np.zeros(2998, dtype=np.float32), pk])[: ((2998 + SR) // HALO_HOP) * HALO_HOP]
+    with torch.no_grad():
+        _, f_edge, _ = net.analyze_frames(torch.from_numpy(inp_edge).unsqueeze(0))
+    edge_ms_ex = float(f_edge[0, 30, 32:64].mean().item())
+    assert edge_ms_ex < 0.35, f"2-smp edge onset settle failed: MS_excess={edge_ms_ex:.3f}"
+
+    # Burst-cliff recovery: +-4.0 burst -> -45 dBFS speech
+    sp45 = _make_vibrato_speech(SR, -45.0)
+    burst = np.array([[4.0, -4.0, 0.0, 0.0][i % 4] for i in range(256)], dtype=np.float32)
+    inp_b = np.concatenate([burst, sp45])[: ((256 + SR) // HALO_HOP) * HALO_HOP]
+    with torch.no_grad():
+        _, f_ref45, _ = net.analyze_frames(torch.from_numpy(sp45).unsqueeze(0))
+        _, f_b4, _ = net.analyze_frames(torch.from_numpy(inp_b).unsqueeze(0))
+    burst_bias = abs(float(f_b4[0, 40, 0:32].mean().item() - f_ref45[0, 40, 0:32].mean().item()))
+    assert burst_bias < 0.15, f"Burst-cliff recovery bias too large: {burst_bias:.3f}"
+
+    # Pitch coherence (feat[198]) & normalized pitch lag (feat[199]): vibrato speech (~165 Hz -> lag~72/192=0.375) vs pink noise
+    with torch.no_grad():
+        _, f_pk, _ = net.analyze_frames(torch.from_numpy(pk).unsqueeze(0))
+    pk_pitch = float(f_pk[0, 20:, 198].mean().item())
+    sp_pitch = float(f0[0, 20:, 198].mean().item())
+    sp_lag = float(f0[0, 20:, 199].mean().item())
+    assert pk_pitch < 0.40 and sp_pitch > 0.75 and (sp_pitch - pk_pitch) > 0.45, (
+        f"pitch_coh separation weak: pink={pk_pitch:.3f}, speech={sp_pitch:.3f}"
+    )
+    assert 0.25 < sp_lag < 0.55, f"pitch_lag_norm unexpected for 165 Hz speech: {sp_lag:.3f}"
+    print(
+        f"[self-test] HALO RCDN ({len(blob)} B) PASS | QAT parity=({d_mag:.2e},{d_ref:.2e},{d_vad:.2e},{d_wav:.2e}) | "
+        f"102dB gain-inv={max_lvl_diff:.2e} | sil0vs1={sil_diff:.2e} | 2smp_ex={edge_ms_ex:+.3f} | "
+        f"burst_bias={burst_bias:.3f} | pitch(pk={pk_pitch:.3f},sp={sp_pitch:.3f},lag={sp_lag:.3f}) | f_delta_f2={fd_frame2:.3f}",
+        flush=True,
+    )
 
 
 def _si_sdr_np(est: np.ndarray, ref: np.ndarray) -> float:
@@ -1958,12 +2081,193 @@ def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torc
             vad_trues.append((fr_rms > thr).astype(np.float32))
             vad_scores.append(vp)
 
+        # 1b. Stratified multi-speaker / multi-corpus 150-clip held-out test set
+        # Deterministically shuffled across ALL held-out speakers & ALL test_noise files with random crop offsets!
+        rng_strat = np.random.default_rng(20261229)
+        by_spk: dict[tuple[str, str], list[dict[str, str]]] = {}
+        for rec in test_clean:
+            by_spk.setdefault((rec.get("corpus", ""), rec.get("speaker", "")), []).append(rec)
+        spk_keys = sorted(by_spk.keys())
+        rng_strat.shuffle(spk_keys)
+        for sk in spk_keys:
+            rng_strat.shuffle(by_spk[sk])
+        strat_clean_order: list[dict[str, str]] = []
+        round_idx = 0
+        while len(strat_clean_order) < 200 and spk_keys:
+            added = False
+            for sk in spk_keys:
+                lst = by_spk[sk]
+                if round_idx < len(lst):
+                    strat_clean_order.append(lst[round_idx])
+                    added = True
+                    if len(strat_clean_order) >= 200:
+                        break
+            if not added:
+                break
+            round_idx += 1
+        strat_noise_order = list(test_noise)
+        rng_strat.shuffle(strat_noise_order)
+
+        stratified_imps: list[float] = []
+        for idx_s, rec in enumerate(strat_clean_order):
+            if len(stratified_imps) >= 150:
+                break
+            c = _decode_audio_48k(Path(rec["path"]))
+            if c is None or c.size < HALO_HOP * 40:
+                continue
+            if c.size >= seg_len:
+                off_c = int(rng_strat.integers(0, c.size - seg_len + 1))
+                c = c[off_c : off_c + seg_len]
+            else:
+                buf = np.zeros(seg_len, dtype=np.float32)
+                buf[: c.size] = c
+                c = buf
+            c_rms = float(np.sqrt(np.mean(c * c)) + 1e-8)
+            c = (c / c_rms * 0.12).astype(np.float32)
+
+            snr_db = [-5.0, 0.0, 5.0, 10.0, 15.0][len(stratified_imps) % 5]
+            if len(stratified_imps) % 2 == 0 and strat_noise_order:
+                n = _decode_audio_48k(Path(strat_noise_order[idx_s % len(strat_noise_order)]))
+                if n is None or n.size < seg_len:
+                    noise = _synth_noise(seg_len, rng_strat)
+                else:
+                    off_n = int(rng_strat.integers(0, n.size - seg_len + 1))
+                    noise = n[off_n : off_n + seg_len]
+            else:
+                noise = _synth_noise(seg_len, rng_strat)
+            n_rms = float(np.sqrt(np.mean(noise * noise)) + 1e-8)
+            noisy = np.clip(c + (noise / n_rms) * (0.12 / (10.0 ** (snr_db / 20.0))), -0.99, 0.99).astype(np.float32)
+            en, _ = _run_model(noisy)
+            ref = c[: seg_len - HALO_HOP]
+            inp = noisy[: seg_len - HALO_HOP]
+            stratified_imps.append(_si_sdr_np(en[HALO_HOP:seg_len], ref) - _si_sdr_np(inp, ref))
+
+        # 2. High-SNR +15 / +20 dB noisy speech gate (White, Pink, Hum60 with 1.0 s preamble & pauses)
+        high_snr_imps: dict[str, float] = {}
+        n_pre, n_sp = SR, 2 * SR
+        sp_p = _make_paused_vibrato(n_sp, -18.0)
+        cln_hi = np.concatenate([np.zeros(n_pre, dtype=np.float32), sp_p])
+        sp_full_rms = float(np.sqrt(np.mean(sp_p * sp_p)) + 1e-12)
+        hi_noises = {
+            "White": _synth_noise(n_pre + n_sp, rng, forced_kind=4),
+            "Pink": _make_pink_kellet(n_pre + n_sp, rng),
+            "Hum60": _make_hum(n_pre + n_sp, 60.0),
+        }
+        s0_h, s1_h = n_pre, n_pre + n_sp - HALO_WIN - 600
+        for nname, nb in hi_noises.items():
+            for snr_db in (15, 20):
+                nsy = (cln_hi + nb * (sp_full_rms / (10.0 ** (snr_db / 20.0)))).astype(np.float32)
+                eh, _ = _run_model(nsy)
+                imp = _si_sdr_np(eh[s0_h + HALO_HOP : s1_h + HALO_HOP], cln_hi[s0_h:s1_h]) - _si_sdr_np(nsy[s0_h:s1_h], cln_hi[s0_h:s1_h])
+                high_snr_imps[f"{nname}_+{snr_db}dB"] = imp
+
+        # 3. Clean vibrato speech preservation across sil = 0.000, 0.062, 0.06246 (2-smp edge), 1.000 s & -45/-18/-3 dBFS
+        clean_sil_losses: dict[str, float] = {}
+        for sil_label, n_sil in [("0.000s", 0), ("0.062s", 2976), ("0.06246s", 2998), ("1.000s", SR)]:
+            tot = ((n_sil + SR) // HALO_HOP) * HALO_HOP
+            for dbfs in (-45.0, -18.0, -3.0):
+                sp = _make_vibrato_speech(tot - n_sil, dbfs)
+                inp = np.concatenate([np.zeros(n_sil, dtype=np.float32), sp])
+                es, _ = _run_model(inp)
+                s0 = n_sil + 12_000
+                s1 = tot - HALO_HOP - 1000
+                in_r = float(np.sqrt(np.mean(inp[s0:s1] ** 2)) + 1e-12)
+                out_r = float(np.sqrt(np.mean(es[s0 + HALO_HOP : s1 + HALO_HOP] ** 2)) + 1e-12)
+                clean_sil_losses[f"sil{sil_label}_{int(dbfs)}dBFS"] = 20.0 * math.log10(in_r / out_r)
+
+        # 4. Pure stationary noise suppression >= 30 dB at BOTH sil = 0.0 s AND sil = 1.0 s (all 6 types!)
+        pure_noise_drops: dict[str, float] = {}
+        amp26 = float(10.0 ** (-26.0 / 20.0))
+        n_nz = 2 * SR
+        nz_gens = {
+            "White": lambda: _synth_noise(n_nz, rng, forced_kind=4) * amp26,
+            "Pink": lambda: _make_pink_kellet(n_nz, rng) * amp26,
+            "LP94": lambda: _make_1pole_lp_room(n_nz, rng, alpha=0.94) * amp26,
+            "Hum60": lambda: _make_hum(n_nz, 60.0) * amp26,
+            "330Hz": lambda: _make_sine_tone(n_nz, 330.0) * amp26,
+            "1kHz": lambda: _make_sine_tone(n_nz, 1000.0) * amp26,
+        }
+        for nname, gen in nz_gens.items():
+            for sil_s in (0.0, 1.0):
+                n_sil = int(round(sil_s * SR))
+                drops = []
+                for _ in range(3):
+                    nz = gen().astype(np.float32)
+                    sig = np.concatenate([np.zeros(n_sil, dtype=np.float32), nz])
+                    ez, vz = _run_model(sig)
+                    s0 = n_sil + SR // 2
+                    s1 = sig.size - HALO_HOP
+                    in_r = float(np.sqrt(np.mean(sig[s0:s1] ** 2)) + 1e-12)
+                    out_r = float(np.sqrt(np.mean(ez[s0 + HALO_HOP : s1 + HALO_HOP] ** 2)) + 1e-12)
+                    drops.append(20.0 * math.log10(in_r / out_r))
+                    if sil_s == 0.0:
+                        vad_trues.append(np.zeros_like(vz))
+                        vad_scores.append(vz)
+                pure_noise_drops[f"{nname}_sil{sil_s:.1f}s"] = float(np.mean(drops))
+
+        # 5. Dynamic +12 dB Pink step recovery >= 15.0 dB
+        pk_step = np.concatenate([
+            _make_pink_kellet(SR, rng) * float(10.0 ** (-38.0 / 20.0)),
+            _make_pink_kellet(2 * SR, rng) * float(10.0 ** (-26.0 / 20.0)),
+        ]).astype(np.float32)
+        e_st, _ = _run_model(pk_step)
+        s0_st, s1_st = 2 * SR, 3 * SR - HALO_HOP - 600
+        pink_step_drop = 20.0 * math.log10(
+            float(np.sqrt(np.mean(pk_step[s0_st:s1_st] ** 2)) + 1e-12)
+            / float(np.sqrt(np.mean(e_st[s0_st + HALO_HOP : s1_st + HALO_HOP] ** 2)) + 1e-12)
+        )
+
+        # 6. +-4.0 burst -> 0.5 s clean -18 dBFS speech tail loss <= 0.5 dB
+        burst = np.array([[4.0, -4.0, 0.0, 0.0][i % 4] for i in range(256)], dtype=np.float32)
+        n_tail = ((256 + SR // 2) // HALO_HOP) * HALO_HOP - 256
+        sp_tail = _make_vibrato_speech(n_tail, -18.0)
+        inp_b4 = np.concatenate([burst, sp_tail])
+        e_b4, _ = _run_model(inp_b4)
+        b_s0 = 256 + int(0.15 * SR)
+        b_s1 = inp_b4.size - HALO_HOP - 300
+        burst_tail_loss = 20.0 * math.log10(
+            float(np.sqrt(np.mean(inp_b4[b_s0:b_s1] ** 2)) + 1e-12)
+            / float(np.sqrt(np.mean(e_b4[b_s0 + HALO_HOP : b_s1 + HALO_HOP] ** 2)) + 1e-12)
+        )
+
+        # 7. Quiet speech (-45 dBFS + -55 dBFS white) SI-SDR improvement
+        n96 = 2 * SR
+        sp_q = _make_vibrato_speech(n96, -45.0)
+        nw_q = (_synth_noise(n96, rng, forced_kind=4) * float(10.0 ** (-55.0 / 20.0))).astype(np.float32)
+        mix_q = (sp_q + nw_q).astype(np.float32)
+        eq, _ = _run_model(mix_q)
+        s0_q, s1_q = SR, n96 - HALO_HOP - 1000
+        quiet_sisdr_imp = _si_sdr_np(eq[s0_q + HALO_HOP : s1_q + HALO_HOP], sp_q[s0_q:s1_q]) - _si_sdr_np(mix_q[s0_q:s1_q], sp_q[s0_q:s1_q])
+
+        # 8. Steady unmodulated Tenor /i/ (165/290/2250/2950 Hz, 0% AM) loss <= 0.5 dB
+        tenor_i = _make_steady_tenor_i(2 * SR, target_dbfs=-18.0)
+        e_ti, _ = _run_model(tenor_i)
+        ti_s0, ti_s1 = SR // 2, 2 * SR - HALO_HOP - 600
+        steady_tenor_i_loss = 20.0 * math.log10(
+            float(np.sqrt(np.mean(tenor_i[ti_s0:ti_s1] ** 2)) + 1e-12)
+            / float(np.sqrt(np.mean(e_ti[ti_s0 + HALO_HOP : ti_s1 + HALO_HOP] ** 2)) + 1e-12)
+        )
+
+        # 9. Sharp 0 ms plosive burst after 0.3 s digital silence loss <= 3.0 dB
+        rng_pl = np.random.default_rng(20261230)
+        n_pl_sil = int(0.30 * SR)
+        pl_tot = ((n_pl_sil + SR) // HALO_HOP) * HALO_HOP
+        pl_sig, pl_b0, pl_b1 = _make_plosive_after_silence(pl_tot, n_pl_sil, -18.0, rng_pl)
+        e_pl, _ = _run_model(pl_sig)
+        plosive_burst_loss = 20.0 * math.log10(
+            float(np.sqrt(np.mean(pl_sig[pl_b0:pl_b1] ** 2)) + 1e-12)
+            / float(np.sqrt(np.mean(e_pl[pl_b0 + HALO_HOP : pl_b1 + HALO_HOP] ** 2)) + 1e-12)
+        )
+
     parsed = load_rcdn_into_numpy_ref(blob)
     _, mag_w, _ = parsed["mag"]
     min_nz_band = int(min(np.count_nonzero(mag_w[:, b]) for b in range(HALO_BANDS)))
     dead_mag_bands = int(sum(1 for b in range(HALO_BANDS) if np.count_nonzero(mag_w[:, b]) < 16))
 
     mean_imp = float(np.mean(sisdr_imps))
+    stratified_imp = float(np.mean(stratified_imps)) if stratified_imps else 0.0
+    max_sil_loss = float(max(abs(v) for v in clean_sil_losses.values()))
+    min_noise_drop = float(min(pure_noise_drops.values()))
     mean_clean = float(np.mean(clean_sisdrs))
     mean_drift = float(np.mean(vocal_drifts_db))
     vad_auc = float(_roc_auc(np.concatenate(vad_trues), np.concatenate(vad_scores)))
@@ -1971,6 +2275,27 @@ def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torc
     failures: list[str] = []
     if mean_imp < 10.0:
         failures.append(f"mean_sisdr_imp={mean_imp:.2f} dB < 10.0 dB")
+    if stratified_imp < 10.0:
+        failures.append(f"stratified_sisdr_imp={stratified_imp:.2f} dB < 10.0 dB")
+    for k, v in high_snr_imps.items():
+        min_req = 2.0 if k.startswith("Hum60") else 5.0
+        if v < min_req:
+            failures.append(f"high_snr_{k}={v:+.2f} dB < +{min_req:.1f} dB")
+    if max_sil_loss > 0.5:
+        failures.append(f"max_clean_sil_loss={max_sil_loss:.2f} dB > 0.5 dB ({clean_sil_losses})")
+    for k, v in pure_noise_drops.items():
+        if v < 30.0:
+            failures.append(f"pure_noise_{k}={v:.2f} dB < 30.0 dB")
+    if pink_step_drop < 15.0:
+        failures.append(f"pink_step_drop={pink_step_drop:.2f} dB < 15.0 dB")
+    if abs(burst_tail_loss) > 0.5:
+        failures.append(f"burst_tail_loss={burst_tail_loss:+.2f} dB (> 0.5 dB)")
+    if quiet_sisdr_imp < 3.0:
+        failures.append(f"quiet_speech_sisdr_imp={quiet_sisdr_imp:.2f} dB < 3.0 dB")
+    if abs(steady_tenor_i_loss) > 0.5:
+        failures.append(f"steady_tenor_i_loss={steady_tenor_i_loss:+.2f} dB (> 0.5 dB)")
+    if plosive_burst_loss > 3.0:
+        failures.append(f"plosive_burst_loss={plosive_burst_loss:+.2f} dB (> 3.0 dB)")
     if mean_drift >= 0.35:
         failures.append(f"clean_vocal_drift={mean_drift:.2f} dB >= 0.35 dB")
     if mean_clean < 30.0:
@@ -1984,6 +2309,17 @@ def evaluate_formal_gates(model: HaloNet, manifest: dict[str, Any], device: torc
         "passed": len(failures) == 0,
         "gate_failures": failures,
         "mean_sisdr_imp_db": mean_imp,
+        "stratified_sisdr_imp_db": stratified_imp,
+        "high_snr_sisdr_imp_db": high_snr_imps,
+        "max_clean_sil_loss_db": max_sil_loss,
+        "clean_sil_losses_db": clean_sil_losses,
+        "min_pure_noise_drop_db": min_noise_drop,
+        "pure_noise_drops_db": pure_noise_drops,
+        "pink_step_12db_drop_db": pink_step_drop,
+        "burst_4_tail_loss_db": burst_tail_loss,
+        "quiet_speech_sisdr_imp_db": quiet_sisdr_imp,
+        "steady_tenor_i_loss_db": steady_tenor_i_loss,
+        "plosive_burst_loss_db": plosive_burst_loss,
         "clean_pass_sisdr_db": mean_clean,
         "clean_vocal_drift_db": mean_drift,
         "vad_roc_auc": vad_auc,
