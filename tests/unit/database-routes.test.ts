@@ -591,4 +591,65 @@ describe('song/project/take HTTP route coverage', () => {
       else process.env.VALKEY_WIPS_SERVICE_URI = prevValkeyUri;
     }
   });
+
+  it('promotes private versions R2 URLs to public songs CDN with collision-proof keyHash12 when publishing and skips non-private or unpublished songs', async () => {
+    const { createHash } = await import('node:crypto');
+    const actualSongs = await vi.importActual<typeof import('../../databases/songs.js')>('../../databases/songs.js');
+    const { getR2Url } = await import('../../storage/bucket.js');
+    const privateUrl = getR2Url('versions', 'edits/take-merge-abc.wav');
+    const publicCdnUrl = getR2Url('songs', 'generated/abc/0.wav');
+    const expectedHash = createHash('sha256').update('versions:edits/take-merge-abc.wav').digest('hex').slice(0, 12);
+    const expectedKey = `published/sng-1/${expectedHash}-take-merge-abc.wav`;
+    const expectedUrl = `https://cdn.rawchunks.space/${expectedKey}`;
+
+    const hasObject = vi.fn().mockResolvedValue(false);
+    const getObject = vi.fn().mockResolvedValue({ buffer: Buffer.from('RIFFdata'), contentType: 'audio/wav' });
+    const putObject = vi.fn().mockImplementation(async (bucket: any, key: string) => getR2Url(bucket, key));
+
+    // Unpublished drafts remain untouched
+    expect(await actualSongs.promotePrivateSongUrlIfPublic('sng-1', privateUrl, false, { hasObject, getObject, putObject })).toBeNull();
+    expect(hasObject).not.toHaveBeenCalled();
+
+    // Already-public CDN URLs remain untouched
+    expect(await actualSongs.promotePrivateSongUrlIfPublic('sng-1', publicCdnUrl, true, { hasObject, getObject, putObject })).toBeNull();
+    expect(hasObject).not.toHaveBeenCalled();
+
+    // Publishing a private versions master copies it once into public `songs` CDN with keyHash12 prefix
+    const promoted = await actualSongs.promotePrivateSongUrlIfPublic('sng-1', privateUrl, true, { hasObject, getObject, putObject });
+    expect(promoted).toBe(expectedUrl);
+    expect(getObject).toHaveBeenCalledWith('versions', 'edits/take-merge-abc.wav');
+    expect(putObject).toHaveBeenCalledWith(
+      'songs',
+      expectedKey,
+      expect.any(Buffer),
+      'audio/wav',
+      'public, max-age=31536000, immutable',
+    );
+
+    // Distinct private paths sharing the same basename (`1.wav`) produce distinct collision-proof keys
+    const promotedA = await actualSongs.promotePrivateSongUrlIfPublic(
+      'sng-1',
+      getR2Url('versions', 'edits/run-a/1.wav'),
+      true,
+      { hasObject, getObject, putObject },
+    );
+    const promotedB = await actualSongs.promotePrivateSongUrlIfPublic(
+      'sng-1',
+      getR2Url('versions', 'edits/run-b/1.wav'),
+      true,
+      { hasObject, getObject, putObject },
+    );
+    expect(promotedA).toMatch(/^https:\/\/cdn\.rawchunks\.space\/published\/sng-1\/[0-9a-f]{12}-1\.wav$/);
+    expect(promotedB).toMatch(/^https:\/\/cdn\.rawchunks\.space\/published\/sng-1\/[0-9a-f]{12}-1\.wav$/);
+    expect(promotedA).not.toBe(promotedB);
+
+    // Idempotent second call when destination already exists skips re-download/re-upload
+    hasObject.mockResolvedValueOnce(true);
+    getObject.mockClear();
+    putObject.mockClear();
+    const promotedCached = await actualSongs.promotePrivateSongUrlIfPublic('sng-1', privateUrl, true, { hasObject, getObject, putObject });
+    expect(promotedCached).toBe(expectedUrl);
+    expect(getObject).not.toHaveBeenCalled();
+    expect(putObject).not.toHaveBeenCalled();
+  });
 });

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { eq, desc, inArray, sql, and } from 'drizzle-orm';
 import { songDb, songSql } from './client.js';
 import {
@@ -29,7 +29,15 @@ import { ensureGenreCovers } from './genres.js';
 import { partitionSongTags } from '../options/tags.js';
 import { getActiveNetworkSet, getNetworkMode } from '../broker/chains.js';
 import { enqueueScribe, enqueueSnippet } from '../broker/queues.js';
-import { deleteFromR2, parseR2Url } from '../storage/bucket.js';
+import {
+  deleteFromR2,
+  getR2Object,
+  getR2Url,
+  hasR2Object,
+  isPrivateR2Bucket,
+  parseR2Url,
+  putR2Object,
+} from '../storage/bucket.js';
 
 export function validatePagination(limit: number | undefined, offset: number): void {
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)) {
@@ -347,8 +355,10 @@ export async function createSong(songData: NewSong): Promise<Song> {
       }
     }
   }
+  const promotedCreateUrl = await promotePrivateSongUrlIfPublic(songData.id, songData.url, Boolean(songData.public));
   const result = await songDb.insert(songs).values({
     ...songData,
+    ...(promotedCreateUrl ? { url: promotedCreateUrl } : {}),
     tags: partitioned.genres,
     genres: partitioned.genres,
     production: partitioned.production,
@@ -823,6 +833,11 @@ export async function updateSong(id: string, updates: Partial<NewSong>): Promise
     if ('instruments' in updates || partitioned.instruments.length > 0) {
       normalizedUpdates.instruments = partitioned.instruments;
     }
+  }
+  const effectiveUrl = normalizedUpdates.url !== undefined ? normalizedUpdates.url : song.url;
+  const promotedUrl = await promotePrivateSongUrlIfPublic(id, effectiveUrl, Boolean(nextPublic));
+  if (promotedUrl && promotedUrl !== effectiveUrl) {
+    normalizedUpdates.url = promotedUrl;
   }
   const result = await songDb
     .update(songs)
