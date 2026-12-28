@@ -50,7 +50,7 @@ import * as guard from '../databases/guard.js';
 import { attachScanLicense } from '../databases/scans.js';
 import { blobs } from '../databases/schema/blobs.js';
 import type { LicenseSource, Scan } from '../databases/schema/scans.js';
-import { songs } from '../databases/schema/songs.js';
+import { isPublishedState, songs } from '../databases/schema/songs.js';
 import { stems } from '../databases/schema/stems.js';
 import { takes } from '../databases/schema/takes.js';
 import { getSongById } from '../databases/songs.js';
@@ -897,7 +897,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         authedUser = userAddress;
         guardedReq.guardedSong = song;
         guardedReq.guardedSongId = songId;
-        if (request.method !== 'GET' && song?.metadata_cid) {
+        if (request.method !== 'GET' && isPublishedState(song)) {
           return reply.status(409).send({ error: 'Open an editable version before changing this song' });
         }
         const supplied = body?.userAddress ?? query.userAddress;
@@ -917,13 +917,13 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       } else if (params.id) {
         const { userAddress, song } = await guard.readTake(request, params.id, undefined, access);
         authedUser = userAddress;
-        if (request.method !== 'GET' && song?.metadata_cid) {
+        if (request.method !== 'GET' && isPublishedState(song)) {
           return reply.status(409).send({ error: 'Open an editable version before changing this song' });
         }
       } else if (params.stemId) {
         const { userAddress, song } = await guard.readStem(request, params.stemId, access);
         authedUser = userAddress;
-        if (request.method !== 'GET' && song?.metadata_cid) {
+        if (request.method !== 'GET' && isPublishedState(song)) {
           return reply.status(409).send({ error: 'Open an editable version before changing this song' });
         }
       } else {
@@ -1305,7 +1305,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
         return reply.status(400).send({ error: 'Sample scan is missing song context' });
       }
       const { song: initialSong } = await guard.readSong(request, initial.song_id, { allowRole: 'editor' });
-      if (initialSong?.metadata_cid) {
+      if (isPublishedState(initialSong)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
 
@@ -1461,7 +1461,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       }
 
       const { song } = await guard.readSong(request, targetSongId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
 
@@ -1882,7 +1882,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { branchId: queryBranchId } = branchQuerySchema.parse(request.query ?? {});
       const { song } = await guard.readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const rawBody = (request.body ?? {}) as Record<string, any>;
@@ -1905,7 +1905,7 @@ export const editingRouter: FastifyPluginAsync = async (fastify) => {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { branchId } = branchQuerySchema.parse(request.query ?? {});
       const { song } = await guard.readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const cleared = await deleteWipState(songId, branchId);

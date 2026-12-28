@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { sanitizeClientError } from '../broker/errors.js';
 import { DEFAULT_WIP_BRANCH, deleteWipState, getWipState } from '../broker/wip.js';
 import { readSong } from '../databases/guard.js';
+import { isPublishedState } from '../databases/schema/songs.js';
 import { listTakesBySong } from '../databases/takes.js';
 import { buildDisclosure, renderDisclosureJsonLd, renderDisclosureXml } from './disclosure.js';
 import {
@@ -188,7 +189,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = createBranchSchema.parse(request.body);
@@ -213,7 +214,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = switchBranchSchema.parse(request.body);
@@ -232,7 +233,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = mergeBranchSchema.parse(request.body);
@@ -290,7 +291,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = commitSnapshotSchema.parse(request.body);
@@ -324,7 +325,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = revertSchema.parse(request.body ?? {});
@@ -350,7 +351,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { userAddress, song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = revertSchema.parse(request.body ?? {});
@@ -391,7 +392,7 @@ export const dagEditingRoutes: FastifyPluginAsync = async (fastify) => {
     try {
       const { songId } = z.object({ songId: z.string().min(1) }).parse(request.params);
       const { song } = await readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const body = saveLanesSchema.parse(request.body);

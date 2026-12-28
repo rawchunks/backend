@@ -12,7 +12,7 @@ import * as guard from '../databases/guard.js';
 import { blobs, songBlobs } from '../databases/schema/blobs.js';
 import { lanes } from '../databases/schema/lanes.js';
 import { scans } from '../databases/schema/scans.js';
-import { songs } from '../databases/schema/songs.js';
+import { isPublishedState, songs } from '../databases/schema/songs.js';
 import { stems } from '../databases/schema/stems.js';
 import { takes } from '../databases/schema/takes.js';
 import { verifications } from '../databases/schema/verifications.js';
@@ -582,7 +582,7 @@ async function persistChunkWithGate(
     return reply.status(400).send({ error: 'songId is required for chunk uploads' });
   }
   const { userAddress, song } = await guard.readSong(request, input.songId, { allowRole: 'editor' });
-  if (song?.metadata_cid) {
+  if (isPublishedState(song)) {
     return reply.status(409).send({ error: 'Open an editable version before changing this song' });
   }
 
@@ -940,7 +940,7 @@ export const storageRouter: FastifyPluginAsync = async (fastify) => {
       }
 
       const { song } = await guard.readSong(request, songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       if (parsed.contentLength === undefined) {
@@ -1010,7 +1010,7 @@ export const storageRouter: FastifyPluginAsync = async (fastify) => {
       const parsed = commitChunkSchema.parse(request.body);
       const expectedHash = normalizeBlake3Hex(parsed.expectedHash);
       const { song } = await guard.readSong(request, parsed.songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
       const cleanStagingKey = assertStagingChunkKeyForSong(parsed.stagingKey, parsed.songId);

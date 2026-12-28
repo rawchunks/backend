@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { getSongById } from '../databases/songs.js';
+import { isPublishedState } from '../databases/schema/songs.js';
 import { getSongByTitleSlug, isPublicInMode } from '../databases/market.js';
 import { RequestError } from '../databases/error.js';
 import { readSong } from '../databases/guard.js';
@@ -71,7 +72,7 @@ export const scribeRouter: FastifyPluginAsync = async (fastify) => {
         try {
           const { id } = request.params;
           const { song } = await readSong(request, id, { allowRole: 'editor' });
-          if (song?.metadata_cid) {
+          if (isPublishedState(song)) {
             return reply.code(409).send({ error: 'Open an editable version before changing this song' });
           }
           const parsed = syncBody.safeParse(request.body ?? {});

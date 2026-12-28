@@ -7,6 +7,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { sanitizeClientError } from '../broker/errors.js';
 import { readSong, readUser } from '../databases/guard.js';
+import { isPublishedState } from '../databases/schema/songs.js';
 import { listStemsBySong } from '../databases/stems.js';
 import { listTakesBySong } from '../databases/takes.js';
 import { readAudio } from '../storage/r2.js';
@@ -1659,7 +1660,7 @@ export const transcribeEditingRoutes: FastifyPluginAsync = async (fastify) => {
       }
 
       const { song } = await readSong(request, body.songId, { allowRole: 'editor' });
-      if (song?.metadata_cid) {
+      if (isPublishedState(song)) {
         return reply.status(409).send({ error: 'Open an editable version before changing this song' });
       }
 

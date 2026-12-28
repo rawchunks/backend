@@ -3,6 +3,8 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { invalidateMarketSongCache } from '../../databases/cache.js';
+import { RequestError } from '../../databases/error.js';
+import { isPublishedState } from '../../databases/schema/songs.js';
 import { getSongById, updateSong } from '../../databases/songs.js';
 import { deleteFromR2, parseR2Url } from '../../storage/bucket.js';
 import { readAudio, readFromR2, stageToR2, uploadToR2 } from '../../storage/r2.js';
@@ -928,6 +930,9 @@ export async function commitPreviewToSong(wip: Wip): Promise<{ video: string }> 
   if (!song) {
     throw new Error('Song not found');
   }
+  if (isPublishedState(song)) {
+    throw new RequestError('Published songs cannot be edited', 409);
+  }
 
   const { buffer } = await readFromR2('versions', wip.previewKey);
   const destKey = `videos/${wip.songId}/${randomUUID()}.mp4`;
@@ -947,6 +952,9 @@ export async function commitPreviewToSong(wip: Wip): Promise<{ video: string }> 
 export async function removeSavedVideo(songId: string): Promise<void> {
   const song = await getSongById(songId);
   if (!song) throw new Error('Song not found');
+  if (isPublishedState(song)) {
+    throw new RequestError('Published songs cannot be edited', 409);
+  }
   const existing = song.video ? parseR2Url(song.video) : null;
   await updateSong(songId, { video: null });
   await invalidateMarketSongCache().catch(() => {});

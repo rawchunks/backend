@@ -15,6 +15,7 @@ import { PRICING } from '../../broker/pricing.js';
 import { openNdjson } from '../../broker/stream.js';
 import { hasSongBlob } from '../../databases/dag.js';
 import { readSong, readUser } from '../../databases/guard.js';
+import { isPublishedState } from '../../databases/schema/songs.js';
 import { readAudio } from '../../storage/r2.js';
 import { parseOwnedAudioUrl } from '../../editing/schema.js';
 import type { Role } from '../mix/schema.js';
@@ -133,7 +134,7 @@ async function ensureSongEditable(
 ): Promise<Awaited<ReturnType<typeof readSong>>['song'] | undefined> {
   if (!songId) return undefined;
   const { song } = await readSong(request, songId, { allowRole: 'editor' });
-  if (song?.metadata_cid) {
+  if (isPublishedState(song)) {
     throw Object.assign(new Error('Open an editable version before changing this song'), {
       statusCode: 409,
     });

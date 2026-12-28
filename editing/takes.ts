@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { getTaskContext, setTaskContext, withJobLock } from '../broker/valkey.js';
 import { DEFAULT_PEAK_BINS, getCachedPeaksBatch, peaksCacheKey, type CachedPeaks } from '../broker/wip.js';
 import { getSongById } from '../databases/songs.js';
-import type { Song } from '../databases/schema/songs.js';
+import { isPublishedState, type Song } from '../databases/schema/songs.js';
 import * as takesDb from '../databases/takes.js';
 import { activateTake, createTake, deleteTake as removeTakeRow, getTakeById, listTakesBySong } from '../databases/takes.js';
 import type { TakeProvenance } from '../databases/schema/takes.js';
@@ -95,6 +95,7 @@ export async function extractSection(params: {
       : listTakesBySong(params.songId),
   ]);
   if (!song) throw failure('Song not found', 404);
+  if (isPublishedState(song)) throw failure('Published songs cannot be edited', 409);
   const stem = params.stemId ? stems.find((s) => s.id === params.stemId) : stems.find((s) => s.name.toLowerCase() === 'master');
   if (params.stemId && !stem) throw failure('Stem does not belong to the song', 409);
   const sourceTake = (params.sourceTakeId ? takes.find((take) => take.id === params.sourceTakeId) : undefined)
@@ -215,6 +216,7 @@ async function mergeCandidates(
 ): Promise<{ response: any; refreshPlan: Plan | null }> {
   const song = await getSongById(songId);
   if (!song?.url) throw failure('Song audio not found', 404);
+  if (isPublishedState(song)) throw failure('Published songs cannot be edited', 409);
   const takes = await listTakesBySong(songId);
   const snapshots = await listSnapshots(songId);
   const stems = await listStemsBySong(songId);
@@ -446,6 +448,7 @@ export async function switchActiveTake(
     }
     const song = await getSongById(songId);
     if (!song) throw failure('Song not found', 404);
+  if (isPublishedState(song)) throw failure('Published songs cannot be edited', 409);
     let take = (await listTakesBySong(songId)).find((t) => t.id === takeId);
     if (!take) throw failure('Take not found in this song', 404);
     const isLayerTake = take.task === 'lego' || take.provenance?.target === 'layer';
@@ -607,6 +610,8 @@ export async function deleteTake(takeId: string) {
   return withJobLock(`song:${initial.song_id}`, async (assertLease) => {
     const take = await getTakeById(takeId);
     if (take?.is_active) throw failure('Merge another version before discarding the active take', 409);
+    const song = await getSongById(initial.song_id);
+    if (isPublishedState(song)) throw failure('Published songs cannot be edited', 409);
     return { success: await guarded(assertLease, () => removeTakeRow(takeId, initial.song_id, true)), deletedTakeId: takeId };
   });
 }

@@ -1,7 +1,13 @@
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const m = vi.hoisted(() => ({ dispatchEditTask: vi.fn(), separateStems: vi.fn(), createCommitSnapshot: vi.fn(), finalizeEditResult: vi.fn(), switchActiveTake: vi.fn(), deleteTake: vi.fn(), updateTrackMixer: vi.fn(), getTimelineHistory: vi.fn() }));
-const scope = vi.hoisted(() => ({ song: { metadata_cid: undefined as string | undefined } }));
+const scope = vi.hoisted(() => ({
+  song: {
+    metadata_cid: undefined as string | undefined,
+    public: false as boolean,
+    chain_song_id: undefined as { testnet?: string; mainnet?: string } | undefined,
+  },
+}));
 vi.mock('../../editing/service.js', () => ({ service: m }));
 vi.mock('../../databases/guard.js', () => ({ readSong: async () => ({ userAddress: '0x1234567890', song: scope.song }), readTake: async () => ({ song: scope.song }), readStem: async () => ({ song: scope.song }), readUser: () => '0x1234567890', checkUser: () => { } }));
 vi.mock('../../broker/payment.js', () => ({
@@ -15,7 +21,7 @@ vi.mock('../../broker/payment.js', () => ({
 import { editingRouter } from '../../editing/router.js';
 let app: FastifyInstance;
 const base = { songId: 'song-1', userAddress: '0x1234567890' };
-beforeEach(async () => { vi.resetAllMocks(); scope.song.metadata_cid = undefined; app = Fastify(); await app.register(editingRouter, { prefix: '/api/edit' }); for (const fn of Object.values(m)) fn.mockResolvedValue({ status: 'pending' }); });
+beforeEach(async () => { vi.resetAllMocks(); scope.song.metadata_cid = undefined; scope.song.public = false; scope.song.chain_song_id = undefined; app = Fastify(); await app.register(editingRouter, { prefix: '/api/edit' }); for (const fn of Object.values(m)) fn.mockResolvedValue({ status: 'pending' }); });
 afterEach(async () => { await app.close(); vi.restoreAllMocks(); });
 
 describe('editing API payload fidelity and numerical validation', () => {
@@ -25,6 +31,18 @@ describe('editing API payload fidelity and numerical validation', () => {
     ['PATCH', '/api/edit/mixer/stem', { volume: .5 }, 'updateTrackMixer'],
   ] as const)('rejects %s %s on a pinned version before mutation', async (method, url, payload, handler) => {
     scope.song.metadata_cid = 'metadata';
+    const response = await app.inject({ method, url, payload });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: 'Open an editable version before changing this song' });
+    expect(m[handler]).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['POST', '/api/edit/activate', { ...base, takeId: 'take' }, 'switchActiveTake'],
+    ['POST', '/api/edit/edit', { ...base, start: 0, end: 5 }, 'dispatchEditTask'],
+    ['DELETE', '/api/edit/takes/take', undefined, 'deleteTake'],
+    ['PATCH', '/api/edit/mixer/stem', { volume: .5 }, 'updateTrackMixer'],
+  ] as const)('rejects %s %s on a public song even without metadata_cid before mutation', async (method, url, payload, handler) => {
+    scope.song.public = true;
     const response = await app.inject({ method, url, payload });
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ error: 'Open an editable version before changing this song' });

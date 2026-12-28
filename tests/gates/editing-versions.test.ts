@@ -13,7 +13,8 @@ function sourceWave() {
   const data = Buffer.alloc(44 + 120 * 8 * 2); data.write('RIFF'); data.writeUInt32LE(data.length - 8, 4); data.write('WAVE', 8); data.write('fmt ', 12); data.writeUInt32LE(16, 16); data.writeUInt16LE(1, 20); data.writeUInt16LE(1, 22); data.writeUInt32LE(8, 24); data.writeUInt32LE(16, 28); data.writeUInt16LE(2, 32); data.writeUInt16LE(16, 34); data.write('data', 36); data.writeUInt32LE(data.length - 44, 40); return data;
 }
 vi.mock('../../generation/client.js', async () => ({ ...(await vi.importActual<any>('../../generation/client.js')), client: worker }));
-vi.mock('../../storage/bucket.js', () => ({
+vi.mock('../../storage/bucket.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../storage/bucket.js')>()),
   getR2Url: (_bucket: string, key: string) => `https://fixture.invalid/${key}`,
 }));
 vi.mock('../../storage/r2.js', () => ({
@@ -28,7 +29,7 @@ vi.mock('../../storage/r2.js', () => ({
 vi.mock('../../scribe/queue.js', () => ({ scribeQueue: { enqueue: vi.fn(async () => {}) } }));
 import { clearPostgres, closePostgres, fixtures as f, initializePostgres, postgres } from '../support/database-postgres.js';
 import { runMigrations } from '../../databases/migrate.js';
-import { createSong, getSongById } from '../../databases/songs.js';
+import { buildRemixDraft, createSong, getSongById, updateSong } from '../../databases/songs.js';
 import { createStem, listStemsBySong } from '../../databases/stems.js';
 import { createTake, listTakesBySong } from '../../databases/takes.js';
 import { listSnapshots, setDagLockProvider } from '../../databases/dag.js';
@@ -349,5 +350,60 @@ describe('reviewable edits on the production PostgreSQL persistence path', () =>
       timeSignature: '4',
       vocalLanguage: 'en',
     });
+  });
+
+  it('blocks DAW master merge/slice/delete on a published song (409) while allowing full DAW editing on a licensed remix clone', async () => {
+    const service = new Service();
+    const candidate = await service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 });
+
+    // Publish the original song
+    const published = await updateSong(f.song.id, {
+      public: true,
+      metadata_cid: 'cid-pub-daw',
+      testnet: 'eip155:84532',
+      chain_song_id: { testnet: '101' },
+      tx_hash: { testnet: '0xdaw101' },
+      licenses: 10,
+      stream_price: 0.02,
+      license_price: 5,
+    });
+
+    // Published song cannot be sliced, merged, activated, or have takes deleted
+    await expect(
+      service.extractSection({ songId: f.song.id, userAddress: f.evm, start: 10, end: 20 }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    await expect(
+      service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm, 'merge', {
+        takeIds: [candidate.take.id],
+        region: { start: 10, end: 20 },
+        original: false,
+        commitId: null,
+        srcAudioUrl: f.song.url,
+      }),
+    ).rejects.toMatchObject({ statusCode: 409 });
+    await expect(service.switchActiveTake(f.song.id, null, candidate.take.id, f.evm)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(service.deleteTake(candidate.take.id)).rejects.toMatchObject({ statusCode: 409 });
+    expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
+
+    // Licensed buyer remix clone has its own song.id and public: false, so DAW slicing & master merging work freely
+    const buyer = `0x${'f'.repeat(40)}`;
+    const remix = await createSong(
+      buildRemixDraft(published!, buyer, { parentChainSongId: '101', mode: 'testnet', network: 'eip155:84532' }),
+    );
+    expect(remix.id).not.toBe(f.song.id);
+    expect(remix.public).toBe(false);
+    const remixSlice = await service.extractSection({ songId: remix.id, userAddress: buyer, start: 10, end: 20 });
+    const renderUrl = `https://fixture.invalid/sources/${remix.id}/remix-render.wav`;
+    audio.set(renderUrl, sourceWave());
+    const merged = await service.switchActiveTake(remix.id, null, remixSlice.take.id, buyer, 'merge', {
+      takeIds: [remixSlice.take.id],
+      region: { start: 10, end: 20 },
+      original: false,
+      commitId: null,
+      srcAudioUrl: renderUrl,
+    });
+    expect(merged.success).toBe(true);
+    expect((await getSongById(remix.id))?.url).toBe(merged.take!.url);
+    expect((await getSongById(f.song.id))?.url).toBe(f.song.url);
   });
 });
