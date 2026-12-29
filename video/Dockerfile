@@ -75,15 +75,6 @@ RUN uv pip install --system --break-system-packages \
     setuptools==84.2.1 \
     wheel==0.48.0
 
-# Install private MIT Rust PyO3 cp310-abi3 `dsp` wheel from Artifact Registry via BuildKit secret (zero tokens in layers).
-ARG DSP_VERSION
-RUN --mount=type=secret,id=ar_token \
-    test -n "${DSP_VERSION}" && \
-    AR_TOKEN="$(cat /run/secrets/ar_token)" && \
-    uv pip install --system --break-system-packages --no-deps \
-    --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
-    "dsp==${DSP_VERSION}"
-
 # Step 2: Install exact CUDA 13.0 PyTorch + NATTEN + LTX-2.5 packages matching Blackwell driver 580.xx
 RUN uv pip uninstall --system --break-system-packages torch torchvision torchaudio || true && \
     uv pip install --system --break-system-packages \
@@ -95,9 +86,12 @@ RUN uv pip uninstall --system --break-system-packages torch torchvision torchaud
     torchaudio==2.11.0+cu130 && \
     uv pip install --system --break-system-packages --no-deps \
     nvidia-cudnn-cu13==9.24.0.43 && \
+    curl -fsSL "https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.7/natten-0.21.7%2Btorch2130cu130-cp312-cp312-linux_x86_64.whl" \
+    -o /tmp/natten-0.21.7+torch2130cu130-cp312-cp312-linux_x86_64.whl && \
+    echo "ac9b3bfab85b064d1868db3b32b9aa251a23a6346e329908f4020d9074040e5e  /tmp/natten-0.21.7+torch2130cu130-cp312-cp312-linux_x86_64.whl" | sha256sum -c - && \
     uv pip install --system --break-system-packages --no-deps \
-    --find-links https://whl.natten.org \
-    natten==0.21.7+torch2130cu130 && \
+    /tmp/natten-0.21.7+torch2130cu130-cp312-cp312-linux_x86_64.whl && \
+    rm -f /tmp/natten-0.21.7+torch2130cu130-cp312-cp312-linux_x86_64.whl && \
     uv pip install --system --break-system-packages --no-deps \
     /opt/ltx/packages/ltx-core \
     /opt/ltx/packages/ltx-pipelines
@@ -130,6 +124,15 @@ RUN git init /opt/flux3 && \
     git -C /opt/flux3 fetch --depth 1 origin "${FLUX3_COMMIT}" && \
     git -C /opt/flux3 checkout --detach FETCH_HEAD && \
     uv pip install --system --break-system-packages --no-build-isolation --no-deps /opt/flux3
+
+# Install private MIT Rust PyO3 cp310-abi3 `dsp` wheel from Artifact Registry via BuildKit secret (zero tokens in layers).
+ARG DSP_VERSION
+RUN --mount=type=secret,id=ar_token \
+    test -n "${DSP_VERSION}" && \
+    AR_TOKEN="$(cat /run/secrets/ar_token)" && \
+    uv pip install --system --break-system-packages --no-deps \
+    --index-url "https://oauth2accesstoken:${AR_TOKEN}@us-central1-python.pkg.dev/gen-lang-client-0035632562/dsp/simple/" \
+    "dsp==${DSP_VERSION}"
 
 COPY config.py /app/config.py
 COPY schemas.py /app/schemas.py

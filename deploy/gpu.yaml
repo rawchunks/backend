@@ -26,7 +26,7 @@ spec:
         run.googleapis.com/accelerator: nvidia-rtx-pro-6000
       containers:
         - name: acestep
-          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/acestep@sha256:28f7487bc84fc2e59a56c3152da28cd6cf31d6537c5a6c8c4797ec093e346b86
+          image: us-central1-docker.pkg.dev/gen-lang-client-0035632562/rawchunks/acestep@sha256:cc8d5eb2c006aa14b507a84fec74445c0de50b45b70a49866d2bed910aeac48f
           ports:
             - name: http1
               containerPort: 8001
